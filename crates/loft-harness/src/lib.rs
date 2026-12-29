@@ -8,6 +8,7 @@
 mod asked;
 pub mod brought;
 pub mod counts;
+pub mod earlier;
 pub mod events;
 pub mod fake;
 pub mod given;
@@ -47,7 +48,7 @@ pub struct SessionConfig {
     pub modes: Vec<loft_protocol::ModeInfo>,
     /// The mode the conversation to resume began in by itself, if known.
     pub own_mode: Option<String>,
-    /// No mode is picked, but the conversation to resume or fork ran in one:
+    /// No mode is picked (or `mode_open`), but the conversation to resume or fork ran in one:
     /// an agent that keeps the last mode is to go back to its own.
     pub left_mode: bool,
     /// Resume this native session.
@@ -391,6 +392,9 @@ pub enum HarnessEvent {
     /// among its extra arguments). The core asks for one anyway; the first
     /// to come is offered.
     PromptSuggestion(String),
+    /// The agent has read this message, which went into its running turn
+    /// (Codex says so of each).
+    Read(String),
     /// A cross-harness context handoff attached to the current turn was
     /// delivered (`injected = true`: native injection; `false`: inline).
     HandoffDelivered {
@@ -561,6 +565,24 @@ pub trait Harness: Send + Sync + 'static {
     fn starts(&self, _env: &HashMap<String, String>, _binary: &Path) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Whether the agent is known to keep its own copy of a chat that is
+    /// deleted here: it has no way to delete one. Unknown is `false`: what
+    /// [`Self::delete_chats`] says is remembered.
+    fn keeps_chats(&self) -> bool {
+        true
+    }
+    /// Have the agent delete its own copies of chats (`native_session_id`),
+    /// through what it has for that: its files are never touched. Blocking
+    /// (starts the CLI once). For each whether it did, also when it had none
+    /// any more. `Ok(None)`: it can't delete chats.
+    fn delete_chats(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _ids: &[String],
+    ) -> anyhow::Result<Option<Vec<anyhow::Result<()>>>> {
+        Ok(None)
+    }
     /// Account plan limits, without starting or resuming a thread session.
     /// Blocking (may run the CLI briefly; uses no tokens). `Ok(None)` when
     /// this agent doesn't report plan limits.
@@ -579,6 +601,42 @@ pub trait Harness: Send + Sync + 'static {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<Option<Vec<loft_protocol::AgentAccount>>> {
         Ok(None)
+    }
+
+    /// The chats the agent keeps itself, also those of its terminal: some of
+    /// them, those after `after` (an earlier page's `next`). Blocking (may
+    /// start the CLI briefly; nothing of the agent's is changed).
+    /// [`earlier::ListsNone`]: it has no way to say.
+    fn earlier_chats(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _after: Option<&str>,
+    ) -> anyhow::Result<loft_protocol::EarlierPage> {
+        Err(earlier::ListsNone.into())
+    }
+    /// What was said in one of them, which ran in `cwd`. Blocking, as above.
+    /// `files`: what the agent does with that folder's own files, if it has
+    /// to start there. [`earlier::Gone`]: it doesn't have it any more.
+    fn earlier_chat(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _id: &str,
+        _cwd: &Path,
+        _files: ProjectFiles,
+    ) -> anyhow::Result<earlier::Past> {
+        Err(earlier::ListsNone.into())
+    }
+    /// Whether an earlier chat goes on in the folder it is given, where its
+    /// own is gone. OpenCode stays in the old one, whatever it is told.
+    fn goes_on_elsewhere(&self) -> bool {
+        false
+    }
+    /// Whether [`Harness::earlier_chat`] starts the agent in the chat's own
+    /// folder, where that folder's files could have it do something.
+    fn reads_earlier_chats_in_their_folder(&self) -> bool {
+        false
     }
 }
 

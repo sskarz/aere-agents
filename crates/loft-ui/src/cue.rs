@@ -32,13 +32,13 @@ const BELOW: f32 = 5.;
 /// The room a chat keeps free for him under its last line.
 pub(crate) const ROOM: f32 = 52.;
 /// Between two pictures: while he moves, while he only breathes, and while an agent works.
-const FRAME: f64 = 0.016;
+pub(crate) const FRAME: f64 = 0.016;
 const SLOW: f64 = 0.033;
-const LOOP: f64 = 0.095;
+pub(crate) const LOOP: f64 = 0.095;
 /// With less motion a pose stands for a moment; so often he is asked whether it is over.
-const STILL: f64 = 0.2;
+pub(crate) const STILL: f64 = 0.2;
 /// With less motion a pose fades into the next in this time (seconds).
-const FADES: f64 = 0.17;
+pub(crate) const FADES: f64 = 0.17;
 
 /// He looks round and waves in the first new chat after a start.
 static SAID_HELLO: AtomicBool = AtomicBool::new(false);
@@ -75,6 +75,23 @@ struct Drawn {
 fn rgb(color: Hsla) -> [f32; 3] {
     let Rgba { r, g, b, .. } = color.into();
     [r, g, b]
+}
+
+/// The colours he is drawn in on this window.
+pub(crate) fn inks(p: &Palette, paper: Hsla, window: &Window) -> Inks {
+    Inks {
+        ink: rgb(p.foreground),
+        paper: rgb(paper),
+        red: rgb(p.red),
+        pixels: window.scale_factor(),
+    }
+}
+
+pub(crate) fn image_of(picture: &Picture) -> Option<Arc<RenderImage>> {
+    // (Blue first: what GPUI takes, whatever the type is called.)
+    let (width, height) = (picture.width, picture.height);
+    let pixels = image::RgbaImage::from_raw(width, height, picture.bgra.clone())?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
 impl CueView {
@@ -261,12 +278,7 @@ impl CueView {
         } else {
             self.old = None;
         }
-        let image = shown.as_ref().or(picture.as_ref()).and_then(|picture| {
-            // (Blue first: what GPUI takes, whatever the type is called.)
-            let (width, height) = (picture.width, picture.height);
-            let pixels = image::RgbaImage::from_raw(width, height, picture.bgra.clone())?;
-            Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
-        });
+        let image = shown.as_ref().or(picture.as_ref()).and_then(image_of);
         if let Some(old) = was.and_then(|was| was.image) {
             cx.drop_image(old, Some(window));
         }

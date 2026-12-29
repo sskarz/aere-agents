@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod earlier;
 mod held;
 mod pay;
 mod project_files;
@@ -117,6 +118,42 @@ impl Harness for CodexHarness {
         answers.next().context("no answer")?.map(Some)
     }
 
+    fn keeps_chats(&self) -> bool {
+        false
+    }
+
+    fn delete_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        ids: &[String],
+    ) -> Result<Option<Vec<Result<()>>>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
+                .context("`codex` not found on PATH")?,
+        };
+        let calls: Vec<_> = (ids.iter())
+            .map(|id| ("thread/delete", serde_json::json!({ "threadId": id })))
+            .collect();
+        let answers = app_server_calls(&binary, env, &calls)?;
+        let said = |answer: &Result<_>, what: &str| {
+            let why = answer.as_ref().err();
+            why.is_some_and(|err| format!("{err}").contains(what))
+        };
+        // One from before Codex could.
+        if answers.iter().any(|a| said(a, "unknown variant")) {
+            return Ok(None);
+        }
+        let done = answers.into_iter().map(|answer| {
+            if said(&answer, NO_CHAT) {
+                return Ok(());
+            }
+            answer.map(|_| ())
+        });
+        Ok(Some(done.collect()))
+    }
+
     fn plan_limits(
         &self,
         env: &std::collections::HashMap<String, String>,
@@ -172,6 +209,30 @@ impl Harness for CodexHarness {
         project_files::of_skills(root)
     }
 
+    fn earlier_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(&program(env, binary)?, env, after)
+    }
+
+    fn goes_on_elsewhere(&self) -> bool {
+        true
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        id: &str,
+        _cwd: &std::path::Path,
+        _files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(&program(env, binary)?, env, id)
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);
@@ -222,6 +283,9 @@ impl Harness for CodexHarness {
         Ok(handle)
     }
 }
+
+/// Codex says so of a chat it has no file of (any more).
+const NO_CHAT: &str = "no rollout found";
 
 enum RunEnd {
     Shutdown(Input),
@@ -410,6 +474,19 @@ fn account(answer: &serde_json::Value) -> loft_protocol::AgentAccount {
     }
 }
 
+fn program(
+    env: &std::collections::HashMap<String, String>,
+    binary: Option<PathBuf>,
+) -> Result<PathBuf> {
+    binary.map_or_else(
+        || {
+            loft_config::which("codex", env.get("PATH").map_or("", String::as_str))
+                .context("`codex` not found on PATH")
+        },
+        Ok,
+    )
+}
+
 /// Ask a short-lived `codex app-server` for its models and its modes.
 fn probe_models(
     binary: &std::path::Path,
@@ -470,6 +547,31 @@ fn app_server_calls_within(
     calls: &[(&str, serde_json::Value)],
     within: Duration,
 ) -> Result<Vec<Result<serde_json::Value>>> {
+    with_app_server(binary, env, within, |server| {
+        let mut answers = Vec::new();
+        for (method, params) in calls {
+            match server(method, params.clone()) {
+                Ok(answer) => answers.push(answer),
+                // What it did say counts.
+                Err(_) if !answers.is_empty() => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(answers)
+    })
+}
+
+/// A request to a running `codex app-server` and its `result`. The outer
+/// error is the program's own: it said nothing in time, or is gone.
+type Call<'a> = dyn FnMut(&str, serde_json::Value) -> Result<Result<serde_json::Value>> + 'a;
+
+/// Talk to a short-lived `codex app-server`, for `limit` at most.
+fn with_app_server<T>(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    limit: Duration,
+    talk: impl FnOnce(&mut Call) -> Result<T>,
+) -> Result<T> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
@@ -485,7 +587,7 @@ fn app_server_calls_within(
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
     let rx = answers(stdout);
-    let deadline = std::time::Instant::now() + within;
+    let deadline = std::time::Instant::now() + limit;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -513,21 +615,16 @@ fn app_server_calls_within(
             anyhow::bail!("initialize: {err}");
         }
         send(serde_json::json!({"method": "initialized"}))?;
-        let mut answers = Vec::new();
-        for (id, (method, params)) in (2..).zip(calls) {
+        let mut id = 1;
+        talk(&mut |method, params| {
+            id += 1;
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
-            let mut reply = match wait_for(id) {
-                Ok(reply) => reply,
-                // What it did say counts.
-                Err(_) if !answers.is_empty() => break,
-                Err(err) => return Err(err),
-            };
-            answers.push(match reply.get("error") {
+            let mut reply = wait_for(id)?;
+            Ok(match reply.get("error") {
                 Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
                 None => Ok(reply["result"].take()),
-            });
-        }
-        Ok(answers)
+            })
+        })
     })();
     drop(child);
     result
@@ -1368,6 +1465,52 @@ case "$usage" in *account/usage/read*) {answer};; esac
             assert_eq!(used, 35, "{name}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What 0.180.0 answers, and one that doesn't know the request.
+    #[cfg(unix)]
+    #[test]
+    fn codex_deletes_its_own_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into();
+        let ids = ["one", "gone", "locked"].map(str::to_owned);
+        let ask = |name: &str, answers: [&str; 3]| {
+            let (fake, log) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}.log")),
+            );
+            let [a, b, c] = answers;
+            let script = format!(
+                r#"#!/bin/sh
+read -r init
+echo '{{"id":1,"result":{{}}}}'
+read -r initialized
+read -r l; echo "$l" >> '{log}'; echo '{{"id":2,{a}}}'
+read -r l; echo "$l" >> '{log}'; echo '{{"id":3,{b}}}'
+read -r l; echo "$l" >> '{log}'; echo '{{"id":4,{c}}}'
+read -r l
+"#,
+                log = log.display()
+            );
+            loft_config::write_program(&fake, script).unwrap();
+            let done = CodexHarness.delete_chats(&env, Some(fake), &ids).unwrap();
+            (done, std::fs::read_to_string(log).unwrap())
+        };
+        let gone = r#""error":{"code":-32600,"message":"no rollout found for thread id gone"}"#;
+        let fails = r#""error":{"code":-32603,"message":"it is locked"}"#;
+        let (done, sent) = ask("new", [r#""result":{}"#, gone, fails]);
+        let done = done.unwrap();
+        assert!(done[0].is_ok() && done[1].is_ok());
+        let why = done[2].as_ref().unwrap_err().to_string();
+        assert!(why.contains("it is locked"), "{why}");
+        assert_eq!(sent.lines().count(), ids.len());
+        for (line, id) in sent.lines().zip(&ids) {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(line["method"], "thread/delete");
+            assert_eq!(line["params"], serde_json::json!({ "threadId": id }));
+        }
+        let old = r#""error":{"code":-32600,"message":"Invalid request: unknown variant `thread/delete`"}"#;
+        assert!(ask("old", [old; 3]).0.is_none());
     }
 
     #[test]

@@ -16,9 +16,9 @@ use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
-    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PROTOCOL_VERSION,
-    PageButton, PageInput, PageMouse, RemoteAccess, Request, Response, SecretString, ServerMsg,
-    Snapshot, Topic, Welcome,
+    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PRESENCE,
+    PROTOCOL_VERSION, PageButton, PageInput, PageMouse, RemoteAccess, Request, Response,
+    SecretString, ServerMsg, Snapshot, Topic, Welcome,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -240,6 +240,7 @@ fn quiet_op(op: &str) -> bool {
         op,
         "ping"
             | "set_draft"
+            | "mark_seen"
             | "find_files"
             | "list_dir"
             | "read_file"
@@ -300,6 +301,7 @@ where
     // An app on this computer whose pages may play sound here; never a
     // browser session, whatever it says.
     let plays_sound: bool;
+    let tells_presence: bool;
     match hello {
         Some(ClientMsg::Hello(h))
             if h.protocol_version == PROTOCOL_VERSION
@@ -308,6 +310,7 @@ where
             plays_sound = remote.is_none()
                 && agent.is_none()
                 && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
+            tells_presence = h.capabilities.iter().any(|c| c == PRESENCE);
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
             let _ = out_tx
                 .send(ServerMsg::Welcome(Welcome {
@@ -345,8 +348,8 @@ where
         }
     }
 
-    // While one of theirs is connected the person isn't away.
-    let _here = agent.is_none().then(|| core.app_here());
+    // While they have one of theirs in front of them the person isn't away.
+    let mut here = (agent.is_none() && !tells_presence).then(|| core.app_here());
 
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -532,6 +535,16 @@ where
                         let door = hub.door.clone();
                         tokio::spawn(crate::door::forward_asks(door, sub_id, out_tx.clone()))
                     }
+                    // (Only the app on this computer: anybody else is
+                    // told by the core that there is no such thing.)
+                    Topic::Machines if remote.is_none() => {
+                        let door = hub.door.clone();
+                        tokio::spawn(crate::door::forward_machines(door, sub_id, out_tx.clone()))
+                    }
+                    Topic::Thread(id) if remote.is_none() && id.is_there().is_some() => {
+                        let door = hub.door.clone();
+                        tokio::spawn(crate::door::forward_chat(door, id, sub_id, out_tx.clone()))
+                    }
                     Topic::AgentSetup => {
                         tokio::spawn(forward_agents(core.clone(), sub_id, out_tx.clone()))
                     }
@@ -548,6 +561,11 @@ where
                 registered.page_acks.remove(&sub_id);
                 if let Some(task) = registered.subs.remove(&sub_id) {
                     task.abort();
+                }
+            }
+            ClientMsg::InFront { is } => {
+                if agent.is_none() && is != here.is_some() {
+                    here = is.then(|| core.app_here());
                 }
             }
             ClientMsg::PageFrameAck { sub_id, seq } => {
@@ -655,6 +673,14 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             crate::door::of(hub)?.confirm(allow, code).await;
             Ok(Response::Ok)
         }
+        Request::Machine { machine, act } => {
+            match crate::door::of(hub)?.act(machine, act).await {
+                Ok(None) => Ok(Response::Ok),
+                Ok(Some(folders)) => Ok(Response::MachineFolders { folders }),
+                // For the person, in plain words.
+                Err(why) => Err(ErrorBody::new(ErrorCode::Unsupported, why)),
+            }
+        }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.
         Request::ReloadConfig => {
@@ -688,7 +714,11 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
             | Snapshot::Terminal { seq, .. }
             | Snapshot::Page { seq, .. }
             | Snapshot::Device { seq, .. } => *seq,
-            Snapshot::Devices { .. } | Snapshot::Door { .. } | Snapshot::AgentSetup { .. } => 0,
+            Snapshot::Devices { .. }
+            | Snapshot::Door { .. }
+            | Snapshot::Machines { .. }
+            | Snapshot::MachineChat { .. }
+            | Snapshot::AgentSetup { .. } => 0,
         };
         if out
             .send(ServerMsg::Snapshot { sub_id, snapshot })
@@ -696,6 +726,9 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
             .is_err()
         {
             return;
+        }
+        if topic == Topic::Workspace {
+            core.window_listens();
         }
         loop {
             match bus.recv().await {
@@ -1060,6 +1093,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
         | Topic::Door
         | Topic::DoorPage
         | Topic::DoorAsks
+        | Topic::Machines
         | Topic::AgentSetup => false,
     }
 }

@@ -3,13 +3,15 @@
 //! what stays when something goes wrong.
 
 use super::*;
-use crate::projects::{AfterCutOff, Notice};
+use crate::projects::AfterCutOff;
 use crate::thread::ThreadCmd;
 use loft_protocol::ErrorCode;
 use loft_protocol::{
     AutomationSpec, Event, RequestId, RequestStatus, Schedule, StartedBy, ThreadRole,
     ThreadWorkspace,
 };
+
+mod deleted;
 
 /// Does what the line `do: …` of a message says.
 fn obey(me: &Working, message: String) -> Doing<'_> {
@@ -85,7 +87,8 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
             // Something it left running has it begin a turn by itself.
             "later" => {
                 let me = me.clone();
-                let how = match with {
+                let with = with.to_owned();
+                let how = match with.as_str() {
                     "fail" => TurnStatus::Failed,
                     _ => TurnStatus::Completed,
                 };
@@ -101,7 +104,9 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     .await;
                     let start = json!({ "agent": HAND, "title": "More", "task": "More", "pass_on": "none" });
                     let started = me.call("start_thread", start).await;
-                    me.ends(how);
+                    if with != "on" {
+                        me.ends(how);
+                    }
                     crate::lock(&me.log).heard.push(started.text);
                 });
                 std::future::pending::<()>().await;
@@ -1700,18 +1705,30 @@ async fn an_old_thread_gets_a_number() {
 #[tokio::test]
 async fn a_person_who_is_away_is_called() {
     let lead = Lead::new(obey).await;
-    let mut notices = lead.core().notices();
-    let mut next = async || {
-        let notice = tokio::time::timeout(HUNG, notices.recv()).await;
-        notice.expect("a notice").unwrap()
+    let mut news = lead.core().subscribe();
+    let mut next = async || loop {
+        let news = tokio::time::timeout(HUNG, news.recv()).await;
+        if let crate::BusMsg::Event(event) = news.expect("a notice").unwrap()
+            && let Event::NoticeShown { .. } | Event::NoticeGone { .. } = event.event
+        {
+            break event.event.clone();
+        }
     };
     let runs = lead.thread("do: run ls").await.id;
-    let Notice::Show { key, body, .. } = next().await else {
+    let shown = next().await;
+    let Event::NoticeShown {
+        thread_id,
+        key,
+        body,
+        ..
+    } = shown
+    else {
         panic!("nothing to clear yet")
     };
+    assert_eq!(thread_id.as_ref(), Some(&runs));
     assert!(body.contains("ls"), "{body}");
     assert!(lead.press(&runs, CardPress::AllowOnce).await);
-    let Notice::Clear { key: cleared, .. } = next().await else {
+    let Event::NoticeGone { key: cleared, .. } = next().await else {
         panic!("it is answered")
     };
     assert_eq!(cleared, key);
@@ -1726,7 +1743,7 @@ async fn a_person_who_is_away_is_called() {
     lead.asked(&last).await;
     let called = loop {
         match next().await {
-            Notice::Show { body, .. } if body.contains("Run") => break body,
+            Event::NoticeShown { body, .. } if body.contains("Run") => break body,
             _ => {}
         }
     };
@@ -1748,15 +1765,16 @@ async fn a_muted_project_calls_nobody() {
         panic!("{muted:?}")
     };
     assert!(project.is_muted);
-    let mut notices = lead.core().notices();
+    let mut notices = lead.core().subscribe();
     for command in ["do: run ls", "do: run pwd", "do: run date"] {
         let runs = lead.thread(command).await.id;
         lead.asked(&runs).await;
         assert!(lead.press(&runs, CardPress::Deny).await);
         let core = lead.core().clone();
         until("it went on", || is_free(&core, &runs)).await;
-        while let Ok(notice) = notices.try_recv() {
-            assert!(matches!(notice, Notice::Clear { .. }), "it called");
+        while let Ok(news) = notices.try_recv() {
+            let called = matches!(&news, crate::BusMsg::Event(event) if matches!(event.event, Event::NoticeShown { .. }));
+            assert!(!called, "it called");
         }
         if command != "do: run date" {
             if command == "do: run pwd" {
@@ -1767,7 +1785,7 @@ async fn a_muted_project_calls_nobody() {
                     .unwrap();
             }
             lead = lead.again().await;
-            notices = lead.core().notices();
+            notices = lead.core().subscribe();
         }
     }
     // (One that came late would come before this one's.)
@@ -1775,8 +1793,10 @@ async fn a_muted_project_calls_nobody() {
     lead.thread("do: run id").await;
     let called = tokio::time::timeout(HUNG, async {
         loop {
-            if let Notice::Show { body, .. } = notices.recv().await.unwrap() {
-                return body;
+            if let crate::BusMsg::Event(event) = notices.recv().await.unwrap()
+                && let Event::NoticeShown { body, .. } = &event.event
+            {
+                return body.clone();
             }
         }
     });
@@ -2017,6 +2037,27 @@ async fn a_turn_the_agent_begins_by_itself_does_not_bring_on_what_was_stopped() 
         until("it is done", || lead.is_free(&thread)).await;
         assert_eq!(lead.turns(&thread).len(), 5, "{task}, {words}");
     }
+}
+
+/// Nor does the engine's end in the middle of such a turn.
+#[tokio::test]
+async fn a_cut_off_turn_of_its_own_does_not_bring_on_what_was_stopped() {
+    let lead = Lead::with(rest, obey).await;
+    lead.log(|log| log.holds = true);
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("do: later on").await.id;
+    until("it works", || lead.log(|log| log.heard.len() > 1)).await;
+    let more = json!({ "thread": "t1", "text": "More." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    until("it waits", || lead.waiting(&thread).len() == 1).await;
+    lead.stops(&thread).await;
+    lead.log(|log| log.holds = false);
+    until("its own turn runs", || lead.turns(&thread).len() == 2).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 1);
+    assert_eq!(lead.turns(&thread).len(), 2);
 }
 
 /// Stopped while no turn ran, but it was about to go on.

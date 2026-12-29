@@ -9,20 +9,28 @@ mod agent_setup;
 mod agent_updates;
 mod agent_versions;
 mod allowed_commands;
+mod allowed_here;
 mod asks;
 mod automations;
 mod browser;
 mod browser_app;
+mod chat_media;
 mod cleanup;
 mod context;
+mod deleting;
 mod device_role;
 mod device_shelf;
 pub mod devices;
+mod earlier_chats;
+mod first_words;
+mod folder_finder;
 mod forks;
 mod handoff;
 mod item_pages;
 mod keys;
 mod limits;
+mod named_projects;
+mod named_pulls;
 mod opencode_accounts;
 mod pages;
 mod plan_use;
@@ -53,6 +61,7 @@ mod usage;
 mod voice;
 mod who_pays;
 mod workbench;
+mod workbenches;
 mod worktrees;
 
 pub use automations::{describe as describe_schedule, local_text, parse_local};
@@ -61,12 +70,12 @@ pub use agent_role::{AgentPass, MAX_UNREAD};
 use anyhow::Result;
 use loft_harness::{Harness, modes};
 use loft_protocol::{
-    Delta, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
+    Delta, Doomed, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
     Project, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
     ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::{Store, now_ms};
-pub use projects::{AppHere, ChatSeen, Notice};
+pub use projects::{AppHere, ChatSeen};
 pub use remote::RemotePolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -145,6 +154,9 @@ pub enum BusMsg {
         pages: Vec<loft_protocol::PageInfo>,
     },
 }
+
+/// The longest title of a chat, in characters.
+const NAME: usize = 200;
 
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
@@ -247,6 +259,8 @@ pub struct CoreOptions {
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
     /// Where chats (threads without a project) work.
     pub chats_dir: PathBuf,
+    /// Where projects without a folder work.
+    pub scratch_dir: PathBuf,
     /// Where new projects (made from a name) go.
     pub projects_dir: PathBuf,
     pub worktrees_dir: PathBuf,
@@ -256,10 +270,15 @@ pub struct CoreOptions {
     /// The person's home folder, where their agents read skills. `None`: Aere
     /// puts none there.
     pub skills_home: Option<PathBuf>,
+    /// The person's home folder, for what may be shown and allowed of the
+    /// files in it. `None`: there is none.
+    pub persons_home: Option<PathBuf>,
     /// What agents make for the person. `None`: nothing can be made.
     pub artifacts_file: Option<PathBuf>,
     /// How long a deleted one can be had back.
     pub artifact_undo: Duration,
+    /// The same for a chat, a thread or a project.
+    pub undo_wait: Duration,
     /// The home folder: its `config.toml` is re-read on
     /// `Request::ReloadConfig`, and agents are told to keep out of what is
     /// private in it. `None`: nothing is read or kept there (tests).
@@ -270,6 +289,9 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
+    /// The way to pictures on the web that agents name in their answers.
+    /// `None`: none is loaded.
+    pub pictures: Option<Arc<dyn PictureWeb>>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
@@ -303,6 +325,8 @@ pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
+use chat_media::Said;
+pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use pages::Installed;
 
 impl Default for CoreOptions {
@@ -318,15 +342,19 @@ impl Default for CoreOptions {
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
+            scratch_dir: std::env::temp_dir().join("agentloft-scratch"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
             notes_dir: None,
             skills_home: None,
+            persons_home: std::env::home_dir().filter(|home| home.is_absolute()),
             artifacts_file: None,
             artifact_undo: Duration::from_secs(30),
+            undo_wait: Duration::from_secs(8),
             paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
+            pictures: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             web: None,
@@ -364,6 +392,8 @@ pub struct Core {
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
     /// What agents made for the person.
+    /// What the person deleted and can still take back, or is going now.
+    deleting: deleting::Deleting,
     shelf: project_artifacts::Shelf,
     /// Held while what was said before is read for an agent.
     earlier: tokio::sync::Mutex<()>,
@@ -380,6 +410,8 @@ pub struct Core {
     worktree_lock: tokio::sync::Mutex<()>,
     /// Which threads' pull requests are followed, and when each is due.
     pull_requests: pull_requests::PullRequests,
+    named_pulls: named_pulls::NamedPulls,
+    media: chat_media::ChatMedia,
     /// Live config (starts as `opts.config`; replaced on reload).
     config: std::sync::RwLock<loft_config::Config>,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
@@ -416,6 +448,10 @@ pub struct Core {
     /// what agents may take from its files, kept
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
+    allowed_here: Mutex<allowed_here::AllowedHere>,
+    earlier_chats: Mutex<earlier_chats::EarlierChats>,
+    /// Held while a chat of an agent's becomes a thread.
+    opening_chats: Mutex<()>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
@@ -598,6 +634,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A turn of its runs.
+fn is_at_work(thread: &Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
+}
+
 impl Core {
     pub fn new(store: Store, harnesses: Vec<Arc<dyn Harness>>, opts: CoreOptions) -> Arc<Self> {
         let (bus, _) = broadcast::channel(4096);
@@ -636,6 +680,7 @@ impl Core {
             servers: Default::default(),
             shop: Default::default(),
             starting_threads: Mutex::default(),
+            deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
             setup,
@@ -654,6 +699,8 @@ impl Core {
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
+            named_pulls: Default::default(),
+            media: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
@@ -668,6 +715,9 @@ impl Core {
             plan_use: Default::default(),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
+            allowed_here: Default::default(),
+            earlier_chats: Default::default(),
+            opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
@@ -717,6 +767,22 @@ impl Core {
         self.commit_step(events, None)
     }
 
+    /// The person looked at these threads.
+    fn mark_seen(&self, threads: &[ThreadId]) -> CoreResult<Response> {
+        /// More than a window ever shows.
+        const MOST: usize = 1_000;
+        if threads.len() > MOST {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "too many threads"));
+        }
+        self.with_store(|store| {
+            // Sent before anybody else writes, so that all is told in order.
+            for envelope in store.mark_seen(threads)? {
+                let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
+            }
+            Ok(Response::Ok)
+        })
+    }
+
     pub(crate) fn publish_delta(&self, delta: Delta) {
         let _ = self.bus.send(BusMsg::Delta(delta));
     }
@@ -736,8 +802,9 @@ impl Core {
         Some(private.join("setup-approved.json"))
     }
 
-    /// Whether the user allowed exactly `cmd` as `project`'s worktree setup.
-    pub(crate) fn setup_approved(&self, project: &ProjectId, cmd: &str) -> bool {
+    /// Whether the user allowed exactly `cmd` as the worktree setup of what a
+    /// thread works on ([`Core::works_on`]).
+    pub(crate) fn setup_approved(&self, works_on: &str, cmd: &str) -> bool {
         let mut approved = lock(&self.setup_approved);
         if approved.is_empty()
             && let Some(file) = self.setup_approvals_file()
@@ -746,14 +813,14 @@ impl Core {
         {
             *approved = saved;
         }
-        approved.get(project.as_str()).is_some_and(|c| c == cmd)
+        approved.get(works_on).is_some_and(|c| c == cmd)
     }
 
-    /// Remember that the user allowed `cmd` as `project`'s setup (until the
+    /// Remember that the user allowed `cmd` as the setup there (until the
     /// project's config names another command).
-    pub(crate) fn approve_setup(&self, project: &ProjectId, cmd: &str) {
+    pub(crate) fn approve_setup(&self, works_on: &str, cmd: &str) {
         let mut approved = lock(&self.setup_approved);
-        approved.insert(project.as_str().to_owned(), cmd.to_owned());
+        approved.insert(works_on.to_owned(), cmd.to_owned());
         if let Some(file) = self.setup_approvals_file()
             && let Ok(json) = serde_json::to_vec_pretty(&*approved)
             && let Err(err) = loft_config::replace_private(&file, &json)
@@ -875,7 +942,7 @@ impl Core {
 
     /// The person wrote a message. `answers`: the question they had before
     /// them as they typed it.
-    async fn person_sends(
+    pub(crate) async fn person_sends(
         self: &Arc<Self>,
         id: &ThreadId,
         text: String,
@@ -926,8 +993,9 @@ impl Core {
         message: Outgoing,
         way: Way,
     ) -> CoreResult<Response> {
+        self.check_thread_goes_on(id)?;
         let _ = self.env_async().await;
-        self.ensure_workspace(id, &message.text).await?;
+        Box::pin(self.ensure_workspace(id, &message.text)).await?;
         self.thread_call(id, |reply| match way {
             Way::Send | Way::Scheduled => ThreadCmd::SendMessage {
                 message,
@@ -1772,6 +1840,7 @@ impl Core {
     /// Crash recovery (PLAN §5.6): turns left running become interrupted,
     /// open approvals expire, streaming items are closed, threads go idle.
     pub fn recover(&self) -> CoreResult<usize> {
+        self.take_up_deletions()?;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let (turns, requests, items, threads) = self.with_store(|s| {
             Ok((
@@ -1848,6 +1917,7 @@ impl Core {
         events.extend(resumed);
         self.commit(events)?;
         self.number_old_threads()?;
+        self.give_old_projects_folders()?;
         Ok(recovered_turns)
     }
 
@@ -1902,7 +1972,10 @@ impl Core {
                 replay: replay.into(),
             });
         }
-        if matches!(topic, Topic::Door | Topic::DoorPage | Topic::DoorAsks) {
+        if matches!(
+            topic,
+            Topic::Door | Topic::DoorPage | Topic::DoorAsks | Topic::Machines
+        ) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
                 "the door for other machines is the daemon's",
@@ -1962,6 +2035,7 @@ impl Core {
                 | Topic::Door
                 | Topic::DoorPage
                 | Topic::DoorAsks
+                | Topic::Machines
                 | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
@@ -2116,17 +2190,17 @@ impl Core {
     /// How an agent's browser commands run for `thread`.
     fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
-        // Its workspace: where it works (a worktree, say), and its
-        // project's folder. The folder all chats are in isn't one.
-        let project_root = thread
-            .and_then(|t| self.with_store(|s| s.project(&t.project_id)).ok().flatten())
-            .filter(|p| !self.is_chats(p))
-            .map(|p| p.root_path);
+        // Its workspace: where it works (a worktree, say), and the folders
+        // the person gave it or its project. The one all chats are in isn't
+        // one.
+        let given = thread.map_or_else(Vec::new, |t| {
+            let project = self.with_store(|s| s.project(&t.project_id)).ok().flatten();
+            self.given_to(t, project.as_ref())
+        });
         let file_roots = thread
-            .map(|t| t.cwd.clone())
+            .map(|t| std::path::PathBuf::from(&t.cwd))
             .into_iter()
-            .chain(project_root)
-            .map(std::path::PathBuf::from)
+            .chain(given)
             .filter(|p| p.is_absolute())
             .collect();
         let any_local_file = thread.is_some_and(|t| {
@@ -2309,6 +2383,7 @@ impl Core {
     /// answers all of them takes so much room on the stack (0.7 MB in a debug
     /// build) that it mustn't be there twice.
     pub async fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
+        self.check_goes_on(&req)?;
         match req {
             Request::SendMessage {
                 thread_id,
@@ -2325,8 +2400,35 @@ impl Core {
     async fn handle_other(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
         match req {
             Request::Ping => Ok(Response::Pong),
-            Request::AddProject { path, name } => self.add_project(path, name),
-            Request::CreateChat { harness } => self.create_chat(harness),
+            Request::AddProject { path, name } => {
+                self.make_room_at(&path).await;
+                self.add_project(path, name)
+            }
+            Request::EarlierChats { harness, after } => {
+                let page = self.earlier_chats(harness, after).await?;
+                Ok(Response::EarlierChats { page })
+            }
+            Request::OpenEarlierChat { harness, id } => self.open_earlier_chat(harness, id).await,
+            Request::RenameEarlierChat { harness, id, title } => {
+                self.rename_earlier_chat(harness, id, &title).await
+            }
+            Request::HideEarlierChat {
+                harness,
+                id,
+                hidden,
+            } => {
+                self.hide_earlier_chat(&harness, id, hidden)?;
+                Ok(Response::Ok)
+            }
+            // (Together, and boxed: each arm here takes room on the stack of
+            // whoever asks for anything.)
+            Request::NewProject { .. }
+            | Request::EditProject { .. }
+            | Request::ArchiveProject { .. }
+            | Request::LookAtFolder { .. }
+            | Request::FindFolders { .. }
+            | Request::CreateChat { .. }
+            | Request::SetChatFolder { .. } => Box::pin(self.handle_named(req)).await,
             Request::CreateProject {
                 parent,
                 name,
@@ -2340,10 +2442,10 @@ impl Core {
                 Ok(Response::Text { text: login })
             }
             Request::RenameProject { project_id, name } => {
-                let name = name.trim().to_owned();
-                if name.is_empty() {
+                if name.trim().is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty name"));
                 }
+                let name = loft_protocol::project_name(&name);
                 let mut project = self
                     .with_store(|s| s.project(&project_id))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
@@ -2368,7 +2470,9 @@ impl Core {
                 }
                 Ok(Response::Project { project })
             }
-            Request::RemoveProject { project_id } => self.remove_project(&project_id).await,
+            Request::RemoveProject { project_id } => {
+                self.delete_now(Doomed::Project { project_id }).await
+            }
             Request::GetSettings => self.get_settings(),
             Request::UsageReport {
                 utc_offset_min,
@@ -2420,12 +2524,17 @@ impl Core {
                             .map_err(internal)?;
                         Some(dest.to_string_lossy().into_owned())
                     }
-                    (icon, _) => icon,
+                    // By its real name, however it was written.
+                    (icon, _) => icon.map(|icon| {
+                        loft_config::canonicalize(&icon)
+                            .map_or(icon, |real| real.to_string_lossy().into_owned())
+                    }),
                 };
-                project.icon = icon;
+                let before = std::mem::replace(&mut project.icon, icon);
                 self.commit(vec![Event::ProjectUpdated {
                     project: project.clone(),
                 }])?;
+                self.drop_picture(before);
                 Ok(Response::Project { project })
             }
             Request::SetProjectDefaults {
@@ -2661,6 +2770,21 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
                     .await
             }
+            Request::SendQueueNow { thread_id, first } => {
+                let (stops, mut stopped) = oneshot::channel();
+                let sent = self
+                    .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow {
+                        first,
+                        stops,
+                        reply,
+                    })
+                    .await?;
+                // It was stopped for that, and its threads as with any stop.
+                if stopped.try_recv().is_ok() {
+                    self.stop_below(&thread_id).await?;
+                }
+                Ok(sent)
+            }
             Request::ResumeAtReset { thread_id, on } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::ResumeAtReset { on, reply })
                     .await
@@ -2744,7 +2868,8 @@ impl Core {
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
             | Request::DoorConnect { .. }
-            | Request::DoorConfirm { .. } => Err(ErrorBody::new(
+            | Request::DoorConfirm { .. }
+            | Request::Machine { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "the door for other machines is handled by the daemon",
             )),
@@ -2760,12 +2885,16 @@ impl Core {
                     .map_err(internal)??;
                 Ok(Response::File { file })
             }
-            Request::ProjectActions { project_id } => {
+            Request::ProjectActions {
+                project_id,
+                thread_id,
+            } => {
                 let core = self.clone();
-                let actions =
-                    tokio::task::spawn_blocking(move || core.project_actions(&project_id))
-                        .await
-                        .map_err(internal)??;
+                let actions = tokio::task::spawn_blocking(move || {
+                    core.project_actions(&project_id, thread_id.as_ref())
+                })
+                .await
+                .map_err(internal)??;
                 Ok(Response::Actions { actions })
             }
             Request::ReadPath {
@@ -2828,6 +2957,7 @@ impl Core {
                 rows,
                 key,
                 command,
+                folder,
             } => {
                 let command = command.filter(|c| !c.trim().is_empty());
                 if let Some(terminal) = key
@@ -2841,7 +2971,10 @@ impl Core {
                     }
                     return Ok(Response::Terminal { terminal });
                 }
-                let dir = self.root_dir(&root)?;
+                let dir = match folder {
+                    Some(name) => self.entry_dir(&root, &name)?,
+                    None => self.root_dir(&root)?,
+                };
                 let env = self.env_async().await;
                 let terminal = self.terminals.open(
                     &dir,
@@ -3138,9 +3271,18 @@ impl Core {
                 self.send_in(&thread_id, message, Way::Send).await
             }
             Request::DeleteThread { thread_id } => {
-                self.check_no_coordinator(&thread_id)?;
-                self.delete_thread(&thread_id).await
+                self.delete_now(Doomed::Thread { thread_id }).await
             }
+            Request::LookAtDelete { what } => {
+                let takes = self.look_at_delete(&what).await?;
+                Ok(Response::Takes { takes })
+            }
+            Request::Delete {
+                what,
+                told,
+                keep_copies,
+            } => self.delete(what, told, keep_copies).await,
+            Request::UndoDelete { id } => self.undo_delete(&id).await,
             Request::CleanUpWorktree { thread_id } => {
                 self.clean_up_worktree(&thread_id, true).await
             }
@@ -3163,13 +3305,9 @@ impl Core {
                     .await
             }
             Request::RenameThread { thread_id, title } => {
-                let title = title.trim().to_owned();
-                if title.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
-                }
-                self.thread_call(&thread_id, |reply| ThreadCmd::Rename { title, reply })
-                    .await
+                self.rename_thread(&thread_id, &title).await
             }
+            Request::MarkSeen { thread_ids } => self.mark_seen(&thread_ids),
             Request::UnarchiveThread { thread_id } => self.unarchive_thread(&thread_id).await,
             Request::ArchiveThread { thread_id, force } => {
                 self.check_no_coordinator(&thread_id)?;
@@ -3328,6 +3466,19 @@ impl Core {
                 self.git_file_action(&thread_id, &path, action).await?;
                 Ok(Response::Ok)
             }
+            Request::LookUpPulls { thread_id, pulls } => {
+                self.look_up_pulls(&thread_id, pulls, false).await
+            }
+            Request::FindMedia {
+                thread_id,
+                target,
+                pressed,
+                typed,
+            } => Ok(Response::Media {
+                found: self
+                    .find_media(&thread_id, &target, Said { pressed, typed })
+                    .await?,
+            }),
             Request::PullRequestDetails { thread_id } => Ok(Response::PullRequestDetails {
                 details: self.pull_request_details(&thread_id).await?,
             }),
@@ -3423,17 +3574,78 @@ impl Core {
             }
             Request::AllowCommands {
                 project_id,
+                thread_id,
                 commands,
             } => {
-                self.allow_commands(&project_id, commands)?;
+                self.allow_commands(&project_id, thread_id.as_ref(), commands)?;
+                Ok(Response::Ok)
+            }
+            Request::ListAllowed { project_id } => {
+                self.project(&project_id)?;
+                Ok(Response::Allowed {
+                    allowed: self.allowed_in(&project_id),
+                })
+            }
+            Request::TakeBackAllowed {
+                project_id,
+                allowed,
+            } => {
+                self.project(&project_id)?;
+                self.take_back_here(&project_id, &allowed)?;
+                Ok(Response::Ok)
+            }
+            Request::PutBackAllowed {
+                project_id,
+                allowed,
+                at,
+            } => {
+                self.allow_here(&project_id, allowed, Some(at))?;
                 Ok(Response::Ok)
             }
         }
     }
 
+    pub(crate) async fn rename_thread(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        title: &str,
+    ) -> CoreResult<Response> {
+        let title = agent_limits::one_line(title, NAME);
+        if title.is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
+        }
+        self.thread_call(id, |reply| ThreadCmd::Rename { title, reply })
+            .await
+    }
+
     fn add_project(&self, path: String, name: Option<String>) -> CoreResult<Response> {
-        let (project, _) = self.project_at(ProjectId::new(), path, name)?;
+        let (project, _) = self.project_at(ProjectId::new(), path, name, false)?;
         Ok(Response::Project { project })
+    }
+
+    /// The project for a repository that was made or cloned for it: each of
+    /// its threads gets a copy, unless the settings say otherwise.
+    fn add_repository(&self, dir: &std::path::Path, name: Option<String>) -> CoreResult<Response> {
+        let copies = self.config().worktrees.mode != "local";
+        let path = dir.to_string_lossy().into_owned();
+        let (project, _) = self.project_at(ProjectId::new(), path, name, copies)?;
+        Ok(Response::Project { project })
+    }
+
+    /// The project of this folder that was deleted a moment ago makes room for
+    /// a new one: it can't come back beside that.
+    pub(crate) async fn make_room_at(&self, path: &str) {
+        let Ok(path) = loft_config::canonicalize(expand_tilde(path)) else {
+            return;
+        };
+        let path = path.to_string_lossy();
+        let there = self.with_store(|s| {
+            let there = s.project_by_path_even_aside(&path)?;
+            Ok(there.filter(|it| s.project(&it.id).is_ok_and(|seen| seen.is_none())))
+        });
+        if let Ok(Some(project)) = there {
+            self.finish_deletions(&project.id, None).await;
+        }
     }
 
     /// The project with this folder, and whether it is a new one, which
@@ -3443,38 +3655,55 @@ impl Core {
         id: ProjectId,
         path: String,
         name: Option<String>,
+        own_copy: bool,
     ) -> CoreResult<(Project, bool)> {
-        let path = expand_tilde(&path);
-        let canonical = loft_config::canonicalize(&path).map_err(|e| {
-            ErrorBody::new(ErrorCode::BadRequest, format!("{}: {e}", path.display()))
-        })?;
-        if !canonical.is_dir() {
-            return Err(ErrorBody::new(
-                ErrorCode::BadRequest,
-                format!("{} is not a directory", canonical.display()),
-            ));
-        }
-        let root_path = canonical.to_string_lossy().into_owned();
-        if let Some(project) = self.with_store(|s| s.project_by_path(&root_path))? {
+        let chats = loft_config::canonicalize(&self.opts().chats_dir).ok();
+        let is_chats = chats.is_some_and(|chats| {
+            loft_config::canonicalize(expand_tilde(&path)).is_ok_and(|path| path == chats)
+        });
+        let root_path = match is_chats {
+            true => (loft_config::canonicalize(expand_tilde(&path)).map_err(internal)?)
+                .to_string_lossy()
+                .into_owned(),
+            false => self.picked(&path)?,
+        };
+        // One that is put away stays so: the folder gets a new one.
+        let there = self.with_store(|s| s.projects())?;
+        let mut there = there
+            .into_iter()
+            .filter(|p| p.root_path == root_path && !p.is_archived);
+        if let Some(project) = there.next() {
             return Ok((project, false));
         }
+        let is_git = !is_chats && named_projects::is_git(&root_path);
+        let folder = loft_protocol::WorkFolder {
+            path: root_path.clone(),
+            own_copy: is_git && (own_copy || self.config().worktrees.mode == "worktree"),
+            is_git,
+        };
         let project = Project {
-            id,
-            name: name.unwrap_or_else(|| {
-                canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| root_path.clone())
-            }),
+            name: name.map_or_else(
+                || named_projects::named_after(&root_path),
+                |name| loft_protocol::project_name(&name),
+            ),
             root_path,
             created_at_ms: now_ms(),
+            folders: if is_chats { Vec::new() } else { vec![folder] },
+            stamp: named_projects::some_star(&id),
+            is_archived: false,
             defaults: Default::default(),
             icon: None,
             is_muted: false,
+            id,
         };
-        self.commit(vec![Event::ProjectAdded {
+        let added = self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
-        }])?;
+        }]);
+        if let Err(err) = added {
+            // Asked for twice at once: the other one was first.
+            let there = self.with_store(|s| s.project_by_path(&project.root_path))?;
+            return there.map(|project| (project, false)).ok_or(err);
+        }
         Ok((project, true))
     }
 
@@ -3482,13 +3711,18 @@ impl Core {
     /// and works in an empty folder of its own.
     /// Delete every thread of the project (stopping them, removing their
     /// worktrees and checkpoints), then its entry. Files stay on disk.
-    async fn remove_project(self: &Arc<Self>, id: &ProjectId) -> CoreResult<Response> {
+    /// `copies`: what becomes of the worktrees.
+    pub(crate) async fn remove_project_with(
+        self: &Arc<Self>,
+        id: &ProjectId,
+        copies: &mut deleting::Copies,
+    ) -> CoreResult<()> {
         let project = self
-            .with_store(|s| s.project(id))?
+            .with_store(|s| s.project_even_aside(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         // Its automations first: they would start threads in it.
         let gone: Vec<Event> = self
-            .with_store(|s| s.automations())?
+            .with_store(|s| s.automations_and_aside())?
             .into_iter()
             .filter(|a| &a.spec.project_id == id)
             .map(|a| Event::AutomationDeleted {
@@ -3496,11 +3730,12 @@ impl Core {
             })
             .collect();
         self.commit(gone)?;
-        let threads = self.with_store(|s| s.threads())?;
-        for t in threads.iter().filter(|t| &t.project_id == id) {
-            self.delete_thread(&t.id).await?;
+        let threads = self.with_store(|s| s.threads_of_and_aside(id))?;
+        for t in threads {
+            self.delete_thread_with(&t.id, copies).await?;
         }
         self.forget_notes(&project).await?;
+        self.forget_allowed_here(id)?;
         // (Its chats are gone already: this is no reason to keep it.)
         if let Err(err) = self.forget_artifacts(&project, false).await {
             tracing::warn!(project = %id, err = %err.message, "its artifacts stay");
@@ -3511,6 +3746,8 @@ impl Core {
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        self.drop_picture(project.icon.clone());
+        self.remove_made_folder(&project);
         // Somebody may have saved one in between. Who does from here on sees
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {
@@ -3526,7 +3763,8 @@ impl Core {
         if let Some(profile) = self.browser_profile(id) {
             self.pages.remove_profile(&profile).await;
         }
-        Ok(Response::Ok)
+        self.forget_allowed(id);
+        Ok(())
     }
 
     async fn create_project(
@@ -3560,7 +3798,7 @@ impl Core {
             loft_git::first_commit(&at, &title, &env)
         })
         .await?;
-        let added = self.add_project(dir.to_string_lossy().into_owned(), Some(name))?;
+        let added = self.add_repository(&dir, Some(name))?;
         if github {
             let repo = dir
                 .file_name()
@@ -3610,7 +3848,7 @@ impl Core {
         let dest = expand_tilde(&parent).join(source.name());
         let (at, env) = (dest.clone(), self.env_async().await);
         worktrees::blocking(move || loft_git::clone_repo(&source, &at, &env)).await?;
-        self.add_project(dest.to_string_lossy().into_owned(), None)
+        self.add_repository(&dest, None)
     }
 
     /// The built-in "Chats" project (created on first use).
@@ -3623,20 +3861,30 @@ impl Core {
         }
     }
 
-    fn create_chat(&self, harness: HarnessId) -> CoreResult<Response> {
+    pub(crate) fn create_chat(
+        &self,
+        harness: HarnessId,
+        folder: Option<&str>,
+        own_copy: bool,
+    ) -> CoreResult<Response> {
         let project = self.chats_project()?;
         let harness = self.projects_harness(&project, harness);
-        self.new_chat(ThreadId::new(), project, harness)
+        self.new_chat(ThreadId::new(), project, harness, folder, own_copy)
             .map(|thread| Response::Thread { thread })
     }
 
-    fn new_chat(&self, id: ThreadId, project: Project, harness: HarnessId) -> CoreResult<Thread> {
-        let mut thread = self.create_in(id, &project, harness, None)?;
-        let own = std::path::Path::new(&project.root_path).join(thread.id.as_str());
-        std::fs::create_dir_all(&own).map_err(internal)?;
-        thread.cwd = own.to_string_lossy().into_owned();
-        thread.workspace = loft_protocol::ThreadWorkspace::Local;
-        self.commit(vec![Event::ThreadUpdated {
+    /// A chat, in `folder` or in one of its own.
+    pub(crate) fn new_chat(
+        &self,
+        id: ThreadId,
+        project: Project,
+        harness: HarnessId,
+        folder: Option<&str>,
+        own_copy: bool,
+    ) -> CoreResult<Thread> {
+        let place = self.place_of_chat(&id, folder, own_copy)?;
+        let thread = self.new_thread_at(place, id, &project, harness, None)?;
+        self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
         Ok(thread)
@@ -3731,6 +3979,20 @@ impl Core {
         harness: HarnessId,
         title: Option<String>,
     ) -> CoreResult<Thread> {
+        // (Before a folder is made for it.)
+        self.check_not_archived(project)?;
+        let place = self.place_in(project, &id, None)?;
+        self.new_thread_at(place, id, project, harness, title)
+    }
+
+    pub(crate) fn new_thread_at(
+        &self,
+        place: named_projects::Place,
+        id: ThreadId,
+        project: &Project,
+        harness: HarnessId,
+        title: Option<String>,
+    ) -> CoreResult<Thread> {
         let d = &project.defaults;
         if self.harness(&harness).is_none() {
             return Err(ErrorBody::new(
@@ -3738,16 +4000,9 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             ));
         }
+        self.check_not_archived(project)?;
         let now = now_ms();
-        let workspace = match d.worktree {
-            Some(true)
-                if loft_git::repo_root(std::path::Path::new(&project.root_path)).is_some() =>
-            {
-                loft_protocol::ThreadWorkspace::NewWorktree { base: None }
-            }
-            Some(_) => loft_protocol::ThreadWorkspace::Local,
-            None => self.default_workspace(&project.root_path),
-        };
+        self.say_at_start(&id, place.notice);
         let (model, permission_mode, effort) = thread_defaults(&self.config(), &harness);
         // An effort set for the project's agent. (Its model comes with the
         // thread's part in the project: `seat_new`.)
@@ -3760,7 +4015,8 @@ impl Core {
             project_id: project.id.clone(),
             title: title.unwrap_or_else(|| "New thread".into()),
             harness,
-            cwd: project.root_path.clone(),
+            cwd: place.cwd,
+            folder: place.folder,
             model,
             permission_mode,
             mode_id: None,
@@ -3771,7 +4027,7 @@ impl Core {
             status: ThreadStatus::Idle,
             created_at_ms: now,
             updated_at_ms: now,
-            workspace,
+            workspace: place.workspace,
             parent: None,
             slash_commands: Vec::new(),
             command_info: Vec::new(),
@@ -3785,6 +4041,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -3802,8 +4060,21 @@ impl Core {
     /// Not the ones it started as threads of their own (`detached`).
     pub(crate) async fn interrupt(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<Response> {
         let own = self
-            .thread_call(thread_id, |reply| ThreadCmd::Interrupt { reply })
+            .thread_call(thread_id, |reply| ThreadCmd::Interrupt {
+                by_person: true,
+                reply,
+            })
             .await;
+        // Nothing of its own to stop, but something it started was.
+        if self.stop_below(thread_id).await? {
+            Ok(Response::Ok)
+        } else {
+            own
+        }
+    }
+
+    /// Stop the turns of the threads its agent started, and theirs. Whether any ran.
+    async fn stop_below(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<bool> {
         let threads = self.with_store(|s| s.threads())?;
         let mut stopped = false;
         let mut parents = vec![thread_id.clone()];
@@ -3816,21 +4087,18 @@ impl Core {
                 })
             }) {
                 parents.push(child.id.clone());
-                if matches!(
-                    child.status,
-                    ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) || child.starts_again
-                    || self.plan_use.is_changing(&child.id)
-                {
+                if is_at_work(child) || child.starts_again || self.plan_use.is_changing(&child.id) {
                     stopped |= self
-                        .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
+                        .thread_call(&child.id, |reply| ThreadCmd::Interrupt {
+                            by_person: false,
+                            reply,
+                        })
                         .await
                         .is_ok();
                 }
             }
         }
-        // Nothing of its own to stop, but something it started was.
-        if stopped { Ok(Response::Ok) } else { own }
+        Ok(stopped)
     }
 
     async fn thread_call(
@@ -3871,6 +4139,7 @@ impl Core {
 
     /// Stop all harness sessions and terminals (daemon shutdown).
     pub async fn shutdown(&self) {
+        self.hand_on_deletions();
         self.terminals.shutdown();
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
@@ -4663,6 +4932,10 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod named_places_tests;
+#[cfg(test)]
+mod named_projects_tests;
 #[cfg(test)]
 mod project_tests;
 #[cfg(test)]

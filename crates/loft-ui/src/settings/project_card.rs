@@ -6,6 +6,7 @@
 
 use crate::ink;
 use crate::press::ClaimsPress as _;
+use crate::project::allowed::AllowedView;
 use crate::project::given::{GivenView, Part};
 use crate::project::market;
 use crate::settings::project_memory::MemoryPage;
@@ -16,7 +17,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, NoAction,
@@ -24,7 +25,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
-use loft_protocol::{Project, ProjectDefaults, ProjectId, Request, Response};
+use loft_protocol::{Doomed, Project, ProjectDefaults, ProjectId, Request, Response};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -213,11 +214,9 @@ pub(crate) struct ProjectCard {
     /// The name that the engine was given and has said nothing about yet.
     sent: Option<String>,
     given: Entity<GivenView>,
+    /// What its threads may do without asking.
+    allowed: Entity<AllowedView>,
     memory: Entity<MemoryPage>,
-    /// "Delete project" was pressed, and waits for a yes.
-    asks_delete: Option<Instant>,
-    /// They said yes. Its agents are stopped first.
-    is_deleting: bool,
     /// The project went, and the card goes with it.
     is_over: bool,
     /// How often a page was picked: each comes in once.
@@ -241,6 +240,7 @@ impl ProjectCard {
             name
         });
         let given = cx.new(|cx| GivenView::new(store.clone(), project.clone(), window, cx));
+        let allowed = cx.new(|cx| AllowedView::new(store.clone(), project.clone(), cx));
         let scroll = ScrollHandle::new();
         let memory =
             cx.new(|cx| MemoryPage::new(store.clone(), project.clone(), scroll.clone(), cx));
@@ -291,9 +291,8 @@ impl ProjectCard {
             named,
             sent: None,
             given,
+            allowed,
             memory,
-            asks_delete: None,
-            is_deleting: false,
             is_over: false,
             turned: 0,
             _subs: subs,
@@ -309,7 +308,6 @@ impl ProjectCard {
     fn turn(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.turned += 1;
-        self.asks_delete = None;
         self.memory.update(cx, |memory, _| memory.asks_nothing());
         self.scroll.set_offset(point(px(0.), px(0.)));
         if let Some(part) = page.part() {
@@ -735,60 +733,21 @@ impl ProjectCard {
                     .update(cx, |store, cx| store.mute_project(id, is_muted, cx));
             }));
         let hears = div().debug_selector(|| "notifications".into()).child(hears);
-        let delete = if let Some(since) = self.asks_delete {
-            let threads = self.threads(cx);
-            let its = match threads {
-                0 => String::new(),
-                1 => ", its thread with its worktree and checkpoints".into(),
-                n => format!(", its {n} threads with their worktrees and checkpoints"),
-            };
-            let words = format!(
-                "Delete “{}”{its} and what it remembers? The files in its folder stay.",
-                project.name
-            );
-            question(
-                words,
-                since,
-                "Delete",
-                cx.listener(|this, _, _, cx| {
-                    this.asks_delete = None;
-                    cx.notify();
-                }),
-                cx.listener(move |this, _, _, cx| {
-                    (this.asks_delete, this.is_deleting) = (None, true);
-                    cx.notify();
-                    this.store.update(cx, |store, cx| store.forget_pin(&id, cx));
+        // It asks only where something would be lost, and the line with Undo is in the workspace: this goes first.
+        let delete = button("delete-project", "Delete…")
+            .text_color(p.danger)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.stays(window, cx) {
+                    window.close_dialog(cx);
                     let project_id = id.clone();
-                    let request = Request::RemoveProject { project_id };
                     let store = this.store.clone();
-                    request_in(&store, request, cx, |this, answer, cx| {
-                        if let Err(err) = answer {
-                            this.is_deleting = false;
-                            cx.notify();
-                            this.store
-                                .update(cx, |store, cx| store.fail(err.message, cx));
-                        }
+                    cx.defer(move |cx| {
+                        let what = vec![Doomed::Project { project_id }];
+                        crate::windows::delete_in_front(&store, what, cx);
                     });
-                }),
-                p,
-            )
-        } else {
-            let label = if self.is_deleting {
-                "Deleting…"
-            } else {
-                "Delete…"
-            };
-            let delete = button("delete-project", label)
-                .text_color(p.danger)
-                .disabled(self.is_deleting)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.asks_delete = Some(cx.background_executor().now());
-                    // (The question is higher than its row, and the last on the page.)
-                    this.scroll.scroll_to_bottom();
-                    cx.notify();
-                }));
-            row("Delete project", "", delete.into_any_element(), p)
-        };
+                }
+            }));
+        let delete = row("Delete project", "", delete.into_any_element(), p);
         vec![
             block("", vec![self.name_block(project, p, cx)], p),
             self.given.clone().into_any_element(),
@@ -850,57 +809,31 @@ impl ProjectCard {
     }
 
     fn icon(&self, project: &Project, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let icon = crate::project_icon::badge(project, 50., p);
-        // Its picture is one of the files on this computer.
-        if self.store.read(cx).is_elsewhere() {
-            return icon;
-        }
-        let (view, has_own) = (cx.weak_entity(), project.icon.is_some());
-        Button::new("project-icon")
+        let (view, id) = (cx.weak_entity(), project.id.clone());
+        let pick: crate::project::icon_picker::Pick = std::rc::Rc::new(move |icon, _, cx| {
+            let id = id.clone();
+            _ = view.update(cx, |this, cx| {
+                (this.store).update(cx, |store, cx| store.change_project_icon(id, icon, cx));
+            });
+        });
+        let (stamp, has_picture) = (project.stamp, project.icon.is_some());
+        let icon = Button::new("project-icon")
             .debug_selector(|| "project icon".into())
             .cursor_pointer()
             .ghost()
             .size(px(50.))
             .p_0()
             .tooltip("Icon")
-            .child(icon)
-            .dropdown_menu(move |menu, _, _| {
-                let (picks, resets) = (view.clone(), view.clone());
-                menu.item(
-                    PopupMenuItem::new("Choose Picture…").on_click(move |_, _, cx| {
-                        _ = picks.update(cx, |this, cx| this.pick_icon(cx));
-                    }),
-                )
-                .item(PopupMenuItem::new("Automatic").checked(!has_own).on_click(
-                    move |_, _, cx| {
-                        _ = resets.update(cx, |this, cx| this.set_icon(None, cx));
-                    },
-                ))
+            .child(crate::project_icon::badge(project, 50., p));
+        gpui_kit::component::popover::Popover::new("project-icon-popover")
+            .anchor(gpui_kit::Anchor::TopLeft)
+            .p_0()
+            .trigger(icon)
+            .content(move |_, _, cx| {
+                let p = Palette::of(cx);
+                crate::project::icon_picker::picker(stamp, has_picture, pick.clone(), &p)
             })
             .into_any_element()
-    }
-
-    fn pick_icon(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Use as Icon".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                _ = this.update(cx, |this, cx| this.set_icon(Some(path), cx));
-            }
-        })
-        .detach();
-    }
-
-    fn set_icon(&mut self, path: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let project = self.project.clone();
-        self.store
-            .update(cx, |store, cx| store.set_project_icon(project, path, cx));
     }
 
     fn folders(
@@ -964,11 +897,7 @@ impl Render for ProjectCard {
             Page::Memory => vec![self.memory.clone().into_any_element()],
             Page::Tools => vec![self.given.clone().into_any_element()],
             Page::Folders => self.folders(&project, &p, cx),
-            Page::Allowed => vec![block(
-                "",
-                vec![nothing("Threads ask before they act.", &p)],
-                &p,
-            )],
+            Page::Allowed => vec![block("", vec![self.allowed.clone().into_any_element()], &p)],
         };
         // A note that is open scrolls by itself.
         let is_note = self.page == Page::Memory && self.memory.read(cx).is_open(cx);

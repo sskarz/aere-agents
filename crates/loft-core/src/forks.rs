@@ -93,6 +93,7 @@ impl Core {
         let (parent, threads) = self.with_store(|s| Ok((s.thread(&spec.from)?, s.threads()?)))?;
         let parent =
             parent.ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
+        self.check_not_archived(&self.project(&parent.project_id)?)?;
         // Agents spawning agents spawning agents… stops somewhere.
         let mut depth = 0;
         let mut at = parent.parent.clone();
@@ -152,25 +153,25 @@ impl Core {
         // A chat: a folder and a thread of its own.
         let elsewhere = if spec.chat {
             let chats = self.chats_project()?;
-            let own = Path::new(&chats.root_path).join(id.as_str());
-            std::fs::create_dir_all(&own).map_err(crate::internal)?;
-            Some((
-                chats,
-                own.to_string_lossy().into_owned(),
-                ThreadWorkspace::Local,
-            ))
+            Some((chats, self.place_of_chat(&id, None, false)?))
         } else {
             None
         };
         let detached = spec.top_level || elsewhere.is_some();
-        let (project_id, cwd, workspace) = match elsewhere {
-            Some((project, cwd, workspace)) => (project.id, cwd, workspace),
+        let (project_id, folder, cwd, workspace) = match elsewhere {
+            Some((project, place)) => (project.id, place.folder, place.cwd, place.workspace),
             None if spec.worktree => {
                 let (cwd, workspace) = self.fork_workspace(&parent, &id, None).await?;
-                (parent.project_id.clone(), cwd, workspace)
+                (
+                    parent.project_id.clone(),
+                    parent.folder.clone(),
+                    cwd,
+                    workspace,
+                )
             }
             None => (
                 parent.project_id.clone(),
+                parent.folder.clone(),
                 parent.cwd.clone(),
                 parent.workspace.clone(),
             ),
@@ -194,6 +195,7 @@ impl Core {
             title,
             harness,
             cwd,
+            folder,
             model,
             permission_mode,
             mode_id,
@@ -225,6 +227,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -238,12 +242,9 @@ impl Core {
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
-        Box::pin(self.handle(loft_protocol::Request::SendMessage {
-            thread_id: id.clone(),
-            text: prompt,
-            attachments: Vec::new(),
-        }))
-        .await?;
+        // (Not through `handle`, which may be what called this: it is so large
+        // that two of them don't fit on a test's stack.)
+        Box::pin(self.person_sends(&id, prompt, Vec::new(), crate::Way::Send, None)).await?;
         let thread = self.with_store(|s| s.thread(&id))?.unwrap_or(thread);
         Ok(Response::Thread { thread })
     }
@@ -258,6 +259,7 @@ impl Core {
         let parent = self
             .with_store(|s| s.thread(parent_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
+        self.check_not_archived(&self.project(&parent.project_id)?)?;
         let harness = harness.unwrap_or_else(|| parent.harness.clone());
         let Some(h) = self.harness(&harness) else {
             return Err(ErrorBody::new(
@@ -379,6 +381,7 @@ impl Core {
             title: parent.title.clone(),
             harness,
             cwd,
+            folder: parent.folder.clone(),
             model: same.then(|| parent.model.clone()).flatten(),
             permission_mode,
             mode_id: same.then(|| parent.mode_id.clone()).flatten(),
@@ -423,6 +426,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -471,7 +476,13 @@ impl Core {
         let project = self
             .with_store(|s| s.project(&parent.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-        let repo = PathBuf::from(&project.root_path);
+        if let Some(made) = Box::pin(self.fork_bench(parent, child)).await? {
+            return Ok(made);
+        }
+        let Some(repo) = self.repo_of(parent, &project) else {
+            return Ok((parent.cwd.clone(), parent.workspace.clone()));
+        };
+        self.check_place(parent)?;
         // A parent whose worktree was cleaned up: its work is in its base,
         // so the fork starts there (or at the turn it forks from).
         let released = matches!(parent.workspace, ThreadWorkspace::Released { .. });
@@ -492,13 +503,11 @@ impl Core {
             _ => slug_or(&parent.title, "thread"),
         };
         let prefix = self.config().worktrees.branch_prefix.clone();
-        let dir = self
-            .opts()
-            .worktrees_dir
-            .join(slug_or(&project.name, "project"));
+        let dir = self.copies_dir(parent, &project);
         let ref_name = format!("{}/{}/fork", loft_git::REF_PREFIX, child);
         let project_cfg = loft_config::ProjectConfig::load(&repo);
         let setup = project_cfg.worktree.setup.clone();
+        let private = self.private_dir();
         let workspace = blocking(move || {
             let base = base
                 .or_else(|| wt::current_branch(&repo))
@@ -521,7 +530,7 @@ impl Core {
                 n += 1;
             }
             wt::add(&repo, &path, &branch, &commit)?;
-            wt::copy_untracked(&repo, &path, &project_cfg.worktree.copy);
+            wt::copy_untracked(&repo, &path, &project_cfg.worktree.copy, private.as_deref());
             Ok(ThreadWorkspace::Worktree {
                 path: path.to_string_lossy().into_owned(),
                 branch,

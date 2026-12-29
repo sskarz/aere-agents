@@ -5,6 +5,10 @@
 //! long as the window lives. The pieces here are small drawings that are made once and then only placed: turned over for the other corners, and
 //! stretched along their length, where stretching doesn't show. However large a box is, it takes the same few pieces.
 
+mod stamps;
+
+pub use stamps::{SHAPES, picked_loop, stamp_card, stamp_cover, stamp_lines, stamp_place};
+
 /// The family of [`TITLE_FONT_FILE`], for titles only (bold italic is all there is of it).
 pub const TITLE_FONT: &str = "Newsreader";
 /// Newsreader Bold Italic at 24 points, made from the variable font (`fonts/Newsreader-OFL.txt`, OFL 1.1).
@@ -208,6 +212,60 @@ pieces! {
     /// The mark in the red stamp.
     pub BANG: 17.0 x 17.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17"><path d="M8.5 4.6V9M8.5 12.2v.1" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The check in a round mark.
+    pub CHECK: 18.0 x 18.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><path d="M5.5 9.2L7.9 11.8L12.5 6.4" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A round mark's own line: done, and yours to look at.
+    pub RING: 18.0 x 18.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><circle cx="9" cy="9" r="7.2" fill="none" stroke="#000" stroke-width="1.8"/></svg>"##;
+    /// The same, dotted: nothing goes on there.
+    pub DOTS: 18.0 x 18.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"><circle cx="9" cy="9" r="7" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="1.6 3"/></svg>"##;
+    /// Where a branch leaves the line down from a row's mark.
+    pub TURN: 8.0 x 8.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><path d="M0.7 0Q0.7 7.3 8 7.3" fill="none" stroke="#000" stroke-width="1.4" stroke-linejoin="round"/></svg>"##;
+    /// Wet ink, big and still: nobody is at work yet.
+    pub TRAIL: 60.0 x 28.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="28"><path d="M2.00 10.45L4.33 13.22L6.67 16.06L9.00 18.71L11.33 20.89L13.67 22.40L16.00 23.09L18.33 22.88L20.67 21.81L23.00 19.97L25.33 17.55L27.67 14.78L30.00 11.94L32.33 9.29L34.67 7.11L37.00 5.60L39.33 4.91L41.67 5.12L44.00 6.19L46.33 8.03L48.67 10.45L51.00 13.22L53.33 16.06L55.67 18.71L58.00 20.89" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Three lines, each shorter than the one above: a list that is narrowed.
+    pub FEWER: 18.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="14"><path d="M2 2.5L16 2.8M4.5 7L13.5 7.3M7 11.5L11 11.8" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A branch, and what comes of it.
+    pub BRANCH: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M2.7 4.4V9.6M11.3 5.4Q11.3 9 2.7 9" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round"/><circle cx="2.7" cy="2.7" r="1.7" fill="none" stroke="#000" stroke-width="1.3"/><circle cx="2.7" cy="11.3" r="1.7" fill="none" stroke="#000" stroke-width="1.3"/><circle cx="11.3" cy="3.7" r="1.7" fill="none" stroke="#000" stroke-width="1.3"/></svg>"##;
+    /// A pull request comes down into another line.
+    pub PULL: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M2.7 4.4V9.6M11.3 9.6V3H7" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="2.7" cy="2.7" r="1.7" fill="none" stroke="#000" stroke-width="1.3"/><circle cx="2.7" cy="11.3" r="1.7" fill="none" stroke="#000" stroke-width="1.3"/><circle cx="11.3" cy="11.3" r="1.7" fill="none" stroke="#000" stroke-width="1.3"/></svg>"##;
+    /// After words that fold what is under them.
+    pub UNFOLDED: 12.0 x 12.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M2 4.2L6 8.2L10 4.2" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The same, with it folded.
+    pub FOLDED: 12.0 x 12.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M4 2L8 6L4 10" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// It goes.
+    pub BIN: 12.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="14"><path d="M1.1 3.4Q6 2.9 10.9 3.3M4.1 3Q4 1.2 6 1.2T7.9 3M2.2 3.5Q2.5 8 2.9 11.6Q3.1 12.9 4.4 12.9Q6 13.1 7.7 12.9Q9 12.8 9.1 11.5Q9.6 8 9.8 3.5M4.8 5.8L5 10.4M7.2 5.8L7 10.4" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// It stays.
+    pub KEPT: 12.0 x 12.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M1.6 6.6Q3.2 7.8 4.4 9.9Q6.6 5.2 10.5 2.2" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Look here first: a triangle with its mark.
+    pub CAREFUL: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M7 2.4Q8 .9 9 2.4L14.7 12.6Q15.4 14.1 13.8 14.2Q8 14.5 2.2 14.2Q.6 14.1 1.3 12.6ZM8 6L8 9.4M8 11.7v.1" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Make a new one.
+    pub PLUS: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M8.2 2.1Q7.8 5 8 8T7.9 13.9M2.1 7.8Q5 8.2 8 8T13.9 8.1" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// More is below.
+    pub CHEVRON_DOWN: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 5.1Q5.1 6.9 7 9Q8.8 7.1 11 4.9" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// All of it is there.
+    pub CHEVRON_UP: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 9.1Q5.1 6.9 7 5Q8.8 7.1 11 8.9" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Folded away.
+    pub CHEVRON_RIGHT: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M5.1 3Q6.9 5.1 9 7Q7.1 8.8 4.9 11" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A box with its lid: put away.
+    pub BOX: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M4 2.1Q8 1.9 12.1 2Q14.9 2.2 14.9 5Q15.1 8 15 11Q14.8 13.9 12 14Q8 14.2 3.9 14Q1.1 13.8 1 11Q.9 8 1 4.9Q1.2 2.2 4 2.1ZM1.2 6.1Q8 5.8 14.8 6" fill="none" stroke="#000" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 }
 
 #[cfg(test)]

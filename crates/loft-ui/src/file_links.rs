@@ -97,7 +97,7 @@ pub(crate) fn link_path_target(target: &str, cwd: &str) -> Option<String> {
     file_link(path, cwd, |_| true).map(|l| l.open)
 }
 
-fn percent_decode_path(value: &str) -> Option<String> {
+pub(crate) fn percent_decode_path(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

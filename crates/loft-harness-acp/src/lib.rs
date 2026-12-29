@@ -9,6 +9,7 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod earlier;
 mod given;
 mod pay;
 mod project_files;
@@ -382,19 +383,35 @@ impl<'a> AcpProbe<'a> {
         id: u64,
         method: &str,
         params: serde_json::Value,
+        on_other: impl FnMut(&serde_json::Value),
+    ) -> Result<serde_json::Value> {
+        self.call_for(Duration::from_secs(20), id, method, params, on_other)
+    }
+
+    /// [`Self::call`], answered within `limit`.
+    fn call_for(
+        &mut self,
+        limit: Duration,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
         mut on_other: impl FnMut(&serde_json::Value),
     ) -> Result<serde_json::Value> {
         use std::io::Write as _;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + limit;
         let msg =
             serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let stdin = self.stdin.as_mut().context("ACP agent stdin closed")?;
         writeln!(stdin, "{msg}")?;
         stdin.flush()?;
         loop {
-            let v = self
-                .next(deadline)
-                .with_context(|| format!("the agent didn't answer `{method}`"))?;
+            let Some(v) = self.next(deadline) else {
+                use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+                let is_late = std::time::Instant::now() >= deadline;
+                let why = if is_late { Timeout } else { Disconnected };
+                let why = anyhow::Error::new(why);
+                return Err(why.context(format!("the agent didn't answer `{method}`")));
+            };
             if v.get("id") == Some(&serde_json::json!(id)) && v.get("method").is_none() {
                 if let Some(err) = v.get("error") {
                     if err.get("code").and_then(serde_json::Value::as_i64) == Some(-32000)
@@ -772,6 +789,39 @@ impl Harness for AcpHarness {
         probe.call(0, "initialize", hello, |_| {}).map(|_| ())
     }
 
+    fn keeps_chats(&self) -> bool {
+        // It says so when it starts.
+        false
+    }
+
+    fn delete_chats(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        ids: &[String],
+    ) -> Result<Option<Vec<Result<()>>>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => self.which(env)?,
+        };
+        let args = self.agent_args(&binary, env);
+        let cwd = loft_config::ask_dir()?;
+        let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, self.auth_hint)?;
+        let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+        // Not only named: `false` and `null` are a no.
+        let can = init.pointer("/agentCapabilities/sessionCapabilities/delete");
+        if !can.is_some_and(serde_json::Value::is_object) {
+            return Ok(None);
+        }
+        let mut done = Vec::new();
+        for (n, id) in (1..).zip(ids) {
+            let session = serde_json::json!({ "sessionId": id });
+            let deleted = probe.call(n, "session/delete", session, |_| {});
+            done.push(deleted.map(|_| ()));
+        }
+        Ok(Some(done))
+    }
+
     fn list_commands(
         &self,
         env: &HashMap<String, String>,
@@ -836,6 +886,30 @@ impl Harness for AcpHarness {
 
     fn leaves_out(&self, brought: &[Brought]) -> bool {
         project_files::leaves_out(&self.id, brought)
+    }
+
+    fn earlier_chats(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(self, env, binary, after)
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        id: &str,
+        cwd: &Path,
+        files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(self, env, binary, id, cwd, files)
+    }
+
+    fn reads_earlier_chats_in_their_folder(&self) -> bool {
+        self.id != HarnessId::OPENCODE
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -1738,6 +1812,49 @@ read l
         assert!(after.contains(r#""method":"session/delete""#), "{after}");
         assert!(after.contains(r#""sessionId":"s1""#), "{after}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_its_own_copies_if_it_says_that_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let ids = ["one", "two"].map(str::to_owned);
+        let ask = |name: &str, says: &str| {
+            let (fake, log) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}.log")),
+            );
+            let script = format!(
+                r#"#!/bin/sh
+read -r l; echo '{{"jsonrpc":"2.0","id":0,"result":{{"agentCapabilities":{{"sessionCapabilities":{says}}}}}}}'
+: > '{log}'
+read -r l || exit; echo "$l" >> '{log}'; echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+read -r l || exit; echo "$l" >> '{log}'; echo '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32603,"message":"busy"}}}}'
+read -r l
+"#,
+                log = log.display()
+            );
+            loft_config::write_program(&fake, script).unwrap();
+            let harness = AcpHarness::opencode();
+            let done = harness.delete_chats(&env, Some(fake), &ids).unwrap();
+            (done, std::fs::read_to_string(log).unwrap_or_default())
+        };
+        let (done, sent) = ask("can", r#"{"delete":{}}"#);
+        let done = done.unwrap();
+        assert!(done[0].is_ok() && done[1].is_err());
+        assert_eq!(sent.matches(r#""method":"session/delete""#).count(), 2);
+        assert!(sent.contains(r#""sessionId":"one""#) && sent.contains(r#""sessionId":"two""#));
+        // What OpenCode 1.19.6 says, and other ways to say no.
+        for (name, says) in [
+            ("cannot", r#"{"close":{},"list":{}}"#),
+            ("null", r#"{"delete":null}"#),
+            ("no", r#"{"delete":false}"#),
+        ] {
+            let (done, sent) = ask(name, says);
+            assert!(done.is_none(), "{name}");
+            assert_eq!(sent, "", "{name}");
+        }
     }
 
     #[test]

@@ -240,10 +240,25 @@ impl Asset for Decoded {
     }
 }
 
+thread_local! {
+    static VERSIONS: std::cell::RefCell<HashMap<std::path::PathBuf, u64>> = Default::default();
+}
+
+/// The file at `path` is this version of it: one that was written again is
+/// read again.
+pub(crate) fn is_version(path: &std::path::Path, version: u64) {
+    VERSIONS.with_borrow_mut(|all| all.insert(path.to_path_buf(), version));
+}
+
+pub(crate) fn version(path: &std::path::Path) -> u64 {
+    VERSIONS.with_borrow(|all| all.get(path).copied().unwrap_or_default())
+}
+
 /// The picture file at `path` on this computer, read and decoded off the main
 /// thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file(path: std::path::PathBuf) -> ImageSource {
+    let path = (version(&path), path);
     ImageSource::Custom(Arc::new(move |window, cx| {
         shown::<DecodedFile>(&path, window, cx)
     }))
@@ -254,11 +269,11 @@ enum DecodedFile {}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Asset for DecodedFile {
-    type Source = std::path::PathBuf;
+    type Source = (u64, std::path::PathBuf);
     type Output = Decoding;
 
     fn load(
-        path: std::path::PathBuf,
+        (_, path): (u64, std::path::PathBuf),
         cx: &mut App,
     ) -> impl Future<Output = Decoding> + Send + 'static {
         let svg = cx.svg_renderer();
@@ -276,6 +291,32 @@ impl Asset for DecodedFile {
             )
         }
     }
+}
+
+/// The first frame of the picture in this file as a PNG, at most `side` pixels
+/// a side. It reads and decodes: not for the main thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn small_png(path: &std::path::Path, side: u32) -> anyhow::Result<Vec<u8>> {
+    let bytes = loft_docs::pictures::read(path)?;
+    let kind = crate::host::image_format(path, &bytes).and_then(kind);
+    let kind = kind.ok_or_else(|| anyhow::anyhow!("not a picture"))?;
+    loft_docs::pictures::check(kind, &bytes, MAX_PIXELS)?;
+    let pixels = if kind == PictureKind::Svg {
+        let drawing = aere_reader::draw(bytes).await?;
+        image::RgbaImage::from_raw(drawing.width, drawing.height, drawing.rgba)
+    } else {
+        let frames = loft_docs::pictures::decode(kind, &bytes, MAX_PIXELS)?;
+        frames.into_iter().next().map(image::Frame::into_buffer)
+    };
+    let pixels = pixels.ok_or_else(|| anyhow::anyhow!("the picture is empty"))?;
+    let small = if pixels.width().max(pixels.height()) > side {
+        image::DynamicImage::from(pixels).thumbnail(side, side)
+    } else {
+        pixels.into()
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    small.write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
 }
 
 /// The pictures that are decoded, by GPUI's number for them.

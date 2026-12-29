@@ -150,7 +150,18 @@ impl Paths {
         self.home.join("chats")
     }
 
-    /// New projects (made from a name) live here, a folder each.
+    /// Deleted threads' worktrees that had changes nobody committed.
+    pub fn kept_dir(&self) -> PathBuf {
+        self.home.join("kept")
+    }
+
+    /// Where projects without a folder work: one for each that Aere makes, and
+    /// in it one for each of its threads.
+    pub fn scratch_dir(&self) -> PathBuf {
+        self.home.join("scratch")
+    }
+
+    /// New repositories (made from a name) live here, a folder each.
     pub fn projects_dir(&self) -> PathBuf {
         self.home.join("projects")
     }
@@ -365,6 +376,23 @@ pub fn is_own_dir(dir: &Path) -> bool {
 #[cfg(not(unix))]
 pub fn is_own_dir(dir: &Path) -> bool {
     dir.is_dir()
+}
+
+/// Opens a file that somebody else may have put there: only a real one. (A
+/// pipe in its place would keep whoever opens it waiting.)
+pub fn open_real_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        how.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = how.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// [`private_temp_dir`] for any folder whose parent is safe.

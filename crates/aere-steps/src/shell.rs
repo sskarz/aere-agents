@@ -1,4 +1,4 @@
-//! A shell line in plain words: what its first command does ("Listing files", from `cd src && ls -la`), and what it deletes. Never the line itself.
+//! A shell line in plain words: what its first command does ("Listing files", from `cd src && ls -la`), and what it deletes, commits or pushes. Never the line itself.
 
 use crate::words::{Group, Words, beginning, last_part, one_line, page, quoted, say};
 
@@ -6,17 +6,48 @@ use crate::words::{Group, Words, beginning, last_part, one_line, page, quoted, s
 const DEPTH: usize = 3;
 
 /// What its first command does. One that deletes is said wherever it stands: "Listing files and deleting build".
+/// So is a commit or a push: `git add -A && git commit` is a commit.
 pub(crate) fn words(line: &str) -> Words {
     let programs = programs(line);
-    let Some(first) = programs.first() else {
+    let Some(mut first) = programs.first() else {
         return say("Running", "a command", Group::Command);
     };
-    let deletes = first.deletes().is_some();
-    let first = command_words(&first.name, &first.args, first.writes.as_deref());
-    match deleted(&programs) {
-        Some(what) if deletes => say("Deleting", what, Group::Command),
-        Some(what) => first.and_deleting(&what),
-        None => first,
+    // (What is only staged for it goes without saying.)
+    let commit = programs
+        .iter()
+        .find(|one| one.saves() == Some(Saves::Commits));
+    if let Some(commit) = commit.filter(|_| first.git().is_some_and(|(sub, _)| sub == "add")) {
+        first = commit;
+    }
+    let mut also = Vec::new();
+    let words = match deleted(&programs) {
+        Some(what) if first.deletes().is_some() => say("Deleting", what, Group::Command),
+        what => {
+            also.extend(what.map(|what| format!("deleting {what}")));
+            command_words(&first.name, &first.args, first.writes.as_deref())
+        }
+    };
+    // (A push says that there is a commit.)
+    let most = programs.iter().filter_map(Program::saves).max();
+    if most > first.saves() {
+        also.extend(most.map(|most| most.words().to_owned()));
+    }
+    words.and(&also)
+}
+
+/// What a line does with git that is never left unsaid.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Saves {
+    Commits,
+    Pushes,
+}
+
+impl Saves {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Commits => "saving a commit",
+            Self::Pushes => "pushing changes",
+        }
     }
 }
 
@@ -57,6 +88,25 @@ impl Program {
         SHELLS.contains(&self.name.as_str()) && (rest.is_empty() || flags.contains('s'))
     }
 
+    /// What git is to do, and the words after that.
+    fn git(&self) -> Option<(&str, &[String])> {
+        if self.name != "git" {
+            return None;
+        }
+        let args = without_flags(&self.args, &["-C", "-c", "--git-dir", "--work-tree"]);
+        args.split_first().map(|(sub, args)| (sub.as_str(), args))
+    }
+
+    fn saves(&self) -> Option<Saves> {
+        // (Those that only say what they would do.)
+        match self.git()? {
+            (_, args) if args.iter().any(|arg| arg == "--dry-run") => None,
+            ("commit", _) => Some(Saves::Commits),
+            ("push", _) => Some(Saves::Pushes),
+            _ => None,
+        }
+    }
+
     /// The names it deletes: none when only the program knows them.
     fn deletes(&self) -> Option<Vec<&str>> {
         match self.name.as_str() {
@@ -68,14 +118,13 @@ impl Program {
                     .then(Vec::new)
             }
             "git" => {
-                let args = without_flags(&self.args, &["-C", "-c", "--git-dir", "--work-tree"]);
-                let (sub, args) = args.split_first()?;
+                let (sub, args) = self.git()?;
                 // (Those that only say what they would delete.)
                 let is_trial = args.iter().any(|arg| {
                     ["--dry-run", "--cached"].contains(&arg.as_str())
                         || arg.starts_with('-') && !arg.starts_with("--") && arg.contains('n')
                 });
-                match sub.as_str() {
+                match sub {
                     "clean" if !is_trial => Some(Vec::new()),
                     "rm" if !is_trial => Some(names(args)),
                     _ => None,

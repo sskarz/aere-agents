@@ -404,19 +404,21 @@ fn build(
     let store_entity = store.clone();
     let store = store.read(cx);
     let selected = store
-        .selected
-        .as_ref()
+        .active_thread()
         .and_then(|id| store.workspace.threads.iter().find(|t| &t.id == id))
         .cloned();
     let mut groups = Vec::new();
 
     // Threads, most recent first (the workspace keeps that order).
-    let threads: Vec<Entry> = store
-        .workspace
-        .threads
-        .iter()
+    // Those of projects that were put away come last.
+    let away = store.away();
+    let (put_away, open): (Vec<_>, Vec<_>) = (store.workspace.threads.iter())
         .filter(|t| t.status != ThreadStatus::Archived)
         .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
+        .partition(|t| away.contains(&t.project_id));
+    let threads: Vec<Entry> = open
+        .into_iter()
+        .chain(put_away)
         .map(|t| {
             let project = store
                 .workspace
@@ -467,11 +469,11 @@ fn build(
                 "Stop turn",
                 IconName::Square,
                 Some(Box::new(Interrupt)),
-                |v, _, cx| v.interrupt(cx),
+                |v, window, cx| v.interrupt(window, cx),
             ));
         }
         // The project's actions (`.agentloft/config.toml`).
-        for action in store.project_actions(&t.project_id).iter() {
+        for action in store.thread_actions(&t.id).iter() {
             let (id, name) = (t.id.clone(), action.name.clone());
             let mut e = entry(
                 format!("Run: {}", action.name),
@@ -662,6 +664,9 @@ fn build(
                 crate::windows::open(None, crate::windows::Placement::Window, cx);
             },
         ),
+        entry("New project…", IconName::Plus, None, |v, window, cx| {
+            v.new_project(vec![], None, window, cx)
+        }),
         entry(
             "Add project…",
             IconName::FolderPlus,
@@ -759,7 +764,7 @@ fn build(
         .workspace
         .projects
         .iter()
-        .filter(|p| !store.is_chats(p))
+        .filter(|p| !store.is_chats(p) && !p.is_archived)
         .map(|p| {
             let id = p.id.clone();
             let mut e = entry(
@@ -768,7 +773,9 @@ fn build(
                 None,
                 move |v, _, cx| v.new_thread(Some(id.clone()), None, cx),
             );
-            e.item = e.item.keywords(["project".to_owned(), p.root_path.clone()]);
+            e.item = e
+                .item
+                .keywords(["project".to_owned(), crate::workspace::folders_of(p)]);
             e
         })
         .collect();

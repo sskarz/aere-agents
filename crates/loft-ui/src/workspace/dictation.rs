@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Dictation into the composer: the microphone button (and ⇧⌘D) records,
 //! the daemon turns the recording into text (as it comes with a model that
 //! transcribes live, `Request::VoiceLive*`, shown above the toolbar while
@@ -7,7 +8,7 @@
 //! draft like typed text; pressing Send (or ↩ / ⌘↩) while dictating stops
 //! recording and sends the completed message once transcription finishes.
 
-use super::WorkspaceView;
+use super::{Way, WorkspaceView};
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use crate::voice::capture::{Recorder, SAMPLE_RATE};
@@ -53,9 +54,8 @@ pub(super) struct Dictation {
     heard: (String, String),
     /// Hold to talk: what is being held; letting go finishes.
     held: Option<Held>,
-    /// Send the draft as soon as this dictation lands in it (`true`: steer
-    /// the running turn).
-    send_after: Option<bool>,
+    /// Send the draft as soon as this dictation lands in it, and how.
+    send_after: Option<Way>,
     _task: Task<()>,
 }
 
@@ -66,8 +66,12 @@ impl Dictation {
         insertion_range(Some((&self.start.0, self.start.1.clone())), value, now)
     }
 
-    fn queue_send(&mut self, steer: bool) {
-        self.send_after = Some(self.send_after.unwrap_or(false) | steer);
+    fn queue_send(&mut self, way: Way) {
+        // (Asked for twice: into the turn, once that was said.)
+        self.send_after = self
+            .send_after
+            .filter(|before| *before == Way::Steer)
+            .or(Some(way));
     }
 }
 
@@ -332,7 +336,7 @@ impl WorkspaceView {
         thread_id: &ThreadId,
         window: &mut Window,
         cx: &mut Context<Self>,
-        steer: bool,
+        way: Way,
     ) -> bool {
         let Some(d) = self
             .dictation
@@ -350,11 +354,11 @@ impl WorkspaceView {
             }
             Phase::Recording(_) => {
                 d.held = None;
-                d.queue_send(steer);
+                d.queue_send(way);
                 !matches!(self.finish_dictation(window, cx), Finish::TooShort)
             }
             Phase::Transcribing | Phase::Tidying(_) => {
-                d.queue_send(steer);
+                d.queue_send(way);
                 cx.notify();
                 true
             }
@@ -362,7 +366,7 @@ impl WorkspaceView {
     }
 
     fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.store.read(cx).selected.clone() else {
+        let Some(thread_id) = self.store.read(cx).active_thread().cloned() else {
             return;
         };
         let Some(composer) = self.composers.get(&thread_id).cloned() else {
@@ -807,11 +811,11 @@ impl WorkspaceView {
             c.set_selected_range(range, cx);
             c.insert(text, window, cx);
         });
-        if let Some(steer) = d.send_after {
-            self.submit(&d.thread_id, &composer, window, cx, steer);
+        if let Some(way) = d.send_after {
+            self.submit(&d.thread_id, &composer, window, cx, way);
             return;
         }
-        if self.store.read(cx).selected.as_ref() == Some(&d.thread_id) {
+        if self.store.read(cx).active_thread() == Some(&d.thread_id) {
             let focus = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
             window.focus(&focus, cx);
         }

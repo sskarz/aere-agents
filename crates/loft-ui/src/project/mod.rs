@@ -2,21 +2,34 @@
 //! A project's page: its coordinator's chat, and beside it the project's threads. The chat is drawn like any other; what only a project has is
 //! here.
 
+pub(crate) mod allowed;
 pub(crate) mod artifact;
 pub(crate) mod artifacts;
 pub(crate) mod cards;
 mod comments;
 pub(crate) mod context;
 pub(crate) mod given;
+pub(crate) mod header;
+pub(crate) mod icon_picker;
+pub(crate) mod list;
 pub(crate) mod market;
+mod naming;
+pub(crate) mod new_thread;
 pub(crate) mod notebook;
 mod notes;
 mod plan;
 mod plugin_card;
 mod plugin_pictures;
 pub(crate) mod plugins;
+pub(crate) mod search;
+pub(crate) mod sheet;
+mod shelf;
+pub(crate) mod thread_panel;
+mod thread_row;
 pub(crate) mod threads;
 pub(crate) mod tools;
+
+pub(crate) use thread_row::tip;
 
 use crate::store::AppStore;
 use gpui_kit::{App, Entity};

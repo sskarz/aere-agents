@@ -1,0 +1,268 @@
+// Changed for Aere Agents: new here (the card was in `items.rs`).
+//! What an agent wants to be allowed, on a card over the message box: its words, all of the call, and the answers the agent takes. Only a
+//! press on a button answers. No key does, Return and Esc neither.
+
+use super::sheet::{paper, points, soft_shadow};
+use crate::command_text::words_on_a_line;
+use crate::items::{asked_lines, decision_words};
+use crate::store::AppStore;
+use crate::theme::Palette;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::{
+    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    px, relative,
+};
+use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
+
+/// What the engine's own tools are called in front of agents.
+const OURS: &str = "mcp__agentloft__";
+
+/// "wants to ask you something", when `req` is a call of one of the engine's own tools.
+pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
+    if req.kind != RequestKind::ToolApproval {
+        return None;
+    }
+    let tool = req.detail.get("tool")?.as_str()?.strip_prefix(OURS)?;
+    let is_name = |c: char| c.is_ascii_lowercase() || c == '_';
+    if tool.is_empty() || !tool.chars().all(is_name) {
+        return None;
+    }
+    let input = req.detail.get("input").unwrap_or(&serde_json::Value::Null);
+    let text = |key: &str, most: usize| {
+        let text = input.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+        words_on_a_line(text.trim(), most)
+    };
+    let is = |key: &str| input.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let named = |key: &str| match text(key, 12) {
+        name if name.is_empty() => name,
+        name => format!(" {name}"),
+    };
+    let thread = named("thread");
+    let artifact = match text("artifact", 12) {
+        name if name.is_empty() => "an artifact".to_owned(),
+        name => name,
+    };
+    let words = match tool {
+        "ask_person" => "wants to ask you something",
+        "start_thread" | "spawn_thread" => "wants to start a thread",
+        "propose_threads" => "wants to suggest threads for you to start",
+        "message_thread" => match text("project", 60) {
+            project if project.is_empty() => {
+                return Some(format!("wants to message thread{thread}"));
+            }
+            project => return Some(format!("wants to message the project “{project}”")),
+        },
+        "read_thread" => return Some(format!("wants to read thread{thread}")),
+        "list_threads" => "wants to see the project's threads",
+        "read_reports" => "wants to read the threads' reports",
+        "resolve_thread" if is("reopen") => {
+            return Some(format!("wants to reopen thread{thread}"));
+        }
+        "resolve_thread" => return Some(format!("wants to resolve thread{thread}")),
+        "ask_coordinator" => "wants to ask the coordinator something",
+        "report" if is("done") => "wants to report back to the coordinator and finish",
+        "report" => "wants to report back to the coordinator",
+        "create_artifact" => "wants to save an artifact for you",
+        "update_artifact" | "edit_artifact" => return Some(format!("wants to change {artifact}")),
+        "list_artifacts" => "wants to see the artifacts",
+        "read_artifact" => return Some(format!("wants to read {artifact}")),
+        "update_status" => "wants to set its status line",
+        "earlier_chat" => "wants to look up the earlier chat",
+        "memory" => return Some(note(&text("command", 20), &text("path", 60))),
+        "browser_navigate" => "wants to open a page in Aere",
+        "browser_snapshot" => "wants to read the page in Aere",
+        "browser_screenshot" => "wants to take a screenshot in Aere",
+        "browser_eval" => "wants to run JavaScript on a page in Aere",
+        "browser_execute" => "wants to run a script in Aere",
+        "browser_type" | "browser_paste" | "browser_fill" => "wants to type into a page in Aere",
+        "browser_select" | "browser_upload" => {
+            "wants to pick an option or a file on a page in Aere"
+        }
+        "browser_click" => "wants to click on a page in Aere",
+        "browser_hover" => "wants to point at something on a page in Aere",
+        "browser_drag" => "wants to move something on a page in Aere",
+        "browser_press" => "wants to press a key on a page in Aere",
+        other => {
+            let words = other.replace('_', " ");
+            return Some(format!("wants to use Aere's {words} tool"));
+        }
+    };
+    Some(words.to_owned())
+}
+
+/// Which note an agent wants to read or change.
+fn note(command: &str, path: &str) -> String {
+    let name = path.rsplit('/').next().filter(|name| name.ends_with(".md"));
+    let some = name.unwrap_or("a note");
+    match (command, name) {
+        ("create", Some(name)) => format!("wants to save a note {name} in Aere's memory"),
+        ("create", None) => "wants to save a note in Aere's memory".into(),
+        ("str_replace", _) => format!("wants to update {some} in Aere's memory"),
+        ("delete", _) => format!("wants to remove {some} from Aere's memory"),
+        (_, Some(name)) => format!("wants to read {name} in Aere's memory"),
+        (_, None) => "wants to read Aere's memory".into(),
+    }
+}
+
+pub(crate) fn card(
+    req: &RuntimeRequest,
+    store: &Entity<AppStore>,
+    p: &Palette,
+    cwd: &str,
+    harness: &HarnessId,
+    most: gpui_kit::Pixels,
+    cx: &App,
+) -> AnyElement {
+    let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
+    let mut buttons = h_flex().gap(px(6.)).flex_wrap();
+    for decision in req.options.iter().copied() {
+        if !crate::browser_setup::may_answer(req, decision) {
+            continue;
+        }
+        let store = store.clone();
+        let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
+        let button = Button::new(SharedString::from(format!("{}-{decision:?}", req.id)))
+            .cursor_pointer()
+            .tab_stop(false)
+            .label(decision_words(req, decision));
+        let button = match decision {
+            DecisionKind::AllowOnce | DecisionKind::AllowSession => button.primary(),
+            DecisionKind::Deny | DecisionKind::DenyAndStop => button.secondary(),
+        };
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(|| format!("{decision:?}"));
+        buttons = buttons.child(button.on_click(move |e, _, cx| {
+            if crate::just_came::ignores(&store, &request_id, e, cx) {
+                return;
+            }
+            let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
+            store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
+        }));
+    }
+    let headline = div()
+        .id("asks")
+        .text_size(points(15.))
+        .line_height(relative(1.3))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(asked.headline)
+        .when_some(asked.call, |d, call| {
+            d.tooltip(move |window, cx| Tooltip::new(call.clone()).build(window, cx))
+        });
+    let quiet = |words: String| {
+        div()
+            .text_size(points(13.5))
+            .line_height(relative(1.3))
+            .text_color(p.muted_foreground)
+            .child(words)
+    };
+    div()
+        .relative()
+        .child(paper(p).shadow(soft_shadow(p.dark)))
+        .child(crate::just_came::guard(store, &req.id, cx))
+        .child(
+            v_flex()
+                .relative()
+                .px(px(16.))
+                .py(px(14.))
+                .gap(px(14.))
+                .child(
+                    v_flex()
+                        .id(SharedString::from(format!("asks-{}", req.id)))
+                        .max_h(most)
+                        .overflow_y_scroll()
+                        .gap(px(6.))
+                        .child(headline)
+                        .children(asked.title.map(quiet))
+                        .when_some(asked.body, |d, body| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(p.mono.clone())
+                                    .text_size(points(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(p.muted_foreground)
+                                    .child(body),
+                            )
+                        })
+                        .children(asked.notes.into_iter().map(quiet)),
+                )
+                .child(buttons),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn words(tool: &str, input: Value) -> Option<String> {
+        let request = json!({
+            "id": "r", "thread_id": "t", "turn_id": null, "item_id": null, "kind": "tool_approval", "title": "", "options": [],
+            "status": "open", "decision": null, "opened_at_ms": 0, "detail": {"tool": tool, "input": input},
+        });
+        our_tool(&serde_json::from_value(request).unwrap())
+    }
+
+    #[test]
+    fn our_own_tools_are_asked_for_in_words() {
+        for (tool, input, says) in [
+            ("ask_person", json!({}), "wants to ask you something"),
+            (
+                "message_thread",
+                json!({"thread": "t3"}),
+                "wants to message thread t3",
+            ),
+            (
+                "message_thread",
+                json!({"project": "Garden"}),
+                "wants to message the project “Garden”",
+            ),
+            (
+                "resolve_thread",
+                json!({"thread": "t3", "reopen": true}),
+                "wants to reopen thread t3",
+            ),
+            (
+                "report",
+                json!({"done": true}),
+                "wants to report back to the coordinator and finish",
+            ),
+            ("read_artifact", json!({}), "wants to read an artifact"),
+            (
+                "memory",
+                json!({"command": "create", "path": "/memories/a.md"}),
+                "wants to save a note a.md in Aere's memory",
+            ),
+            (
+                "memory",
+                json!({"command": "view"}),
+                "wants to read Aere's memory",
+            ),
+            (
+                "device_tap",
+                json!(null),
+                "wants to use Aere's device tap tool",
+            ),
+        ] {
+            let tool = format!("{OURS}{tool}");
+            assert_eq!(words(&tool, input).as_deref(), Some(says), "{tool}");
+        }
+    }
+
+    #[test]
+    fn nobody_elses_tool_passes_for_ours() {
+        for tool in [
+            "ask_person",
+            "mcp__files__ask_person",
+            "mcp__agentloft__",
+            "mcp__agentloft__Ask",
+            "mcp__agentloft__ask_person: rm",
+            "mcp__agentloft_x__ask_person",
+        ] {
+            assert_eq!(words(tool, json!({})), None, "{tool}");
+        }
+    }
+}

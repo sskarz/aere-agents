@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+mod always;
 mod artifacts;
 mod given;
 #[cfg(unix)]
@@ -480,6 +481,7 @@ impl Machine {
                 home: self.path("home"),
             }),
             chats_dir: self.path("chats"),
+            scratch_dir: self.path("scratch"),
             projects_dir: self.path("projects"),
             attachments_dir: self.path("attachments"),
             secrets_dir: self.path("secrets"),
@@ -487,6 +489,7 @@ impl Machine {
             notes_dir: Some(self.path("notes")),
             artifacts_file: Some(self.path("private/artifacts.db")),
             artifact_undo: self.undo,
+            undo_wait: 60 * HUNG,
             paths: self.paths.clone(),
             skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),

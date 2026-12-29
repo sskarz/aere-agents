@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -284,12 +284,17 @@ pub(crate) async fn reach(
     lines: Arc<Lines>,
     is_over: watch::Receiver<bool>,
 ) {
+    let is_refused = Refused::default();
+    let look = dial(&goal, &lines.tried, &lines.is_this_machine, &is_refused);
     let found = tokio::select! {
-        found = tokio::time::timeout(DIAL_TIME, dial(&goal, &lines.tried, &lines.is_this_machine)) => found,
+        found = tokio::time::timeout(DIAL_TIME, look) => found,
         // Nothing is said to it before there is a line, but that it is over.
         _ = seat.next() => return,
     };
     let Ok(Some((socket, mut line, at))) = found else {
+        if goal.host.is_some() && is_refused.load(Ordering::Relaxed) {
+            seat.refused().await;
+        }
         return;
     };
     if goal.is_to_connect {
@@ -303,6 +308,9 @@ pub(crate) async fn reach(
     }
 }
 
+/// A machine answered that nothing takes lines there.
+type Refused = Arc<AtomicBool>;
+
 /// The first where it answers.
 ///
 /// While its key isn't known, anybody near may say first that they are it. So where it proved itself before goes first, and where it was
@@ -311,6 +319,7 @@ async fn dial(
     goal: &There,
     tried: &Tried,
     is_this_machine: &IsThisMachine,
+    is_refused: &Refused,
 ) -> Option<(TcpStream, DirectLine, SocketAddr)> {
     for there in &goal.passed_over {
         tried.doubt(&goal.sign, *there);
@@ -318,7 +327,7 @@ async fn dial(
     let mut tries = JoinSet::new();
     for ((address, port), waits) in all_places(goal, tried) {
         let (goal, tried) = (goal.clone(), tried.clone());
-        let is_this_machine = is_this_machine.clone();
+        let (is_this_machine, is_refused) = (is_this_machine.clone(), is_refused.clone());
         tries.spawn(async move {
             if waits {
                 tokio::time::sleep(HEAD_START).await;
@@ -329,7 +338,7 @@ async fn dial(
                 if goal.passed_over.contains(&there) || is_this_machine(there.ip().to_canonical()) {
                     continue;
                 }
-                let met = tokio::time::timeout(MEET_TIME, meet(there, &goal)).await;
+                let met = tokio::time::timeout(MEET_TIME, meet(there, &goal, &is_refused)).await;
                 if let Ok(Some((socket, line))) = met {
                     // Without its key anybody may have said that. The greeting shows it.
                     if goal.host.is_some() {
@@ -394,9 +403,13 @@ fn places(routes: &[Route]) -> BTreeSet<(String, u16)> {
 }
 
 /// Something answers: is it Aere, and the right one?
-async fn meet(there: SocketAddr, goal: &There) -> Option<(TcpStream, DirectLine)> {
+async fn meet(
+    there: SocketAddr,
+    goal: &There,
+    is_refused: &Refused,
+) -> Option<(TcpStream, DirectLine)> {
     let sign = goal.sign.clone();
-    let mut line = Asker::dial(there).await?;
+    let mut line = Asker::dial(there, Some(is_refused)).await?;
     let DirectWord::ItsMe { proof } = line.ask(&DirectWord::AreYou { sign }).await? else {
         return None;
     };
@@ -408,7 +421,7 @@ async fn meet(there: SocketAddr, goal: &There) -> Option<(TcpStream, DirectLine)
 
 /// What a machine there says of itself, if its page for connecting is open or it knows this one as the same person's.
 pub(crate) async fn who_is_at(there: SocketAddr) -> Option<Nearby> {
-    let mut line = Asker::dial(there).await?;
+    let mut line = Asker::dial(there, None).await?;
     match line.ask(&DirectWord::WhoAreYou {}).await? {
         DirectWord::Me { nearby } => nearby,
         _ => None,
@@ -422,9 +435,15 @@ struct Asker {
 }
 
 impl Asker {
-    async fn dial(there: SocketAddr) -> Option<Self> {
+    async fn dial(there: SocketAddr, is_refused: Option<&Refused>) -> Option<Self> {
         let connected = tokio::time::timeout(CONNECT_TIME, TcpStream::connect(there)).await;
-        let socket = connected.ok()?.ok()?;
+        let connected = connected.ok()?;
+        if let (Err(error), Some(is_refused)) = (&connected, is_refused)
+            && error.kind() == io::ErrorKind::ConnectionRefused
+        {
+            is_refused.store(true, Ordering::Relaxed);
+        }
+        let socket = connected.ok()?;
         prepare(&socket).ok()?;
         let line = DirectLine::new(Side::Dials);
         let mut new = Self { socket, line };
@@ -806,7 +825,7 @@ mod tests {
             let tried = Tried::default();
             let is_this_machine: IsThisMachine = Arc::new(|_| false);
             let dial = async {
-                let found = dial(&goal, &tried, &is_this_machine).await;
+                let found = dial(&goal, &tried, &is_this_machine, &Refused::default()).await;
                 found.map(|(.., at)| at)
             };
             let both = async { tokio::join!(dial, answer) };

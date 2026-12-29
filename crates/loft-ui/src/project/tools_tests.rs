@@ -318,3 +318,23 @@ fn a_tool_that_was_taken_out_there_can_be_had_back(cx: &mut TestAppContext) {
     app.draws();
     assert!(app.sees("tool Discord") && !app.sees("undo folder"));
 }
+
+/// A press beside the card isn't a wish to lose what was typed, and a key's line that goes leaves the keys to the card.
+#[gpui::test]
+fn what_was_typed_of_a_tool_stays(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(with_tools(Vec::new()));
+    app.clicks("tab Context");
+    app.adds_a_tool();
+    app.has_typed_a_tool();
+    let beside = gpui::point(gpui::px(4.), gpui::px(300.));
+    app.cx.simulate_click(beside, gpui::Modifiers::default());
+    app.settles();
+    assert!(app.sees("save tool"));
+    app.clicks("add key");
+    app.clicks("remove key");
+    app.types(" two");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(drafts(&engine).1[0].name, "Discord two");
+}

@@ -105,12 +105,12 @@ impl Core {
             due
         };
         for (id, at) in due {
-            // Archived or deleted since: nothing carries on.
+            // Archived (or its project) or deleted since: nothing carries on.
             let live = self
                 .with_store(|s| s.thread(&id))
                 .ok()
                 .flatten()
-                .is_some_and(|t| t.status != ThreadStatus::Archived);
+                .is_some_and(|t| t.status != ThreadStatus::Archived && !self.is_put_away(&t));
             if !live {
                 continue;
             }

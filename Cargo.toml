@@ -32,6 +32,7 @@ aere-notes = { path = "crates/aere-notes" }
 aere-ink = { path = "crates/aere-ink" }
 aere-limits = { path = "crates/aere-limits" }
 aere-cue = { path = "crates/aere-cue" }
+aere-box = { path = "crates/aere-box" }
 aere-steps = { path = "crates/aere-steps" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }

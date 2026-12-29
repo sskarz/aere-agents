@@ -65,6 +65,9 @@ pub(super) fn render(
     };
     let opens = |number: &str| {
         let number = number.strip_prefix('t')?.parse::<u32>().ok()?;
+        if item.thread_id.is_there().is_some() {
+            return store.read(cx).numbered_there(&item.thread_id, number);
+        }
         let threads = &store.read(cx).workspace.threads;
         let there = threads
             .iter()
@@ -81,7 +84,7 @@ pub(super) fn render(
                     Some(id) => {
                         let store = store.clone();
                         there.cursor_pointer().on_click(move |_, _, cx| {
-                            store.update(cx, |s, cx| s.select_thread(id.clone(), cx));
+                            store.update(cx, |s, cx| s.open_beside(id.clone(), cx));
                         })
                     }
                     None => there.disabled(true),

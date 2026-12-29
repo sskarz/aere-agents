@@ -19,7 +19,39 @@ use std::sync::Arc;
 
 /// Per-message limit (the daemon enforces the same).
 pub const MAX_IMAGES: usize = 10;
+/// The largest file.
+const MAX_FILE: u64 = 50 * 1024 * 1024;
+/// The largest one that is sent as bytes (the daemon takes no more). One on this computer goes by its path.
 const MAX_BYTES: usize = 20 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ONLY_PHOTOS: &str = "Only pictures go in with Photos. Use Files for the others.";
+pub(crate) const TOO_MANY: &str = "One message can carry up to 10 files.";
+
+/// Taken back, but the box had no room for these.
+pub(crate) fn left_out(names: &[String]) -> String {
+    match names {
+        [one] => format!(
+            "{one} didn't fit back in the box (10 files at most): attach it again to send it."
+        ),
+        names => format!(
+            "{} files didn't fit back in the box (10 at most): {}. Attach them again to send them.",
+            names.len(),
+            names.join(", ")
+        ),
+    }
+}
+
+fn too_big(name: &str, limit: u64) -> String {
+    format!(
+        "{name} is over {} MB, too big to attach.",
+        limit / (1024 * 1024)
+    )
+}
+
+fn unreadable(name: &str) -> String {
+    format!("Aere couldn't read {name}.")
+}
 
 /// Result of reading dropped or picked files: attached items plus any
 /// user-facing reasons files were skipped.
@@ -48,6 +80,7 @@ pub struct PendingImage {
     pub name: String,
     pub mime: &'static str,
     pub data: Arc<Vec<u8>>,
+    pub size: u64,
     /// A non-image file already on this machine: sent by path so large files
     /// (e.g. screen recordings) don't need to be read into memory or copied.
     pub local_path: Option<std::path::PathBuf>,
@@ -65,6 +98,7 @@ impl PendingImage {
         Some(Self {
             name,
             mime,
+            size: data.len() as u64,
             local_path: None,
             preview: crate::pictures::SafeImage::new(format, data.to_vec()),
             data,
@@ -80,18 +114,19 @@ impl PendingImage {
         Some(Self {
             mime: file_mime(&name),
             name,
+            size: data.len() as u64,
             data: Arc::new(data),
             local_path: None,
             preview: None,
         })
     }
 
-    /// A local non-image file referenced by path (no size cap; never loaded
-    /// into RAM).
-    pub fn local_file(name: String, path: std::path::PathBuf) -> Self {
+    /// A local file referenced by path (never loaded into RAM).
+    pub fn local_file(name: String, path: std::path::PathBuf, size: u64) -> Self {
         Self {
             mime: file_mime(&name),
             name,
+            size,
             data: Arc::new(Vec::new()),
             local_path: Some(path),
             preview: None,
@@ -197,80 +232,64 @@ pub(crate) fn format_for_path(path: &Path) -> Option<ImageFormat> {
     })
 }
 
-/// Read dropped or picked files: images (up to 20 MB), and any other file.
-/// When `allow_local_paths` is true (a local desktop session), non-image files
-/// are referenced by path so large videos/recordings attach without a size cap
-/// or memory copy. Blocking; run off the UI thread.
-pub fn read_paths(paths: &[std::path::PathBuf], allow_local_paths: bool) -> ReadAttachments {
+/// Read dropped or picked files: images, and any other file. When `allow_local_paths` is true (a local desktop session),
+/// files that aren't images, and images too large to send as bytes, are referenced by path: no memory copy. Blocking; run
+/// off the UI thread. With no `room` left for one, the rest isn't looked at.
+pub fn read_paths(
+    paths: &[std::path::PathBuf],
+    allow_local_paths: bool,
+    room: usize,
+) -> ReadAttachments {
     let mut out = ReadAttachments::default();
     for path in paths {
+        if out.attached.len() >= room {
+            out.skipped.push(TOO_MANY.to_owned());
+            break;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                tracing::info!(?path, %err, "not attached: could not read metadata");
-                out.skipped.push(format!("`{name}` could not be read."));
-                continue;
+        match read_path(path, &name, allow_local_paths) {
+            Ok(file) => out.attached.push(file),
+            Err(why) => {
+                tracing::info!(?path, %why, "not attached");
+                out.skipped.push(why);
             }
-        };
-        if !meta.is_file() {
-            tracing::info!(?path, "not attached: not a regular file");
-            if meta.is_dir() {
-                out.skipped
-                    .push(format!("`{name}` is a folder and can't be attached."));
-            } else {
-                out.skipped.push(format!("`{name}` can't be attached."));
-            }
-            continue;
-        }
-        if let Some(format) = format_for_path(path) {
-            if meta.len() > MAX_BYTES as u64 {
-                tracing::info!(?path, len = meta.len(), "not attached: larger than 20 MB");
-                out.skipped.push(format!("`{name}` is larger than 20 MB."));
-                continue;
-            }
-            let Ok(data) = std::fs::read(path) else {
-                tracing::info!(?path, "not attached: could not read file");
-                out.skipped.push(format!("`{name}` could not be read."));
-                continue;
-            };
-            if let Some(img) = PendingImage::new(name.clone(), format, data) {
-                out.attached.push(img);
-            } else {
-                out.skipped.push(format!("`{name}` is larger than 20 MB."));
-            }
-            continue;
-        }
-        if allow_local_paths {
-            if let Err(err) = std::fs::File::open(path) {
-                tracing::info!(?path, %err, "not attached: could not open file");
-                out.skipped.push(format!("`{name}` could not be read."));
-                continue;
-            }
-            out.attached
-                .push(PendingImage::local_file(name, path.clone()));
-            continue;
-        }
-        if meta.len() > MAX_BYTES as u64 {
-            tracing::info!(?path, len = meta.len(), "not attached: larger than 20 MB");
-            out.skipped.push(format!("`{name}` is larger than 20 MB."));
-            continue;
-        }
-        let Ok(data) = std::fs::read(path) else {
-            tracing::info!(?path, "not attached: could not read file");
-            out.skipped.push(format!("`{name}` could not be read."));
-            continue;
-        };
-        if let Some(file) = PendingImage::file(name.clone(), data) {
-            out.attached.push(file);
-        } else {
-            out.skipped.push(format!("`{name}` is larger than 20 MB."));
         }
     }
     out
+}
+
+fn read_path(path: &Path, name: &str, allow_local_paths: bool) -> Result<PendingImage, String> {
+    let unreadable = |_| unreadable(name);
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{name} is a folder or a special file; attach the files inside it instead."
+        ));
+    }
+    let format = format_for_path(path);
+    let by_path = allow_local_paths && (format.is_none() || meta.len() > MAX_BYTES as u64);
+    let limit = if by_path { MAX_FILE } else { MAX_BYTES as u64 };
+    if meta.len() > limit {
+        return Err(too_big(name, limit));
+    }
+    if by_path {
+        std::fs::File::open(path).map_err(unreadable)?;
+        return Ok(PendingImage::local_file(
+            name.to_owned(),
+            path.to_owned(),
+            meta.len(),
+        ));
+    }
+    let data = std::fs::read(path).map_err(unreadable)?;
+    // (It may have grown since.)
+    match format {
+        Some(format) => PendingImage::new(name.to_owned(), format, data),
+        None => PendingImage::file(name.to_owned(), data),
+    }
+    .ok_or_else(|| too_big(name, MAX_BYTES as u64))
 }
 
 /// Images on the clipboard (screenshots, copied images), if any.
@@ -293,53 +312,139 @@ pub fn from_clipboard(item: &ClipboardItem) -> Vec<PendingImage> {
         .collect()
 }
 
-/// Thumbnails above the composer text, each removable.
+/// "PNG · 240 KB".
+fn detail(file: &PendingImage) -> String {
+    let kind = (Path::new(&file.name).extension())
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .map(str::to_uppercase)
+        .unwrap_or_else(|| {
+            let is_image = file.mime.starts_with("image/");
+            if is_image { "Image" } else { "File" }.to_owned()
+        });
+    format!("{kind} · {}", aere_box::paste::size(file.size))
+}
+
+/// A name that is too long loses its middle: how it begins and what kind of file it is stay.
+fn shortened(name: &str) -> String {
+    const MOST: usize = 24;
+    let letters: Vec<char> = name.chars().collect();
+    if letters.len() <= MOST {
+        return name.to_owned();
+    }
+    let (start, end) = (MOST / 2, MOST - MOST / 2 - 1);
+    let mut out: String = letters[..start].iter().collect();
+    out.push('…');
+    out.extend(&letters[letters.len() - end..]);
+    out
+}
+
+const CHIP: f32 = 40.;
+
+/// The × on a chip.
+pub(crate) fn remove_mark(
+    id: impl Into<SharedString>,
+    p: &Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .absolute()
+        .top(px(-5.))
+        .right(px(-5.))
+        .size(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(p.foreground)
+        .text_color(p.background)
+        .cursor_pointer()
+        .child(Icon::new(IconName::X).size(px(9.)))
+        .claims_press()
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx)
+        })
+        .into_any_element()
+}
+
+/// What waits beside the message, as a soft box with an icon and two lines.
+pub(crate) fn chip(
+    id: impl Into<SharedString>,
+    icon: IconName,
+    title: String,
+    detail: String,
+    p: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let id: SharedString = id.into();
+    h_flex()
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
+        .id(id)
+        .relative()
+        .h(px(CHIP))
+        .max_w(px(180.))
+        .gap(px(7.))
+        .items_center()
+        .pl(px(9.))
+        .pr(px(12.))
+        .rounded(px(8.))
+        .bg(p.muted)
+        .child(
+            Icon::new(icon)
+                .size(px(16.))
+                .flex_none()
+                .text_color(p.muted_foreground),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .line_height(px(14.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(p.muted_foreground)
+                        .child(detail),
+                ),
+        )
+}
+
+/// The files that go with the message, over its words, each removable.
 pub fn strip(
     images: &[PendingImage],
     p: &Palette,
     on_remove: impl Fn(usize, &mut gpui_kit::Window, &mut gpui_kit::App) + Clone + 'static,
-) -> Option<AnyElement> {
-    if images.is_empty() {
-        return None;
-    }
-    let mut row = h_flex().gap_2().px_2().pt_1().flex_wrap();
+) -> Vec<AnyElement> {
+    use gpui_kit::component::menu::ContextMenuExt as _;
+    let mut chips = Vec::new();
     for (ix, image) in images.iter().enumerate() {
-        use gpui_kit::component::menu::ContextMenuExt as _;
         let on_remove = on_remove.clone();
-        let remove = div()
-            .id(SharedString::from(format!("attachment-x-{ix}")))
-            .absolute()
-            .top(px(3.))
-            .right(px(3.))
-            .size(px(18.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(gpui_kit::black().opacity(0.6))
-            .text_color(gpui_kit::white())
-            .cursor_pointer()
-            .child(Icon::new(IconName::X).xsmall())
-            .claims_press()
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                on_remove(ix, window, cx)
-            });
-        let tile = div()
-            .id(SharedString::from(format!("attachment-{ix}")))
-            .h(px(56.))
-            .rounded(px(10.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(p.border)
-            .tooltip({
-                let name = image.name.clone();
-                move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
-                }
-            });
+        let remove = remove_mark(format!("attachment-x-{ix}"), p, move |_, window, cx| {
+            on_remove(ix, window, cx)
+        });
+        let name = image.name.clone();
+        let tooltip = move |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+        };
+        let id = format!("attachment-{ix}");
         let Some(preview) = image.preview.clone() else {
-            row = row.child(file_tile(tile, &image.name, p).child(remove));
+            let title = shortened(&image.name);
+            let chip = chip(id, file_icon(&image.name), title, detail(image), p)
+                .tooltip(tooltip)
+                .child(remove);
+            chips.push(chip.into_any_element());
             continue;
         };
         let pic = crate::image_preview::Pic::Loaded {
@@ -347,18 +452,44 @@ pub fn strip(
             name: image.name.clone(),
         };
         let open_pic = pic.clone();
-        row = row.child(
-            tile.w(px(56.))
+        // (The × reaches over the picture's edge, so the picture has a box of its own.)
+        let picture = div()
+            .size_full()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(p.muted)
+            .child(img(preview).size_full().object_fit(ObjectFit::Cover));
+        chips.push(
+            div()
+                .id(SharedString::from(id))
+                .relative()
+                .h(px(CHIP))
+                .w(px(54.))
                 .cursor_pointer()
+                .tooltip(tooltip)
                 .on_click(move |_, window, cx| {
                     crate::image_preview::open(open_pic.clone(), window, cx)
                 })
-                .child(img(preview).size_full().object_fit(ObjectFit::Cover))
+                .child(picture)
                 .child(remove)
-                .context_menu(crate::image_preview::menu(pic)),
+                .context_menu(crate::image_preview::menu(pic))
+                .into_any_element(),
         );
     }
-    Some(row.into_any_element())
+    chips
+}
+
+fn file_icon(name: &str) -> IconName {
+    let mime = file_mime(name);
+    if mime == "application/pdf" {
+        IconName::FileText
+    } else if mime.starts_with("video/") {
+        IconName::Film
+    } else if mime.starts_with("audio/") {
+        IconName::FileMusic
+    } else {
+        IconName::File
+    }
 }
 
 /// A file that isn't an image, as a tile: its icon and name.
@@ -367,16 +498,7 @@ pub fn file_tile<E: gpui_kit::ParentElement + gpui_kit::Styled>(
     name: &str,
     p: &Palette,
 ) -> E {
-    let mime = file_mime(name);
-    let icon = if mime == "application/pdf" {
-        IconName::FileText
-    } else if mime.starts_with("video/") {
-        IconName::Film
-    } else if mime.starts_with("audio/") {
-        IconName::FileMusic
-    } else {
-        IconName::File
-    };
+    let icon = file_icon(name);
     tile.flex()
         .items_center()
         .gap_2()
@@ -397,7 +519,7 @@ pub fn file_tile<E: gpui_kit::ParentElement + gpui_kit::Styled>(
 
 /// Browser / phone PWA file picker via `<input type="file" multiple>`.
 #[cfg(target_arch = "wasm32")]
-pub async fn pick_images_web() -> ReadAttachments {
+pub async fn pick_images_web(photos_only: bool) -> ReadAttachments {
     use std::cell::RefCell;
     use std::rc::Rc;
     use wasm_bindgen::JsCast as _;
@@ -414,6 +536,9 @@ pub async fn pick_images_web() -> ReadAttachments {
     };
     input.set_type("file");
     input.set_multiple(true);
+    if photos_only {
+        input.set_accept("image/png,image/jpeg,image/gif,image/webp");
+    }
 
     let (tx, rx) = futures::channel::oneshot::channel::<Option<web_sys::FileList>>();
     let tx = Rc::new(RefCell::new(Some(tx)));
@@ -454,23 +579,22 @@ pub async fn pick_images_web() -> ReadAttachments {
         };
         let name = file.name();
         if file.size() > MAX_BYTES as f64 {
-            out.skipped.push(format!("`{name}` is larger than 20 MB."));
+            out.skipped.push(too_big(&name, MAX_BYTES as u64));
             continue;
         }
         let Ok(buf) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await else {
-            out.skipped.push(format!("`{name}` could not be read."));
+            out.skipped.push(unreadable(&name));
             continue;
         };
         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
         if let Some(img) = PendingImage::from_mime(name.clone(), &file.type_(), bytes) {
             out.attached.push(img);
         } else {
-            out.skipped.push(format!("`{name}` is larger than 20 MB."));
+            out.skipped.push(too_big(&name, MAX_BYTES as u64));
         }
     }
     if total > MAX_IMAGES as u32 {
-        out.skipped
-            .push(format!("At most {MAX_IMAGES} attachments per message."));
+        out.skipped.push(TOO_MANY.to_owned());
     }
     out
 }
@@ -495,7 +619,7 @@ mod tests {
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
 
-        let read = read_paths(&[png, pdf, txt, clip.clone(), folder], true);
+        let read = read_paths(&[png, pdf, txt, clip.clone(), folder], true, 10);
         let got: Vec<_> = read
             .attached
             .iter()
@@ -521,28 +645,83 @@ mod tests {
         assert_eq!(att.path.as_deref(), Some(clip.to_string_lossy().as_ref()));
         assert!(att.data.0.is_empty());
         assert_eq!(read.skipped.len(), 1);
-        assert!(read.skipped[0].contains("folder"));
+        assert_eq!(
+            read.skipped[0],
+            "folder is a folder or a special file; attach the files inside it instead."
+        );
     }
 
     #[test]
-    fn large_video_attaches_by_path_locally_but_is_rejected_remotely() {
+    fn a_large_file_goes_by_its_path_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
-        let mov = dir.path().join("Screen Recording.mov");
-        let file = std::fs::File::create(&mov).unwrap();
-        file.set_len((MAX_BYTES + 1024) as u64).unwrap();
-        drop(file);
+        let of = |name: &str, megabytes: u64| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(megabytes * 1024 * 1024 + 1024).unwrap();
+            path
+        };
+        let read =
+            |path: &std::path::PathBuf, here| read_paths(std::slice::from_ref(path), here, 10);
+        for name in ["Screen Recording.mov", "photo.png"] {
+            let path = of(name, 20);
+            let here = read(&path, true);
+            assert!(here.skipped.is_empty());
+            assert_eq!(here.attached[0].local_path.as_ref(), Some(&path));
+            assert!(here.attached[0].data.is_empty());
+            // Sent as bytes it is too much.
+            let elsewhere = read(&path, false);
+            assert!(elsewhere.attached.is_empty());
+            assert_eq!(
+                elsewhere.skipped,
+                [format!("{name} is over 20 MB, too big to attach.")]
+            );
+        }
+        let huge = read(&of("huge.mov", 50), true);
+        assert!(huge.attached.is_empty());
+        assert_eq!(huge.skipped, ["huge.mov is over 50 MB, too big to attach."]);
+        let gone = read(&dir.path().join("gone.txt"), true);
+        assert_eq!(gone.skipped, ["Aere couldn't read gone.txt."]);
+    }
 
-        let local = read_paths(std::slice::from_ref(&mov), true);
-        assert_eq!(local.attached.len(), 1);
-        assert!(local.skipped.is_empty());
-        assert_eq!(local.attached[0].mime, "video/quicktime");
-        assert_eq!(local.attached[0].local_path.as_deref(), Some(mov.as_path()));
-        assert!(local.attached[0].data.is_empty());
+    #[test]
+    fn no_more_than_there_is_room_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..4)
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.txt"));
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let read = read_paths(&files, true, 2);
+        assert_eq!(read.attached.len(), 2);
+        assert_eq!(read.skipped, [TOO_MANY]);
+        assert!(read_paths(&files, true, 4).skipped.is_empty());
+    }
 
-        let remote = read_paths(std::slice::from_ref(&mov), false);
-        assert!(remote.attached.is_empty());
-        assert_eq!(remote.skipped.len(), 1);
-        assert!(remote.skipped[0].contains("20 MB"));
+    #[test]
+    fn a_chip_says_what_it_is() {
+        let file = |name: &str, bytes: usize| {
+            detail(&PendingImage::file(name.into(), vec![0; bytes]).unwrap())
+        };
+        assert_eq!(file("a.pdf", 240_000), "PDF · 240 KB");
+        assert_eq!(file("LICENSE", 12), "File · 12 bytes");
+        assert_eq!(shortened("short.png"), "short.png");
+        let long = shortened("Screenshot 2026-12-29 at 05.45.12.png");
+        assert_eq!(long, "Screenshot 2…5.45.12.png");
+        assert_eq!(long.chars().count(), 24);
+    }
+
+    #[test]
+    fn what_the_box_had_no_room_for_is_named() {
+        assert_eq!(
+            left_out(&["a.png".into()]),
+            "a.png didn't fit back in the box (10 files at most): attach it again to send it."
+        );
+        assert_eq!(
+            left_out(&["a.png".into(), "b.txt".into()]),
+            "2 files didn't fit back in the box (10 at most): a.png, b.txt. Attach them again to send them."
+        );
     }
 
     #[test]

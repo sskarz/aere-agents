@@ -1046,12 +1046,16 @@ fn a_call_too_many_is_refused_and_holds_nothing_up() {
 fn one_that_is_ended_lets_go_of_whoever_waits() {
     let (says, begun) = channel();
     let says = Mutex::new(says);
+    // Neither the server nor the wait for it ends by itself before the test gives up.
+    let (_held, never) = channel::<()>();
+    let never = Mutex::new(never);
     let there = site(move |_, _| {
         says.lock().unwrap().send(()).unwrap();
-        std::thread::sleep(LONG);
+        _ = never.lock().unwrap().recv();
     });
     let (hooks, heads) = hooks(None);
-    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    let web = web::Web::patient(there, BTreeMap::new(), hooks, LONG * 10);
+    let server = Server::Web(web);
     let ends = server.ender().unwrap();
     std::thread::scope(|scope| {
         let waits = scope.spawn(|| server.say(HELLO));
@@ -1062,13 +1066,14 @@ fn one_that_is_ended_lets_go_of_whoever_waits() {
             waits.join().unwrap();
             done.send(()).unwrap();
         });
-        is_done.recv_timeout(Duration::from_secs(5)).unwrap();
+        is_done.recv_timeout(LONG).unwrap();
     });
     assert_eq!(heads.hears.recv_timeout(LONG), Ok(Heard::Over));
     server.say(call(1));
     drop(server);
-    let after = heads.hears.recv_timeout(Duration::from_millis(300));
-    assert!(after.is_err(), "nothing after it");
+    // Nothing came after it, and nobody is left who could say something.
+    let after = heads.hears.recv_timeout(LONG);
+    assert_eq!(after, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
 }
 
 #[test]

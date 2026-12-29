@@ -3,6 +3,9 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
+mod earlier;
+pub use earlier::said_in;
+
 use crate::held::{MAX_REVIEW, Step, held, is_refusal};
 use loft_harness::counts::Counts;
 use loft_harness::{
@@ -1042,7 +1045,9 @@ impl Translator {
         let instructions = self.instructions();
         let request = match (self.resume.clone(), self.fork_from.clone()) {
             (Some(id), _) => {
-                let mut params = json!({ "threadId": id });
+                // Not where it ran before: that folder may be gone, and this
+                // is the one whose files the person was asked about.
+                let mut params = json!({ "threadId": id, "cwd": self.cwd });
                 if let Some(text) = instructions {
                     params["developerInstructions"] = json!(text);
                 }
@@ -2232,6 +2237,11 @@ impl Translator {
                     self.compacting = item.get("id").and_then(Value::as_str).map(str::to_owned);
                 }
                 self.passes(item);
+                if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+                    let text = item.pointer("/content/0/text").and_then(Value::as_str);
+                    let read = text.map(|t| Out::Event(HarnessEvent::Read(t.to_owned())));
+                    return read.into_iter().collect();
+                }
                 item_started(item, &self.cwd)
                     .map(|e| vec![Out::Event(e)])
                     .unwrap_or_default()
@@ -2512,7 +2522,11 @@ impl Translator {
                 }
                 let item = (str_at(p, "/threadId"), str_at(p, "/itemId"));
                 let changes = self.changes.get(&item).cloned().unwrap_or_default();
-                let paths: Vec<String> = changes.iter().map(|c| str_at(c, "/path")).collect();
+                // Where a file is moved to as well.
+                let places = changes
+                    .iter()
+                    .flat_map(|c| [str_at(c, "/path"), str_at(c, "/kind/move_path")]);
+                let paths: Vec<String> = places.filter(|p| !p.is_empty()).collect();
                 shown = paths.iter().any(|path| !path.trim().is_empty());
                 let title = match paths.as_slice() {
                     [] => String::new(),
@@ -2523,6 +2537,18 @@ impl Translator {
                     [] => {}
                     [one] => input["file_path"] = json!(one),
                     all => input["files"] = json!(all),
+                }
+                // What is gone from its place after it: a yes to edits is none to that.
+                let is_gone = |c: &&Value| {
+                    str_at(c, "/kind/type") == "delete" || !str_at(c, "/kind/move_path").is_empty()
+                };
+                let removes: Vec<String> = changes
+                    .iter()
+                    .filter(is_gone)
+                    .map(|c| str_at(c, "/path"))
+                    .collect();
+                if !removes.is_empty() {
+                    input["removes"] = json!(removes);
                 }
                 let mut detail =
                     json!({ "tool": "Edit", "input": input, "decision_reason": reason });
@@ -3731,6 +3757,8 @@ mod tests {
         ] {
             let (called, params) = started(None, resume, fork);
             assert_eq!(called, method);
+            // Not where a conversation ran before.
+            assert_eq!(params["cwd"], "/w");
             // Nor which mode to run in, unless one was picked.
             assert!(params.get("approvalPolicy").is_none(), "{params}");
             assert!(params.get("developerInstructions").is_none(), "{params}");
@@ -4230,14 +4258,19 @@ mod tests {
         };
         t.on_line(&item("item/started", json!([one, two])));
         let (title, detail) = ask(&mut t, 1);
-        assert_eq!(title, "Edit: /w/a.rs +1 more");
-        assert_eq!(detail["input"]["files"], json!(["/w/a.rs", "/w/b.rs"]));
+        assert_eq!(title, "Edit: /w/a.rs +2 more");
+        assert_eq!(
+            detail["input"]["files"],
+            json!(["/w/a.rs", "/w/b.rs", "/etc/c"])
+        );
+        assert_eq!(detail["input"]["removes"], json!(["/w/b.rs"]));
         assert_eq!(
             detail["diff"],
             "add /w/a.rs\n+x\nupdate /w/b.rs → /etc/c\n+x"
         );
         t.on_line(&item("item/started", json!([one])));
-        assert_eq!(ask(&mut t, 2).1["input"]["file_path"], "/w/a.rs");
+        let input = ask(&mut t, 2).1["input"].take();
+        assert_eq!(input, json!({ "file_path": "/w/a.rs" }));
         // Done: nothing of it stays.
         t.on_line(&item("item/completed", json!([one])));
         assert!(t.changes.is_empty());
@@ -4677,6 +4710,24 @@ echo two"###,
             Out::Send(v) if v["method"] == method => Some(v),
             _ => None,
         })
+    }
+
+    #[test]
+    fn codex_says_which_message_it_read() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T".into());
+        t.turn_id = Some("U".into());
+        let read = json!({"method": "item/started", "params": {"threadId": "T", "turnId": "U", "item":
+            {"type": "userMessage", "id": "m", "content": [{"type": "text", "text": "and this"}]}}});
+        let out = t.on_value(&read);
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Read(text))] if text == "and this"),
+            "{out:?}"
+        );
+        // One with only a picture has no words to go by.
+        let picture = json!({"method": "item/started", "params": {"threadId": "T", "turnId": "U", "item":
+            {"type": "userMessage", "id": "n", "content": [{"type": "localImage", "path": "/a.png"}]}}});
+        assert!(t.on_value(&picture).is_empty());
     }
 
     #[test]

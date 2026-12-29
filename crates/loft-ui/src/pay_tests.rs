@@ -207,7 +207,7 @@ fn the_newest_answer_counts(cx: &mut TestAppContext) {
 fn the_list_stands_under_who_they_come_from(cx: &mut TestAppContext) {
     let (mut app, _engine) = with_a_chat(cx);
     is_on(&mut app, "opencode", Some("a/opus"));
-    app.clicks("model-picker");
+    app.clicks("choice-model");
     let headings = [
         "models of OpenCode Go",
         "models of Anthropic",
@@ -235,11 +235,11 @@ fn the_list_stands_under_who_they_come_from(cx: &mut TestAppContext) {
     // It is between its heading and the next one.
     let free = app.cx.debug_bounds("go/free pays Free").unwrap().top();
     assert!(tops[0] < free && free < tops[1]);
-    app.clicks("model-picker");
+    app.clicks("choice-model");
 
     // Of an agent with one account it stands over all of them, once.
     is_on(&mut app, "claude", None);
-    app.clicks("model-picker");
+    app.clicks("choice-model");
     assert!(app.sees("picker pays Max plan"));
     assert!(!app.sees("opus pays Max plan"));
 }
@@ -268,7 +268,7 @@ fn the_name_gives_way_and_the_tag_stays_whole(cx: &mut TestAppContext) {
     for width in [1600., 1200., 900., 700., 480., 380.] {
         app.cx.simulate_resize(size(px(width), px(800.)));
         app.draws();
-        let button = app.cx.debug_bounds("model-picker").unwrap();
+        let button = app.cx.debug_bounds("choice-model").unwrap();
         let tag = app.cx.debug_bounds(tag).unwrap();
         assert_eq!(tag.size, whole, "at {width}");
         assert!(

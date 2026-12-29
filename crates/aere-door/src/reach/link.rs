@@ -1,10 +1,17 @@
-//! One machine that this one opens: how it is reached, and what it says of itself. That stays while it is away.
+//! One machine that this one opens: how it is reached, what it says, and what the person does there.
+//!
+//! What it said stays while it is away. A press that got no answer before the line broke is sent again with its id once it is back: that
+//! machine does it once.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aere_secure::{DeviceHandshake, DeviceStep, Identity, clean_name};
-use aere_wire::{About, DeviceKind, Ending, Event, Greeting, Numbered, Refusal, Request};
+use aere_secure::{DeviceHandshake, DeviceStep, Identity};
+use aere_wire::{About, Chat, DeviceKind, Ending, Event, Greeting, Id, Numbered, Refusal, Request};
+use loft_protocol::MachineFolders;
+
+use super::said::{Said, folders};
 
 /// A line has to be there by then, and the greeting done.
 const REACH_TIME: Duration = Duration::from_secs(40);
@@ -16,8 +23,16 @@ const ANSWER_TIME: Duration = Duration::from_secs(20);
 const HINT_PAUSE: Duration = Duration::from_secs(10);
 /// Between two tries, at most.
 const MAX_PAUSE: Duration = Duration::from_secs(300);
-/// Projects whose names are kept.
-const MAX_PROJECTS: usize = 500;
+/// A press isn't sent again after this long: the person has moved on, and so may that chat have.
+const PRESS_LIFETIME: Duration = Duration::from_secs(120);
+/// Chats on screen here at once.
+const MAX_WATCHED: usize = 32;
+/// Presses that wait for an answer.
+const MAX_PRESSES: usize = 64;
+
+pub(crate) const UNSURE: &str =
+    "The connection dropped, so it may not have arrived. Look at the chat before you try again.";
+pub(crate) const NOT_THERE: &str = "That machine isn\u{2019}t reachable now.";
 
 /// How it is reached now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +52,8 @@ pub(crate) enum State {
 pub(crate) enum Trouble {
     /// No answer: asleep, off, or on another network. Or nothing of Aere's answers.
     Unreachable,
+    /// The machine is there, and nothing of Aere's answers.
+    Closed,
     /// It was there, and then the line broke.
     Lost,
     Refused(Refusal),
@@ -51,7 +68,9 @@ impl Trouble {
     /// For the person.
     pub fn text(&self) -> &'static str {
         const SHARING_OFF: &str = "It lets no other machine in now. Connect it again.";
+        const NOT_OPEN: &str = "Aere isn\u{2019}t open there.";
         match self {
+            Self::Closed => NOT_OPEN,
             Self::Unreachable => {
                 "It isn\u{2019}t reachable. It may be asleep or off, on another network, or Aere isn\u{2019}t open there."
             }
@@ -66,7 +85,7 @@ impl Trouble {
                 Refusal::SharingOff => SHARING_OFF,
                 Refusal::HostIsOlder => "Aere there is too old for this one. Update it there.",
                 Refusal::DeviceIsOlder => "Aere here is too old for that one. Update it here.",
-                Refusal::NotOpen => "Aere isn\u{2019}t open there.",
+                Refusal::NotOpen => NOT_OPEN,
                 Refusal::NotLooking => {
                     "It doesn\u{2019}t know this computer. Open the page for connecting on both, then connect it."
                 }
@@ -88,7 +107,7 @@ impl Trouble {
     /// Whether it may be fine again without the person doing something.
     fn may_pass(&self, was_known: bool) -> bool {
         match self {
-            Self::Unreachable | Self::Lost => true,
+            Self::Unreachable | Self::Closed | Self::Lost => true,
             Self::Refused(why) => match why {
                 Refusal::NotOpen => true,
                 Refusal::TryLater => was_known,
@@ -120,8 +139,34 @@ pub(crate) enum Act {
     Changed,
     /// Where it is now.
     IsAt(About),
+    /// This chat is another one now, or gone.
+    Chat(Id),
+    /// `problem`: why it wasn't done.
+    Done {
+        press: String,
+        problem: Option<String>,
+    },
+    /// `None`: it didn't say.
+    Folders {
+        id: String,
+        folders: Option<MachineFolders>,
+    },
     /// Whether it answered [`Link::check`].
     IsThere(bool),
+}
+
+#[derive(Default)]
+struct Watched {
+    /// So many show it here.
+    count: usize,
+    chat: Option<Chat>,
+    is_gone: bool,
+}
+
+struct Press {
+    id: String,
+    request: Request,
+    until: Instant,
 }
 
 pub(crate) struct Link {
@@ -137,8 +182,13 @@ pub(crate) struct Link {
     handshake: Option<DeviceHandshake>,
     /// It proved that it is the one that is looked for.
     is_it: bool,
-    /// Their names, as it last said.
-    projects: Option<Vec<String>>,
+    /// The number of the next line from there.
+    expected: i64,
+    said: Option<Said>,
+    watched: HashMap<Id, Watched>,
+    presses: VecDeque<Press>,
+    /// Folders that it was asked for.
+    looks: HashSet<String>,
     is_checking: bool,
     tries: u32,
     dialed_at: Option<Instant>,
@@ -174,7 +224,11 @@ impl Link {
             state: State::Off,
             handshake: None,
             is_it: false,
-            projects: None,
+            expected: 1,
+            said: None,
+            watched: HashMap::new(),
+            presses: VecDeque::new(),
+            looks: HashSet::new(),
             is_checking: false,
             tries: 0,
             dialed_at: None,
@@ -190,9 +244,18 @@ impl Link {
         &self.state
     }
 
-    /// Their names, also while it is away.
-    pub fn projects(&self) -> Option<&[String]> {
-        self.projects.as_deref()
+    /// What it last said, also while it is away.
+    pub fn said(&self) -> Option<&Said> {
+        self.said.as_ref()
+    }
+
+    /// `None`: it hasn't said yet. `Err`: it isn't there any more.
+    pub fn chat(&self, chat: Id) -> Option<Result<&Chat, ()>> {
+        let watched = self.watched.get(&chat)?;
+        match &watched.chat {
+            Some(chat) => Some(Ok(chat)),
+            None => watched.is_gone.then_some(Err(())),
+        }
     }
 
     /// It has to be connected again. Until it is, or lets this one in after all.
@@ -210,7 +273,12 @@ impl Link {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.again.into_iter().chain(self.patience).min()
+        let press = self.presses.front().map(|press| press.until);
+        self.again
+            .into_iter()
+            .chain(self.patience)
+            .chain(press)
+            .min()
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -224,6 +292,8 @@ impl Link {
         if self.again.take_if(|at| *at <= now).is_some() {
             self.dial(now);
         }
+        // Also while it is there: one that never says what came of a press mustn't come back to it when the person has gone on.
+        self.let_presses_go(now);
     }
 
     pub fn is_on(&self) -> bool {
@@ -302,6 +372,14 @@ impl Link {
         self.out
             .push(Act::Send(aere_wire::line(&handshake.hello())));
         self.handshake = Some(handshake);
+        self.expected = 1;
+    }
+
+    /// Something is at its address that refuses the line.
+    pub fn is_closed(&mut self, now: Instant) {
+        if self.state == State::Reaching {
+            self.stop(Trouble::Closed, now);
+        }
     }
 
     /// There is no line, or not any more.
@@ -318,6 +396,7 @@ impl Link {
     pub fn close(&mut self) {
         self.hang_up();
         self.again = None;
+        self.finish_presses(|_| true);
         self.set(State::Off);
     }
 
@@ -333,11 +412,14 @@ impl Link {
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(false));
         }
+        let looks = std::mem::take(&mut self.looks);
+        let none = |id| Act::Folders { id, folders: None };
+        self.out.extend(looks.into_iter().map(none));
     }
 
     fn stop(&mut self, why: Trouble, now: Instant) {
         self.hang_up();
-        let may_pass = why.may_pass(self.projects.is_some());
+        let may_pass = why.may_pass(self.said.is_some());
         self.needs_person |= !may_pass;
         // One that is being connected is the person's to try again.
         if !self.is_new && may_pass {
@@ -345,6 +427,9 @@ impl Link {
             // 2, 4, 8 … seconds.
             let pause = Duration::from_secs(1 << self.tries.min(9)).min(MAX_PAUSE);
             self.again = Some(now + pause);
+            self.let_presses_go(now);
+        } else {
+            self.finish_presses(|_| true);
         }
         self.set(State::Trouble(why));
         if std::mem::take(&mut self.is_hinted) && !self.is_new {
@@ -389,6 +474,7 @@ impl Link {
                     host: host.clone(),
                     name: name.clone(),
                 });
+                self.catch_up(now);
             }
         }
         if self.is_new {
@@ -399,6 +485,31 @@ impl Link {
     /// Both people said yes: from now on it is tried again by itself.
     pub fn is_kept(&mut self) {
         self.is_new = false;
+    }
+
+    /// It is there again: what was missed, and what the person did meanwhile.
+    fn catch_up(&mut self, now: Instant) {
+        self.let_presses_go(now);
+        let watched = self.watched.iter();
+        let watch = watched.map(|(chat, watched)| Request::Watch {
+            chat: *chat,
+            have: watched.chat.as_ref().map(Chat::mark),
+            most: None,
+        });
+        let presses = self.presses.iter().map(|press| press.request.clone());
+        for request in watch.chain(presses).collect::<Vec<_>>() {
+            self.ask(&request, now);
+        }
+    }
+
+    /// Something of theirs has to come soon.
+    fn ask(&mut self, request: &Request, now: Instant) {
+        // (Nothing can come of it, and what is going on meanwhile, such as its person's answer, takes its own time.)
+        if !self.is_on() {
+            return;
+        }
+        self.say(request);
+        self.patience.get_or_insert(now + ANSWER_TIME);
     }
 
     pub fn say(&mut self, request: &Request) {
@@ -413,8 +524,7 @@ impl Link {
             return self.out.push(Act::IsThere(false));
         }
         if !std::mem::replace(&mut self.is_checking, true) {
-            self.say(&Request::Ping {});
-            self.patience.get_or_insert(now + ANSWER_TIME);
+            self.ask(&Request::Ping {}, now);
         }
     }
 
@@ -426,21 +536,156 @@ impl Link {
         if std::mem::take(&mut self.is_checking) {
             self.out.push(Act::IsThere(true));
         }
-        let numbered = aere_wire::read::<Numbered>(line);
-        match numbered.and_then(|numbered| numbered.event) {
+        let Some(numbered) = aere_wire::read::<Numbered>(line) else {
+            return;
+        };
+        if numbered.n != self.expected {
+            // None can go missing on one line. If one did, everything on screen is asked for again.
+            for chat in self.watched.keys().copied().collect::<Vec<_>>() {
+                self.watch_anew(chat, now);
+            }
+        }
+        self.expected = numbered.n.saturating_add(1);
+        match numbered.event {
             Some(Event::Projects { projects }) => {
-                if let Some(about) = projects.about {
+                let mut projects = *projects;
+                if let Some(about) = projects.about.take() {
                     self.out.push(Act::IsAt(about));
                 }
-                let names = projects.projects.iter().take(MAX_PROJECTS);
-                let names = Some(names.map(|project| clean_name(&project.name)).collect());
-                if self.projects != names {
-                    self.projects = names;
+                let said = Some(Said::new(projects));
+                if self.said != said {
+                    self.said = said;
                     self.out.push(Act::Changed);
                 }
             }
+            Some(Event::Chat { chat }) => {
+                if let Some(watched) = self.watched.get_mut(&chat.id) {
+                    let id = chat.id;
+                    watched.is_gone = false;
+                    // (A machine keeps to the limits before it sends. One that doesn't is held to them here.)
+                    watched.chat = Some(chat.received());
+                    self.out.push(Act::Chat(id));
+                }
+            }
+            Some(Event::Changed { change }) => {
+                let change = change.fitted();
+                let id = change.chat;
+                let Some(watched) = self.watched.get_mut(&id) else {
+                    return;
+                };
+                if watched
+                    .chat
+                    .as_mut()
+                    .is_some_and(|chat| chat.apply(&change))
+                {
+                    self.out.push(Act::Chat(id));
+                } else {
+                    self.watch_anew(id, now);
+                }
+            }
+            Some(Event::Gone { chat }) => {
+                if let Some(watched) = self.watched.get_mut(&chat) {
+                    watched.chat = None;
+                    watched.is_gone = true;
+                    self.out.push(Act::Chat(chat));
+                }
+            }
+            Some(Event::Done { id, problem }) => {
+                let at = self.presses.iter().position(|press| press.id == id);
+                if at.and_then(|at| self.presses.remove(at)).is_some() {
+                    self.out.push(Act::Done { press: id, problem });
+                }
+            }
+            Some(Event::Folders { id, folders: found }) => {
+                if self.looks.remove(&id) {
+                    let folders = Some(folders(found));
+                    self.out.push(Act::Folders { id, folders });
+                }
+            }
             Some(Event::Ended { why }) => self.stop(Trouble::Ended(why), now),
+            // To a phone, to one that offered its browser, or from a newer Aere.
             _ => {}
         }
+    }
+
+    fn watch_anew(&mut self, chat: Id, now: Instant) {
+        let watch = Request::Watch {
+            chat,
+            have: None,
+            most: None,
+        };
+        self.ask(&watch, now);
+    }
+
+    // What the person does
+
+    /// Every `watch` has its `unwatch`: two windows may show the same chat. False: too many are on screen.
+    pub fn watch(&mut self, chat: Id, now: Instant) -> bool {
+        if self.watched.len() >= MAX_WATCHED && !self.watched.contains_key(&chat) {
+            return false;
+        }
+        let watched = self.watched.entry(chat).or_default();
+        watched.count += 1;
+        if watched.count == 1 {
+            self.watch_anew(chat, now);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn watched(&self) -> usize {
+        self.watched.len()
+    }
+
+    pub fn unwatch(&mut self, chat: Id) {
+        let Some(watched) = self.watched.get_mut(&chat) else {
+            return;
+        };
+        watched.count -= 1;
+        if watched.count == 0 {
+            self.watched.remove(&chat);
+            self.say(&Request::Unwatch { chat });
+        }
+    }
+
+    /// A request with an id of its own. [`Act::Done`] says what came of it.
+    pub fn press(&mut self, request: Request, now: Instant) {
+        let Some(id) = request.press().map(str::to_owned) else {
+            return self.say(&request);
+        };
+        if !self.is_on() || self.presses.len() >= MAX_PRESSES {
+            let problem = Some(NOT_THERE.to_owned());
+            return self.out.push(Act::Done { press: id, problem });
+        }
+        self.ask(&request, now);
+        self.presses.push_back(Press {
+            id,
+            request,
+            until: now + PRESS_LIFETIME,
+        });
+    }
+
+    /// The folders there, `None`: where to begin. A question, not a press: whoever still wants to know asks again.
+    pub fn folders(&mut self, id: String, path: Option<String>, now: Instant) {
+        if !self.is_on() {
+            return self.out.push(Act::Folders { id, folders: None });
+        }
+        self.looks.insert(id.clone());
+        self.ask(&Request::Folders { id, path }, now);
+    }
+
+    fn let_presses_go(&mut self, now: Instant) {
+        self.finish_presses(|press| press.until <= now);
+    }
+
+    fn finish_presses(&mut self, is_over: impl Fn(&Press) -> bool) {
+        let (over, left): (VecDeque<_>, _) = std::mem::take(&mut self.presses)
+            .into_iter()
+            .partition(is_over);
+        self.presses = left;
+        self.out.extend(over.into_iter().map(|press| Act::Done {
+            press: press.id,
+            problem: Some(UNSURE.to_owned()),
+        }));
     }
 }

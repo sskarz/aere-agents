@@ -632,6 +632,8 @@ pub(crate) fn open_card(
             .centered()
             .w(crate::theme::dialog_width(window, 480.))
             .title(title)
+            // (A press beside it would throw away what was typed.)
+            .overlay_closable(false)
             .child(shown.0.clone())
             // (↩ is the card's own.)
             .on_ok(|_, _, _| false)
@@ -679,8 +681,11 @@ impl Render for ToolCard {
                             .xsmall()
                             .disabled(is_busy)
                             .tooltip("Remove this key")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .debug_selector(|| "remove key".into())
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.keys.retain(|line| line.id != id);
+                                // (It took the keys away with it.)
+                                this.name.update(cx, |name, cx| name.focus(window, cx));
                                 this.edited(cx);
                             })),
                     )

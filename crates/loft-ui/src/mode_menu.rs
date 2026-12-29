@@ -1,9 +1,9 @@
-//! How much an agent may do without asking: the mode under the message, its
-//! menu, and what new chats start in. The modes are the agent's own; where it
+//! How much an agent may do without asking, and what its new chats start in
+//! (Settings; a chat's own list is in `model_picker.rs`). The modes are the agent's own; where it
 //! says nothing about one, Aere has a line for how much it allows.
 
 use crate::store::AppStore;
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -11,9 +11,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{
-    HarnessId, ModeInfo, PermissionMode, ThreadId, automatic_mode, mode_of, picked_mode,
-};
+use loft_protocol::{HarnessId, ModeInfo, PermissionMode, automatic_mode, picked_mode};
 use std::rc::Rc;
 
 /// How a mode looks: an eye reads, a hand asks, a pen edits, a shield checks,
@@ -106,15 +104,8 @@ fn rows(
 }
 
 type OnPick = Rc<dyn Fn(Option<&ModeInfo>, &mut Window, &mut App)>;
-type OnUsual = Rc<dyn Fn(Option<PermissionMode>, &mut Window, &mut App)>;
 
-fn draw(
-    rows: Vec<Row>,
-    modes: &[ModeInfo],
-    on_pick: &OnPick,
-    on_usual: Option<&OnUsual>,
-    p: &Palette,
-) -> AnyElement {
+fn draw(rows: Vec<Row>, on_pick: &OnPick, p: &Palette) -> AnyElement {
     let mut list = v_flex().gap(px(2.));
     for (ix, row) in rows.into_iter().enumerate() {
         let level = row.mode.as_ref().and_then(|m| m.level);
@@ -125,7 +116,6 @@ fn draw(
                 "As the agent's own settings say".into(),
             ),
         };
-        let usual = (on_usual.filter(|_| row.is_on && !row.is_usual)).zip(row.as_usual(modes));
         let on_pick = on_pick.clone();
         let mode = row.mode.clone();
         list = list.child(
@@ -158,100 +148,13 @@ fn draw(
                         )
                         .child(div().text_xs().text_color(p.muted_foreground).child(what)),
                 )
-                .when(row.is_usual && on_usual.is_some(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child("New chats"),
-                    )
-                })
-                .when_some(usual, |d, (on_usual, level)| {
-                    use gpui_kit::component::button::Button;
-                    let on_usual = on_usual.clone();
-                    d.child(
-                        Button::new("mode-usual")
-                            .cursor_pointer()
-                            .outline()
-                            .xsmall()
-                            .label("Use for new chats")
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_usual(level, window, cx);
-                            }),
-                    )
-                })
                 .on_click(move |_, window, cx| on_pick(mode.as_ref(), window, cx)),
         );
     }
     list.into_any_element()
 }
 
-/// The menu for `thread_id`. It stays open after a pick, so that the pick can
-/// be made the usual one.
-pub fn menu(
-    store: &Entity<AppStore>,
-    thread_id: &ThreadId,
-    window: &Window,
-    cx: &App,
-) -> AnyElement {
-    let p = Palette::of(cx);
-    let read = store.read(cx);
-    let thread = read.threads.get(thread_id);
-    let Some(thread) = thread.and_then(|t| t.read(cx).model.as_ref().map(|m| m.thread.clone()))
-    else {
-        return div().into_any_element();
-    };
-    let modes = read.modes_of(&thread).to_vec();
-    let agent = thread.harness.clone();
-    // An agent the person added has no such setting, and another computer's
-    // are set there.
-    let usual = read.usual_modes.get(agent.as_str()).copied();
-    let usual = usual.filter(|_| !read.is_elsewhere());
-    let rows = rows(&modes, mode_of(&thread, &modes), usual.flatten());
-    let on_pick: OnPick = {
-        let (store, thread_id, agent) = (store.clone(), thread_id.clone(), agent.clone());
-        Rc::new(move |mode, _, cx| {
-            let level = mode.and_then(|m| m.level.filter(|_| !m.at_least));
-            let id = mode.and_then(|m| m.id.clone());
-            store.update(cx, |s, cx| {
-                s.set_permission_mode(thread_id.clone(), level, id, agent.clone(), cx);
-            });
-        })
-    };
-    let on_usual = usual.is_some().then(|| -> OnUsual {
-        let (store, agent) = (store.clone(), agent.clone());
-        Rc::new(move |level, _, cx| {
-            store.update(cx, |s, cx| s.set_usual_mode(&agent, level, cx));
-        })
-    });
-    let name = crate::workspace::harness_name(&agent);
-    v_flex()
-        .w(theme::popover_width(window, 360.))
-        .p(px(6.))
-        .gap(px(4.))
-        .child(
-            div()
-                .px(px(10.))
-                .pt(px(6.))
-                .pb(px(2.))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.muted_foreground)
-                .child(format!("What {name} may do")),
-        )
-        .child(
-            div()
-                .id("mode-list")
-                .max_h(window.viewport_size().height * 0.6)
-                .overflow_y_scroll()
-                .child(draw(rows, &modes, &on_pick, on_usual.as_ref(), &p)),
-        )
-        .into_any_element()
-}
-
-/// The same modes, to pick what new chats of `agent` start in.
+/// The modes of `agent`, to pick what its new chats start in.
 pub fn usual(
     store: &Entity<AppStore>,
     agent: &HarnessId,
@@ -292,7 +195,7 @@ pub fn usual(
             on_usual(level, window, cx);
         }
     });
-    draw(rows, &modes, &on_pick, None, p)
+    draw(rows, &on_pick, p)
 }
 
 #[cfg(test)]

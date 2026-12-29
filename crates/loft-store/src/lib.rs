@@ -11,13 +11,14 @@
 
 use anyhow::{Context as _, Result};
 use loft_protocol::{
-    Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemId, Project, ProjectId,
-    RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn,
+    Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId, Project,
+    ProjectId, RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn, TurnStatus,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -173,6 +174,42 @@ const MIGRATIONS: &[&str] = &[
             OR json_extract(data, '$.starts_again')
             OR json_extract(data, '$.handover') IS NOT NULL;
     "#,
+    // 9: when each thread was last used, and whether its agent finished
+    // something that nobody has looked at. Not kept in the threads alone:
+    // whoever changes one writes it whole, with what it knew of these.
+    r#"
+    CREATE TABLE IF NOT EXISTS marks (
+        thread_id  TEXT PRIMARY KEY,
+        used_at_ms INTEGER NOT NULL DEFAULT 0,
+        is_unread  INTEGER NOT NULL DEFAULT 0,
+        -- A turn ended, but what it left running in the background hadn't.
+        has_ended  INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO marks(thread_id, used_at_ms)
+        SELECT thread_id, MAX(CASE 'integer'
+                WHEN json_type(data, '$.ended_at_ms') THEN json_extract(data, '$.ended_at_ms')
+                WHEN json_type(data, '$.started_at_ms') THEN json_extract(data, '$.started_at_ms')
+                ELSE 0 END)
+        FROM turns WHERE json_valid(data) GROUP BY thread_id;
+    UPDATE threads
+        SET data = json_set(data, '$.used_at_ms',
+            (SELECT used_at_ms FROM marks WHERE thread_id = threads.id))
+        WHERE json_valid(data) AND id IN (SELECT thread_id FROM marks);
+    "#,
+    // 10: several projects may work in the same folder, and one's folder can
+    // change. (SQLite can't take a UNIQUE away: the table is made anew.)
+    r#"
+    CREATE TABLE projects_new (
+        id            TEXT PRIMARY KEY,
+        root_path     TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        data          TEXT NOT NULL
+    );
+    INSERT INTO projects_new SELECT id, root_path, created_at_ms, data FROM projects;
+    DROP TABLE projects;
+    ALTER TABLE projects_new RENAME TO projects;
+    CREATE INDEX projects_root ON projects(root_path);
+    "#,
 ];
 
 const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
@@ -204,11 +241,101 @@ const MAX_SOUGHT: usize = 200;
 
 pub struct Store {
     conn: Connection,
+    /// What nobody is to see now, though it is all still there.
+    aside: Aside,
     /// The copy made before the last upgrade, while there may be one.
     copy: Option<PathBuf>,
     /// The daemon as a test kills it.
     #[cfg(feature = "test-support")]
     pub life: Life,
+}
+
+/// Threads and projects that the person deleted and can still take back
+/// (`Event::ThreadAside`). Kept in memory alone: for a daemon that is killed
+/// meanwhile, nothing was deleted.
+#[derive(Default)]
+struct Aside {
+    threads: HashSet<ThreadId>,
+    projects: HashSet<ProjectId>,
+}
+
+impl Aside {
+    fn is_empty(&self) -> bool {
+        self.threads.is_empty() && self.projects.is_empty()
+    }
+
+    fn has(&self, thread: &Thread) -> bool {
+        self.threads.contains(&thread.id) || self.projects.contains(&thread.project_id)
+    }
+
+    /// Whether `event` is about something nobody is to see.
+    fn hides(&self, conn: &Connection, event: &Event) -> Result<bool> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        Ok(match event {
+            // They say themselves that it goes, or is back.
+            Event::ThreadDeleted { .. }
+            | Event::ProjectRemoved { .. }
+            | Event::ThreadAside { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. } => false,
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => self.has(thread),
+            Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
+                self.projects.contains(&project.id)
+            }
+            Event::NotesChanged { project_id }
+            | Event::AllowedChanged { project_id }
+            | Event::ProjectContextChanged { project_id }
+            | Event::ArtifactsChanged { project_id, .. } => self.projects.contains(project_id),
+            Event::AutomationUpdated { automation } => {
+                self.projects.contains(&automation.spec.project_id)
+            }
+            Event::NoticeShown { project_id, .. } => self.projects.contains(project_id),
+            Event::AutomationDeleted { .. }
+            | Event::MarketplacesChanged
+            | Event::ModelsChanged { .. }
+            | Event::DeleteSettled { .. }
+            | Event::NoticeGone { .. } => false,
+            Event::TurnStarted { .. }
+            | Event::TurnUpdated { .. }
+            | Event::ItemUpserted { .. }
+            | Event::RequestOpened { .. }
+            | Event::RequestUpdated { .. }
+            | Event::QueueUpdated { .. } => match event.thread_id() {
+                Some(thread) if self.threads.contains(thread) => true,
+                Some(thread) if !self.projects.is_empty() => project_of(conn, thread)?
+                    .is_some_and(|project| self.projects.contains(&project)),
+                _ => false,
+            },
+        })
+    }
+
+    fn hear(&mut self, event: &Event) {
+        match event {
+            Event::ThreadAside { thread_id } => {
+                self.threads.insert(thread_id.clone());
+            }
+            Event::ThreadBack { thread } => {
+                self.threads.remove(&thread.id);
+            }
+            Event::ThreadDeleted { thread_id } => {
+                self.threads.remove(thread_id);
+            }
+            Event::ProjectAside { project_id } => {
+                self.projects.insert(project_id.clone());
+            }
+            Event::ProjectBack { project } => {
+                self.projects.remove(&project.id);
+            }
+            Event::ProjectRemoved { project_id } => {
+                self.projects.remove(project_id);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A daemon that a test ends at a chosen point: after so many writes none is
@@ -314,6 +441,7 @@ impl Store {
         )?;
         let mut store = Self {
             conn,
+            aside: Aside::default(),
             copy,
             #[cfg(feature = "test-support")]
             life: Life::default(),
@@ -344,16 +472,31 @@ impl Store {
             self.copy_to(copy)
                 .context("copying what is there before the upgrade")?;
         }
+        // A table that others refer to may be made anew: that is looked at
+        // again before each step counts. (Inside a transaction the setting
+        // does nothing.)
+        self.conn.pragma_update(None, "foreign_keys", false)?;
+        let done = self.migrate_from(version);
+        self.conn.pragma_update(None, "foreign_keys", true)?;
+        done?;
+        self.rewrite();
+        self.empty_log();
+        Ok(())
+    }
+
+    fn migrate_from(&mut self, version: usize) -> Result<()> {
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = self.conn.transaction()?;
+            let lost = "SELECT COUNT(*) FROM pragma_foreign_key_check";
+            let before: i64 = tx.query_row(lost, [], |r| r.get(0))?;
             tx.execute_batch(sql)
                 .with_context(|| format!("migration {}", i + 1))?;
+            let after: i64 = tx.query_row(lost, [], |r| r.get(0))?;
+            anyhow::ensure!(after <= before, "migration {} lost something", i + 1);
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
             tracing::info!(version = i + 1, "applied migration");
         }
-        self.rewrite();
-        self.empty_log();
         Ok(())
     }
 
@@ -414,7 +557,9 @@ impl Store {
     // -- writes -------------------------------------------------------------
 
     /// Number events and apply them to projections atomically. One about a
-    /// thread that is deleted (what its agent still said) is left out.
+    /// thread that is deleted (what its agent still said) is left out. One
+    /// about something set aside is written down and not in what is returned:
+    /// nobody hears of it.
     pub fn commit(&mut self, events: Vec<Event>) -> Result<Vec<EventEnvelope>> {
         self.commit_with(events, &[])
     }
@@ -441,7 +586,11 @@ impl Store {
             )?;
         }
         let mut out = Vec::with_capacity(events.len());
-        let mut deleted = false;
+        let (mut deleted, mut finished) = (false, Vec::new());
+        let mut aside = Aside {
+            threads: self.aside.threads.clone(),
+            projects: self.aside.projects.clone(),
+        };
         for event in events {
             let has_thread = match (&event, event.thread_id()) {
                 (Event::ThreadCreated { .. } | Event::ThreadDeleted { .. }, _) | (_, None) => true,
@@ -457,17 +606,51 @@ impl Store {
                     | Event::ProjectRemoved { .. }
                     | Event::AutomationDeleted { .. }
             );
+            finished.extend(note_use(&tx, &event)?);
             apply(&tx, &event)?;
-            out.push(numbered(&tx, event)?);
+            aside.hear(&event);
+            if !aside.hides(&tx, &event)? {
+                out.push(numbered(&tx, event)?);
+            }
         }
-        say_who_waits(&tx, &mut out)?;
+        say_how_they_stand(&tx, &mut out, &finished)?;
         tx.commit()?;
+        self.aside = aside;
         #[cfg(feature = "test-support")]
         self.life.wrote();
         if deleted {
             self.drop_copy();
             self.empty_log();
         }
+        Ok(out)
+    }
+
+    /// The person looked at these threads. Answers what is to be told of it.
+    pub fn mark_seen(&mut self, threads: &[ThreadId]) -> Result<Vec<EventEnvelope>> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        let tx = self.conn.transaction()?;
+        let mut out = Vec::new();
+        for id in threads {
+            let sql = "UPDATE marks SET is_unread = 0 WHERE thread_id = ?1 AND is_unread";
+            if tx.prepare_cached(sql)?.execute([id.as_str()])? == 0 {
+                continue;
+            }
+            let Some(mut thread) = stored_thread(&tx, id)? else {
+                continue;
+            };
+            thread.is_unread = false;
+            if self.aside.has(&thread) {
+                apply(&tx, &Event::ThreadUpdated { thread })?;
+                continue;
+            }
+            let event = Event::ThreadUpdated { thread };
+            apply(&tx, &event)?;
+            out.push(numbered(&tx, event)?);
+        }
+        tx.commit()?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
         Ok(out)
     }
 
@@ -633,17 +816,43 @@ impl Store {
         Ok(seq as u64)
     }
 
+    /// All but those set aside, as in everything here that doesn't say
+    /// otherwise.
     pub fn projects(&self) -> Result<Vec<Project>> {
-        self.query_data("SELECT data FROM projects ORDER BY created_at_ms", [])
+        let mut projects = self.projects_and_aside()?;
+        projects.retain(|project| !self.aside.projects.contains(&project.id));
+        Ok(projects)
+    }
+
+    /// With those set aside: for what must not take their folders for free.
+    pub fn projects_and_aside(&self) -> Result<Vec<Project>> {
+        self.query_data(
+            "SELECT data FROM projects ORDER BY created_at_ms, rowid",
+            [],
+        )
     }
 
     pub fn project(&self, id: &ProjectId) -> Result<Option<Project>> {
+        if self.aside.projects.contains(id) {
+            return Ok(None);
+        }
+        self.project_even_aside(id)
+    }
+
+    pub fn project_even_aside(&self, id: &ProjectId) -> Result<Option<Project>> {
         self.query_one("SELECT data FROM projects WHERE id = ?1", [id.as_str()])
     }
 
+    /// The project whose (first) folder this is: the oldest, if there are
+    /// several.
     pub fn project_by_path(&self, root_path: &str) -> Result<Option<Project>> {
+        let project = self.project_by_path_even_aside(root_path)?;
+        Ok(project.filter(|project| !self.aside.projects.contains(&project.id)))
+    }
+
+    pub fn project_by_path_even_aside(&self, root_path: &str) -> Result<Option<Project>> {
         self.query_one(
-            "SELECT data FROM projects WHERE root_path = ?1",
+            "SELECT data FROM projects WHERE root_path = ?1 ORDER BY created_at_ms, rowid LIMIT 1",
             [root_path],
         )
     }
@@ -684,19 +893,41 @@ impl Store {
 
     /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
+        let mut automations = self.automations_and_aside()?;
+        automations.retain(|it| !self.aside.projects.contains(&it.spec.project_id));
+        Ok(automations)
+    }
+
+    pub fn automations_and_aside(&self) -> Result<Vec<Automation>> {
         self.query_data("SELECT data FROM automations ORDER BY created_at_ms", [])
     }
 
     pub fn automation(&self, id: &AutomationId) -> Result<Option<Automation>> {
-        self.query_one("SELECT data FROM automations WHERE id = ?1", [id.as_str()])
+        let automation: Option<Automation> =
+            self.query_one("SELECT data FROM automations WHERE id = ?1", [id.as_str()])?;
+        Ok(automation.filter(|it| !self.aside.projects.contains(&it.spec.project_id)))
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
+        let mut threads = self.threads_and_aside()?;
+        threads.retain(|thread| !self.aside.has(thread));
+        Ok(threads)
+    }
+
+    /// With those set aside: for what must not take their folders and
+    /// branches for free.
+    pub fn threads_and_aside(&self) -> Result<Vec<Thread>> {
         self.query_data("SELECT data FROM threads ORDER BY updated_at_ms DESC", [])
     }
 
     /// The threads of one project, as [`Store::threads`] orders them.
     pub fn threads_of(&self, project: &ProjectId) -> Result<Vec<Thread>> {
+        let mut threads = self.threads_of_and_aside(project)?;
+        threads.retain(|thread| !self.aside.has(thread));
+        Ok(threads)
+    }
+
+    pub fn threads_of_and_aside(&self, project: &ProjectId) -> Result<Vec<Thread>> {
         self.query_data(
             "SELECT data FROM threads WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
             [project.as_str()],
@@ -704,6 +935,11 @@ impl Store {
     }
 
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        let thread = self.thread_even_aside(id)?;
+        Ok(thread.filter(|thread| !self.aside.has(thread)))
+    }
+
+    pub fn thread_even_aside(&self, id: &ThreadId) -> Result<Option<Thread>> {
         self.query_one("SELECT data FROM threads WHERE id = ?1", [id.as_str()])
     }
 
@@ -1005,17 +1241,75 @@ fn numbered(conn: &Connection, event: Event) -> Result<EventEnvelope> {
     })
 }
 
-/// Put right what the threads of these events say about waiting for the
-/// person ([`Thread::waits_for_person`]), with an event more for one that has
-/// none of its own here.
-fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<()> {
+/// Write down when the event's thread was used, before the event is applied.
+/// Answers the thread if this ends a turn of its that nobody stopped.
+fn note_use(conn: &Connection, event: &Event) -> Result<Option<ThreadId>> {
+    let (thread, at) = match event {
+        Event::TurnStarted { turn } | Event::TurnUpdated { turn } => (
+            &turn.thread_id,
+            turn.ended_at_ms.unwrap_or(turn.started_at_ms),
+        ),
+        Event::ItemUpserted { item } => match &item.body {
+            ItemBody::UserMessage { from: None, .. } => (&item.thread_id, item.updated_at_ms),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    conn.prepare_cached(
+        "INSERT INTO marks(thread_id, used_at_ms) VALUES (?1, ?2)
+         ON CONFLICT(thread_id) DO UPDATE SET used_at_ms =
+            CASE WHEN used_at_ms > ?3 THEN excluded.used_at_ms
+                 ELSE MAX(used_at_ms, excluded.used_at_ms) END",
+    )?
+    // (The clock was ahead for a while: that doesn't last.)
+    .execute(params![thread.as_str(), at, now_ms()])?;
+    match event {
+        Event::TurnStarted { .. } => {
+            conn.prepare_cached(
+                "UPDATE marks SET is_unread = 0, has_ended = 0 WHERE thread_id = ?1",
+            )?
+            .execute([thread.as_str()])?;
+            Ok(None)
+        }
+        Event::TurnUpdated { turn }
+            if matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed) =>
+        {
+            // One that ended long ago may still be written again.
+            let sql = "SELECT 1 FROM turns
+                       WHERE id = ?1 AND json_extract(data, '$.status') = 'running'";
+            let was_running = conn.prepare_cached(sql)?.exists([turn.id.as_str()])?;
+            Ok(was_running.then(|| thread.clone()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Put right what the threads of these events say that isn't theirs to know:
+/// whether they wait for the person ([`Thread::waits_for_person`]), when they
+/// were used and whether anybody has looked since a turn `finished`. With an
+/// event more for one that has none of its own here.
+fn say_how_they_stand(
+    conn: &Connection,
+    events: &mut Vec<EventEnvelope>,
+    finished: &[ThreadId],
+) -> Result<()> {
     let mut threads: Vec<ThreadId> = Vec::new();
     for envelope in events.iter() {
-        if let Event::ThreadCreated { .. }
-        | Event::ThreadUpdated { .. }
-        | Event::RequestOpened { .. }
-        | Event::RequestUpdated { .. }
-        | Event::QueueUpdated { .. } = &envelope.event
+        let counts = match &envelope.event {
+            Event::ThreadCreated { .. }
+            | Event::ThreadUpdated { .. }
+            | Event::ThreadBack { .. }
+            | Event::TurnStarted { .. }
+            | Event::TurnUpdated { .. }
+            | Event::RequestOpened { .. }
+            | Event::RequestUpdated { .. }
+            | Event::QueueUpdated { .. } => true,
+            Event::ItemUpserted { item } => {
+                matches!(item.body, ItemBody::UserMessage { from: None, .. })
+            }
+            _ => false,
+        };
+        if counts
             && let Some(thread) = envelope.event.thread_id()
             && !threads.contains(thread)
         {
@@ -1025,7 +1319,9 @@ fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<(
     for id in threads {
         let mut own: Vec<&mut Thread> = (events.iter_mut())
             .filter_map(|envelope| match &mut envelope.event {
-                Event::ThreadCreated { thread } | Event::ThreadUpdated { thread }
+                Event::ThreadCreated { thread }
+                | Event::ThreadUpdated { thread }
+                | Event::ThreadBack { thread }
                     if thread.id == id =>
                 {
                     Some(thread)
@@ -1035,25 +1331,31 @@ fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<(
             .collect();
         let stored = match own.last() {
             Some(thread) => Some((**thread).clone()),
-            None => conn
-                .prepare_cached("SELECT data FROM threads WHERE id = ?1")?
-                .query_row([id.as_str()], |r| Ok(read(r.get_ref(0)?)))
-                .optional()?
-                .flatten(),
+            None => stored_thread(conn, &id)?,
         };
         // (Or deleted in the same stroke.)
         let Some(mut thread) = stored.filter(|_| thread_exists(conn, &id).unwrap_or(false)) else {
             continue;
         };
         let waits = waits_for_person(conn, &thread)?;
-        for thread in &mut own {
+        let (used, unread) = marks(conn, &thread, finished.contains(&id))?;
+        let is_right = |thread: &Thread| {
+            (thread.waits_for_person, thread.used_at_ms, thread.is_unread) == (waits, used, unread)
+        };
+        let put_right = |thread: &mut Thread| {
             thread.waits_for_person = waits;
+            thread.used_at_ms = used;
+            thread.is_unread = unread;
+        };
+        let was_right = is_right(&thread);
+        for thread in &mut own {
+            put_right(thread);
         }
-        if thread.waits_for_person == waits {
+        if was_right {
             continue;
         }
         let is_said = !own.is_empty();
-        thread.waits_for_person = waits;
+        put_right(&mut thread);
         let event = Event::ThreadUpdated { thread };
         apply(conn, &event)?;
         if !is_said {
@@ -1061,6 +1363,50 @@ fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<(
         }
     }
     Ok(())
+}
+
+fn stored_thread(conn: &Connection, id: &ThreadId) -> Result<Option<Thread>> {
+    Ok(conn
+        .prepare_cached("SELECT data FROM threads WHERE id = ?1")?
+        .query_row([id.as_str()], |r| Ok(read(r.get_ref(0)?)))
+        .optional()?
+        .flatten())
+}
+
+/// When the thread was last used, and whether its agent finished something
+/// that nobody has looked at: `has_finished` says that a turn ended now. What
+/// it left running in the background may end later, without a turn.
+fn marks(conn: &Connection, thread: &Thread, has_finished: bool) -> Result<(Option<i64>, bool)> {
+    let kept = conn
+        .prepare_cached("SELECT used_at_ms, is_unread, has_ended FROM marks WHERE thread_id = ?1")?
+        .query_row([thread.id.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some((used, was_unread, had_ended)): Option<(i64, bool, bool)> = kept else {
+        return Ok((None, false));
+    };
+    // A project's own chat says by its threads how it goes. What is done or
+    // put away tells nobody anything any more.
+    let can_be = !thread.is_coordinator()
+        && !thread.is_resolved()
+        && thread.status != ThreadStatus::Archived;
+    // One that a limit stopped, or that waits for what it started in the
+    // background, isn't at its end.
+    let is_at_end = match thread.status {
+        ThreadStatus::Idle => thread.limit.is_none() && !thread.is_waiting(),
+        ThreadStatus::Error => true,
+        _ => false,
+    };
+    let has_ended = can_be && (had_ended || has_finished);
+    let is_unread = can_be && (was_unread || has_ended && is_at_end);
+    let has_ended = has_ended && !is_at_end;
+    if (is_unread, has_ended) != (was_unread, had_ended) {
+        let sql = "UPDATE marks SET is_unread = ?2, has_ended = ?3 WHERE thread_id = ?1";
+        conn.prepare_cached(sql)?
+            .execute(params![thread.id.as_str(), is_unread, has_ended])?;
+    }
+    Ok((Some(used), is_unread))
 }
 
 fn waits_for_person(conn: &Connection, thread: &Thread) -> Result<bool> {
@@ -1082,6 +1428,12 @@ fn thread_exists(conn: &Connection, thread: &ThreadId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM threads WHERE id = ?1")?
         .exists([thread.as_str()])?)
+}
+
+fn project_of(conn: &Connection, thread: &ThreadId) -> Result<Option<ProjectId>> {
+    let mut row = conn.prepare_cached("SELECT project_id FROM threads WHERE id = ?1")?;
+    let id = row.query_row([thread.as_str()], |r| r.get(0)).optional()?;
+    Ok(id.map(ProjectId))
 }
 
 /// Whether the copy at `path` has been there for longer than [`KEEP_COPY`].
@@ -1120,8 +1472,8 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
         }
         Event::ProjectUpdated { project } => {
             conn.execute(
-                "UPDATE projects SET data = ?2 WHERE id = ?1",
-                params![project.id.as_str(), json(project)?],
+                "UPDATE projects SET data = ?2, root_path = ?3 WHERE id = ?1",
+                params![project.id.as_str(), json(project)?, project.root_path],
             )?;
         }
         Event::ProjectRemoved { project_id } => {
@@ -1163,6 +1515,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM view_state WHERE thread_id = ?1",
                 "DELETE FROM queues WHERE thread_id = ?1",
                 "DELETE FROM setups WHERE thread_id = ?1",
+                "DELETE FROM marks WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
                 conn.execute(sql, params![id])?;
@@ -1210,12 +1563,22 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 params![automation_id.as_str()],
             )?;
         }
-        // They are files (`aere-notes`): windows are told, nothing else.
+        // Only in memory ([`Aside`]).
+        Event::ThreadAside { .. }
+        | Event::ThreadBack { .. }
+        | Event::ProjectAside { .. }
+        | Event::ProjectBack { .. } => {}
+        // They are files (`aere-notes`), or words: windows are told, nothing
+        // else.
         Event::NotesChanged { .. }
-        | Event::ProjectContextChanged { .. }
         | Event::MarketplacesChanged
+        | Event::AllowedChanged { .. }
         | Event::ModelsChanged { .. }
-        | Event::ArtifactsChanged { .. } => {}
+        | Event::ProjectContextChanged { .. }
+        | Event::ArtifactsChanged { .. }
+        | Event::DeleteSettled { .. }
+        | Event::NoticeShown { .. }
+        | Event::NoticeGone { .. } => {}
     }
     Ok(())
 }
@@ -1245,6 +1608,9 @@ mod tests {
             name: "p".into(),
             root_path: "/tmp/p".into(),
             created_at_ms: 1,
+            folders: Vec::new(),
+            stamp: Default::default(),
+            is_archived: false,
             defaults: Default::default(),
             icon: None,
             is_muted: false,
@@ -1415,6 +1781,7 @@ mod tests {
             title: "t".into(),
             harness: HarnessId::claude(),
             cwd: project.root_path.clone(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,
@@ -1439,6 +1806,8 @@ mod tests {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -1737,6 +2106,308 @@ mod tests {
         }
     }
 
+    fn turn(thread: &Thread, ordinal: u32) -> Turn {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("turn-{ordinal}"), "thread_id": thread.id, "ordinal": ordinal,
+            "status": "running", "started_at_ms": i64::from(ordinal) * 100,
+            "ended_at_ms": null, "usage": null, "error": null,
+        }))
+        .unwrap()
+    }
+
+    fn ended(mut turn: Turn, status: TurnStatus) -> Event {
+        turn.status = status;
+        turn.ended_at_ms = Some(turn.started_at_ms + 50);
+        Event::TurnUpdated { turn }
+    }
+
+    /// What was finished with nobody looking stays marked until somebody
+    /// does, whatever else is written of the thread, and over a restart.
+    #[test]
+    fn a_thread_says_when_it_was_used_and_what_nobody_saw() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        let p = project();
+        // (With what the core believes of it, which is never right.)
+        let mut t = thread(&p);
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated { thread: t.clone() },
+            ])
+            .unwrap();
+        let says = |store: &Store| {
+            let thread = store.thread(&t.id).unwrap().unwrap();
+            (thread.used_at_ms, thread.is_unread)
+        };
+        assert_eq!(says(&store), (None, false));
+        let first = turn(&t, 1);
+        let started = Event::TurnStarted {
+            turn: first.clone(),
+        };
+        // Told with an event more, as it has none of its own.
+        let made = store.commit(vec![started]).unwrap();
+        assert!(
+            matches!(&made[1].event, Event::ThreadUpdated { thread } if thread.used_at_ms == Some(100))
+        );
+        store
+            .commit(vec![ended(first.clone(), TurnStatus::Completed)])
+            .unwrap();
+        assert_eq!(says(&store), (Some(150), true));
+        // Renamed, by somebody who knows nothing of it.
+        t.title = "Another".into();
+        let made = store
+            .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+            .unwrap();
+        assert!(
+            matches!(&made[..], [EventEnvelope { event: Event::ThreadUpdated { thread }, .. }] if thread.is_unread)
+        );
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(says(&store), (Some(150), true));
+        let made = store.mark_seen(std::slice::from_ref(&t.id)).unwrap();
+        assert!(
+            matches!(&made[..], [EventEnvelope { event: Event::ThreadUpdated { thread }, .. }] if !thread.is_unread && thread.title == "Another")
+        );
+        // Looking at it is no use of it, and is told only once.
+        assert_eq!(says(&store), (Some(150), false));
+        assert!(
+            store
+                .mark_seen(&[t.id.clone(), ThreadId::new()])
+                .unwrap()
+                .is_empty()
+        );
+        // What is added later to a turn that has ended is no news.
+        store
+            .commit(vec![ended(first, TurnStatus::Completed)])
+            .unwrap();
+        assert_eq!(says(&store), (Some(150), false));
+
+        // The next one: begun, it takes the mark away.
+        let second = turn(&t, 2);
+        store
+            .commit(vec![ended(turn(&t, 3), TurnStatus::Failed)])
+            .unwrap();
+        assert_eq!(says(&store), (Some(350), false), "never seen running");
+        store
+            .commit(vec![Event::TurnStarted {
+                turn: second.clone(),
+            }])
+            .unwrap();
+        // The person writes while it runs.
+        let mut said = item(&t, 1, "");
+        said.updated_at_ms = 400;
+        for (body, used) in [
+            (
+                r#"{"kind":"user_message","text":"x","from":{"who":"coordinator"}}"#,
+                350,
+            ),
+            (r#"{"kind":"user_message","text":"x"}"#, 400),
+        ] {
+            said.body = serde_json::from_str(body).unwrap();
+            store
+                .commit(vec![Event::ItemUpserted { item: said.clone() }])
+                .unwrap();
+            assert_eq!(says(&store).0, Some(used));
+        }
+        store
+            .commit(vec![ended(second, TurnStatus::Failed)])
+            .unwrap();
+        assert!(says(&store).1);
+        // Put away, it tells nobody anything any more; brought back neither.
+        for status in [ThreadStatus::Archived, ThreadStatus::Idle] {
+            t.status = status;
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+            assert!(!says(&store).1);
+        }
+        store
+            .commit(vec![Event::ThreadDeleted {
+                thread_id: t.id.clone(),
+            }])
+            .unwrap();
+        let left: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM marks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Which ends are news: not one the person made, one that goes on by
+    /// itself, or one in a project's own chat.
+    #[test]
+    fn only_an_end_is_news() {
+        use loft_protocol::{LimitStop, StartedBy, ThreadRole};
+        type Set = fn(&mut Thread);
+        let resolved: Set = |t| {
+            t.role = Some(ThreadRole::Thread {
+                number: 1,
+                started_by: StartedBy::Person,
+                resolved: true,
+            })
+        };
+        let cases: [(&str, TurnStatus, Set, bool); 9] = [
+            ("done", TurnStatus::Completed, |_| (), true),
+            (
+                "failed",
+                TurnStatus::Failed,
+                |t| t.status = ThreadStatus::Error,
+                true,
+            ),
+            ("stopped", TurnStatus::Interrupted, |_| (), false),
+            (
+                "next one runs",
+                TurnStatus::Completed,
+                |t| t.status = ThreadStatus::Running,
+                false,
+            ),
+            (
+                "asks",
+                TurnStatus::Completed,
+                |t| t.status = ThreadStatus::WaitingApproval,
+                false,
+            ),
+            (
+                "limit",
+                TurnStatus::Failed,
+                |t| t.limit = Some(LimitStop::default()),
+                false,
+            ),
+            (
+                "background",
+                TurnStatus::Completed,
+                |t| t.waiting_on = vec!["tests".into()],
+                false,
+            ),
+            (
+                "coordinator",
+                TurnStatus::Completed,
+                |t| t.role = Some(ThreadRole::Coordinator),
+                false,
+            ),
+            ("resolved", TurnStatus::Completed, resolved, false),
+        ];
+        for (what, status, set, is_news) in cases {
+            let mut store = Store::open_in_memory().unwrap();
+            let p = project();
+            let mut t = thread(&p);
+            let first = turn(&t, 1);
+            store
+                .commit(vec![
+                    Event::ProjectAdded { project: p },
+                    Event::ThreadCreated { thread: t.clone() },
+                    Event::TurnStarted {
+                        turn: first.clone(),
+                    },
+                ])
+                .unwrap();
+            set(&mut t);
+            // As the core writes it: the turn, and the thread with it.
+            store
+                .commit(vec![
+                    ended(first, status),
+                    Event::ThreadUpdated { thread: t.clone() },
+                ])
+                .unwrap();
+            let stored = store.thread(&t.id).unwrap().unwrap();
+            assert_eq!(stored.is_unread, is_news, "{what}");
+        }
+    }
+
+    /// What a turn left running may end long after it, with no turn of its
+    /// own: that is when there is something to see.
+    #[test]
+    fn what_ends_after_its_turn_is_news_then() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let mut t = thread(&p);
+        t.waiting_on = vec!["tests".into()];
+        let first = turn(&t, 1);
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated { thread: t.clone() },
+                Event::TurnStarted {
+                    turn: first.clone(),
+                },
+                ended(first, TurnStatus::Completed),
+            ])
+            .unwrap();
+        let becomes = |store: &mut Store, waiting_on: &[&str]| {
+            let mut thread = t.clone();
+            thread.waiting_on = waiting_on.iter().map(|on| (*on).to_owned()).collect();
+            store.commit(vec![Event::ThreadUpdated { thread }]).unwrap();
+            store.thread(&t.id).unwrap().unwrap().is_unread
+        };
+        assert!(!becomes(&mut store, &["tests"]));
+        assert!(becomes(&mut store, &[]));
+        store.mark_seen(std::slice::from_ref(&t.id)).unwrap();
+        // It was news once.
+        assert!(!becomes(&mut store, &[]));
+        // The next turn takes it all away.
+        let second = turn(&t, 2);
+        becomes(&mut store, &["more"]);
+        for event in [
+            Event::TurnStarted {
+                turn: second.clone(),
+            },
+            ended(second, TurnStatus::Completed),
+            Event::TurnStarted { turn: turn(&t, 3) },
+        ] {
+            store.commit(vec![event]).unwrap();
+        }
+        assert!(!becomes(&mut store, &[]));
+    }
+
+    /// From before there were marks: when each was used is read from its
+    /// turns, whatever stands there.
+    #[test]
+    fn an_older_database_says_when_its_threads_were_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        let p = project();
+        let [used, odd, never] = [(); 3].map(|()| thread(&p));
+        let mut events = vec![Event::ProjectAdded { project: p }];
+        for t in [&used, &odd, &never] {
+            events.push(Event::ThreadCreated { thread: t.clone() });
+        }
+        store.commit(events).unwrap();
+        for (t, ordinal) in [(&used, 1), (&used, 2), (&odd, 3)] {
+            let mut turn = turn(t, ordinal);
+            turn.id = format!("turn-{ordinal}").into();
+            store
+                .commit(vec![
+                    Event::TurnStarted { turn: turn.clone() },
+                    ended(turn, TurnStatus::Completed),
+                ])
+                .unwrap();
+        }
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE marks;
+                 UPDATE threads SET data = json_remove(data, '$.used_at_ms', '$.is_unread');
+                 UPDATE turns SET data = json_set(data, '$.ended_at_ms', 'zzz')
+                 WHERE json_extract(data, '$.ordinal') = 3;
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let says = |t: &Thread| {
+            let t = store.thread(&t.id).unwrap().unwrap();
+            (t.used_at_ms, t.is_unread)
+        };
+        // (What had ended before is no news.)
+        assert_eq!(says(&used), (Some(250), false));
+        assert_eq!(says(&odd), (Some(300), false));
+        assert_eq!(says(&never), (None, false));
+    }
+
     #[test]
     fn nothing_brings_a_deleted_thread_back() {
         let mut store = Store::open_in_memory().unwrap();
@@ -1779,6 +2450,127 @@ mod tests {
         assert!(store.queue(&t.id).unwrap().is_empty());
         assert_eq!(store.view_state(&t.id, &late.id).unwrap(), None);
         assert_eq!(store.max_seq().unwrap(), 3);
+    }
+
+    #[test]
+    fn what_is_set_aside_is_nowhere_until_it_is_back() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (p, other) = (
+            project(),
+            Project {
+                root_path: "/other".into(),
+                created_at_ms: 2,
+                ..project()
+            },
+        );
+        let (t, u) = (thread(&p), thread(&p));
+        let created = |t: &Thread| Event::ThreadCreated { thread: t.clone() };
+        let updated = |t: &Thread| Event::ThreadUpdated { thread: t.clone() };
+        s.commit(vec![
+            Event::ProjectAdded { project: p.clone() },
+            Event::ProjectAdded {
+                project: other.clone(),
+            },
+            created(&t),
+            created(&u),
+        ])
+        .unwrap();
+        let seen = |s: &Store| s.threads().unwrap().len();
+
+        let aside = Event::ThreadAside {
+            thread_id: t.id.clone(),
+        };
+        assert_eq!(s.commit(vec![aside]).unwrap().len(), 1);
+        assert_eq!(s.thread(&t.id).unwrap(), None);
+        assert_eq!((seen(&s), s.threads_of(&p.id).unwrap().len()), (1, 1));
+        assert_eq!(s.threads_and_aside().unwrap().len(), 2);
+        // What it still says is written down, and nobody hears of it.
+        let mut now = t.clone();
+        now.title = "Later".into();
+        let item = item(&t, 0, "the last words");
+        let said = vec![updated(&now), Event::ItemUpserted { item }, updated(&u)];
+        let heard = s.commit(said).unwrap();
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].event.thread_id(), Some(&u.id));
+        let is = s.thread_even_aside(&t.id).unwrap().unwrap();
+        assert_eq!(is.title, "Later");
+        assert_eq!(s.items(&t.id).unwrap().len(), 1);
+
+        // Its project goes too: it stays away when the thread is back.
+        let project_id = p.id.clone();
+        s.commit(vec![Event::ProjectAside { project_id }]).unwrap();
+        assert_eq!(s.projects().unwrap(), vec![other.clone()]);
+        assert_eq!(s.project(&p.id).unwrap(), None);
+        assert_eq!(s.project_by_path(&p.root_path).unwrap(), None);
+        assert_eq!(seen(&s), 0);
+        assert!(s.commit(vec![updated(&u)]).unwrap().is_empty());
+        let back = |thread: Thread| Event::ThreadBack { thread };
+        assert!(s.commit(vec![back(is.clone())]).unwrap().is_empty());
+        assert_eq!(s.thread(&t.id).unwrap(), None);
+        let project = Event::ProjectBack { project: p.clone() };
+        let all = vec![project, back(is), back(u.clone())];
+        assert_eq!(s.commit(all).unwrap().len(), 3);
+        assert_eq!(seen(&s), 2);
+        assert_eq!(s.project(&p.id).unwrap(), Some(p.clone()));
+
+        // Deleted for good, it is heard of.
+        let thread_id = t.id.clone();
+        s.commit(vec![Event::ThreadAside {
+            thread_id: thread_id.clone(),
+        }])
+        .unwrap();
+        let gone = s.commit(vec![Event::ThreadDeleted { thread_id }]).unwrap();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(s.threads_and_aside().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_was_only_set_aside_is_there_for_the_next_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db");
+        let mut s = Store::open(&file).unwrap();
+        let p = project();
+        let t = thread(&p);
+        s.commit(vec![
+            Event::ProjectAdded { project: p.clone() },
+            Event::ThreadCreated { thread: t.clone() },
+            Event::ProjectAside {
+                project_id: p.id.clone(),
+            },
+        ])
+        .unwrap();
+        assert!(s.projects().unwrap().is_empty());
+        drop(s);
+        let s = Store::open(&file).unwrap();
+        assert_eq!(s.projects().unwrap(), vec![p]);
+        assert!(s.thread(&t.id).unwrap().is_some());
+    }
+
+    /// What happened to it meanwhile counts when it is back.
+    #[test]
+    fn a_thread_that_is_back_says_whether_it_waits() {
+        let mut s = Store::open_in_memory().unwrap();
+        let p = project();
+        let mut t = thread(&p);
+        t.status = ThreadStatus::Error;
+        let thread_id = t.id.clone();
+        s.commit(vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t },
+            Event::ThreadAside { thread_id },
+        ])
+        .unwrap();
+        let mut t = s.threads_and_aside().unwrap().remove(0);
+        assert!(t.waits_for_person);
+        t.status = ThreadStatus::Idle;
+        s.commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+            .unwrap();
+        let heard = s.commit(vec![Event::ThreadBack { thread: t }]).unwrap();
+        let Event::ThreadBack { thread } = &heard[0].event else {
+            panic!("{heard:?}");
+        };
+        assert!(!thread.waits_for_person);
+        assert!(!s.thread(&thread.id).unwrap().unwrap().waits_for_person);
     }
 
     #[test]
@@ -1847,6 +2639,70 @@ mod tests {
         assert_eq!(found, [1]);
         let last = store.find_item_newest_first(&good.id, |item| (item.ordinal == 0).then_some(()));
         assert_eq!(last.unwrap(), None);
+    }
+
+    /// Two may have the same folder, and one's folder can change: also in a
+    /// store from before that.
+    #[test]
+    fn projects_may_share_a_folder() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (mut first, second) = (project(), project());
+        let of_first = thread(&first);
+        store
+            .commit(vec![
+                Event::ProjectAdded {
+                    project: first.clone(),
+                },
+                Event::ThreadCreated {
+                    thread: of_first.clone(),
+                },
+            ])
+            .unwrap();
+        // As it was made until then.
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 CREATE TABLE before (id TEXT PRIMARY KEY, root_path TEXT NOT NULL UNIQUE,
+                     created_at_ms INTEGER NOT NULL, data TEXT NOT NULL);
+                 INSERT INTO before SELECT * FROM projects;
+                 DROP TABLE projects;
+                 ALTER TABLE before RENAME TO projects;
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        let add = || {
+            vec![Event::ProjectAdded {
+                project: second.clone(),
+            }]
+        };
+        assert!(store.commit(add()).is_err(), "it isn't as it was");
+        store.migrate().unwrap();
+        assert_eq!(store.projects().unwrap(), [first.clone()]);
+        assert_eq!(store.threads().unwrap(), [of_first]);
+
+        store.commit(add()).unwrap();
+        let found = |store: &Store, path| store.project_by_path(path).unwrap().map(|p| p.id);
+        assert_eq!(found(&store, "/tmp/p"), Some(first.id.clone()));
+        first.root_path = "/tmp/elsewhere".into();
+        store
+            .commit(vec![Event::ProjectUpdated {
+                project: first.clone(),
+            }])
+            .unwrap();
+        assert_eq!(found(&store, "/tmp/p"), Some(second.id.clone()));
+        assert_eq!(found(&store, "/tmp/elsewhere"), Some(first.id.clone()));
+        // Threads still need their project.
+        let mut astray = thread(&second);
+        astray.project_id = ProjectId::new();
+        let astray = vec![Event::ThreadCreated { thread: astray }];
+        assert!(store.commit(astray).is_err());
+        // It goes with its last thread only.
+        let gone = vec![Event::ProjectRemoved {
+            project_id: first.id.clone(),
+        }];
+        assert!(store.commit(gone).is_err());
     }
 
     #[test]

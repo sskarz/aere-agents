@@ -812,17 +812,17 @@ impl Core {
         let opts = self.opts();
         let mut roots = Vec::new();
         // Its own copy, or a chat's own folder: Aere made them, in its own.
-        let own = [&opts.worktrees_dir, &opts.chats_dir];
+        let own = [&opts.worktrees_dir, &opts.chats_dir, &opts.scratch_dir];
         let own = own.into_iter().find_map(|of| without_links(&base, of));
         if let Some(own) = own {
             roots.push((base.clone(), own));
         }
-        if !self.is_chats(project) {
-            // Without links since the person chose it.
-            let root = PathBuf::from(&project.root_path);
-            roots.push((root.clone(), root));
-            let given = self.agents_folders(me).into_iter();
-            roots.extend(given.map(|folder| (folder.clone(), folder)));
+        // Without links since the person chose them.
+        let given = self.given_to(me, Some(project)).into_iter();
+        for given in given.chain(self.agents_folders(me)) {
+            if roots.iter().all(|(_, root)| *root != given) {
+                roots.push((given.clone(), given));
+            }
         }
         Folders {
             base,
@@ -1100,6 +1100,25 @@ impl Core {
                 tracing::warn!("deleted artifacts stay");
             }
         }
+    }
+
+    /// How many a project has, and how much they take.
+    pub(crate) async fn count_artifacts(&self, project: &Project) -> CoreResult<(u32, u64)> {
+        if self.opts().artifacts_file.is_none() {
+            return Ok((0, 0));
+        }
+        let Place::Project(id) = self.place_of(project)? else {
+            return Ok((0, 0));
+        };
+        let count = self.for_person(move |all| {
+            let its = all.list(Some(Place::Project(id)))?;
+            let mut bytes = 0;
+            for one in &its {
+                bytes += all.used_bytes(Some(one.id))?;
+            }
+            Ok((its.len() as u32, bytes))
+        });
+        count.await
     }
 
     /// The project is being removed, and its chats are gone already. `is_over`:
@@ -1495,6 +1514,7 @@ impl Core {
         let artifact = self.artifact(id).await?;
         let project = self.project_of_place(artifact.place)?.id;
         let chat = self.hears_of(&artifact, to)?;
+        self.check_thread_goes_on(&chat.id)?;
         let (label, chat_id) = (label(&chat), uuid(chat.id.as_str())?);
         let one = artifact.clone();
         // Written down first: whatever happens then, none goes out twice.
@@ -1636,7 +1656,11 @@ async fn answered(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &s
             {
                 return false;
             }
-            Event::ThreadDeleted { thread_id } if thread_id == id => return false,
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id }
+                if thread_id == id =>
+            {
+                return false;
+            }
             _ => {}
         }
     }

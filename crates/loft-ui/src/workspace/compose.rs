@@ -14,11 +14,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, actions, div, px,
+    Styled as _, WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{ThreadId, ThreadStatus};
 use std::collections::HashMap;
@@ -106,6 +106,7 @@ impl WorkspaceView {
             Step::Stay => true,
             Step::Show(text) => {
                 self.recall_threads(thread_id, &text, cx);
+                crate::media::offered(&self.store, thread_id, &text, cx);
                 // An edit like any other: it can be undone, and the draft
                 // follows it.
                 composer.update(cx, |c, cx| {
@@ -147,6 +148,7 @@ impl WorkspaceView {
         let Some(text) = text else {
             return false;
         };
+        crate::media::offered(&self.store, thread_id, &text, cx);
         // An edit like any other: it can be undone, and the draft follows.
         composer.update(cx, |c, cx| c.replace(text, window, cx));
         true
@@ -213,7 +215,8 @@ impl WorkspaceView {
         query: &str,
         cx: &gpui_kit::App,
     ) -> Vec<Found> {
-        let workspace = &self.store.read(cx).workspace;
+        let store = self.store.read(cx);
+        let (workspace, away) = (&store.workspace, store.away());
         let listed: Vec<Listed<'_>> = workspace
             .threads
             .iter()
@@ -227,7 +230,9 @@ impl WorkspaceView {
                     .find(|p| p.id == t.project_id)
                     .map_or("", |p| p.name.as_str()),
                 active_ms: t.updated_at_ms,
-                hidden: t.status == ThreadStatus::Archived || !t.is_started(),
+                hidden: t.status == ThreadStatus::Archived
+                    || !t.is_started()
+                    || away.contains(&t.project_id),
             })
             .collect();
         crate::thread_ref::match_threads(&listed, thread_id, query, MAX_THREADS)
@@ -333,10 +338,25 @@ impl WorkspaceView {
             .drag_over::<DraggedThread>(move |s, _, _, _| {
                 s.bg(surface).border_2().border_color(accent.opacity(0.7))
             })
-            .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
-                s.border_1().border_color(accent)
-            })
             .child(hint)
+            .when(self.has_files_over(thread_id, cx), |d| {
+                d.child(
+                    v_flex()
+                        .debug_selector(|| "drop-files".into())
+                        .absolute()
+                        .inset(px(5.))
+                        .rounded(px(9.))
+                        .border(px(1.6))
+                        .border_dashed()
+                        .border_color(p.red)
+                        .bg(p.red.opacity(0.08))
+                        .items_center()
+                        .justify_end()
+                        .pb(px(8.))
+                        .text_color(p.red)
+                        .child("Drop to attach"),
+                )
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedThread, _, cx| {
                 let thread = ThreadRef::new(dragged.id.clone(), &dragged.title);
                 this.add_thread_ref(&for_thread, thread, cx);
@@ -365,6 +385,7 @@ impl WorkspaceView {
         let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
             return;
         };
+        crate::media::offered(&self.store, thread_id, block, cx);
         let composer = self.composer_for(&thread, window, cx);
         composer.update(cx, |c, cx| {
             let typed = c.value().to_string();
@@ -379,7 +400,7 @@ impl WorkspaceView {
     /// `text` (selected in the conversation) as a quote in the selected
     /// thread's composer.
     pub(crate) fn quote_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.store.read(cx).selected.clone() else {
+        let Some(thread_id) = self.store.read(cx).active_thread().cloned() else {
             return;
         };
         if let Some(quote) = crate::quote::markdown_quote(text) {

@@ -8,13 +8,17 @@
 pub mod accounts;
 pub mod artifacts;
 pub mod automation;
+pub mod deleting;
 pub mod devices;
 pub mod door;
+pub mod earlier;
 pub mod ids;
+pub mod machines;
 pub mod model;
 pub mod pages;
 pub mod pay;
 pub mod project_models;
+pub mod project_shape;
 pub mod thread_ref;
 pub mod voice;
 pub mod workbench;
@@ -22,12 +26,16 @@ pub mod workbench;
 pub use accounts::*;
 pub use artifacts::*;
 pub use automation::*;
+pub use deleting::*;
 pub use devices::*;
 pub use door::*;
+pub use earlier::*;
 pub use ids::*;
+pub use machines::*;
 pub use model::*;
 pub use pages::*;
 pub use pay::*;
+pub use project_shape::*;
 pub use voice::*;
 pub use workbench::*;
 
@@ -72,6 +80,10 @@ pub const DEFLATE: &str = "deflate";
 /// nothing between it and the browser is slower than memory. Only counts on
 /// the daemon's socket, never from a browser session.
 pub const SOUND: &str = "sound";
+/// Hello capability: this client says itself when the person has it in front
+/// of them ([`ClientMsg::InFront`]). Of any other they are said to be there
+/// as long as it is connected.
+pub const PRESENCE: &str = "presence";
 /// Messages at least this long are compressed for a [`DEFLATE`] client.
 pub const DEFLATE_FROM: usize = 8 * 1024;
 
@@ -117,6 +129,11 @@ pub enum ClientMsg {
     PageFrameAck {
         sub_id: u64,
         seq: u64,
+    },
+    /// The person has one of this client's windows in front of them now, or
+    /// none any more. From a client with [`PRESENCE`]; no answer.
+    InFront {
+        is: bool,
     },
 }
 
@@ -194,7 +211,46 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
-    /// A project's icon: an image file, or `None` for automatic (answers
+    /// A new project: a name is all it takes. Without folders its threads
+    /// work in a folder of their own that Aere makes. Another project may
+    /// have the same folders. No `icon`: a star. Answers
+    /// `Response::Project`.
+    NewProject {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folders: Vec<PickedFolder>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<NewIcon>,
+    },
+    /// Change a project's name, folders or icon; what is left out stays as
+    /// it is. Threads that have begun stay where they work. Answers
+    /// `Response::Project`.
+    EditProject {
+        project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folders: Option<Vec<PickedFolder>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<NewIcon>,
+    },
+    /// Put a project away, or bring it back. Nothing of it is lost; nothing
+    /// new begins in it meanwhile. Answers `Response::Project`.
+    ArchiveProject {
+        project_id: ProjectId,
+        archived: bool,
+    },
+    /// What a folder is that the person may pick (`Response::Folders`: the
+    /// folder, or none if it isn't there).
+    LookAtFolder {
+        path: String,
+    },
+    /// Folders in the person's home with `name` in theirs, the best match
+    /// first (`Response::Folders`).
+    FindFolders {
+        name: String,
+    },
+    /// A project's icon: an image file, or `None` for its stamp (answers
     /// `Response::Project`).
     SetProjectIcon {
         project_id: ProjectId,
@@ -235,10 +291,52 @@ pub enum Request {
         github: bool,
     },
     /// A thread without a project (a chat): kept in the built-in "Chats"
-    /// project, working in an empty folder of its own. Answers
+    /// project, working in an empty folder of its own, or in `folder`: right
+    /// in it, or (`own_copy`, git only) in a copy of its own. Answers
     /// `Response::Thread`.
     CreateChat {
         harness: HarnessId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        own_copy: bool,
+    },
+    /// Another folder for a chat outside projects that hasn't begun, or none
+    /// (answers `Response::Thread`).
+    SetChatFolder {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        own_copy: bool,
+    },
+    /// The agent's own earlier chats, the ones from its terminal too, the
+    /// newest first. `after`: the `next` of the page before. Answers
+    /// `Response::EarlierChats`.
+    EarlierChats {
+        harness: HarnessId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
+    /// Go on with one of the chats that `EarlierChats` listed, in the folder
+    /// it ran in. Answers `Response::Thread`: the one that has it already, or
+    /// a new one with what was said in it.
+    OpenEarlierChat {
+        harness: HarnessId,
+        id: String,
+    },
+    /// The person's own name for a listed chat. The agent isn't told.
+    RenameEarlierChat {
+        harness: HarnessId,
+        id: String,
+        title: String,
+    },
+    /// Leave a chat out of Aere's lists, or (`hidden: false`) take that back.
+    /// The agent keeps its copy.
+    HideEarlierChat {
+        harness: HarnessId,
+        id: String,
+        hidden: bool,
     },
     CreateThread {
         project_id: ProjectId,
@@ -292,6 +390,14 @@ pub enum Request {
     SendQueued {
         thread_id: ThreadId,
         id: u64,
+    },
+    /// What is queued goes now, message `first` before the others: a running
+    /// turn is stopped for it, as `Interrupt` does. It goes as it would after
+    /// a turn that completed: as the agent takes it, together or one a turn.
+    SendQueueNow {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<u64>,
     },
     /// For a thread its agent's usage limit stopped (`Thread::limit`):
     /// carry on by itself when the limit resets (`on`), or don't.
@@ -457,6 +563,11 @@ pub enum Request {
         thread_id: ThreadId,
         text: String,
     },
+    /// The person looked at these threads: they have nothing new
+    /// (`Thread::is_unread`).
+    MarkSeen {
+        thread_ids: Vec<ThreadId>,
+    },
     /// Bring an archived thread back (its worktree is re-created from the
     /// kept branch).
     UnarchiveThread {
@@ -485,6 +596,27 @@ pub enum Request {
     /// work is in the base branch and `worktrees.delete_branch` is on.
     DeleteThread {
         thread_id: ThreadId,
+    },
+    /// What deleting this would take, and what of that Undo couldn't bring
+    /// back. Answers `Response::Takes`.
+    LookAtDelete {
+        what: Doomed,
+    },
+    /// Take it out of sight and stop its agents, and delete it for good once
+    /// there was time for `UndoDelete`. Answers `Response::Deletion`, or
+    /// `Response::Takes`, with nothing done, if more would be lost than the
+    /// person was `told`.
+    Delete {
+        what: Doomed,
+        #[serde(default)]
+        told: Loses,
+        /// A project's copies with uncommitted changes that the person was
+        /// told of stay, in `<home>/kept`. A thread's always do.
+        keep_copies: bool,
+    },
+    /// Bring back what `Delete` took. `NotFound`: it is deleted for good.
+    UndoDelete {
+        id: DeletionId,
     },
     /// Remove a worktree thread's worktree (and, per `[worktrees]`, its
     /// branch) once everything on it is in the base branch. The thread
@@ -604,6 +736,9 @@ pub enum Request {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        /// In this one of the folders that the thread works on together.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     TerminalInput {
         id: TerminalId,
@@ -909,9 +1044,12 @@ pub enum Request {
     },
     /// The commands a project runs often (`[[actions]]` in its
     /// `.agentloft/config.toml`), read from the file as it is now. Answers
-    /// `Response::Actions`: none when it has no such file.
+    /// `Response::Actions`: none when it has no such file. For a thread,
+    /// those of the folders it works on.
     ProjectActions {
         project_id: ProjectId,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
     },
     // -- web access (ADR-0016); local clients only -------------------------
     /// Web access as it stands: listening or not, the pairing link, and the
@@ -953,6 +1091,12 @@ pub enum Request {
         allow: bool,
         #[serde(default)]
         code: String,
+    },
+    /// What the person does on another one of their machines ([`Machine::id`]). Answered once that machine did it, or said why not.
+    Machine {
+        machine: String,
+        #[serde(flatten)]
+        act: MachineAct,
     },
     /// Agent-facing thread queries (ADR-0013). agentloft's own, kept for
     /// merges from there, as `SpawnThread` is.
@@ -1105,6 +1249,26 @@ pub enum Request {
     /// comments for the thread's pull request (`Response::PullRequestDetails`).
     PullRequestDetails {
         thread_id: ThreadId,
+    },
+    /// How the pull requests stand that an answer in this chat names, and
+    /// which repository its folders lead to (`Response::Pulls`). At most
+    /// [`MAX_NAMED_PULLS`].
+    LookUpPulls {
+        thread_id: ThreadId,
+        #[serde(default)]
+        pulls: Vec<NamedPull>,
+    },
+    /// What the chat may show for a picture, video or sound that its agent
+    /// named as `target`: a file, or an address on the web, which this may
+    /// load from there (`Response::Media`). `pressed`: the person pressed it.
+    /// `typed`: they typed this very address in the chat's message box.
+    FindMedia {
+        thread_id: ThreadId,
+        target: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pressed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
     },
     /// Open GitHub issues for `project_id`'s repository (`Response::Issues`).
     ListIssues {
@@ -1465,10 +1629,30 @@ pub enum Request {
         check: Option<String>,
     },
     /// The person was shown these commands of a project's checks or actions
-    /// and allowed them, to the letter, from now on.
+    /// and allowed them, to the letter, from now on: for the folders that
+    /// `thread_id` works on, else for the project's own.
     AllowCommands {
         project_id: ProjectId,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
         commands: Vec<String>,
+    },
+    /// What the person allowed a project's threads for good
+    /// (`Response::Allowed`).
+    ListAllowed {
+        project_id: ProjectId,
+    },
+    /// Its threads ask before that again.
+    TakeBackAllowed {
+        project_id: ProjectId,
+        allowed: Allowed,
+    },
+    /// They took it back a moment ago, and want it as it was. `at`: its
+    /// place in the list.
+    PutBackAllowed {
+        project_id: ProjectId,
+        allowed: Allowed,
+        at: usize,
     },
 }
 
@@ -1477,6 +1661,8 @@ pub enum Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CardPress {
     AllowOnce,
+    /// And all that is like it in this project, until they take it back.
+    AllowHere,
     Deny,
     /// Which of the question's choices, from 0.
     Choices {
@@ -1520,6 +1706,8 @@ pub enum Topic {
     /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
     /// may ask while no page is open. Nobody is reached because of this.
     DoorAsks,
+    /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
+    Machines,
     /// The agents that are being set up or signed in to ([`AgentSetup`]).
     AgentSetup,
 }
@@ -1688,8 +1876,17 @@ pub enum Response {
     Thread {
         thread: Thread,
     },
+    EarlierChats {
+        page: EarlierPage,
+    },
+    Folders {
+        folders: Vec<FoundFolder>,
+    },
     DirListing {
         entries: Vec<DirEntry>,
+    },
+    MachineFolders {
+        folders: MachineFolders,
     },
     File {
         file: FileContent,
@@ -1725,6 +1922,13 @@ pub enum Response {
     },
     WorktreeLeftovers {
         leftovers: Vec<WorktreeLeftover>,
+    },
+    /// What would be deleted (`Request::LookAtDelete`).
+    Takes {
+        takes: Takes,
+    },
+    Deletion {
+        deletion: Deletion,
     },
     Json {
         value: serde_json::Value,
@@ -1882,6 +2086,16 @@ pub enum Response {
         #[serde(default)]
         tentative: String,
     },
+    Pulls {
+        /// `owner/name`, where the chat's folders lead to one on GitHub.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// Those that GitHub said something about.
+        pulls: Vec<SeenPull>,
+    },
+    Media {
+        found: MediaFound,
+    },
     PullRequestDetails {
         details: PullRequestDetails,
     },
@@ -1907,6 +2121,9 @@ pub enum Response {
     /// (`Request::AllowCommands`), then ask for the run again.
     VerifyAsk {
         checks: Vec<VerifyCheckSpec>,
+    },
+    Allowed {
+        allowed: Vec<Allowed>,
     },
 }
 
@@ -1995,6 +2212,20 @@ pub enum Snapshot {
     /// Comes again whenever something changed.
     Door { status: DoorStatus },
     /// Comes again whenever something changed.
+    Machines {
+        machines: Vec<Machine>,
+        /// What this computer is called, and what it is, for its own heading beside theirs.
+        #[serde(default)]
+        here: String,
+        #[serde(default)]
+        here_kind: String,
+    },
+    /// Beside a thread of another machine's ([`ThreadId::there`]), before it and whenever this changed.
+    MachineChat {
+        thread_id: ThreadId,
+        state: MachineChatState,
+    },
+    /// Comes again whenever something changed.
     AgentSetup { agents: Vec<AgentSetup> },
     /// A device as it is now, with its latest picture if it has one.
     Device {
@@ -2064,6 +2295,50 @@ pub enum Event {
     ThreadDeleted {
         thread_id: ThreadId,
     },
+    /// The person deleted it, and can still take that back: until then it is
+    /// nowhere to be seen. Then comes `ThreadBack` or `ThreadDeleted`.
+    ThreadAside {
+        thread_id: ThreadId,
+    },
+    /// It is there again, as it says now.
+    ThreadBack {
+        thread: Thread,
+    },
+    /// The same for a project, with all its threads and automations.
+    ProjectAside {
+        project_id: ProjectId,
+    },
+    /// Its threads and automations come after it.
+    ProjectBack {
+        project: Project,
+    },
+    /// What there is to say about something that is deleted for good: a copy
+    /// that stays, an agent that keeps its own. For the window that deleted
+    /// it. Without an `id` that was before the daemon started. Written down
+    /// nowhere.
+    DeleteSettled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<DeletionId>,
+        text: String,
+        /// Something went wrong with it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_problem: bool,
+    },
+    /// A notification about a project for a person who is away, in place of
+    /// the one with the same `key`. Written down nowhere.
+    NoticeShown {
+        project_id: ProjectId,
+        /// The thread that needs them. `None`: it is about the project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
+        key: String,
+        title: String,
+        body: String,
+    },
+    NoticeGone {
+        project_id: ProjectId,
+        key: String,
+    },
     /// A thread's queue as it is now (empty: nothing waits).
     QueueUpdated {
         thread_id: ThreadId,
@@ -2079,6 +2354,11 @@ pub enum Event {
     /// Somebody saved or deleted a note of this project. Whoever shows them
     /// asks again.
     NotesChanged {
+        project_id: ProjectId,
+    },
+    /// Something was allowed in this project for good, or no longer is.
+    /// Whoever shows that asks again.
+    AllowedChanged {
         project_id: ProjectId,
     },
     /// The person changed what they gave this project for its agents.
@@ -2112,22 +2392,30 @@ impl Event {
             Event::ProjectAdded { .. }
             | Event::ProjectUpdated { .. }
             | Event::ProjectRemoved { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
-            | Event::ProjectContextChanged { .. }
             | Event::MarketplacesChanged
+            | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
-            | Event::ArtifactsChanged { .. } => None,
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
+            | Event::ProjectContextChanged { .. }
+            | Event::ArtifactsChanged { .. }
+            | Event::DeleteSettled { .. }
+            | Event::NoticeShown { .. }
+            | Event::NoticeGone { .. } => None,
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
             Event::ItemUpserted { item } => Some(&item.thread_id),
             Event::RequestOpened { request } | Event::RequestUpdated { request } => {
                 Some(&request.thread_id)
             }
-            Event::ThreadDeleted { thread_id } | Event::QueueUpdated { thread_id, .. } => {
-                Some(thread_id)
-            }
+            Event::ThreadDeleted { thread_id }
+            | Event::ThreadAside { thread_id }
+            | Event::QueueUpdated { thread_id, .. } => Some(thread_id),
         }
     }
 
@@ -2141,13 +2429,21 @@ impl Event {
                 | Event::ThreadCreated { .. }
                 | Event::ThreadUpdated { .. }
                 | Event::ThreadDeleted { .. }
+                | Event::ThreadAside { .. }
+                | Event::ThreadBack { .. }
+                | Event::ProjectAside { .. }
+                | Event::ProjectBack { .. }
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
-                | Event::ProjectContextChanged { .. }
                 | Event::MarketplacesChanged
+                | Event::AllowedChanged { .. }
                 | Event::ModelsChanged { .. }
+                | Event::ProjectContextChanged { .. }
                 | Event::ArtifactsChanged { .. }
+                | Event::DeleteSettled { .. }
+                | Event::NoticeShown { .. }
+                | Event::NoticeGone { .. }
         )
     }
 }

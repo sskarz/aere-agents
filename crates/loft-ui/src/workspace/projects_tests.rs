@@ -1,0 +1,671 @@
+// Changed for Aere Agents: new here.
+//! Projects as a person makes them, puts them away and brings them back, and where a chat outside projects works. A stand-in answers for the engine.
+
+use super::project::{COORDINATOR, member};
+use super::*;
+use loft_protocol::{
+    Event, EventEnvelope, FoundFolder, NewIcon, Project, Stamp, StampInk, StampShape, Thread,
+    ThreadWorkspace,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const WORKSPACE: u64 = 78;
+
+/// The engine: what it was asked, and what it has.
+#[derive(Default)]
+struct Engine {
+    asked: Vec<Request>,
+    projects: Vec<Project>,
+    chats: Vec<Thread>,
+    news: Vec<Event>,
+}
+
+fn project(id: &str, folders: &[&str]) -> Project {
+    let folders: Vec<_> = folders.iter().map(|path| json!({"path": path})).collect();
+    let project = json!({
+        "id": id, "name": id, "root_path": "/made/by/aere", "created_at_ms": 0, "folders": folders,
+    });
+    serde_json::from_value(project).unwrap()
+}
+
+/// The project's own chat.
+fn page_of(project: &str) -> Thread {
+    let more = json!({"project_id": project, "role": {"kind": "coordinator"}});
+    member(COORDINATOR, "Coordinator", more)
+}
+
+impl Engine {
+    fn has(&mut self, project: Project) -> Response {
+        self.projects.retain(|p| p.id != project.id);
+        self.projects.push(project.clone());
+        self.news.push(Event::ProjectUpdated {
+            project: project.clone(),
+        });
+        Response::Project { project }
+    }
+
+    fn answers(&mut self, request: &Request) -> Result<Response, ErrorBody> {
+        self.asked.push(request.clone());
+        Ok(match request {
+            Request::NewProject { name, folders, .. } => {
+                if name == "Taken" {
+                    let why = "That didn't work.";
+                    return Err(ErrorBody::new(loft_protocol::ErrorCode::Conflict, why));
+                }
+                let folders: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+                self.has(project(name, &folders))
+            }
+            Request::EditProject {
+                project_id, icon, ..
+            } => {
+                let of = self.projects.iter().find(|p| p.id == *project_id);
+                let mut project = of.unwrap().clone();
+                if let Some(NewIcon::Stamp { stamp }) = icon {
+                    project.stamp = *stamp;
+                }
+                self.has(project)
+            }
+            Request::ArchiveProject {
+                project_id,
+                archived,
+            } => {
+                let of = self.projects.iter().find(|p| p.id == *project_id);
+                let mut project = of.unwrap().clone();
+                project.is_archived = *archived;
+                self.has(project)
+            }
+            Request::OpenCoordinator { project_id, .. } => {
+                let thread = page_of(project_id.as_str());
+                self.news.push(Event::ThreadUpdated {
+                    thread: thread.clone(),
+                });
+                Response::Thread { thread }
+            }
+            Request::LookAtFolder { path } if path.contains("broken") => {
+                let why = "Nobody can say.";
+                return Err(ErrorBody::new(loft_protocol::ErrorCode::Internal, why));
+            }
+            Request::LookAtFolder { path } => Response::Folders {
+                folders: vec![FoundFolder {
+                    path: path.clone(),
+                    is_git: path.contains("site"),
+                }],
+            },
+            Request::FindFolders { .. } => Response::Folders {
+                folders: vec![FoundFolder {
+                    path: "/code/site".into(),
+                    is_git: true,
+                }],
+            },
+            Request::SetChatFolder {
+                thread_id,
+                folder,
+                own_copy,
+            } => {
+                let chat = self.chats.iter_mut().find(|t| t.id == *thread_id);
+                let chat = chat.unwrap();
+                chat.folder = folder.clone();
+                chat.workspace = match own_copy {
+                    true => ThreadWorkspace::NewWorktree { base: None },
+                    false => ThreadWorkspace::Local,
+                };
+                self.news.push(Event::ThreadUpdated {
+                    thread: chat.clone(),
+                });
+                Response::Thread {
+                    thread: chat.clone(),
+                }
+            }
+            _ => Response::Ok,
+        })
+    }
+}
+
+impl Shown<'_> {
+    /// These projects, and a chat outside them that hasn't begun.
+    fn works_on(&mut self, projects: Vec<Project>) -> Rc<RefCell<Engine>> {
+        let chat = member(
+            "blank",
+            "New chat",
+            json!({"project_id": "chats", "role": null, "started_at_ms": null}),
+        );
+        let engine = Rc::new(RefCell::new(Engine {
+            projects: projects.clone(),
+            chats: vec![chat.clone()],
+            ..Engine::default()
+        }));
+        let answers = engine.clone();
+        // (What opens does so in the time of a real clock.)
+        self.cx.update(|_, cx| cx.set_reduce_motion(true));
+        self.store.update(self.cx, |store, cx| {
+            store.ws_sub = Some(WORKSPACE);
+            let answers = move |request: &Request| answers.borrow_mut().answers(request);
+            store.stand_in = Some(Rc::new(answers));
+            let mut chats = project("chats", &[]);
+            chats.root_path = store.daemon_paths().chats_dir().display().to_string();
+            store.workspace.projects = projects;
+            store.workspace.projects.push(chats);
+            store.workspace.threads = vec![chat.clone()];
+            store.is_sent(chat, cx);
+        });
+        self.draws();
+        engine
+    }
+
+    /// What the engine has to say since.
+    fn is_told_all(&mut self, engine: &Rc<RefCell<Engine>>) {
+        self.draws();
+        loop {
+            let news = std::mem::take(&mut engine.borrow_mut().news);
+            if news.is_empty() {
+                return;
+            }
+            for event in news {
+                self.store.update(self.cx, |store, cx| {
+                    if let Event::ThreadUpdated { thread } = &event {
+                        store.is_sent(thread.clone(), cx);
+                    }
+                    let event = EventEnvelope {
+                        seq: store.workspace.seq + 1,
+                        at_ms: 0,
+                        event,
+                    };
+                    let sub_id = WORKSPACE;
+                    store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
+                });
+                self.draws();
+            }
+        }
+    }
+
+    fn shows(&self) -> String {
+        let shown = self.store.read_with(self.cx, |s, _| s.selected.clone());
+        shown.map(|id| id.to_string()).unwrap_or_default()
+    }
+
+    fn has_sheet(&mut self) -> bool {
+        self.cx.debug_bounds("project sheet").is_some()
+    }
+
+    /// How many notes stand in the window.
+    fn is_told(&mut self) -> usize {
+        use gpui_kit::component::WindowExt as _;
+        (self.cx).update(|window, cx| window.notifications(cx).len())
+    }
+
+    fn folder_now(&self) -> Option<String> {
+        let folder = |s: &AppStore, _: &App| s.workspace.thread(&id("blank"))?.folder.clone();
+        self.store.read_with(self.cx, folder)
+    }
+}
+
+impl AppStore {
+    /// The engine sent this chat, with nothing in it.
+    fn is_sent(&mut self, chat: Thread, cx: &mut Context<Self>) {
+        let state = self.ensure_thread(&chat.id, cx);
+        let empty = Snapshot::Thread {
+            seq: 1,
+            thread: chat,
+            turns: vec![],
+            items: vec![],
+            requests: vec![],
+            queue: vec![],
+            older: false,
+            outline: vec![],
+        };
+        state.update(cx, |state, cx| state.apply_snapshot(empty, cx));
+    }
+}
+
+#[gpui::test]
+fn a_project_takes_only_a_name(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.clicks("new project");
+    assert!(app.has_sheet());
+    // Without a name there is none.
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert!(app.has_sheet() && engine.borrow().projects.is_empty());
+    app.cx.simulate_input("  Trip ");
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert!(!app.has_sheet());
+    let asked = engine.borrow().asked.clone();
+    let made = asked.iter().find_map(|request| match request {
+        Request::NewProject {
+            name,
+            folders,
+            icon,
+        } => Some((name.clone(), folders.len(), icon.clone())),
+        _ => None,
+    });
+    let (name, folders, icon) = made.unwrap();
+    assert_eq!((name.as_str(), folders), ("Trip", 0));
+    assert!(matches!(icon, Some(NewIcon::Stamp { stamp }) if stamp.shape == StampShape::Star));
+    assert!(app.cx.debug_bounds("project Trip").is_some());
+    assert_eq!(app.shows(), COORDINATOR, "its page opened");
+}
+
+#[gpui::test]
+fn what_went_wrong_leaves_the_sheet_as_it_was(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.clicks("new project");
+    app.cx.simulate_input("Taken");
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert!(app.has_sheet());
+    app.cx.simulate_input(" not");
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert!(!app.has_sheet());
+    assert_eq!(engine.borrow().projects[0].name, "Taken not");
+}
+
+#[gpui::test]
+fn a_folder_names_the_project_and_is_worked_on_as_it_is_best(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    let folders = [
+        "/code/site".to_owned(),
+        "/papers".into(),
+        "/code/site".into(),
+    ];
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.new_project(folders.to_vec(), None, window, cx)
+    });
+    app.is_told_all(&engine);
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    let asked = engine.borrow().asked.clone();
+    let made = asked.iter().find_map(|request| match request {
+        Request::NewProject { name, folders, .. } => Some((name.clone(), folders.clone())),
+        _ => None,
+    });
+    let (name, folders) = made.unwrap();
+    let folders: Vec<_> = (folders.iter())
+        .map(|folder| (folder.path.as_str(), folder.own_copy))
+        .collect();
+    assert_eq!(name, "site");
+    assert_eq!(
+        folders,
+        [("/code/site", Some(true)), ("/papers", Some(false))]
+    );
+}
+
+#[gpui::test]
+fn a_folder_that_has_its_project_opens_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let path = loft_config::canonicalize(folder.path()).unwrap();
+    let engine = app.works_on(vec![project("Garden", &[path.to_str().unwrap()])]);
+    let drops = |app: &mut Shown, path: &std::path::Path| {
+        let paths = gpui::ExternalPaths([path.to_path_buf()].into_iter().collect());
+        app.view.update_in(app.cx, |view, window, cx| {
+            view.drop_folders(&paths, window, cx)
+        });
+        app.is_told_all(&engine);
+    };
+    drops(&mut app, folder.path());
+    assert!(!app.has_sheet());
+    assert_eq!(app.shows(), COORDINATOR);
+    let other = tempfile::tempdir().unwrap();
+    drops(&mut app, other.path());
+    assert!(app.has_sheet());
+}
+
+#[gpui::test]
+fn a_project_is_put_away_and_brought_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![project("Garden", &[]), project("House", &[])]);
+    let garden = ProjectId("Garden".into());
+    app.store
+        .update(app.cx, |s, cx| s.open_project(garden.clone(), cx));
+    app.is_told_all(&engine);
+    assert!(app.cx.debug_bounds("archived projects").is_none());
+    assert!(app.cx.debug_bounds("unarchive").is_none());
+    app.store
+        .update(app.cx, |s, cx| s.archive_project(garden.clone(), cx));
+    app.is_told_all(&engine);
+    assert!(app.cx.debug_bounds("project Garden").is_none());
+    assert!(app.cx.debug_bounds("project House").is_some());
+    assert!(app.cx.debug_bounds("archived projects").is_some());
+    // Its page can be read. Nothing can be written there.
+    assert_eq!(app.shows(), COORDINATOR);
+    app.cx.simulate_input("hello");
+    assert_eq!(app.message(COORDINATOR), "");
+    app.clicks("unarchive");
+    app.is_told_all(&engine);
+    assert!(app.cx.debug_bounds("project Garden").is_some());
+    assert!(app.cx.debug_bounds("archived projects").is_none());
+    assert!(app.cx.debug_bounds("unarchive").is_none());
+}
+
+#[gpui::test]
+fn its_icon_is_picked_on_its_page(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![project("Garden", &[])]);
+    let garden = ProjectId("Garden".into());
+    app.view
+        .update(app.cx, |view, cx| view.change_icon(garden, cx));
+    app.is_told_all(&engine);
+    app.clicks("pick Moss");
+    // (At once, before the engine said that it is Moss.)
+    app.draws();
+    app.clicks("pick Leaf");
+    app.is_told_all(&engine);
+    let stamp = Stamp {
+        shape: StampShape::Leaf,
+        ink: StampInk::Moss,
+    };
+    assert_eq!(engine.borrow().projects[0].stamp, stamp);
+}
+
+#[gpui::test]
+fn a_chat_outside_projects_works_in_any_folder(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![project("Garden", &["/papers"])]);
+    app.opens("blank");
+    app.clicks("chat folder");
+    // Found by its name.
+    app.cx.simulate_input("sit");
+    app.waits(200);
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert_eq!(app.folder_now().as_deref(), Some("/code/site"));
+    let is_copy = |engine: &Rc<RefCell<Engine>>| engine.borrow().chats[0].workspace.is_apart();
+    assert!(is_copy(&engine), "a repository is worked on in a copy");
+    // What was picked stays so for the next.
+    let blank = id("blank");
+    app.store.update(app.cx, |s, cx| {
+        s.set_chat_folder(blank.clone(), Some("/code/site".into()), Some(false), cx)
+    });
+    app.is_told_all(&engine);
+    app.store.update(app.cx, |s, cx| {
+        s.set_chat_folder(blank.clone(), Some("/code/other-site".into()), None, cx)
+    });
+    app.is_told_all(&engine);
+    assert!(!is_copy(&engine));
+    // "No folder" is the first in the list.
+    app.clicks("chat folder");
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert_eq!(app.folder_now(), None);
+}
+
+/// How often the engine was asked about this folder.
+fn looks_at(engine: &Rc<RefCell<Engine>>, folder: &str) -> usize {
+    let asked =
+        |request: &&Request| matches!(request, Request::LookAtFolder { path } if path == folder);
+    engine.borrow().asked.iter().filter(asked).count()
+}
+
+#[gpui::test]
+fn a_folder_nobody_can_look_at_is_asked_about_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    app.store.update(app.cx, |s, cx| {
+        s.set_chat_folder(id("blank"), Some("/code/broken".into()), Some(false), cx)
+    });
+    app.is_told_all(&engine);
+    for _ in 0..5 {
+        app.view.update(app.cx, |_, cx| cx.notify());
+        app.draws();
+    }
+    assert_eq!(looks_at(&engine, "/code/broken"), 1);
+    // The menu asks again: it may be mended.
+    app.clicks("chat folder");
+    app.draws();
+    assert_eq!(looks_at(&engine, "/code/broken"), 2);
+}
+
+#[gpui::test]
+fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppContext) {
+    use crate::items::built::{arrives, is_on_its_way, sent};
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    app.cx.simulate_input("look around");
+    // (An Enter in the very moment a chat opens isn't meant for it.)
+    app.waits(2_000);
+    is_on_its_way();
+    app.store.update(app.cx, |s, cx| {
+        s.set_chat_folder(id("blank"), Some("/papers".into()), None, cx)
+    });
+    app.draws();
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    let has_sent = || {
+        let is_message = |r: &Request| matches!(r, Request::SendMessage { .. });
+        sent().iter().any(is_message)
+    };
+    assert!(!has_sent());
+    assert_eq!(app.message("blank").trim(), "look around");
+    arrives();
+    app.is_told_all(&engine);
+    assert!(has_sent());
+}
+
+#[gpui::test]
+fn nothing_starts_in_a_project_that_was_put_away(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut garden = project("Garden", &[]);
+    garden.is_archived = true;
+    let engine = app.works_on(vec![garden]);
+    let unread = id(COORDINATOR);
+    let id = ProjectId("Garden".into());
+    let begins = |app: &mut Shown, id: Option<ProjectId>| {
+        app.view
+            .update(app.cx, |view, cx| view.new_thread(id, None, cx));
+        app.is_told_all(&engine);
+        let is_new = |r: &Request| matches!(r, Request::CreateThread { .. });
+        engine.borrow().asked.iter().any(is_new)
+    };
+    assert!(!begins(&mut app, Some(id.clone())));
+    // Also from its own page.
+    app.store.update(app.cx, |s, cx| s.open_project(id, cx));
+    app.is_told_all(&engine);
+    assert_eq!(app.shows(), COORDINATOR);
+    assert!(!begins(&mut app, None));
+    // Its threads don't ask for the person either.
+    app.store.update(app.cx, |s, _| {
+        s.unread.insert(unread.clone());
+        assert_eq!(crate::inbox::attention_count(s), 0);
+        assert!(crate::inbox::collect_entries(s).is_empty());
+        s.workspace.projects[0].is_archived = false;
+        assert_eq!(crate::inbox::attention_count(s), 1);
+    });
+}
+
+#[gpui::test]
+fn the_folders_picked_last_are_offered_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let folders: Vec<_> = (0..7).map(|_| tempfile::tempdir().unwrap()).collect();
+    let paths: Vec<String> = (folders.iter())
+        .map(|dir| dir.path().to_str().unwrap().to_owned())
+        .collect();
+    let engine = app.works_on(vec![project("Garden", &["/papers"])]);
+    app.opens("blank");
+    for path in paths.iter().chain([&paths[4]]) {
+        app.store.update(app.cx, |s, cx| {
+            s.set_chat_folder(id("blank"), Some(path.clone()), None, cx)
+        });
+        app.is_told_all(&engine);
+    }
+    let last = [4, 6, 5, 3, 2].map(|at| paths[at].clone());
+    let recent = |app: &Shown| app.store.read_with(app.cx, |s, _| s.recent_folders());
+    // (A project's folder isn't one that was picked here.)
+    assert_eq!(recent(&app), last);
+    // They are there with the next window too.
+    let kept = app.store.read_with(app.cx, |s, _| s.kept("folders_picked"));
+    assert_eq!(kept, last);
+}
+
+#[gpui::test]
+fn only_one_real_folder_can_be_dropped(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let (one, file) = (folder.path().to_path_buf(), folder.path().join("a.txt"));
+    std::fs::write(&file, "words").unwrap();
+    app.works_on(vec![]);
+    let can = |app: &mut Shown, paths: &[std::path::PathBuf]| {
+        let drop = |view: &mut WorkspaceView, cx: &mut Context<WorkspaceView>| {
+            view.folder_drop(paths, cx).is_some()
+        };
+        app.view.update(app.cx, drop)
+    };
+    assert!(can(&mut app, std::slice::from_ref(&one)));
+    assert!(!can(&mut app, std::slice::from_ref(&file)));
+    assert!(!can(&mut app, &[one.clone(), one.clone()]));
+    assert!(!can(&mut app, &[folder.path().join("gone")]));
+    assert!(!can(&mut app, &[]));
+}
+
+#[gpui::test]
+fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    let folders = ["/papers", "/code/site", "/code/broken", "/music"];
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.new_project(folders.map(String::from).to_vec(), None, window, cx)
+    });
+    app.is_told_all(&engine);
+    // The one that can't be looked at isn't there.
+    assert!(app.cx.debug_bounds("sheet folder 2").is_some());
+    assert!(app.cx.debug_bounds("sheet folder 3").is_none());
+    app.clicks("sheet folder 0");
+    app.cx.simulate_keystrokes("down backspace");
+    app.draws();
+    assert!(app.cx.debug_bounds("sheet folder 2").is_none());
+    app.clicks("create project");
+    app.is_told_all(&engine);
+    let made = engine.borrow().projects[0].clone();
+    let folders: Vec<&str> = made.folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(made.name, "papers", "the first one names it");
+    assert_eq!(folders, ["/papers", "/music"]);
+}
+
+#[gpui::test]
+fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let garden = project("Garden", &["/papers", "/code/site"]);
+    let engine = app.works_on(vec![garden.clone()]);
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.edit_project(&garden.id, window, cx)
+    });
+    app.is_told_all(&engine);
+    app.clicks("create project");
+    app.is_told_all(&engine);
+    let asked = engine.borrow().asked.clone();
+    let changed = asked.iter().find_map(|request| match request {
+        Request::EditProject { folders, name, .. } => Some((folders.clone(), name.clone())),
+        _ => None,
+    });
+    let (folders, name) = changed.unwrap();
+    let copies: Vec<_> = folders.unwrap().iter().map(|f| f.own_copy).collect();
+    assert_eq!((copies, name), (vec![Some(false), Some(true)], None));
+}
+
+#[gpui::test]
+fn folders_come_from_the_file_window(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.clicks("new project");
+    app.clicks("add folder");
+    app.cx
+        .simulate_path_prompt_response(|_| Some(vec!["/code/site".into(), "/papers".into()]));
+    app.is_told_all(&engine);
+    assert!(app.cx.debug_bounds("sheet folder 1").is_some());
+    // Closed without a choice: nothing more, and nothing is said.
+    app.clicks("add folder");
+    app.cx.simulate_path_prompt_response(|_| None);
+    app.is_told_all(&engine);
+    assert!(app.cx.debug_bounds("sheet folder 2").is_none());
+    assert_eq!(app.is_told(), 0);
+}
+
+/// Some Linux desktops have no file window for others to open.
+#[gpui::test]
+fn a_file_window_that_does_not_open_is_no_dead_button(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works_on(vec![]);
+    let (says, panel) = futures::channel::oneshot::channel();
+    let picked = Rc::new(RefCell::new(Some(vec![])));
+    let answer = picked.clone();
+    app.cx.update(|window, cx| {
+        let panel = window.spawn(cx, async move |cx| {
+            *answer.borrow_mut() = crate::folder_picker::chosen(panel, cx).await;
+        });
+        panel.detach();
+    });
+    says.send(Err(anyhow::anyhow!("no portal"))).unwrap();
+    app.draws();
+    assert_eq!(*picked.borrow(), None);
+    assert_eq!(app.is_told(), 1);
+}
+
+/// The keys stay with the sheet, also when its last folder is gone.
+#[gpui::test]
+fn the_keys_never_leave_the_sheet(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    let opens = |app: &mut Shown, folders: &[&str]| {
+        let folders = folders.iter().map(|path| path.to_string()).collect();
+        app.view.update_in(app.cx, |view, window, cx| {
+            view.new_project(folders, None, window, cx)
+        });
+        app.is_told_all(&engine);
+    };
+    opens(&mut app, &["/papers", "/music"]);
+    app.clicks("sheet folder 0");
+    let held = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    app.cx.simulate_event(held);
+    app.draws();
+    assert!(app.cx.debug_bounds("sheet folder 1").is_some());
+    app.cx.simulate_keystrokes("backspace backspace");
+    app.draws();
+    assert!(app.cx.debug_bounds("sheet folder 0").is_none());
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(!app.has_sheet());
+    // Return makes the project, also from a folder's row.
+    opens(&mut app, &["/papers"]);
+    app.clicks("sheet folder 0");
+    app.cx.simulate_keystrokes("enter");
+    app.is_told_all(&engine);
+    assert!(!app.has_sheet());
+    assert_eq!(engine.borrow().projects.len(), 1);
+}
+
+#[gpui::test]
+fn the_folder_picked_last_counts(cx: &mut TestAppContext) {
+    use crate::items::built::{arrives, is_on_its_way};
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    is_on_its_way();
+    for folder in ["/papers", "/music", "/code/site"] {
+        app.store.update(app.cx, |s, cx| {
+            s.set_chat_folder(id("blank"), Some(folder.into()), None, cx)
+        });
+    }
+    app.draws();
+    arrives();
+    app.is_told_all(&engine);
+    let asked = engine.borrow().asked.clone();
+    let folders = asked.iter().filter_map(|request| match request {
+        Request::SetChatFolder { folder, .. } => folder.as_deref(),
+        _ => None,
+    });
+    assert_eq!(folders.collect::<Vec<_>>(), ["/papers", "/code/site"]);
+    assert_eq!(app.folder_now().as_deref(), Some("/code/site"));
+    let is_placing = |s: &AppStore, _: &App| s.is_placing(&id("blank"));
+    assert!(!app.store.read_with(app.cx, is_placing));
+}

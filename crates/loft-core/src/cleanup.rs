@@ -52,9 +52,10 @@ fn conflict(text: impl Into<String>) -> ErrorBody {
 
 impl Core {
     /// Another thread that isn't archived works in this thread's folder (a
-    /// fork sharing its worktree).
+    /// fork sharing its worktree), or will again if the person takes its
+    /// deletion back.
     pub(crate) fn shares_folder(&self, thread: &Thread) -> CoreResult<bool> {
-        Ok(self.with_store(|s| s.threads())?.iter().any(|t| {
+        Ok(self.with_store(|s| s.threads_and_aside())?.iter().any(|t| {
             t.id != thread.id && t.status != ThreadStatus::Archived && t.cwd == thread.cwd
         }))
     }
@@ -104,7 +105,9 @@ impl Core {
         let Some(project) = self.with_store(|s| s.project(&thread.project_id))? else {
             return Ok(false);
         };
-        let repo = PathBuf::from(project.root_path);
+        let Some(repo) = self.repo_of(thread, &project) else {
+            return Ok(false);
+        };
         let head = merged_head(thread);
         let env = match fetch {
             true => Some(self.env_async().await),
@@ -177,19 +180,25 @@ impl Core {
                     && matches!(t.workspace, ThreadWorkspace::Worktree { .. })
             })
             .collect();
-        let mut fetched: HashSet<(ProjectId, String)> = HashSet::new();
+        let mut fetched: HashSet<(PathBuf, String)> = HashSet::new();
         for thread in &threads {
             let ThreadWorkspace::Worktree { base, .. } = &thread.workspace else {
                 continue;
             };
-            if !fetches || !fetched.insert((thread.project_id.clone(), base.clone())) {
+            if !fetches {
                 continue;
             }
             let Ok(Some(project)) = self.with_store(|s| s.project(&thread.project_id)) else {
                 continue;
             };
+            let Some(repo) = self.repo_of(thread, &project) else {
+                continue;
+            };
+            if !fetched.insert((repo.clone(), base.clone())) {
+                continue;
+            }
             let env = self.env_async().await;
-            let (repo, base) = (PathBuf::from(project.root_path), base.clone());
+            let base = base.clone();
             let _ = blocking(move || {
                 wt::base_revs(&repo, &base, Some(&env));
                 Ok(())
@@ -277,14 +286,11 @@ impl Core {
         ) {
             return Err(conflict("a turn started; try again when it ends"));
         }
-        let project = self
-            .with_store(|s| s.project(&thread.project_id))?
-            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let cfg = self.config().worktrees.clone();
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""));
         let pr_merged = merged_head(&thread).is_some();
         let (repo, dir, b) = (
-            PathBuf::from(project.root_path),
+            self.repo_of_id(&thread)?,
             PathBuf::from(&path),
             branch.clone(),
         );
@@ -347,10 +353,7 @@ impl Core {
                 "this thread has no deleted branch to bring back",
             ));
         };
-        let project = self
-            .with_store(|s| s.project(&thread.project_id))?
-            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-        let (repo, b) = (PathBuf::from(project.root_path), branch.clone());
+        let (repo, b) = (self.repo_of_id(&thread)?, branch.clone());
         blocking(move || {
             anyhow::ensure!(!wt::has_branch(&repo, &b), "a branch `{b}` exists already");
             wt::restore_branch(&repo, &b, &tip)
@@ -370,9 +373,12 @@ impl Core {
     pub(crate) async fn worktree_leftovers(&self) -> CoreResult<Response> {
         let mut leftovers = Vec::new();
         for (project, scan) in self.leftover_scans().await? {
+            let repo = scan.repo.clone();
             let found = blocking(move || scan.run(true)).await;
             match found {
-                Ok(found) => leftovers.extend(found.into_iter().map(|f| f.into_leftover(&project))),
+                Ok(found) => {
+                    leftovers.extend(found.into_iter().map(|f| f.into_leftover(&project, &repo)))
+                }
                 Err(err) => {
                     tracing::debug!(project = %project.as_str(), err = %err.message, "leftovers")
                 }
@@ -391,8 +397,10 @@ impl Core {
         let _guard = self.worktree_lock.lock().await;
         let (mut folders, mut branches, mut kept) = (0, 0, 0);
         for (project, scan) in self.leftover_scans().await? {
-            let mine: Vec<&WorktreeLeftover> =
-                wanted.iter().filter(|w| w.project_id == project).collect();
+            let mine: Vec<&WorktreeLeftover> = (wanted.iter())
+                .filter(|w| w.project_id == project)
+                .filter(|w| (w.repo.as_deref()).is_none_or(|repo| Path::new(repo) == scan.repo))
+                .collect();
             if mine.is_empty() {
                 continue;
             }
@@ -476,17 +484,71 @@ impl Core {
         Ok(Response::Text { text })
     }
 
-    /// What to look through in each git project.
+    /// What to look through in each repository that threads have copies of.
     async fn leftover_scans(&self) -> CoreResult<Vec<(ProjectId, LeftoverScan)>> {
-        let threads = self.with_store(|s| s.threads())?;
+        // What can still be taken back isn't left over.
+        let (projects, threads) =
+            self.with_store(|s| Ok((s.projects_and_aside()?, s.threads_and_aside()?)))?;
         let prefix = self.config().worktrees.branch_prefix.clone();
         let worktrees_dir = self.opts().worktrees_dir.clone();
         let env = self.env_async().await;
-        let mut scans = Vec::new();
-        for project in self.with_store(|s| s.projects())? {
-            let mine = threads.iter().filter(|t| t.project_id == project.id);
+        // Whose folder it is, and which.
+        let mut folders: Vec<(ProjectId, PathBuf)> = Vec::new();
+        for project in projects.iter().filter(|p| !self.is_chats(p)) {
+            if !self.works_in_made_folder(project) {
+                folders.push((project.id.clone(), PathBuf::from(&project.root_path)));
+            }
+            let more = project.folders.iter().filter(|f| f.is_git);
+            folders.extend(more.map(|f| (project.id.clone(), PathBuf::from(&f.path))));
+        }
+        // Each thread's copies: of what, its branch, and where it is.
+        let mut copies: Vec<(PathBuf, String, PathBuf, &Thread)> = Vec::new();
+        for thread in &threads {
+            let project = projects.iter().find(|p| p.id == thread.project_id);
+            match &thread.workspace {
+                ThreadWorkspace::Worktree { path, branch, .. } => {
+                    if let Some(repo) = project.and_then(|p| self.repo_of(thread, p)) {
+                        copies.push((repo, branch.clone(), PathBuf::from(path), thread));
+                    }
+                }
+                ThreadWorkspace::Workbench { path, parts } => {
+                    for part in parts {
+                        if let Some(copy) = &part.copy {
+                            let at = Path::new(path).join(&part.name);
+                            let repo = PathBuf::from(&copy.repo);
+                            copies.push((repo, copy.branch.clone(), at, thread));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        folders.extend(
+            copies
+                .iter()
+                .map(|(repo, _, _, t)| (t.project_id.clone(), repo.clone())),
+        );
+        // A folder in a bigger repository, or two projects with the same:
+        // each repository once.
+        let asked: HashSet<PathBuf> = folders.iter().map(|(_, folder)| folder.clone()).collect();
+        let roots: HashMap<PathBuf, PathBuf> = blocking(move || {
+            let root = |folder: PathBuf| {
+                let root = loft_git::repo_root(&folder)?;
+                Some((folder, loft_config::canonicalize(&root).unwrap_or(root)))
+            };
+            Ok(asked.into_iter().filter_map(root).collect())
+        })
+        .await?;
+        let mut scans: Vec<(ProjectId, LeftoverScan)> = Vec::new();
+        for (project, folder) in folders {
+            let Some(repo) = roots.get(&folder) else {
+                continue;
+            };
+            if scans.iter().any(|(_, scan)| scan.repo == *repo) {
+                continue;
+            }
             let mut scan = LeftoverScan {
-                repo: PathBuf::from(&project.root_path),
+                repo: repo.clone(),
                 worktrees_dir: worktrees_dir.clone(),
                 prefix: prefix.clone(),
                 active_folders: HashSet::new(),
@@ -494,21 +556,23 @@ impl Core {
                 archived: HashMap::new(),
                 env: env.clone(),
             };
-            for t in mine {
-                let branch = match &t.workspace {
-                    ThreadWorkspace::Worktree { branch, .. } => Some(branch.clone()),
-                    _ => None,
-                };
-                if t.status == ThreadStatus::Archived {
-                    if let Some(branch) = branch {
-                        scan.archived.insert(branch, t.id.clone());
+            for (_, branch, at, thread) in (copies.iter()).filter(|c| roots.get(&c.0) == Some(repo))
+            {
+                if thread.status == ThreadStatus::Archived {
+                    if matches!(thread.workspace, ThreadWorkspace::Worktree { .. }) {
+                        scan.archived.insert(branch.clone(), thread.id.clone());
                     }
                 } else {
-                    scan.active_folders.insert(t.cwd.clone());
-                    scan.active_branches.extend(branch);
+                    let at = at.to_string_lossy().into_owned();
+                    scan.active_folders.insert(at);
+                    scan.active_branches.insert(branch.clone());
                 }
             }
-            scans.push((project.id, scan));
+            let live = threads
+                .iter()
+                .filter(|t| t.status != ThreadStatus::Archived);
+            scan.active_folders.extend(live.map(|t| t.cwd.clone()));
+            scans.push((project, scan));
         }
         Ok(scans)
     }
@@ -538,9 +602,10 @@ struct Found {
 }
 
 impl Found {
-    fn into_leftover(self, project: &ProjectId) -> WorktreeLeftover {
+    fn into_leftover(self, project: &ProjectId, repo: &Path) -> WorktreeLeftover {
         WorktreeLeftover {
             project_id: project.clone(),
+            repo: Some(repo.to_string_lossy().into_owned()),
             path: self.path,
             branch: self.branch,
             thread_id: self.thread_id,

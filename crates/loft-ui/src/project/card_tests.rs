@@ -4,7 +4,7 @@
 use super::*;
 use crate::items::built;
 use crate::settings::project_card::Page;
-use loft_protocol::ProjectId;
+use loft_protocol::{Doomed, ProjectId};
 
 /// From its page's name: past the other pages, New Note and the ×.
 const TO_THE_FIRST_NOTE: &str = "tab tab tab tab tab tab";
@@ -17,31 +17,25 @@ impl Shown<'_> {
         self.settles();
     }
 
-    /// The second press of a double-click.
-    fn clicks_again(&mut self, name: &'static str) {
-        let position = self.cx.debug_bounds(name).unwrap().center();
-        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
-        self.cx.simulate_event(gpui::MouseDownEvent {
-            position,
-            modifiers,
-            button,
-            click_count: 2,
-            first_mouse: false,
-        });
-        self.cx.simulate_event(gpui::MouseUpEvent {
-            position,
-            modifiers,
-            button,
-            click_count: 2,
-        });
-        self.settles();
+    fn is_the_apps(&mut self) {
+        let store = self.store.downgrade();
+        (self.cx).update(|window, cx| crate::windows::testing::is_open(window, store, cx));
+    }
+
+    /// The person goes to another app. What they are told of there.
+    fn leaves_the_app(&mut self) -> crate::attention::testing::Seen {
+        let seen = (self.cx).update(|_, cx| crate::attention::testing::on_paper(cx));
+        self.is_the_apps();
+        self.cx.deactivate_window();
+        self.cx.run_until_parked();
+        seen
     }
 
     fn is_set_up(&mut self) -> bool {
         self.sees("project settings")
     }
 
-    fn keys(&mut self, keys: &str) {
+    fn keys_and_waits(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.settles();
     }
@@ -83,18 +77,18 @@ fn the_pages_are_gone_through_with_the_pointer_and_the_arrows(cx: &mut TestAppCo
         assert!(!app.sees("instructions text"), "{page}");
     }
     // Past the last there is nothing.
-    app.keys("down");
+    app.keys_and_waits("down");
     assert!(app.sees("Threads ask before they act."));
     for (_, shows) in pages.into_iter().rev().skip(1) {
-        app.keys("up");
+        app.keys_and_waits("up");
         assert!(app.sees(shows), "{shows}");
     }
-    app.keys("up up");
+    app.keys_and_waits("up up");
     assert!(app.sees("instructions text"));
-    app.keys("tab enter");
+    app.keys_and_waits("tab enter");
     assert!(app.sees("No notes yet."));
-    app.keys("up");
-    app.keys("escape");
+    app.keys_and_waits("up");
+    app.keys_and_waits("escape");
     assert!(!app.is_set_up());
 }
 
@@ -105,22 +99,22 @@ fn a_projects_name_is_kept_by_return_or_by_going_on(cx: &mut TestAppContext) {
     app.sets_up(Page::General);
     built::sent();
     app.clicks("project name");
-    app.keys("secondary-a");
+    app.keys_and_waits("secondary-a");
     app.types("Yard");
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert_eq!(names(&built::sent()), ["Yard"]);
     app.becomes(|projects| projects[0].name = "Yard".into());
     // Escape puts it back first, and closes only then.
     app.clicks("project name");
-    app.keys("secondary-a");
+    app.keys_and_waits("secondary-a");
     app.types("Attic");
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(app.is_set_up());
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert!(names(&built::sent()).is_empty());
     // Going on to something else keeps it.
     app.clicks("project name");
-    app.keys("secondary-a");
+    app.keys_and_waits("secondary-a");
     app.types("Cellar");
     app.clicks("page Memory");
     app.settles();
@@ -130,10 +124,10 @@ fn a_projects_name_is_kept_by_return_or_by_going_on(cx: &mut TestAppContext) {
     app.clicks("page General");
     app.settles();
     app.clicks("project name");
-    app.keys("secondary-a backspace enter");
+    app.keys_and_waits("secondary-a backspace enter");
     assert!(names(&built::sent()).is_empty());
     // Closing with the pointer keeps it too.
-    app.keys("secondary-a");
+    app.keys_and_waits("secondary-a");
     app.types("Loft");
     app.clicks("close project settings");
     app.settles();
@@ -150,12 +144,12 @@ fn a_name_that_is_typed_isnt_written_over(cx: &mut TestAppContext) {
     app.becomes(|projects| projects[0].name = "Yard".into());
     built::sent();
     app.clicks("project name");
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert!(names(&built::sent()).is_empty(), "the field took it over");
-    app.keys("end");
+    app.keys_and_waits("end");
     app.types(" two");
     app.becomes(|projects| projects[0].name = "Attic".into());
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert_eq!(names(&built::sent()), ["Yard two"]);
 }
 
@@ -168,12 +162,12 @@ fn a_name_that_wasnt_kept_is_there_still(cx: &mut TestAppContext) {
     built::sent();
     engine.borrow_mut().is_away = true;
     app.clicks("project name");
-    app.keys("secondary-a");
+    app.keys_and_waits("secondary-a");
     app.types("Yard");
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert_eq!(names(&built::sent()), ["Yard"]);
     app.becomes(|_| {});
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert_eq!(names(&built::sent()), ["Yard"]);
 }
 
@@ -189,7 +183,7 @@ fn what_isnt_saved_is_thrown_away_the_second_time(cx: &mut TestAppContext) {
         app.clicks("page Folders");
         app.settles();
         let closes = |app: &mut Shown| match how {
-            "escape" => app.keys("escape"),
+            "escape" => app.keys_and_waits("escape"),
             "beside" => app.presses_beside(),
             _ => {
                 app.clicks("close project settings");
@@ -209,7 +203,7 @@ fn what_isnt_saved_is_thrown_away_the_second_time(cx: &mut TestAppContext) {
         assert!(!app.is_set_up());
         app.sets_up(Page::General);
         assert!(!app.sees("save instructions"), "they are gone");
-        app.keys("escape");
+        app.keys_and_waits("escape");
     }
     assert_eq!(engine.borrow().context.instructions, "");
 }
@@ -221,10 +215,10 @@ fn command_return_saves_the_instructions(cx: &mut TestAppContext) {
     app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("One");
-    app.keys("enter");
+    app.keys_and_waits("enter");
     assert_eq!(engine.borrow().context.instructions, "");
     app.types("two");
-    app.keys("secondary-enter");
+    app.keys_and_waits("secondary-enter");
     assert_eq!(engine.borrow().context.instructions, "One\ntwo");
     assert!(app.is_set_up() && !app.sees("save instructions"));
 }
@@ -259,9 +253,9 @@ fn a_note_is_opened_written_and_come_back_to(cx: &mut TestAppContext) {
     app.settles();
     assert!(app.sees("what a note says"));
     // Escape goes to the list, then closes the card.
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(app.sees("memory Soil"));
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(!app.is_set_up(), "nothing was written in it");
 }
 
@@ -293,11 +287,11 @@ fn each_unsaved_note_is_told(cx: &mut TestAppContext) {
     app.settles();
     app.clicks("what a note says");
     app.types("Wet. ");
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(app.sees("memory Soil"));
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(app.sees("what a note says"));
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(!app.is_set_up());
 }
 
@@ -309,36 +303,36 @@ fn a_note_is_written_and_opened_with_the_keys(cx: &mut TestAppContext) {
     app.clicks("new-note");
     app.settles();
     app.types("Beds");
-    app.keys("secondary-enter");
+    app.keys_and_waits("secondary-enter");
     let has = |name: &str| {
         let engine = engine.borrow();
         engine.notes.iter().any(|(file, _)| file.contains(name))
     };
     assert!(has("Beds") && !app.sees("what a note says"));
     // The keys are still in the card, though what had them is gone.
-    app.keys("up");
+    app.keys_and_waits("up");
     assert!(app.sees("instructions text"));
-    app.keys("escape");
+    app.keys_and_waits("escape");
     assert!(!app.is_set_up());
     app.sets_up(Page::Memory);
-    app.keys(TO_THE_FIRST_NOTE);
+    app.keys_and_waits(TO_THE_FIRST_NOTE);
     // Its words come a while after its row went, and have the keys then.
-    app.keys("down");
+    app.keys_and_waits("down");
     built::is_on_its_way();
-    app.keys("enter");
+    app.keys_and_waits("enter");
     built::but_no_more();
     assert!(!app.sees("memory Soil") && !app.sees("what a note says"));
     built::arrives();
     app.settles();
     assert!(app.sees("what a note says"));
     app.types("Dry. ");
-    app.keys("secondary-enter");
+    app.keys_and_waits("secondary-enter");
     let is_written = (engine.borrow().notes.iter()).any(|(_, text)| text.contains("Dry. "));
     assert!(is_written && !app.sees("what a note says"));
-    app.keys("escape");
+    app.keys_and_waits("escape");
     app.sets_up(Page::Memory);
-    app.keys(TO_THE_FIRST_NOTE);
-    app.keys("backspace");
+    app.keys_and_waits(TO_THE_FIRST_NOTE);
+    app.keys_and_waits("backspace");
     assert!(!has("Soil") && has("Water"));
 }
 
@@ -423,13 +417,19 @@ fn a_project_is_muted_and_heard_again(cx: &mut TestAppContext) {
         let project = ProjectId("p".into());
         let is = (app.store).read_with(app.cx, |store, _| store.is_muted(&project));
         assert_eq!(is, is_muted);
-        // Its thread is done.
-        built::called();
-        for status in ["running", "idle"] {
-            let thread = helper(json!({ "status": status }));
+        // Its coordinator needs the person, who works elsewhere.
+        let seen = app.leaves_the_app();
+        for needs in [false, true] {
+            let coordinator = ThreadId(COORDINATOR.into());
+            let store = app.store.read_with(app.cx, |store, _| {
+                store.workspace.thread(&coordinator).cloned()
+            });
+            let mut thread = store.unwrap();
+            thread.waits_for_person = needs;
             app.hears_that(loft_protocol::Event::ThreadUpdated { thread });
         }
-        assert_eq!(built::called().is_empty(), is_muted);
+        assert_eq!(seen.borrow().is_empty(), is_muted);
+        app.cx.update(|window, _| window.activate_window());
     }
 }
 
@@ -463,7 +463,7 @@ fn the_card_comes_from_elsewhere_too(cx: &mut TestAppContext) {
     });
     app.settles();
     assert!(app.is_set_up());
-    app.keys("escape");
+    app.keys_and_waits("escape");
     app.settings(crate::settings::Section::Projects);
     app.settles();
     app.clicks("set up Garden");
@@ -471,39 +471,25 @@ fn the_card_comes_from_elsewhere_too(cx: &mut TestAppContext) {
     assert!(app.is_set_up() && app.sees("instructions text"));
 }
 
+/// It asks as every delete does, in the workspace, where the line with Undo comes too.
 #[gpui::test]
-fn a_project_is_deleted_only_after_a_yes(cx: &mut TestAppContext) {
+fn a_project_is_deleted_like_everything_else(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(Kept::default());
     app.sets_up(Page::General);
-    let card = app.cx.debug_bounds("project settings").unwrap();
-    let deletes = || {
-        let asked = built::sent();
-        let mut asked = asked.iter();
-        asked.any(|request| matches!(request, Request::RemoveProject { .. }))
-    };
+    app.is_the_apps();
+    built::sent();
     app.clicks("delete-project");
-    // It scrolls, and doesn't grow.
-    assert_eq!(app.cx.debug_bounds("project settings"), Some(card));
-    app.clicks("say no");
-    // The question isn't there still when the person comes back.
-    app.clicks("delete-project");
-    app.clicks("page Memory");
-    app.clicks("page General");
     app.settles();
-    assert!(!app.sees("say yes") && !deletes());
-    // Its yes stands where the button was: a double-click doesn't say it.
-    app.clicks("delete-project");
-    app.clicks("say yes");
-    assert!(app.sees("say yes") && !deletes());
-    app.settles();
-    app.clicks_again("say yes");
-    assert!(app.sees("say yes") && !deletes());
-    app.clicks("say yes");
-    assert!(deletes());
-    // It takes a while, and is asked for once.
-    app.clicks("delete-project");
-    assert!(!app.sees("say yes"));
+    assert!(!app.is_set_up());
+    let asked = built::sent();
+    let project_id = ProjectId("p".into());
+    let looks = Doomed::Project { project_id };
+    let is_it =
+        |request: &Request| matches!(request, Request::LookAtDelete { what } if *what == looks);
+    assert!(asked.iter().any(is_it), "{asked:?}");
+    // One that goes elsewhere takes its card with it.
+    app.sets_up(Page::General);
     app.becomes(Vec::clear);
     assert!(!app.is_set_up(), "it goes with its project");
 }

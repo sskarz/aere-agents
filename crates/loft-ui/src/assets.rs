@@ -141,6 +141,7 @@ gpui_kit::assets::icon_assets!(
         X,
         LogOut,
         GlobeLock,
+        Lock,
         QrCode,
         KeyRound,
         MonitorSmartphone,
@@ -346,7 +347,7 @@ fn own_svg(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         crate::spinner::SPOKES => include_bytes!("../assets/spinner/spokes.svg"),
         crate::pay::KEY => include_bytes!("../assets/pay/key.svg"),
-        _ => return None,
+        _ => return crate::named::drawing(path),
     })
 }
 

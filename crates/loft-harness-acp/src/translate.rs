@@ -7,6 +7,9 @@
 //! 1.15) and were checked against OpenCode 2.2.5's real output. Parsing is
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
+mod earlier;
+pub use earlier::Replay;
+
 use crate::subagents::SubagentNotice;
 use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
@@ -680,7 +683,8 @@ impl Translator {
 
     fn session_ready(&mut self, models: Vec<loft_protocol::ModelInfo>) -> Vec<Out> {
         // One that doesn't list its modes again with an earlier conversation.
-        if self.modes.is_empty() && self.mode.is_some() && !self.mode_open {
+        let is_picked = self.mode.is_some() && !self.mode_open;
+        if self.modes.is_empty() && (is_picked || self.is_left_unsure()) {
             self.modes.clone_from(&self.known_modes);
         }
         let mut out = vec![Out::Event(HarnessEvent::SessionReady {
@@ -1221,6 +1225,14 @@ impl Translator {
         now.filter(|id| !id.is_empty())
     }
 
+    /// Nobody picked a mode here, but the conversation may have been left in
+    /// one, as an earlier chat of the agent's terminal is, and which mode is
+    /// the agent's own isn't known: where it is now can be too much.
+    fn is_left_unsure(&self) -> bool {
+        let own = self.own_mode.as_ref();
+        self.mode_open && self.left_mode && own.and_then(|id| self.mode_named(id)).is_none()
+    }
+
     /// Nobody picked a mode, or the freest one: none is too much.
     fn takes_any_mode(&self) -> bool {
         self.mode_open
@@ -1244,8 +1256,13 @@ impl Translator {
         let own = || id_of(self.own_mode.as_ref().and_then(|id| self.mode_named(id)));
         // Where nothing was kept about its own: the usual one, which asks.
         let usual = || own().or_else(|| id_of(fitting(modes, PermissionMode::AskAll)));
+        let nobody_knows = || format!("Nobody knows which mode {agent} has by itself.");
         if self.mode_open {
-            return Ok(id_of(unpicked(modes)).or_else(own));
+            let mode = id_of(unpicked(modes)).or_else(own);
+            if mode.is_some() || modes.is_empty() || !self.is_left_unsure() {
+                return Ok(mode);
+            }
+            return usual().map(Some).ok_or_else(nobody_knows);
         }
         match (self.mode, &self.mode_id) {
             // Applied by the session's policy preset.
@@ -1261,9 +1278,7 @@ impl Translator {
             )),
             // Never moved out of it by us: left alone.
             (None, None) if !self.left_mode || modes.is_empty() => Ok(None),
-            (None, None) => usual()
-                .map(Some)
-                .ok_or_else(|| format!("Nobody knows which mode {agent} has by itself.")),
+            (None, None) => usual().map(Some).ok_or_else(nobody_knows),
             (Some(level), None) => match fitting(modes, level) {
                 // One without a name of its own is how the agent was started.
                 Some(mode) => Ok(mode.id.clone().or_else(usual)),
@@ -1379,7 +1394,7 @@ impl Translator {
                 out.extend(self.in_mode(Some(&is)));
                 out
             }
-            None if self.takes_any_mode() => {
+            None if self.takes_any_mode() && !self.is_left_unsure() => {
                 let is = is.cloned();
                 let mut out = vec![Self::notice(NoticeLevel::Warning, text)];
                 out.extend(self.in_mode(is.as_ref()));
@@ -2918,12 +2933,20 @@ impl Translator {
         // Where the agent says the step goes, besides the file in its input.
         let file = input.get("file_path").and_then(Value::as_str);
         let file = file.map(|f| relative(f, &self.cwd));
-        let locations: Vec<&str> = asked
-            .locations
-            .iter()
-            .filter_map(|l| l.get("path").and_then(Value::as_str))
-            .filter(|path| *path != self.cwd && file.as_ref() != Some(&relative(path, &self.cwd)))
-            .collect();
+        // The changes it sends along name files too.
+        let changed = asked.content.iter().filter(|c| c["type"] == "diff");
+        let mut locations: Vec<&str> = Vec::new();
+        for place in asked.locations.iter().chain(changed) {
+            let Some(path) = place.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if path != self.cwd
+                && file.as_ref() != Some(&relative(path, &self.cwd))
+                && !locations.contains(&path)
+            {
+                locations.push(path);
+            }
+        }
         let request_title = match tool_kind {
             ToolKind::Command => format!(
                 "Shell: {}",
@@ -3681,12 +3704,23 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// A word of a command as a shell takes it for one: `rm "a b"` isn't
+/// `rm a b`, and whoever is asked about it has to see that.
+fn as_one_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        return word.into();
+    }
+    format!("'{}'", word.replace('\'', r"'\''")).into()
+}
+
 /// The command a call's input carries, by the names agents give it.
 fn command_of(input: &Value) -> Option<String> {
     let text = |key: &str| {
         let value = input.get(key)?;
         let words = || {
-            let words = value.as_array()?.iter().map(Value::as_str);
+            let words = value.as_array()?.iter();
+            let words = words.map(|word| Some(as_one_word(word.as_str()?)));
             Some(words.collect::<Option<Vec<_>>>()?.join(" "))
         };
         let text = value.as_str().map(str::to_owned).or_else(words)?;
@@ -3737,7 +3771,9 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     let name = tool.name.as_deref().unwrap_or_default();
     let (tool_name, tool_kind) = match kind {
         "execute" => ("Shell".to_owned(), ToolKind::Command),
-        "edit" | "delete" | "move" => (
+        // Whatever the agent calls it: a yes to edits is none to these.
+        "delete" | "move" => (capitalize(kind), ToolKind::FileChange),
+        "edit" => (
             if name.is_empty() {
                 capitalize(kind)
             } else {
@@ -6017,6 +6053,21 @@ mod tests {
         );
         assert_eq!(title, "Delete: /etc/two");
         assert_eq!(detail["input"]["file_path"], "/etc/two");
+        // Whatever it calls a delete, it is one.
+        let (title, _) = ask(
+            &mut t,
+            json!({"toolCallId": "b2", "kind": "delete", "name": "edit",
+            "locations": [{"path": "/etc/two"}]}),
+        );
+        assert_eq!(title, "Delete: /etc/two");
+        // A change it sends along to a file that it names nowhere else.
+        let (_, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "b3", "kind": "edit", "rawInput": {"file_path": "/etc/one"},
+            "content": [{"type": "diff", "path": "/etc/three", "newText": "x"},
+                        {"type": "diff", "path": "/etc/one", "newText": "x"}]}),
+        );
+        assert_eq!(detail["input"]["locations"], json!(["/etc/three"]));
         // A command in words, before other names for one.
         let (title, detail) = ask(
             &mut t,
@@ -6370,7 +6421,7 @@ mod tests {
         assert!(matches!(events(&out)[..], [HarnessEvent::Notice { .. }]));
         let out = t.start_turn("go");
         assert_eq!(prompts(&out), 0);
-        assert!(failed(&out).unwrap().contains("“Read-only”"));
+        assert!(failed(&out).unwrap().contains("“Plan”"));
 
         // The one that was picked by its id is gone.
         let mut t = translator(Some("S"));
@@ -6939,6 +6990,54 @@ mod tests {
             let own = |e: &&HarnessEvent| matches!(e, HarnessEvent::OwnMode(_));
             assert!(!events(&out).iter().any(own), "not a new conversation");
         }
+    }
+
+    /// An agent without an automatic mode, with none picked, that was left
+    /// in who knows which: an earlier chat of the person's terminal.
+    #[test]
+    fn one_left_in_a_mode_nobody_picked_here_goes_to_the_one_that_asks() {
+        let modes = ["default", "yolo"];
+        for (own, left, goes_to) in [
+            (None, true, Some("default")),
+            (Some("gone"), true, Some("default")),
+            (Some("yolo"), true, None),
+            (None, false, None),
+        ] {
+            let mut t = translator(Some("S"));
+            t.mode_open = true;
+            t.own_mode = own.map(str::to_owned);
+            t.left_mode = left;
+            let out = with_modes(&mut t, "yolo", &modes);
+            let asked = asked_mode(&out).map(|(to, _)| to);
+            assert_eq!(asked.as_deref(), goes_to, "{own:?} {left}");
+        }
+        let left_somewhere = || {
+            let mut t = translator(Some("S"));
+            (t.mode_open, t.left_mode) = (true, true);
+            t
+        };
+        // It says no: it doesn't go on in the freer one.
+        let mut t = left_somewhere();
+        let (_, id) = asked_mode(&with_modes(&mut t, "yolo", &modes)).unwrap();
+        let no = json!({"jsonrpc": "2.0", "id": id, "error": {"code": 1, "message": "no"}});
+        t.on_line(&no.to_string());
+        assert!(t.mode_blocked.is_some());
+        // It has none that is known to ask.
+        let mut t = left_somewhere();
+        with_modes(&mut t, "yolo", &["mine", "yolo"]);
+        assert!(t.mode_blocked.is_some());
+        // It doesn't list them again.
+        let mut t = left_somewhere();
+        t.known_modes = offered_modes(
+            &json!({"modes": {"availableModes": [{"id": "default"}, {"id": "yolo"}]}}),
+            &t.id,
+        );
+        let out = with_modes(&mut t, "", &[]);
+        assert_eq!(asked_mode(&out).unwrap().0, "default");
+        // It has none at all.
+        let mut t = left_somewhere();
+        let out = with_modes(&mut t, "", &[]);
+        assert!(asked_mode(&out).is_none() && t.mode_blocked.is_none());
     }
 
     #[test]

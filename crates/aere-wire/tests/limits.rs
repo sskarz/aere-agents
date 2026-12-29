@@ -803,3 +803,38 @@ fn a_model_says_what_pays_for_it() {
     let new: OptionChoice = serde_json::from_value(new).unwrap();
     assert_eq!(new.pay.unwrap().kind, "gift");
 }
+
+/// One that measures otherwise may send more than would fit here. What it says after that counts from its own first entry.
+#[test]
+fn a_chat_that_came_with_more_goes_on() {
+    let entry = |id: i64| Entry::new(id, "agent", "x".repeat(50_000));
+    let mut there = Chat {
+        id: Id::new(),
+        project: Id::new(),
+        stream: "s".into(),
+        revision: 1,
+        state: ChatState::default(),
+        entries: (0..300).map(entry).collect(),
+        is_cut: false,
+        hidden: None,
+        sizes: None,
+    };
+    let mut here = there.received();
+    let gone = there.entries.len() - here.entries.len();
+    assert!(gone > 0 && here.is_cut);
+    for id in 300..303 {
+        let mut next = there.clone();
+        next.entries.remove(0);
+        next.entries.push(Entry::new(id, "agent", "Good"));
+        let change = there.change(&next).expect("something new");
+        next.revision = change.revision;
+        assert!(here.apply(&change));
+        there = next;
+        let end = &there.entries[there.entries.len() - here.entries.len()..];
+        assert!(here.entries == end);
+    }
+    // One that fits is taken as it is.
+    there.entries.drain(..298);
+    assert_eq!(there.received().entries.len(), there.entries.len());
+    assert_eq!(there.received().hidden, None);
+}

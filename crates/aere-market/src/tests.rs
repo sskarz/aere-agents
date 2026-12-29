@@ -1242,7 +1242,10 @@ fn a_key_that_cant_be_taken_is_named() {
     assert_eq!(refuses(host, Some("abc"), &[]), None);
     // One that is there already needn't be typed again.
     assert_eq!(refuses(host, None, &["ACME_TOKEN"]), None);
-    assert_eq!(refuses(host, None, &[]).unwrap(), "Acme key is still empty.");
+    assert_eq!(
+        refuses(host, None, &[]).unwrap(),
+        "Acme key is still empty."
+    );
     assert_eq!(
         refuses(None, Some("abc"), &[]).unwrap(),
         "Paste the key for MY_HOST."

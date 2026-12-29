@@ -46,6 +46,14 @@ pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::Image
     image(path, thread).unwrap_or_else(blank_image)
 }
 
+/// What a picture fetched from the daemon is kept as. (One that was written
+/// again is another one.)
+fn image_key(path: &Path, thread: Option<&ThreadId>) -> String {
+    let thread = thread.map_or("", ThreadId::as_str);
+    let version = crate::pictures::version(path);
+    format!("{thread}\u{0}{version}\u{0}{}", path.display())
+}
+
 /// A picture with nothing to see.
 pub fn blank_image() -> gpui_kit::ImageSource {
     /// A 1×1 transparent GIF.
@@ -223,7 +231,7 @@ mod imp {
                         &host,
                         loft_protocol::ClientKind::RemoteUi,
                         build,
-                        &[],
+                        &[loft_protocol::PRESENCE],
                     )
                     .await;
                 }
@@ -232,7 +240,7 @@ mod imp {
                     &loft_client::daemon_binary(),
                     loft_protocol::ClientKind::LocalUi,
                     build,
-                    &[loft_protocol::SOUND],
+                    &[loft_protocol::SOUND, loft_protocol::PRESENCE],
                 )
                 .await
             })
@@ -253,7 +261,7 @@ mod imp {
         if let Some(thread) = thread
             && let Some(client) = elsewhere::client_of_thread(thread)
         {
-            let key = format!("{}\u{0}{}", thread.as_str(), path.display());
+            let key = super::image_key(path, Some(thread));
             let (path, thread) = (path.to_path_buf(), thread.clone());
             return elsewhere::picture(key, path.clone(), client, move |offset| {
                 loft_protocol::Request::ReadPath {
@@ -272,7 +280,7 @@ mod imp {
         if let Some(thread) = thread
             && elsewhere::client_of_thread(thread).is_some()
         {
-            let key = format!("{}\u{0}{}", thread.as_str(), path.display());
+            let key = super::image_key(path, Some(thread));
             return elsewhere::ratio(&key);
         }
         crate::items::image_ratio(path)
@@ -293,13 +301,10 @@ mod imp {
                 }
             });
         }
-        crate::project_icon::image(project).map(crate::pictures::file)
-    }
-
-    /// Icons may have changed: look again.
-    pub fn forget_project_icons() {
-        crate::project_icon::forget();
-        elsewhere::forget_project_icons();
+        project
+            .icon
+            .as_ref()
+            .map(|path| crate::pictures::file(path.into()))
     }
 
     /// Whether `thread` is on another computer (a window on an SSH host):
@@ -416,22 +421,6 @@ mod imp {
                 let host = e.projects.get(project)?;
                 Some(e.clients.get(host).cloned())
             })
-        }
-
-        pub fn forget_project_icons() {
-            with(|e| {
-                let mut freed = 0;
-                e.images.retain(|key, picture| {
-                    if !key.starts_with("project-icon\u{0}") {
-                        return true;
-                    }
-                    if let Picture::Ready(_, len, _) = picture {
-                        freed += *len;
-                    }
-                    false
-                });
-                e.image_bytes = e.image_bytes.saturating_sub(freed);
-            });
         }
 
         pub fn ratio(key: &str) -> Option<f32> {
@@ -857,13 +846,6 @@ mod imp {
         .detach();
     }
 
-    fn image_key(path: &Path, thread: Option<&ThreadId>) -> String {
-        match thread {
-            Some(thread) => format!("{}\u{0}{}", thread.as_str(), path.display()),
-            None => path.to_string_lossy().into_owned(),
-        }
-    }
-
     /// The picture cached under `key`; if there is none yet, `request` is
     /// sent for it and the windows redraw when it arrives. `name` helps
     /// tell its format.
@@ -955,7 +937,7 @@ mod imp {
     }
 
     pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
-        let key = image_key(path, thread);
+        let key = super::image_key(path, thread);
         let path_str = path.to_string_lossy().into_owned();
         let thread = thread.cloned();
         picture(key, path.to_path_buf(), move |offset| Request::ReadPath {
@@ -967,7 +949,7 @@ mod imp {
 
     /// Width ÷ height of a cached image fetched from the daemon.
     pub fn image_ratio(path: &Path, thread: Option<&ThreadId>) -> Option<f32> {
-        let key = image_key(path, thread);
+        let key = super::image_key(path, thread);
         with(|h| match h.images.get(&key) {
             Some(Picture::Ready(_, _, ratio)) => *ratio,
             _ => None,
@@ -987,22 +969,6 @@ mod imp {
         picture(key, PathBuf::new(), move |_| Request::ProjectIcon {
             project_id: id.clone(),
         })
-    }
-
-    pub fn forget_project_icons() {
-        with(|h| {
-            let mut freed = 0;
-            h.images.retain(|key, picture| {
-                if !key.starts_with(PROJECT_ICON) {
-                    return true;
-                }
-                if let Picture::Ready(_, len, _) = picture {
-                    freed += *len;
-                }
-                false
-            });
-            h.image_bytes = h.image_bytes.saturating_sub(freed);
-        });
     }
 
     /// End this browser's session: the page signs out and goes back to

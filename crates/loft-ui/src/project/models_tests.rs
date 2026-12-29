@@ -3,7 +3,7 @@
 //! and the picker in a chat.
 
 use super::*;
-use crate::model_picker::ModelPicker;
+use crate::model_picker::{Menu, ModelPicker};
 use crate::settings::project_card::Page;
 use loft_protocol::project_models::Seat;
 use loft_protocol::{HarnessId, ModelInfo, Project, ProjectDefaults};
@@ -56,6 +56,7 @@ impl Shown<'_> {
         let (store, chat) = (self.store.clone(), id(chat));
         self.cx.update(|window, cx| {
             let picker = cx.new(|cx| ModelPicker::new(store, chat, window, cx));
+            picker.update(cx, |picker, cx| picker.opens(Menu::Model, window, cx));
             window.replace_root(cx, |window, cx| {
                 gpui_kit::component::Root::new(picker, window, cx)
             });
@@ -151,12 +152,12 @@ fn a_thread_with_a_model_of_its_own_takes_the_projects_again(cx: &mut TestAppCon
         app.shows_picker(HELPER);
     };
     of_thread(&mut app, false);
-    assert!(!app.sees("the project's model"));
+    assert!(!app.sees("Same as the project’s threads"));
     // The one it has already is now its own, by its name.
-    app.clicks("model 0");
+    app.clicks("✓ Opus 5.6");
     assert_eq!(app.models_set(), [(id(HELPER), Some("opus".into()))]);
 
     of_thread(&mut app, true);
-    app.clicks("the project's model");
+    app.clicks("Same as the project’s threads");
     assert_eq!(app.models_set(), [(id(HELPER), None)]);
 }

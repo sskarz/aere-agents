@@ -10,6 +10,8 @@ use gpui_kit::{
 
 /// How far a sheet's shadow falls.
 const SHADE: f32 = 3.;
+/// And how wide the one is that a whole sheet over the page has on its left.
+pub(crate) const SHADOW: f32 = 5.;
 
 fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, cx: &App) {
     // In whole pixels of the screen: pieces that touch keep touching.
@@ -81,6 +83,15 @@ pub(crate) fn outline(corners: Corners, color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
+/// The same shadow, along the left edge of a sheet that lies over the page.
+pub(crate) fn edge_shadow(p: &Palette) -> gpui_kit::Div {
+    div()
+        .w(px(SHADOW))
+        .h_full()
+        .flex_none()
+        .bg(checkerboard(p.foreground, 1.5))
+}
+
 /// A sheet of paper under what the element holds, with its outline and a hard, checkered shadow.
 pub(crate) fn sheet(outlined: Hsla, p: &Palette) -> AnyElement {
     let (paper, shade) = (p.background, p.foreground);
@@ -134,6 +145,24 @@ pub(crate) fn mark(piece: &'static Piece, color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
+/// The same, looking the other way.
+pub(crate) fn turned(piece: &'static Piece, color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let placed = Placed {
+                flip_x: true,
+                ..whole(piece, 0.)
+            };
+            place(bounds.origin, &placed, color, window, cx);
+        },
+    )
+    .flex_none()
+    .w(px(piece.width))
+    .h(px(piece.height))
+    .into_any_element()
+}
+
 fn whole(piece: &'static Piece, x: f32) -> Placed {
     Placed {
         piece,
@@ -162,6 +191,25 @@ pub(crate) fn underline(p: &Palette) -> AnyElement {
     .into_any_element()
 }
 
+/// The pen goes through the words of the (`relative`) element it is in, so far from left to right.
+pub(crate) fn strike(far: f32, p: &Palette) -> AnyElement {
+    let color = p.red;
+    drawn(move |bounds, window, cx| {
+        if far <= 0. {
+            return;
+        }
+        let pen = &aere_ink::PEN;
+        let stroke = Placed {
+            x: -2.,
+            y: (f32::from(bounds.size.height) - pen.height) / 2. + 1.,
+            width: (f32::from(bounds.size.width) + 4.) * far.min(1.),
+            ..whole(pen, 0.)
+        };
+        place(bounds.origin, &stroke, color, window, cx);
+    })
+    .into_any_element()
+}
+
 /// Words in the hand of Aere's titles.
 pub(crate) fn title(size: f32) -> gpui_kit::Div {
     div()
@@ -182,14 +230,14 @@ pub(crate) fn needs_you(p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// Wet ink running along: an agent is at work in the chat that is open.
-pub(crate) fn wave(p: &Palette) -> AnyElement {
+/// Wet ink running along: an agent is at work in the chat that is open. It stands still while it waits for the person.
+pub(crate) fn wave(runs: bool, p: &Palette) -> AnyElement {
     const WIDTH: f32 = 50.;
     /// From one crest to the next.
     const CREST: f32 = 24.;
     const STEPS: u64 = 8;
     let color = p.red;
-    crate::spinner::stepping(move |step| {
+    let draw = move |step: u64| {
         let along = (step % STEPS) as f32 / STEPS as f32;
         div()
             .relative()
@@ -222,6 +270,9 @@ pub(crate) fn wave(p: &Palette) -> AnyElement {
                     .bg(color)
             })
             .into_any_element()
-    })
-    .into_any_element()
+    };
+    match runs {
+        true => crate::spinner::stepping(draw).into_any_element(),
+        false => draw(0),
+    }
 }

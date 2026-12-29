@@ -301,11 +301,12 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
 
 impl Core {
     /// What an agent that starts in `project` is given, after what the person
-    /// said in its chat. Blocking.
+    /// said in its chat, or for good for what it `works_on`. Blocking.
     pub(crate) fn given(
         &self,
         harness: &dyn Harness,
         project: &ProjectId,
+        works_on: &str,
         answers: &Answers,
     ) -> Gives {
         let has_none = |project: &Project| self.is_chats(project);
@@ -327,7 +328,7 @@ impl Core {
             closed: self.closed_home(),
         };
         let is_fine = |brought: &[Brought]| {
-            let said = || self.files_answer(project, &harness.id(), answers, brought);
+            let said = || self.files_answer(works_on, &harness.id(), answers, brought);
             brought.is_empty() || said() == Some(true)
         };
         gives(&places.kits.of(id), &places.copies, &to, &is_fine)

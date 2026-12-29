@@ -1,11 +1,11 @@
-//! Composer completions: `/` at the start lists the agent's slash commands,
+// Changed for Aere Agents.
+//! Composer completions: a `/` alone in the box lists the agent's slash commands,
 //! `@` anywhere fuzzy-finds files in the thread's workspace and, after
 //! them, other threads by title (picked, one becomes a chip: see
 //! `thread_ref`). ↑/↓ move, Enter or Tab insert, Esc dismisses.
 
 use crate::theme::Palette;
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -33,7 +33,10 @@ pub struct Completion {
     /// For `@`: other threads whose title matches, listed after `items`
     /// (`selected` runs on through them).
     pub threads: Vec<crate::thread_ref::Found>,
-    pub selected: usize,
+    /// The row the keys are on. None in the list of commands until ↑ or ↓ was pressed: Return sends then.
+    pub selected: Option<usize>,
+    /// What stands over the rows, and before which.
+    pub headings: Vec<(usize, String)>,
     /// The list scrolls; the chosen row is kept in view.
     pub scroll: gpui_kit::ScrollHandle,
 }
@@ -41,13 +44,10 @@ pub struct Completion {
 impl Completion {
     /// Text that replaces the token.
     pub fn insertion(&self) -> Option<String> {
-        let item = self.items.get(self.selected)?;
+        let selected = self.selected?;
+        let item = self.items.get(selected)?;
         Some(match self.kind {
-            Kind::Slash => match self
-                .info
-                .get(self.selected)
-                .filter(|i| !i.insert.is_empty())
-            {
+            Kind::Slash => match self.info.get(selected).filter(|i| !i.insert.is_empty()) {
                 Some(info) => format!("{} ", info.insert),
                 None => format!("/{item} "),
             },
@@ -57,7 +57,7 @@ impl Completion {
 
     /// The thread chosen, when the chosen row is one.
     pub fn picked_thread(&self) -> Option<&crate::thread_ref::ThreadRef> {
-        let ix = self.selected.checked_sub(self.items.len())?;
+        let ix = self.selected?.checked_sub(self.items.len())?;
         self.threads.get(ix).map(|found| &found.thread)
     }
 
@@ -68,17 +68,27 @@ impl Completion {
 
     pub fn move_by(&mut self, delta: isize) {
         let n = self.rows() as isize;
-        if n > 0 {
-            self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
-            self.scroll_to_selected();
+        if n == 0 {
+            return;
         }
+        self.selected = match self.kind {
+            Kind::Slash => aere_box::commands::moved(self.selected, self.rows(), delta > 0),
+            Kind::File => {
+                let selected = self.selected.unwrap_or(0) as isize;
+                Some((selected + delta).rem_euclid(n) as usize)
+            }
+        };
+        self.scroll_to_selected();
     }
 
-    /// Keep the chosen row in view (the threads' heading is one of the
-    /// list's children too).
+    /// Keep the chosen row in view (the headings are the list's children
+    /// too).
     pub fn scroll_to_selected(&self) {
-        let heading = usize::from(self.selected >= self.items.len() && !self.threads.is_empty());
-        self.scroll.scroll_to_item(self.selected + heading);
+        let Some(selected) = self.selected else {
+            return;
+        };
+        let headings = self.headings.iter().filter(|(ix, _)| *ix <= selected);
+        self.scroll.scroll_to_item(selected + headings.count());
     }
 }
 
@@ -93,10 +103,8 @@ pub fn trigger(text: &str, cursor: usize) -> Option<(Kind, Range<usize>, String)
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let token = &before[start..];
-    if let Some(query) = token.strip_prefix('/')
-        && start == 0
-    {
-        return Some((Kind::Slash, start..cursor, query.to_owned()));
+    if let Some(name) = aere_box::commands::being_typed(text) {
+        return Some((Kind::Slash, 0..text.len(), name.to_owned()));
     }
     if let Some(query) = token.strip_prefix('@') {
         return Some((Kind::File, start..cursor, query.to_owned()));
@@ -104,26 +112,11 @@ pub fn trigger(text: &str, cursor: usize) -> Option<(Kind, Range<usize>, String)
     None
 }
 
-/// Slash commands matching `query`: name prefix matches first, then other
-/// name matches, then description matches; the agent's order within each.
+/// The commands whose name starts with `query`, in the agent's order.
 pub fn match_commands(commands: &[SlashCommandInfo], query: &str) -> Vec<SlashCommandInfo> {
     let q = query.to_lowercase();
-    let mut ranked: Vec<(u8, usize, &SlashCommandInfo)> = Vec::new();
-    for (ix, c) in commands.iter().enumerate() {
-        let name = c.name.to_lowercase();
-        let rank = if name.starts_with(&q) {
-            0
-        } else if name.contains(&q) {
-            1
-        } else if !q.is_empty() && c.description.to_lowercase().contains(&q) {
-            2
-        } else {
-            continue;
-        };
-        ranked.push((rank, ix, c));
-    }
-    ranked.sort_by_key(|(rank, ix, _)| (*rank, *ix));
-    ranked.into_iter().map(|(.., c)| c.clone()).collect()
+    let starts = |c: &&SlashCommandInfo| c.name.to_lowercase().starts_with(&q);
+    commands.iter().filter(starts).cloned().collect()
 }
 
 /// Commands as names only (agents that don't describe them).
@@ -137,6 +130,62 @@ pub fn bare_commands(names: &[String]) -> Vec<SlashCommandInfo> {
         .collect()
 }
 
+/// A heading in a menu: small capitals.
+fn heading(text: &str, p: &Palette) -> AnyElement {
+    div()
+        .h(px(24.))
+        .flex_none()
+        .px(px(10.))
+        .pt(px(8.))
+        .text_size(px(10.))
+        .line_height(px(13.))
+        .font_weight(gpui_kit::FontWeight::BOLD)
+        .text_color(p.muted_foreground)
+        .child(text.to_uppercase())
+        .into_any_element()
+}
+
+/// A row in a menu: a title, and what it does under it.
+fn row(
+    ix: usize,
+    is_on: bool,
+    title: String,
+    detail: String,
+    p: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (hover, has_detail) = (p.hover, !detail.is_empty());
+    v_flex()
+        .id(SharedString::from(format!("completion-{ix}")))
+        .flex_none()
+        .h(px(if has_detail { 38. } else { 26. }))
+        .mx(px(3.))
+        .my(px(1.))
+        .px(px(7.))
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(is_on, |d| d.bg(p.selected))
+        .when(!is_on, |d| d.hover(move |d| d.bg(hover)))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(12.5))
+                .line_height(px(16.))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(title),
+        )
+        .when(has_detail, |d| {
+            d.child(
+                div()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .line_height(px(14.))
+                    .text_color(p.muted_foreground)
+                    .child(detail),
+            )
+        })
+}
+
 /// The popover above the composer.
 pub fn popover(
     c: &Completion,
@@ -145,156 +194,51 @@ pub fn popover(
 ) -> AnyElement {
     let mut list = v_flex()
         .id("completion-list")
-        .max_h(px(340.))
+        .max_h(px(380.))
         .overflow_y_scroll()
         .track_scroll(&c.scroll)
-        .p_1()
-        .gap_px();
-    for (ix, item) in c.items.iter().enumerate() {
-        let info = c.info.get(ix);
-        let active = ix == c.selected;
-        let on_pick = on_pick.clone();
-        let (icon, dir, name) = match c.kind {
-            Kind::Slash => (
-                if info.is_none_or(|i| i.builtin) {
-                    IconName::SquareTerminal
-                } else {
-                    IconName::WandSparkles
-                },
-                info.map(|i| i.description.clone()).unwrap_or_default(),
-                match info.filter(|i| !i.insert.is_empty()) {
-                    Some(i) => i.insert.clone(),
+        .py(px(4.));
+    for ix in 0..c.rows() {
+        let headings = c.headings.iter().filter(|(before, _)| *before == ix);
+        list = list.children(headings.map(|(_, text)| heading(text, p)));
+        let (title, detail) = match (c.items.get(ix), c.kind) {
+            (Some(item), Kind::Slash) => {
+                let info = c.info.get(ix);
+                let title = match info.filter(|i| !i.insert.is_empty()) {
+                    Some(i) => crate::command_text::line(&i.insert, 80),
                     None => format!("/{item}"),
-                },
-            ),
-            Kind::File => {
-                let (dir, name) = match item.rsplit_once('/') {
-                    Some((d, n)) => (format!("{d}/"), n.to_owned()),
-                    None => (String::new(), item.clone()),
                 };
-                (IconName::File, dir, name)
+                let said = info.map(|i| match i.description.is_empty() {
+                    true => i.argument_hint.clone(),
+                    false => i.description.clone(),
+                });
+                (
+                    title,
+                    crate::command_text::line(&said.unwrap_or_default(), 200),
+                )
+            }
+            (Some(item), Kind::File) => match item.rsplit_once('/') {
+                Some((folder, name)) => (name.to_owned(), folder.to_owned()),
+                None => (item.clone(), String::new()),
+            },
+            (None, _) => {
+                let found = &c.threads[ix - c.items.len()];
+                (found.thread.title.clone(), found.project.clone())
             }
         };
-        list = list.child(
-            h_flex()
-                .id(SharedString::from(format!("completion-{ix}")))
-                .gap_2()
-                .items_center()
-                .px_2()
-                .py(px(5.))
-                .rounded(px(7.))
-                .text_sm()
-                .cursor_pointer()
-                .when(active, |d| d.bg(p.selected))
-                .when(!active, |d| d.hover(|d| d.bg(p.hover)))
-                .child(Icon::new(icon).xsmall().text_color(p.muted_foreground))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(name),
-                )
-                .children(info.filter(|i| !i.argument_hint.is_empty()).map(|i| {
-                    div()
-                        .flex_shrink(1.)
-                        .max_w(px(180.))
-                        .truncate()
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child(i.argument_hint.clone())
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child(dir),
-                )
-                .on_click(move |_, window, cx| on_pick(ix, window, cx)),
-        );
-    }
-    if !c.threads.is_empty() {
-        list = list.child(
-            div()
-                .px_2()
-                .pt(px(6.))
-                .pb(px(2.))
-                .text_xs()
-                .text_color(p.faint_foreground)
-                .child("Threads"),
-        );
-    }
-    for (ix, found) in c.threads.iter().enumerate() {
-        let ix = c.items.len() + ix;
-        let active = ix == c.selected;
         let on_pick = on_pick.clone();
         list = list.child(
-            h_flex()
-                .id(SharedString::from(format!("completion-{ix}")))
-                .gap_2()
-                .items_center()
-                .px_2()
-                .py(px(5.))
-                .rounded(px(7.))
-                .text_sm()
-                .cursor_pointer()
-                .when(active, |d| d.bg(p.selected))
-                .when(!active, |d| d.hover(|d| d.bg(p.hover)))
-                .child(
-                    Icon::new(IconName::MessageSquare)
-                        .xsmall()
-                        .text_color(p.muted_foreground),
-                )
-                .child(
-                    div()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(found.thread.title.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(40.))
-                        .truncate()
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child(found.project.clone()),
-                )
+            row(ix, c.selected == Some(ix), title, detail, p)
                 .on_click(move |_, window, cx| on_pick(ix, window, cx)),
         );
     }
-    v_flex()
-        .mx_2()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.elevated)
-        .shadow_lg()
+    div()
+        .relative()
+        .w_full()
+        .max_w(px(320.))
+        .mb(px(6.))
+        .child(crate::ink::sheet(p.foreground, p))
         .child(list)
-        .child(
-            div()
-                .px_3()
-                .py_1()
-                .border_t_1()
-                .border_color(p.border)
-                .text_xs()
-                .text_color(p.faint_foreground)
-                .child(match c.kind {
-                    Kind::Slash => format!(
-                        "{} command{} · ↑↓ to choose · ⏎ or ⇥ to insert · esc to dismiss",
-                        c.items.len(),
-                        if c.items.len() == 1 { "" } else { "s" }
-                    ),
-                    Kind::File if c.picked_thread().is_some() => {
-                        "↑↓ to choose · ⏎ or ⇥ to add the thread as context · esc to dismiss".into()
-                    }
-                    Kind::File => "↑↓ to choose · ⏎ or ⇥ to insert · esc to dismiss".into(),
-                }),
-        )
         .into_any_element()
 }
 
@@ -306,6 +250,7 @@ mod tests {
     fn triggers() {
         assert_eq!(trigger("/com", 4).map(|t| t.2), Some("com".into()));
         assert!(trigger("say /com", 8).is_none(), "slash only at the start");
+        assert!(trigger("/com now", 4).is_none(), "it stands alone");
         let (kind, range, q) = trigger("look at @src/ma please", 15).unwrap();
         assert_eq!((kind, range, q.as_str()), (Kind::File, 8..15, "src/ma"));
         assert!(trigger("plain words", 11).is_none());
@@ -329,7 +274,8 @@ mod tests {
                 thread: thread.clone(),
                 project: "Shop".into(),
             }],
-            selected: 0,
+            selected: Some(0),
+            headings: vec![(1, "Threads".into())],
             scroll: Default::default(),
         };
         assert_eq!(c.rows(), 2);
@@ -341,27 +287,41 @@ mod tests {
         assert_eq!(c.insertion(), None);
         // And round to the files again.
         c.move_by(1);
-        assert_eq!(c.selected, 0);
+        assert_eq!(c.selected, Some(0));
     }
 
     #[test]
-    fn commands_prefix_first() {
+    fn no_command_is_chosen_until_a_key_says_so() {
+        let mut c = Completion {
+            thread_id: ThreadId("here".into()),
+            kind: Kind::Slash,
+            token: 0..1,
+            items: vec!["compact".into(), "review".into()],
+            info: Vec::new(),
+            threads: Vec::new(),
+            selected: None,
+            headings: Vec::new(),
+            scroll: Default::default(),
+        };
+        assert_eq!(c.insertion(), None);
+        c.move_by(1);
+        assert_eq!(c.insertion().as_deref(), Some("/compact "));
+        c.move_by(1);
+        c.move_by(1);
+        assert_eq!(c.selected, Some(1), "it stops at the last");
+    }
+
+    #[test]
+    fn commands_go_by_how_their_names_begin() {
         let mut cmds =
-            bare_commands(&["review", "compact", "context", "pr-comments"].map(String::from));
+            bare_commands(&["review", "Compact", "context", "pr-comments"].map(String::from));
         cmds[0].description = "Look it over".into();
         let names = |q: &str| -> Vec<String> {
-            match_commands(&cmds, q)
-                .into_iter()
-                .map(|c| c.name)
-                .collect()
+            let found = match_commands(&cmds, q);
+            found.into_iter().map(|c| c.name).collect()
         };
-        assert_eq!(names("co"), vec!["compact", "context", "pr-comments"]);
-        // Every command shows for "/", in the agent's order.
-        assert_eq!(
-            names(""),
-            vec!["review", "compact", "context", "pr-comments"]
-        );
-        // Descriptions match too, after names.
-        assert_eq!(names("over"), vec!["review"]);
+        assert_eq!(names("co"), ["Compact", "context"]);
+        assert_eq!(names("").len(), 4);
+        assert_eq!(names("over"), [""; 0]);
     }
 }

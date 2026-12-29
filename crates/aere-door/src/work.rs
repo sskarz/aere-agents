@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use aere_wire::{Id, Project as WireProject, Thread as WireThread};
 use loft_protocol::{
     Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, RuntimeRequest, Snapshot,
-    Thread, ThreadId, ThreadStatus,
+    Thread, ThreadId, ThreadStatus, WorkFolder, picture_kind,
 };
 
 use crate::asks::Asks;
@@ -14,6 +14,8 @@ use crate::chat::{ASLEEP, title, wire_id};
 use crate::engine::Engine;
 use crate::text::{agent_name, one_line};
 
+/// A bigger picture stays here, and the device draws a stamp.
+const MAX_PICTURE: u64 = 100_000;
 /// Resolved threads of one project, and chats outside projects.
 const MAX_RESOLVED: usize = 50;
 const MAX_CHATS: usize = 200;
@@ -31,6 +33,8 @@ pub(crate) struct Work {
     words: HashMap<ThreadId, String>,
     /// Ended, and nobody looked at it on a device since.
     unseen: HashSet<ThreadId>,
+    /// The projects' pictures as they travel, by the file each is in. It gets another name with every other picture.
+    pictures: HashMap<String, Option<String>>,
 }
 
 impl Work {
@@ -52,6 +56,7 @@ impl Work {
             .find(|project| engine.is_chats(project))
             .map(|project| project.id.clone());
         self.projects = projects;
+        self.read_pictures();
         self.threads = threads
             .into_iter()
             .map(|thread| (thread.id.clone(), thread))
@@ -59,6 +64,18 @@ impl Work {
         self.words.retain(|id, _| self.threads.contains_key(id));
         self.unseen.retain(|id| self.threads.contains_key(id));
         self.asks.load(open);
+    }
+
+    pub fn threads_of(&self, project: &ProjectId) -> Vec<ThreadId> {
+        let its = self.threads.values().filter(|it| it.project_id == *project);
+        its.map(|thread| thread.id.clone()).collect()
+    }
+
+    fn forget(&mut self, thread: &ThreadId) {
+        self.threads.remove(thread);
+        self.words.remove(thread);
+        self.unseen.remove(thread);
+        self.asks.remove(thread);
     }
 
     /// Returns whether the list may look different. `is_watched`: a device shows that chat now.
@@ -73,7 +90,9 @@ impl Work {
             return false;
         }
         match &envelope.event {
-            Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
+            Event::ProjectAdded { project }
+            | Event::ProjectUpdated { project }
+            | Event::ProjectBack { project } => {
                 if engine.is_chats(project) {
                     self.chats = Some(project.id.clone());
                 }
@@ -81,18 +100,25 @@ impl Work {
                     Some(one) => one.clone_from(project),
                     None => self.projects.push(project.clone()),
                 }
+                self.read_pictures();
             }
             Event::ProjectRemoved { project_id } => {
                 self.projects.retain(|project| project.id != *project_id);
             }
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+            // Its threads go with it, and nothing more is said of them.
+            Event::ProjectAside { project_id } => {
+                self.projects.retain(|project| project.id != *project_id);
+                for thread in self.threads_of(project_id) {
+                    self.forget(&thread);
+                }
+            }
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => {
                 self.threads.insert(thread.id.clone(), thread.clone());
             }
-            Event::ThreadDeleted { thread_id } => {
-                self.threads.remove(thread_id);
-                self.words.remove(thread_id);
-                self.unseen.remove(thread_id);
-                self.asks.remove(thread_id);
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id } => {
+                self.forget(thread_id);
             }
             Event::TurnUpdated { turn } if turn.status.is_terminal() => {
                 return !is_watched && self.unseen.insert(turn.thread_id.clone());
@@ -117,6 +143,33 @@ impl Work {
             _ => return false,
         }
         true
+    }
+
+    /// Small files of Aere's own.
+    fn read_pictures(&mut self) {
+        let files: HashSet<&String> = self
+            .projects
+            .iter()
+            .filter_map(|it| it.icon.as_ref())
+            .collect();
+        self.pictures.retain(|file, _| files.contains(file));
+        for file in files {
+            if !self.pictures.contains_key(file) {
+                self.pictures.insert(file.clone(), picture(file));
+            }
+        }
+    }
+
+    /// Its stamp's name or its picture, as today's apps write them.
+    fn icon(&self, project: &Project) -> Option<String> {
+        match &project.icon {
+            None => Some(project.stamp.name()),
+            // (One that can't travel leaves the stamp that stands behind it.)
+            Some(file) => {
+                let picture = self.pictures.get(file).cloned().flatten();
+                picture.or_else(|| Some(project.stamp.name()))
+            }
+        }
     }
 
     /// Returns whether it was unseen.
@@ -166,7 +219,7 @@ impl Work {
     pub fn shown_projects(&self) -> impl Iterator<Item = &Project> {
         self.projects
             .iter()
-            .filter(|project| self.chats.as_ref() != Some(&project.id))
+            .filter(|project| self.chats.as_ref() != Some(&project.id) && !project.is_archived)
     }
 
     /// The folders used here, in front those used last.
@@ -177,10 +230,21 @@ impl Work {
             let last = of_it.map(|thread| thread.updated_at_ms).max();
             last.unwrap_or(project.created_at_ms)
         };
-        let mut projects: Vec<_> = self.shown_projects().collect();
-        projects.sort_by_cached_key(|project| std::cmp::Reverse(used(project)));
-        let folders = projects.iter().map(|one| PathBuf::from(&one.root_path));
-        folders.collect()
+        let of_projects = self.shown_projects().flat_map(|project| {
+            let used = used(project);
+            project.folders.iter().map(move |one| (used, &one.path))
+        });
+        let of_chats = self.threads.values().filter(|thread| self.is_plain(thread));
+        let of_chats =
+            of_chats.filter_map(|chat| Some((chat.updated_at_ms, chat.folder.as_ref()?)));
+        let mut folders: Vec<_> = of_projects.chain(of_chats).collect();
+        folders.sort_by_key(|(used, folder)| (std::cmp::Reverse(*used), *folder));
+        let mut seen = HashSet::new();
+        folders.retain(|(_, folder)| seen.insert(*folder));
+        folders
+            .into_iter()
+            .map(|(_, it)| PathBuf::from(it))
+            .collect()
     }
 
     /// The projects, and the chats outside them.
@@ -208,12 +272,11 @@ impl Work {
                 .map(|one| self.row(one))
                 .collect();
             let rows = threads.iter().chain(&coordinator);
-            let folder = one_line(folder_name(&project.root_path), 100);
             WireProject {
                 id: wire_id(project.id.as_str()),
                 name: one_line(&project.name, 200),
-                icon: None,
-                folder_line: folder,
+                icon: self.icon(project),
+                folder_line: one_line(&folder_line(&project.folders), 160),
                 profile: None,
                 needs_you: rows.filter(|row| row.group == "needsYou").count() as i64,
                 coordinator,
@@ -299,10 +362,25 @@ fn is_begun(thread: &Thread) -> bool {
     thread.is_started() || !matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Archived)
 }
 
-fn folder_name(path: &str) -> &str {
-    let name = path
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next();
-    name.filter(|name| !name.is_empty()).unwrap_or(path)
+/// Words, never a path.
+fn folder_line(folders: &[WorkFolder]) -> String {
+    match folders {
+        [] => "No folder \u{00B7} a scratch folder".into(),
+        [one] if !one.is_git => one.name().into(),
+        [one] if one.own_copy => format!("{} \u{00B7} own copy per thread", one.name()),
+        [one] => format!("{} \u{00B7} works in the folder", one.name()),
+        several => format!("{} folders", several.len()),
+    }
+}
+
+/// The picture in `file` as it travels, if it is a small one.
+fn picture(file: &str) -> Option<String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(file).ok()?;
+    file.take(MAX_PICTURE + 1).read_to_end(&mut bytes).ok()?;
+    let is_fine = picture_kind(&bytes).is_some() && bytes.len() as u64 <= MAX_PICTURE;
+    let data = is_fine.then(|| base64::engine::general_purpose::STANDARD.encode(bytes))?;
+    Some(format!("picture\n{data}"))
 }

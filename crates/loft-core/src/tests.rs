@@ -504,7 +504,11 @@ async fn chats_of_every_kind(f: &Fixture) -> [ThreadId; 3] {
             project_id: thread.project_id,
             harness: harness.clone(),
         },
-        Request::CreateChat { harness },
+        Request::CreateChat {
+            harness,
+            folder: None,
+            own_copy: false,
+        },
     ] {
         let Response::Thread { thread } = f.core.handle(ask).await.unwrap() else {
             panic!()
@@ -1063,6 +1067,98 @@ async fn recovery_after_crash_interrupts_running_turns() {
     assert_eq!(thread_after.native_session_id, session_before);
 }
 
+/// What nobody has seen stays so over a restart, until it is seen.
+#[tokio::test]
+async fn an_unread_chat_is_unread_after_a_restart() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let before = thread_snapshot(&f.core, &thread.id).0;
+    assert_eq!((before.is_unread, before.used_at_ms), (false, None));
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, |t, turns| {
+        turn_done(t, turns) && t.is_unread
+    })
+    .await;
+    let used = thread_snapshot(&f.core, &thread.id).0.used_at_ms;
+    assert!(used.is_some());
+
+    let core2 = Core::new(
+        Store::open(&f.db).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions::default(),
+    );
+    core2.recover().unwrap();
+    let listed = |core: &Core| {
+        let Snapshot::Workspace { threads, .. } = core.snapshot(&Topic::Workspace).unwrap() else {
+            panic!()
+        };
+        let is_it = |t: &&Thread| t.id == thread.id;
+        let it = threads.iter().find(is_it).unwrap();
+        (it.is_unread, it.used_at_ms)
+    };
+    assert_eq!(listed(&core2), (true, used));
+
+    // Seen in one window, every window hears it. A chat that is gone is no reason to refuse.
+    let mut bus = core2.subscribe();
+    let seen = Request::MarkSeen {
+        thread_ids: vec![ThreadId::new(), thread.id.clone()],
+    };
+    core2.handle(seen.clone()).await.unwrap();
+    let Ok(BusMsg::Event(heard)) = bus.try_recv() else {
+        panic!("nothing was said")
+    };
+    let Event::ThreadUpdated { thread: heard } = &heard.event else {
+        panic!("{heard:?}")
+    };
+    assert!(heard.id == thread.id && !heard.is_unread);
+    // (Reading it is no use of it.)
+    assert_eq!(listed(&core2), (false, used));
+    // Seen already: nothing more to say.
+    core2.handle(seen).await.unwrap();
+    assert!(bus.try_recv().is_err());
+    // There is an end to how many are looked for.
+    let thread_ids = (0..1_001).map(|_| ThreadId::new()).collect();
+    let refused = core2.handle(Request::MarkSeen { thread_ids }).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::BadRequest);
+}
+
+/// It stands in lists, menus and questions.
+#[tokio::test]
+async fn a_name_is_one_line_with_an_end() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let name = format!("  Two\nlines \u{202e} and {}", "more ".repeat(100));
+    let rename = Request::RenameThread {
+        thread_id: thread.id.clone(),
+        title: name.clone(),
+    };
+    f.core.handle(rename).await.unwrap();
+    let title = thread_snapshot(&f.core, &thread.id).0.title;
+    assert!(title.starts_with("Two lines and more more"), "{title}");
+    assert_eq!(title.chars().count(), 201);
+    let rename = Request::RenameProject {
+        project_id: thread.project_id.clone(),
+        name,
+    };
+    let Response::Project { project } = f.core.handle(rename).await.unwrap() else {
+        panic!()
+    };
+    // (A project's is shorter: `loft_protocol::project_name`.)
+    assert!(
+        project.name.starts_with("Two lines  and more more"),
+        "{}",
+        project.name
+    );
+    assert!((75..=80).contains(&project.name.chars().count()));
+}
+
 #[tokio::test]
 async fn unknown_harness_and_missing_thread_are_errors() {
     let f = fixture();
@@ -1088,6 +1184,12 @@ async fn unknown_harness_and_missing_thread_are_errors() {
 pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
+        // Not what this computer's git is set to, such as signing every commit.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .output()
@@ -1799,6 +1901,7 @@ async fn config_reload_applies_to_new_threads() {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
     let paths = scratch_paths(dir.path());
     let config = paths.config_file();
     let core = Core::new(
@@ -2594,6 +2697,8 @@ async fn chats_get_a_folder_of_their_own_in_one_project() {
             match core
                 .handle(Request::CreateChat {
                     harness: HarnessId(HarnessId::FAKE.into()),
+                    folder: None,
+                    own_copy: false,
                 })
                 .await
                 .unwrap()
@@ -3970,7 +4075,9 @@ async fn a_suggested_next_message_lasts_until_the_next_turn() {
     );
     std::fs::write(&config, "[threads]\nsuggest_next = true\n").unwrap();
     core.handle(Request::ReloadConfig).await.unwrap();
-    let thread = new_thread(&core, dir.path()).await;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let thread = new_thread(&core, &project).await;
     let send = |text: &str| Request::SendMessage {
         thread_id: thread.id.clone(),
         text: text.into(),
@@ -4285,6 +4392,7 @@ async fn agents_read_only_threads_in_their_scope() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             chats_dir: dir.path().join("chats"),
+            scratch_dir: dir.path().join("scratch"),
             paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
@@ -6443,6 +6551,7 @@ async fn prompts_save_list_and_delete_round_trip() {
         CoreOptions {
             paths: Some(Paths::new(&home)),
             chats_dir: home.join("chats"),
+            scratch_dir: home.join("scratch"),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -6579,7 +6688,11 @@ fn core_in(home: &std::path::Path) -> Arc<Core> {
 }
 
 /// The commands `RunVerify` wants allowed; empty when it ran.
-async fn verify_asks(core: &Arc<Core>, thread: &Thread, check: Option<&str>) -> Vec<String> {
+pub(crate) async fn verify_asks(
+    core: &Arc<Core>,
+    thread: &Thread,
+    check: Option<&str>,
+) -> Vec<String> {
     let answer = core
         .handle(Request::RunVerify {
             thread_id: thread.id.clone(),
@@ -6603,6 +6716,7 @@ async fn verify_asks(core: &Arc<Core>, thread: &Thread, check: Option<&str>) -> 
 async fn allow(core: &Arc<Core>, project: &ProjectId, commands: &[&str]) {
     core.handle(Request::AllowCommands {
         project_id: project.clone(),
+        thread_id: None,
         commands: commands.iter().map(|&c| c.to_owned()).collect(),
     })
     .await
@@ -6689,6 +6803,7 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
     let allowed = async || {
         let request = Request::ProjectActions {
             project_id: project.clone(),
+            thread_id: None,
         };
         let Response::Actions { actions } = core.handle(request).await.unwrap() else {
             panic!("expected the actions");
@@ -6701,6 +6816,7 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
 
     let nowhere = Request::AllowCommands {
         project_id: ProjectId::new(),
+        thread_id: None,
         commands: vec!["npm test".into()],
     };
     let err = core.handle(nowhere).await.unwrap_err();
@@ -6749,6 +6865,7 @@ async fn verify_checks_and_hunk_patch() {
     f.core
         .handle(Request::AllowCommands {
             project_id: thread.project_id.clone(),
+            thread_id: Some(thread.id.clone()),
             commands: checks.into_iter().map(|c| c.command).collect(),
         })
         .await
@@ -9059,6 +9176,50 @@ async fn answer(
         reply: None,
     })
     .await
+}
+
+/// Codex has no step for its questions: what was answered stays in the chat all the same.
+#[tokio::test]
+async fn an_answered_question_without_a_step_gets_one() {
+    let (f, thread, ends) = handed().await;
+    let steps = || {
+        let items = thread_snapshot(&f.core, &thread.id).2;
+        let is_step = |i: &Item| matches!(&i.body, ItemBody::ToolCall { tool, .. } if tool == "AskUserQuestion");
+        items.into_iter().filter(is_step).collect::<Vec<_>>()
+    };
+    let question = |name: &str| loft_harness::HarnessEvent::RequestOpened {
+        native_id: name.into(),
+        kind: loft_protocol::RequestKind::Question,
+        title: name.into(),
+        detail: serde_json::json!({ "questions": [{ "id": "q", "question": "Which?" }] }),
+        options: vec![
+            DecisionKind::AllowOnce,
+            DecisionKind::Deny,
+            DecisionKind::DenyAndStop,
+        ],
+        related_item: None,
+    };
+    for (count, name, decision) in [
+        (1, "a", DecisionKind::AllowOnce),
+        (2, "b", DecisionKind::Deny),
+        (2, "c", DecisionKind::DenyAndStop),
+    ] {
+        ends.emit(question(name));
+        wait_for(&f.core, &thread.id, |_, _| {
+            let all = asked(&f.core, &thread.id);
+            all.contains(&(name.to_owned(), RequestStatus::Open))
+        })
+        .await;
+        answer(&f.core, &thread.id, name, decision).await.unwrap();
+        let steps = steps();
+        assert_eq!(steps.len(), count, "{name}");
+        let requests = thread_snapshot(&f.core, &thread.id).3;
+        let request = requests.iter().find(|r| r.title == name).unwrap();
+        let has_step = steps
+            .iter()
+            .any(|i| Some(&i.id) == request.item_id.as_ref());
+        assert_eq!(has_step, decision != DecisionKind::DenyAndStop, "{name}");
+    }
 }
 
 #[tokio::test]

@@ -142,11 +142,6 @@ impl Shown<'_> {
             self.settles();
         }
     }
-
-    pub(super) fn top_of(&mut self, name: &'static str) -> gpui::Pixels {
-        let bounds = self.cx.debug_bounds(name);
-        bounds.unwrap_or_else(|| panic!("no {name}")).top()
-    }
 }
 
 #[gpui::test]

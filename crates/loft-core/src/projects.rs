@@ -19,22 +19,26 @@
 use crate::agent_limits;
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
-use aere_inbox::{About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, TurnEnd, Typed};
+use aere_inbox::{
+    About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, Step, TurnEnd, Typed,
+};
 use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
 use loft_protocol::{
-    CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, ItemBody,
-    ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage, RequestId,
-    RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy, Thread,
-    ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus, Writer,
+    ALLOW_HERE, Allowed, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope,
+    HarnessId, ItemBody, ItemId, ItemStatus, MessageFrom, NOT_HERE, ProjectId, Question,
+    QuestionAnswer, QueuedMessage, RequestId, RequestKind, RequestReply, RequestStatus, Response,
+    RuntimeRequest, StartedBy, Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId,
+    TurnStatus, Writer,
 };
 use loft_store::{InboxWrite, Store, now_ms};
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// Nobody stopped such a turn: its message waits in line for the person.
@@ -83,22 +87,6 @@ pub(crate) struct StepDone {
     number: u64,
 }
 
-/// For a person who is away. Piece 13 sends it to their phone.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Notice {
-    /// In place of one with the same project and key.
-    Show {
-        project: ProjectId,
-        key: String,
-        title: String,
-        body: String,
-    },
-    Clear {
-        project: ProjectId,
-        key: String,
-    },
-}
-
 /// How long the daemon has run, the time the computer slept included. Never
 /// goes back, whatever happens to the wall clock.
 struct Clock {
@@ -133,7 +121,6 @@ impl Clock {
 pub(crate) struct Projects {
     state: Mutex<State>,
     wake: Notify,
-    notices: broadcast::Sender<Notice>,
     /// Held while a coordinator is looked for and made: two apps that ask at
     /// once get the same one.
     pub(crate) opening: tokio::sync::Mutex<()>,
@@ -176,6 +163,20 @@ struct Home {
     step_tried: u64,
     /// For news that a free coordinator didn't take.
     tell: Again,
+    rests: HomeRests,
+}
+
+/// Which of a project's steps wait while the person can still take back that
+/// they deleted something.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HomeRests {
+    #[default]
+    No,
+    /// Its coordinator's chat: nothing goes into the new one, which an Undo
+    /// takes away.
+    ForChat,
+    /// The project itself.
+    Aside,
 }
 
 /// Something that is tried again, a little later each time.
@@ -212,6 +213,7 @@ struct HomeBefore {
     coordinator: Option<ThreadId>,
     latest: Option<Outgoing>,
     forms: HashMap<Id, Form>,
+    rests: HomeRests,
 }
 
 impl HomeBefore {
@@ -222,6 +224,7 @@ impl HomeBefore {
             coordinator: home.coordinator.clone(),
             latest: home.latest.clone(),
             forms: home.forms.clone(),
+            rests: home.rests,
         }
     }
 }
@@ -234,6 +237,9 @@ struct Known {
     is_coordinator: bool,
     /// The inbox was told that it started.
     is_started: bool,
+    /// A coordinator that the person deleted and can still take back: its
+    /// project hears nothing of it.
+    is_aside: bool,
     agent: HarnessId,
     title: String,
     /// Where it works.
@@ -286,6 +292,15 @@ impl Rest {
 /// Whether `turn` was never begun, and its message is back in line.
 pub(crate) fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
+}
+
+/// The chat of the coordinator of `project` that is there. (One that was
+/// deleted, and can still come back, isn't.)
+fn its_chat(chats: &HashMap<ThreadId, Known>, project: &ProjectId) -> Option<ThreadId> {
+    let mut its = chats
+        .iter()
+        .filter(|(_, known)| known.is_coordinator && !known.is_aside && known.project == *project);
+    its.next().map(|(id, _)| id.clone())
 }
 
 /// When the person stopped the thread, if they and no agent wrote to it since.
@@ -360,6 +375,12 @@ struct Form {
 
 pub(crate) fn wire(id: &str) -> Option<Id> {
     Uuid::parse_str(id).ok().map(Id::from)
+}
+
+/// The thread that a notification of the inbox's is about: a question's says it.
+fn notice_of(key: &str) -> Option<ThreadId> {
+    let mut parts = key.strip_prefix("question.")?.split('.');
+    parts.next()?.parse().ok().map(|id| ThreadId(plain(id)))
 }
 
 /// An id as the rest of the daemon writes it.
@@ -454,13 +475,23 @@ fn answered_late(question: Option<&Question>, words: &str) -> String {
 /// line break makes the card one that takes only a no: what it doesn't show
 /// is allowed in the thread. `folder`: where the thread works.
 fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
+    let detail = &request.detail;
+    let offers = Allowed::deserialize(&detail[ALLOW_HERE]).ok();
+    let no_always = detail[NOT_HERE].as_str().map(str::to_owned);
+    if let Some((kind, tool)) = about_files(request, folder, offers.as_ref()) {
+        return Wants::Permission {
+            tool,
+            kind: kind.to_owned(),
+            offers_always: offers.is_some(),
+            no_always,
+        };
+    }
     let kind = match request.kind {
         RequestKind::Plan => PLAN_KIND,
         RequestKind::Secret => "secret",
         RequestKind::FileChangeApproval => "edit",
         RequestKind::ToolApproval | RequestKind::Question => "execute",
     };
-    let detail = &request.detail;
     let command = detail.pointer("/input/command").and_then(|c| c.as_str());
     let name = detail.get("tool").and_then(|t| t.as_str());
     let is_shell = matches!(name, Some("Bash" | "Shell"));
@@ -500,8 +531,10 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     // What a yes that lasts would cover: this one doesn't last. And an agent
     // may say why it wants to run a command.
     let is_beside = |key: &str| {
-        matches!(key, "tool" | "input" | "covers" | "always")
-            || key == "decision_reason" && command.is_some()
+        matches!(
+            key,
+            "tool" | "input" | "covers" | "always" | ALLOW_HERE | NOT_HERE
+        ) || key == "decision_reason" && command.is_some()
     };
     let has_more = detail.as_object().is_none_or(|all| {
         all.iter()
@@ -516,8 +549,73 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     Wants::Permission {
         tool,
         kind: kind.to_owned(),
-        offers_always: false,
+        offers_always: offers.is_some(),
+        no_always,
     }
+}
+
+/// The kind and the words of a step about files of the project, or its
+/// memory: which ones it is about. What a change does to them stands in the
+/// thread.
+fn about_files(
+    request: &RuntimeRequest,
+    folder: &str,
+    offers: Option<&Allowed>,
+) -> Option<(&'static str, String)> {
+    let detail = &request.detail;
+    let input = detail["input"].as_object()?;
+    if offers == Some(&Allowed::Memory) {
+        return Some((
+            "memory",
+            "Use the project\u{2019}s memory\n(more)".to_owned(),
+        ));
+    }
+    let kind = match (request.kind, detail["tool"].as_str()?) {
+        (RequestKind::FileChangeApproval, _) => "edit",
+        (RequestKind::ToolApproval, "Read") => "read",
+        (RequestKind::ToolApproval, "Grep" | "Glob" | "Search") => "search",
+        _ => return None,
+    };
+    let paths = crate::allowed_here::paths(detail).filter(|all| !all.is_empty())?;
+    let short = |path: &String| {
+        let inside = Path::new(path).strip_prefix(folder).ok();
+        let inside = inside.and_then(|p| p.to_str()).filter(|p| !p.is_empty());
+        inside.unwrap_or(path).to_owned()
+    };
+    let paths = paths.iter().map(short).collect::<Vec<_>>().join(", ");
+    let (words, said): (_, &[&str]) = match kind {
+        "edit" => (format!("Edit files: {paths}"), &[]),
+        // How much of it is read makes no difference.
+        "read" => (
+            format!("Read files: {paths}"),
+            &["file_path", "path", "offset", "limit"],
+        ),
+        _ => (
+            format!(
+                "Search files: {} in {paths}",
+                input.get("pattern").and_then(|p| p.as_str())?
+            ),
+            &["pattern", "path"],
+        ),
+    };
+    let has_more = !input
+        .iter()
+        .all(|(key, what)| what.is_null() || said.contains(&key.as_str()));
+    // Where the agent's program holds it back is one of the paths.
+    let is_beside = |key: &str| {
+        matches!(
+            key,
+            "tool" | "input" | "covers" | "always" | "blocked_path" | ALLOW_HERE | NOT_HERE
+        )
+    };
+    let more = detail.as_object()?;
+    let has_more = has_more
+        || more
+            .iter()
+            .any(|(key, what)| !is_beside(key) && !what.is_null())
+        || !request.options.contains(&DecisionKind::AllowOnce);
+    let more = if has_more { "\n(more)" } else { "" };
+    Some((kind, format!("{words}{more}")))
 }
 
 /// Whether a call's title is its tool's name and nothing else.
@@ -581,6 +679,7 @@ impl Known {
             id: wire(thread.id.as_str())?,
             is_coordinator: thread.role? == ThreadRole::Coordinator,
             is_started: false,
+            is_aside: false,
             agent: thread.harness.clone(),
             title: thread.title.clone(),
             folder: thread.cwd.clone(),
@@ -668,7 +767,24 @@ impl Home {
             step: Again::default(),
             step_tried: 0,
             tell: Again::default(),
+            rests: HomeRests::default(),
         }
+    }
+
+    /// Whether `step` waits until it is certain that what the person deleted
+    /// is gone, or is back.
+    fn is_held(&self, step: &Step) -> bool {
+        let is_for_chat = matches!(step.what, Do::Show(_) | Do::Tell(_));
+        match self.rests {
+            HomeRests::No => false,
+            HomeRests::ForChat => is_for_chat,
+            HomeRests::Aside => true,
+        }
+    }
+
+    /// The step to do now.
+    fn next_step(&self) -> Option<&Step> {
+        self.inbox.next().filter(|step| !self.is_held(step))
     }
 
     fn asked(&mut self, now: Duration, chat: Chat, folder: &str, request: &RuntimeRequest) {
@@ -781,7 +897,10 @@ impl State {
                     continue;
                 }
                 Event::ThreadCreated { thread } => (Some(&thread.id), Some(&thread.project_id)),
-                Event::ProjectUpdated { project } => (None, Some(&project.id)),
+                Event::ProjectUpdated { project } | Event::ProjectBack { project } => {
+                    (None, Some(&project.id))
+                }
+                Event::ProjectAside { project_id } => (None, Some(project_id)),
                 _ => (event.thread_id(), None),
             };
             let known = thread.and_then(|id| self.chats.get(id));
@@ -814,6 +933,7 @@ impl State {
                     home.coordinator = before.coordinator;
                     home.latest = before.latest;
                     home.forms = before.forms;
+                    home.rests = before.rests;
                 }
                 (None, Some(_)) => {
                     self.homes.remove(&id);
@@ -839,6 +959,12 @@ impl State {
                     let named = Named::of(project);
                     if let Some(home) = self.homes.get_mut(&project.id) {
                         home.inbox.hear(now, named.heard());
+                        // What waited while it was archived is told now.
+                        if let Some(id) = home.coordinator.clone().filter(|_| !project.is_archived)
+                            && !coordinators.contains(&id)
+                        {
+                            coordinators.push(id);
+                        }
                     }
                     self.names.insert(project.id.clone(), named);
                 }
@@ -846,6 +972,23 @@ impl State {
                     let name = self.names.remove(project_id);
                     let home = self.homes.remove(project_id);
                     undo.removed.push((project_id.clone(), name, home));
+                }
+                Event::ProjectAside { project_id } => {
+                    if let Some(home) = self.homes.get_mut(project_id) {
+                        home.rests = HomeRests::Aside;
+                    }
+                }
+                Event::ProjectBack { project } => {
+                    if let Some(home) = self.homes.get_mut(&project.id) {
+                        home.rests = HomeRests::No;
+                    }
+                }
+                Event::ThreadAside { thread_id } => self.set_aside(now, thread_id),
+                Event::ThreadBack { thread } => {
+                    self.came_back(now, &thread.id);
+                    if thread.is_coordinator() && !coordinators.contains(&thread.id) {
+                        coordinators.push(thread.id.clone());
+                    }
                 }
                 Event::ThreadCreated { thread } => self.created(now, thread),
                 // One from before projects had numbers for them.
@@ -866,7 +1009,9 @@ impl State {
                         continue;
                     };
                     let is_seen = self.on_screen.contains_key(id);
-                    if known.is_coordinator {
+                    if known.is_aside {
+                        in_old_coordinator(known, event);
+                    } else if known.is_coordinator {
                         if in_coordinator(now, known, home, event) && !coordinators.contains(id) {
                             coordinators.push(id.clone());
                         }
@@ -887,6 +1032,9 @@ impl State {
         if let Some(known) = self.chats.get(coordinator)
             && let Some(home) = self.homes.get_mut(&known.project)
         {
+            if known.is_aside {
+                return;
+            }
             home.inbox.hear(
                 now,
                 if known.is_free() {
@@ -926,13 +1074,66 @@ impl State {
         self.on_screen.remove(id);
         self.talk.forget(known.id);
         if let Some(home) = self.homes.get_mut(&known.project) {
-            if known.is_coordinator {
-                home.coordinator = None;
+            if known.is_aside {
+                home.rests = HomeRests::No;
+            } else if known.is_coordinator {
+                home.coordinator = its_chat(&self.chats, &known.project);
             } else {
                 home.inbox
                     .hear(now, aere_inbox::Event::Deleted { thread: known.id });
             }
             home.forms.retain(|_, form| form.request.thread_id != *id);
+        }
+    }
+
+    /// The person deleted it, and can still take that back.
+    fn set_aside(&mut self, now: Duration, id: &ThreadId) {
+        let Some(known) = self.chats.get_mut(id) else {
+            return;
+        };
+        let Some(home) = self.homes.get_mut(&known.project) else {
+            return;
+        };
+        if !known.is_coordinator {
+            let hidden = aere_inbox::Event::Hidden {
+                thread: known.id,
+                is: true,
+            };
+            return home.inbox.hear(now, hidden);
+        }
+        known.is_aside = true;
+        let project = known.project.clone();
+        home.coordinator = its_chat(&self.chats, &project);
+        home.latest = None;
+        home.rests = HomeRests::ForChat;
+        // What it asked goes with it.
+        let asked = home.forms.values().map(|form| &form.request);
+        let mut asked: Vec<_> = asked.filter(|r| r.thread_id == *id).cloned().collect();
+        for request in &mut asked {
+            request.status = RequestStatus::Expired;
+            home.settled(now, Chat::Coordinator, request);
+        }
+        // Nothing holds up a new one.
+        home.inbox.hear(now, aere_inbox::Event::CoordinatorFree);
+    }
+
+    fn came_back(&mut self, now: Duration, id: &ThreadId) {
+        let Some(known) = self.chats.get_mut(id) else {
+            return;
+        };
+        let Some(home) = self.homes.get_mut(&known.project) else {
+            return;
+        };
+        if !known.is_coordinator {
+            let shown = aere_inbox::Event::Hidden {
+                thread: known.id,
+                is: false,
+            };
+            return home.inbox.hear(now, shown);
+        }
+        if std::mem::take(&mut known.is_aside) {
+            home.coordinator = Some(id.clone());
+            home.rests = HomeRests::No;
         }
     }
 
@@ -975,6 +1176,27 @@ impl State {
     fn of_thread(&mut self, id: &ThreadId) -> Option<(&Known, &mut Home)> {
         let known = self.chats.get(id)?;
         Some((known, self.homes.get_mut(&known.project)?))
+    }
+}
+
+/// One that is set aside: only what it is at once it is back.
+fn in_old_coordinator(known: &mut Known, event: &Event) {
+    match event {
+        Event::TurnStarted { turn } => known.turn = Some(turn.id.clone()),
+        Event::TurnUpdated { turn }
+            if known.turn.as_ref() == Some(&turn.id) && turn.status.is_terminal() =>
+        {
+            known.turn = None;
+            known.rests = Rest::after(turn);
+        }
+        Event::ThreadUpdated { thread } => {
+            (known.starts_again, known.is_used_up) = (thread.starts_again, thread.limit.is_some());
+        }
+        Event::QueueUpdated { queue, .. } => {
+            known.queue = in_line(queue);
+            known.persons_wait = queue.iter().any(|m| m.from.is_none());
+        }
+        _ => {}
     }
 }
 
@@ -1405,7 +1627,8 @@ fn is_card_of(card: &serde_json::Value, request: Id) -> bool {
 
 // MARK: Presence
 
-/// One of the person's apps is connected. They are away when none is.
+/// The person has one of their apps in front of them. They are away when they
+/// have none.
 pub struct AppHere(Arc<Core>);
 
 impl Drop for AppHere {
@@ -1475,7 +1698,6 @@ impl Projects {
         Self {
             state: Mutex::new(state),
             wake: Notify::new(),
-            notices: broadcast::channel(256).0,
             opening: Default::default(),
         }
     }
@@ -1563,7 +1785,8 @@ impl State {
             known.turn = turn.map(|turn| turn.id.clone());
             if known.is_coordinator {
                 known.rests = rest_of(store, &thread.id)?;
-                home.coordinator = Some(thread.id.clone());
+                // (The newest comes first.)
+                home.coordinator.get_or_insert_with(|| thread.id.clone());
                 if !known.is_free() {
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorBusy);
                 }
@@ -1606,6 +1829,13 @@ impl Core {
         if events.is_empty() && step.is_none() {
             return Ok(vec![]);
         }
+        // What waited until it was certain which chat stays may go now.
+        let is_settled = events.iter().any(|event| {
+            matches!(
+                event,
+                Event::ThreadBack { .. } | Event::ProjectBack { .. } | Event::ThreadDeleted { .. }
+            )
+        });
         let mut state = self.projects.state();
         let mut undo = state.before(&events);
         state.hear(&events, &mut undo);
@@ -1635,6 +1865,7 @@ impl Core {
                 return Err(internal(err));
             }
         };
+        self.media.hear(envs.iter().map(|env| &env.event));
         for env in &envs {
             let _ = self.bus.send(BusMsg::Event(Arc::new(env.clone())));
         }
@@ -1648,7 +1879,7 @@ impl Core {
         }
         drop(store);
         drop(state);
-        if is_news {
+        if is_news || is_settled {
             self.projects.wake.notify_one();
         }
         Ok(envs)
@@ -1665,12 +1896,7 @@ impl Core {
         said
     }
 
-    /// What a person who is away is told.
-    pub fn notices(&self) -> broadcast::Receiver<Notice> {
-        self.projects.notices.subscribe()
-    }
-
-    /// One of the person's apps connected, on this computer or another.
+    /// One of the person's apps came to the front, on this computer or another.
     pub fn app_here(self: &Arc<Self>) -> AppHere {
         self.with_projects(|state| {
             state.apps += 1;
@@ -1870,19 +2096,8 @@ impl Core {
                 "chats outside projects have no coordinator",
             ));
         }
-        let mut thread = self.new_thread(
-            ThreadId::new(),
-            &project,
-            harness,
-            Some("Coordinator".to_owned()),
-        )?;
-        thread.role = Some(ThreadRole::Coordinator);
-        self.seat_new(&project, &mut thread);
-        // (The project's is for its threads.)
-        thread.effort = crate::thread_defaults(&self.config(), &thread.harness).2;
-        // It works right in the project's folder: it does next to nothing
-        // there itself.
-        thread.workspace = loft_protocol::ThreadWorkspace::Local;
+        self.check_not_archived(&project)?;
+        let thread = self.new_coordinator(&project, harness)?;
         let created = Event::ThreadCreated {
             thread: thread.clone(),
         };
@@ -1899,6 +2114,10 @@ impl Core {
         press: &CardPress,
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
+        let for_good = match press {
+            CardPress::AllowHere => self.would_allow(project, thread, request)?,
+            _ => None,
+        };
         let is_taken = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(thread).filter(|k| k.project == *project)?;
@@ -1907,6 +2126,9 @@ impl Core {
             let at = Chat::Coordinator;
             let is_taken = match press {
                 CardPress::AllowOnce => inbox.pressed(now, at, ask, Press::AllowOnce),
+                CardPress::AllowHere => {
+                    for_good.is_some() && inbox.pressed(now, at, ask, Press::AllowHere)
+                }
                 CardPress::Deny => inbox.pressed(now, at, ask, Press::Deny),
                 CardPress::Skip => inbox.pressed(now, at, ask, Press::Skip),
                 CardPress::Choices { picked } => {
@@ -1941,8 +2163,32 @@ impl Core {
                 ErrorBody::new(ErrorCode::NotFound, "nothing asks that here")
             });
         }
+        // What waits is answered either way: it was allowed.
+        let kept = for_good.map_or(Ok(()), |what| self.allow_here(project, what, None));
         self.do_steps(project).await;
-        Ok(Response::Ok)
+        kept.map(|()| Response::Ok)
+    }
+
+    /// What the person allows for good with a press on the card of `request`.
+    fn would_allow(
+        &self,
+        project: &ProjectId,
+        thread: &ThreadId,
+        request: &RequestId,
+    ) -> CoreResult<Option<Allowed>> {
+        let found = self.with_store(|s| {
+            let requests = s.requests(thread)?;
+            let is_it = |r: &RuntimeRequest| r.id == *request && r.status == RequestStatus::Open;
+            Ok(s.thread(thread)?.zip(requests.into_iter().find(is_it)))
+        })?;
+        let found = found.filter(|(thread, _)| thread.project_id == *project);
+        let Some((thread, request)) = found else {
+            return Ok(None);
+        };
+        // What the card offered, and nothing that it has become since.
+        let offered = Allowed::deserialize(&request.detail[ALLOW_HERE]).ok();
+        let what = self.would_be(&thread, &request)?;
+        Ok(what.filter(|what| offered.as_ref() == Some(what)))
     }
 
     // MARK: The agents (`project_tools`)
@@ -1971,7 +2217,9 @@ impl Core {
         let home = state.homes.get(project).ok_or(nothing)?;
         let mut coordinator = state.chats.values();
         // One it hasn't read is newer, and not what it means.
-        if coordinator.any(|k| k.is_coordinator && k.project == *project && k.persons_wait) {
+        if coordinator
+            .any(|k| k.is_coordinator && !k.is_aside && k.project == *project && k.persons_wait)
+        {
             return Err(nothing);
         }
         home.inbox
@@ -2014,6 +2262,43 @@ impl Core {
             };
             home.inbox.report(now, known.id, text, is_done, now_ms())
         })
+    }
+
+    /// The chat of a project's coordinator that is there for a deleted one.
+    pub(crate) fn new_coordinator(
+        &self,
+        project: &loft_protocol::Project,
+        harness: HarnessId,
+    ) -> CoreResult<Thread> {
+        // It works right in the project's folder: it does next to nothing
+        // there itself.
+        let mut thread = self.new_thread_at(
+            self.coordinators_place(project)?,
+            ThreadId::new(),
+            project,
+            harness,
+            Some("Coordinator".to_owned()),
+        )?;
+        thread.role = Some(ThreadRole::Coordinator);
+        self.seat_new(project, &mut thread);
+        // (The project's is for its threads.)
+        thread.effort = crate::thread_defaults(&self.config(), &thread.harness).2;
+        Ok(thread)
+    }
+
+    /// The cards in `items` of threads that still wait for the person.
+    pub(crate) fn cards_that_wait(items: &[loft_protocol::Item]) -> Vec<(ItemId, ItemBody)> {
+        let waits = |body: &ItemBody| {
+            matches!(
+                kind_on(body),
+                Some(
+                    CardKind::Permission { answer: None, .. }
+                        | CardKind::Question { answer: None, .. }
+                )
+            )
+        };
+        let waiting = items.iter().filter(|item| waits(&item.body));
+        waiting.map(|i| (i.id.clone(), i.body.clone())).collect()
     }
 
     /// The coordinator hears of an artifact that thread `id` made or changed.
@@ -2093,7 +2378,7 @@ impl Core {
         state.write(&mut lock(&self.store));
         for (project, home) in &mut state.homes {
             if home.unwritten.is_none()
-                && home.inbox.next().is_some()
+                && home.next_step().is_some()
                 && !home.is_called
                 && home.step.at.is_none_or(|at| at <= now)
             {
@@ -2104,7 +2389,7 @@ impl Core {
         }
         let next = state.homes.values().flat_map(|home| {
             let unwritten = home.unwritten.is_some().then(|| now + LONGEST_SLEEP);
-            let has_step = home.unwritten.is_none() && home.inbox.next().is_some();
+            let has_step = home.unwritten.is_none() && home.next_step().is_some();
             let step = home.step.at.filter(|_| has_step && !home.is_called);
             [home.inbox.wakes_at(), unwritten, step, home.tell.at]
         });
@@ -2134,7 +2419,7 @@ impl Core {
                 if home.unwritten.is_some() {
                     return;
                 }
-                let Some(step) = home.inbox.next() else {
+                let Some(step) = home.next_step() else {
                     return;
                 };
                 // One that didn't work isn't tried before its time.
@@ -2211,6 +2496,14 @@ impl Core {
         doing.lock_owned().await
     }
 
+    /// Whether something waits until it is certain which chat stays.
+    #[cfg(test)]
+    pub(crate) fn holds_a_step(&self, project: &ProjectId) -> bool {
+        let state = self.projects.state();
+        let step = state.homes[project].inbox.next();
+        step.is_some_and(|step| state.homes[project].is_held(step))
+    }
+
     /// Whether a question of chat `id` waits for words.
     #[cfg(test)]
     pub(crate) fn asks_for_words(&self, id: &ThreadId) -> bool {
@@ -2282,7 +2575,7 @@ impl Core {
                     ThreadCmd::PutCard {
                         id,
                         body,
-                        step,
+                        step: Some(step),
                         reply,
                     }
                 })
@@ -2346,18 +2639,21 @@ impl Core {
                 .await?;
             }
             Do::Notify { key, title, body } => {
-                let _ = self.projects.notices.send(Notice::Show {
-                    project: step.project.clone(),
+                let shown = Event::NoticeShown {
+                    project_id: step.project.clone(),
+                    thread_id: notice_of(&key),
                     key,
                     title,
                     body,
-                });
-                self.commit_step(Vec::new(), Some(step.clone()))?;
+                };
+                self.commit_step(vec![shown], Some(step.clone()))?;
             }
             Do::Unnotify(key) => {
-                let project = step.project.clone();
-                let _ = self.projects.notices.send(Notice::Clear { project, key });
-                self.commit_step(Vec::new(), Some(step.clone()))?;
+                let gone = Event::NoticeGone {
+                    project_id: step.project.clone(),
+                    key,
+                };
+                self.commit_step(vec![gone], Some(step.clone()))?;
             }
         }
         Ok(())
@@ -2467,6 +2763,7 @@ impl Core {
             r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
         };
         if open.any(|r| r.id == request_id && begins(r))
+            && self.check_thread_goes_on(thread).is_ok()
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.
@@ -2604,7 +2901,7 @@ impl Core {
                         let role = s.thread(&id)?.and_then(|thread| thread.role);
                         let after = role.map(|role| after_cut_off(s, &role, turn));
                         let goes_on = after.transpose()? == Some(AfterCutOff::Again);
-                        is_persons && !is_coordinator && !goes_on
+                        is_stopped || is_persons && !is_coordinator && !goes_on
                     }
                     Some(_) => is_persons || is_stopped,
                 })
@@ -2654,7 +2951,8 @@ impl Core {
 
     /// The person stopped it, and nobody wrote to it since.
     pub(crate) fn is_stopped(&self, id: &ThreadId) -> bool {
-        self.stopped_at(id).is_ok_and(|at| at.is_some())
+        // (Not known: then nothing goes on by itself either.)
+        self.stopped_at(id).map_or(true, |at| at.is_some())
     }
 
     /// A little later, for what is tried again soon.
@@ -2703,6 +3001,10 @@ impl Core {
     /// Send the first message that waits for a thread. Fails if its agent
     /// can't start.
     pub(crate) async fn begin_waiting(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
+        if self.check_thread_goes_on(id).is_err() {
+            // What is in line stays there.
+            return Ok(());
+        }
         let queue = self.with_store(|s| s.queue(id))?;
         let text = queue.first().map_or("", |m| m.text.as_str());
         self.ensure_workspace(id, text).await?;

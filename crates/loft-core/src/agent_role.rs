@@ -323,6 +323,9 @@ impl Core {
             | Request::SubmitSecret { .. }
             | Request::PressCard { .. }
             | Request::AllowCommands { .. }
+            | Request::ListAllowed { .. }
+            | Request::TakeBackAllowed { .. }
+            | Request::PutBackAllowed { .. }
             | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
 
             // What agents may do, and with what.
@@ -349,6 +352,12 @@ impl Core {
             | Request::SavePrompt { .. }
             | Request::DeletePrompt { .. } => return Err(not_an_agents("Changing or reading settings")),
             Request::AddProject { .. }
+            | Request::NewProject { .. }
+            | Request::EditProject { .. }
+            | Request::ArchiveProject { .. }
+            | Request::LookAtFolder { .. }
+            | Request::FindFolders { .. }
+            | Request::SetChatFolder { .. }
             | Request::CreateProject { .. }
             | Request::CloneProject { .. }
             | Request::RenameProject { .. }
@@ -409,6 +418,8 @@ impl Core {
             Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 return Err(not_an_agents("Letting other machines in"));
             }
+            // What the person may do there, their agents here may not.
+            Request::Machine { .. } => return Err(not_an_agents("Using another machine")),
             Request::Shutdown { .. } => return Err(not_an_agents("Stopping the app")),
 
             // Speaking as the person, and what they do to threads.
@@ -417,6 +428,10 @@ impl Core {
             | Request::Steer { .. }
             | Request::Interrupt { .. }
             | Request::CreateChat { .. }
+            | Request::EarlierChats { .. }
+            | Request::OpenEarlierChat { .. }
+            | Request::RenameEarlierChat { .. }
+            | Request::HideEarlierChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
             | Request::StartPlanned { .. }
@@ -426,6 +441,7 @@ impl Core {
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
+            | Request::SendQueueNow { .. }
             | Request::ResumeAtReset { .. }
             | Request::HandOff { .. }
             | Request::RevertTurn { .. }
@@ -436,7 +452,11 @@ impl Core {
             | Request::ArchiveThread { .. }
             | Request::UnarchiveThread { .. }
             | Request::DeleteThread { .. }
+            | Request::LookAtDelete { .. }
+            | Request::Delete { .. }
+            | Request::UndoDelete { .. }
             | Request::SetDraft { .. }
+            | Request::MarkSeen { .. }
             | Request::StopSubagent { .. }
             | Request::AskOnce { .. }
             | Request::CleanUpWorktree { .. }
@@ -490,6 +510,8 @@ impl Core {
             | Request::WorktreeLeftovers
             | Request::GitHubLogin
             | Request::PullRequestDetails { .. }
+            | Request::LookUpPulls { .. }
+            | Request::FindMedia { .. }
             | Request::ListIssues { .. }
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }
@@ -770,7 +792,7 @@ impl Core {
             words.push_str(".\n\nIts prompt:\n\n");
         }
         // They see all there is in it, in the order it is in.
-        let prompt = spec.prompt.replace(crate::agent_limits::unseen, "\u{fffd}");
+        let prompt = spec.prompt.replace(loft_protocol::unseen, "\u{fffd}");
         words.push_str(&shorten(&prompt, PROMPT_SHOWN));
         Ok(words)
     }

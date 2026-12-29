@@ -59,7 +59,7 @@ struct Hit {
 impl WorkspaceView {
     /// ⌘F: open the find bar on the thread in front, or focus it again.
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.store.read(cx).selected.clone() else {
+        let Some(id) = self.store.read(cx).active_thread().cloned() else {
             return;
         };
         let Some(thread) = self.store.read(cx).threads.get(&id).cloned() else {

@@ -13,8 +13,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -380,6 +380,8 @@ pub(crate) fn open(
             .centered()
             .w(crate::theme::dialog_width(window, WIDTH))
             .close_button(false)
+            // (A press beside it would throw away the keys that were typed.)
+            .overlay_closable(false)
             .child(shown.0.clone())
             // (↩ is the card's own.)
             .on_ok(|_, _, _| false)
@@ -404,13 +406,7 @@ fn line(name: &str, said: String, color: Hsla) -> AnyElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(called(name)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_color(color)
-                .child(said),
-        )
+        .child(div().flex_1().min_w_0().text_color(color).child(said))
         .into_any_element()
 }
 

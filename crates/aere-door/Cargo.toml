@@ -12,6 +12,7 @@ aere-notes = { workspace = true }
 aere-secure = { workspace = true }
 aere-steps = { workspace = true }
 aere-wire = { workspace = true }
+base64 = { workspace = true }
 futures = { workspace = true }
 if-addrs = "0.15"
 loft-protocol = { workspace = true }

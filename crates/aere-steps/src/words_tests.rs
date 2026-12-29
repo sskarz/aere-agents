@@ -394,6 +394,37 @@ fn a_command_is_said_in_plain_words() {
         ("find . -name rm", "Finding files"),
         ("find . -exec rm {} +", "Finding files and deleting files"),
         ("git commit -m clean", "Saving a commit"),
+        // So is a commit or a push.
+        (
+            "git add -A && git commit -m 'Fix: rm the old one'",
+            "Saving a commit",
+        ),
+        (
+            "cd a && git add b.txt && git -C . commit -qm x && git push -u origin c",
+            "Saving a commit and pushing changes",
+        ),
+        (
+            "npm test && git add . && git commit -am x",
+            "Running the tests and saving a commit",
+        ),
+        (
+            "npm test && git commit -am x; git push",
+            "Running the tests and pushing changes",
+        ),
+        ("git push && git commit -m x", "Pushing changes"),
+        ("git add -A", "Staging changes"),
+        ("git add a; git commit --dry-run", "Staging changes"),
+        ("ls && git push --dry-run", "Listing files"),
+        ("rm a && git commit -am x", "Deleting a and saving a commit"),
+        (
+            "ls; rm a; git push",
+            "Listing files, deleting a and pushing changes",
+        ),
+        ("git log commit push", "Reading the history"),
+        (
+            "bash -lc 'git add a && git commit -m \"a; b\"'",
+            "Saving a commit",
+        ),
         ("sed -i s/a/b/ a.rs", "Editing a.rs"),
         ("npm install x", "Installing packages"),
         ("npm run test:unit", "Running the tests"),

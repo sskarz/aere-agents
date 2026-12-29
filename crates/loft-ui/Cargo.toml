@@ -17,6 +17,9 @@ shots = ["loft-terminal/test-support", "dep:gpui-macos-shots"]
 
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"], optional = true }
+# Where an answer's plain words are, to make links of the threads and pull requests they name: the parser that the text views use, in
+# their version.
+markdown = "=1.0.0"
 # Local times ("Resets Sat 6:00 AM").
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Image dimensions from file headers (reply images keep their proportions).
@@ -27,6 +30,7 @@ base64.workspace = true
 # The web access pairing link as a QR code, for a phone's camera.
 qrcode = { version = "0.14", default-features = false }
 # Pen lines and the font of the titles.
+aere-box.workspace = true
 aere-cue.workspace = true
 aere-steps.workspace = true
 aere-ink.workspace = true
@@ -35,6 +39,8 @@ aere-inbox.workspace = true
 aere-wire.workspace = true
 # The address on a link an agent wrote, as a browser reads it.
 url.workspace = true
+# Searching a project's threads: "export" finds "Éxport".
+unicode-normalization.workspace = true
 uuid.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
@@ -61,6 +67,10 @@ gpui-kit = { workspace = true, features = ["tree-sitter-languages"] }
 tokio.workspace = true
 # The microphone, for dictation (voice/capture.rs).
 cpal = "0.18"
+
+# Notifications that can be taken back (attention/linux.rs). GPUI brings it along anyway.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 # The browser build (crates/loft-web, ADR-0016): only tokio's channels.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -94,7 +104,6 @@ workspace-hack.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSWorkspace", "objc2-core-graphics"] }
 objc2-foundation = { workspace = true, features = ["NSBundle"] }
-objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
 block2 = "0.6"
 # Video in the chat (video.rs): AVPlayer's frames, drawn by GPUI.
 # Dictation (voice/capture/native.rs): the microphone permission.
@@ -108,6 +117,10 @@ usvg = { version = "0.46", default-features = false, features = ["text", "system
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# A stand-in for the desktop, at the other end of a socket pair.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "p2p"] }
 
 [lints]
 workspace = true

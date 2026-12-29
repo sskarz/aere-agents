@@ -142,6 +142,7 @@ impl Kept {
             Request::ListNotes { .. }
                 | Request::ListArtifacts { .. }
                 | Request::ProjectContext { .. }
+                | Request::ListAllowed { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -210,7 +211,9 @@ impl Kept {
                 self.notes.push(self.gone.remove(at));
                 Ok(self.one(file))
             }
-            Request::RemoveProject { .. } => Ok(Response::Ok),
+            Request::ListAllowed { .. } => Ok(Response::Allowed {
+                allowed: Vec::new(),
+            }),
             Request::ForgetNotes { .. } => {
                 self.notes.clear();
                 self.gone.clear();
@@ -380,6 +383,14 @@ impl Shown<'_> {
         });
     }
 
+    /// As the command of that name does.
+    fn shows_all_artifacts(&mut self) {
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.open_tab(crate::panel::Tab::Artifacts, window, cx)
+        });
+        self.draws();
+    }
+
     /// As the button in the window's corner does.
     fn toggles_panel(&mut self) {
         self.view.update(self.cx, |view, cx| {
@@ -522,7 +533,7 @@ fn only_the_cards_on_the_screen_are_built_and_pictured(cx: &mut TestAppContext) 
     let kept = artifacts(&titles.iter().map(String::as_str).collect::<Vec<_>>());
     app.cx.simulate_resize(size(px(1200.), px(400.)));
     let engine = app.has_made(kept);
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     let pictured = |engine: &Engine| {
         let asked = asked(engine);
         let is_picture = |r: &&Request| matches!(r, Request::ArtifactPicture { .. });
@@ -543,7 +554,7 @@ fn only_the_cards_on_the_screen_are_built_and_pictured(cx: &mut TestAppContext) 
 fn an_artifact_opens_beside_the_chat_and_follows_its_agent(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     assert!(app.sees("tab Prices"));
     assert!(app.looks_at(1));
@@ -570,7 +581,7 @@ fn an_artifact_opens_beside_the_chat_and_follows_its_agent(cx: &mut TestAppConte
 fn a_link_in_an_artifact_opens_only_after_the_person_read_it(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     let page = PageId("page1".into());
@@ -601,7 +612,7 @@ fn a_link_in_an_artifact_opens_only_after_the_person_read_it(cx: &mut TestAppCon
 fn a_comment_is_made_on_the_page_without_the_page_knowing(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     asked(&engine);
@@ -639,7 +650,7 @@ fn opened<'a>(cx: &'a mut TestAppContext, comments: &[&str]) -> (Shown<'a>, Engi
     let mut kept = artifacts(&["Prices"]);
     kept.comments = comments.iter().map(|body| remark(body)).collect();
     let engine = app.has_made(kept);
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     app.plays(1_000);
@@ -730,7 +741,7 @@ fn comments_go_to_the_coordinator_when_who_made_it_is_away(cx: &mut TestAppConte
     kept.comments = vec![remark("Bigger")];
     kept.maker = Some("gone");
     let engine = app.has_made(kept);
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     app.plays(1_000);
@@ -916,7 +927,10 @@ fn a_picture_that_didnt_come_is_asked_for_once_more(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
     engine.borrow_mut().is_without_pictures = true;
-    app.clicks("tab Artifacts");
+    engine.borrow_mut().artifacts[0].1 = 2;
+    app.shows_all_artifacts();
+    asked(&engine);
+    app.has_changed(0, None);
     let count = |app: &mut Shown, ms| {
         app.waits(ms);
         app.draws();
@@ -983,7 +997,7 @@ fn a_key_pressed_in_an_artifact_or_a_note_answers_no_request(cx: &mut TestAppCon
     kept.notes = notes(&["One"]).notes;
     app.has_made(kept);
     app.asks(COORDINATOR, "r");
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     app.waits(5_000);
@@ -1048,9 +1062,9 @@ fn what_was_removed_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppCont
 fn a_deleted_artifact_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
-    let list = panel.read_with(app.cx, |panel, _| panel.artifacts_list());
+    let list = panel.read_with(app.cx, |panel, cx| panel.artifacts_list(cx));
     (list.unwrap()).update(app.cx, |list, cx| list.delete(made(0), cx));
     app.draws();
     assert!(engine.borrow().is_deleted);
@@ -1169,7 +1183,7 @@ fn removed_comments_come_back(cx: &mut TestAppContext) {
 fn a_deleted_artifact_says_so_and_comes_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     engine.borrow_mut().is_deleted = true;

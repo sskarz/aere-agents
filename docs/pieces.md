@@ -146,7 +146,7 @@ While an agent asks something, a message written in the message box *is* the ans
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
-**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its chats aren't shown here yet.
+**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its projects and chats stand in the sidebar (piece 24).
 
 ### 19. What a chat used: `crates/aere-wire`, `loft-core/src/usage.rs`, `loft-ui/src/settings/usage.rs`
 
@@ -195,6 +195,8 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Rows:** new project with only a name, folders optional and several, no git needed; the twelve stamps in six inks, or a picture; archived projects; a chat in any folder, with recent ones, search, "Own copy" or "Your files".
 - **Its files:** `Project` in `loft-protocol` and `loft-store` (with the way over from projects that are a folder), making projects in `loft-core`, `ui/folder_picker.rs`, `ui/project_icon.rs`, `ui/new_in.rs`, `ui/branch_picker.rs`, new `ui/project/sheet.rs`.
 - **Beware:** whatever takes `root_path` for granted: worktrees, checks, actions, the terminal, files, project settings, what agents may read. A project without a folder works in a folder of its own that Aere makes. The iPhone's "new project" (`aere-door`) becomes the same thing.
+- **Done**, reviewed, Linux only. Left for whoever joins it with piece 16: `ThreadWorkspace::Workbench`'s linked folders have to be given to the agent as folders it may write in (`given.rs`); until then an agent with a sandbox of its own asks for each file there.
+- **Left:** a thread with several folders has no view of its changes, no merge, no pull request and no way back to before a turn in the app.
 
 ### 23. The sidebar
 
@@ -265,7 +267,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 What is added to today's app is added here too. Not yet given to anyone; none is built before its design is settled there.
 
 - **No fixed number of agents at work.** The limit on how many threads run at once goes, and its counter. What stays is only what keeps the computer from running out of memory, by looking at the memory.
-- **The coordinator hears at once: built** (`tells_at` in `crates/aere-inbox/src/inbox.rs`). A note goes 1 s after its thread is done when no other thread works, instead of 20 s. If it works on, 20 s after its first note. A failure or a question waits for no thread: 5 s after the newest, at most 20 s after the first. While others work, routine notes wait up to 2 minutes as before (`MAX_WAIT_FOR_OTHERS`).
+- **The coordinator hears at once: built** (`tells_at` in `crates/aere-inbox/src/inbox.rs`). A note goes 1 s after its thread is done when no other thread works, instead of 20 s. If it works on, 20 s after its first note. A failure or a question waits for no thread: 5 s after the newest, at most 20 s after the first. While others work, routine notes wait up to 20 s (`MAX_WAIT_FOR_OTHERS`; the Mac's PR 466).
 - **Alerts between phone and Mac** go another way since the Mac's PR 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`): `crates/aere-wire` follows when the door gets alerts.
 - **Projects' agents write to each other.** Coordinators, threads and chats outside projects write to another project's coordinator by its name, and get the answer back; `docs/features/project-to-project.md` in aere-browser has the limits, the line that names who wrote, and that it is never the person's yes.
 - **Another agent for a chat from the iPhone,** new folders from there, and the coordinator's models: what `aere-wire` and `aere-door` need is in aere-browser's pull request 460.
