@@ -350,6 +350,15 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 - After 42, and after the Mac has it. A yes of its own: Off, Look, Control. Presses that come from a device never answer Aere's own questions about devices.
 
+### 45. One message when the work is done: `crates/aere-inbox`, `loft-core/src/projects.rs`, `crates/loft-ui`, `aere-wire`
+
+- As aere-browser has it (8902c2d9; `docs/features/coordinator-inbox.md`, sections 1 and 5; `ProjectInbox.swift`).
+- The first line of a note to the coordinator says facts only: who still works, who waits for the person's answer, whether the person sees what is written now. No words tell it what to write.
+- While others work, the engine marks its own note (`foldsAnswer`, kept, sent to the iPhone), and what the coordinator writes up to the next message or an answered question folds into that thread's line. Never by what the words say.
+- **Owed:** from the first folded note until a turn of the coordinator's told the person, over a restart too; a turn that failed keeps it owed without asking again at once. When the last thread ends with nothing said, the newest folded answer unfolds, without another turn; only when there is none is the coordinator woken.
+- After 10 minutes with some still at work one note, not while the person is away. A failure, or a thread that is stuck, is told at once. Away and all done: one notification.
+- **Done when** the cases of `testThePersonHearsOnceWhenTheWorkIsDone`, `testAStuckThreadIsToldAtOnce`, `testAwayModeCatchesUpOnceAndQuestionsStillNotify`, `ProjectNoteLineUnitTests` and `PhoneChatRowsTests` have their like here.
+
 ## Later
 
 - Bringing chats and projects of today's Mac and Linux Aere over.
