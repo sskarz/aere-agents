@@ -755,30 +755,22 @@ async fn the_projects_further_folders_are_given() {
     assert_eq!(cfg.given.folders, folders(&place, &["app"]));
 }
 
-/// Folders that a project was given beside its own become its own.
+/// A start changes nothing about a project, and what stands in both of its lists is given once.
 #[tokio::test]
-async fn given_folders_become_the_projects_own_once() {
-    let place = Place::new(ALL).await;
-    let own = || place.core.project(&place.project).unwrap().folders;
-    let paths = || -> Vec<String> { own().into_iter().map(|f| f.path).collect() };
+async fn given_folders_stay_what_they_are() {
+    let mut place = Place::new(ALL).await;
     place.gives_all().await;
-    let first = own();
+    let before = place.core.project(&place.project).unwrap();
     place.core.recover().unwrap();
-    assert_eq!(own()[0], first[0]);
-    assert_eq!(paths(), [place.path("work"), place.path("more")]);
-    assert!(!own()[1].own_copy);
-    let get = Request::ProjectContext {
-        project_id: place.project.clone(),
-    };
-    let Response::ProjectContext { context } = place.core.handle(get).await.unwrap() else {
-        panic!("no context")
-    };
-    assert!(context.folders.is_empty());
-    assert_eq!(context.instructions, "Be brief");
-    // One the person takes out stays out.
-    put_folders(&place, &[("work", false)]).await;
-    place.core.recover().unwrap();
-    assert_eq!(paths(), [place.path("work")]);
+    assert_eq!(place.core.project(&place.project).unwrap(), before);
+    let more = [PathBuf::from(place.path("more"))];
+    assert_eq!(place.core.given_folders(&place.project), more);
+
+    put_folders(&place, &[("work", false), ("more", false)]).await;
+    let lead = coordinator(&place.core, &place.project).await;
+    place.send(&lead.id).await;
+    let (cfg, _lead) = place.started().await;
+    assert_eq!(cfg.given.folders, more);
 }
 
 /// What an agent finds above a folder that is linked into where it starts is asked about too.
@@ -798,24 +790,20 @@ async fn what_lies_above_a_linked_folder_is_asked_about() {
     assert_eq!(cfg.given.folders.len(), 2);
 }
 
-/// A thread that had begun works with them as before, but in no folder that others have copies of.
+/// A thread that had begun gets the folders that its project has since, but none that others have copies of.
 #[tokio::test]
-async fn a_thread_that_had_begun_keeps_the_given_folders() {
+async fn a_thread_that_had_begun_gets_the_projects_new_folders() {
     let mut place = Place::new(ALL).await;
-    let path = place.path("more");
-    place.gives(ContextChange::AddFolder { path }).await;
     let thread = place.thread().await;
     place.send(&thread).await;
     let (cfg, ends) = place.started().await;
-    let more = vec![PathBuf::from(place.path("more"))];
-    assert_eq!(cfg.given.folders, more);
+    assert!(cfg.given.folders.is_empty());
     drop(ends);
     place.core.stop_thread_actor(&thread).await.unwrap();
 
-    place.core.recover().unwrap();
-    assert_eq!(place.core.project(&place.project).unwrap().folders.len(), 2);
+    put_folders(&place, &[("work", false), ("more", false)]).await;
     place.send(&thread).await;
     let (cfg, _ends) = place.started().await;
     assert_eq!(cfg.cwd, PathBuf::from(place.path("work")));
-    assert_eq!(cfg.given.folders, more);
+    assert_eq!(cfg.given.folders, [PathBuf::from(place.path("more"))]);
 }

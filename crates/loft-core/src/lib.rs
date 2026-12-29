@@ -1943,7 +1943,6 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
-        self.take_kits_folders()?;
         Ok(recovered_turns)
     }
 

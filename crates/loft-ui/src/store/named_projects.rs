@@ -23,7 +23,27 @@ pub(super) struct ChatFolders {
     /// Chats whose folder the engine was asked to change and hasn't yet, with what was picked since.
     placing: HashMap<ThreadId, Option<Place>>,
     /// Sent meanwhile: it goes once the chat is there, for its agent would start in the folder before.
-    waits: HashMap<ThreadId, Outgoing>,
+    waits: HashMap<ThreadId, Waiting>,
+}
+
+struct Waiting {
+    message: Outgoing,
+    /// What is in the message box now.
+    typed: String,
+}
+
+impl Waiting {
+    /// The chat's draft meanwhile: whoever quits finds it all there again.
+    fn draft(&self) -> String {
+        joined([&self.message.text, &self.typed])
+    }
+}
+
+/// One below the other.
+fn joined(texts: [&String; 2]) -> String {
+    let texts = texts.into_iter().filter(|text| !text.trim().is_empty());
+    let texts: Vec<&str> = texts.map(|text| text.as_str()).collect();
+    texts.join("\n\n")
 }
 
 /// A folder, or none, and whether it is worked on in a copy.
@@ -193,25 +213,41 @@ impl AppStore {
     }
 
     /// Keeps `message` until the chat is where it is to work, if that isn't settled yet. Else it comes back.
-    pub(super) fn once_placed(&mut self, thread: &ThreadId, message: Outgoing) -> Option<Outgoing> {
+    pub(super) fn once_placed(
+        &mut self,
+        thread: &ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) -> Option<Outgoing> {
         if !self.is_placing(thread) {
             return Some(message);
         }
         match self.chat_folders.waits.get_mut(thread) {
             // Only one can begin a chat.
-            Some(first) => {
-                let texts = [&first.text, &message.text].into_iter();
-                let texts: Vec<&str> = (texts.map(|text| text.as_str()))
-                    .filter(|text| !text.is_empty())
-                    .collect();
-                first.text = texts.join("\n\n");
+            Some(Waiting { message: first, .. }) => {
+                first.text = joined([&first.text, &message.text]);
                 first.images.extend(message.images);
             }
             None => {
-                self.chat_folders.waits.insert(thread.clone(), message);
+                let typed = String::new();
+                let waiting = Waiting { message, typed };
+                self.chat_folders.waits.insert(thread.clone(), waiting);
             }
         }
+        // It has just left the box.
+        self.set_draft(thread.clone(), String::new(), cx);
         None
+    }
+
+    /// What is kept as the draft of a chat with `typed` in its message box.
+    pub(super) fn draft_of(&mut self, thread: &ThreadId, typed: String) -> String {
+        match self.chat_folders.waits.get_mut(thread) {
+            Some(waiting) => {
+                waiting.typed = typed;
+                waiting.draft()
+            }
+            None => typed,
+        }
     }
 
     /// Something was sent in it, which hasn't gone yet: it is nobody's empty chat.
@@ -268,7 +304,7 @@ impl AppStore {
                 Ok(_) => {}
                 Err(err) => store.fail(err.message, cx),
             }
-            match waited {
+            match waited.map(|waiting| waiting.message) {
                 Some(message) if is_there => store.send_outgoing(thread_id, message, cx),
                 Some(message) => store.give_back(thread_id, message, cx),
                 None => {}

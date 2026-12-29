@@ -765,3 +765,32 @@ async fn a_folder_asked_for_at_once_gets_one_project() {
     let all = home.core.with_store(|s| s.projects()).unwrap();
     assert_eq!(all.len(), 2, "{all:?}");
 }
+
+/// The words that wait for the folder are kept as the chat's draft at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_typed_while_a_chat_moves_is_kept() {
+    let home = Home::new();
+    let folders = [home.folder("one"), home.folder("two")];
+    let chat = home.chat(None, false).await;
+    for n in 0..40 {
+        let (folder, text) = (&folders[n % 2], format!("words {n}"));
+        let moves = Request::SetChatFolder {
+            thread_id: chat.id.clone(),
+            folder: Some(folder.clone()),
+            own_copy: false,
+        };
+        let types = Request::SetDraft {
+            thread_id: chat.id.clone(),
+            text: text.clone(),
+        };
+        let (moving, typing) = (home.core.clone(), home.core.clone());
+        let moving = tokio::spawn(async move { moving.handle(moves).await });
+        let typing = tokio::spawn(async move { typing.handle(types).await });
+        moving.await.unwrap().unwrap();
+        typing.await.unwrap().unwrap();
+        let now = home.now(&chat.id);
+        assert_eq!(now.folder.as_ref(), Some(folder));
+        assert_eq!(&now.cwd, folder);
+        assert_eq!(now.draft, Some(text));
+    }
+}
