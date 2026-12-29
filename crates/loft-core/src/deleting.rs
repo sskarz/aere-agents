@@ -110,17 +110,29 @@ struct Ending {
     keepers: Vec<HarnessId>,
 }
 
+impl Deleting {
+    /// Whether `thread` is going for good now, too.
+    pub(crate) fn goes_too(&self, thread: &Thread) -> bool {
+        lock(&self.going).values().any(|going| {
+            going.project == thread.project_id
+                && going.thread.as_ref().is_none_or(|its| *its == thread.id)
+        })
+    }
+}
+
 /// The files in a chat's own folder, as the person was told of them.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct FilesTold {
     count: u32,
     has_more: bool,
+    mark: String,
 }
 
 impl FilesTold {
-    fn are_all(self, there: &workbenches::Beside) -> bool {
-        there.files <= self.count && (self.has_more || !there.has_more)
+    /// Whether these are the ones, as they were.
+    fn are_all(&self, there: &workbenches::Beside) -> bool {
+        there.files == 0 && !there.has_more || there.mark == self.mark
     }
 }
 
@@ -255,9 +267,11 @@ impl Copies {
     /// The same for the folder `dir` that was made for a chat alone, which
     /// is called `title`.
     pub(crate) async fn settle_own(&mut self, dir: PathBuf, title: &str) {
-        let (name, files) = (slug_or(title, "chat"), self.files);
-        self.goes(dir.clone(), move |to, _| settle_own(&dir, to, &name, files))
-            .await;
+        let (name, files) = (slug_or(title, "chat"), self.files.clone());
+        self.goes(dir.clone(), move |to, _| {
+            settle_own(&dir, to, &name, &files)
+        })
+        .await;
     }
 
     async fn goes(
@@ -409,7 +423,7 @@ fn settle_bench(bench: &Path, parts: &[WorkbenchPart], to: &Path, is_told: bool)
 
 /// A chat's own folder goes with the files that the person was told of. One
 /// with others in it is kept, called `name`.
-fn settle_own(dir: &Path, to: &Path, name: &str, told: FilesTold) -> Option<Kept> {
+fn settle_own(dir: &Path, to: &Path, name: &str, told: &FilesTold) -> Option<Kept> {
     let there = match workbenches::is_real(dir) {
         true => workbenches::look_beside(dir, &[]),
         // (Of a link only that itself goes.)
@@ -436,8 +450,8 @@ fn settle_own(dir: &Path, to: &Path, name: &str, told: FilesTold) -> Option<Kept
                 Ok(place)
             });
             match kept {
-                Ok(place) if told == FilesTold::default() => stays(&place, HAS_FILES, false),
-                Ok(place) => stays(&place, "got more files after you were asked", false),
+                Ok(place) if told.count == 0 && !told.has_more => stays(&place, HAS_FILES, false),
+                Ok(place) => stays(&place, "changed after you were asked", false),
                 Err(err) => {
                     tracing::warn!(%err, "a deleted chat's folder stays where it is");
                     stays(dir, "couldn't be moved", true)
@@ -645,6 +659,7 @@ impl Core {
         let mut loses = self.loses(&doom)?;
         loses.copies = copies;
         (loses.files, loses.has_more_files) = (files.count, files.has_more);
+        loses.files_mark = files.mark;
         let kept_in = self.kept_dir();
         let home = std::env::home_dir();
         let own = home
@@ -776,6 +791,7 @@ impl Core {
         Ok(FilesTold {
             count: there.files,
             has_more: there.has_more,
+            mark: there.mark,
         })
     }
 
@@ -816,6 +832,7 @@ impl Core {
         let files = FilesTold {
             count: told.files,
             has_more: told.has_more_files,
+            mark: told.files_mark,
         };
         let copies = told.copies;
         let copies_kept = copies.iter().filter(|c| keep || c.always_kept).count() as u32;
@@ -1155,7 +1172,7 @@ impl Core {
         self.say_settled(Some(&id), said);
         lock(&self.deleting.going).remove(&id);
         self.deleting.closes.notify_waiters();
-        let said = self.ask_agents(&open.ending.keepers, false).await;
+        let said = self.ask_agents(&open.ending.keepers, Asks::Now).await;
         self.say_settled(Some(&id), said);
     }
 
@@ -1181,7 +1198,7 @@ impl Core {
             folder: ending.folder.clone(),
             keep: ending.keep,
             told: ending.told.iter().cloned().collect(),
-            files: ending.files,
+            files: ending.files.clone(),
             kept: Vec::new(),
         };
         let threads = self.with_store(|s| match &ending.thread {
@@ -1282,7 +1299,7 @@ impl Core {
         done?;
         let core = self.clone();
         tokio::spawn(async move {
-            let said = core.ask_agents(&ending.keepers, false).await;
+            let said = core.ask_agents(&ending.keepers, Asks::Now).await;
             core.say_settled(None, said);
         });
         Ok(Response::Ok)
@@ -1423,7 +1440,7 @@ impl Core {
                 let (said, _) = core.finish_one(&ending).await;
                 core.say_to_a_window(said);
             }
-            let said = core.ask_agents(&[], true).await;
+            let said = core.ask_agents(&[], Asks::Again).await;
             core.say_to_a_window(said);
         })
     }
@@ -1499,7 +1516,7 @@ impl Core {
             .into_iter()
             .collect();
         self.owe([(agent.as_str().to_owned(), id)]);
-        let said = self.ask_agents(&told, false).await;
+        let said = self.ask_agents(&told, Asks::Now).await;
         self.say_settled(None, said);
     }
 
@@ -1508,17 +1525,20 @@ impl Core {
     pub(crate) fn source_was_read(self: &Arc<Self>, source: &ForkSource) {
         if (self.owed_by(&source.harness)).contains(&source.native_session_id) {
             let core = self.clone();
-            tokio::spawn(async move { core.ask_agents(&[], true).await });
+            let of = (source.harness.to_string(), source.native_session_id.clone());
+            tokio::spawn(async move {
+                let said = core.ask_agents(&[], Asks::Late(of)).await;
+                core.say_to_a_window(said);
+            });
         }
     }
 
     /// Ask the agents to delete what they still have of deleted chats. What
     /// the person has to know of that: `told` are those they know keep it.
-    /// `is_again`: they were told about all but the last try.
     async fn ask_agents(
         self: &Arc<Self>,
         told: &[HarnessId],
-        is_again: bool,
+        asks: Asks,
     ) -> Option<(String, bool)> {
         let _asks = self.deleting.asks.lock().await;
         // Another chat may go on with the same one.
@@ -1530,7 +1550,10 @@ impl Core {
             let before = saved.owed.len();
             let of = |one: &Owed| (one.agent.clone(), one.chat.clone());
             saved.owed.retain(|one| !held.contains(&of(one)));
-            let now = saved.owed.iter().filter(|one| !unread.contains(&of(one)));
+            let is_asked = |one: &&Owed| {
+                !unread.contains(&of(one)) && !matches!(&asks, Asks::Late(only) if *only != of(one))
+            };
+            let now = saved.owed.iter().filter(is_asked);
             (now.cloned().collect::<Vec<_>>(), saved.owed.len() != before)
         });
         let mut of_agents: BTreeMap<String, Vec<Owed>> = BTreeMap::new();
@@ -1538,6 +1561,12 @@ impl Core {
             of_agents.entry(one.agent.clone()).or_default().push(one);
         }
         let mut lines = Vec::new();
+        let is_again = matches!(asks, Asks::Again);
+        // Nothing was deleted just now.
+        let which = match asks {
+            Asks::Late(_) => " of a chat you deleted",
+            _ => "",
+        };
         for (agent, chats) in of_agents {
             let agent = HarnessId(agent);
             let name = harness_display(&agent);
@@ -1545,16 +1574,16 @@ impl Core {
                 Asked::Later => None,
                 Asked::Done(None) => None,
                 Asked::Done(Some(why)) => {
-                    Some(format!("{name} couldn't delete its own copy: {why}"))
+                    Some(format!("{name} couldn't delete its own copy{which}: {why}"))
                 }
                 Asked::Cant => (!is_again && !told.contains(&agent))
-                    .then(|| format!("{name} can't delete chats, so it keeps its own copy.")),
+                    .then(|| format!("{name} can't delete chats, so it keeps its own copy{which}.")),
                 Asked::DidntStart { is_last: true } => Some(format!(
-                    "{name} couldn't start to delete its own copy, so it keeps it."
+                    "{name} couldn't start to delete its own copy{which}, so it keeps it."
                 )),
                 Asked::DidntStart { is_last: false } => (!is_again).then(|| {
                     format!(
-                        "{name} couldn't start to delete its own copy. Aere asks it again the \
+                        "{name} couldn't start to delete its own copy{which}. Aere asks it again the \
                          next time you open Aere."
                     )
                 }),
@@ -1562,10 +1591,10 @@ impl Core {
             lines.extend(line);
         }
         let said = lines.join(" ");
-        match (said.is_empty(), is_again) {
-            (true, _) => None,
-            (false, true) => Some((said, false)),
-            (false, false) => Some((format!("Deleted from Aere. {said}"), false)),
+        match asks {
+            _ if said.is_empty() => None,
+            Asks::Now => Some((format!("Deleted from Aere. {said}"), false)),
+            Asks::Again | Asks::Late(_) => Some((said, false)),
         }
     }
 
@@ -1622,6 +1651,16 @@ impl Core {
             }
         }
     }
+}
+
+/// When the agents are asked to delete their own copies.
+enum Asks {
+    /// Of what was just deleted, and what is left from before.
+    Now,
+    /// The person was told about all but the last try.
+    Again,
+    /// Only of this chat, which a fork needed until now.
+    Late((String, String)),
 }
 
 /// How an agent took it that it was asked to delete its own copies.

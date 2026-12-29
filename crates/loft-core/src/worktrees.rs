@@ -9,8 +9,9 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ForkKind, ItemBody, ItemStatus, ProjectId, RequestStatus,
-    Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus, WorktreeBase,
+    ErrorBody, ErrorCode, Event, ForkKind, ForkSource, ItemBody, ItemStatus, ProjectId,
+    RequestStatus, Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus,
+    WorktreeBase,
 };
 use loft_store::now_ms;
 use std::collections::HashMap;
@@ -424,12 +425,18 @@ impl Core {
         if thread.status != ThreadStatus::Archived {
             return Ok(Response::Thread { thread });
         }
+        // (Deleting it waits for this too.)
+        let making = match thread.workspace {
+            ThreadWorkspace::Worktree { .. } => {
+                let making = self.worktree_lock.lock().await;
+                thread = self.load_thread(id)?;
+                Some(making)
+            }
+            _ => None,
+        };
         if let ThreadWorkspace::Worktree { path, branch, base } = &thread.workspace
             && !Path::new(path).exists()
         {
-            // (Deleting it waits for this too.)
-            let _guard = self.worktree_lock.lock().await;
-            self.load_thread(id)?;
             let (repo, dir, b) = (
                 self.repo_of_id(&thread)?,
                 PathBuf::from(path),
@@ -454,6 +461,7 @@ impl Core {
                 };
             }
         }
+        drop(making);
         if let ThreadWorkspace::Workbench { path, parts } = thread.workspace.clone()
             && !Path::new(&path).exists()
         {
@@ -669,7 +677,7 @@ impl Core {
         };
         there(self)?;
         self.stop_thread_actor(id).await?;
-        self.keep_sources_of(id).await;
+        self.keep_for_forks_of(id).await;
         // From here on it has no actor that would write it anew.
         let _last = self.deleting.last.lock().await;
         let mut thread = there(self)?;
@@ -783,21 +791,71 @@ impl Core {
         Ok(())
     }
 
-    /// The chat `id` goes for good: its forks that haven't begun keep what
-    /// they need of it.
-    async fn keep_sources_of(self: &Arc<Self>, id: &ThreadId) {
+    /// The chat `id` goes for good: its forks keep what they need of it.
+    async fn keep_for_forks_of(self: &Arc<Self>, id: &ThreadId) {
         let is_from = |t: &Thread| {
-            t.native_session_id.is_none()
-                && (t.parent.as_ref())
-                    .is_some_and(|p| p.thread_id == *id && p.kind == ForkKind::Native)
+            (t.parent.as_ref()).is_some_and(|p| p.thread_id == *id && p.kind == ForkKind::Native)
         };
-        let forks = self.with_store(|s| s.threads()).unwrap_or_default();
-        for fork in forks.into_iter().filter(is_from) {
-            let keep = self.thread_call(&fork.id, |reply| ThreadCmd::KeepSource { reply });
-            if let Err(err) = keep.await {
+        let all = self.with_store(|s| s.threads_and_aside());
+        for fork in all.unwrap_or_default().into_iter().filter(is_from) {
+            if self.deleting.goes_too(&fork) {
+                continue;
+            }
+            if let Err(err) = self.keep_for(&fork).await {
                 tracing::warn!(thread = %fork.id, err = %err.message, "it doesn't know what it was forked from");
             }
         }
+    }
+
+    async fn keep_for(self: &Arc<Self>, fork: &Thread) -> CoreResult<()> {
+        // For an agent that wasn't there.
+        if let Some(item) = self.summary_to_add(fork, true)? {
+            self.commit(vec![Event::ItemUpserted { item }])?;
+        }
+        // For the one that was, if it hasn't begun.
+        let Some(source) = self.source_to_keep(fork) else {
+            return Ok(());
+        };
+        let its = {
+            let threads = lock(&self.threads);
+            let its = threads.get(&fork.id).filter(|h| !h.is_closed()).cloned();
+            if its.is_none() {
+                // (None starts while this is written.)
+                self.write_source(&fork.id, source.clone())?;
+            }
+            its
+        };
+        if let Some(its) = its {
+            let (reply, is_kept) = tokio::sync::oneshot::channel();
+            let keep = ThreadCmd::KeepSource {
+                source: source.clone(),
+                reply,
+            };
+            // One that was just ending doesn't answer.
+            match its.send(keep).is_ok().then_some(is_kept) {
+                Some(is_kept) => match is_kept.await {
+                    Ok(kept) => kept.map(drop)?,
+                    Err(_) => self.write_source(&fork.id, source)?,
+                },
+                None => self.write_source(&fork.id, source)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// For a fork that nobody works on now.
+    fn write_source(&self, fork: &ThreadId, source: ForkSource) -> CoreResult<()> {
+        let there = self.with_store(|s| s.thread_even_aside(fork))?;
+        let Some(mut there) = there else {
+            return Ok(());
+        };
+        if let Some(parent) = there.parent.as_mut()
+            && (parent.source.is_some() || there.native_session_id.is_none())
+        {
+            parent.source = Some(Box::new(source));
+            self.save_thread(&there)?;
+        }
+        Ok(())
     }
 
     /// The folder that was made for `chat` alone, if none of `others` works
