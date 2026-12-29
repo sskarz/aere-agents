@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use aere_inbox::{
-    About, BATCH, Chat, Do, Event, MAX_NOTES, MAX_REPORTS, MAX_WITHOUT_PERSON, NOTE_CHARACTERS,
-    Origin, REPORT_CHARACTERS, Reported, TurnEnd,
+    About, Chat, Do, Event, MAX_NOTES, MAX_REPORTS, MAX_WAIT_FOR_ITS_OWN, MAX_WITHOUT_PERSON,
+    NOTE_CHARACTERS, Origin, REPORT_CHARACTERS, Reported, TurnEnd,
 };
 use aere_wire::{CardKind, Question};
 
@@ -102,13 +102,65 @@ fn notes_close_together_go_as_one_message() {
     desk.report(2, "two");
     desk.after(5);
     desk.report(3, "three");
-    desk.after(9);
-    assert_eq!(desk.told.len(), 0, "20 seconds after the first");
+    desk.after(19);
+    assert_eq!(desk.told.len(), 0, "20 seconds after each one's first");
     desk.after(1);
     assert_eq!(desk.told.len(), 1);
     assert!(desk.last_told().starts_with("3 thread updates."));
     let told = lines(desk.last_told());
     assert!(told[0].contains("one") && told[1].contains("two") && told[2].contains("three"));
+}
+
+#[test]
+fn a_note_goes_at_once_when_its_thread_is_done() {
+    let mut desk = Desk::with_threads(1);
+    desk.say(1, "one");
+    desk.end(1, TurnEnd::Finished);
+    assert!(desk.told.is_empty());
+    desk.after(1);
+    assert_eq!(desk.told.len(), 1);
+
+    // A report in the middle of its turn goes with the turn's end.
+    let mut desk = Desk::with_threads(1);
+    desk.report(1, "one");
+    desk.after(8);
+    assert!(desk.told.is_empty(), "its thread works on");
+    desk.end(1, TurnEnd::Finished);
+    assert_eq!(desk.told.len(), 1);
+
+    // It works on for long: 20 seconds after its first note.
+    let mut desk = Desk::with_threads(1);
+    desk.report(1, "one");
+    desk.after(12);
+    desk.report(1, "two");
+    desk.after(7);
+    assert!(desk.told.is_empty());
+    desk.after(1);
+    assert_eq!(lines(desk.last_told()).len(), 2);
+}
+
+#[test]
+fn threads_that_fail_together_are_one_message() {
+    let failed = || TurnEnd::Failed("No network".into());
+    let mut desk = Desk::with_threads(3);
+    desk.end(1, failed());
+    desk.after(4);
+    desk.end(2, failed());
+    desk.after(4);
+    assert!(desk.told.is_empty(), "five seconds after the newest");
+    desk.after(1);
+    assert_eq!(desk.told.len(), 1, "it doesn't wait for the third");
+    assert_eq!(lines(desk.last_told()).len(), 2);
+
+    // They can't put it off for ever, and what else waits goes with them.
+    let mut desk = Desk::with_threads(9);
+    desk.report(9, "nine");
+    for number in 1..=5 {
+        desk.end(number, failed());
+        desk.after(4);
+        assert_eq!(desk.told.len(), usize::from(number == 5), "{number}");
+    }
+    assert_eq!(lines(desk.last_told()).len(), 6);
 }
 
 #[test]
@@ -209,6 +261,24 @@ fn notes_wait_for_other_threads_at_work_but_not_for_long() {
 }
 
 #[test]
+fn reports_that_keep_coming_do_not_put_the_message_off() {
+    let mut desk = Desk::with_threads(6);
+    let mut seconds = 0;
+    'reports: loop {
+        for number in 1..=5 {
+            desk.report(number, "one more");
+            desk.after(5);
+            seconds += 5;
+            if !desk.told.is_empty() {
+                break 'reports;
+            }
+            assert!(seconds < 600, "nothing is told");
+        }
+    }
+    assert!((120..=125).contains(&seconds), "{seconds}");
+}
+
+#[test]
 fn a_thread_that_waits_for_its_turn_is_at_work() {
     let mut desk = Desk::with_threads(1);
     desk.start(2);
@@ -298,7 +368,7 @@ fn an_answer_does_not_lift_the_limit_and_writing_to_a_thread_does() {
 fn a_refused_message_does_not_count() {
     let mut desk = Desk::with_threads(1);
     desk.report(1, "one");
-    desk.now += BATCH;
+    desk.now += MAX_WAIT_FOR_ITS_OWN;
     for _ in 0..=MAX_WITHOUT_PERSON {
         desk.inbox.hear(desk.now, Event::CoordinatorFree);
         desk.inbox.to_save();
@@ -313,7 +383,7 @@ fn a_refused_message_does_not_count() {
 fn the_coordinator_is_busy_with_a_message_that_was_on_its_way() {
     let mut desk = Desk::with_threads(1);
     desk.report(1, "one");
-    desk.now += BATCH;
+    desk.now += MAX_WAIT_FOR_ITS_OWN;
     desk.inbox.hear(desk.now, Event::Time);
     desk.hear(Event::CoordinatorFree);
     desk.report(1, "two");
@@ -403,7 +473,7 @@ fn a_note_says_who_started_the_thread_when_the_coordinator_did_not() {
 fn a_message_that_was_refused_goes_later_with_what_came_meanwhile() {
     let mut desk = Desk::with_threads(1);
     desk.report(1, "one");
-    desk.now += BATCH;
+    desk.now += MAX_WAIT_FOR_ITS_OWN;
     desk.inbox.hear(desk.now, Event::Time);
     assert!(
         desk.inbox.next().is_none(),
@@ -734,7 +804,7 @@ fn no_note_about_a_report_the_coordinator_read_by_itself() {
 fn a_refused_message_does_not_bring_back_what_was_read_meanwhile() {
     let mut desk = Desk::with_threads(1);
     desk.report(1, "one");
-    desk.now += BATCH;
+    desk.now += MAX_WAIT_FOR_ITS_OWN;
     desk.inbox.hear(desk.now, Event::Time);
     desk.inbox.hear(desk.now, Event::CoordinatorRead(vec![1]));
     desk.inbox.to_save();

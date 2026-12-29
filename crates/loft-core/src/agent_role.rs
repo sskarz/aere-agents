@@ -313,9 +313,9 @@ impl Core {
                 return self.agent_tool_call(agent, name, arguments).await;
             }
 
-            // Which agents it can start (`answer_for_agent`).
+            // Which agents it can start.
             Request::ProbeHarness { .. } => {}
-            Request::ListModels { refresh, .. } => *refresh = false,
+            Request::ListModels { harness, .. } => return self.models_for_agent(harness).await,
 
             // Answering for the person: approvals, questions, secrets, a tab
             // handed to them, a project's commands.
