@@ -514,9 +514,9 @@ async fn a_line_from_the_text_follows_the_text() {
         ("Before you measure", "# Kelvin\n", "Before you measure"),
         // Somebody wrote that one.
         ("Before you measure", "# Metric\n", "Before you measure"),
-        // More was written while that was saved.
+        // Also one that the text began with once.
         ("Metric", "# Imperial\n", "Imperial"),
-        ("Metric", "# Imperial and more\n", "Imperial and more"),
+        ("Metric", "# Imperial\n", "Metric"),
         // Without a text it goes by its name.
         ("", "", "Units"),
         ("Units", "# Celsius\n", "Celsius"),

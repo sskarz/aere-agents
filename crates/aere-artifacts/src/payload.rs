@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -157,10 +158,24 @@ impl Payload {
         self.files.values().map(Vec::len).sum()
     }
 
-    /// As it is saved outside Aere: what a browser runs is held back there too, as far as a file can say so.
+    /// As it is saved outside Aere: what a browser runs is held back there too, as far as a file can say so. Another file that it may take for a
+    /// page ("feed.xml") becomes a text ("feed.xml.txt").
     pub fn for_browsers(mut self) -> Self {
+        let mut as_text = Vec::new();
         for (name, data) in &mut self.files {
-            *data = for_browsers(name, std::mem::take(data));
+            match for_browsers(name, data) {
+                Some(Cow::Owned(held)) => *data = held,
+                Some(Cow::Borrowed(_)) => {}
+                None => as_text.push(name.clone()),
+            }
+        }
+        for name in as_text {
+            let data = self.files.remove(&name).unwrap_or_default();
+            let mut name = name + ".txt";
+            while self.files.contains_key(&name) {
+                name += ".txt";
+            }
+            self.files.insert(name, data);
         }
         self
     }
@@ -259,6 +274,20 @@ mod tests {
             Err(Problem::Refused(words)) => words,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_saved_file_never_takes_anothers_place() {
+        let files = ["index.html", "a.xml", "a.xml.txt", "img/a.xml"];
+        let files = files.map(|name| (name.to_owned(), format!("<{name}/>").into_bytes()));
+        let saved = Payload::checked(Kind::Page, "index.html".into(), files.into()).unwrap();
+        let saved = saved.for_browsers();
+        let said = |name: &str| String::from_utf8(saved.files()[name].clone()).unwrap();
+        assert_eq!(said("a.xml.txt"), "<a.xml.txt/>");
+        assert_eq!(said("a.xml.txt.txt"), "<a.xml/>");
+        assert_eq!(said("img/a.xml.txt"), "<img/a.xml/>");
+        assert!(said("index.html").ends_with("<index.html/>"));
+        assert_eq!(saved.files().len(), 4);
     }
 
     #[test]

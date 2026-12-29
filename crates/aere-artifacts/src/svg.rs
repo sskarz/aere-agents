@@ -1,8 +1,6 @@
 //! An SVG without what could run in it. Aere only ever shows it in an `<img>`, which runs nothing: this is the second lock. One that is saved
 //! has no other.
 
-use std::borrow::Cow;
-
 /// Elements that run a script or hold a page.
 const GONE: [&str; 6] = [
     "script",
@@ -73,8 +71,10 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
             kept.push(b' ');
             continue;
         }
-        if let Some(end) = script_address_end(svg, at) {
-            kept.extend_from_slice(b"removed:");
+        if let Some((colon, end)) = script_address(svg, at) {
+            // Without its colon it is no address, and still a word that somebody may read. (No other word instead: it could be part of a name.)
+            kept.extend_from_slice(&svg[at..colon]);
+            kept.push(b' ');
             at = end;
             continue;
         }
@@ -86,48 +86,38 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
 
 /// The same for a file that a browser opens by itself. No header says there that it is UTF-8, so it says nothing else of itself either; and
 /// no style sheet makes another page of it.
-pub(crate) fn alone(text: &str) -> Vec<u8> {
-    let mut kept = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((before, inside)) = rest.split_once("<?") {
-        kept.push_str(before);
-        kept.push(' ');
-        rest = inside.split_once("?>").map_or("", |(_, after)| after);
-    }
-    kept.push_str(rest);
-    stripped(kept.as_bytes())
+pub(crate) fn alone(svg: &[u8]) -> Vec<u8> {
+    let text = as_text(svg);
+    let says = text
+        .strip_prefix("<?xml")
+        .filter(|rest| rest.starts_with([' ', '\t', '\n', '\r']));
+    let text = says
+        .and_then(|rest| rest.split_once("?>"))
+        .map_or(&*text, |(_, after)| after);
+    let left = String::from_utf8_lossy(&stripped(text.as_bytes())).into_owned();
+    left.replace("<?xml-stylesheet", "<?no-stylesheet").into()
 }
 
-/// The text of a file: UTF-16 where it begins with its mark, else UTF-8. Without the characters that no XML may have: a browser that takes
-/// the file for another encoding reads something else around them.
+/// The text of a file: UTF-16 where it begins with its mark, UTF-8, else Latin-1. Without the characters that no XML may have: a browser
+/// that takes the file for another encoding reads something else around them.
 pub(crate) fn as_text(data: &[u8]) -> String {
     let wide = |of: fn([u8; 2]) -> u16| {
         let units = data[2..].as_chunks().0.iter().copied().map(of);
         char::decode_utf16(units)
             .map(|one| one.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect::<String>()
+            .collect()
     };
-    let text = match data {
-        [0xFF, 0xFE, ..] => Cow::from(wide(u16::from_le_bytes)),
-        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes).into(),
-        _ => String::from_utf8_lossy(data),
+    let text: String = match data {
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        _ => std::str::from_utf8(data).map_or_else(
+            |_| data.iter().copied().map(char::from).collect(),
+            str::to_owned,
+        ),
     };
     text.strip_prefix('\u{FEFF}')
         .unwrap_or(&text)
-        .replace(|c| u8::try_from(c).is_ok_and(|byte| is_no_xml(&byte)), "")
-}
-
-/// A character that no XML may have.
-pub(crate) fn is_no_xml(byte: &u8) -> bool {
-    *byte < b' ' && !b"\t\n\r".contains(byte)
-}
-
-/// Whether a file of XML may be a page: whatever runs is in a namespace of the W3C's, or a style sheet makes it. Not so for mere data.
-pub(crate) fn may_run(text: &str) -> bool {
-    let has = |word: &str| (0..text.len()).any(|at| starts(text.as_bytes(), at, word));
-    ["w3.org", "&#", "<!entity", "<?xml-stylesheet"]
-        .into_iter()
-        .any(has)
+        .replace(|c| c < ' ' && !"\t\n\r".contains(c), "")
 }
 
 /// Whether `word` (lowercase ASCII) stands at `at`, in any case.
@@ -258,12 +248,13 @@ fn handler_end(svg: &[u8], start: usize, unclosed: &mut [bool; 2]) -> Option<usi
     end.map(|end| end + 1)
 }
 
-/// Where the "javascript:" that starts at `index` ends: in any case, with letters written as character entities, and with the tabs and line
+/// Where the colon of the "javascript:" that starts at `index` is, and where it ends: in any case, with letters written as character entities, and with the tabs and line
 /// breaks an address may hold.
-fn script_address_end(svg: &[u8], index: usize) -> Option<usize> {
-    let mut at = index;
+fn script_address(svg: &[u8], index: usize) -> Option<(usize, usize)> {
+    let (mut at, mut letter_at) = (index, index);
     for (place, letter) in b"javascript:".iter().enumerate() {
         loop {
+            letter_at = at;
             let (value, next) = if *svg.get(at)? == b'&' {
                 entity(svg, at)
             } else {
@@ -279,7 +270,7 @@ fn script_address_end(svg: &[u8], index: usize) -> Option<usize> {
             break;
         }
     }
-    Some(at)
+    Some((letter_at, at))
 }
 
 /// The character that the entity at `index` (an "&") stands for, and where it ends. The "&" itself when it is none.
@@ -337,20 +328,22 @@ mod tests {
             text("<rect onload=\"a()\" x='1'\tonclick = 'b()'/>"),
             "<rect   x='1'\t />"
         );
-        for address in [
-            "javascript:x()",
-            "JavaScript:x()",
-            "&#106;avascript:x()",
-            "&#x6A;avascript&colon;x()",
-            "java&#10;script&#58;x()",
-            "&#0000106;ava\tscript:x()",
-            "&#X6A;ava\rscript:x()",
-            "java&Tab;scr&NewLine;ipt:x()",
+        for (address, left) in [
+            ("javascript:x()", "javascript x()"),
+            ("JavaScript:x()", "JavaScript x()"),
+            ("&#106;avascript:x()", "&#106;avascript x()"),
+            ("&#x6A;avascript&colon;x()", "&#x6A;avascript x()"),
+            ("java&#10;script&#58;x()", "java&#10;script x()"),
+            ("&#0000106;ava\tscript:x()", "&#0000106;ava\tscript x()"),
+            ("&#X6A;ava\rscript:x()", "&#X6A;ava\rscript x()"),
+            (
+                "java&Tab;scr&NewLine;ipt:x()",
+                "java&Tab;scr&NewLine;ipt x()",
+            ),
         ] {
             assert_eq!(
                 text(&format!("<a href=\"{address}\"/>")),
-                "<a href=\"removed:x()\"/>",
-                "{address}"
+                format!("<a href=\"{left}\"/>")
             );
         }
     }
@@ -360,6 +353,10 @@ mod tests {
         assert!(!text("<scr<script></script>ipt>evil()").contains("<script"));
         assert!(!text("javajavascript:script:x").contains("javascript:"));
         assert_eq!(text("<rect onload=\"\"onload=\"a()\"/>"), "<rect   />");
+        for name in ["java&#10;script", "java\tscript", "&#106;avascript"] {
+            let left = text(&format!("<{name}:script>evil()</{name}:script>"));
+            assert!(!left.contains(":script"), "{left}");
+        }
         assert!(!text("<scr onx=\"\"ipt>evil()</scr onx=\"\"ipt>").contains("<script"));
         assert!(!text("<scr<!entity x \"&\">ipt>").contains("<script"));
         assert!(!text("<svg on onx=\"\"load=\"a()\">").contains("onload"));
@@ -423,17 +420,36 @@ mod tests {
 
     #[test]
     fn one_that_is_opened_by_itself_says_nothing_of_itself() {
-        let alone = |svg: &str| String::from_utf8(alone(svg)).unwrap();
+        let alone = |svg: &[u8]| String::from_utf8(alone(svg)).unwrap();
         for (svg, left) in [
-            ("<?xml version='1.0' encoding='x'?>\n<svg/>", " \n<svg/>"),
-            ("<?xml-stylesheet href='#a'?><svg/><?a", " <svg/> "),
-            ("<svg><scr<?a?>ipt/></svg>", "<svg><scr ipt/></svg>"),
-            ("<svg>\u{e9}?></svg>", "<svg>\u{e9}?></svg>"),
+            ("<?xml version='1.0' encoding='x'?>\n<svg/>", "\n<svg/>"),
+            ("\u{FEFF}<?xml?><svg/>", "<?xml?><svg/>"),
+            (
+                "<?xml-stylesheet href='#a'?><svg/>",
+                "<?no-stylesheet href='#a'?><svg/>",
+            ),
+            (
+                "<svg><![CDATA[<?php]]><g/></svg>",
+                "<svg><![CDATA[<?php]]><g/></svg>",
+            ),
+            ("<svg>\u{e9}</svg>", "<svg>\u{e9}</svg>"),
         ] {
-            assert_eq!(alone(svg), left);
+            assert_eq!(alone(svg.as_bytes()), left);
         }
-        let hidden = alone("<!-- <?a --><![CDATA[ ?> --> <script>a()</script> ]]>");
-        assert!(!hidden.contains("a()"), "{hidden}");
+        assert_eq!(alone(b"<svg>\xE9<g/></svg>"), "<svg>\u{e9}<g/></svg>");
+        // A browser that went by what it said of itself read a script.
+        let hidden = b"<?xml version='1.0' encoding='ISO-2022-JP'?><svg><scr\x1B(Bipt>a()</svg>";
+        let left = alone(hidden);
+        assert!(!left.contains("2022") && !left.contains('\x1B'), "{left:?}");
+        let wide = |of: fn(u16) -> [u8; 2], text: &str| -> Vec<u8> {
+            text.encode_utf16().flat_map(of).collect()
+        };
+        let script = "<svg><script>a()</script><g/>\u{e9}</svg>";
+        for of in [u16::to_le_bytes, u16::to_be_bytes] {
+            let marked = wide(of, &format!("\u{FEFF}{script}"));
+            assert_eq!(alone(&marked), "<svg> <g/>\u{e9}</svg>");
+            assert!(!alone(&wide(of, "<svg><script>a()</script></svg>")).contains("a()"));
+        }
     }
 
     #[test]

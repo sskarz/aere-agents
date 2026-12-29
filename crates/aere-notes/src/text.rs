@@ -182,7 +182,7 @@ pub fn is_start_line(description: &str, body: &str) -> bool {
 }
 
 /// The same for a whole `note`, which goes by its name while it has no text.
-pub(crate) fn came_from(description: &str, note: &str) -> bool {
+pub fn came_from(description: &str, note: &str) -> bool {
     let text = body(note);
     if !text.trim().is_empty() {
         return is_start_line(description, &text);

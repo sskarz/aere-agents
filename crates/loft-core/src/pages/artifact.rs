@@ -942,10 +942,18 @@ impl Browser {
         let size = &size["cssContentSize"];
         let side = |name: &str| size[name].as_f64().unwrap_or_default();
         let reply = if what == Drawing::Small {
-            // One that doesn't fit into so little is shown smaller, not cut off.
             let wide = side("width").clamp(width.into(), DRAWN_AT.0.into());
             let high = wide * f64::from(height) / f64::from(width);
-            let small = picture(wide, high, SMALL_WIDTH / wide);
+            let mut small = picture(wide, high, SMALL_WIDTH / wide);
+            if wide > width.into() {
+                // One that doesn't fit into so little gets the room it needs.
+                let mut info = lock(&page.state).info.clone();
+                (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
+                info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
+                sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+                tokio::time::sleep(SETTLES).await;
+                small = json!({ "format": "png" });
+            }
             sent("Page.captureScreenshot", small).await?
         } else {
             let wide = side("width").max(width.into());
@@ -1835,6 +1843,8 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
             ("hidden.svg", hidden.as_bytes()),
             ("wide.svg", &wide),
             ("page.xhtml", page.as_bytes()),
+            ("page.svgz", page.as_bytes()),
+            ("page.ehtml", asks.as_bytes()),
             ("page.xml", page.as_bytes()),
         ] {
             std::fs::write(was.join(name), data).unwrap();
@@ -1851,7 +1861,8 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         aere_artifacts::write_folder(&saved, &is, Uuid::new_v4()).unwrap();
         for name in saved.files().keys() {
             // (Each runs something by itself, or this would say nothing.)
-            assert_eq!(has_run(was.join(name)).await, "yes", "{name}");
+            let had = name.strip_suffix(".txt").unwrap_or(name);
+            assert_eq!(has_run(was.join(had)).await, "yes", "{had}");
             assert_eq!(has_run(is.join(name)).await, "no", "{name}");
         }
         bench.pages.shutdown().await;
@@ -1888,13 +1899,15 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         // One that needs more room is there with its right end.
         let page = bench.made(
             Kind::Page,
-            "<body style=\"margin:0\"><div style=\"width:1000px;height:99px;border-right:99px solid #000\">",
+            "<body style=\"margin:0\"><p style=\"margin:0;height:50vh;background:red\"></p>\
+             <div style=\"width:1000px;height:50vh;border-right:99px solid #000\">",
         );
         let small = bench.draw(&page, Drawing::Small).await;
         assert_eq!(size(&small), (480, 300));
         let picture = image::load_from_memory(&small).unwrap().to_rgb8();
-        assert_eq!(picture.get_pixel(470, 9).0, [0; 3]);
-        assert_eq!(picture.get_pixel(400, 9).0, [255; 3]);
+        assert_eq!(picture.get_pixel(470, 140).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(470, 290).0, [0; 3]);
+        assert_eq!(picture.get_pixel(400, 290).0, [255; 3]);
         let all = size(&bench.draw(&doc, Drawing::Png).await);
         assert!(all.0 == 2_400 && all.1 > 4_000, "{all:?}");
         let pdf = bench.draw(&doc, Drawing::Pdf).await;

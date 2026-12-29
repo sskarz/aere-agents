@@ -17,8 +17,8 @@ use crate::{
     meta::{Author, Meta, whole_seconds},
     refusal::Refusal,
     text::{
-        Front, INDEX_HEADING, body, came_from, compose, index_line, is_entry, is_line_of,
-        line_count, lines_with, one_line, plain, says_rule,
+        Front, INDEX_HEADING, body, compose, index_line, is_entry, is_line_of, line_count,
+        lines_with, one_line, plain, says_rule,
     },
 };
 
@@ -209,22 +209,6 @@ impl Notes {
     pub fn versions(&self, file: &str) -> Result<Vec<Version>, Refusal> {
         let _lock = self.lock()?;
         self.folder.versions(file)
-    }
-
-    /// Whether the person's form sends a description of `file` that came from its text by itself, as it was when they `seen` it or in a
-    /// version that is still kept: they may have written on while it was saved, or somebody else changed the text. Then it follows the text.
-    pub fn is_from_text(&self, file: &str, seen: &str, line: &str) -> Result<bool, Refusal> {
-        if came_from(line, seen) {
-            return Ok(true);
-        }
-        let _lock = self.lock()?;
-        for version in self.folder.versions(file)? {
-            let was = self.folder.read_version(file, &version.id)?;
-            if was.is_some_and(|was| came_from(line, &was)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Notes that were deleted, each with the last thing it said, the last deleted first. At most `most`.

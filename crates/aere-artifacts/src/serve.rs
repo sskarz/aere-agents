@@ -13,7 +13,7 @@ use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
 use crate::render::{encoded, view_html};
 use crate::store::Artifacts;
-use crate::svg::{alone, as_text, is_no_xml, may_run, starts, stripped};
+use crate::svg::{alone, as_text, starts, stripped};
 use crate::words::is_unseen;
 
 const SCHEME: &str = "aere-artifact";
@@ -288,37 +288,30 @@ fn at_doctype(html: &[u8]) -> (&[u8], &[u8]) {
     html.split_at(doctype_end(html))
 }
 
-/// A file for a browser that opens it without Aere, from a disk: in a page stands the policy, and in a drawing or another page of XML is
-/// nothing that runs. Any other file stays as it is.
+/// A file for a browser that opens it without Aere, from a disk: in a page stands the policy, and in a drawing is nothing that runs. Another
+/// file stays as it is. `None`: a browser may take it for a page too, and Aere wouldn't, so it is to be saved as text.
 ///
 /// Weaker than in a view: nobody keeps the page from going elsewhere, nor a drawing from loading a picture.
-pub(crate) fn for_browsers(name: &str, data: Vec<u8>) -> Vec<u8> {
+pub(crate) fn for_browsers<'a>(name: &str, data: &'a [u8]) -> Option<Cow<'a, [u8]>> {
     match extension(name).as_str() {
-        "html" | "htm" | "shtml" | "shtm" => {
+        "html" | "htm" | "shtml" | "shtm" | "ehtml" => {
             // (A mark of UTF-16 would overrule what the page says of itself.)
-            let data = if is_wide(&data) {
-                as_text(&data).into_bytes()
+            let data = if is_wide(data) {
+                as_text(data).into_bytes().into()
             } else {
-                data
+                Cow::from(data)
             };
             // No header says that it is UTF-8, and what a page says of it has to be near its start.
             let charset = b"<meta charset=\"utf-8\">";
             // (`file:`, should a browser not take the files beside the page for its own.)
             let meta = policy_meta(&policy_of("'self' file:", ""));
             let (before, after) = at_doctype(&data);
-            [before, charset, meta.as_bytes(), after].concat()
+            Some([before, charset, meta.as_bytes(), after].concat().into())
         }
-        "svg" => alone(&as_text(&data)),
-        "xhtml" | "xht" | "xhtm" | "xml" | "xsl" | "xslt" | "rdf" | "rss" | "atom" | "mml" => {
-            // (Mere data stays as it is.)
-            let text = as_text(&data);
-            if data.iter().any(is_no_xml) || may_run(&text) {
-                alone(&text)
-            } else {
-                data
-            }
-        }
-        _ => data,
+        "svg" => Some(alone(data).into()),
+        // XML of every kind, by whatever name a system knows it.
+        _ if mime(name) == OTHER && as_text(data).trim_start().starts_with('<') => None,
+        _ => Some(data.into()),
     }
 }
 
@@ -410,6 +403,9 @@ fn file_in(path: &str) -> Option<String> {
     (is_own || is_safe_name(&name)).then(|| name.into_owned())
 }
 
+/// Nothing that a view shows or runs.
+const OTHER: &str = "application/octet-stream";
+
 fn mime(file: &str) -> &'static str {
     match extension(file).as_str() {
         "html" | "htm" => "text/html",
@@ -429,7 +425,7 @@ fn mime(file: &str) -> &'static str {
         "webm" => "video/webm",
         "mp3" => "audio/mpeg",
         "md" | "mmd" | "txt" => "text/plain",
-        _ => "application/octet-stream",
+        _ => OTHER,
     }
 }
 
@@ -720,14 +716,12 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_file_has_its_limits_with_it() {
-        let saved =
-            |name: &str, data: &[u8]| String::from_utf8(for_browsers(name, data.to_vec())).unwrap();
-        let wide =
-            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    fn a_saved_page_has_its_policy_in_it() {
         let page = "\u{FEFF}<!doctype html><html><script>a()</script><p>caf\u{e9}";
-        for (name, page) in [("a/B.HTM", page.into()), ("a.shtml", wide(page))] {
-            let page = saved(name, &page);
+        let wide: Vec<u8> = page.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (name, page) in [("a/B.HTM", page.as_bytes()), ("a.ehtml", &wide)] {
+            let page = for_browsers(name, page).unwrap().into_owned();
+            let page = String::from_utf8(page).unwrap();
             let held =
                 page.strip_prefix("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=");
             let held = held.unwrap_or_else(|| panic!("{page}"));
@@ -735,39 +729,37 @@ mod tests {
             assert!(policy.contains("connect-src 'none'") && !policy.contains("aere-artifact"));
             assert_eq!(rest, "<html><script>a()</script><p>caf\u{e9}");
         }
-        assert_eq!(saved("a.js", b"<script>"), "<script>");
-        assert_eq!(saved("a.svg", b""), "");
+    }
 
-        let drawing = "<?xml version='1.0' encoding='ISO-8859-1'?><svg onload=\"a()\"><path d=\"M0 0\"/>\u{e9}</svg>";
-        let kept = " <svg  ><path d=\"M0 0\"/>\u{e9}</svg>";
-        assert_eq!(saved("a.svg", drawing.as_bytes()), kept);
-        assert_eq!(saved("a.svg", &wide(&format!("\u{FEFF}{drawing}"))), kept);
-        // (Of Latin-1 only the letters are lost.)
-        assert_eq!(
-            saved("a.svg", b"<svg>\xE9<g/></svg>"),
-            "<svg>\u{FFFD}<g/></svg>"
-        );
-        // A browser that goes by what these say of themselves reads a script.
-        for hidden in [
-            "<scr\x1B(Bipt>a()</script>",
-            "<s\0c\0r\0i\0p\0t\0>a()</script>",
-        ] {
-            let page = format!("<?xml version='1.0' encoding='ISO-2022-JP'?><svg>{hidden}</svg>");
-            for name in ["a.svg", "a.xhtml", "a.xml"] {
-                let saved = saved(name, page.as_bytes());
-                assert!(!saved.contains(['\x1B', '\0']), "{saved:?}");
-                assert!(
-                    !saved.contains("2022") && !saved.contains("<script"),
-                    "{saved:?}"
-                );
+    #[test]
+    fn what_a_browser_may_take_for_a_page_is_saved_as_text() {
+        let stays = |name: &str, data: &[u8]| {
+            let kept = for_browsers(name, data);
+            assert!(kept.as_deref().is_none_or(|kept| kept == data), "{name}");
+            kept.is_some()
+        };
+        for name in ["a.xhtml", "a.XML", "a.xsd", "a.svgz", "a"] {
+            for data in [
+                &b"<a/>"[..],
+                b"\n <a/>",
+                b"\xEF\xBB\xBF<a/>",
+                b"\xFF\xFE<\0a\0",
+                b"\0<\0a",
+            ] {
+                assert!(!stays(name, data), "{name}: {data:?}");
             }
         }
-        let page = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><script>a()</script></html>";
-        assert!(!saved("a.XHT", page.as_bytes()).contains("a()"));
-        let facts = "<?xml version=\"1.0\"?><list one=\"1\"><object>a</object></list>";
-        assert_eq!(saved("a.xml", facts.as_bytes()), facts);
-        let latin = b"<?xml version='1.0' encoding='ISO-8859-1'?><a>\xE9</a>";
-        assert_eq!(for_browsers("a.xml", latin.to_vec()), latin);
+        for (name, data) in [
+            ("a.js", &b"<script>"[..]),
+            ("a.txt", b"<script>"),
+            ("a.json", b"{}"),
+            ("a.csv", b"a,b"),
+            ("a.pdf", b"%PDF-1.7 http://www.w3.org/1999/xhtml <script>"),
+            ("a.svgz", b"\x1F\x8B"),
+            ("a.bin", b""),
+        ] {
+            assert!(stays(name, data), "{name}");
+        }
     }
 
     #[test]
