@@ -1036,7 +1036,7 @@ fn render_news(
     else {
         return div().into_any_element();
     };
-    if *from == MessageFrom::Updates {
+    if matches!(from, MessageFrom::Updates { .. }) {
         return crate::project::cards::caught_up(thread, state, item, text, p);
     }
     let store_now = store.read(cx);
@@ -1205,7 +1205,7 @@ fn written_by(from: &MessageFrom) -> SharedString {
             format!("Passed on by the coordinator, which adds: {note}").into()
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
-        MessageFrom::Updates => "News from the threads".into(),
+        MessageFrom::Updates { .. } => "News from the threads".into(),
         MessageFrom::Answer | MessageFrom::Allowed => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),

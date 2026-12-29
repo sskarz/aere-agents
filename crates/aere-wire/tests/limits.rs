@@ -472,7 +472,7 @@ fn a_change_after_the_last_number_is_refused_not_a_crash() {
 #[test]
 fn growth_is_only_growth_when_nothing_else_changed() {
     let before = chat(answers(1, "a"));
-    let sets: [fn(&mut Entry); 11] = [
+    let sets: [fn(&mut Entry); 12] = [
         |entry| entry.id = 7,
         |entry| entry.kind = "user".into(),
         |entry| entry.from = Some("x".into()),
@@ -482,6 +482,7 @@ fn growth_is_only_growth_when_nothing_else_changed() {
         |entry| entry.is_streaming = Some(true),
         |entry| entry.is_problem = Some(true),
         |entry| entry.is_on_card = Some(true),
+        |entry| entry.folds_answer = Some(true),
         |entry| entry.activity = Some(Activity::default()),
         |entry| entry.card = Some("{}".into()),
     ];

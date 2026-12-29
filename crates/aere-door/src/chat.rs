@@ -330,10 +330,11 @@ impl LiveChat {
             }
         }
         let new = lines.len().saturating_sub(MAX_ENTRIES);
+        let agent = agent_name(self.thread.harness.as_str());
         self.lines.extend(lines[new..].iter().map(|line| {
-            let entry = match steps::is_step(line[0]) {
-                true => steps::activity(place(line[0]), line),
-                false => entry(line[0]),
+            let entry = match line[0] {
+                step if steps::is_step(step) => steps::activity(place(step), line),
+                item => steps::answered(place(item), item, &agent).unwrap_or_else(|| entry(item)),
             }
             .fitted();
             Line {
@@ -378,6 +379,8 @@ fn entry(item: &Item) -> Entry {
         } => {
             let mut entry = new("user", text);
             entry.from = from.as_ref().map(written_by);
+            entry.folds_answer =
+                matches!(from, Some(MessageFrom::Updates { folds_answer: true })).then_some(true);
             if !attachments.is_empty() {
                 let names = attachments.iter().map(|file| one_line(&file.name, 200));
                 entry.files = Some(names.collect());
@@ -463,7 +466,7 @@ fn written_by(from: &MessageFrom) -> String {
             one_line(note, 400)
         ),
         MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
-        MessageFrom::Updates => Entry::THREAD_UPDATES.into(),
+        MessageFrom::Updates { .. } => Entry::THREAD_UPDATES.into(),
         MessageFrom::Answer | MessageFrom::Allowed => Entry::CARD_ANSWERS.into(),
         MessageFrom::Coordinator => "the coordinator".into(),
         MessageFrom::Thread { number } => format!("thread t{number}"),

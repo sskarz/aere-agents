@@ -12,7 +12,7 @@ use crate::projects::{sender, wire};
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::worktrees::blocking;
 use crate::{AgentPass, Core, CoreResult, harness_config, internal, lock};
-use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
+use aere_inbox::{NotForwarded, Outlook, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
 use aere_tools::answer::artifacts as artifact_words;
 use aere_tools::answer::threads::{self as words, OtherProject, Problem};
@@ -334,7 +334,7 @@ impl Core {
             }
             Call::ReopenThread(thread) => self.reopen_for_agent(&caller, thread).await,
             Call::AskCoordinator { question } => self.ask_coordinator(&caller, question).await,
-            Call::Report { text, done } => self.report(&caller, &text, done).await,
+            Call::Report { text, done, stuck } => self.report(&caller, &text, done, stuck).await,
             Call::Memory(command) => {
                 self.memory_for_agent(&caller.me, &caller.project, command)
                     .await
@@ -990,7 +990,15 @@ impl Core {
         Ok(words::reopened(id))
     }
 
-    async fn report(self: &Arc<Self>, caller: &Caller, text: &str, done: bool) -> Done {
+    async fn report(
+        self: &Arc<Self>,
+        caller: &Caller,
+        text: &str,
+        done: bool,
+        stuck: bool,
+    ) -> Done {
+        // One that can't go on isn't done.
+        let done = done && !stuck;
         let left = match done {
             true => uncommitted_in(&caller.me).await,
             false => Vec::new(),
@@ -998,7 +1006,12 @@ impl Core {
         // Said once: it may have its reasons.
         let is_held = !left.is_empty() && self.first_told_uncommitted(&caller.me.id);
         let is_done = done && !is_held;
-        match self.take_report(&caller.me.id, &plain(text), is_done) {
+        let outlook = match (stuck, is_done) {
+            (true, _) => Outlook::Stuck,
+            (false, true) => Outlook::Done,
+            (false, false) => Outlook::GoesOn,
+        };
+        match self.take_report(&caller.me.id, &plain(text), outlook) {
             Reported::Taken | Reported::Repeat if is_held => {
                 Ok(words::reported_not_done(&left, nonce()))
             }

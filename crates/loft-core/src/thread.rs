@@ -192,6 +192,12 @@ pub(crate) enum ThreadCmd {
         step: Option<StepDone>,
         reply: Reply,
     },
+    /// What the coordinator wrote last to news of its threads, and that was
+    /// folded, stands in the chat.
+    Unfold {
+        step: StepDone,
+        reply: Reply,
+    },
     /// The agent made or changed an artifact: its card, one for a turn.
     ArtifactCard {
         card: aere_wire::ArtifactCard,
@@ -1163,6 +1169,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::Unfold { step, reply } => {
+                let _ = reply.send(self.unfold(step));
             }
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
@@ -2153,6 +2162,34 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    fn unfold(&mut self, step: StepDone) -> CoreResult<Response> {
+        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
+        let newest = loft_protocol::newest_folded(&items).cloned();
+        let mut events = Vec::new();
+        if let Some(item) = newest.and_then(|id| items.into_iter().find(|item| item.id == id))
+            && let ItemBody::UserMessage {
+                text, attachments, ..
+            } = item.body
+        {
+            let from = Some(MessageFrom::Updates {
+                folds_answer: false,
+            });
+            events.push(Event::ItemUpserted {
+                item: Item {
+                    body: ItemBody::UserMessage {
+                        text,
+                        attachments,
+                        from,
+                    },
+                    updated_at_ms: now_ms(),
+                    ..item
+                },
+            });
+        }
+        self.core.commit_step(events, Some(step))?;
+        Ok(Response::Ok)
+    }
+
     /// Several changes of one artifact in a turn are one card, where the first
     /// was.
     fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
@@ -2448,9 +2485,13 @@ impl ThreadActor {
     /// agent's: if the thread may do more by now, the person says so.
     fn send_go_on(&mut self, attachments: Vec<AttachmentRef>) -> CoreResult<()> {
         let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
+        // What it goes on with was folded, or not.
+        let folds_answer = self.thread.is_coordinator()
+            && loft_protocol::Folding::after(&self.core.with_store(|s| s.items(&self.thread.id))?);
+        let is_in_project = self.thread.role.is_some();
         let message = Outgoing {
             // In a project the person's word allows more than going on.
-            from: self.thread.role.is_some().then_some(MessageFrom::Updates),
+            from: is_in_project.then_some(MessageFrom::Updates { folds_answer }),
             most: turns.into_iter().next_back().and_then(|turn| turn.most),
             ..Outgoing::typed(CARRY_ON.to_owned(), attachments)
         };

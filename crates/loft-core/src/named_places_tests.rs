@@ -626,7 +626,9 @@ async fn an_archived_project_is_told_nothing_until_it_is_back() {
     let news = async || {
         let message = crate::Outgoing {
             text: "a thread is done".into(),
-            from: Some(loft_protocol::MessageFrom::Updates),
+            from: Some(loft_protocol::MessageFrom::Updates {
+                folds_answer: false,
+            }),
             ..Default::default()
         };
         let told = home

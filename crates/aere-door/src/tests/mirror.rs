@@ -372,7 +372,12 @@ fn who_wrote_a_message_is_said_as_there() {
         ),
         ("the coordinator of Site", other("Site")),
         ("thread pool fix", other("thread pool fix")),
-        (Entry::THREAD_UPDATES, MessageFrom::Updates),
+        (
+            Entry::THREAD_UPDATES,
+            MessageFrom::Updates {
+                folds_answer: false,
+            },
+        ),
         (Entry::CARD_ANSWERS, MessageFrom::Answer),
         (
             "the coordinator, forwarding your message",
@@ -389,6 +394,26 @@ fn who_wrote_a_message_is_said_as_there() {
     ] {
         assert_eq!(from(there), here, "{there}");
     }
+}
+
+#[test]
+fn news_whose_answer_is_folded_there_is_folded_here() {
+    let folds = |mark: Option<bool>| {
+        let mut entry = Entry::new(1, "user", "t1 is done.");
+        entry.from = Some(Entry::THREAD_UPDATES.into());
+        entry.folds_answer = mark;
+        match &bodies(&chat(vec![entry]))[..] {
+            [
+                ItemBody::UserMessage {
+                    from: Some(MessageFrom::Updates { folds_answer }),
+                    ..
+                },
+            ] => *folds_answer,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(folds(Some(true)));
+    assert!(!folds(None));
 }
 
 /// From a newer Aere, or no Aere at all.

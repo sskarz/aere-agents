@@ -134,7 +134,8 @@ pub(crate) struct Thread {
     #[serde(skip)]
     pub reported_at: VecDeque<Duration>,
     #[serde(skip)]
-    pub last_report: Option<(Duration, String)>,
+    /// And whether it was stuck then.
+    pub last_report: Option<(Duration, String, bool)>,
 }
 
 impl Thread {

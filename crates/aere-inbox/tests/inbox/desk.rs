@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use aere_inbox::{
-    About, Chance, Chat, Do, Event, Inbox, Origin, Press, Reply, Reported, Settled, Shown, TurnEnd,
-    Typed, Wants,
+    About, Chance, Chat, Do, Event, Inbox, Origin, Outlook, Press, Reply, Reported, Settled, Shown,
+    TurnEnd, Typed, Wants,
 };
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, Question};
 use uuid::Uuid;
@@ -76,6 +76,9 @@ pub struct Desk {
     pub shown: Vec<Shown>,
     /// What the coordinator's agent was told.
     pub told: Vec<String>,
+    /// For each of those: what the coordinator answers is folded. Then: what it wrote after it.
+    pub folds: Vec<bool>,
+    pub wrote: Vec<Vec<String>>,
     /// The lines of Aere's own in that chat, each once.
     pub said: BTreeMap<Id, String>,
     pub answers: Vec<(Chat, String, Reply)>,
@@ -95,6 +98,8 @@ impl Desk {
             now: Duration::from_secs(1_000),
             shown: Vec::new(),
             told: Vec::new(),
+            folds: Vec::new(),
+            wrote: Vec::new(),
             said: BTreeMap::new(),
             answers: Vec::new(),
             resolved: Vec::new(),
@@ -144,7 +149,16 @@ impl Desk {
                     Some(shown) => *shown = card,
                     None => self.shown.push(card),
                 },
-                Do::Tell(text) => self.told.push(text),
+                Do::Tell { text, folds } => {
+                    self.told.push(text);
+                    self.folds.push(folds);
+                    self.wrote.push(Vec::new());
+                }
+                Do::Unfold => {
+                    let mut notes = self.folds.iter_mut().zip(&self.wrote).rev();
+                    let note = notes.find(|(folds, wrote)| **folds && !wrote.is_empty());
+                    *note.expect("something is folded").0 = false;
+                }
                 Do::Say { id, text } => {
                     self.said.insert(id, text);
                 }
@@ -252,9 +266,35 @@ impl Desk {
     }
 
     pub fn report_done(&mut self, number: u32, text: &str, is_done: bool) -> Reported {
-        let reported = self.inbox.report(self.now, id(number), text, is_done, 0);
+        self.report_as(
+            number,
+            text,
+            if is_done {
+                Outlook::Done
+            } else {
+                Outlook::GoesOn
+            },
+        )
+    }
+
+    pub fn report_as(&mut self, number: u32, text: &str, outlook: Outlook) -> Reported {
+        let reported = self.inbox.report(self.now, id(number), text, outlook, 0);
         self.work();
         reported
+    }
+
+    /// The coordinator writes `words` to the note it got (none: nothing), and its turn is over.
+    pub fn answers(&mut self, words: &str) {
+        self.writes(words);
+        self.hear(Event::CoordinatorFree);
+    }
+
+    pub fn writes(&mut self, words: &str) {
+        if !words.is_empty() {
+            let notes = self.wrote.last_mut().expect("it was told something");
+            notes.push(words.into());
+            self.hear(Event::CoordinatorSaid(words.into()));
+        }
     }
 
     pub fn ask(&mut self, chat: Chat, request: &str, question: Question) {

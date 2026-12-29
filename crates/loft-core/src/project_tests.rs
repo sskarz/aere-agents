@@ -723,7 +723,16 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
         let messages = of_turn(at).filter_map(|item| match &item.body {
             // The daemon's own word that it ended says nothing new.
             ItemBody::UserMessage { text, .. } if text == crate::projects::CUT_OFF => None,
-            ItemBody::UserMessage { text, from, .. } => Some((text.clone(), from.clone())),
+            ItemBody::UserMessage { text, from, .. } => {
+                // (Its mark may go later: it is the same message.)
+                let from = match from {
+                    Some(MessageFrom::Updates { .. }) => Some(MessageFrom::Updates {
+                        folds_answer: false,
+                    }),
+                    from => from.clone(),
+                };
+                Some((text.clone(), from))
+            }
             _ => None,
         });
         messages.collect()
@@ -748,7 +757,7 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
 /// All that the coordinator's agent was told of its threads.
 fn updates(core: &Core, lead: &ThreadId) -> String {
     let updates = delivered(core, lead).into_iter();
-    let updates = updates.filter(|(_, from)| *from == Some(MessageFrom::Updates));
+    let updates = updates.filter(|(_, from)| matches!(from, Some(MessageFrom::Updates { .. })));
     updates.map(|(text, _)| text).collect()
 }
 

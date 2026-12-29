@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use aere_inbox::{Chat, Event, Inbox, Press, Reply, Reported, TurnEnd, Typed, Unreadable, Wants};
+use aere_inbox::{
+    Chat, Event, Inbox, Outlook, Press, Reply, Reported, TurnEnd, Typed, Unreadable, Wants,
+};
 use aere_wire::Question;
 
 use crate::desk::{Desk, chance, id, lines, named};
@@ -111,7 +113,8 @@ fn only_a_question_nobody_waits_for_stays_open() {
 #[test]
 fn a_step_that_was_done_is_not_done_again() {
     let mut desk = Desk::with_threads(1);
-    desk.inbox.report(desk.now, id(1), "one", false, 0);
+    desk.inbox
+        .report(desk.now, id(1), "one", Outlook::GoesOn, 0);
     desk.now += Duration::from_secs(20);
     desk.inbox.hear(desk.now, Event::Time);
     desk.saved = desk.inbox.to_save().expect("it changed");
@@ -179,7 +182,7 @@ fn what_people_and_agents_say_is_in_no_log() {
     desk.ask(thread, "q", Question::new("hunter2?", vec![]));
     let now = desk.now;
     desk.inbox.typed(now, thread, None, "hunter2");
-    desk.inbox.report(now, id(1), "hunter2", false, 0);
+    desk.inbox.report(now, id(1), "hunter2", Outlook::GoesOn, 0);
     desk.inbox.hear(now + Duration::from_secs(20), Event::Time);
     desk.inbox.to_save();
     let mut count = 0;
@@ -279,6 +282,7 @@ fn hidden_muted_and_called_survive() {
 
     let mut desk = Desk::with_threads(1);
     desk.hear(Event::Left);
+    desk.hear(Event::CoordinatorRests { is_stopped: false });
     desk.ask_person(Chat::Thread(id(1)), "q");
     desk.end(1, TurnEnd::Finished);
     assert_eq!(desk.notices.len(), 2);
@@ -380,7 +384,7 @@ fn a_command_that_began_or_ended_is_written_down() {
     assert!(desk.inbox.to_save().is_some());
     desk.report(1, "Done");
     assert_eq!(
-        desk.inbox.report(desk.now, id(1), "Done", true, 0),
+        desk.inbox.report(desk.now, id(1), "Done", Outlook::Done, 0),
         Reported::Repeat
     );
     assert!(desk.inbox.to_save().is_some(), "that it is done now");

@@ -526,7 +526,7 @@ fn a_deleted_threads_notes_are_gone_and_wait_while_it_can_come_back() {
     desk.hear(Event::CoordinatorFree);
     desk.report(1, "three");
     desk.hear(Event::Deleted { thread: id(1) });
-    desk.after(600);
+    desk.after(300);
     assert_eq!(desk.told.len(), 2);
     assert_eq!(desk.report(1, "four"), Reported::NoThread);
 }
@@ -651,7 +651,7 @@ fn what_was_left_out_is_said_also_when_nothing_else_is_left() {
     );
     assert_eq!(lines(desk.last_told()).len(), 1);
     desk.hear(Event::CoordinatorFree);
-    desk.after(600);
+    desk.after(300);
     assert_eq!(desk.told.len(), 1, "once");
 }
 
@@ -903,7 +903,7 @@ fn a_refused_message_says_nothing_about_what_is_gone() {
     }
     desk.inbox.to_save();
     let step = desk.inbox.next().cloned().expect("the message");
-    assert!(matches!(step.what, Do::Tell(_)));
+    assert!(matches!(step.what, Do::Tell { .. }));
     desk.inbox.refused(desk.now, step.number);
     desk.hear(Event::CoordinatorFree);
     desk.after(600);

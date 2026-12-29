@@ -8,10 +8,15 @@
 //! - **The coordinator's agent gets notes**, one line for each event and never a transcript, with the threads' words marked as data.
 //!   Those that come close together go as one message, only while the coordinator is free, after the other threads at work, and only so
 //!   often without a word from the person: [`MAX_WITHOUT_PERSON`] times, or twice for each thread there is something to say about.
+//! - **The person hears once, when the work is done.** While other threads work, what the coordinator writes to a note is folded into the
+//!   note's line, and the note says how things stand, as facts. What they still have to hear then ([`TELLS_AFTER`] at most, while they
+//!   are here) is told with the last note, or by unfolding what the coordinator wrote last. A thread that failed or is stuck is told at
+//!   once.
 //! - **There is no limit on threads.** What they bring about grows with how many there are, and has an end all the same.
 //! - **A thread with a command in the background isn't done** until the command is, and what the agent does about it.
 //! - **A question is answered once**, by a press on its card or by typing ([`Inbox::typed`]).
-//! - **A person who is away** gets a notification for each question and one for all the rest, and one line when they come back.
+//! - **A person who is away** gets a notification for each question and each problem, one with what the coordinator says when all is
+//!   done, and one line when they come back.
 //!
 //! # Using it
 //!
@@ -69,9 +74,9 @@ pub use away::{AwayLine, AwayPart, Piece, Standing, time_away};
 pub use forward::NotForwarded;
 pub use inbox::{
     Before, Chance, Do, Event, GATHERS, Inbox, MAX_CARDS, MAX_REPORTS, MAX_WAIT_FOR_ITS_OWN,
-    MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, QUIET, REPORT_CHARACTERS,
-    REPORTS_PER_MINUTE, Report, Reported, SAME_ROUND, Shown, Step, THEY_WAIT, TurnEnd, Typed,
-    Unreadable,
+    MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, Outlook, QUIET, REPORT_CHARACTERS,
+    REPORTS_PER_MINUTE, Report, Reported, SAME_ROUND, Shown, Step, TELLS_AFTER, THEY_WAIT, TurnEnd,
+    Typed, Unreadable,
 };
 pub use note::{MAX_NOTES, MAX_REPORT_NOTES, NOTE_CHARACTERS, Origin};
 pub use phrase::{Phrase, PhraseInput};

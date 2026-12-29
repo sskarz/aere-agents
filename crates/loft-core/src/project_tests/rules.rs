@@ -12,6 +12,7 @@ use loft_protocol::{
 };
 
 mod deleted;
+mod once;
 
 /// Does what the line `do: …` of a message says.
 fn obey(me: &Working, message: String) -> Doing<'_> {
@@ -1582,7 +1583,9 @@ async fn a_setup_that_did_not_begin_isnt_left_out() {
 }
 
 fn aere_reports(lead: &Lead, thread: &ThreadId, text: &str) -> bool {
-    let reported = lead.core().take_report(thread, text, false);
+    let reported = lead
+        .core()
+        .take_report(thread, text, aere_inbox::Outlook::GoesOn);
     reported == aere_inbox::Reported::Taken
 }
 
@@ -2258,7 +2261,12 @@ async fn going_on_after_a_limit_isnt_the_person() {
     lead.daemon.life.ends_after(usize::MAX);
     assert!(!is_planned);
     until("it went on", || lead.told(&lead.chat).len() == 2).await;
-    assert_eq!(lead.told(&lead.chat)[1].1, Some(MessageFrom::Updates));
+    assert_eq!(
+        lead.told(&lead.chat)[1].1,
+        Some(MessageFrom::Updates {
+            folds_answer: false
+        })
+    );
 }
 
 /// What an agent wrote and still waits doesn't keep the person from putting a

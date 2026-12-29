@@ -55,6 +55,30 @@ pub fn single_line(text: &str, limit: usize) -> String {
     cut(line, limit)
 }
 
+/// Without the marks around `code` and **bold** words. Nothing else goes: a link keeps its address.
+pub(crate) fn without_marks(text: &str) -> String {
+    let is_bold = |inside: &str| !inside.contains('*') && inside.trim() == inside;
+    without_pairs(&without_pairs(text, "`", |_| true), "**", is_bold)
+}
+
+fn without_pairs(text: &str, mark: &str, is_pair: impl Fn(&str) -> bool) -> String {
+    let (mut rest, mut kept) = (text, String::new());
+    while let Some((before, from)) = rest.split_once(mark) {
+        kept.push_str(before);
+        rest = match from.split_once(mark) {
+            Some((inside, after)) if !inside.is_empty() && is_pair(inside) => {
+                kept.push_str(inside);
+                after
+            }
+            _ => {
+                kept.push_str(mark);
+                from
+            }
+        };
+    }
+    kept + rest
+}
+
 /// `text` with its lines, for a card: at most `limit` characters, without the unseen ones.
 pub(crate) fn readable(text: &str, limit: usize) -> String {
     let most = most_bytes(limit);
@@ -105,4 +129,32 @@ pub fn fenced(text: &str, random: [u8; 16]) -> String {
         let _ = write!(nonce, "{byte:02x}");
     }
     format!("<untrusted nonce=\"{nonce}\">\n{text}\n</untrusted nonce=\"{nonce}\">")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_shows_no_marks() {
+        for (written, shown) in [
+            (
+                "**t1** is done: `cargo test` passes",
+                "t1 is done: cargo test passes",
+            ),
+            ("**`a.rs`** is new", "a.rs is new"),
+            // No marks: they mean what they are.
+            ("2 * 3 * 4", "2 * 3 * 4"),
+            ("2 ** 3 ** 4", "2 ** 3 ** 4"),
+            ("one ` alone, and **", "one ` alone, and **"),
+            ("``", "``"),
+            ("é*è`ü`", "é*èü"),
+            (
+                "[a](https://example.com/b_c)",
+                "[a](https://example.com/b_c)",
+            ),
+        ] {
+            assert_eq!(without_marks(written), shown);
+        }
+    }
 }

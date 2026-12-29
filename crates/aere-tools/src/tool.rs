@@ -447,8 +447,8 @@ fn report() -> Tool {
     tool(
         Name::Report,
         Does::Change,
-        "Report to the person and the coordinator: a report card shows in the coordinator's chat. Use it when you \
-         finished, are blocked or need a decision. Keep it short.",
+        "Report to the person and the coordinator (a card in its chat) when you finished, are blocked or need a \
+         decision.",
         Schema::object(
             [
                 (
@@ -457,6 +457,10 @@ fn report() -> Tool {
                         "Nothing is left for you (not while a PR awaits review): resolved at turn end; a message \
                          reopens it.",
                     ),
+                ),
+                (
+                    "stuck",
+                    Schema::flag().about("You can't go on without help."),
                 ),
                 ("text", Schema::text().about("One or two sentences.")),
             ],

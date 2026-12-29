@@ -10,9 +10,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ask::Ask;
 use crate::forward::Forwards;
-use crate::note::{self, MAX_NOTES, MAX_REPORT_NOTES, Made, Note};
+use crate::note::{self, MAX_NOTES, MAX_REPORT_NOTES, Made, Note, Things};
 use crate::talk::allowance;
-use crate::text::{quoted, single_line};
+use crate::text::{quoted, single_line, without_marks};
 use crate::thread::{self, Left, News, Thread, Turn, WORDS};
 use crate::{
     About, AwayLine, AwayPart, Chat, NotForwarded, Phrase, Press, Reply, Settled, Wants, time_away,
@@ -32,6 +32,10 @@ pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(20);
 pub const MAX_WITHOUT_PERSON: u32 = 6;
 /// Threads that work side by side and are done this close together count once towards that, as when what they say goes as one message.
 pub const SAME_ROUND: Duration = Duration::from_secs(120);
+/// What the coordinator wrote was folded for so long, and some threads still work: the person hears what is done so far.
+pub const TELLS_AFTER: Duration = Duration::from_secs(10 * 60);
+/// After the last thing that happened, before it is looked at what the person still has to hear: often a note comes that does it.
+const SETTLES: Duration = Duration::from_secs(2);
 /// What stands in the coordinator's chat once that many went.
 pub const THEY_WAIT: &str =
     "The agents went on by themselves for a while. What the threads say now waits until you write.";
@@ -57,6 +61,10 @@ const MAX_NEWS: usize = 1_000;
 const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 
 const DIGEST: &str = "digest";
+/// `how` on the card of a thread that can't go on. (An iPhone app that doesn't know it says so in this word.)
+const STUCK: &str = "Stuck";
+/// Of what the coordinator said, in a notification.
+const TOLD_CHARACTERS: usize = 160;
 
 /// Something that happened in the project. What is said about a thread nobody started is skipped.
 pub enum Event {
@@ -82,12 +90,23 @@ pub enum Event {
     ThreadWrote,
     /// The coordinator of another project did, to this one's.
     OtherProjectWrote,
+    /// Another message came to the coordinator that isn't a note from here: what the person answered, an automation's.
+    MessageCame,
+    /// The coordinator finished a message.
+    CoordinatorSaid(String),
 
     /// The coordinator's agent got these reports ([`Report::number`]) by itself, with one of its tools: it needs no note about them.
     CoordinatorRead(Vec<u64>),
-    /// The coordinator can't take a message now: it has a turn, or messages wait for it, or it failed.
+    /// The coordinator can't take a message now: it has a turn, or messages wait for it.
     CoordinatorBusy,
-    /// Its turn is over, nothing waits. Its program needn't run: a message wakes it. Said after everything that went to it, whatever
+    /// Nor will it say anything by itself: its turn failed or was stopped, or it is at its limit.
+    CoordinatorRests {
+        /// The person stopped it: they saw what it wrote.
+        is_stopped: bool,
+    },
+    /// Its chat is gone, and what it wrote.
+    CoordinatorDeleted,
+    /// Its turn is over and ended well, nothing waits. Its program needn't run: a message wakes it. Said after everything that went to it, whatever
     /// became of that: a message from here, the person's own, the answer to its question.
     CoordinatorFree,
 
@@ -214,8 +233,12 @@ pub struct Step {
 pub enum Do {
     /// Put the card at the end of the coordinator's chat, or in place of the one with the same id.
     Show(Shown),
-    /// Send the coordinator a message from [`crate::Source::ThreadUpdates`].
-    Tell(String),
+    /// Send the coordinator a message from [`crate::Source::ThreadUpdates`]. `folds`: other threads still work, so what it writes after it,
+    /// up to the next message of anyone or its question that is answered, is folded into the message's line. It is a mark on the message,
+    /// kept with it, and nothing its words say.
+    Tell { text: String, folds: bool },
+    /// Take that mark from the newest message that has it and that the coordinator wrote something after.
+    Unfold,
     /// Put a line of Aere's own at the end of the coordinator's chat: for the person, not for its agent.
     Say { id: Id, text: String },
     /// Give an agent the person's answer.
@@ -241,7 +264,8 @@ impl fmt::Debug for Do {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Show(card) => write!(f, "Show {}", card.id()),
-            Self::Tell(text) => write!(f, "Tell, {} bytes", text.len()),
+            Self::Tell { text, folds } => write!(f, "Tell, {} bytes, folds: {folds}", text.len()),
+            Self::Unfold => f.write_str("Unfold"),
             Self::Say { id, .. } => write!(f, "Say {id}"),
             Self::Answer { chat, reply, .. } => write!(f, "Answer {chat:?}: {reply:?}"),
             Self::Resolve(thread) => write!(f, "Resolve {thread}"),
@@ -301,6 +325,16 @@ pub enum Typed {
     Answer,
     /// It was written under a question that is over, or that takes no words. Nothing was sent: leave the words with the person.
     TooLate,
+}
+
+/// What a thread says with its report about what comes next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outlook {
+    GoesOn,
+    /// Nothing is left for it to do.
+    Done,
+    /// It can't go on without help.
+    Stuck,
 }
 
 /// What became of a report.
@@ -373,8 +407,23 @@ struct Kept {
     notes: VecDeque<Note>,
     /// Some about these threads were left out, there were too many.
     left_out: BTreeSet<Id>,
-    /// The notes of a message that is among the steps, and what it says was left out.
-    telling: Option<(Vec<Note>, BTreeSet<Id>)>,
+    /// The message that is among the steps.
+    telling: Option<Telling>,
+    /// The coordinator still has to tell the person something: what it wrote was folded.
+    #[serde(default)]
+    owed: Option<Owed>,
+    /// Its turn does that, and nothing is owed once it ended.
+    #[serde(default)]
+    is_told_now: bool,
+    /// What the coordinator writes now is folded.
+    #[serde(default)]
+    folds: bool,
+    /// The start of its newest folded words, unless something stands under them in the open.
+    #[serde(default)]
+    folded: Option<String>,
+    /// Threads with a notification that they failed or are stuck.
+    #[serde(default)]
+    problems: BTreeSet<Id>,
     /// For when there is a chat.
     cards: VecDeque<Shown>,
     asks: Vec<Ask>,
@@ -385,6 +434,47 @@ struct Kept {
     /// Of the newest report.
     report: u64,
     has_digest: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Telling {
+    /// What it says.
+    notes: Vec<Note>,
+    /// And that something about these was left out.
+    left_out: BTreeSet<Id>,
+    /// What the coordinator answers is folded.
+    folds: bool,
+    /// The person has heard of everything after that.
+    is_all: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Owed {
+    #[serde(skip)]
+    since: Duration,
+}
+
+/// What the coordinator does, as far as that is said here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stands {
+    Free,
+    /// It is being told something.
+    Called,
+    Busy,
+    /// It takes no message and won't say anything by itself.
+    Rests,
+}
+
+/// Of the coordinator, as long as the engine runs.
+#[derive(Clone, Debug)]
+struct Now {
+    stands: Stands,
+    /// The newest message to it came from here.
+    is_ours: bool,
+    /// The start of what it said in the open since then.
+    said: Option<String>,
+    /// When something last happened that may leave the person with something to hear.
+    changed_at: Duration,
 }
 
 /// The answer to a question that hides it is never written down. A restart ends the program that asked, so nobody waits for it.
@@ -468,7 +558,7 @@ impl<T: Clone> DerefMut for Shared<T> {
 pub struct Before {
     kept: Shared<Kept>,
     is_unsaved: bool,
-    is_free: bool,
+    coordinator: Now,
     is_chat_on_screen: bool,
     away: Option<Away>,
     forwards: Forwards,
@@ -485,7 +575,7 @@ pub struct Inbox {
     kept: Shared<Kept>,
     chance: Chance,
     is_unsaved: bool,
-    is_free: bool,
+    coordinator: Now,
     is_chat_on_screen: bool,
     away: Option<Away>,
     forwards: Forwards,
@@ -516,7 +606,16 @@ impl Inbox {
 
     fn with(kept: Kept, chance: Chance) -> Self {
         Self {
-            is_free: kept.telling.is_none(),
+            coordinator: Now {
+                stands: if kept.telling.is_none() {
+                    Stands::Free
+                } else {
+                    Stands::Called
+                },
+                is_ours: false,
+                said: None,
+                changed_at: Duration::ZERO,
+            },
             kept: Shared(Arc::new(kept)),
             chance,
             is_unsaved: true,
@@ -556,14 +655,21 @@ impl Inbox {
         }
         kept.steps.retain(|step| step.number > done);
         kept.number = kept.number.max(done);
-        if !kept
-            .steps
-            .iter()
-            .any(|step| matches!(step.what, Do::Tell(_)))
-        {
-            kept.telling = None;
-        }
+        let is_told = !(kept.steps.iter()).any(|step| matches!(step.what, Do::Tell { .. }));
         let mut inbox = Self::with(kept, chance);
+        inbox.coordinator.changed_at = now;
+        if is_told {
+            inbox.was_told(now);
+            inbox.coordinator = Now {
+                stands: Stands::Free,
+                is_ours: false,
+                ..inbox.coordinator
+            };
+        }
+        // The clock is a new one.
+        if let Some(owed) = &mut inbox.kept.owed {
+            owed.since = now;
+        }
         inbox.drop_asks(
             |chat, _, holds_turn| chat == Chat::Coordinator && holds_turn,
             &Settled::TurnEnded,
@@ -595,7 +701,7 @@ impl Inbox {
         Before {
             kept: self.kept.clone(),
             is_unsaved: self.is_unsaved,
-            is_free: self.is_free,
+            coordinator: self.coordinator.clone(),
             is_chat_on_screen: self.is_chat_on_screen,
             away: self.away.clone(),
             forwards: self.forwards.clone(),
@@ -613,7 +719,7 @@ impl Inbox {
         let Before {
             kept,
             is_unsaved,
-            is_free,
+            coordinator,
             is_chat_on_screen,
             away,
             forwards,
@@ -626,7 +732,7 @@ impl Inbox {
         } = before;
         self.kept = kept;
         self.is_unsaved = is_unsaved;
-        self.is_free = is_free;
+        self.coordinator = coordinator;
         self.is_chat_on_screen = is_chat_on_screen;
         self.away = away;
         self.forwards = forwards;
@@ -651,21 +757,38 @@ impl Inbox {
     /// The step was done, and its number written down in the same stroke.
     pub fn done(&mut self, now: Duration, number: u64) {
         if let Some(step) = self.take_step(number)
-            && matches!(step.what, Do::Tell(_))
+            && matches!(step.what, Do::Tell { .. })
         {
-            self.kept.telling = None;
-            self.counted = None;
-            self.is_free = false;
+            self.was_told(now);
         }
         self.pass(now);
+    }
+
+    /// The coordinator has the message that was among the steps.
+    fn was_told(&mut self, now: Duration) {
+        self.counted = None;
+        let Some(telling) = self.kept.telling.take() else {
+            return;
+        };
+        self.is_unsaved = true;
+        self.coordinator.stands = Stands::Busy;
+        self.coordinator.is_ours = true;
+        self.coordinator.said = None;
+        self.kept.folds = telling.folds;
+        self.kept.is_told_now = telling.is_all;
+        if !telling.is_all {
+            self.kept.owed.get_or_insert(Owed { since: now });
+        }
     }
 
     /// The step can't be done: the chat takes no message. Notes wait for [`Event::CoordinatorFree`].
     pub fn refused(&mut self, now: Duration, number: u64) {
         if let Some(step) = self.take_step(number) {
             self.is_unsaved = true;
-            if matches!(step.what, Do::Tell(_))
-                && let Some((notes, left_out)) = self.kept.telling.take()
+            if matches!(step.what, Do::Tell { .. })
+                && let Some(Telling {
+                    notes, left_out, ..
+                }) = self.kept.telling.take()
             {
                 for note in notes.into_iter().rev() {
                     if self.kept.threads.contains_key(&note.thread) {
@@ -681,8 +804,12 @@ impl Inbox {
                     // The person wrote meanwhile, or Aere restarted.
                     None => self.kept.told = self.kept.told.saturating_sub(1),
                 }
-                self.is_free = false;
                 self.fit_notes();
+                // Nobody said why. It may take long: a person who is away hears that there is news.
+                if self.coordinator.stands != Stands::Busy {
+                    self.coordinator.stands = Stands::Rests;
+                    self.digest(None);
+                }
             }
         }
         self.pass(now);
@@ -715,12 +842,28 @@ impl Inbox {
                 | Event::OnScreen { .. }
                 | Event::Left
                 | Event::ThreadWrote
+                | Event::MessageCame
+                | Event::CoordinatorSaid(_)
                 | Event::CoordinatorBusy
+                | Event::CoordinatorRests { .. }
                 | Event::Said { .. }
                 | Event::Alive { .. }
                 | Event::Background { .. }
                 | Event::Phrase { .. }
         );
+        if matches!(
+            event,
+            Event::CameBack
+                | Event::CoordinatorFree
+                | Event::TurnUnqueued { .. }
+                | Event::TurnEnded { .. }
+                | Event::ProgramEnded { .. }
+                | Event::Background { .. }
+                | Event::Hidden { .. }
+                | Event::Deleted { .. }
+        ) {
+            self.coordinator.changed_at = now;
+        }
         match event {
             Event::Time => {}
             Event::Project { name, is_muted } => {
@@ -737,30 +880,49 @@ impl Inbox {
                 });
             }
             Event::CameBack => self.came_back(now),
-            Event::PersonWrote(chat) => self.person_wrote(chat),
+            Event::PersonWrote(chat) => self.person_wrote(now, chat),
             Event::ThreadWrote => self.something_came(),
             Event::OtherProjectWrote => {
                 self.start_counting();
                 self.something_came();
                 self.is_by_itself = false;
             }
+            Event::MessageCame => self.answers_in_the_open(),
+            Event::CoordinatorSaid(words) => self.coordinator_said(&words),
             Event::CoordinatorRead(reports) => {
                 let is_news = |note: &Note| note.report.is_none_or(|one| !reports.contains(&one));
                 self.kept.notes.retain(is_news);
-                if let Some((notes, _)) = &mut self.kept.telling {
-                    notes.retain(is_news);
+                if let Some(telling) = &mut self.kept.telling {
+                    telling.notes.retain(is_news);
                 }
             }
             Event::CoordinatorBusy => {
-                self.is_free = false;
+                self.coordinator.stands = Stands::Busy;
                 self.last_artifact = None;
             }
+            Event::CoordinatorRests { is_stopped } => {
+                self.coordinator.stands = Stands::Rests;
+                // From a turn that failed they didn't hear it: it is owed until one tells them.
+                if std::mem::take(&mut self.kept.is_told_now) {
+                    self.is_unsaved = true;
+                    self.kept.owed.take_if(|_| is_stopped);
+                }
+                self.last_artifact = None;
+                self.digest(None);
+            }
+            Event::CoordinatorDeleted => {
+                self.answers_in_the_open();
+                self.kept.owed = None;
+                self.kept.folded = None;
+                self.kept.is_told_now = false;
+            }
             Event::CoordinatorFree => {
-                self.is_free = true;
+                self.coordinator.stands = Stands::Free;
                 self.drop_asks(
                     |chat, _, holds_turn| chat == Chat::Coordinator && holds_turn,
                     &Settled::TurnEnded,
                 );
+                self.coordinator_ended();
             }
             Event::ThreadStarted { thread, about } => self.thread_started(thread, about.fitted()),
             Event::Asked {
@@ -770,6 +932,9 @@ impl Inbox {
                 holds_turn,
             } => self.asked(now, chat, request, wants, holds_turn),
             Event::Settled { chat, request, how } => {
+                if how != Settled::TurnEnded {
+                    self.was_answered(chat, request);
+                }
                 self.drop_asks(|of, one, _| of == chat && one == request, &how);
             }
             Event::TurnEnded {
@@ -849,20 +1014,31 @@ impl Inbox {
             .collect();
         for (thread, left) in due {
             self.is_unsaved = true;
+            self.coordinator.changed_at = now;
             self.thread_is_done(now, thread, TurnEnd::Finished, left, false);
             if let Some(thread) = self.kept.threads.get_mut(&thread) {
                 thread.goes_on();
             }
         }
-        if self.tells_at().is_some_and(|at| at <= now) {
-            if self.may_go_on() {
-                self.tell(now);
-            } else {
-                self.kept.said_they_wait = true;
-                let id = self.id();
-                let text = THEY_WAIT.to_owned();
-                self.step(Do::Say { id, text });
+        if !self.takes_a_note() {
+            return;
+        }
+        if let Some(at) = self.notes_due() {
+            if at > now {
+                return;
             }
+            if self.may_go_on() {
+                self.count(now);
+                return self.tell(now);
+            }
+            self.kept.said_they_wait = true;
+            let id = self.id();
+            let text = THEY_WAIT.to_owned();
+            self.step(Do::Say { id, text });
+            self.digest(None);
+        }
+        if self.owed_due().is_some_and(|at| at <= now) {
+            self.tell_what_is_owed(now);
         }
     }
 
@@ -889,7 +1065,7 @@ impl Inbox {
         }
     }
 
-    fn person_wrote(&mut self, chat: Chat) {
+    fn person_wrote(&mut self, now: Duration, chat: Chat) {
         self.is_unsaved = true;
         self.start_counting();
         match chat {
@@ -897,7 +1073,13 @@ impl Inbox {
             Chat::Coordinator => {
                 self.forwards.wrote_to_coordinator();
                 // What the person wrote goes first.
-                self.is_free = false;
+                self.coordinator.stands = Stands::Busy;
+                self.answers_in_the_open();
+                self.kept.folded = None;
+                // It answers them now: what is done so far has time again.
+                if let Some(owed) = &mut self.kept.owed {
+                    owed.since = now;
+                }
                 self.is_by_itself = false;
                 self.last_artifact = None;
                 self.chat_began();
@@ -919,6 +1101,7 @@ impl Inbox {
 
     /// Something that the person didn't write goes to the coordinator.
     fn something_came(&mut self) {
+        self.answers_in_the_open();
         self.is_by_itself = true;
         self.forwards.something_came_after();
         self.last_artifact = None;
@@ -990,7 +1173,7 @@ impl Inbox {
         }
         // An answer is no new message: it can't be passed on, and doesn't make an older one new.
         if under.is_none() && answered.is_none() {
-            self.person_wrote(at);
+            self.person_wrote(now, at);
         } else if answered.is_some() && at == Chat::Coordinator {
             self.chat_began();
         }
@@ -1030,6 +1213,9 @@ impl Inbox {
     fn came_back(&mut self, now: Duration) {
         if std::mem::take(&mut self.kept.has_digest) {
             self.step(Do::Unnotify(DIGEST.into()));
+        }
+        for thread in std::mem::take(&mut self.kept.problems) {
+            self.step(Do::Unnotify(problem(thread)));
         }
         let Some(away) = self.away.take() else {
             return;
@@ -1083,6 +1269,10 @@ impl Inbox {
         let id = self.id();
         self.show(Shown::Away { id, line });
         self.away_line = Some(id);
+        // The line says how things stand: what is done so far has time again.
+        if let Some(owed) = &mut self.kept.owed {
+            owed.since = now;
+        }
     }
 
     /// The line about the last absence, while nobody has written to the coordinator: its empty box shows no other card.
@@ -1157,6 +1347,10 @@ impl Inbox {
         if self.kept.has_chat {
             self.show_ask(self.kept.asks.len() - 1);
         }
+        // It tells nothing more until that is answered.
+        if chat == Chat::Coordinator {
+            self.digest(None);
+        }
     }
 
     fn show_ask(&mut self, index: usize) {
@@ -1168,12 +1362,23 @@ impl Inbox {
         }
     }
 
+    /// The coordinator asked the person in its turn, and they answered: what it says to that is for them.
+    fn was_answered(&mut self, chat: Chat, request: Id) {
+        let ask = self.find_ask(chat, request).map(|at| &self.kept.asks[at]);
+        if chat == Chat::Coordinator
+            && ask.is_some_and(|ask| ask.holds_turn && ask.question().is_some())
+        {
+            self.is_unsaved |= std::mem::take(&mut self.kept.folds);
+        }
+    }
+
     fn answer(&mut self, index: usize, reply: Reply) {
         self.is_unsaved = true;
+        self.was_answered(self.kept.asks[index].chat, self.kept.asks[index].request);
         let ask = self.kept.asks.remove(index);
         // Its agent goes on with the answer.
         if ask.chat == Chat::Coordinator {
-            (self.is_free, self.is_by_itself) = (false, false);
+            (self.coordinator.stands, self.is_by_itself) = (Stands::Busy, false);
         }
         let said = ask.said(&reply);
         self.step(Do::Answer {
@@ -1198,7 +1403,9 @@ impl Inbox {
             });
         } else {
             // One that nobody remembers would make a typed answer go to another question.
-            self.is_free &= chat != Chat::Coordinator;
+            if chat == Chat::Coordinator {
+                self.coordinator.stands = Stands::Busy;
+            }
             self.step(Do::Answer {
                 chat,
                 request,
@@ -1250,16 +1457,17 @@ impl Inbox {
         self.news(id, News::Started);
     }
 
-    /// A thread reported. `at`: the time for people, kept with it. `is_done`: nothing is left for it to do.
+    /// A thread reported. `at`: the time for people, kept with it.
     pub fn report(
         &mut self,
         now: Duration,
         id: Id,
         text: &str,
-        is_done: bool,
+        outlook: Outlook,
         at: i64,
     ) -> Reported {
         let text = single_line(text, REPORT_CHARACTERS);
+        let (is_done, is_stuck) = (outlook == Outlook::Done, outlook == Outlook::Stuck);
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return Reported::NoThread;
         };
@@ -1267,8 +1475,10 @@ impl Inbox {
             return Reported::Empty;
         }
         let ago = |then: Duration| now.saturating_sub(then);
-        if let Some((then, last)) = &thread.last_report
+        // (What it said before is news again when it is stuck now.)
+        if let Some((then, last, was_stuck)) = &thread.last_report
             && *last == text
+            && *was_stuck == is_stuck
             && ago(*then) < REPEAT
         {
             // The same words, and now it is done with it.
@@ -1282,7 +1492,7 @@ impl Inbox {
             return Reported::TooMany;
         }
         times.push_back(now);
-        thread.last_report = Some((now, text.clone()));
+        thread.last_report = Some((now, text.clone(), is_stuck));
         thread.reported(is_done);
         let about = thread.about.clone();
         self.is_unsaved = true;
@@ -1299,13 +1509,30 @@ impl Inbox {
             is_read,
         });
         self.fit_reports();
-        self.show_kind(CardKind::Report {
-            thread: Some(id),
-            from: about.label(),
-            text: text.clone(),
+        let (thread, from) = (Some(id), about.label());
+        let shown = text.clone();
+        self.show_kind(if is_stuck {
+            CardKind::Ended {
+                thread,
+                from,
+                text: shown,
+                how: STUCK.into(),
+            }
+        } else {
+            CardKind::Report {
+                thread,
+                from,
+                text: shown,
+            }
         });
-        self.note(now, id, "reported", &text, false, Some(number));
-        self.news(id, News::Reported);
+        let what = if is_stuck { "is stuck" } else { "reported" };
+        self.note(now, id, what, &text, is_stuck, Some(number));
+        if is_stuck {
+            self.news(id, News::Failed);
+            self.call_for(id, what, &text);
+        } else {
+            self.news(id, News::Reported);
+        }
         self.pass(now);
         Reported::Taken
     }
@@ -1426,7 +1653,7 @@ impl Inbox {
         if !is_known {
             self.tell_the_end(now, id, how, left, words);
         }
-        self.digest();
+        self.digest(None);
     }
 
     fn tell_the_end(
@@ -1488,9 +1715,13 @@ impl Inbox {
             text: text.clone(),
             how: how.into(),
         });
-        self.note(now, id, &what, &text, news == Some(News::Failed), None);
+        let has_failed = news == Some(News::Failed);
+        self.note(now, id, &what, &text, has_failed, None);
         if let Some(news) = news {
             self.news(id, news);
+        }
+        if has_failed {
+            self.call_for(id, &what, &text);
         }
     }
 
@@ -1514,6 +1745,7 @@ impl Inbox {
         {
             away.forget(at);
         }
+        self.no_problem(id);
     }
 
     fn deleted(&mut self, id: Id) {
@@ -1523,6 +1755,7 @@ impl Inbox {
         self.kept.unshown.retain(|one| one.chat != chat);
         self.kept.left_out.remove(&id);
         self.forwards.forget(id);
+        self.no_problem(id);
         let asks: Vec<Ask> = self
             .kept
             .asks
@@ -1593,6 +1826,7 @@ impl Inbox {
             thread: id,
             line: note::artifact_line(&by, &card, is_new),
             is_urgent: false,
+            is_problem: false,
             report: None,
             artifact: Some(Made {
                 handle: card.handle.clone(),
@@ -1646,7 +1880,7 @@ impl Inbox {
         id: Id,
         what: &str,
         outcome: &str,
-        has_failed: bool,
+        is_problem: bool,
         report: Option<u64>,
     ) {
         let waits = self.is_asking(id);
@@ -1662,7 +1896,8 @@ impl Inbox {
         self.kept.notes.push_back(Note {
             thread: id,
             line,
-            is_urgent: waits || has_failed,
+            is_urgent: waits || is_problem,
+            is_problem,
             report,
             artifact: None,
             at: Some(now),
@@ -1734,15 +1969,28 @@ impl Inbox {
             .is_some_and(|thread| thread.is_hidden)
     }
 
-    /// When the notes that wait go to the coordinator. `None`: something has to happen first, or there are none.
+    /// When the coordinator is told something, or what it wrote unfolds. `None`: something has to happen first, or there is nothing.
     fn tells_at(&self) -> Option<Duration> {
-        let asks = &self.kept.asks;
-        if !self.kept.has_chat
-            || !self.is_free
-            || self.kept.telling.is_some()
-            || self.kept.said_they_wait && !self.may_go_on()
-            || asks.iter().any(|ask| ask.chat == Chat::Coordinator)
-        {
+        let is_open = self.takes_a_note();
+        is_open.then(|| self.notes_due().or_else(|| self.owed_due()))?
+    }
+
+    fn takes_a_note(&self) -> bool {
+        self.kept.has_chat
+            && self.coordinator.stands == Stands::Free
+            && self.kept.telling.is_none()
+            && !self.has_asked()
+    }
+
+    /// The coordinator waits for the person's answer.
+    fn has_asked(&self) -> bool {
+        let mut asks = self.kept.asks.iter();
+        asks.any(|ask| ask.chat == Chat::Coordinator)
+    }
+
+    /// When the notes that wait go to a coordinator that takes them.
+    fn notes_due(&self) -> Option<Duration> {
+        if self.kept.said_they_wait && !self.may_go_on() {
             return None;
         }
         // Artifacts alone are no reason for a turn.
@@ -1801,6 +2049,96 @@ impl Inbox {
         notes.map(|note| note.thread).collect()
     }
 
+    /// When the person hears what is owed, with no note to bring it about.
+    fn owed_due(&self) -> Option<Duration> {
+        let owed = self.kept.owed.as_ref()?;
+        // Those that wait here wait for the person's word, and may say otherwise.
+        let has_notes = !self.waiting_threads().is_empty() || self.leaves_out();
+        let settled = self.coordinator.changed_at + SETTLES;
+        if self.unfinished().next().is_none() {
+            return (!has_notes || self.kept.folded.is_some()).then_some(settled);
+        }
+        (self.away.is_none() && !has_notes).then(|| settled.max(owed.since + TELLS_AFTER))
+    }
+
+    /// The threads at work, also those that wait for the person's answer in the middle of it.
+    fn unfinished(&self) -> impl Iterator<Item = (&Id, &Thread)> {
+        let threads = self.kept.threads.iter();
+        threads.filter(|(_, thread)| thread.is_at_work() && !thread.is_hidden)
+    }
+
+    /// The last thread ended without a note (the person stopped it, or was in it), or the others take long.
+    fn tell_what_is_owed(&mut self, now: Duration) {
+        // All ended: what the coordinator wrote last stands there then, and it needs no turn for that.
+        if self.unfinished().next().is_none()
+            && let Some(words) = self.unfold()
+        {
+            self.kept.owed = None;
+            return self.digest(Some(words));
+        }
+        self.counted = Some(Counted {
+            told: self.kept.told,
+            round: self.round.clone(),
+        });
+        // Also past the last one that may go: it comes at most once after a note that counted.
+        self.kept.told += 1;
+        self.tell(now);
+    }
+
+    /// `None`: it wrote nothing, or something was said in the open since. Then that would stand too far up to be seen.
+    fn unfold(&mut self) -> Option<String> {
+        let words = self.kept.folded.take()?;
+        self.step(Do::Unfold);
+        Some(words)
+    }
+
+    /// Something else than a note from here came to the coordinator.
+    fn answers_in_the_open(&mut self) {
+        self.is_unsaved |= std::mem::take(&mut self.kept.folds);
+        self.coordinator.is_ours = false;
+        self.coordinator.said = None;
+    }
+
+    fn coordinator_said(&mut self, words: &str) {
+        let words = single_line(&without_marks(words), TOLD_CHARACTERS);
+        if words.is_empty() {
+            return;
+        }
+        if self.kept.folds {
+            self.kept.folded = Some(words);
+            self.is_unsaved = true;
+            return;
+        }
+        self.is_unsaved |= self.kept.folded.take().is_some();
+        if self.coordinator.is_ours {
+            self.coordinator.said = Some(words);
+        }
+    }
+
+    /// Its turn ended well.
+    fn coordinator_ended(&mut self) {
+        let mut told = self.coordinator.said.take();
+        if std::mem::take(&mut self.kept.is_told_now) && self.kept.owed.take().is_some() {
+            // It wrote nothing now.
+            told = told.or_else(|| self.unfold());
+        }
+        self.digest(told);
+    }
+
+    /// Whether the coordinator still has something to say about its threads, or says it now.
+    fn will_tell(&self) -> bool {
+        self.kept.has_chat
+            && !self.has_asked()
+            && match self.coordinator.stands {
+                Stands::Rests => false,
+                Stands::Called | Stands::Busy => true,
+                Stands::Free => {
+                    self.kept.telling.is_some()
+                        || self.notes_due().or_else(|| self.owed_due()).is_some()
+                }
+            }
+    }
+
     /// One more message goes: it counts, unless it only says what else came of the work that the one before was about.
     fn count(&mut self, now: Duration) {
         self.counted = Some(Counted {
@@ -1827,7 +2165,26 @@ impl Inbox {
     }
 
     fn tell(&mut self, now: Duration) {
-        self.count(now);
+        let is_due = self.away.is_none()
+            && (self.kept.owed.as_ref())
+                .is_some_and(|owed| now.saturating_sub(owed.since) >= TELLS_AFTER);
+        let spoke = self.waiting_threads();
+        let others = self.unfinished().filter(|(id, _)| !spoke.contains(id));
+        let mut others: Vec<_> = others
+            .map(|(id, thread)| (thread.about.number, self.is_asking(*id)))
+            .collect();
+        others.sort_unstable();
+        let numbers = |is_asking: bool| {
+            let those = others.iter().filter(move |(_, asks)| *asks == is_asking);
+            those.map(|(number, _)| *number).collect()
+        };
+        let mut things = Things {
+            at_work: numbers(false),
+            waiting: numbers(true),
+            is_owed: self.kept.owed.is_some(),
+            is_due,
+            ..Things::default()
+        };
         let notes = std::mem::take(&mut self.kept.notes);
         let (held, going): (Vec<_>, Vec<_>) = notes
             .into_iter()
@@ -1838,12 +2195,23 @@ impl Inbox {
             .into_iter()
             .partition(|thread| self.is_hidden(*thread));
         self.kept.left_out = held;
+        things.is_urgent = going.iter().any(|note| note.is_urgent);
+        things.is_problem = going.iter().any(|note| note.is_problem);
+        let stands = things.stand();
         let lines: Vec<&str> = going.iter().map(|note| note.line.as_str()).collect();
-        let text = note::message(&lines, !left_out.is_empty(), (self.chance)());
-        self.kept.telling = Some((going, left_out));
-        self.is_free = false;
+        let text = note::message(&lines, !left_out.is_empty(), &stands.words, (self.chance)());
         self.something_came();
-        self.step(Do::Tell(text));
+        self.kept.telling = Some(Telling {
+            notes: going,
+            left_out,
+            folds: stands.folds,
+            is_all: stands.is_all,
+        });
+        self.coordinator.stands = Stands::Called;
+        self.step(Do::Tell {
+            text,
+            folds: stands.folds,
+        });
     }
 
     // MARK: News for a person who is away
@@ -1856,14 +2224,39 @@ impl Inbox {
         }
     }
 
-    /// One notification, once none of the threads works any more.
-    fn digest(&mut self) {
+    /// A thread failed or is stuck: a person who is away hears that at once.
+    fn call_for(&mut self, id: Id, what: &str, why: &str) {
+        if self.away.is_none() || self.kept.is_muted {
+            return;
+        }
+        let label = self.kept.threads[&id].about.label();
+        self.kept.problems.insert(id);
+        self.step(Do::Notify {
+            key: problem(id),
+            title: single_line(&format!("{label} {what}"), 60),
+            body: single_line(why, 100),
+        });
+    }
+
+    fn no_problem(&mut self, id: Id) {
+        if self.kept.problems.remove(&id) {
+            self.step(Do::Unnotify(problem(id)));
+        }
+    }
+
+    /// One notification, once none of the threads works any more: with the start of what the coordinator tells the person (`told`), and
+    /// from a coordinator that won't, how much happened.
+    fn digest(&mut self, told: Option<String>) {
+        if self.will_tell() {
+            return;
+        }
         let Some(away) = &mut self.away else {
             return;
         };
         let count = away.count;
         if self.kept.is_muted
-            || count == away.said
+            || count == 0
+            || told.is_none() && count == away.said
             || self.kept.threads.values().any(Thread::is_at_work)
         {
             return;
@@ -1874,7 +2267,9 @@ impl Inbox {
         self.step(Do::Notify {
             key: DIGEST.into(),
             title: single_line(&self.kept.name, 60),
-            body: format!("{count} update{s} from its threads while you were away."),
+            body: told.unwrap_or_else(|| {
+                format!("{count} update{s} from its threads while you were away.")
+            }),
         });
     }
 
@@ -1919,6 +2314,11 @@ impl Inbox {
     }
 }
 
+/// The key of the notification that a thread failed or is stuck.
+fn problem(thread: Id) -> String {
+    format!("stuck.{thread}")
+}
+
 /// The key of the notification about a thread's question.
 fn notification(ask: &Ask) -> String {
     match ask.chat {
@@ -1950,7 +2350,11 @@ mod tests {
         let kept = serde_json::to_string(&*inbox.kept).unwrap();
         let last = inbox.last_artifact.as_ref().map(|(id, _)| id);
         let rest = (
-            (inbox.is_unsaved, inbox.is_free, inbox.is_chat_on_screen),
+            (
+                inbox.is_unsaved,
+                &inbox.coordinator,
+                inbox.is_chat_on_screen,
+            ),
             (&inbox.away, inbox.away_line, last),
             (&inbox.forwards, &inbox.asked_at),
             (inbox.is_by_itself, &inbox.round, &inbox.counted),
@@ -2010,6 +2414,8 @@ mod tests {
                 holds_turn: true,
             },
             Event::CameBack,
+            Event::CoordinatorBusy,
+            Event::CoordinatorRests { is_stopped: false },
         ]
         .into_iter()
         .enumerate()

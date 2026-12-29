@@ -158,7 +158,7 @@ fn historical_entry(
         ItemBody::UserMessage { text, from, .. } => (
             HandoffRole::User,
             match from {
-                Some(MessageFrom::Updates) => UPDATES,
+                Some(MessageFrom::Updates { .. }) => UPDATES,
                 _ => "user_message",
             },
             crate::projects::delivered(from.as_ref(), text),
@@ -456,7 +456,7 @@ fn requests(items: &[Item]) -> Vec<String> {
             if !text.trim().is_empty()
                 // The engine's own.
                 && text != crate::thread::CARRY_ON
-                && *from != Some(MessageFrom::Updates) =>
+                && !matches!(from, Some(MessageFrom::Updates { .. })) =>
         {
             Some(crate::projects::delivered(from.as_ref(), text.trim()))
         }
@@ -1006,7 +1006,15 @@ mod tests {
         let items = [
             said("i1", &t1, 0, "Look", None),
             said("i2", &t1, 1, crate::thread::CARRY_ON, None),
-            said("i3", &t1, 2, "t2 is done", Some(MessageFrom::Updates)),
+            said(
+                "i3",
+                &t1,
+                2,
+                "t2 is done",
+                Some(MessageFrom::Updates {
+                    folds_answer: false,
+                }),
+            ),
         ];
         assert_eq!(requests(&items), ["Look"]);
         // The new agent hears what the engine told, but not as a request.

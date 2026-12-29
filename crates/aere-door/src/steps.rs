@@ -1,16 +1,66 @@
 //! What an agent does, step by step, as a device draws it.
 
-use aere_wire::{Activity, Entry, FileChange, MAX_TOOLS, Step, Tool};
-use loft_protocol::{Item, ItemBody, ItemStatus, ToolKind};
+use aere_wire::{
+    Activity, AnsweredTopic, Card, CardKind, Entry, FileChange, MAX_TOOLS, Step, Tool,
+};
+use loft_protocol::{Item, ItemBody, ItemStatus, QUESTION_TOOL, ToolKind, answer_in_output};
 use serde_json::Value;
 
 use crate::text::{counted, one_line};
 
 pub(crate) fn is_step(item: &Item) -> bool {
-    matches!(
-        item.body,
-        ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. }
-    )
+    match &item.body {
+        ItemBody::ToolCall { .. } => questions(item).is_none(),
+        ItemBody::Reasoning { .. } => true,
+        _ => false,
+    }
+}
+
+/// What the agent asked the person in the middle of its turn, once that is over.
+fn questions(item: &Item) -> Option<impl Iterator<Item = &Value>> {
+    let ItemBody::ToolCall { tool, input, .. } = &item.body else {
+        return None;
+    };
+    let is_over = matches!(item.status, ItemStatus::Completed | ItemStatus::Failed);
+    let asked = input["questions"].as_array().filter(|asked| {
+        let is_question = |one: &Value| one["question"].is_string();
+        tool == QUESTION_TOOL && is_over && !asked.is_empty() && asked.iter().all(is_question)
+    });
+    asked.map(|asked| asked.iter())
+}
+
+/// "You answered Claude Code", with each answer: a device shows what the agent says after it even where the chat folds what came
+/// before. `None`: something else.
+pub(crate) fn answered(place: i64, item: &Item, agent: &str) -> Option<Entry> {
+    let ItemBody::ToolCall {
+        output, is_error, ..
+    } = &item.body
+    else {
+        return None;
+    };
+    let output = output.as_deref().filter(|_| !is_error).unwrap_or_default();
+    let given = |one: &Value| answer_in_output(output, one["question"].as_str()?);
+    // (An agent whose result reads otherwise: that it was answered is known, not how.)
+    let is_read = questions(item)?.any(|one| given(one).is_some());
+    let answers = questions(item)?.map(|one| {
+        let header = one["header"].as_str().unwrap_or_default().trim();
+        let topic = match header {
+            "" => one["question"].as_str().unwrap_or_default(),
+            header => header,
+        };
+        let words = given(one);
+        AnsweredTopic {
+            topic: one_line(topic, 1_200),
+            is_skipped: *is_error || (is_read && words.is_none()),
+            words: words.iter().map(|words| one_line(words, 400)).collect(),
+        }
+    });
+    let kind = CardKind::Answered {
+        agent: agent.to_owned(),
+        answers: answers.collect(),
+    };
+    let id = crate::chat::wire_id(item.id.as_str());
+    Some(Card { id, kind }.entry(place))
 }
 
 /// `None`: not a step with a tool.

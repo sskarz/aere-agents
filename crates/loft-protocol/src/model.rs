@@ -839,7 +839,12 @@ pub enum MessageFrom {
         note: Option<String>,
     },
     /// The app, about the project's threads.
-    Updates,
+    Updates {
+        /// Other threads still work: what the coordinator writes after it is
+        /// folded into its line ([`crate::Folding`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folds_answer: bool,
+    },
     /// The app, with the person's answer to what the agent asked them.
     Answer,
     /// The app, in the person's name: they allowed what the agent's reviewer

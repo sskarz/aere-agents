@@ -618,3 +618,148 @@ async fn a_message_answers_what_was_there_when_it_was_written() {
         "{told:?}"
     );
 }
+
+fn note(ordinal: u64, folds_answer: bool) -> Item {
+    let body = ItemBody::UserMessage {
+        text: "[Thread update from Aere] t2 works. t1 is done.".into(),
+        attachments: Vec::new(),
+        from: Some(MessageFrom::Updates { folds_answer }),
+    };
+    item("note", ordinal, ItemStatus::Completed, body)
+}
+
+/// A phone folds what the coordinator writes to such news. When nothing more was written, the mark is taken off and it shows.
+#[tokio::test]
+async fn news_whose_answer_is_folded_says_so_until_it_isnt() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let mut chat = seen(&mut room, conn).await;
+    for item in [
+        note(1, true),
+        answer("i2", 2, ItemStatus::Completed, "t1 is done."),
+    ] {
+        room.engine.happen(EngineEvent::ItemUpserted { item });
+    }
+    let marks = |chat: &Chat| -> Vec<_> {
+        let entries = chat.entries.iter();
+        entries.map(|entry| entry.folds_answer).collect()
+    };
+    let mut hears = async |room: &mut Room| {
+        room.wait(Duration::from_secs(1)).await;
+        for event in room.events(conn) {
+            if let Event::Changed { change } = event {
+                assert!(chat.apply(&change), "it fits");
+            }
+        }
+        marks(&chat)
+    };
+    assert_eq!(hears(&mut room).await, [Some(true), None]);
+    let item = note(1, false);
+    room.engine.happen(EngineEvent::ItemUpserted { item });
+    assert_eq!(hears(&mut room).await, [None, None]);
+    assert_eq!(marks(&seen(&mut room, conn).await), [None, None]);
+}
+
+/// A phone ends the fold at the card that says what the person answered.
+#[tokio::test]
+async fn an_answered_question_is_a_card() {
+    let asks = |status, output: Option<&str>, is_error| {
+        let mut asks = tool("asks", 2, ToolKind::Other, json!({}));
+        let questions = json!({"questions": [
+            {"question": "Which DB?", "header": "DB", "options": []},
+            {"question": "Any extras?", "options": []},
+        ]});
+        if let ItemBody::ToolCall {
+            tool,
+            input,
+            output: said,
+            is_error: failed,
+            ..
+        } = &mut asks.body
+        {
+            (*tool, *input) = ("AskUserQuestion".into(), questions);
+            (*said, *failed) = (output.map(Into::into), is_error);
+        }
+        asks.status = status;
+        asks
+    };
+    let read = |id, ordinal| tool(id, ordinal, ToolKind::Read, json!({}));
+    let shown = async |asks: Item| {
+        let mut room = Room::new();
+        let conn = room.phone().await;
+        for item in [read("i1", 1), asks, read("i3", 3)] {
+            room.engine.happen(EngineEvent::ItemUpserted { item });
+        }
+        room.settle().await;
+        let chat = seen(&mut room, conn).await;
+        let entries = chat.entries.iter();
+        entries
+            .map(|entry| match aere_wire::Card::read(entry) {
+                Some(card) => {
+                    assert_eq!(entry.text, card.words());
+                    assert!(
+                        matches!(card.kind, aere_wire::CardKind::Answered { ref agent, .. } if agent == "Claude Code")
+                    );
+                    entry.text.clone()
+                }
+                None => entry.kind.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let one = r#"User has answered your questions: "Which DB?"="SQLite". You can now continue."#;
+    let done = ItemStatus::Completed;
+    for (asks, words) in [
+        (
+            asks(done, Some(one), false),
+            "DB: SQLite\nAny extras?: Skipped",
+        ),
+        (
+            asks(ItemStatus::Failed, Some(one), true),
+            "DB: Skipped\nAny extras?: Skipped",
+        ),
+        // Another agent's result.
+        (
+            asks(done, Some("SQLite"), false),
+            "DB: Answered (not shown)\nAny extras?: Answered (not shown)",
+        ),
+    ] {
+        assert_eq!(shown(asks).await, ["activity", words, "activity"]);
+    }
+    // It waits, or its turn was stopped: a step like the others.
+    for status in [ItemStatus::InProgress, ItemStatus::Interrupted] {
+        assert_eq!(shown(asks(status, None, false)).await, ["activity"]);
+    }
+}
+
+/// The step that asked becomes the card, in a chat that a phone has open.
+#[tokio::test]
+async fn a_question_becomes_its_card_when_it_is_answered() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let mut chat = seen(&mut room, conn).await;
+    let questions = json!({"questions": [{"question": "Which DB?"}]});
+    let mut asks = tool("asks", 2, ToolKind::Other, questions);
+    if let ItemBody::ToolCall { tool, .. } = &mut asks.body {
+        *tool = "AskUserQuestion".into();
+    }
+    asks.status = ItemStatus::InProgress;
+    for item in [
+        tool("i1", 1, ToolKind::Read, json!({})),
+        asks.clone(),
+        tool("i3", 3, ToolKind::Read, json!({})),
+    ] {
+        room.engine.happen(EngineEvent::ItemUpserted { item });
+    }
+    room.wait(SECOND).await;
+    asks.status = ItemStatus::Completed;
+    room.engine.happen(EngineEvent::ItemUpserted { item: asks });
+    room.wait(SECOND).await;
+    for event in room.events(conn) {
+        if let Event::Changed { change } = event {
+            assert!(chat.apply(&change), "it fits");
+        }
+    }
+    let kinds: Vec<_> = chat.entries.iter().map(|entry| &*entry.kind).collect();
+    assert_eq!(kinds, ["activity", "card", "activity"]);
+    assert_eq!(seen(&mut room, conn).await.entries, chat.entries);
+}
