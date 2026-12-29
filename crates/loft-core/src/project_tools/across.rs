@@ -419,6 +419,7 @@ impl Core {
             // It asked, whatever it may do: what comes is marked as an agent's.
             most: (!answers).then(|| writer(&caller.me)),
             answers: None,
+            is_typed: false,
         };
         let sent = self.deliver(&to.id, message).await;
         if sent.is_err() {
