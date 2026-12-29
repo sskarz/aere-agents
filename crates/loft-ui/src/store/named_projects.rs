@@ -97,6 +97,7 @@ impl AppStore {
             project_id,
             name: None,
             folders: None,
+            over: None,
             icon: Some(icon),
         };
         self.request(change, cx, |_, _, _| {});

@@ -451,6 +451,8 @@ pub struct Core {
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
+    /// Folders that projects had since the start: they can be had back, also when their disk isn't there now.
+    folders_taken_out: Mutex<HashMap<ProjectId, Vec<named_projects::TakenOut>>>,
     /// File lists per directory for `FindFiles`, briefly cached.
     file_index: Mutex<HashMap<PathBuf, FileIndex>>,
     /// Held while a directory is walked for `file_index`, so that the key
@@ -464,8 +466,6 @@ pub struct Core {
     /// Threads to carry on when their usage limit resets, and when that is
     /// (`limits.rs`).
     limit_resumes: Mutex<HashMap<ThreadId, i64>>,
-    /// What the person gave their projects, that agents who run have.
-    agents_folders: Mutex<HashMap<ThreadId, Vec<PathBuf>>>,
     limit_wake: Arc<tokio::sync::Notify>,
     /// The id the next queued message gets.
     queued_ids: std::sync::atomic::AtomicU64,
@@ -715,12 +715,12 @@ impl Core {
             earlier_chats: Default::default(),
             opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
+            folders_taken_out: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
-            agents_folders: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
@@ -1943,7 +1943,6 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
-        self.take_kits_folders()?;
         Ok(recovered_turns)
     }
 
@@ -3757,6 +3756,7 @@ impl Core {
         }])?;
         self.drop_picture(project.icon.clone());
         self.remove_made_folder(&project);
+        lock(&self.folders_taken_out).remove(id);
         // Somebody may have saved one in between. Who does from here on sees
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {

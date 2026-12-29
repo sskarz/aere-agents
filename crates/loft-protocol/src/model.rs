@@ -1348,7 +1348,7 @@ pub struct NotesOverview {
 /// So many characters a project's instructions may have.
 pub const MAX_INSTRUCTIONS: usize = 4_000;
 
-/// What the person gave a project for its agents, beside its folder.
+/// What the person gave a project for its agents, beside its folders.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectContext {
     /// The person's words for every chat of the project; empty when there are
@@ -1356,22 +1356,12 @@ pub struct ProjectContext {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub folders: Vec<ProjectFolder>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<ProjectSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ProjectTool>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProjectFolder {
-    pub path: String,
-    pub added_at_ms: i64,
-    /// Not on a disk that was taken out, say. Then agents don't get it.
-    pub is_there: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1396,16 +1386,6 @@ pub enum ContextChange {
     Instructions {
         text: String,
         over: String,
-    },
-    AddFolder {
-        path: String,
-    },
-    /// The folder itself stays. The last one can be put back.
-    RemoveFolder {
-        path: String,
-    },
-    RestoreFolder {
-        path: String,
     },
     /// The folder with the skill's SKILL.md, which is copied.
     AddSkill {

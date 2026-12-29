@@ -329,6 +329,7 @@ impl Core {
                     .map(|path| FoundFolder {
                         // Git isn't started in folders nobody picked.
                         is_git: false,
+                        changed_at_ms: None,
                         path: path.to_string_lossy().into_owned(),
                     })
                     .collect())

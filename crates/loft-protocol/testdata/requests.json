@@ -214,7 +214,6 @@
     {"op": "voice_live_cancel", "id": 1}
   ],
   "too_far": [
-    {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_folder", "path": "$OUTSIDE"}},
     {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_skill", "path": "$OUTSIDE"}},
     {"op": "add_project", "path": "$OUTSIDE"},
     {"op": "new_project", "name": "x", "folders": [{"path": "$OUTSIDE"}]},

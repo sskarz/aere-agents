@@ -295,6 +295,17 @@ async fn threads_from_before_keep_their_folder() {
         assert_eq!(back.cwd, path);
         assert_eq!(git(Path::new(&path), &["branch", "--show-current"]), branch);
     }
+    // Whoever deletes it is told of what nobody committed there.
+    let new = Path::new(&path).join("new.txt");
+    std::fs::write(&new, "").unwrap();
+    let project_id = project.id.clone();
+    let what = loft_protocol::Doomed::Project { project_id };
+    let look = home.core.handle(Request::LookAtDelete { what });
+    let Ok(Response::Takes { takes }) = look.await else {
+        panic!("it can be asked")
+    };
+    assert_eq!(takes.loses.copies.len(), 1);
+    std::fs::remove_file(new).unwrap();
     let remove = Request::RemoveProject {
         project_id: project.id.clone(),
     };

@@ -1240,7 +1240,8 @@ impl WorkbenchPanel {
                     Some(ix) => self.activate(thread_id, ix, window, cx),
                     None => {
                         let store = self.store.clone();
-                        let tab = Open::Context(cx.new(|cx| ContextView::new(store, project, cx)));
+                        let view = cx.new(|cx| ContextView::new(store, project, window, cx));
+                        let tab = Open::Context(view);
                         let panel = self.threads.get_mut(thread_id).expect("ensured above");
                         panel.tabs.push(tab);
                         panel.active = panel.tabs.len() - 1;

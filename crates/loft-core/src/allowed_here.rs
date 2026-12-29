@@ -267,7 +267,7 @@ impl Core {
         };
         let project = self.project(&thread.project_id)?;
         let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
-        let further = crate::named_projects::further_folders(thread, &project);
+        let (further, _) = crate::named_projects::further_folders(thread, &project);
         folders.extend(further.into_iter().map(|folder| folder.path));
         let roots = roots(&folders, self.opts().persons_home.clone());
         let private = self.opts().paths.as_ref().map(|p| p.private_dir());

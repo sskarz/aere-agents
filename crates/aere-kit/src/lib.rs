@@ -1,9 +1,9 @@
-//! What a project has of its own for its agents: the person's instructions, folders beside its own, skills, and tools. In the layout of today's
+//! What a project has of its own for its agents: the person's instructions, skills, and tools. In the layout of today's
 //! Aere (`ProjectKit` in sskarz/aere-browser), but one file for the lists:
 //!
 //! ```text
 //! <kits>/<project>/instructions.md     the person's words for every chat of the project, as they wrote them
-//!                 /kit.json            its folders, and the skills that are off
+//!                 /kit.json            the skills that are off
 //!                 /tools.json          its own MCP servers, and beside it their keys (tools.rs)
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
 //!                 /removed/<id>/       a skill that was removed, for a day
@@ -36,7 +36,6 @@ use uuid::Uuid;
 
 /// Longer ones cost every chat too much of what it can hold.
 pub const MAX_INSTRUCTIONS: usize = 4_000;
-pub const MAX_FOLDERS: usize = 20;
 pub const MAX_SKILLS: usize = 20;
 pub const MAX_SKILL_FILES: usize = 500;
 pub const MAX_SKILL_BYTES: u64 = 20 * 1024 * 1024;
@@ -80,31 +79,6 @@ pub(crate) fn shown(name: &str) -> String {
     out
 }
 
-/// A folder the project's agents may work in beside its own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Folder {
-    pub path: PathBuf,
-    pub added_at_ms: i64,
-}
-
-impl Folder {
-    /// Whether agents can be given it now. No: it isn't there, as on a disk that was taken out. Refused: something else stands at its place,
-    /// which the person didn't pick. `closed`: as in [`Kit::add_folder`].
-    pub fn is_there(&self, closed: Option<&Path>) -> Result<bool, Refusal> {
-        if !self.path.is_dir() {
-            return Ok(false);
-        }
-        let now = loft_config::canonicalize(&self.path)?;
-        if now != self.path || is_closed(&now, closed) {
-            return no(format!(
-                "{} leads somewhere else now. Remove it and add it again.",
-                shown(&self.path.to_string_lossy())
-            ));
-        }
-        Ok(true)
-    }
-}
-
 /// Its real path, or as it is when there is nothing.
 fn whole(path: &Path) -> PathBuf {
     loft_config::canonicalize(path).unwrap_or_else(|_| path.to_owned())
@@ -120,11 +94,8 @@ fn is_closed(path: &Path, closed: Option<&Path>) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Lists {
-    folders: Vec<Folder>,
     /// By the names of their folders.
     skills_off: Vec<String>,
-    /// The folder that was removed last, and where it stood, to be put back.
-    removed: Option<(usize, Folder)>,
 }
 
 /// The kits of all projects.
@@ -195,7 +166,7 @@ impl Kit {
         match read(&self.folder.join("kit.json"))? {
             // (Never written over when it can't be read: the person would lose the lists.)
             Some(text) => serde_json::from_str(&text)
-                .or_else(|err| no(format!("The project’s list of folders is damaged: {err}"))),
+                .or_else(|err| no(format!("The project’s list of skills is damaged: {err}"))),
             None => Ok(Lists::default()),
         }
     }
@@ -243,79 +214,6 @@ impl Kit {
         }
         self.make()?;
         Ok(loft_config::replace_private(&file, text.as_bytes())?)
-    }
-
-    pub fn folders(&self) -> Result<Vec<Folder>, Refusal> {
-        Ok(self.lists()?.folders)
-    }
-
-    /// `own`: the project's own folder, which needs no adding. `closed`: Aere's own, which no agent may read.
-    pub fn add_folder(
-        &self,
-        picked: &Path,
-        own: &Path,
-        closed: Option<&Path>,
-        now_ms: i64,
-    ) -> Result<(), Refusal> {
-        let is_there = picked.is_absolute() && picked.is_dir();
-        let Some(path) = is_there
-            .then(|| loft_config::canonicalize(picked).ok())
-            .flatten()
-        else {
-            return no("That folder isn’t there.");
-        };
-        if path.to_str().is_none() {
-            return no("Agents can’t read that folder’s name.");
-        }
-        if path == whole(own) {
-            return no("That is the project’s own folder.");
-        }
-        if is_closed(&path, closed) {
-            return no("Aere’s own files are in there. Pick a folder inside it.");
-        }
-        let _alone = self.alone();
-        let mut lists = self.lists()?;
-        if lists.folders.iter().any(|folder| folder.path == path) {
-            return no("The project has that folder already.");
-        }
-        if lists.folders.len() >= MAX_FOLDERS {
-            return no(format!(
-                "A project can have {MAX_FOLDERS} folders beside its own."
-            ));
-        }
-        lists.folders.push(Folder {
-            path,
-            added_at_ms: now_ms,
-        });
-        self.save_lists(&lists)
-    }
-
-    /// The folder itself stays where it is. Fine when it isn't in the list.
-    pub fn remove_folder(&self, path: &Path) -> Result<(), Refusal> {
-        let _alone = self.alone();
-        let mut lists = self.lists()?;
-        let Some(at) = lists.folders.iter().position(|folder| folder.path == path) else {
-            return Ok(());
-        };
-        lists.removed = Some((at, lists.folders.remove(at)));
-        self.save_lists(&lists)
-    }
-
-    /// Puts back the folder that was removed last, where it stood. It may be away.
-    pub fn put_folder_back(&self, path: &Path) -> Result<(), Refusal> {
-        let _alone = self.alone();
-        let mut lists = self.lists()?;
-        if lists.folders.iter().any(|folder| folder.path == path) {
-            return Ok(());
-        }
-        let Some((at, folder)) = lists.removed.take().filter(|(_, last)| last.path == path) else {
-            return no("Another folder was removed since. Add this one again.");
-        };
-        if lists.folders.len() >= MAX_FOLDERS {
-            return no("Another folder took its place.");
-        }
-        lists.folders.insert(at.min(lists.folders.len()), folder);
-        self.save_lists(&lists)
     }
 
     /// The project was removed.

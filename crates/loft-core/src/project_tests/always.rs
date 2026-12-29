@@ -509,6 +509,7 @@ async fn a_yes_covers_the_projects_further_folders() {
         project_id: room.lead.project.clone(),
         name: None,
         folders: Some(vec![folder(&work), folder(&more)]),
+        over: None,
         icon: None,
     };
     room.core().handle(set).await.unwrap();

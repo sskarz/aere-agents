@@ -497,6 +497,7 @@ impl ProjectSheet {
                 project_id: was.id.clone(),
                 name: (name != was.name).then_some(name),
                 folders: (self.folders != was.folders).then_some(folders),
+                over: None,
                 icon: self.has_new_icon.then(|| self.icon()),
             },
         };

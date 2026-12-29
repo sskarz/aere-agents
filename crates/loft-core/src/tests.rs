@@ -1894,14 +1894,17 @@ async fn fork_gets_own_worktree_and_saved_context() {
 }
 
 #[tokio::test]
-async fn config_reload_applies_to_new_threads() {
+async fn config_reload_applies_to_the_projects_opened_next() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@t"]);
-    git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
+    let [repo, next, last] = ["repo", "next", "last"].map(|name| {
+        let repo = dir.path().join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
+        repo
+    });
     let paths = scratch_paths(dir.path());
     let config = paths.config_file();
     let core = Core::new(
@@ -1917,14 +1920,17 @@ async fn config_reload_applies_to_new_threads() {
 
     std::fs::write(&config, "[worktrees]\nmode = \"worktree\"\n").unwrap();
     core.handle(Request::ReloadConfig).await.unwrap();
-    let t = new_thread(&core, &repo).await;
+    let t = new_thread(&core, &next).await;
     assert_eq!(t.workspace, ThreadWorkspace::NewWorktree { base: None });
+    // One that is there already says itself how threads work in its folder.
+    let t = new_thread(&core, &repo).await;
+    assert_eq!(t.workspace, ThreadWorkspace::Local);
 
     // A broken file is reported and the last good config stays.
     std::fs::write(&config, "[worktrees\n").unwrap();
     let err = core.handle(Request::ReloadConfig).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
-    let t = new_thread(&core, &repo).await;
+    let t = new_thread(&core, &last).await;
     assert_eq!(t.workspace, ThreadWorkspace::NewWorktree { base: None });
 }
 

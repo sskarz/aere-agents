@@ -150,54 +150,19 @@ fn instructions_have_a_length() {
 }
 
 #[test]
-fn folders_come_and_go() {
-    let t = Try::new();
-    let kit = t.kit();
-    let own = t.folder("work");
-    let docs = t.folder("docs");
-    let closed = t.folder("private");
-    let add = |path: &Path| kit.add_folder(path, &own, Some(&closed), 5);
-    add(&docs).unwrap();
-    let folder = Folder {
-        path: docs.clone(),
-        added_at_ms: 5,
-    };
-    assert_eq!(kit.folders().unwrap(), [folder]);
-    assert!(why(add(&docs)).contains("already"));
-    assert!(why(add(&own)).contains("own folder"));
-    assert!(why(add(&t.at("gone"))).contains("isn’t there"));
-    assert!(why(add(Path::new("docs"))).contains("isn’t there"));
-    t.write("a file", "");
-    assert!(why(add(&t.at("a file"))).contains("isn’t there"));
-    // Aere's own folder, one in it, and one around it.
-    assert!(why(add(&closed)).contains("Aere’s own"));
-    assert!(why(add(&t.folder("private/kits"))).contains("Aere’s own"));
-    assert!(why(add(&t.at(""))).contains("Aere’s own"));
-    // The person's files stay.
-    kit.remove_folder(&docs).unwrap();
-    kit.remove_folder(&docs).unwrap();
-    assert!(kit.folders().unwrap().is_empty() && docs.is_dir());
-
-    for n in 0..MAX_FOLDERS {
-        add(&t.folder(&format!("many/{n}"))).unwrap();
-    }
-    assert!(why(add(&docs)).contains("20 folders"));
-}
-
-#[test]
 fn a_damaged_list_is_not_written_over() {
     let t = Try::new();
     let kit = t.kit();
-    kit.add_folder(&t.folder("docs"), &t.folder("work"), None, 0)
-        .unwrap();
+    let id = kit.add_skill(&t.skill("one"), None).unwrap();
+    kit.turn_skill(&id, false).unwrap();
     let file = t
         .at("private/kits")
         .join(t.project.to_string())
         .join("kit.json");
-    fs::write(&file, "{\"folders\": [").unwrap();
-    assert!(why(kit.folders()).contains("damaged"));
-    assert!(why(kit.add_folder(&t.folder("more"), &t.folder("work"), None, 0)).contains("damaged"));
-    assert_eq!(fs::read_to_string(file).unwrap(), "{\"folders\": [");
+    fs::write(&file, "{\"skills_off\": [").unwrap();
+    assert!(why(kit.skills()).contains("damaged"));
+    assert!(why(kit.turn_skill(&id, true)).contains("damaged"));
+    assert_eq!(fs::read_to_string(file).unwrap(), "{\"skills_off\": [");
 }
 
 #[test]
@@ -658,53 +623,6 @@ fn chats_that_start_together_share_a_copy() {
                 .all(|copy| copy == &all[0] && copy.skills.join("one/SKILL.md").is_file())
         );
     });
-}
-
-#[test]
-fn a_removed_folder_comes_back_where_it_stood() {
-    let t = Try::new();
-    let kit = t.kit();
-    let all = ["a", "b", "c"].map(|name| t.folder(name));
-    for (at, path) in all.iter().enumerate() {
-        kit.add_folder(path, &t.at("work"), None, at as i64)
-            .unwrap();
-    }
-    let before = kit.folders().unwrap();
-    kit.remove_folder(&all[1]).unwrap();
-    // Its disk may be away by now.
-    fs::remove_dir(&all[1]).unwrap();
-    kit.put_folder_back(&all[1]).unwrap();
-    kit.put_folder_back(&all[1]).unwrap();
-    assert_eq!(kit.folders().unwrap(), before);
-    kit.remove_folder(&all[1]).unwrap();
-    kit.remove_folder(&all[2]).unwrap();
-    assert!(why(kit.put_folder_back(&all[1])).contains("removed since"));
-    // Only what was in the list.
-    assert!(why(kit.put_folder_back(&t.at("work"))).contains("removed since"));
-    kit.put_folder_back(&all[2]).unwrap();
-    assert_eq!(kit.folders().unwrap().len(), 2);
-}
-
-#[test]
-fn a_folder_is_given_only_while_it_is_the_one_that_was_picked() {
-    let t = Try::new();
-    let docs = t.folder("docs");
-    let folder = Folder {
-        path: docs.clone(),
-        added_at_ms: 0,
-    };
-    let closed = t.folder("aere");
-    assert_eq!(folder.is_there(Some(&closed)), Ok(true));
-    // Aere's own folder came to be in it.
-    assert!(why(folder.is_there(Some(&t.folder("docs/aere")))).contains("somewhere else"));
-    fs::remove_dir_all(&docs).unwrap();
-    assert_eq!(folder.is_there(Some(&closed)), Ok(false));
-    #[cfg(unix)]
-    for to in ["aere", "mine"] {
-        std::os::unix::fs::symlink(t.folder(to), &docs).unwrap();
-        assert!(why(folder.is_there(None)).contains("somewhere else"));
-        fs::remove_file(&docs).unwrap();
-    }
 }
 
 #[test]

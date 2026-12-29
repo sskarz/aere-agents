@@ -184,9 +184,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `rename_project` | no | yes | |
 | `mute_project` | no | yes | |
 | `new_project` | no | limits | Folders only where new projects go in, or that are worked in already |
-| `edit_project` | no | limits | The same, and those it has |
+| `edit_project` | no | limits | The same, those it has, and for a minute one that was taken out of it (Undo) |
 | `archive_project` | no | yes | |
-| `look_at_folder` | no | limits | As for `new_project` |
+| `look_at_folder` | no | limits | As for `new_project`, and a project's folder whose disk is away |
 | `find_folders` | no | no | Looking through this computer's folders |
 | `remove_project` | no | yes | |
 | `look_at_delete` | no | yes | What goes with a chat, thread or project, and which copies have changes |
@@ -196,7 +196,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
 | `project_context` | no | yes | An agent was given what is on when it started. Without terminals, a browser sees of a tool only which program it runs or which site it is at |
-| `change_project_context` | no | limits | Folders and skills only from where projects are kept. Adding or changing a tool: only with terminals |
+| `change_project_context` | no | limits | Skills only from where projects are kept. Adding or changing a tool: only with terminals |
 | `check_tool_draft` | no | terminal | It starts the program, or asks the address |
 | `check_project_tool` | no | terminal | The same |
 | `stop_tool_check` | no | yes | |

@@ -224,13 +224,17 @@ pub enum Request {
     },
     /// Change a project's name, folders or icon; what is left out stays as
     /// it is. Threads that have begun stay where they work. Answers
-    /// `Response::Project`.
+    /// `Response::Project`. `over`: the folders it had when `folders` was
+    /// made of them. If it has others by now nothing is changed, and the
+    /// answer is `Response::ProjectChanged`.
     EditProject {
         project_id: ProjectId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folders: Option<Vec<PickedFolder>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<Vec<WorkFolder>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<NewIcon>,
     },
@@ -1835,6 +1839,11 @@ pub enum Response {
         info: serde_json::Value,
     },
     Project {
+        project: Project,
+    },
+    /// Another window was first: nothing was changed, and this is what the
+    /// project is now.
+    ProjectChanged {
         project: Project,
     },
     Thread {

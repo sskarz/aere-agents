@@ -1398,6 +1398,7 @@ async fn a_copy_is_looked_for_in_the_folder_it_is_from() {
         project_id: project.id.clone(),
         name: None,
         folders: Some(vec![picked(&one)]),
+        over: None,
         icon: None,
     };
     core.handle(edit).await.unwrap();

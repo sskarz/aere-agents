@@ -8,6 +8,7 @@ pub(crate) mod artifacts;
 pub(crate) mod cards;
 mod comments;
 pub(crate) mod context;
+pub(crate) mod folders;
 pub(crate) mod given;
 pub(crate) mod header;
 pub(crate) mod icon_picker;

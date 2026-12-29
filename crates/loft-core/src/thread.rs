@@ -20,7 +20,7 @@ use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
 use crate::allowed_here::{self, Here};
 use crate::forks::harness_display;
-use crate::project_context::{GivenNow, Gives};
+use crate::project_context::Gives;
 use crate::project_files::{Answers, Brings};
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
@@ -546,7 +546,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         setup_asked: None,
         setup_runs: None,
         files_found: None,
-        session_given: None,
+        session_given: Vec::new(),
         warned: Default::default(),
         files_asked: None,
         files_answered: Answers::default(),
@@ -695,7 +695,7 @@ struct ThreadActor {
     /// ([`Self::find_files`]).
     files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
     /// What the running agent was given copies of: they stay as long.
-    session_given: Option<GivenNow>,
+    session_given: Vec<aere_kit::Held>,
     /// What the person was told that this chat goes on without.
     warned: std::collections::HashSet<String>,
     /// What the project's own files bring for the agent, asked about before
@@ -4544,7 +4544,6 @@ impl ThreadActor {
                 loft_config::canonicalize(&dir).unwrap_or(dir)
             }),
         };
-        let folders = cfg.given.folders.clone();
         // Before the start: one that is replaced meanwhile is another one.
         let program = self.core.program_of(&self.thread.harness);
         let session = harness
@@ -4556,7 +4555,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
-        self.session_given = Some((self.core).agent_has(&self.thread.id, folders, gives.held));
+        self.session_given = gives.held;
         self.program = program;
         self.session_key = key;
         self.agent_there = Some(self.core.agent_came(&self.thread.id));
@@ -4646,7 +4645,7 @@ impl ThreadActor {
                 // would end it.
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
             }
-            self.session_given = None;
+            self.session_given.clear();
             self.yes_not_told.append(&mut self.yes_on_its_way);
             if self.turn.is_none() {
                 self.say_not_told();
@@ -5217,7 +5216,7 @@ impl ThreadActor {
         self.say_what_ends("The agent's process ended.");
         self.core.session_pays_no_more(&self.thread.id);
         self.session = None;
-        self.session_given = None;
+        self.session_given.clear();
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;

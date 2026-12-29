@@ -25,6 +25,7 @@ pub(crate) mod deleting;
 mod named_projects;
 mod notices;
 mod unread;
+pub(crate) mod work_folders;
 
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
@@ -1114,6 +1115,7 @@ pub struct AppStore {
     /// Projects pinned to the top (sidebar and pickers), in pin order.
     pub pinned_projects: Vec<ProjectId>,
     chat_folders: named_projects::ChatFolders,
+    work_folders: work_folders::WorkFolders,
     /// Threads pinned to the top of the sidebar, in pin order.
     pub pinned_threads: Vec<ThreadId>,
     /// The GitHub account `gh` is signed in to: `None` = not asked yet,
@@ -1326,6 +1328,7 @@ impl AppStore {
             folded_threads,
             pinned_projects,
             chat_folders,
+            work_folders: Default::default(),
             pinned_threads,
             github_login: None,
             next_in_new_pane: false,

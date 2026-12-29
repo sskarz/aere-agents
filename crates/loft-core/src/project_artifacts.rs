@@ -818,8 +818,7 @@ impl Core {
             roots.push((base.clone(), own));
         }
         // Without links since the person chose them.
-        let given = self.given_to(me, Some(project)).into_iter();
-        for given in given.chain(self.agents_folders(me)) {
+        for given in self.given_to(me, Some(project)) {
             if roots.iter().all(|(_, root)| *root != given) {
                 roots.push((given.clone(), given));
             }

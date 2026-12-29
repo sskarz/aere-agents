@@ -162,10 +162,11 @@ pub(crate) enum Act {
 }
 
 /// The menu of a tool, in a list or on its picture.
+/// `is_away`: its project was put away.
 pub(crate) fn menu(
     menu: PopupMenu,
     tool: &ProjectTool,
-    is_elsewhere: bool,
+    (is_elsewhere, is_away): (bool, bool),
     acts: impl Fn(Act, &mut Window, &mut App) + 'static,
 ) -> PopupMenu {
     let acts = Rc::new(acts);
@@ -174,6 +175,10 @@ pub(crate) fn menu(
         let item = PopupMenuItem::new(words).icon(icon);
         item.on_click(move |_, window, cx| acts(act, window, cx))
     };
+    let remove = item("Remove", IconName::Trash, Act::Remove);
+    if is_away {
+        return menu.item(remove);
+    }
     let sign_in = SignIn::of(tool);
     let menu = menu
         .item(item("Edit…", IconName::Pencil, Act::Edit))
@@ -196,7 +201,7 @@ pub(crate) fn menu(
     let words = if tool.is_on { "Turn Off" } else { "Turn On" };
     menu.item(item(words, IconName::Power, Act::Turn(!tool.is_on)))
         .separator()
-        .item(item("Remove", IconName::Trash, Act::Remove))
+        .item(remove)
 }
 
 fn says(message: String, cx: &mut Context<AppStore>) {

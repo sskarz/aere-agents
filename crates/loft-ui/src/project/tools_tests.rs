@@ -303,6 +303,22 @@ fn a_tool_is_turned_off_and_had_back(cx: &mut TestAppContext) {
     assert!(app.sees("options Discord"));
 }
 
+/// What a project that was put away has can be seen and taken out, not changed.
+#[gpui::test]
+fn an_archived_projects_tool_stays_as_it_is(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(with_tools(vec![tool("Discord")]));
+    app.becomes(|projects| projects[0].is_archived = true);
+    app.clicks("tab Context");
+    app.clicks("tool Discord");
+    app.settles();
+    assert!(!app.sees("save tool") && !app.is_set_up());
+    app.clicks_right("tool Discord");
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    assert!(engine.borrow().context.tools.is_empty());
+}
+
 /// From its picture, in the Context tab.
 #[gpui::test]
 fn a_tool_that_was_taken_out_there_can_be_had_back(cx: &mut TestAppContext) {

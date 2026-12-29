@@ -1,28 +1,30 @@
 // Changed for Aere Agents: new here.
-//! What the person gives a project for its agents: words for every chat, skills, and folders beside its own. [`Given`] is what the engine has of it,
-//! for whoever shows it; [`GivenView`] is where the person changes it, a part on each page of the project's settings.
+//! What the person gives a project for its agents: words for every chat, tools, skills, and the folders they work in. [`Given`] is what the engine
+//! has of it, for whoever shows it; [`GivenView`] is where the person changes it, a part on each page of the project's settings.
 
+use super::folders::{self, Place};
 use super::tools::{self, Act};
 use super::{Asking, went_away};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::{block, nothing};
+use crate::store::work_folders::FolderChange;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Global, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
-    div, prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectFolder, ProjectId,
-    ProjectSkill, ProjectTool, Request, Response,
+    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId, ProjectSkill,
+    ProjectTool, Request, Response, WorkFolder,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,7 +36,27 @@ const WORDS_CHARACTERS: usize = 1_000;
 /// So long what was removed can be had back.
 const UNDO: Duration = Duration::from_secs(8);
 pub(crate) const HINT: &str = "What every chat here should know";
+pub(crate) const LOCATE: &str = "Where is this folder now?";
 const EXAMPLE: &str = "Like: Keep posts short and friendly. Show me a draft before you post.";
+
+/// What the person does to what a project is given.
+#[derive(Clone)]
+pub(crate) enum Change {
+    Context(ContextChange),
+    Folder(FolderChange),
+}
+
+impl From<ContextChange> for Change {
+    fn from(change: ContextChange) -> Self {
+        Self::Context(change)
+    }
+}
+
+impl From<FolderChange> for Change {
+    fn from(change: FolderChange) -> Self {
+        Self::Folder(change)
+    }
+}
 
 pub(crate) struct Given {
     store: Entity<AppStore>,
@@ -129,10 +151,23 @@ impl Given {
     /// `then` hears what the engine says against it, if anything.
     pub fn change(
         &mut self,
-        change: ContextChange,
+        change: impl Into<Change>,
         cx: &mut Context<Self>,
         then: impl FnOnce(Option<SharedString>, &mut App) + 'static,
     ) {
+        let change = match change.into() {
+            Change::Context(change) => change,
+            Change::Folder(change) => {
+                let project = self.project.clone();
+                self.store.update(cx, |store, cx| {
+                    store.change_folder(project, change, cx, |_, problem, cx| {
+                        // (It may want the store.)
+                        cx.defer(move |cx| then(problem.map(Into::into), cx));
+                    });
+                });
+                return;
+            }
+        };
         let request = Request::ChangeProjectContext {
             project_id: self.project.clone(),
             change,
@@ -199,7 +234,7 @@ struct Removed {
     at: usize,
     name: SharedString,
     /// What brings it back.
-    back: ContextChange,
+    back: Change,
     _over: Task<()>,
 }
 
@@ -392,7 +427,7 @@ impl GivenView {
     fn change(
         &mut self,
         part: Part,
-        change: ContextChange,
+        change: impl Into<Change>,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
     ) {
@@ -416,11 +451,12 @@ impl GivenView {
 
     fn remove(
         &mut self,
-        change: ContextChange,
-        back: ContextChange,
+        change: impl Into<Change>,
+        back: impl Into<Change>,
         (part, at, name): (Part, usize, SharedString),
         cx: &mut Context<Self>,
     ) {
+        let back = back.into();
         self.change(part, change, cx, move |this, is_done, cx| {
             if is_done {
                 this.is_removed(part, at, name, back, cx);
@@ -434,7 +470,7 @@ impl GivenView {
         part: Part,
         at: usize,
         name: SharedString,
-        back: ContextChange,
+        back: Change,
         cx: &mut Context<Self>,
     ) {
         let over = cx.spawn(async move |this, cx| {
@@ -505,10 +541,10 @@ impl GivenView {
             return;
         }
         let view = cx.weak_entity();
-        pick_folder(&self.store, window, cx, move |path, cx| {
+        pick_folder(&self.store, None, window, cx, move |path, cx| {
             let change = match part {
-                Part::Skills => ContextChange::AddSkill { path },
-                _ => ContextChange::AddFolder { path },
+                Part::Skills => Change::from(ContextChange::AddSkill { path }),
+                _ => FolderChange::Add { path }.into(),
             };
             _ = view.update(cx, |this, cx| this.change(part, change, cx, |_, _, _| {}));
         });
@@ -518,6 +554,7 @@ impl GivenView {
 /// The person picks a folder on the computer the engine is on. Another computer's can't be browsed from here: they type its path.
 pub(crate) fn pick_folder(
     store: &Entity<AppStore>,
+    asks: Option<&'static str>,
     window: &mut Window,
     cx: &mut App,
     then: impl FnOnce(String, &mut App) + 'static,
@@ -544,13 +581,15 @@ pub(crate) fn pick_folder(
             dialog
                 .centered()
                 .w(crate::theme::dialog_width(window, 460.))
-                .title("Add Folder")
+                .title(asks.unwrap_or("Add Folder"))
+                // (The field hears Return, and closes this alone.)
+                .on_ok(|_, _, _| false)
                 .child(Input::new(&shown.0))
         });
         path.update(cx, |path, cx| path.focus(window, cx));
         return;
     }
-    let picker = cx.new(|cx| FolderPicker::for_a_project(store.clone(), window, cx));
+    let picker = cx.new(|cx| FolderPicker::for_a_project(store.clone(), asks, window, cx));
     let sub = window.subscribe(&picker, cx, move |_, event, window, cx| {
         let path = match event {
             FolderPickerEvent::Pick(path) => path.to_string_lossy().into_owned(),
@@ -567,6 +606,7 @@ pub(crate) fn pick_folder(
             .w(crate::theme::dialog_width(window, 620.))
             .p_0()
             .close_button(false)
+            .on_ok(|_, _, _| false)
             .child(shown.0.clone())
     });
     focus.focus(window, cx);
@@ -651,7 +691,13 @@ impl GivenView {
             .pt(px(12.))
             .pb(px(8.))
             .gap(px(6.))
-            .child(text.child(Textarea::new(&self.text).h(px(176.))))
+            .child(
+                text.child(
+                    Textarea::new(&self.text)
+                        .h(px(176.))
+                        .disabled(self.is_away(cx)),
+                ),
+            )
             .children(self.said_of(Part::Instructions, p))
             .children(other)
             .child(
@@ -783,7 +829,7 @@ impl GivenView {
             .tooltip("Options")
             .dropdown_menu(move |menu, _, _| {
                 let (view, tool) = (view.clone(), of.clone());
-                tools::menu(menu, &of, is_elsewhere, move |act, window, cx| {
+                tools::menu(menu, &of, (is_elsewhere, false), move |act, window, cx| {
                     _ = view.update(cx, |this, cx| this.act(act, (ix, &tool), window, cx));
                 })
             });
@@ -808,9 +854,9 @@ impl GivenView {
                             .child(look.detail),
                     ),
             )
-            .children(sign_in)
-            .child(more)
-            .child(switch)
+            .when(!self.is_away(cx), |d| {
+                d.children(sign_in).child(more).child(switch)
+            })
             .into_any_element()
     }
 
@@ -876,79 +922,205 @@ impl GivenView {
                         .on_click(move |_, _, cx| cx.reveal_path(&path)),
                 )
             })
-            .child(
-                remove
-                    .cursor_pointer()
-                    .icon(IconName::Trash)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Remove")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let change = ContextChange::RemoveSkill { id: id.clone() };
-                        let back = ContextChange::RestoreSkill { id: id.clone() };
-                        this.remove(change, back, (Part::Skills, ix, said.clone()), cx);
-                    })),
-            )
-            .child(switch)
+            .when(!self.is_away(cx), |d| {
+                d.child(
+                    remove
+                        .cursor_pointer()
+                        .icon(IconName::Trash)
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let change = ContextChange::RemoveSkill { id: id.clone() };
+                            let back = ContextChange::RestoreSkill { id: id.clone() };
+                            this.remove(change, back, (Part::Skills, ix, said.clone()), cx);
+                        })),
+                )
+                .child(switch)
+            })
             .into_any_element()
+    }
+
+    /// The project was put away: what it has can be read.
+    fn is_away(&self, cx: &App) -> bool {
+        let project = self.store.read(cx).project(&self.project);
+        project.is_some_and(|project| project.is_archived)
+    }
+
+    fn act_on_folder(
+        &mut self,
+        act: folders::Act,
+        (ix, folder): (usize, &WorkFolder),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = folder.path.clone();
+        match act {
+            folders::Act::Show => cx.reveal_path(&PathBuf::from(path)),
+            folders::Act::Locate => {
+                let view = cx.weak_entity();
+                pick_folder(&self.store, Some(LOCATE), window, cx, move |now, cx| {
+                    let change = FolderChange::Locate { path, now };
+                    _ = view.update(cx, |this, cx| {
+                        this.change(Part::Folders, change, cx, |_, _, _| {});
+                    });
+                });
+            }
+            folders::Act::Copies(own_copy) => {
+                let change = FolderChange::Copies { path, own_copy };
+                self.change(Part::Folders, change, cx, |_, _, _| {});
+            }
+            folders::Act::Remove => {
+                let back = FolderChange::PutBack {
+                    folder: folder.clone(),
+                    at: ix,
+                };
+                let name = folder_name(&path).into();
+                let change = FolderChange::Remove { path };
+                self.remove(change, back, (Part::Folders, ix, name), cx);
+            }
+        }
     }
 
     fn folder(
         &self,
         ix: usize,
-        folder: &ProjectFolder,
+        folder: &WorkFolder,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name: SharedString = folder_name(&folder.path).into();
-        let place = crate::workspace::tilde_path_str(&folder.path);
-        let place = crate::command_text::words_on_a_line(&place, WORDS_CHARACTERS);
-        let remove = Button::new(("remove-folder", ix));
-        #[cfg(all(test, feature = "test-support"))]
-        let remove = {
-            let name = name.clone();
-            remove.debug_selector(move || format!("remove {name}"))
+        let place = Place::of(&folder.path, self.store.read(cx));
+        let path = crate::command_text::words_on_a_line(&folder.path, WORDS_CHARACTERS);
+        let path: SharedString = path.into();
+        let (view, of) = (cx.weak_entity(), folder.clone());
+        let acts: folders::Acts = Rc::new(move |act, window, cx| {
+            _ = view.update(cx, |this, cx| {
+                this.act_on_folder(act, (ix, &of), window, cx);
+            });
+        });
+        let named = |what: &str, button: Button| {
+            #[cfg(all(test, feature = "test-support"))]
+            let button = {
+                let words = format!("{what} {name}");
+                button.debug_selector(move || words)
+            };
+            #[cfg(not(all(test, feature = "test-support")))]
+            let _ = what;
+            button.cursor_pointer()
         };
-        let (path, said) = (folder.path.clone(), name.clone());
-        line()
-            .child(Icon::new(IconName::Folder).size(px(18.)).flex_none())
+        let small = |words: SharedString| {
+            let words = div().truncate().child(words);
+            words
+                .text_ellipsis_middle()
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .text_color(p.muted_foreground)
+        };
+        let mode = (folder.is_git && !place.is_missing).then(|| {
+            let (of, acts) = (folder.clone(), acts.clone());
+            named("work in", Button::new(("folder-copies", ix)))
+                .small()
+                .outline()
+                .label(folders::copies(folder.own_copy))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| folders::copies_menu(menu, &of, &acts))
+        });
+        let locate = place.is_missing.then(|| {
+            let acts = acts.clone();
+            let words = div()
+                .id(("locate-folder", ix))
+                .flex_none()
+                .text_size(px(11.5))
+                .line_height(px(18.))
+                .text_color(p.warning)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child("Locate…")
+                .claims_press()
+                .on_click(move |_, window, cx| {
+                    // (The row does the same.)
+                    cx.stop_propagation();
+                    acts(folders::Act::Locate, window, cx);
+                });
+            #[cfg(all(test, feature = "test-support"))]
+            let words = {
+                let name = name.clone();
+                words.debug_selector(move || format!("locate {name}"))
+            };
+            words
+        });
+        let under = match place.is_missing {
+            true => Some(small(folders::MISSING.into()).text_color(p.warning)),
+            false if mode.is_none() => Some(small(folders::SHARED.into())),
+            false => None,
+        };
+        let under = under.map(|words| {
+            let words = words.flex_1().min_w_0();
+            h_flex().gap(px(6.)).child(words).children(locate)
+        });
+        let (of, on) = (folder.clone(), acts.clone());
+        let options = named("options", Button::new(("folder-options", ix)))
+            .icon(IconName::ChevronDown)
+            .ghost()
+            .xsmall()
+            .tooltip("Folder options")
+            .dropdown_menu(move |menu, _, _| folders::menu(menu, &of, place, &on));
+        let opens = place.opens();
+        let (of, on) = (folder.clone(), acts.clone());
+        let full = path.clone();
+        let row = line().id(("project-folder", ix));
+        #[cfg(all(test, feature = "test-support"))]
+        let row = {
+            let words = format!("work folder {name}");
+            row.debug_selector(move || words)
+        };
+        let icon = Icon::new(IconName::Folder).size(px(18.)).flex_none();
+        row.child(icon.when(place.is_missing, |icon| icon.text_color(p.warning)))
             .child(
+                // (Over the whole row it would cover the menu at its end.)
                 v_flex()
+                    .id("words")
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(name))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                    })
                     .child(
                         div()
                             .truncate()
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .child(place),
-                    ),
+                            .text_ellipsis_middle()
+                            .text_size(px(15.))
+                            .line_height(px(21.))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(name.clone()),
+                    )
+                    .child(small(parent_of(&folder.path).into()))
+                    .children(under),
             )
-            .when(!folder.is_there, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_sm()
-                        .text_color(p.danger)
-                        .child("Not there"),
-                )
+            .children(mode)
+            .child(options)
+            .when_some(opens, |d, act| {
+                d.cursor_pointer()
+                    .rounded(px(8.))
+                    .hover(|d| d.bg(p.hover))
+                    .on_click(move |_, window, cx| acts(act, window, cx))
             })
-            .child(
-                remove
-                    .cursor_pointer()
-                    .icon(IconName::Trash)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Remove from the project")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let change = ContextChange::RemoveFolder { path: path.clone() };
-                        let back = ContextChange::RestoreFolder { path: path.clone() };
-                        this.remove(change, back, (Part::Folders, ix, said.clone()), cx);
-                    })),
-            )
+            .context_menu(move |menu, _, _| folders::menu(menu, &of, place, &on))
             .into_any_element()
     }
+}
+
+/// The folder it is in.
+fn parent_of(path: &str) -> String {
+    let path = path.trim_end_matches(['/', '\\']);
+    let parent = path.strip_suffix(last_part(path)).unwrap_or(path);
+    let parent = match parent.trim_end_matches(['/', '\\']) {
+        "" => "/",
+        parent => parent,
+    };
+    let parent = crate::workspace::tilde_path_str(parent);
+    crate::command_text::words_on_a_line(&parent, WORDS_CHARACTERS)
 }
 
 fn said_on_a_line(problem: &str) -> String {
@@ -1023,12 +1195,20 @@ impl Render for GivenView {
             let said = div().text_size(px(12.5)).text_color(p.danger).child(said);
             said.debug_selector(|| "what is wrong with it".into())
         }));
+        if self.part == Part::Folders {
+            let project = self.store.read(cx).project(&self.project);
+            let folders = project.map_or_else(Vec::new, |project| project.folders.clone());
+            let folders = folders.iter().enumerate();
+            let folders = folders.map(|(ix, folder)| self.folder(ix, folder, &p, cx));
+            let folders = [(Part::Folders, folders.collect())];
+            return place.child(self.list("", folders, "No folders yet.", &p, cx));
+        }
         let Some(context) = context else {
             return place;
         };
         place.child(match self.part {
             Part::Instructions => self.instructions(&p, cx),
-            Part::Tools | Part::Skills => {
+            Part::Tools | Part::Skills | Part::Folders => {
                 let tools = context.tools.iter().enumerate();
                 let tools = tools.map(|(ix, tool)| self.tool(ix, tool, &p, cx));
                 let tools = tools.collect();
@@ -1038,12 +1218,6 @@ impl Render for GivenView {
                 let rows = [(Part::Tools, tools), (Part::Skills, skills)];
                 let none = "No tools or skills yet.";
                 self.list("Only in this project", rows, none, &p, cx)
-            }
-            Part::Folders => {
-                let folders = context.folders.iter().enumerate();
-                let folders = folders.map(|(ix, folder)| self.folder(ix, folder, &p, cx));
-                let folders = [(Part::Folders, folders.collect())];
-                self.list("", folders, "No folders yet.", &p, cx)
             }
         })
     }
