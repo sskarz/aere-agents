@@ -213,7 +213,8 @@ impl WorkspaceView {
         query: &str,
         cx: &gpui_kit::App,
     ) -> Vec<Found> {
-        let workspace = &self.store.read(cx).workspace;
+        let store = self.store.read(cx);
+        let (workspace, away) = (&store.workspace, store.away());
         let listed: Vec<Listed<'_>> = workspace
             .threads
             .iter()
@@ -227,7 +228,9 @@ impl WorkspaceView {
                     .find(|p| p.id == t.project_id)
                     .map_or("", |p| p.name.as_str()),
                 active_ms: t.updated_at_ms,
-                hidden: t.status == ThreadStatus::Archived || !t.is_started(),
+                hidden: t.status == ThreadStatus::Archived
+                    || !t.is_started()
+                    || away.contains(&t.project_id),
             })
             .collect();
         crate::thread_ref::match_threads(&listed, thread_id, query, MAX_THREADS)

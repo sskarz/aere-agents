@@ -34,6 +34,8 @@ pub struct TerminalPane {
     action: Option<String>,
     /// A command to type into the shell the next time one is opened.
     run: Option<String>,
+    /// In which of the folders that the thread works on together.
+    folder: Option<String>,
     error: Option<String>,
     /// Last shown without the right to a terminal (a browser session with
     /// terminals off); opens its shell once that changes.
@@ -95,6 +97,7 @@ impl TerminalPane {
             root,
             action,
             run: None,
+            folder: None,
             key,
             view,
             id: None,
@@ -292,6 +295,7 @@ impl TerminalPane {
             rows,
             key: Some(self.key.clone()),
             command: self.run.take(),
+            folder: self.folder.clone(),
         };
         request_in(&self.store, body, cx, |this, result, cx| {
             this.opening = false;
@@ -361,7 +365,8 @@ impl TerminalPane {
     /// Run `command` here, typed as the user would: in the shell about to
     /// open, in a new one if the last has exited, and in a live one only
     /// if what it ran before has ended (the daemon can tell).
-    pub fn run(&mut self, command: String, cx: &mut Context<Self>) {
+    pub fn run(&mut self, command: String, folder: Option<String>, cx: &mut Context<Self>) {
+        self.folder = folder;
         if self.exited.is_some() {
             self.run = Some(command);
             self.restart(cx);
@@ -374,6 +379,7 @@ impl TerminalPane {
                 rows: 0,
                 key: Some(self.key.clone()),
                 command: Some(command),
+                folder: self.folder.clone(),
             };
             request_in(&self.store, body, cx, |this, result, cx| {
                 // The shell had just ended, so this is a new one.

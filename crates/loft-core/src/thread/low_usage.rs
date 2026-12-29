@@ -552,9 +552,14 @@ impl ThreadActor {
         true
     }
 
+    /// Nothing is to go on here, so nobody takes over.
+    fn rests(&self) -> bool {
+        self.thread.is_resolved() || self.core.is_put_away(&self.thread)
+    }
+
     fn look_at_usage(&mut self) {
         self.look_is_moot();
-        if self.thread.is_resolved() {
+        if self.rests() {
             #[cfg(test)]
             self.core.plan_use.looked();
             return;
@@ -640,7 +645,7 @@ impl ThreadActor {
     }
 
     fn act_on(&mut self, low: bool, found: Found) -> CoreResult<()> {
-        if self.thread.status == ThreadStatus::Archived || self.thread.is_resolved() {
+        if self.thread.status == ThreadStatus::Archived || self.rests() {
             return Ok(());
         }
         if low && let Some(to) = self.pick(&found) {

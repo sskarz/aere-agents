@@ -288,7 +288,7 @@ impl LiveChat {
                 .is_some_and(|turn| turn.status == TurnStatus::Completed)
                 .then_some(true),
             folder: None,
-            is_own_copy: thread.workspace.branch().map(|_| true),
+            is_own_copy: thread.workspace.is_apart().then_some(true),
             earlier: None,
             steps: self.to_do(),
         }

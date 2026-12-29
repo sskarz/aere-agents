@@ -10,7 +10,7 @@ use loft_protocol::{
 };
 use serde_json::json;
 
-use super::fake::{CHAT, PROJECT, request, thread};
+use super::fake::{CHAT, CHATS, PROJECT, request, thread};
 use super::room::{Phone, Room, directly};
 use crate::host::{Done, Out};
 
@@ -1330,6 +1330,175 @@ async fn a_first_message_isnt_sent_again_on_a_guess() {
     let problem = room.press(conn, &new_chat("b", json!({}))).await;
     assert!(problem.is_some());
     assert_eq!(room.engine.told(), []);
+}
+
+/// The last list that was told.
+#[track_caller]
+fn list(events: Vec<Event>) -> aere_wire::Projects {
+    let mut lists = events.into_iter().rev().filter_map(|event| match event {
+        Event::Projects { projects } => Some(*projects),
+        _ => None,
+    });
+    lists.next().expect("a list")
+}
+
+#[tokio::test]
+async fn a_project_needs_only_a_name_and_a_phone_hears_its_icon_once() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let project = "0198f0a0-0000-7000-8000-0000000000a1";
+    let add = |id: &str, name: &str| {
+        let new = json!({ "folder": " ", "name": name, "icon": "stamp:moon:moss", "id": project });
+        asked(json!({ "project": { "id": id, "_1": { "add": new } } }))
+    };
+    let nameless = room.press(conn, &add("a", " \n ")).await;
+    assert_eq!(nameless.as_deref(), Some("A project needs a name."));
+    let events = room.ask(conn, &add("b", "Garden")).await;
+    assert!(events.contains(&done("b", None)), "{events:?}");
+    let told = |all: &aere_wire::Projects| {
+        let mut its = all.projects.iter();
+        let one = its.find(|one| one.id.to_string().to_lowercase() == project);
+        one.map(|one| (one.name.clone(), one.icon.clone(), one.folder_line.clone()))
+    };
+    room.wait(SECOND).await;
+    let mut events = events;
+    events.extend(room.events(conn));
+    let line = "No folder \u{00B7} a scratch folder".to_owned();
+    let icon = Some("stamp:moon:moss".to_owned());
+    let all = list(events);
+    assert_eq!(told(&all), Some(("Garden".into(), icon, line.clone())));
+
+    // The next list says nothing of icons that are the same.
+    let rename = |id: &str| {
+        asked(
+            json!({ "project": { "id": id, "_1": { "rename": { "project": project, "name": "Shed" } } } }),
+        )
+    };
+    room.engine.told();
+    assert_eq!(room.press(conn, &rename("c")).await, None);
+    let mut now = room
+        .engine
+        .state()
+        .projects
+        .last()
+        .cloned()
+        .expect("it is there");
+    now.name = "Shed".into();
+    room.engine.happen(loft_protocol::Event::ProjectUpdated {
+        project: now.clone(),
+    });
+    // (It hears it, and then says it.)
+    room.wait(Duration::ZERO).await;
+    room.wait(SECOND).await;
+    let all = list(room.events(conn));
+    assert_eq!(told(&all), Some(("Shed".into(), None, line)));
+
+    // Put away, it is out of the list, and nothing is done in it.
+    let archive =
+        asked(json!({ "project": { "id": "d", "_1": { "archive": { "project": project } } } }));
+    room.engine.told();
+    assert_eq!(room.press(conn, &archive).await, None);
+    let told_engine = room.engine.told();
+    assert!(
+        matches!(
+            &told_engine[..],
+            [Request::ArchiveProject { archived: true, .. }]
+        ),
+        "{told_engine:?}"
+    );
+    now.is_archived = true;
+    room.engine
+        .happen(loft_protocol::Event::ProjectUpdated { project: now });
+    // (It hears it, and then says it.)
+    room.wait(Duration::ZERO).await;
+    room.wait(SECOND).await;
+    let all = list(room.events(conn));
+    assert_eq!(told(&all), None);
+    assert!(room.press(conn, &rename("e")).await.is_some());
+}
+
+/// A project's picture goes to the phone, and nothing that is none: then its stamp does.
+#[tokio::test]
+async fn only_a_small_picture_stands_in_for_a_stamp() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let png = |size: usize| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(size, 7);
+        bytes
+    };
+    let mut now = room.engine.state().projects[0].clone();
+    let id = now.id.to_string();
+    let stamp = now.stamp.name();
+    for (name, bytes, is_shown) in [
+        ("small.png", png(100), true),
+        ("large.png", png(100_001), false),
+        ("notes.png", b"a secret".to_vec(), false),
+        ("empty.png", Vec::new(), false),
+    ] {
+        let file = room.home.join(name);
+        std::fs::write(&file, bytes).expect("written");
+        now.icon = Some(file.to_string_lossy().into_owned());
+        let project = now.clone();
+        room.engine
+            .happen(loft_protocol::Event::ProjectUpdated { project });
+        // (It hears it, and then says it.)
+        room.wait(Duration::ZERO).await;
+        room.wait(SECOND).await;
+        // (Nothing is said again that is the same.)
+        let lists = room
+            .events(conn)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Projects { projects } => Some(*projects),
+                _ => None,
+            });
+        let mut its = lists.flat_map(|all| all.projects);
+        let icon = its
+            .find(|one| one.id.to_string().eq_ignore_ascii_case(&id))
+            .and_then(|one| one.icon);
+        match icon {
+            Some(icon) if is_shown => assert!(icon.starts_with("picture\niVBOR"), "{icon}"),
+            Some(icon) => assert_eq!(icon, stamp, "{name}"),
+            None => assert!(name != "small.png" && name != "large.png", "{name}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chat_in_a_folder_is_outside_projects() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let new = new_chat(
+        "a",
+        json!({ "folder": "~/code/other", "setup": { "ownCopy": false, "picks": {} } }),
+    );
+    assert_eq!(room.press(conn, &new).await, None);
+    let made = room.engine.state().threads.last().cloned().expect("a chat");
+    assert_eq!(made.project_id.as_str(), CHATS);
+    let other = loft_config::canonicalize(room.home.join("code/other")).expect("it is there");
+    assert_eq!(made.folder.map(std::path::PathBuf::from), Some(other));
+    assert_eq!(
+        room.engine.state().projects.len(),
+        2,
+        "no project was made for it"
+    );
+    assert!(!made.workspace.is_apart(), "it was to be the files");
+
+    // A copy, unless the person said otherwise.
+    let ways = [
+        json!({ "ownCopy": true, "picks": {} }),
+        json!({ "picks": {} }),
+    ];
+    for (n, setup) in ways.into_iter().enumerate() {
+        let new = new_chat(
+            &format!("b{n}"),
+            json!({ "chat": format!("AB12CD34-0000-4000-8000-0000000000F{n}"), "folder": "~/code/other", "setup": setup }),
+        );
+        assert_eq!(room.press(conn, &new).await, None);
+        let made = room.engine.state().threads.last().cloned().expect("a chat");
+        assert!(made.workspace.is_apart(), "{:?}", made.workspace);
+    }
 }
 
 /// The models a phone was last told: under which heading, by what name, and what pays for it.

@@ -293,13 +293,10 @@ mod imp {
                 }
             });
         }
-        crate::project_icon::image(project).map(crate::pictures::file)
-    }
-
-    /// Icons may have changed: look again.
-    pub fn forget_project_icons() {
-        crate::project_icon::forget();
-        elsewhere::forget_project_icons();
+        project
+            .icon
+            .as_ref()
+            .map(|path| crate::pictures::file(path.into()))
     }
 
     /// Whether `thread` is on another computer (a window on an SSH host):
@@ -416,22 +413,6 @@ mod imp {
                 let host = e.projects.get(project)?;
                 Some(e.clients.get(host).cloned())
             })
-        }
-
-        pub fn forget_project_icons() {
-            with(|e| {
-                let mut freed = 0;
-                e.images.retain(|key, picture| {
-                    if !key.starts_with("project-icon\u{0}") {
-                        return true;
-                    }
-                    if let Picture::Ready(_, len, _) = picture {
-                        freed += *len;
-                    }
-                    false
-                });
-                e.image_bytes = e.image_bytes.saturating_sub(freed);
-            });
         }
 
         pub fn ratio(key: &str) -> Option<f32> {
@@ -987,22 +968,6 @@ mod imp {
         picture(key, PathBuf::new(), move |_| Request::ProjectIcon {
             project_id: id.clone(),
         })
-    }
-
-    pub fn forget_project_icons() {
-        with(|h| {
-            let mut freed = 0;
-            h.images.retain(|key, picture| {
-                if !key.starts_with(PROJECT_ICON) {
-                    return true;
-                }
-                if let Picture::Ready(_, len, _) = picture {
-                    freed += *len;
-                }
-                false
-            });
-            h.image_bytes = h.image_bytes.saturating_sub(freed);
-        });
     }
 
     /// End this browser's session: the page signs out and goes back to

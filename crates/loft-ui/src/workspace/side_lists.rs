@@ -62,7 +62,15 @@ pub(super) struct Finds<'a> {
 impl<'a> Look<'a, '_> {
     pub fn lists(&self) -> Lists<'a> {
         let is_plain = |p: &Project| self.plain.contains(&p.id);
-        let own: Vec<&Project> = self.projects.iter().filter(|p| !is_plain(p)).collect();
+        // What was put away is only found.
+        let is_away = |p: &Project| p.is_archived && self.finds.is_none();
+        let away: HashSet<&ProjectId> = (self.projects.iter())
+            .filter(|p| is_away(p))
+            .map(|p| &p.id)
+            .collect();
+        let own: Vec<&Project> = (self.projects.iter())
+            .filter(|p| !is_plain(p) && !is_away(p))
+            .collect();
         let place: HashMap<&ProjectId, usize> =
             own.iter().enumerate().map(|(at, p)| (&p.id, at)).collect();
         let mut projects: Vec<_> = (own.into_iter())
@@ -88,7 +96,7 @@ impl<'a> Look<'a, '_> {
                 // What is closed is out of sight, and a project's threads are on its page.
                 None => thread.status != ThreadStatus::Archived,
             };
-            if !is_wanted || !(self.is_listed)(thread) {
+            if !is_wanted || away.contains(&thread.project_id) || !(self.is_listed)(thread) {
                 continue;
             }
             if pinned.contains(&thread.id)

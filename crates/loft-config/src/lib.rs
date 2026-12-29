@@ -155,7 +155,13 @@ impl Paths {
         self.home.join("kept")
     }
 
-    /// New projects (made from a name) live here, a folder each.
+    /// Where projects without a folder work: one for each that Aere makes, and
+    /// in it one for each of its threads.
+    pub fn scratch_dir(&self) -> PathBuf {
+        self.home.join("scratch")
+    }
+
+    /// New repositories (made from a name) live here, a folder each.
     pub fn projects_dir(&self) -> PathBuf {
         self.home.join("projects")
     }

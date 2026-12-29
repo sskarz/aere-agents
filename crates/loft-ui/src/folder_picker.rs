@@ -326,7 +326,8 @@ impl FolderPicker {
             .workspace
             .projects
             .iter()
-            .filter_map(|p| Path::new(&p.root_path).parent().map(Path::to_path_buf))
+            .flat_map(|p| &p.folders)
+            .filter_map(|folder| Path::new(&folder.path).parent().map(Path::to_path_buf))
             .collect();
         parents.sort();
         parents.dedup();
@@ -405,7 +406,8 @@ impl Render for FolderPicker {
             .projects
             .iter()
             .filter(|_| !self.is_plain)
-            .map(|p| PathBuf::from(&p.root_path))
+            .flat_map(|p| &p.folders)
+            .map(|folder| PathBuf::from(&folder.path))
             .collect();
         let rows: Vec<Entry> = self.visible().into_iter().cloned().collect();
         if self.highlighted >= rows.len() {
@@ -640,12 +642,7 @@ impl Render for FolderPicker {
                             .cursor_pointer()
                             .hover(|d| d.text_color(p.foreground))
                             .child("System picker…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.is_plain {
-                                    cx.emit(FolderPickerEvent::Close);
-                                }
-                                system_picker(this.store.clone(), this.is_plain, cx);
-                            })),
+                            .on_click(cx.listener(|_, _, window, cx| system_picker(window, cx))),
                     ),
             )
     }
@@ -668,33 +665,41 @@ fn key(k: &'static str, what: &'static str, p: &Palette) -> AnyElement {
 }
 
 /// The macOS folder dialog, for when it's really wanted.
-/// A plain one hears of the folder itself, the others are gone by then.
-fn system_picker(store: Entity<AppStore>, is_plain: bool, cx: &mut Context<FolderPicker>) {
-    let prompt = if is_plain {
-        "Add Folder"
-    } else {
-        "Add project"
-    };
+fn system_picker(window: &mut Window, cx: &mut Context<FolderPicker>) {
     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some(prompt.into()),
+        prompt: Some("Add".into()),
     });
-    cx.spawn(async move |this, cx| {
-        if let Ok(Ok(Some(paths))) = rx.await
-            && let Some(path) = paths.into_iter().next()
-        {
-            if is_plain {
-                _ = this.update(cx, |_, cx| cx.emit(FolderPickerEvent::Pick(path)));
-                return;
-            }
-            store.update(cx, |s, cx| {
-                s.add_project(path.to_string_lossy().into_owned(), cx)
-            });
+    cx.spawn_in(window, async move |this, cx| {
+        let paths = chosen(rx, cx).await.unwrap_or_default();
+        if let Some(path) = paths.into_iter().next() {
+            _ = this.update(cx, |_, cx| cx.emit(FolderPickerEvent::Pick(path)));
         }
     })
     .detach();
+}
+
+/// What was picked in the system's own file window. `None`, and the person is
+/// told, where there is no such window: some Linux desktops come without.
+pub(crate) async fn chosen(
+    panel: futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> Option<Vec<PathBuf>> {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::Notification;
+    let err = match panel.await {
+        Ok(Err(err)) => err,
+        Ok(Ok(Some(paths))) => return Some(paths),
+        _ => return Some(vec![]),
+    };
+    tracing::warn!("no file window: {err:#}");
+    _ = cx.update(|window, cx| {
+        let words = "The file window didn't open.";
+        window.push_notification(Notification::error(words), cx);
+    });
+    None
 }
 
 pub fn home() -> PathBuf {

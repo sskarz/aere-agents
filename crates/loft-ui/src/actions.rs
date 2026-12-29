@@ -36,6 +36,7 @@ use std::rc::Rc;
 pub(crate) struct Action {
     pub name: String,
     pub command: String,
+    pub folder: Option<String>,
     pub preview_url: Option<String>,
     pub icon: IconName,
     /// Whether the person allowed this very command in this project.
@@ -48,6 +49,7 @@ impl From<ProjectAction> for Action {
             icon: icon_for(&action.name, action.icon.as_deref()),
             name: action.name,
             command: action.command,
+            folder: action.folder,
             preview_url: action.preview_url,
             allowed: action.allowed,
         }
@@ -116,22 +118,26 @@ fn guessed_icon(name: &str) -> IconName {
     }
 }
 
-/// Each project's actions as last read, for the header and the palette.
+/// Each thread's actions as last read, for the header and the palette.
 #[derive(Default)]
 pub(crate) struct ActionCache {
-    by_project: HashMap<ProjectId, Rc<[Action]>>,
+    by_thread: HashMap<ThreadId, Rc<[Action]>>,
 }
 
-/// Ask the daemon for a project's actions, as its config file has them now.
+/// Ask the daemon for a thread's actions, as the config files of its folders have them now.
 fn fetch(
     store: &AppStore,
     project_id: ProjectId,
+    thread_id: ThreadId,
 ) -> impl Future<Output = Result<Vec<Action>, ErrorBody>> + 'static {
     let client = store.client();
     async move {
         match client {
             Some(client) => match client
-                .request(Request::ProjectActions { project_id })
+                .request(Request::ProjectActions {
+                    project_id,
+                    thread_id: Some(thread_id),
+                })
                 .await?
             {
                 Response::Actions { actions } => Ok(actions.into_iter().map(Into::into).collect()),
@@ -149,32 +155,37 @@ fn fetch(
 }
 
 impl AppStore {
-    /// The project's actions as last read. None for a browser session that
+    /// The thread's actions as last read. None for a browser session that
     /// may not open terminals: there is nowhere to run one.
-    pub(crate) fn project_actions(&self, project_id: &ProjectId) -> Rc<[Action]> {
+    pub(crate) fn thread_actions(&self, thread_id: &ThreadId) -> Rc<[Action]> {
         self.actions
-            .by_project
-            .get(project_id)
+            .by_thread
+            .get(thread_id)
             .filter(|_| self.terminals_allowed())
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Read the project's actions again; views redraw if they changed.
-    pub(crate) fn refresh_actions(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        let fetched = fetch(self, project_id.clone());
+    /// Read the thread's actions again; views redraw if they changed.
+    pub(crate) fn refresh_actions(
+        &mut self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        cx: &mut Context<Self>,
+    ) {
+        let fetched = fetch(self, project_id, thread_id.clone());
         cx.spawn(async move |this, cx| {
             if let Ok(actions) = fetched.await {
-                let _ = this.update(cx, |this, cx| this.set_actions(project_id, actions, cx));
+                let _ = this.update(cx, |this, cx| this.set_actions(thread_id, actions, cx));
             }
         })
         .detach();
     }
 
-    fn set_actions(&mut self, project_id: ProjectId, actions: Vec<Action>, cx: &mut Context<Self>) {
-        let known = self.actions.by_project.get(&project_id);
+    fn set_actions(&mut self, thread_id: ThreadId, actions: Vec<Action>, cx: &mut Context<Self>) {
+        let known = self.actions.by_thread.get(&thread_id);
         if known.map_or(&[][..], |a| &a[..]) != actions.as_slice() {
-            self.actions.by_project.insert(project_id, actions.into());
+            self.actions.by_thread.insert(thread_id, actions.into());
             cx.notify();
         }
     }
@@ -185,9 +196,9 @@ impl AppStore {
 pub(crate) struct ActionsBar {
     /// Where the control is (its menu opens under it).
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The thread, and its last finished turn, the actions were last read
-    /// for: another of either and they are read again.
-    read_for: Option<(ThreadId, Option<TurnId>)>,
+    /// The thread, where it works, and its last finished turn, the actions
+    /// were last read for: another of them and they are read again.
+    read_for: Option<(ThreadId, String, Option<String>, Option<TurnId>)>,
 }
 
 impl ActionsBar {
@@ -216,15 +227,20 @@ impl WorkspaceView {
             .and_then(|t| t.read(cx).model.as_ref()?.last_turn())
             .filter(|turn| turn.status.is_terminal())
             .map(|turn| turn.id.clone());
-        let read_for = Some((thread.id.clone(), finished));
+        let read_for = Some((
+            thread.id.clone(),
+            thread.cwd.clone(),
+            thread.folder.clone(),
+            finished,
+        ));
         if self.actions_bar.read_for != read_for {
             self.actions_bar.read_for = read_for;
-            let project = thread.project_id.clone();
+            let (project, id) = (thread.project_id.clone(), thread.id.clone());
             self.store
-                .update(cx, |s, cx| s.refresh_actions(project, cx));
+                .update(cx, |s, cx| s.refresh_actions(project, id, cx));
         }
 
-        let actions = self.store.read(cx).project_actions(&thread.project_id);
+        let actions = self.store.read(cx).thread_actions(&thread.id);
         let first = actions.first()?.clone();
         let more = actions.len() > 1;
         // Each part rounds its own outer corners (inside the border's).
@@ -299,18 +315,9 @@ impl WorkspaceView {
             return;
         };
         let store = self.store.read(cx);
-        let Some(project_id) = store
-            .workspace
-            .threads
-            .iter()
-            .find(|t| &t.id == thread_id)
-            .map(|t| t.project_id.clone())
-        else {
-            return;
-        };
         let (view, handle) = (cx.weak_entity(), window.window_handle());
         let entries = store
-            .project_actions(&project_id)
+            .thread_actions(thread_id)
             .iter()
             .map(|action| {
                 let (view, id, name) = (view.clone(), thread_id.clone(), action.name.clone());
@@ -347,15 +354,15 @@ impl WorkspaceView {
         else {
             return;
         };
-        let fetched = fetch(store, project_id.clone());
-        let project = project_id.clone();
+        let fetched = fetch(store, project_id.clone(), thread_id.clone());
+        let (project, id) = (project_id.clone(), thread_id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let fetched = fetched.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let found = fetched.map(|actions| {
                     let action = actions.iter().find(|a| a.name == name).cloned();
                     this.store
-                        .update(cx, |s, cx| s.set_actions(project_id, actions, cx));
+                        .update(cx, |s, cx| s.set_actions(id, actions, cx));
                     action
                 });
                 match found {
@@ -396,9 +403,11 @@ impl WorkspaceView {
         };
         let allowed = client.request(Request::AllowCommands {
             project_id,
-            commands: vec![action.command.clone()],
-            // (An action is the project's, not the chat's.)
-            thread_id: None,
+            thread_id: Some(thread_id.clone()),
+            commands: vec![ProjectAction::allowed_as(
+                &action.command,
+                action.folder.as_deref(),
+            )],
         });
         cx.spawn_in(window, async move |this, cx| {
             let allowed = allowed.await;
@@ -428,8 +437,9 @@ impl WorkspaceView {
             self.show_preview(thread_id, url, window, cx);
         }
         let (name, command) = (action.name.clone(), action.command.clone());
+        let folder = action.folder.clone();
         self.panel.update(cx, |panel, cx| {
-            panel.run_action(thread_id, &name, command, window, cx)
+            panel.run_action(thread_id, &name, command, folder, window, cx)
         });
         cx.notify();
     }
@@ -531,6 +541,7 @@ mod tests {
 
     fn action(name: &str, icon: Option<&str>) -> Action {
         ProjectAction {
+            folder: None,
             name: name.into(),
             command: "true".into(),
             icon: icon.map(str::to_owned),

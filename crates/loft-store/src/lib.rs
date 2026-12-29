@@ -196,6 +196,20 @@ const MIGRATIONS: &[&str] = &[
             (SELECT used_at_ms FROM marks WHERE thread_id = threads.id))
         WHERE json_valid(data) AND id IN (SELECT thread_id FROM marks);
     "#,
+    // 10: several projects may work in the same folder, and one's folder can
+    // change. (SQLite can't take a UNIQUE away: the table is made anew.)
+    r#"
+    CREATE TABLE projects_new (
+        id            TEXT PRIMARY KEY,
+        root_path     TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        data          TEXT NOT NULL
+    );
+    INSERT INTO projects_new SELECT id, root_path, created_at_ms, data FROM projects;
+    DROP TABLE projects;
+    ALTER TABLE projects_new RENAME TO projects;
+    CREATE INDEX projects_root ON projects(root_path);
+    "#,
 ];
 
 const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
@@ -455,16 +469,31 @@ impl Store {
             self.copy_to(copy)
                 .context("copying what is there before the upgrade")?;
         }
+        // A table that others refer to may be made anew: that is looked at
+        // again before each step counts. (Inside a transaction the setting
+        // does nothing.)
+        self.conn.pragma_update(None, "foreign_keys", false)?;
+        let done = self.migrate_from(version);
+        self.conn.pragma_update(None, "foreign_keys", true)?;
+        done?;
+        self.rewrite();
+        self.empty_log();
+        Ok(())
+    }
+
+    fn migrate_from(&mut self, version: usize) -> Result<()> {
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = self.conn.transaction()?;
+            let lost = "SELECT COUNT(*) FROM pragma_foreign_key_check";
+            let before: i64 = tx.query_row(lost, [], |r| r.get(0))?;
             tx.execute_batch(sql)
                 .with_context(|| format!("migration {}", i + 1))?;
+            let after: i64 = tx.query_row(lost, [], |r| r.get(0))?;
+            anyhow::ensure!(after <= before, "migration {} lost something", i + 1);
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
             tracing::info!(version = i + 1, "applied migration");
         }
-        self.rewrite();
-        self.empty_log();
         Ok(())
     }
 
@@ -794,7 +823,10 @@ impl Store {
 
     /// With those set aside: for what must not take their folders for free.
     pub fn projects_and_aside(&self) -> Result<Vec<Project>> {
-        self.query_data("SELECT data FROM projects ORDER BY created_at_ms", [])
+        self.query_data(
+            "SELECT data FROM projects ORDER BY created_at_ms, rowid",
+            [],
+        )
     }
 
     pub fn project(&self, id: &ProjectId) -> Result<Option<Project>> {
@@ -808,6 +840,8 @@ impl Store {
         self.query_one("SELECT data FROM projects WHERE id = ?1", [id.as_str()])
     }
 
+    /// The project whose (first) folder this is: the oldest, if there are
+    /// several.
     pub fn project_by_path(&self, root_path: &str) -> Result<Option<Project>> {
         let project = self.project_by_path_even_aside(root_path)?;
         Ok(project.filter(|project| !self.aside.projects.contains(&project.id)))
@@ -815,7 +849,7 @@ impl Store {
 
     pub fn project_by_path_even_aside(&self, root_path: &str) -> Result<Option<Project>> {
         self.query_one(
-            "SELECT data FROM projects WHERE root_path = ?1",
+            "SELECT data FROM projects WHERE root_path = ?1 ORDER BY created_at_ms, rowid LIMIT 1",
             [root_path],
         )
     }
@@ -1435,8 +1469,8 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
         }
         Event::ProjectUpdated { project } => {
             conn.execute(
-                "UPDATE projects SET data = ?2 WHERE id = ?1",
-                params![project.id.as_str(), json(project)?],
+                "UPDATE projects SET data = ?2, root_path = ?3 WHERE id = ?1",
+                params![project.id.as_str(), json(project)?, project.root_path],
             )?;
         }
         Event::ProjectRemoved { project_id } => {
@@ -1570,6 +1604,9 @@ mod tests {
             name: "p".into(),
             root_path: "/tmp/p".into(),
             created_at_ms: 1,
+            folders: Vec::new(),
+            stamp: Default::default(),
+            is_archived: false,
             defaults: Default::default(),
             icon: None,
             is_muted: false,
@@ -1740,6 +1777,7 @@ mod tests {
             title: "t".into(),
             harness: HarnessId::claude(),
             cwd: project.root_path.clone(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,
@@ -2597,6 +2635,70 @@ mod tests {
         assert_eq!(found, [1]);
         let last = store.find_item_newest_first(&good.id, |item| (item.ordinal == 0).then_some(()));
         assert_eq!(last.unwrap(), None);
+    }
+
+    /// Two may have the same folder, and one's folder can change: also in a
+    /// store from before that.
+    #[test]
+    fn projects_may_share_a_folder() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (mut first, second) = (project(), project());
+        let of_first = thread(&first);
+        store
+            .commit(vec![
+                Event::ProjectAdded {
+                    project: first.clone(),
+                },
+                Event::ThreadCreated {
+                    thread: of_first.clone(),
+                },
+            ])
+            .unwrap();
+        // As it was made until then.
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 CREATE TABLE before (id TEXT PRIMARY KEY, root_path TEXT NOT NULL UNIQUE,
+                     created_at_ms INTEGER NOT NULL, data TEXT NOT NULL);
+                 INSERT INTO before SELECT * FROM projects;
+                 DROP TABLE projects;
+                 ALTER TABLE before RENAME TO projects;
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        let add = || {
+            vec![Event::ProjectAdded {
+                project: second.clone(),
+            }]
+        };
+        assert!(store.commit(add()).is_err(), "it isn't as it was");
+        store.migrate().unwrap();
+        assert_eq!(store.projects().unwrap(), [first.clone()]);
+        assert_eq!(store.threads().unwrap(), [of_first]);
+
+        store.commit(add()).unwrap();
+        let found = |store: &Store, path| store.project_by_path(path).unwrap().map(|p| p.id);
+        assert_eq!(found(&store, "/tmp/p"), Some(first.id.clone()));
+        first.root_path = "/tmp/elsewhere".into();
+        store
+            .commit(vec![Event::ProjectUpdated {
+                project: first.clone(),
+            }])
+            .unwrap();
+        assert_eq!(found(&store, "/tmp/p"), Some(second.id.clone()));
+        assert_eq!(found(&store, "/tmp/elsewhere"), Some(first.id.clone()));
+        // Threads still need their project.
+        let mut astray = thread(&second);
+        astray.project_id = ProjectId::new();
+        let astray = vec![Event::ThreadCreated { thread: astray }];
+        assert!(store.commit(astray).is_err());
+        // It goes with its last thread only.
+        let gone = vec![Event::ProjectRemoved {
+            project_id: first.id.clone(),
+        }];
+        assert!(store.commit(gone).is_err());
     }
 
     #[test]

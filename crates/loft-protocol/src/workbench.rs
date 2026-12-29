@@ -139,6 +139,9 @@ pub struct ProjectAction {
     pub name: String,
     /// Typed into a shell in the thread's folder.
     pub command: String,
+    /// Or in this one of the folders that the thread works on together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// A Lucide icon name, if the project chose one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -149,6 +152,16 @@ pub struct ProjectAction {
     /// are shown it and asked before it is typed (`Request::AllowCommands`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allowed: bool,
+}
+
+impl ProjectAction {
+    /// What the person allows with a yes to it (`Request::AllowCommands`): the command, in one folder of several.
+    pub fn allowed_as(command: &str, folder: Option<&str>) -> String {
+        match folder {
+            Some(folder) => format!("{folder}: {command}"),
+            None => command.to_owned(),
+        }
+    }
 }
 
 /// The reattach key (`Request::TerminalOpen`) of the terminal a thread
@@ -225,6 +238,7 @@ mod tests {
             rows: 24,
             key: Some(action_terminal_key("thread:t", "Dev")),
             command: Some("npm run dev".into()),
+            folder: Some("site".into()),
         };
         let json = serde_json::to_string(&with).unwrap();
         assert!(json.contains(r#""command":"npm run dev""#), "{json}");
@@ -234,6 +248,7 @@ mod tests {
     #[test]
     fn an_action_leaves_out_what_it_has_not() {
         let action = ProjectAction {
+            folder: None,
             name: "Test".into(),
             command: "npm test".into(),
             icon: None,

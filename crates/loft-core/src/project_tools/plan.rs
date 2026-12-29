@@ -1,7 +1,7 @@
 // Added for Aere Agents.
 //! What a coordinator proposes, and the person starts from its card.
 
-use super::{Caller, Core, Done, blocking, number, place_apart, plain};
+use super::{Caller, Core, Done, number, plain};
 use crate::agent_limits::{has_more, one_line, thread_level, writer};
 use crate::projects::{MAX_PLANS, Plan, plan_body, plan_on};
 use crate::thread::{Outgoing, ThreadCmd};
@@ -14,7 +14,6 @@ use loft_protocol::{
     Response, StartedBy, Thread, ThreadId,
 };
 use loft_store::now_ms;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A plan's card, and what is on it.
@@ -72,9 +71,6 @@ impl Core {
         let gone = || ErrorBody::new(ErrorCode::NotFound, "the project has no coordinator");
         let chat = self.coordinator_of(project).ok_or_else(gone)?;
         let project = self.project(project)?;
-        let root = PathBuf::from(&project.root_path);
-        let has_commits = blocking(move || Ok(loft_git::has_commits(&root))).await;
-        let has_commits = has_commits.unwrap_or(false);
         // (Its mode, as it is now.)
         let me = self.load_thread(&chat)?;
         let steps = self.plan(&me.id, card)?.plan.steps;
@@ -94,7 +90,7 @@ impl Core {
         for at in chosen {
             let created = self
                 .plan(&me.id, card)
-                .and_then(|there| self.create_planned(&project, &me, &there, at, has_commits));
+                .and_then(|there| self.create_planned(&project, &me, &there, at));
             match created {
                 Ok(None) => {}
                 Ok(Some(thread)) => {
@@ -133,7 +129,6 @@ impl Core {
         me: &Thread,
         seen: &Card,
         at: usize,
-        has_commits: bool,
     ) -> CoreResult<Option<Thread>> {
         let Plan { steps, by } = &seen.plan;
         let Some(step) = steps.get(at).filter(|step| step.started.is_none()) else {
@@ -147,7 +142,7 @@ impl Core {
             return Err(ErrorBody::new(ErrorCode::Harness, why));
         }
         let mut thread = self.new_thread(ThreadId::new(), project, harness, Some(step.title))?;
-        place_apart(&mut thread, None, has_commits);
+        self.place_apart(&mut thread, project, None)?;
         self.hold_to(&mut thread, me);
         if has_more(&thread, &by) {
             let most = thread_level(by.mode).min(thread_level(me.permission_mode));

@@ -641,6 +641,7 @@ mod tests {
             title: "Greet".into(),
             harness: loft_protocol::HarnessId::claude(),
             cwd: "/r".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,

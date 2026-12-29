@@ -959,6 +959,12 @@ impl State {
                     let named = Named::of(project);
                     if let Some(home) = self.homes.get_mut(&project.id) {
                         home.inbox.hear(now, named.heard());
+                        // What waited while it was archived is told now.
+                        if let Some(id) = home.coordinator.clone().filter(|_| !project.is_archived)
+                            && !coordinators.contains(&id)
+                        {
+                            coordinators.push(id);
+                        }
                     }
                     self.names.insert(project.id.clone(), named);
                 }
@@ -2090,6 +2096,7 @@ impl Core {
                 "chats outside projects have no coordinator",
             ));
         }
+        self.check_not_archived(&project)?;
         let thread = self.new_coordinator(&project, harness)?;
         let created = Event::ThreadCreated {
             thread: thread.clone(),
@@ -2263,7 +2270,10 @@ impl Core {
         project: &loft_protocol::Project,
         harness: HarnessId,
     ) -> CoreResult<Thread> {
-        let mut thread = self.new_thread(
+        // It works right in the project's folder: it does next to nothing
+        // there itself.
+        let mut thread = self.new_thread_at(
+            self.coordinators_place(project)?,
             ThreadId::new(),
             project,
             harness,
@@ -2273,9 +2283,6 @@ impl Core {
         self.seat_new(project, &mut thread);
         // (The project's is for its threads.)
         thread.effort = crate::thread_defaults(&self.config(), &thread.harness).2;
-        // It works right in the project's folder: it does next to nothing
-        // there itself.
-        thread.workspace = loft_protocol::ThreadWorkspace::Local;
         Ok(thread)
     }
 
@@ -2756,6 +2763,7 @@ impl Core {
             r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
         };
         if open.any(|r| r.id == request_id && begins(r))
+            && self.check_thread_goes_on(thread).is_ok()
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.
@@ -2993,6 +3001,10 @@ impl Core {
     /// Send the first message that waits for a thread. Fails if its agent
     /// can't start.
     pub(crate) async fn begin_waiting(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
+        if self.check_thread_goes_on(id).is_err() {
+            // What is in line stays there.
+            return Ok(());
+        }
         let queue = self.with_store(|s| s.queue(id))?;
         let text = queue.first().map_or("", |m| m.text.as_str());
         self.ensure_workspace(id, text).await?;

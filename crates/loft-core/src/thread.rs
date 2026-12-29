@@ -1835,6 +1835,10 @@ impl ThreadActor {
     /// that agents wrote to a coordinator the person stopped.
     fn send_first_queued(&mut self) -> CoreResult<Response> {
         self.write_end()?;
+        if self.core.is_put_away(&self.thread) {
+            // What is in line stays there.
+            return Ok(Response::Ok);
+        }
         if self.is_between() {
             // Then it does, by itself.
             self.send_next = true;
@@ -2387,7 +2391,9 @@ impl ThreadActor {
     /// got there first (a turn since clears the limit).
     fn on_limit_reset(&mut self, at: i64) {
         let limit = self.thread.limit.filter(|l| l.resume);
-        if limit.and_then(|l| l.resets_at_ms) != Some(at) || self.thread.is_resolved() {
+        // (In an archived project it is told again once that is back.)
+        let is_put_away = self.thread.is_resolved() || self.core.is_put_away(&self.thread);
+        if limit.and_then(|l| l.resets_at_ms) != Some(at) || is_put_away {
             return;
         }
         if self.waits_for.is_some() {
@@ -2871,6 +2877,11 @@ impl ThreadActor {
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
+        // Every turn begins here, whoever wants it.
+        if self.core.is_put_away(&self.thread) {
+            let why = crate::named_projects::ARCHIVED;
+            return Err(ErrorBody::new(ErrorCode::Conflict, why));
+        }
         if self.is_too_much(message.most.as_ref()) {
             return Err(too_much());
         }
@@ -3025,10 +3036,13 @@ impl ThreadActor {
         // conversation, and to the agent with this prompt.
         let renewed = match self.core.take_pending_note(&self.thread.id) {
             Some((notice, note)) => {
-                self.pending_note = Some(match self.pending_note.take() {
-                    Some(earlier) => format!("{earlier}\n{note}"),
-                    None => note,
-                });
+                // (What only the person reads comes without one.)
+                if !note.is_empty() {
+                    self.pending_note = Some(match self.pending_note.take() {
+                        Some(earlier) => format!("{earlier}\n{note}"),
+                        None => note,
+                    });
+                }
                 Some(Item {
                     id: ItemId::new(),
                     thread_id: self.thread.id.clone(),
@@ -3166,6 +3180,7 @@ impl ThreadActor {
         if !matches!(
             self.thread.workspace,
             loft_protocol::ThreadWorkspace::Worktree { .. }
+                | loft_protocol::ThreadWorkspace::Workbench { .. }
         ) {
             return Ok(None);
         }
@@ -3328,7 +3343,9 @@ impl ThreadActor {
         let mode = crate::agent_limits::thread_level(self.thread.permission_mode);
         mode != PermissionMode::FullAccess
             && (self.started_by_an_agent()
-                || !self.core.setup_approved(&self.thread.project_id, cmd))
+                || !self
+                    .core
+                    .setup_approved(&self.core.works_on(&self.thread), cmd))
     }
 
     fn started_by_an_agent(&self) -> bool {
@@ -3581,7 +3598,8 @@ impl ThreadActor {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !self.started_by_an_agent() && !is_elsewhere {
-                    self.core.approve_setup(&self.thread.project_id, &cmd);
+                    let works_on = self.core.works_on(&self.thread);
+                    self.core.approve_setup(&works_on, &cmd);
                 }
                 self.run_setup(turn, cmd)?;
             }
@@ -3616,8 +3634,13 @@ impl ThreadActor {
     const FILES_REQUEST: &'static str = "agentloft-project-files";
 
     fn ask_files(&mut self, harness: &dyn Harness, brings: Brings) -> CoreResult<()> {
-        let request =
-            crate::project_files::request(&self.thread.id, self.turn_id(), harness, &brings);
+        let request = crate::project_files::request(
+            &self.thread.id,
+            self.turn_id(),
+            harness,
+            &brings,
+            &self.thread.workspace,
+        );
         let id = request.id.clone();
         self.open_card(request, Self::FILES_REQUEST.to_owned())?;
         self.files_asked = Some((id, brings));
@@ -3650,13 +3673,13 @@ impl ThreadActor {
         let leaves_out = self
             .core
             .harness(&self.thread.harness)
-            .is_some_and(|harness| brings.can_be_left_out(&*harness));
+            .is_some_and(|h| brings.can_be_left_out(&*h, &self.thread.workspace));
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !is_elsewhere {
-                    let (project, cwd) = (&self.thread.project_id, Path::new(&self.thread.cwd));
+                    let works_on = self.core.works_on(&self.thread);
                     self.core
-                        .approve_all(project, cwd, &self.thread.harness, &brings);
+                        .approve_all(&works_on, &self.thread.harness, &brings);
                 }
                 self.files_answered.add(&self.thread.harness, &brings, true);
                 // Once more: the files may have changed while it was asked.
@@ -4318,8 +4341,9 @@ impl ThreadActor {
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
         let project = self.thread.project_id.clone();
         let answers = self.files_answered.clone();
+        let workspace = self.thread.workspace.clone();
         let find = move || {
-            let brought = core.project_files(&*harness, Path::new(&cwd));
+            let brought = core.project_files(&*harness, Path::new(&cwd), &workspace);
             let gives = core.given(&*harness, &project, &answers);
             (harness.id(), cwd, brought, gives)
         };
@@ -4339,6 +4363,7 @@ impl ThreadActor {
                 format!("harness `{}` is not available", self.thread.harness),
             )
         })?;
+        self.core.check_place(&self.thread)?;
         let full = self.thread.permission_mode == Some(PermissionMode::FullAccess);
         let id = &self.thread.harness;
         let found = self.files_found.take();
@@ -4347,14 +4372,18 @@ impl ThreadActor {
         let (own, mut gives) = match found {
             Some((_, _, brought, gives)) => (brought, gives),
             None => (
-                (self.core).project_files(&*harness, Path::new(&self.thread.cwd)),
+                self.core.project_files(
+                    &*harness,
+                    Path::new(&self.thread.cwd),
+                    &self.thread.workspace,
+                ),
                 give(),
             ),
         };
+        let works_on = self.core.works_on(&self.thread);
         let answer = |brought: &[Brought]| {
-            let (project, here) = (&self.thread.project_id, &self.files_answered);
-            let cwd = Path::new(&self.thread.cwd);
-            self.core.files_answer(project, cwd, id, here, brought)
+            let here = &self.files_answered;
+            self.core.files_answer(&works_on, id, here, brought)
         };
         if gives.brings.iter().any(|list| answer(list) == Some(true)) {
             // Agreed to since it was looked up.
@@ -5562,10 +5591,12 @@ impl ThreadActor {
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
         let is_completed = status == TurnStatus::Completed;
-        // One that was put away meanwhile stays so.
+        // One that was put away meanwhile stays so, by itself or with its
+        // project.
+        let is_put_away = self.thread.is_resolved() || self.core.is_put_away(&self.thread);
         let was_stopped = std::mem::take(&mut self.goes_after_stop);
         let goes_after = was_stopped && status == TurnStatus::Interrupted;
-        let goes_on = (is_completed || is_held || goes_after) && !self.thread.is_resolved();
+        let goes_on = (is_completed || is_held || goes_after) && !is_put_away;
         self.is_stopped_by_person = false;
         let line = &self.queue;
         // (Where what they wrote goes on after a stop, it does.)

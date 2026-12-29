@@ -151,6 +151,7 @@ impl Daemon {
                 mcp_bridge: opts.mcp_bridge.clone(),
                 worktrees_dir: paths.worktrees_dir(),
                 chats_dir: paths.chats_dir(),
+                scratch_dir: paths.scratch_dir(),
                 projects_dir: paths.projects_dir(),
                 notes_dir: Some(paths.notes_dir()),
                 artifacts_file: Some(paths.artifacts_file()),

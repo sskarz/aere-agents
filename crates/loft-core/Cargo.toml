@@ -53,6 +53,7 @@ sha2 = "0.10"
 # has "alice.github.io". The list is in the crate, nothing is fetched.
 psl = "2"
 base64.workspace = true
+unicode-normalization.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Agents' capture tools (pages/capture): screenshots with labels and diffs,
 # and recordings kept at one size. Agents also look at artifacts that are

@@ -305,27 +305,47 @@ impl Core {
         }
     }
 
+    /// Whether a browser session may give these folders to a project or a
+    /// chat.
+    fn check_remote_folders<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a str>,
+    ) -> CoreResult<()> {
+        let mut allowed = self.project_parents();
+        allowed.extend(self.work_roots()?);
+        for folder in folders {
+            if confine(&expand_tilde(folder.trim()), &allowed).is_none() {
+                return Err(forbidden("A folder from elsewhere"));
+            }
+        }
+        Ok(())
+    }
+
     /// Folders Agentloft works in: every project and every thread's folder
     /// (worktrees included).
     fn work_roots(&self) -> CoreResult<Vec<PathBuf>> {
         let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
         let mut roots: Vec<PathBuf> = projects
-            .into_iter()
-            .map(|p| PathBuf::from(p.root_path))
+            .iter()
+            .flat_map(|p| std::iter::once(&p.root_path).chain(p.folders.iter().map(|f| &f.path)))
+            .map(PathBuf::from)
             .collect();
+        let picked = (threads.iter())
+            .filter(|t| t.status != loft_protocol::ThreadStatus::Archived)
+            .filter_map(|t| t.folder.as_ref());
+        let cwds = threads.iter().map(|t| &t.cwd).filter(|cwd| !cwd.is_empty());
         roots.extend(
-            threads
-                .into_iter()
-                .filter(|t| !t.cwd.is_empty())
-                .map(|t| PathBuf::from(t.cwd))
-                .filter(|cwd| !self.holds_a_home(cwd)),
+            picked
+                .chain(cwds)
+                .map(PathBuf::from)
+                .filter(|folder| !self.holds_a_home(folder)),
         );
         Ok(roots)
     }
 
-    /// Whether the person's home or ours is in `cwd`. An agent's earlier
-    /// chat may have run there, and that one chat doesn't open all of it to
-    /// a remote session. A project there does.
+    /// Whether the person's home or ours is in `cwd`. A chat may work there,
+    /// an agent's earlier one say, and that one chat doesn't open all of it
+    /// to a remote session. A project there does.
     fn holds_a_home(&self, cwd: &Path) -> bool {
         let real = |path: PathBuf| loft_config::canonicalize(&path).unwrap_or(path);
         let env = self.env();
@@ -343,10 +363,14 @@ impl Core {
         let cwd = self.root_dir(root)?;
         let projects = || self.with_store(|s| s.projects());
         if self.holds_a_home(&cwd)
-            && !(projects()?.iter()).any(|project| {
-                let root = loft_config::canonicalize(&project.root_path);
-                root.is_ok() && root.ok() == loft_config::canonicalize(&cwd).ok()
-            })
+            && !(projects()?.iter())
+                .flat_map(|p| {
+                    std::iter::once(&p.root_path).chain(p.folders.iter().map(|f| &f.path))
+                })
+                .any(|folder| {
+                    let folder = loft_config::canonicalize(folder);
+                    folder.is_ok() && folder.ok() == loft_config::canonicalize(&cwd).ok()
+                })
         {
             return Err(forbidden("All of the home folder"));
         }
@@ -650,7 +674,6 @@ impl Core {
         match req {
             // Thread and conversation work: the product itself.
             Request::Ping
-            | Request::CreateChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
             | Request::StartPlanned { .. }
@@ -714,6 +737,7 @@ impl Core {
             // Projects that already exist.
             | Request::RenameProject { .. }
             | Request::MuteProject { .. }
+            | Request::ArchiveProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectContext { .. }
@@ -853,6 +877,25 @@ impl Core {
             Request::CloneProject { parent, .. } => {
                 inside(parent, &self.project_parents(), "Cloning elsewhere")
             }
+            // A project works where projects are kept, or in a folder that is
+            // one's already. Its picture comes with the request.
+            Request::NewProject { folders, .. } => {
+                self.check_remote_folders(folders.iter().map(|f| f.path.as_str()))
+            }
+            Request::EditProject { project_id, folders, .. } => {
+                // (What it has stays, also when its disk isn't there now.)
+                let had = self.project(project_id)?.folders;
+                let picked = folders.iter().flatten().map(|f| f.path.as_str());
+                self.check_remote_folders(picked.filter(|path| had.iter().all(|f| f.path != *path)))
+            }
+            Request::CreateChat { folder, .. } | Request::SetChatFolder { folder, .. } => {
+                self.check_remote_folders(folder.as_deref())
+            }
+            Request::LookAtFolder { path } => {
+                self.check_remote_folders([path.as_str()])
+            }
+            // Browsing folders is the desktop app's (ADR-0016).
+            Request::FindFolders { .. } => Err(forbidden("Looking through folders")),
             // An icon is copied into Agentloft's home and then readable:
             // only from the project's own folder.
             Request::SetProjectIcon { project_id, icon } => match icon.as_deref().map(str::trim) {
@@ -1677,6 +1720,7 @@ mod tests {
         async fn of(f: &Fixture, id: &ProjectId) -> CoreResult<Vec<loft_protocol::ProjectAction>> {
             let req = Request::ProjectActions {
                 project_id: id.clone(),
+                thread_id: None,
             };
             match remote(f, req).await? {
                 Response::Actions { actions } => Ok(actions),
@@ -1700,6 +1744,7 @@ mod tests {
             found,
             vec![
                 loft_protocol::ProjectAction {
+                    folder: None,
                     name: "Dev".into(),
                     command: "npm run dev".into(),
                     icon: Some("play".into()),
@@ -1707,6 +1752,7 @@ mod tests {
                     allowed: false,
                 },
                 loft_protocol::ProjectAction {
+                    folder: None,
                     name: "Test".into(),
                     command: "npm test".into(),
                     icon: None,
@@ -1739,6 +1785,7 @@ mod tests {
             cols: 80,
             rows: 24,
             key: None,
+            folder: None,
             command: Some("id".into()),
         };
         assert!(is_forbidden(&remote(&f, open()).await));
@@ -1766,8 +1813,8 @@ mod tests {
         // A yes to a command is worth a terminal.
         let allow = Request::AllowCommands {
             project_id: f.project_id.clone(),
-            commands: vec!["id".into()],
             thread_id: None,
+            commands: vec!["id".into()],
         };
         assert!(f.core.check_remote(&allow, &WEB).is_err());
         assert!(f.core.check_remote(&allow, &with_terminal).is_ok());

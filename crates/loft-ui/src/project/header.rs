@@ -85,6 +85,7 @@ impl WorkspaceView {
                 .child(menu.entries.clone());
             deferred(menu).with_priority(1)
         });
+        let icon = self.page_icon(project, 26., p, cx);
         div()
             .relative()
             .flex()
@@ -92,7 +93,7 @@ impl WorkspaceView {
             .min_w_0()
             .gap(px(12.))
             .items_center()
-            .child(crate::project_icon::badge(project, 26., p))
+            .child(icon)
             .child(name)
             .children(menu)
             .into_any_element()

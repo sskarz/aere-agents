@@ -139,10 +139,12 @@ fn needs_attention(thread: &Thread, unread: &HashSet<ThreadId>) -> bool {
 
 /// Count of unread active threads currently needing attention across all projects.
 pub fn attention_count(store: &AppStore) -> usize {
+    let away = store.away();
     store
         .workspace
         .threads
         .iter()
+        .filter(|t| !away.contains(&t.project_id))
         .filter(|t| needs_attention(t, &store.unread) && !is_marked_read(t, &store.inbox_read))
         .count()
 }
@@ -150,7 +152,11 @@ pub fn attention_count(store: &AppStore) -> usize {
 /// Collect and sort all inbox entries (unread first, then most urgent, then most recent).
 pub fn collect_entries(store: &AppStore) -> Vec<InboxEntry> {
     let mut entries = Vec::new();
+    let away = store.away();
     for thread in &store.workspace.threads {
+        if away.contains(&thread.project_id) {
+            continue;
+        }
         let Some((kind, summary)) = classify(thread, &store.unread) else {
             continue;
         };
@@ -717,6 +723,7 @@ mod tests {
             title: format!("Thread {id}"),
             harness: HarnessId::claude(),
             cwd: "/tmp".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,

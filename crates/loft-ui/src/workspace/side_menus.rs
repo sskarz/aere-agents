@@ -176,16 +176,6 @@ pub(crate) fn project_menu(
                 crate::settings::open_project(store.clone(), id.clone(), cx)
             }
         };
-        let folders = {
-            let (view, id) = (view.clone(), id.clone());
-            move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
-                _ = view.update(cx, |view, cx| {
-                    view.store
-                        .update(cx, |s, cx| s.open_project(id.clone(), cx));
-                    view.open_tab(Tab::Context, window, cx);
-                });
-            }
-        };
         let rename = {
             let (view, id) = (view.clone(), id.clone());
             move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
@@ -212,6 +202,7 @@ pub(crate) fn project_menu(
                 let (view, i) = (view.clone(), id.clone());
                 let thread = PopupMenuItem::new("New Thread")
                     .icon(IconName::Plus)
+                    .disabled((store.read(cx).project(&id)).is_some_and(|p| p.is_archived))
                     .on_click(move |_, _, cx| {
                         _ = view.update(cx, |view, cx| view.new_thread(Some(i.clone()), None, cx));
                     });
@@ -247,14 +238,38 @@ pub(crate) fn project_menu(
             let (store, id) = (store.clone(), id.clone());
             move |_, _, cx| store.update(cx, |s, cx| s.mute_project(id.clone(), !is_muted, cx))
         });
+        let is_away = (store.read(cx).project(&id)).is_some_and(|project| project.is_archived);
+        let icon = {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new("Change Icon…").on_click(move |_, _, cx| {
+                _ = view.update(cx, |view, cx| view.change_icon(id.clone(), cx));
+            })
+        };
+        let folders = {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new("Folders…").on_click(move |_, window, cx| {
+                _ = view.update(cx, |view, cx| view.edit_project(&id, window, cx));
+            })
+        };
+        let away = {
+            let (store, id) = (store.clone(), id.clone());
+            let title = if is_away { "Unarchive" } else { "Archive" };
+            PopupMenuItem::new(title).on_click(move |_, _, cx| {
+                store.update(cx, |s, cx| match is_away {
+                    true => s.bring_back_project(id.clone(), false, cx),
+                    false => s.archive_project(id.clone(), cx),
+                })
+            })
+        };
         let mut menu = menu
             .item(PopupMenuItem::new("Open Project").on_click(open))
             .separator()
             .item(new_chat)
-            .item(PopupMenuItem::new("Project Settings…").on_click(settings.clone()))
-            .item(PopupMenuItem::new("Change Icon…").on_click(settings))
-            .item(PopupMenuItem::new("Folders…").on_click(folders))
+            .item(PopupMenuItem::new("Project Settings…").on_click(settings))
+            .item(icon)
+            .item(folders)
             .item(mutes)
+            .item(away)
             .item(PopupMenuItem::new("Rename…").on_click(rename))
             .submenu("More", window, cx, more)
             .separator();

@@ -5,6 +5,10 @@
 //! long as the window lives. The pieces here are small drawings that are made once and then only placed: turned over for the other corners, and
 //! stretched along their length, where stretching doesn't show. However large a box is, it takes the same few pieces.
 
+mod stamps;
+
+pub use stamps::{SHAPES, picked_loop, stamp_card, stamp_cover, stamp_lines, stamp_place};
+
 /// The family of [`TITLE_FONT_FILE`], for titles only (bold italic is all there is of it).
 pub const TITLE_FONT: &str = "Newsreader";
 /// Newsreader Bold Italic at 24 points, made from the variable font (`fonts/Newsreader-OFL.txt`, OFL 1.1).

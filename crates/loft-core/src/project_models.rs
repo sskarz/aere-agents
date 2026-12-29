@@ -180,6 +180,9 @@ impl Core {
             .with_store(|s| s.project(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let before = std::mem::replace(&mut project.defaults, defaults);
+        if before.worktree != project.defaults.worktree {
+            self.follow_defaults(&mut project);
+        }
         self.commit(vec![Event::ProjectUpdated {
             project: project.clone(),
         }])?;

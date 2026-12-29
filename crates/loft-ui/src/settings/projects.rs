@@ -65,7 +65,7 @@ impl SettingsView {
                                     .text_xs()
                                     .truncate()
                                     .text_color(p.muted_foreground)
-                                    .child(crate::workspace::tilde_path_str(&project.root_path)),
+                                    .child(crate::workspace::folders_of(project)),
                             ),
                     )
                     .child(

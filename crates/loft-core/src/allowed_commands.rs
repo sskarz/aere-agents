@@ -3,14 +3,16 @@
 //! `[[actions]]`) that the person allowed. They run outside any sandbox, and
 //! that file comes with a cloned repository and can be edited by an agent:
 //! none runs before the person has seen that very command and said yes, once
-//! per project.
+//! per project and folder: a project's folders are picked and changed by the
+//! person, and what they said about one folder's files is no word on another's.
 
 use crate::{Core, CoreResult, internal};
-use loft_protocol::{ErrorBody, ErrorCode, FsRoot, Project, ProjectId, ThreadId};
+use loft_protocol::{ErrorBody, ErrorCode, Project, ProjectId, Thread, ThreadId, ThreadWorkspace};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Per project (by id), the commands allowed, to the letter. What an agent
+/// Per project and its folders ([`Core::works_on`]), the commands allowed, to
+/// the letter. What an agent
 /// may take from a project's own files is kept here too, by the project and
 /// the agent (`project_files.rs`): no command can pass for it.
 type Commands = HashMap<String, BTreeSet<String>>;
@@ -38,15 +40,40 @@ impl AllowedCommands {
     }
 }
 
+/// (No id has a line in it, and a folder's name that has one can't pass for
+/// two: each stands with its length.)
+fn works_on(project: &ProjectId, folders: &[&str]) -> String {
+    let folders = folders.iter().map(|f| format!("\n{} {f}", f.len()));
+    project.as_str().to_owned() + &folders.collect::<String>()
+}
+
 impl Core {
     fn allowed_commands_file(&self) -> Option<PathBuf> {
         let private = self.opts().paths.as_ref()?.private_dir();
         Some(private.join("commands-allowed.json"))
     }
 
-    /// Whether the person allowed exactly `command` in `project`.
-    pub(crate) fn command_allowed(&self, project: &ProjectId, command: &str) -> bool {
-        self.is_allowed(project.as_str(), command)
+    /// What the answers about the files of `thread`'s folders are kept under:
+    /// its project and those folders, whether it works right in them or in
+    /// copies.
+    pub(crate) fn works_on(&self, thread: &Thread) -> String {
+        let folders: Vec<&str> = match (&thread.workspace, &thread.folder) {
+            (ThreadWorkspace::Workbench { parts, .. }, _) => {
+                parts.iter().map(|part| part.folder.as_str()).collect()
+            }
+            (ThreadWorkspace::NewWorkbench { parts }, _) => {
+                parts.iter().map(|part| part.path.as_str()).collect()
+            }
+            (_, Some(folder)) => vec![folder],
+            // One of its own.
+            (_, None) => vec![&thread.cwd],
+        };
+        works_on(&thread.project_id, &folders)
+    }
+
+    /// The same for what runs in the project's own (first) folder.
+    pub(crate) fn works_on_root(project: &Project) -> String {
+        works_on(&project.id, &[&project.root_path])
     }
 
     /// Whether `what` was allowed under `key`.
@@ -58,33 +85,26 @@ impl Core {
             .is_some_and(|allowed| allowed.contains(what))
     }
 
-    /// The person allowed `commands` in `project` (`Request::AllowCommands`).
+    /// The person allowed `commands` in `project` (`Request::AllowCommands`),
+    /// for the folders that `thread` works on, else for the project's own.
     pub(crate) fn allow_commands(
         &self,
         project: &ProjectId,
-        commands: Vec<String>,
         thread: Option<&ThreadId>,
+        commands: Vec<String>,
     ) -> CoreResult<()> {
-        let project = self
-            .with_store(|s| s.project(project))?
-            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-        let cwd = match thread {
-            Some(thread) if self.is_chats(&project) => {
-                Some(self.root_dir(&FsRoot::Thread(thread.clone()))?)
+        let project = self.project(project)?;
+        let key = match thread {
+            Some(thread) => {
+                let thread = self.with_store(|s| s.thread(thread))?;
+                let thread = thread.filter(|t| t.project_id == project.id);
+                let thread = thread
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
+                self.works_on(&thread)
             }
-            _ => None,
+            None => Self::works_on_root(&project),
         };
-        self.allow(&self.checks_key(&project, cwd.as_deref()), commands)
-    }
-
-    /// What a yes to the checks of a thread in `cwd` is kept under. Chats
-    /// outside projects have nothing in common but that: a yes in one folder
-    /// is none in another.
-    pub(crate) fn checks_key(&self, project: &Project, cwd: Option<&Path>) -> String {
-        match cwd {
-            Some(cwd) if self.is_chats(project) => format!("{} {}", project.id, cwd.display()),
-            _ => project.id.to_string(),
-        }
+        self.allow(&key, commands)
     }
 
     /// How much was allowed in `project`: commands, and what its agents may
