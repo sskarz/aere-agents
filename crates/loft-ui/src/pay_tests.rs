@@ -172,6 +172,37 @@ fn the_tag_goes_with_the_model_and_the_agent(cx: &mut TestAppContext) {
     assert_eq!(engine.borrow().asked, asked);
 }
 
+/// An answer that comes late doesn't undo a newer one, and after the engine was away it is asked again.
+#[gpui::test]
+fn the_newest_answer_counts(cx: &mut TestAppContext) {
+    use crate::items::built;
+    let (mut app, engine) = with_a_chat(cx);
+    is_on(&mut app, "claude", None);
+    let says = |pay| engine.borrow_mut().chats = [(id("chat"), pay)].into();
+    built::is_on_its_way();
+    says(Some(Pay::free()));
+    hears_of_a_change(&mut app, "claude");
+    built::but_no_more();
+    says(Some(Pay::balance("Balance")));
+    hears_of_a_change(&mut app, "claude");
+    has_tag(&mut app, Some("Balance"));
+    built::arrives();
+    app.draws();
+    has_tag(&mut app, Some("Balance"));
+
+    says(None);
+    let asked = engine.borrow().asked;
+    is_on(&mut app, "claude", None);
+    assert_eq!(engine.borrow().asked, asked);
+    app.store.update(app.cx, |store, _| {
+        store.models_old = store.models.keys().cloned().collect();
+    });
+    is_on(&mut app, "claude", None);
+    has_tag(&mut app, None);
+    is_on(&mut app, "claude", None);
+    assert_eq!(engine.borrow().asked, asked + 1);
+}
+
 #[gpui::test]
 fn the_list_stands_under_who_they_come_from(cx: &mut TestAppContext) {
     let (mut app, _engine) = with_a_chat(cx);

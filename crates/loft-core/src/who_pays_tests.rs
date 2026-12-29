@@ -19,11 +19,15 @@ struct Says {
     pays: Mutex<HashMap<String, Pay>>,
     listed: std::sync::atomic::AtomicUsize,
     asked: std::sync::atomic::AtomicUsize,
-    /// Signs somebody in while it is asked.
-    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What happens while it is asked who pays, and for its models.
+    meanwhile: Mutex<Option<Happens>>,
+    while_listing: Mutex<Option<Happens>>,
 }
 
+type Happens = Box<dyn FnOnce() + Send>;
+
 struct Agent {
+    id: &'static str,
     says: Arc<Says>,
     by_model: bool,
     sessions: tokio::sync::mpsc::UnboundedSender<SessionEnds>,
@@ -31,7 +35,7 @@ struct Agent {
 
 impl Harness for Agent {
     fn id(&self) -> HarnessId {
-        HarnessId(HarnessId::FAKE.into())
+        HarnessId(self.id.into())
     }
 
     fn capabilities(&self) -> loft_harness::Capabilities {
@@ -50,10 +54,12 @@ impl Harness for Agent {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<loft_harness::Offered> {
         self.says.listed.fetch_add(1, Ordering::SeqCst);
-        Ok(loft_harness::Offered {
-            models: lock(&self.says.models).clone(),
-            modes: Vec::new(),
-        })
+        let models = lock(&self.says.models).clone();
+        if let Some(happens) = lock(&self.says.while_listing).take() {
+            happens();
+        }
+        let modes = Vec::new();
+        Ok(loft_harness::Offered { models, modes })
     }
 
     fn pays_by_model(&self) -> bool {
@@ -90,6 +96,9 @@ fn fake() -> HarnessId {
     HarnessId(HarnessId::FAKE.into())
 }
 
+/// Another agent, that says the same.
+const OTHER: &str = "other";
+
 /// `company/name`, or a name alone.
 fn model(id: &str, pay: Option<Pay>) -> ModelInfo {
     ModelInfo {
@@ -119,15 +128,21 @@ impl Lab {
         let says = Arc::new(Says::default());
         *lock(&says.models) = models;
         let (tx, sessions) = tokio::sync::mpsc::unbounded_channel();
-        let agent = Agent {
-            says: says.clone(),
-            by_model,
-            sessions: tx,
+        let agent = |id| -> Arc<dyn Harness> {
+            Arc::new(Agent {
+                id,
+                says: says.clone(),
+                by_model,
+                sessions: tx.clone(),
+            })
         };
         let core = Core::new(
             Store::open(&dir.path().join("db.sqlite")).unwrap(),
-            vec![Arc::new(agent)],
-            CoreOptions::default(),
+            vec![agent(HarnessId::FAKE), agent(OTHER)],
+            CoreOptions {
+                paths: Some(loft_config::Paths::new(dir.path().join("home"))),
+                ..Default::default()
+            },
         );
         Self {
             events: core.subscribe(),
@@ -159,10 +174,14 @@ impl Lab {
         tokio::time::timeout(EVER, told).await.expect("nobody told");
     }
 
-    /// Whether windows were told of a change since, all of it being done.
-    fn was_changed(&mut self) -> bool {
+    /// How often windows were told of a change since, all of it being done.
+    fn changes(&mut self) -> usize {
         let events = std::iter::from_fn(|| self.events.try_recv().ok());
-        events.filter(is_change).count() > 0
+        events.filter(is_change).count()
+    }
+
+    fn was_changed(&mut self) -> bool {
+        self.changes() > 0
     }
 
     /// Until nobody asks the agent any more.
@@ -188,7 +207,8 @@ impl Lab {
             attachments: vec![],
         };
         self.core.handle(message).await.unwrap();
-        let mut ends = self.sessions.recv().await.unwrap();
+        let ends = tokio::time::timeout(EVER, self.sessions.recv()).await;
+        let mut ends = ends.expect("no session").unwrap();
         ends.emit(HarnessEvent::SessionReady {
             native_session_id: "native".into(),
             model: None,
@@ -196,7 +216,8 @@ impl Lab {
             models: vec![],
         });
         loop {
-            if let SessionCommand::StartTurn(_) = ends.commands.recv().await.unwrap() {
+            let next = tokio::time::timeout(EVER, ends.commands.recv()).await;
+            if let SessionCommand::StartTurn(_) = next.expect("no message").unwrap() {
                 break;
             }
         }
@@ -268,11 +289,12 @@ async fn a_chat_that_something_else_pays_for_says_so_itself() {
     assert!(lab.was_changed());
     assert_eq!(lab.list(false).await.1, [(chat.id.clone(), None)].into());
 
-    // An agent isn't told what other chats run on.
-    let Response::Models { chats, .. } = lab.core.models_for_agent(&fake()).await.unwrap() else {
+    // An agent isn't told what the person pays with.
+    let Response::Models { models, chats, .. } = lab.core.models_for_agent(&fake()).await.unwrap()
+    else {
         panic!()
     };
-    assert!(chats.is_empty());
+    assert!(chats.is_empty() && models.iter().all(|m| m.pay.is_none()));
 
     lab.says(&chat, &ends, HarnessEvent::Pays(plan())).await;
     assert!(lab.was_changed());
@@ -284,19 +306,256 @@ async fn a_chat_that_something_else_pays_for_says_so_itself() {
 async fn another_account_counts_for_every_chat() {
     let mut lab = Lab::new(false, vec![model("a", plan())]);
     lab.list(false).await;
+    let (old, old_ends) = lab.chat().await;
+    lab.says(&old, &old_ends, HarnessEvent::Pays(plan())).await;
     let (chat, ends) = lab.chat().await;
+    lab.changes();
     // The person signed in with a key in a terminal: the next chat's session says it.
     *lock(&lab.says.models) = vec![model("a", key())];
     lab.says(&chat, &ends, HarnessEvent::Pays(key())).await;
     lab.rest().await;
-    assert!(lab.was_changed());
+    // Once for this chat, once for all.
+    assert_eq!(lab.changes(), 2);
+    // The one that runs since before goes on with the plan, until it ends.
+    let still = [(old.id.clone(), plan())].into();
+    assert_eq!(lab.list(false).await, (vec![key()], still));
+    old_ends.emit(HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    lab.changed().await;
     assert_eq!(lab.list(false).await, (vec![key()], [].into()));
 
-    // And in the app itself: what was known is gone.
+    // And in the app itself.
     *lock(&lab.says.models) = vec![model("a", None)];
     lab.core.forget_agent(&fake());
     assert!(lab.was_changed());
+    let still = [(chat.id.clone(), key())].into();
+    assert_eq!(lab.list(false).await, (vec![None], still));
+    ends.emit(HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    lab.changed().await;
     assert_eq!(lab.list(false).await, (vec![None], [].into()));
+}
+
+/// Its project brings the key: that counts between two sessions too, and whoever signs in.
+#[tokio::test]
+async fn a_projects_own_key_stays_the_chats() {
+    let mut lab = Lab::new(false, vec![model("a", plan())]);
+    lab.list(false).await;
+    let (chat, ends) = lab.chat().await;
+    lab.says(&chat, &ends, HarnessEvent::Pays(key())).await;
+    lab.rest().await;
+    let own: BTreeMap<_, _> = [(chat.id.clone(), key())].into();
+    ends.emit(HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    wait_for(&lab.core, &chat.id, |_, _| {
+        !lock(&lab.core.who_pays.0).chats[&chat.id].is_live
+    })
+    .await;
+    assert_eq!(lab.list(false).await.1, own);
+    *lock(&lab.says.models) = vec![model("a", Pay::plan("pro"))];
+    lab.core.forget_agent(&fake());
+    assert_eq!(lab.list(false).await.1, own);
+}
+
+/// What the old agent says late isn't the new one's.
+#[tokio::test]
+async fn a_chat_with_another_agent_has_nothing_of_the_old_one() {
+    let mut lab = Lab::new(false, vec![model("a", plan())]);
+    lab.list(false).await;
+    let (chat, ends) = lab.chat().await;
+    lab.says(&chat, &ends, HarnessEvent::Pays(key())).await;
+    lab.rest().await;
+    let other = || HarnessId(OTHER.into());
+    // (Its models say the plan too.)
+    lab.core.list_models(&other(), false).await.unwrap();
+    let thread_id = chat.id.clone();
+    let switch = Request::SetThreadHarness {
+        thread_id,
+        harness: other(),
+        model: None,
+        effort: None,
+    };
+    lab.core.handle(switch).await.unwrap();
+    ends.emit(HarnessEvent::Pays(key()));
+    drop(ends);
+    let ends = lab.send(&chat).await;
+    let harness = other();
+    let refresh = false;
+    let ask = || Request::ListModels {
+        harness: harness.clone(),
+        refresh,
+    };
+    let chats = async || match lab.core.handle(ask()).await.unwrap() {
+        Response::Models { chats, .. } => chats,
+        _ => panic!(),
+    };
+    assert_eq!(chats().await, [].into());
+    lab.says(&chat, &ends, HarnessEvent::Pays(None)).await;
+    assert_eq!(chats().await, [(chat.id.clone(), None)].into());
+}
+
+/// Saved in the app's settings: another key, which isn't the shell's.
+#[tokio::test]
+async fn another_key_in_settings_is_seen() {
+    let mut lab = Lab::new(false, vec![model("a", plan())]);
+    let paths = lab.core.opts.paths.clone().unwrap();
+    std::fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+    let save = async |lab: &Lab, text: &str| {
+        std::fs::write(paths.config_file(), text).unwrap();
+        lab.core.handle(Request::ReloadConfig).await.unwrap();
+    };
+    lab.list(false).await;
+    // Something else was saved: it isn't started again for that.
+    save(&lab, "[ui]\ntheme = \"dark\"\n").await;
+    assert!(!lab.was_changed());
+    lab.list(false).await;
+    assert_eq!(lab.listed(), 1);
+
+    *lock(&lab.says.models) = vec![model("a", key())];
+    let with_key = "[[harness.acp]]\nid = \"fake\"\nname = \"Fake\"\ncommand = \"fake\"\nenv = { A_KEY = \"made-up\" }\n";
+    save(&lab, with_key).await;
+    assert!(lab.was_changed());
+    let (models, _) = lab.list(false).await;
+    let lines = models[0].as_ref().unwrap().lines();
+    assert_eq!(lines, ["API key", "Saved in Aere"]);
+}
+
+/// As after a sign-in, when each window and phone wants to know.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_who_ask_at_once_get_one_answer() {
+    let lab = Lab::new(false, vec![model("a", plan())]);
+    // It takes a while: until all have asked.
+    let wait = || {
+        let core = lab.core.clone();
+        Box::new(move || {
+            let listing = core.who_pays.listing(&fake());
+            let end = std::time::Instant::now() + EVER;
+            // (The one that asks holds it too, and we do here.)
+            while Arc::strong_count(&listing) < 8 + 2 && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })
+    };
+    *lock(&lab.says.while_listing) = Some(wait());
+    let all: Vec<_> = (0..8)
+        .map(|_| {
+            let core = lab.core.clone();
+            tokio::spawn(async move { core.list_models(&fake(), false).await.is_ok() })
+        })
+        .collect();
+    for one in all {
+        assert!(one.await.unwrap());
+    }
+    assert_eq!(lab.listed(), 1);
+
+    // Somebody signs in while it is listed: what it said is from before.
+    lab.core.forget_agent(&fake());
+    let (core, says) = (lab.core.clone(), lab.says.clone());
+    *lock(&lab.says.while_listing) = Some(Box::new(move || {
+        *lock(&says.models) = vec![model("a", key())];
+        core.forget_agent(&fake());
+    }));
+    assert_eq!(lab.list(false).await.0, [key()]);
+    assert_eq!(lab.listed(), 3);
+}
+
+/// Whoever waited for one that fails doesn't have it started once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_who_ask_at_once_get_one_error() {
+    let lab = Lab::new(false, vec![]);
+    let core = lab.core.clone();
+    *lock(&lab.says.while_listing) = Some(Box::new(move || {
+        let listing = core.who_pays.listing(&fake());
+        let end = std::time::Instant::now() + EVER;
+        while Arc::strong_count(&listing) < 8 + 2 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("it doesn't start");
+    }));
+    let all: Vec<_> = (0..8)
+        .map(|_| {
+            let core = lab.core.clone();
+            tokio::spawn(async move { core.list_models(&fake(), false).await.is_err() })
+        })
+        .collect();
+    for one in all {
+        assert!(one.await.unwrap());
+    }
+    assert_eq!(lab.listed(), 1);
+    // Later it is tried again.
+    assert!(lab.core.list_models(&fake(), false).await.is_ok());
+    assert_eq!(lab.listed(), 2);
+    // A name that nobody has leaves nothing.
+    let nobody = HarnessId("made up".into());
+    assert!(lab.core.list_models(&nobody, false).await.is_err());
+    assert!(!lock(&lab.core.who_pays.0).agents.contains_key(&nobody));
+}
+
+/// Soon after it was asked, somebody signs in to another account: what the next chat says has it asked again.
+#[tokio::test]
+async fn another_account_counts_soon_after_too() {
+    let mut lab = Lab::new(false, vec![model("a", plan())]);
+    lab.list(false).await;
+    let (own, own_ends) = lab.chat().await;
+    lab.says(&own, &own_ends, HarnessEvent::Pays(key())).await;
+    lab.rest().await;
+    let pro = || Pay::plan("pro");
+    *lock(&lab.says.models) = vec![model("a", pro())];
+    let (chat, ends) = lab.chat().await;
+    lab.says(&chat, &ends, HarnessEvent::Pays(pro())).await;
+    lab.rest().await;
+    let still = [(own.id.clone(), key())].into();
+    assert_eq!(lab.list(false).await, (vec![pro()], still));
+    // Saying the same again asks nothing.
+    let listed = lab.listed();
+    lab.says(&own, &own_ends, HarnessEvent::Pays(key())).await;
+    lab.rest().await;
+    assert_eq!(lab.listed(), listed);
+}
+
+/// The shell has another key now. (What else is in there differs every time.)
+#[tokio::test]
+async fn another_key_in_the_shell_is_seen() {
+    let mut lab = Lab::new(false, vec![model("a", plan())]);
+    let env = |all: &[(&str, &str)]| {
+        let all = all
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()));
+        Arc::new(all.collect::<HashMap<String, String>>())
+    };
+    lab.core.update_env(env(&[("PATH", "/bin")]));
+    lab.list(false).await;
+    lab.changes();
+    lab.core
+        .update_env(env(&[("PATH", "/bin"), ("SHLVL", "2")]));
+    assert!(!lab.was_changed());
+    let with_key = env(&[("PATH", "/bin"), ("ANTHROPIC_API_KEY", "made-up")]);
+    lab.core.update_env(with_key);
+    assert!(lab.was_changed());
+    lab.list(false).await;
+    assert_eq!(lab.listed(), 2);
+}
+
+/// A session is on a model of its own: a new chat isn't.
+#[tokio::test]
+async fn a_new_chat_starts_with_what_the_agent_starts_with() {
+    let on = |usual: &str| {
+        ["go/a", "key/b"].map(|id| ModelInfo {
+            is_default: id == usual,
+            ..model(id, None)
+        })
+    };
+    let lab = Lab::new(true, on("go/a").to_vec());
+    lab.list(false).await;
+    lab.core.set_models(&fake(), on("key/b").to_vec());
+    let models = lab.core.known_models(&fake());
+    assert_eq!(models.iter().find(|m| m.is_default).unwrap().id, "go/a");
 }
 
 #[tokio::test]
@@ -354,19 +613,24 @@ async fn each_companys_models_say_what_pays_for_them() {
     assert_eq!(lab.asked(), 2);
 }
 
-/// What an agent said before somebody signed in doesn't stand after it.
+/// What an agent said before somebody signed in doesn't stand after it, and what comes up while it is asked isn't lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_while_it_is_asked_is_asked_about_too() {
     let lab = Lab::new(true, vec![model("go/a", None)]);
     let (core, says) = (lab.core.clone(), lab.says.clone());
     lock(&lab.says.pays).insert("go/a".into(), key().unwrap());
+    let runtime = tokio::runtime::Handle::current();
     *lock(&lab.says.meanwhile) = Some(Box::new(move || {
         lock(&says.pays).insert("go/a".into(), plan().unwrap());
+        let _in = runtime.enter();
         core.forget_agent(&fake());
+        core.set_models(&fake(), vec![model("go/a", None), model("new/b", None)]);
     }));
+    lock(&lab.says.pays).insert("new/b".into(), key().unwrap());
     lab.list(false).await;
     lab.rest().await;
-    lab.list(false).await;
-    lab.rest().await;
-    assert_eq!(lab.list(false).await.0, [plan()]);
+    let models = lab.core.known_models(&fake()).into_iter();
+    let pays: Vec<_> = models.map(|m| m.pay).collect();
+    assert_eq!(pays, [plan(), key()]);
+    assert_eq!(lab.asked(), 2);
 }

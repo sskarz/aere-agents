@@ -984,6 +984,51 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// What pays stands on its models. One that ends before it says so still
+    /// gives them.
+    #[cfg(unix)]
+    #[test]
+    fn its_models_say_what_pays() {
+        use loft_protocol::Pay;
+        let account = |account: &str| {
+            format!(
+                r#"echo '{{"id":4,"result":{{"account":{account},"requiresOpenaiAuth":true}}}}'"#
+            )
+        };
+        for (answer, pay) in [
+            (
+                account(r#"{"type":"chatgpt","planType":"plus"}"#),
+                Pay::plan("plus"),
+            ),
+            (
+                account(r#"{"type":"apiKey"}"#),
+                Some(Pay::api_key().saved_in("Codex")),
+            ),
+            (account("null"), None),
+            ("exit 1".to_owned(), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("codex");
+            let script = format!(
+                r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+    *'"model/list"'*) echo '{{"id":2,"result":{{"data":[{{"id":"m"}},{{"id":"n"}}]}}}}' ;;
+    *'"permissionProfile/list"'*) echo '{{"id":3,"result":{{"data":[]}}}}' ;;
+    *'"account/read"'*) {answer} ;;
+  esac
+done
+"#
+            );
+            loft_config::write_program(&binary, script).unwrap();
+            let env = [("PATH".into(), "/usr/bin:/bin".into())].into();
+            let offered = CodexHarness.list_models(&env, Some(binary)).unwrap();
+            let pays: Vec<_> = offered.models.into_iter().map(|m| m.pay).collect();
+            assert_eq!(pays, [pay.clone(), pay]);
+        }
+    }
+
     /// What it says, or that it couldn't: that is no plan with nothing used.
     #[cfg(unix)]
     #[tokio::test]

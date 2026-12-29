@@ -72,13 +72,13 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 |---|---|---|
 | Claude Code | `initialize` answers with `account` | `apiKeySource` first, then the plan. A variable is only named if it came from the person's shell |
 | Codex | `account/read`, and a session's `modelProvider` | Its own sign-in: it leaves keys in the environment alone. With another provider's models, nothing is said |
-| OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model without a price is free |
+| OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, without the settings of a project, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model whose price is 0 is free, where the company doesn't say 0 for what a plan covers |
 | Antigravity | The tier its session says | |
 | Copilot, Kiro | – | They don't say |
 
-It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh.
+It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh.
 
-**Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh.
+**Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
 
 ## Codex's commands
 

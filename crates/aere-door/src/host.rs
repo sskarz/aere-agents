@@ -129,7 +129,7 @@ pub(crate) enum Done {
         event: Event,
     },
     Status(HarnessId, Option<HarnessStatus>),
-    Offers(HarnessId, Offers, Option<Vec<SlashCommandInfo>>),
+    Offers(HarnessId, u64, Offers, Option<Vec<SlashCommandInfo>>),
     Limits(HarnessId, Option<serde_json::Value>),
     Notes(u64, Looked<Note>),
     Artifacts(u64, Looked<ArtifactItem>),
@@ -159,6 +159,8 @@ pub(crate) struct Host {
     asked_limits: HashMap<String, Instant>,
     /// Those that [`Done::Status`] is waited for.
     looking_for: usize,
+    /// How often agents were asked for their models.
+    asked_models: u64,
     /// Of the last look at the engine's projects or a chat.
     look: u64,
     /// Where this machine is reached without SSH, if it is.
@@ -304,6 +306,7 @@ impl Host {
             looked_for_agents: None,
             asked_limits: HashMap::new(),
             looking_for: 0,
+            asked_models: 0,
             look: 0,
             route: None,
             list_at: None,
@@ -911,7 +914,7 @@ impl Host {
                 self.list_at.get_or_insert(now.steady);
                 self.next_presses(now);
             }
-            Done::Offers(kind, offers, commands) => {
+            Done::Offers(kind, asked, offers, commands) => {
                 let Offers {
                     models,
                     modes,
@@ -921,12 +924,14 @@ impl Host {
                     if commands.is_some() {
                         agent.is_coming = false;
                     }
+                    let is_newer = asked > agent.answered;
                     // One that couldn't say it now said it before.
-                    if !models.is_empty() {
+                    if is_newer && !models.is_empty() {
+                        agent.answered = asked;
                         agent.models = models;
                         agent.pays = chats;
                     }
-                    if !modes.is_empty() {
+                    if is_newer && !modes.is_empty() {
                         agent.modes = modes;
                     }
                     if let Some(commands) = commands.filter(|commands| !commands.is_empty()) {
@@ -1635,6 +1640,8 @@ impl Host {
             return;
         }
         agent.is_coming = agent.models.is_empty();
+        self.asked_models += 1;
+        let asked = self.asked_models;
         let engine = self.engine.clone();
         let cwd = self.machine.home.to_string_lossy().into_owned();
         let job = async move {
@@ -1644,21 +1651,25 @@ impl Host {
                 Ok(Response::Commands { commands }) => commands,
                 _ => Vec::new(),
             };
-            Done::Offers(kind, offers, Some(commands))
+            Done::Offers(kind, asked, offers, Some(commands))
         };
         self.out.push(Out::Start(job.boxed()));
     }
 
     /// They, or what pays for them, changed. (Those of an agent nobody looked at yet are asked for then.)
     fn look_at_models(&mut self, kind: &HarnessId) {
-        let is_known = |agent: &Agent| !agent.models.is_empty() || agent.is_coming;
-        if !self.agents.get(kind.as_str()).is_some_and(is_known) {
+        let Some(agent) = self.agents.get_mut(kind.as_str()) else {
+            return;
+        };
+        if agent.models.is_empty() && !agent.is_coming {
             return;
         }
+        self.asked_models += 1;
+        let asked = self.asked_models;
         let (kind, engine) = (kind.clone(), self.engine.clone());
         let job = async move {
             let offers = jobs::offers(&*engine, kind.clone()).await;
-            Done::Offers(kind, offers, None)
+            Done::Offers(kind, asked, offers, None)
         };
         self.out.push(Out::Start(job.boxed()));
     }

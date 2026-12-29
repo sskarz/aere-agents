@@ -1,15 +1,14 @@
 // Changed for Aere Agents: new here.
 //! What pays for a chat, as its agent says it ([`Pay`]). It stands on each
 //! of an agent's models. A chat's own session may say something else: its
-//! project's settings can bring another key. That is kept beside them for as
-//! long as the engine runs, and goes once the agent's own account is asked
-//! about again and is the same.
+//! project's settings can bring another key, and a session goes on with what
+//! it started with after somebody signed in to another account. That counts
+//! for this chat alone.
 
 use crate::{Core, CoreResult, agent_env, harness_config, lock};
-use loft_protocol::{Event, HarnessId, ModelInfo, Pay, Response, ThreadId};
+use loft_protocol::{ErrorBody, Event, HarnessId, ModelInfo, Pay, Response, ThreadId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,42 +17,149 @@ use std::time::{Duration, Instant};
 const FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
-pub(crate) struct WhoPays(Mutex<Known>);
+pub(crate) struct WhoPays(pub(crate) Mutex<Known>);
 
 #[derive(Default)]
-struct Known {
-    /// Chats where something else pays than its agent's models say.
-    chats: HashMap<ThreadId, (HarnessId, Option<Pay>)>,
-    /// When an agent was asked last, and whose models it had then.
-    asked: HashMap<HarnessId, (Instant, BTreeSet<String>)>,
-    /// Agents that are being asked.
-    asking: BTreeSet<String>,
+pub(crate) struct Known {
+    pub(crate) chats: HashMap<ThreadId, Chat>,
+    pub(crate) agents: HashMap<HarnessId, Agent>,
+}
+
+/// What a chat's session said.
+pub(crate) struct Chat {
+    agent: HarnessId,
+    pay: Option<Pay>,
+    /// The session runs.
+    pub(crate) is_live: bool,
+    /// It is the chat's own, by its project's settings: not what the
+    /// agent's account was when it said so. `None`: that wasn't known then.
+    is_own: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct Agent {
+    /// When it was asked last, and whose models it had since.
+    asked: Option<(Instant, BTreeSet<String>)>,
+    asking: Asking,
+    /// Where it goes by the model: what it said of each.
+    by_model: HashMap<String, Option<Pay>>,
+    /// How often its account or its program changed.
+    changed: u64,
+    /// Held while it is asked for its models: whoever else wants them waits
+    /// for that answer.
+    listing: Arc<tokio::sync::Mutex<Option<Listing>>>,
+}
+
+/// How the last question for its models went.
+pub(crate) struct Listing {
+    pub(crate) began: Instant,
+    pub(crate) ended: Instant,
+    pub(crate) error: Option<ErrorBody>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Asking {
+    #[default]
+    No,
+    Yes,
+    /// And once more after that: there was a reason to meanwhile.
+    Again,
 }
 
 impl WhoPays {
-    pub(crate) fn chats(&self, harness: &HarnessId) -> BTreeMap<ThreadId, Option<Pay>> {
+    /// The chats where something else pays than `listed`, which its agent's
+    /// models say.
+    pub(crate) fn chats(
+        &self,
+        harness: &HarnessId,
+        listed: Option<&Pay>,
+    ) -> BTreeMap<ThreadId, Option<Pay>> {
         let known = lock(&self.0);
-        let of = known
-            .chats
-            .iter()
-            .filter(|(_, (agent, _))| agent == harness);
-        of.map(|(id, (_, pay))| (id.clone(), pay.clone())).collect()
+        let of = known.chats.iter();
+        let of = of.filter(|(_, chat)| chat.agent == *harness && chat.pay.as_ref() != listed);
+        of.map(|(id, chat)| (id.clone(), chat.pay.clone()))
+            .collect()
     }
 
+    /// Its account or its program changed. A session that runs goes on with
+    /// what it has.
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         let mut known = lock(&self.0);
-        known.chats.retain(|_, (agent, _)| agent != harness);
-        known.asked.remove(harness);
+        let agent = known.agents.entry(harness.clone()).or_default();
+        agent.changed += 1;
+        agent.asked = None;
+        agent.by_model.clear();
+        known
+            .chats
+            .retain(|_, chat| chat.agent != *harness || chat.is_live || chat.is_own == Some(true));
     }
 
     pub(crate) fn forget_chat(&self, id: &ThreadId) {
         lock(&self.0).chats.remove(id);
+    }
+
+    /// The chat's session ended. What it said, if that doesn't count any
+    /// more.
+    fn session_over(&self, id: &ThreadId) -> Option<(HarnessId, Option<Pay>)> {
+        let mut known = lock(&self.0);
+        let chat = known.chats.get_mut(id)?;
+        chat.is_live = false;
+        if chat.is_own == Some(true) {
+            return None;
+        }
+        let chat = known.chats.remove(id)?;
+        Some((chat.agent, chat.pay))
+    }
+
+    pub(crate) fn changed(&self, harness: &HarnessId) -> u64 {
+        lock(&self.0).agents.get(harness).map_or(0, |a| a.changed)
+    }
+
+    pub(crate) fn listing(&self, harness: &HarnessId) -> Arc<tokio::sync::Mutex<Option<Listing>>> {
+        let mut known = lock(&self.0);
+        let agent = known.agents.entry(harness.clone()).or_default();
+        agent.listing.clone()
+    }
+
+    /// The models of `harness` say this now.
+    fn listed(&self, harness: &HarnessId, listed: &Option<Pay>) {
+        let mut known = lock(&self.0);
+        known.chats.retain(|_, chat| {
+            if chat.agent != *harness {
+                return true;
+            }
+            if chat.pay == *listed {
+                chat.is_own = Some(false);
+                return chat.is_live;
+            }
+            chat.is_own.get_or_insert(true);
+            true
+        });
+    }
+
+    /// Put on `models` what was said of them, where it goes by the model.
+    pub(crate) fn say(&self, harness: &HarnessId, models: &mut [ModelInfo]) {
+        let known = lock(&self.0);
+        let said = known.agents.get(harness).map(|agent| &agent.by_model);
+        for model in models {
+            model.pay = said.and_then(|said| said.get(&model.id)?.clone());
+        }
     }
 }
 
 /// Whose models these are.
 fn groups(models: &[ModelInfo]) -> BTreeSet<String> {
     models.iter().filter_map(|m| m.group.clone()).collect()
+}
+
+/// Whether the variable `name` says which program an agent is, or with what
+/// it signs in. (Others differ with every shell.)
+pub(crate) fn decides(name: &str) -> bool {
+    let ends = ["_KEY", "_KEY_ID", "_TOKEN"];
+    let starts = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENCODE_"];
+    name == "PATH"
+        || ends.iter().any(|end| name.ends_with(end))
+        || starts.iter().any(|start| name.starts_with(start))
 }
 
 /// What a picker shows of them, but for which one is in use.
@@ -86,69 +192,115 @@ impl Core {
         harness: &HarnessId,
         pay: Option<Pay>,
     ) {
+        let pay = pay.map(|pay| self.with_source(harness, pay));
         let listed = self.listed_pay(harness);
-        let is_other = listed.as_ref() != Some(&pay);
+        let is_other = listed.as_ref().is_some_and(|listed| *listed != pay);
+        // (What only a session said of its models isn't of an account.)
+        let is_listed = lock(&self.models_listed).contains(harness.as_str());
         let changed = {
             let mut known = lock(&self.who_pays.0);
-            let now = is_other.then(|| (harness.clone(), pay));
-            let changed = known.chats.get(id) != now.as_ref();
-            match now {
-                Some(now) => known.chats.insert(id.clone(), now),
-                None => known.chats.remove(id),
+            let before = known.chats.insert(
+                id.clone(),
+                Chat {
+                    agent: harness.clone(),
+                    pay: pay.clone(),
+                    is_live: true,
+                    is_own: (is_listed && listed.is_some()).then_some(is_other),
+                },
+            );
+            // What was shown for it until now.
+            let before = match before {
+                Some(chat) if chat.agent == *harness => Some(chat.pay),
+                _ => listed,
             };
-            changed
+            before.as_ref() != Some(&pay)
         };
-        // (Before its models are known, nobody shows what pays for them.)
-        if listed.is_none() {
-            return;
-        }
         if changed {
             self.models_changed(harness);
         }
-        if is_other && self.may_ask(harness, false) {
-            // Somebody may have signed in to another account meanwhile.
+        // Somebody may have signed in to another account meanwhile: ask, at
+        // once if the chat didn't say this before.
+        let by_model = self.harness(harness).is_none_or(|h| h.pays_by_model());
+        if is_other && !by_model && self.may_ask(harness, changed) {
             let (core, harness) = (self.clone(), harness.clone());
             tokio::spawn(async move {
-                let _ = core.list_models(&harness, true).await;
-                core.asked(&harness);
+                loop {
+                    let _ = core.list_models(&harness, true).await;
+                    if core.asked(&harness) {
+                        break;
+                    }
+                }
             });
         }
     }
 
-    /// Chats that say the same as the models do now need no word of their own.
-    pub(crate) fn chats_pay_as_listed(&self, harness: &HarnessId) {
-        let Some(listed) = self.listed_pay(harness) else {
-            return;
-        };
-        let mut known = lock(&self.who_pays.0);
-        known
-            .chats
-            .retain(|_, (agent, pay)| agent != harness || *pay != listed);
+    /// The session of the chat `id` ended: the next one starts with the
+    /// account as it is then.
+    pub(crate) fn session_pays_no_more(&self, id: &ThreadId) {
+        if let Some((harness, pay)) = self.who_pays.session_over(id)
+            && self
+                .listed_pay(&harness)
+                .is_some_and(|listed| listed != pay)
+        {
+            self.models_changed(&harness);
+        }
+    }
+
+    pub(crate) fn chats_pay(&self, harness: &HarnessId) -> BTreeMap<ThreadId, Option<Pay>> {
+        match self.listed_pay(harness) {
+            Some(listed) => self.who_pays.chats(harness, listed.as_ref()),
+            None => BTreeMap::new(),
+        }
+    }
+
+    /// The models of `harness` were listed anew.
+    pub(crate) fn models_say_who_pays(&self, harness: &HarnessId) {
+        if let Some(listed) = self.listed_pay(harness) {
+            self.who_pays.listed(harness, &listed);
+        }
+    }
+
+    /// A key that the person gave the agent in Settings isn't their shell's.
+    pub(crate) fn with_source(&self, harness: &HarnessId, pay: Pay) -> Pay {
+        let config = harness_config(&self.config(), harness);
+        match &pay.variable {
+            Some(name) if config.env.contains_key(name) => Pay {
+                variable: None,
+                ..pay.saved_in("Aere")
+            },
+            _ => pay,
+        }
     }
 
     /// Whether to ask `harness` now: not while it is asked already, and not
     /// soon after, unless it has models of somebody new, or `anyway`.
     fn may_ask(&self, harness: &HarnessId, anyway: bool) -> bool {
-        let groups = lock(&self.models)
-            .get(harness.as_str())
-            .map(|models| groups(models))
-            .unwrap_or_default();
+        let groups = groups(&self.known_models(harness));
         let mut known = lock(&self.who_pays.0);
-        let is_fresh = known
-            .asked
-            .get(harness)
-            .is_some_and(|(at, had)| at.elapsed() < FRESH_FOR && groups.is_subset(had));
-        if (is_fresh && !anyway) || !known.asking.insert(harness.0.clone()) {
+        let agent = known.agents.entry(harness.clone()).or_default();
+        let fresh = (agent.asked.as_mut()).filter(|(at, _)| at.elapsed() < FRESH_FOR);
+        let all = match fresh {
+            Some((_, had)) if groups.is_subset(had) && !anyway => return false,
+            // Those of before too, or sessions of two projects ask in turns.
+            Some((_, had)) => had.union(&groups).cloned().collect(),
+            None => groups,
+        };
+        agent.asked = Some((Instant::now(), all));
+        if agent.asking != Asking::No {
+            agent.asking = Asking::Again;
             return false;
         }
-        known
-            .asked
-            .insert(harness.clone(), (Instant::now(), groups));
+        agent.asking = Asking::Yes;
         true
     }
 
-    fn asked(&self, harness: &HarnessId) {
-        lock(&self.who_pays.0).asking.remove(harness.as_str());
+    /// It answered. `false`: ask it once more.
+    fn asked(&self, harness: &HarnessId) -> bool {
+        let mut known = lock(&self.who_pays.0);
+        let agent = known.agents.entry(harness.clone()).or_default();
+        let is_done = agent.asking != Asking::Again;
+        agent.asking = if is_done { Asking::No } else { Asking::Yes };
+        is_done
     }
 
     /// Ask an agent whose models come from several companies what pays for
@@ -163,7 +315,7 @@ impl Core {
         let (core, harness) = (self.clone(), harness.clone());
         tokio::spawn(async move {
             loop {
-                let before = core.forgotten.load(Ordering::Relaxed);
+                let before = core.who_pays.changed(&harness);
                 let mut models = core.known_models(&harness);
                 let (env, binary) = core.asked_with(&harness).await;
                 let agent = agent.clone();
@@ -172,24 +324,22 @@ impl Core {
                     anyhow::Ok(models)
                 })
                 .await;
-                // Somebody signed in or out meanwhile.
-                if core.forgotten.load(Ordering::Relaxed) != before {
-                    continue;
-                }
                 match said {
-                    Ok(Ok(models)) => core.put_pays(&harness, models),
+                    Ok(Ok(models)) => core.put_pays(&harness, models, before),
                     Ok(Err(err)) => tracing::warn!(agent = %harness, "who pays: {err:#}"),
                     Err(err) => tracing::warn!(agent = %harness, "who pays: {err}"),
                 }
-                break;
+                if core.asked(&harness) {
+                    break;
+                }
             }
-            core.asked(&harness);
         });
     }
 
     #[cfg(test)]
     pub(crate) fn is_asking_who_pays(&self) -> bool {
-        !lock(&self.who_pays.0).asking.is_empty()
+        let known = lock(&self.who_pays.0);
+        known.agents.values().any(|a| a.asking != Asking::No)
     }
 
     pub(crate) fn known_models(&self, harness: &HarnessId) -> Vec<ModelInfo> {
@@ -208,33 +358,46 @@ impl Core {
         (agent_env(&env, &config), binary)
     }
 
-    fn put_pays(&self, harness: &HarnessId, said: Vec<ModelInfo>) {
-        let mut said: HashMap<String, Option<Pay>> =
-            said.into_iter().map(|m| (m.id, m.pay)).collect();
+    /// `asked_at`: the account it was asked with ([`WhoPays::changed`]). If
+    /// somebody signed in or out meanwhile, whoever lists the models next has
+    /// it asked again.
+    fn put_pays(&self, harness: &HarnessId, said: Vec<ModelInfo>, asked_at: u64) {
+        let said = said.into_iter();
+        let said = said.map(|m| (m.id, m.pay.map(|pay| self.with_source(harness, pay))));
+        let said: Vec<_> = said.collect();
         let changed = {
             let mut all = lock(&self.models);
-            let mut changed = false;
-            for model in all.get_mut(harness.as_str()).into_iter().flatten() {
-                if let Some(pay) = said.remove(&model.id).filter(|pay| *pay != model.pay) {
-                    model.pay = pay;
-                    changed = true;
+            {
+                let mut known = lock(&self.who_pays.0);
+                let agent = known.agents.entry(harness.clone()).or_default();
+                if agent.changed != asked_at {
+                    return;
                 }
+                agent.by_model.extend(said);
             }
-            changed
+            let models = all.get_mut(harness.as_str());
+            models.is_some_and(|models| {
+                let before = models.clone();
+                self.who_pays.say(harness, models);
+                look_different(&before, models)
+            })
         };
         if changed {
             self.models_changed(harness);
         }
     }
 
-    /// The models as an agent may see them: not what other chats run on.
+    /// The models as an agent may see them: not what the person pays with.
     pub(crate) async fn models_for_agent(
         self: &Arc<Self>,
         harness: &HarnessId,
     ) -> CoreResult<Response> {
         let mut answer = self.list_models(harness, false).await?;
-        if let Response::Models { chats, .. } = &mut answer {
+        if let Response::Models { models, chats, .. } = &mut answer {
             chats.clear();
+            for model in models {
+                model.pay = None;
+            }
         }
         Ok(answer)
     }

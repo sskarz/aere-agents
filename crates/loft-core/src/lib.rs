@@ -1250,9 +1250,10 @@ impl Core {
 
     /// Its program or its account changed, and either may offer other models.
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
+        // (First: who asks it now sees by this that their answer is old.)
+        self.who_pays.forget_agent(harness);
         let had = lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
-        self.who_pays.forget_agent(harness);
         self.forget_status(harness);
         if had.is_some() {
             self.models_changed(harness);
@@ -1269,7 +1270,8 @@ impl Core {
     /// Models a live session reported (ACP agents list theirs at start).
     /// A session's list has no effort levels (ACP reports them only for
     /// the current model): those `list_models` found are kept, and what
-    /// pays, which it doesn't say either.
+    /// pays, which it doesn't say either. The model it is on is its own, and
+    /// not what a new chat starts with.
     pub(crate) fn set_models(
         self: &Arc<Self>,
         harness: &HarnessId,
@@ -1288,6 +1290,17 @@ impl Core {
                     m.default_effort = m.default_effort.take().or(k.default_effort.clone());
                 }
                 m.pay = m.pay.take().or(k.pay.clone());
+            }
+            let usual = known.iter().find(|k| k.is_default).map(|k| &k.id);
+            if let Some(usual) = usual.filter(|_| lock(&self.models_listed).contains(&harness.0))
+                && models.iter().any(|m| m.id == *usual)
+            {
+                for m in &mut models {
+                    m.is_default = m.id == *usual;
+                }
+            }
+            if self.harness(harness).is_some_and(|h| h.pays_by_model()) {
+                self.who_pays.say(harness, &mut models);
             }
             let changed = who_pays::look_different(known, &models);
             all.insert(harness.as_str().to_owned(), models);
@@ -1441,17 +1454,17 @@ impl Core {
         harness: &HarnessId,
         refresh: bool,
     ) -> CoreResult<Response> {
-        let cached = lock(&self.models).get(harness.as_str()).cloned();
         let answer = |models| Response::Models {
             models,
             modes: self.modes(harness),
-            chats: self.who_pays.chats(harness),
+            chats: self.chats_pay(harness),
         };
-        if !refresh
-            && let Some(models) = &cached
-            && lock(&self.models_listed).contains(harness.as_str())
-        {
-            return Ok(answer(models.clone()));
+        let known = || {
+            let models = lock(&self.models).get(harness.as_str()).cloned();
+            models.filter(|_| !refresh && lock(&self.models_listed).contains(harness.as_str()))
+        };
+        if let Some(models) = known() {
+            return Ok(answer(models));
         }
         let h = self.harness(harness).ok_or_else(|| {
             ErrorBody::new(
@@ -1459,12 +1472,57 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             )
         })?;
-        let forgotten = self.forgotten.load(Ordering::Relaxed);
-        let (env, binary) = self.asked_with(harness).await;
-        let mut models = match tokio::task::spawn_blocking(move || h.list_models(&env, binary))
-            .await
-            .map_err(internal)?
+        // Every window asks at once when an agent's account changed: one of
+        // them asks the agent, and the others take what that one got.
+        let came = std::time::Instant::now();
+        let listing = self.who_pays.listing(harness);
+        let mut last = listing.lock().await;
+        if let Some(models) = known() {
+            return Ok(answer(models));
+        }
+        if let Some(last) = &*last
+            && came <= (if refresh { last.began } else { last.ended })
         {
+            return match (&last.error, self.known_models(harness)) {
+                (Some(err), models) if refresh || models.is_empty() => Err(err.clone()),
+                (_, models) => Ok(answer(models)),
+            };
+        }
+        let began = std::time::Instant::now();
+        let listed = self.list_models_now(harness, h, refresh).await;
+        *last = Some(who_pays::Listing {
+            began,
+            ended: std::time::Instant::now(),
+            error: listed.as_ref().err().cloned(),
+        });
+        drop(last);
+        let models = listed?;
+        self.ask_who_pays(harness, refresh);
+        Ok(answer(models))
+    }
+
+    async fn list_models_now(
+        &self,
+        harness: &HarnessId,
+        h: Arc<dyn Harness>,
+        refresh: bool,
+    ) -> CoreResult<Vec<loft_protocol::ModelInfo>> {
+        let cached = lock(&self.models).get(harness.as_str()).cloned();
+        let pays_by_model = h.pays_by_model();
+        // (Somebody may sign in or out meanwhile: then this is from before.)
+        let mut is_again = false;
+        let (asked, before) = loop {
+            let before = self.who_pays.changed(harness);
+            let (env, binary) = self.asked_with(harness).await;
+            let h = h.clone();
+            let asked = tokio::task::spawn_blocking(move || h.list_models(&env, binary));
+            let asked = asked.await.map_err(internal)?;
+            if self.who_pays.changed(harness) == before || is_again {
+                break (asked, before);
+            }
+            is_again = true;
+        };
+        let mut models = match asked {
             Ok(offered) => {
                 self.set_modes(harness, offered.modes);
                 offered.models
@@ -1472,37 +1530,41 @@ impl Core {
             // What a session reported is better than nothing when loading
             // passively; an explicit refresh surfaces the error.
             Err(_) if !refresh && cached.is_some() => {
-                return Ok(answer(cached.unwrap_or_default()));
+                return Ok(cached.unwrap_or_default());
             }
             Err(e) => return Err(ErrorBody::new(ErrorCode::Harness, format!("{e:#}"))),
         };
         // An empty answer isn't kept: ACP agents report theirs once a
         // session starts.
         if models.is_empty() {
-            return Ok(answer(cached.unwrap_or_default()));
+            return Ok(cached.unwrap_or_default());
         }
-        let pays_by_model = self.harness(harness).is_some_and(|h| h.pays_by_model());
-        let had = {
-            let mut all = lock(&self.models);
-            if let Some(known) = all.get(harness.as_str()).filter(|_| pays_by_model) {
-                // Until it is asked again.
-                let pays: HashMap<_, _> = known.iter().map(|k| (&k.id, &k.pay)).collect();
-                for m in &mut models {
-                    m.pay = pays.get(&m.id).and_then(|pay| (*pay).clone());
-                }
+        if pays_by_model {
+            // As it was said last, until it is asked again.
+            self.who_pays.say(harness, &mut models);
+        } else {
+            for m in &mut models {
+                m.pay = (m.pay.take()).map(|pay| self.with_source(harness, pay));
             }
-            all.insert(harness.as_str().to_owned(), models.clone())
-        };
-        // (Somebody signed in or out meanwhile: this may be from before.)
-        if self.forgotten.load(Ordering::Relaxed) == forgotten {
-            lock(&self.models_listed).insert(harness.as_str().to_owned());
         }
-        self.chats_pay_as_listed(harness);
+        let (had, is_new) = {
+            let mut all = lock(&self.models);
+            let is_new = self.who_pays.changed(harness) == before;
+            if is_new {
+                lock(&self.models_listed).insert(harness.as_str().to_owned());
+            }
+            (
+                all.insert(harness.as_str().to_owned(), models.clone()),
+                is_new,
+            )
+        };
+        if is_new {
+            self.models_say_who_pays(harness);
+        }
         if had.is_some_and(|had| who_pays::look_different(&had, &models)) {
             self.models_changed(harness);
         }
-        self.ask_who_pays(harness, refresh);
-        Ok(answer(models))
+        Ok(models)
     }
 
     /// The commands `harness` offers in `cwd` (asked without a session;
@@ -1554,13 +1616,25 @@ impl Core {
         let config = loft_config::Config::load(paths)
             .map_err(|e| ErrorBody::new(ErrorCode::BadRequest, format!("{e:#}")))?;
         self.voice.unload_after_changed(config.voice.unload_after());
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        let before = std::mem::replace(
+            &mut *self.config.write().unwrap_or_else(|e| e.into_inner()),
+            config,
+        );
         self.config_rev.send_modify(|rev| *rev += 1);
-        // Binary paths may have changed.
-        lock(&self.models).clear();
-        lock(&self.models_listed).clear();
         lock(&self.commands).clear();
         lock(&self.harness_status_cache).clear();
+        // Another program, or another key.
+        let config = self.config();
+        let started_with = |config: &loft_config::Config, agent: &HarnessId| {
+            let config = harness_config(config, agent);
+            (config.path, config.env)
+        };
+        for agent in self.harnesses.keys() {
+            let agent = HarnessId(agent.clone());
+            if started_with(&before, &agent) != started_with(&config, &agent) {
+                self.forget_agent(&agent);
+            }
+        }
         tracing::info!("config reloaded");
         Ok(Response::Ok)
     }
@@ -1585,16 +1659,21 @@ impl Core {
     /// login-shell capture finishes after instant daemon boot).
     pub fn update_env(&self, new_env: Arc<HashMap<String, String>>) {
         let new_env = self.setups.login(new_env);
-        let path_changed = {
+        let is_different = {
             let mut guard = self.env.write().unwrap_or_else(|e| e.into_inner());
-            let changed = guard.get("PATH") != new_env.get("PATH");
-            *guard = new_env;
-            changed
+            let before = std::mem::replace(&mut *guard, new_env);
+            let of = |env: &HashMap<String, String>| -> std::collections::BTreeMap<_, _> {
+                let all = env.iter().filter(|(name, _)| who_pays::decides(name));
+                all.map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            };
+            of(&before) != of(&guard)
         };
-        if path_changed {
+        if is_different {
             lock(&self.harness_status_cache).clear();
-            lock(&self.models).clear();
-            lock(&self.models_listed).clear();
+            for agent in self.harnesses.keys() {
+                self.forget_agent(&HarnessId(agent.clone()));
+            }
         }
     }
 

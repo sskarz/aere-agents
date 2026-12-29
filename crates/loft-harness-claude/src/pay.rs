@@ -146,4 +146,57 @@ mod tests {
         let new = json!({"tokenSource": "something new"});
         assert_eq!(read(new, &[]), Some(None));
     }
+
+    /// A program that says this of its account: what stands on its models
+    /// and what a session of it says.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn its_models_and_its_sessions_say_it() {
+        use loft_harness::{Harness as _, HarnessEvent, SessionCommand};
+        let plan = json!({"subscriptionType": "Claude Max", "tokenSource": "claude.ai", "apiProvider": "firstParty"});
+        let key = json!({"tokenSource": "none", "apiKeySource": KEY, "apiProvider": "firstParty"});
+        let nobody = json!({"tokenSource": "none", "apiProvider": "firstParty"});
+        for (account, pay) in [
+            (plan, Pay::plan("max")),
+            (key, Some(Pay::api_key().from_shell(KEY))),
+            (nobody, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("claude");
+            let answer = json!({"commands": [], "account": account,
+                "models": [{"value": "sonnet", "displayName": "Sonnet"}, {"value": "opus", "displayName": "Opus"}]});
+            // (It answers with the id it was asked with.)
+            let script = format!(
+                "#!/bin/sh\nwhile read -r line; do\ncase \"$line\" in *initialize*)\n\
+                 id=${{line#*request_id\\\":\\\"}}; id=${{id%%\\\"*}}\n\
+                 printf '%s%s%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"' \"$id\" '\",\"response\":{answer}}}}}';;\n\
+                 esac\ndone\n"
+            );
+            loft_config::write_program(&binary, script).unwrap();
+            let mut cfg = crate::tests::cfg();
+            cfg.cwd = dir.path().to_owned();
+            cfg.binary = Some(binary.clone());
+            let env = [("PATH", "/usr/bin:/bin"), (KEY, "made-up")];
+            let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+            cfg.env = std::sync::Arc::new(env.into());
+            let env = cfg.env.clone();
+            let models = crate::ClaudeHarness
+                .list_models(&env, Some(binary))
+                .unwrap();
+            let pays: Vec<_> = models.models.iter().map(|m| m.pay.clone()).collect();
+            assert_eq!(pays, [pay.clone(), pay.clone()]);
+
+            let mut session = crate::ClaudeHarness.open_session(cfg).unwrap();
+            let said = async {
+                loop {
+                    if let HarnessEvent::Pays(pay) = session.events.recv().await.unwrap() {
+                        return pay;
+                    }
+                }
+            };
+            let said = tokio::time::timeout(std::time::Duration::from_secs(20), said).await;
+            assert_eq!(said.unwrap(), pay);
+            let _ = session.commands.send(SessionCommand::Shutdown);
+        }
+    }
 }

@@ -3351,6 +3351,51 @@ mod tests {
     }
 
     #[test]
+    fn a_session_says_what_pays_for_it() {
+        use loft_protocol::Pay;
+        let pays = |out: &[Out]| -> Vec<Option<Pay>> {
+            let all = events(out).into_iter();
+            let all = all.filter_map(|event| match event {
+                HarnessEvent::Pays(pay) => Some(pay.clone()),
+                _ => None,
+            });
+            all.collect()
+        };
+        let plan = json!({"type": "chatgpt", "planType": "plus"});
+        let key = json!({"type": "apiKey"});
+        let own = Some("openai");
+        for (provider, account, pay) in [
+            (own, &plan, Pay::plan("plus")),
+            (own, &key, Some(Pay::api_key().saved_in("Codex"))),
+            (own, &Value::Null, None),
+            (Some("ollama"), &key, None),
+        ] {
+            let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+            t.initialize();
+            // Before there is a session nothing is asked.
+            let changed = r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#;
+            assert!(sent_to(&t.on_line(changed), "account/read").is_empty());
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let start = sent_to(&out, "thread/start")[0]["id"].clone();
+            let ready =
+                json!({"id": start, "result": {"thread": {"id": "T"}, "modelProvider": provider}});
+            let mut out = t.on_line(&ready.to_string());
+            // Said at the start, and again once somebody signs in.
+            for _ in 0..2 {
+                let asked = sent_to(&out, "account/read");
+                assert_eq!(asked.len(), 1);
+                let answer = json!({"id": asked[0]["id"], "result": {"account": account,
+                    "requiresOpenaiAuth": true}});
+                assert_eq!(
+                    pays(&t.on_line(&answer.to_string())),
+                    std::slice::from_ref(&pay)
+                );
+                out = t.on_line(changed);
+            }
+        }
+    }
+
+    #[test]
     fn effort_rides_on_turn_start() {
         let mut t = Translator::new("/tmp/probe".into(), None, None, None);
         t.thread_id = Some("T1".into());

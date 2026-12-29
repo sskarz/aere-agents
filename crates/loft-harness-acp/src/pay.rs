@@ -18,6 +18,16 @@ use std::path::Path;
 use std::process::{ChildStdout, Stdio};
 use std::time::{Duration, Instant};
 
+const SERVE: [&str; 6] = ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"];
+/// So that a project's settings in a folder above don't count: a plugin
+/// they name would run.
+const NO_PROJECT: [(&str, &str); 2] = [
+    ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+    ("OPENCODE_CONFIG_PROJECT_DISABLE", "1"),
+];
+/// Where its service takes the password from, by its version.
+const PASSWORDS: [&str; 2] = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+
 /// OpenCode's own: a plan, and a balance.
 const GO: &str = "opencode-go";
 const OWN: &str = "opencode";
@@ -49,10 +59,12 @@ enum Connection {
 /// What OpenCode says of its providers and prices.
 #[derive(Debug)]
 pub(crate) struct OpenCode {
-    /// By a provider's id and by its name.
+    /// By a provider's id, or its name.
     connections: HashMap<String, Connection>,
     /// By a model's whole id: whether it costs nothing.
     is_free: HashMap<String, bool>,
+    /// It lists its providers by their names only, as OpenCode 1 does.
+    by_name: bool,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +134,7 @@ impl OpenCode {
         Ok(Self {
             connections: connections?,
             is_free: is_free.ok().and_then(Result::ok).unwrap_or_default(),
+            by_name: true,
         })
     }
 
@@ -129,14 +142,10 @@ impl OpenCode {
     /// on this computer only, wants a password, and ends with its input.
     fn second_line(mut ask: Ask) -> Result<Self> {
         ask.password = Some(uuid::Uuid::new_v4().to_string());
-        let mut service = Service(ask.start(&["serve", "--stdio", "--port", "0"], Stdio::piped())?);
+        let mut service = Service(ask.start(&SERVE, Stdio::piped())?);
         let said = service.0.stdout.take().context("stdout")?;
-        #[derive(Deserialize)]
-        struct At {
-            url: String,
-        }
         let at = ask.wait(said, |said| text_lines(said.take(4096)).next())?;
-        let At { url } = serde_json::from_str(&at.context("no address")?)?;
+        let url = at.and_then(|line| address(&line)).context("no address")?;
         // (It has read its models once it has listed these.)
         let list = ["--server", &url, "auth", "list", "--format", "json"];
         let providers: Vec<Provider> = ask.json(&list)?;
@@ -163,6 +172,7 @@ impl OpenCode {
         Self {
             connections: providers.into_iter().take(MOST).filter_map(first).collect(),
             is_free: models.into_iter().take(MOST).filter_map(free).collect(),
+            by_name: false,
         }
     }
 
@@ -173,7 +183,7 @@ impl OpenCode {
         }
     }
 
-    /// `name`: the provider's, which is all OpenCode 1 lists them by.
+    /// `name`: the provider's.
     fn pay(&self, model: &str, name: Option<&str>) -> Option<Pay> {
         let (provider, _) = model.split_once('/')?;
         if provider == GO {
@@ -195,10 +205,8 @@ impl OpenCode {
         if provider == "openrouter" && free == Some(true) {
             return Some(Pay::free());
         }
-        let connection = self
-            .connections
-            .get(provider)
-            .or_else(|| self.connections.get(name?));
+        let listed_as = if self.by_name { name? } else { provider };
+        let connection = self.connections.get(listed_as);
         match connection {
             Some(Connection::Env(name)) => Some(Pay::api_key().from_shell(name)),
             Some(Connection::Key) => Some(Pay::api_key().saved_in("OpenCode")),
@@ -214,6 +222,21 @@ impl OpenCode {
             None => None,
         }
     }
+}
+
+/// Where the service says it is. The password only ever goes to this
+/// computer.
+fn address(line: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct At {
+        url: String,
+    }
+    let At { url } = serde_json::from_str(line).ok()?;
+    let port = url
+        .trim_end_matches('/')
+        .strip_prefix("http://127.0.0.1:")?;
+    let port: u16 = port.parse().ok()?;
+    Some(format!("http://127.0.0.1:{port}"))
 }
 
 /// `None`: no price is given.
@@ -332,10 +355,9 @@ impl Ask<'_> {
             .current_dir(loft_config::ask_dir()?)
             .env_clear()
             .envs(self.env)
+            .envs(NO_PROJECT)
             .envs(
-                self.password
-                    .iter()
-                    .map(|p| ("OPENCODE_SERVER_PASSWORD", p)),
+                (self.password.iter()).flat_map(|word| PASSWORDS.map(|name| (name, word.clone()))),
             )
             .stdin(stdin)
             .stdout(Stdio::piped())
@@ -492,6 +514,7 @@ opencode/unknown
         let said = OpenCode {
             connections: connections(&mut lines(list)),
             is_free: prices(&mut lines(models)),
+            by_name: true,
         };
         assert_eq!(said.is_free.len(), 2);
         for (model, from, pays) in [
@@ -519,6 +542,84 @@ opencode/unknown
             "name": "Google AI Pro"}}}});
         assert_eq!(name(antigravity(&session)), "AI Pro");
         assert_eq!(antigravity(&json!({"sessionId": "S"})), None);
+    }
+
+    /// The whole of it, with a stand-in for either OpenCode.
+    #[cfg(unix)]
+    #[test]
+    fn it_is_asked_by_its_version() {
+        use loft_harness::Harness as _;
+        let first = r#"
+case "$1" in
+  --version) echo 1.19.6 ;;
+  providers) printf '┌  Credentials\n●  Google api\n└\n┌  Environment\n●  Mistral MISTRAL_API_KEY\n└\n' ;;
+  models) printf 'opencode/pickle\n{\n  "cost": {\n    "input": 0,\n    "output": 0,\n  }\n}\n' ;;
+esac"#;
+        let second = r#"
+[ "$1" = --version ] && { echo "opencode v2.7.0"; exit; }
+[ -n "$OPENCODE_PASSWORD" ] && [ "$OPENCODE_PASSWORD" = "$OPENCODE_SERVER_PASSWORD" ] || exit 9
+case "$*" in
+  "serve --stdio --hostname 127.0.0.1 --port 0") echo '{"url":"http://127.0.0.1:4242"}'; read -r line ;;
+  "--server http://127.0.0.1:4242 auth list --format json")
+    echo '[{"id":"google","connections":[{"type":"credential","method":"key"}]},{"id":"mistral","connections":[{"type":"env","name":"MISTRAL_API_KEY"}]}]' ;;
+  "--server http://127.0.0.1:4242 api GET /api/model")
+    echo '{"data":[{"id":"pickle","providerID":"opencode","cost":[{"input":0,"output":0}]}]}' ;;
+esac"#;
+        for script in [first, second] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("opencode");
+            let only_ours = r#"[ "$OPENCODE_DISABLE_PROJECT_CONFIG$OPENCODE_CONFIG_PROJECT_DISABLE" = 11 ] || exit 9"#;
+            let script = format!("#!/bin/sh\n{only_ours}\n{script}\n");
+            loft_config::write_program(&binary, script).unwrap();
+            let env = [("PATH".into(), "/usr/bin:/bin".into())].into();
+            let model = |id: &str, group: &str| ModelInfo {
+                id: id.into(),
+                group: Some(group.into()),
+                ..Default::default()
+            };
+            let mut models = [
+                model("opencode-go/glm", "OpenCode Go"),
+                model("google/gemini", "Google"),
+                model("mistral/large", "Mistral"),
+                model("opencode/pickle", "OpenCode Zen"),
+                model("other/x", "Other"),
+                // Another one may call itself like that.
+                model("odd/x", "google"),
+            ];
+            let agent = crate::AcpHarness::opencode();
+            agent.say_who_pays(&env, Some(binary), &mut models).unwrap();
+            let said = models.map(|model| name(model.pay));
+            assert_eq!(
+                said,
+                [
+                    "Go plan",
+                    "API key, Saved in OpenCode",
+                    "API key, From your shell (MISTRAL_API_KEY)",
+                    "Free",
+                    "-",
+                    "-"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn its_service_is_on_this_computer() {
+        let at = |url: &str| address(&json!({"url": url}).to_string());
+        let here = Some("http://127.0.0.1:4242".to_owned());
+        assert_eq!(at("http://127.0.0.1:4242"), here);
+        assert_eq!(at("http://127.0.0.1:4242/"), here);
+        for other in [
+            "http://127.0.0.1:4242@example.com",
+            "http://127.0.0.1:4242/x",
+            "http://127.0.0.1.example.com:1",
+            "https://example.com",
+            "http://127.0.0.1:99999",
+            "",
+        ] {
+            assert_eq!(at(other), None, "{other}");
+        }
+        assert_eq!(address("starting"), None);
     }
 
     /// Asks the `opencode` on this computer (run with `--ignored

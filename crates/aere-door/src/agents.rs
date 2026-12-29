@@ -34,6 +34,9 @@ pub(crate) struct Agent {
     pub models: Vec<ModelInfo>,
     /// Chats that something else pays for than those models say.
     pub pays: BTreeMap<ThreadId, Option<Pay>>,
+    /// Which question for its models was answered last: a late answer is
+    /// older than what is known.
+    pub answered: u64,
     /// Those it was last heard to offer. A chat may have others.
     pub modes: Vec<ModeInfo>,
     pub commands: Vec<SlashCommandInfo>,

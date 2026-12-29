@@ -25,6 +25,7 @@ pub enum PayKind {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "Told")]
 pub struct Pay {
     pub kind: PayKind,
     /// "Go plan", "API key".
@@ -39,17 +40,58 @@ pub struct Pay {
 
 /// The longest name of a plan, in characters.
 const MAX_NAME: usize = 24;
+/// The longest word on where a key comes from.
+const MAX_SOURCE: usize = 40;
 /// The longest name of a variable.
 const MAX_VARIABLE: usize = 64;
+
+/// One from elsewhere, before its words are looked at.
+#[derive(Deserialize)]
+struct Told {
+    kind: PayKind,
+    #[serde(default)]
+    name: String,
+    source: Option<String>,
+    variable: Option<String>,
+}
+
+impl From<Told> for Pay {
+    fn from(told: Told) -> Self {
+        let source = told.source.map(|source| one_line(&source, MAX_SOURCE));
+        Self {
+            source: source.filter(|source| !source.is_empty()),
+            variable: told.variable.filter(|name| is_variable(name)),
+            ..Self::new(told.kind, &told.name).unwrap_or_else(|| {
+                let name = match told.kind {
+                    PayKind::Plan => "Plan",
+                    PayKind::Key => "API key",
+                    PayKind::Balance => "Balance",
+                    PayKind::Free => "Free",
+                    PayKind::Other => "Other",
+                };
+                Self::of(told.kind, name)
+            })
+        }
+    }
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let plain = |c: char| c.is_alphanumeric() || " .-_+&/()".contains(c);
+    let text: String = text.chars().filter(|c| plain(*c)).take(max).collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_variable(name: &str) -> bool {
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    !name.is_empty() && name.len() <= MAX_VARIABLE && name.bytes().all(is_plain)
+}
 
 impl Pay {
     /// `name` may be an agent's own words: it is made one short line.
     /// `None` when nothing is left of it.
     pub fn new(kind: PayKind, name: &str) -> Option<Self> {
-        let plain = |c: char| c.is_alphanumeric() || " .-_+&/()".contains(c);
-        let name: String = name.chars().filter(|c| plain(*c)).take(MAX_NAME).collect();
-        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!name.is_empty()).then(|| Self {
+        let name = one_line(name, MAX_NAME);
+        (!name.is_empty()).then_some(Self {
             kind,
             name,
             source: None,
@@ -110,10 +152,7 @@ impl Pay {
     /// The environment variable `name` holds it.
     pub fn from_shell(mut self, name: &str) -> Self {
         self.source = Some("From your shell".to_owned());
-        let is_name = !name.is_empty()
-            && name.len() <= MAX_VARIABLE
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        self.variable = is_name.then(|| name.to_owned());
+        self.variable = is_variable(name).then(|| name.to_owned());
         self
     }
 
@@ -249,6 +288,16 @@ mod tests {
     fn a_kind_from_a_newer_engine_is_still_read() {
         let pay: Pay = serde_json::from_str(r#"{"kind":"gift","name":"Gift"}"#).unwrap();
         assert_eq!((pay.kind, &*pay.name), (PayKind::Other, "Gift"));
+        // What another computer says is held to the same.
+        let far = r#"{"kind":"key","name":"\n","source":"a\u202eb","variable":"sk-1"}"#;
+        let far: Pay = serde_json::from_str(far).unwrap();
+        assert_eq!(far.lines(), ["API key", "ab"]);
+        let long = format!(r#"{{"kind":"plan","name":"{}"}}"#, "a".repeat(999));
+        let long: Pay = serde_json::from_str(&long).unwrap();
+        assert_eq!(long.name.len(), MAX_NAME);
+        let own = Pay::api_key().from_shell("A_KEY");
+        let again = serde_json::to_string(&own).unwrap();
+        assert_eq!(serde_json::from_str::<Pay>(&again).unwrap(), own);
         let old: ModelInfo = serde_json::from_str(r#"{"id":"a","display_name":"A"}"#).unwrap();
         assert_eq!((old.pay, old.group), (None, None));
     }

@@ -710,7 +710,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn cfg() -> SessionConfig {
+    pub(crate) fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),

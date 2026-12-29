@@ -1347,10 +1347,26 @@ async fn a_phone_sees_what_pays_for_each_model() {
         (None, None)
     );
 
+    // An answer that comes late doesn't undo a newer one.
+    room.is_slow = true;
+    room.engine.happen(changed());
+    room.settle().await;
+    room.engine.happen(changed());
+    room.settle().await;
+    let said = |pay| [(ThreadId(CHAT.into()), pay)].into();
+    room.engine.state().pays = said(Pay::plan("pro"));
+    room.go_on_backwards(|engine| engine.pays = said(None))
+        .await;
+    let events = room.events(conn);
+    for row in &mut rows {
+        row[2] = "plan Pro plan".into();
+    }
+    assert_eq!(models(&events, true).as_ref(), Some(&rows));
+
     // An agent that nobody asked for its models isn't asked because of this.
     room.engine.state().asked.clear();
     room.engine.happen(EngineEvent::ModelsChanged {
-        harness: loft_protocol::HarnessId("unheard-of".into()),
+        harness: loft_protocol::HarnessId("opencode".into()),
     });
     room.settle().await;
     assert!(room.engine.state().asked.is_empty());

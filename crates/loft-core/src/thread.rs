@@ -4106,6 +4106,7 @@ impl ThreadActor {
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
+        self.core.session_pays_no_more(&self.thread.id);
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
@@ -4699,6 +4700,7 @@ impl ThreadActor {
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.say_what_ends("The agent's process ended.");
+        self.core.session_pays_no_more(&self.thread.id);
         self.session = None;
         let harness = self.session_harness.take();
         self.session_key = None;
