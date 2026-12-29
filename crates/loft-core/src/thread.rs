@@ -133,6 +133,11 @@ pub(crate) enum ThreadCmd {
         agent: HarnessId,
         done: oneshot::Sender<()>,
     },
+    /// The turn that waited in line may begin.
+    Go,
+    /// Memory is short and a turn waits: if this chat's process has nothing
+    /// to do, it ends.
+    MakeRoom,
     /// Something of the project's that this chat goes on without: says
     /// `text`, once.
     Warn {
@@ -433,13 +438,44 @@ pub(crate) enum ThreadCmd {
     },
 }
 
+/// In the chat, and in the project's list of threads.
+pub(crate) const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
+/// An agent that has had nothing to do for less doesn't end for memory.
+const JUST_FREE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Where a message that isn't the person's may go.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Room {
     /// Only to a chat that is free.
     Now,
-    /// Into the queue too, while fewer than so many wait there.
+    /// Into the queue too, while fewer than so many of the same sender wait
+    /// there.
     Queue(usize),
+}
+
+/// Whether one agent wrote both.
+fn is_same_sender(one: &Option<MessageFrom>, other: &Option<MessageFrom>) -> bool {
+    let is_coordinators = |from: &Option<MessageFrom>| {
+        matches!(
+            from,
+            Some(MessageFrom::Coordinator | MessageFrom::Forwarded { .. })
+        )
+    };
+    // Whatever its project is called by now, and whether it answers or asks.
+    let from_outside = |from: &Option<MessageFrom>| match from {
+        Some(
+            MessageFrom::OtherProject {
+                thread: Some(thread),
+                ..
+            }
+            | MessageFrom::OtherThread { thread, .. }
+            | MessageFrom::OtherChat { thread, .. },
+        ) => Some(thread.clone()),
+        _ => None,
+    };
+    one == other
+        || (is_coordinators(one) && is_coordinators(other))
+        || from_outside(one).is_some_and(|chat| from_outside(other) == Some(chat))
 }
 
 impl ThreadCmd {
@@ -552,6 +588,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         line_waits: false,
         reset_again: None,
         turn: None,
+        place: None,
+        held: None,
         turn_started: false,
         turn_deferred_handoff: false,
         active_handoff: None,
@@ -678,6 +716,11 @@ struct ThreadActor {
     /// What agents wrote waits in line behind what goes on first.
     line_waits: bool,
     turn: Option<Turn>,
+    /// The running turn's place among all chats' turns.
+    place: Option<crate::turns::Place>,
+    /// The running turn waits in line and does nothing yet, and the row that
+    /// says so if it is for long.
+    held: Option<Option<ItemId>>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
     turn_started: bool,
     /// True when the running turn is a slash command that deferred any
@@ -877,6 +920,7 @@ impl ThreadActor {
                         }
                         let _ = done.send(());
                     }
+                    Some(ThreadCmd::MakeRoom) => self.make_room(),
                     Some(cmd) => {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
                             // It has been of use: count from now.
@@ -1011,6 +1055,10 @@ impl ThreadActor {
             self.say_if_starts_again();
             self.say_if_failed();
             self.count_free_time();
+            let waits = self.thread.status == ThreadStatus::WaitingApproval;
+            if let Some(place) = &mut self.place {
+                place.waits_for_person(waits);
+            }
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
@@ -1122,6 +1170,7 @@ impl ThreadActor {
             }
             ThreadCmd::Steer { message, reply } => {
                 let is_theirs = message.from.is_none();
+                self.is_wanted(is_theirs);
                 let _ = reply.send(if is_theirs && self.is_ending() {
                     self.wait_for_the_end(message)
                 } else if is_theirs && self.waits_for_a_step() {
@@ -1131,6 +1180,7 @@ impl ThreadActor {
                 });
             }
             ThreadCmd::Enqueue { message, reply } => {
+                self.is_wanted(message.from.is_none());
                 let res = match self.question_for(&message) {
                     Ok(Some(question)) => self.answer_with(question, message),
                     Ok(None) => {
@@ -1226,12 +1276,7 @@ impl ThreadActor {
                 step,
                 reply,
             } => {
-                let core = self.core.clone();
-                let room = (by_agent && !resolved).then(|| core.room_for(&self.thread));
-                let _ = reply.send(match room.transpose() {
-                    Ok(_room) => self.resolve(resolved, stop, by_agent, step),
-                    Err(err) => Err(err),
-                });
+                let _ = reply.send(self.resolve(resolved, stop, by_agent, step));
             }
             ThreadCmd::AskPerson { question, reply } => {
                 let _ = reply.send(self.ask_person(question));
@@ -1603,9 +1648,22 @@ impl ThreadActor {
             ThreadCmd::Settle { reply } => {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
-            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } => {
+            ThreadCmd::Go => self.goes_now(),
+            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } | ThreadCmd::MakeRoom => {
                 unreachable!("handled in run loop")
             }
+        }
+    }
+
+    /// Who writes to a turn that waits for other programs to load waits for
+    /// none of them.
+    fn is_wanted(&self, by_person: bool) {
+        if let Some(place) = self
+            .place
+            .as_ref()
+            .filter(|_| by_person && self.held.is_some())
+        {
+            place.is_wanted();
         }
     }
 
@@ -1757,10 +1815,6 @@ impl ThreadActor {
         // How the last turn ended says what comes now.
         self.write_end()?;
         let core = self.core.clone();
-        // Counted before it opens this one again.
-        let _room = (self.turn.is_none() && self.thread.is_resolved())
-            .then(|| core.room_for(&self.thread))
-            .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
         // One would fail at the limit, or be sent before what was cut off.
@@ -1773,7 +1827,12 @@ impl ThreadActor {
             self.send(message, with)?;
             return waits(false);
         }
-        if !matches!(room, Room::Queue(most) if self.queue.len() < most) {
+        let has_room = |most| {
+            let is_its = |m: &&QueuedMessage| is_same_sender(&m.from, &message.from);
+            let its = self.queue.iter().filter(is_its);
+            its.count() < most
+        };
+        if !matches!(room, Room::Queue(most) if has_room(most)) {
             return Err(ErrorBody::new(ErrorCode::Conflict, LINE_FULL));
         }
         let message = self.queued(message);
@@ -3010,9 +3069,15 @@ impl ThreadActor {
             && !matches!(command, "/compact" | "/clear"))
         .then(|| self.idle_compaction(now_ms()))
         .flatten();
+        let is_paced = !is_persons && !self.thread.is_coordinator() && self.session.is_none();
+        let tell = &self.self_tx;
+        let place = (self.core).place_for_turn(&self.thread.id, is_paced, tell);
         // Not started when the person has to be asked about the project's
-        // files first: that comes last, right before the prompt.
-        self.ensure_session()?;
+        // files first, or while the turn waits in line: that comes last,
+        // right before the prompt.
+        if place.may_go() {
+            self.ensure_session()?;
+        }
         if self.thread.started_at_ms.is_none() || self.thread.draft.is_some() {
             self.thread.started_at_ms.get_or_insert_with(now_ms);
             self.thread.draft = None;
@@ -3188,6 +3253,7 @@ impl ThreadActor {
             self.generate_title(&text, &attachments);
         }
         self.turn = Some(turn.clone());
+        self.place = Some(place);
         self.is_persons = is_persons;
 
         let begun = self.begin(&turn, compact_first, (text, attachments));
@@ -3222,8 +3288,99 @@ impl ThreadActor {
         // Snapshot the work tree first; the prompt goes out once that's done
         // so the turn's diff covers exactly the agent's changes.
         self.pending_start = Some(prompt);
-        // A new worktree's setup runs first, so the turn's checkpoint (and
-        // diff) start after it.
+        if self.place.as_ref().is_some_and(|place| !place.may_go()) {
+            self.held = Some(None);
+            self.say_it_waits();
+            return Ok(());
+        }
+        self.set_up(turn)
+    }
+
+    /// The turn's place in line has come.
+    fn goes_now(&mut self) {
+        // (One that was stopped meanwhile has no place any more.)
+        if !self.place.as_ref().is_some_and(crate::turns::Place::may_go) {
+            return;
+        }
+        let Some(said) = self.held.take() else {
+            return;
+        };
+        self.waited(said, "Waited for memory to free up");
+        if let Some(turn) = self.turn.clone() {
+            let begun = self.set_up(&turn);
+            if let Err(err) = self.or_fails(begun) {
+                tracing::error!(thread = %self.thread.id, err = %err.message, "begin a turn that waited");
+            }
+        }
+    }
+
+    /// Says once that the turn waits for memory, if it does. (Else it goes in
+    /// a moment.)
+    fn say_it_waits(&mut self) {
+        let is_for_memory = |place: &crate::turns::Place| place.waits_for_memory();
+        if self.held != Some(None) || !self.place.as_ref().is_some_and(is_for_memory) {
+            return;
+        }
+        let body = ItemBody::Notice {
+            level: NoticeLevel::Info,
+            text: WAITS_FOR_MEMORY.to_owned(),
+        };
+        let mut thread = self.thread.clone();
+        if thread.number().is_some() {
+            thread.doing = Some(loft_protocol::Doing {
+                text: WAITS_FOR_MEMORY.to_owned(),
+                since_ms: now_ms(),
+            });
+        }
+        let said = self
+            .new_item(self.turn_id(), body, ItemStatus::InProgress)
+            .and_then(|item| {
+                let id = item.id.clone();
+                let thread = thread.clone();
+                let events = vec![
+                    Event::ItemUpserted { item },
+                    Event::ThreadUpdated { thread },
+                ];
+                self.core.commit(events).map(|_| id)
+            });
+        match said {
+            Ok(id) => {
+                self.held = Some(Some(id));
+                self.thread = thread;
+            }
+            // It is said the next time.
+            Err(err) => {
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "say that a turn waits");
+            }
+        }
+    }
+
+    /// It doesn't wait any more.
+    fn waited(&mut self, said: Option<ItemId>, text: &str) {
+        let Some(item) = said else {
+            return;
+        };
+        self.setup_says(&item, true, text.to_owned());
+        if self.thread.doing.take().is_some()
+            && let Err(err) = self.save_quietly()
+        {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "say that a turn begins");
+        }
+    }
+
+    /// Somebody's turn waits for memory.
+    fn make_room(&mut self) {
+        self.say_it_waits();
+        // Not one that only just finished: it may be written to at once.
+        let is_free = (self.free_since).is_some_and(|since| since.elapsed() >= JUST_FREE);
+        if is_free && self.can_rest() && self.rest_after().is_some() {
+            self.rest_at = Some(tokio::time::Instant::now());
+        }
+    }
+
+    /// A new worktree's setup runs first, so the turn's checkpoint (and diff)
+    /// start after it.
+    fn set_up(&mut self, turn: &Turn) -> CoreResult<()> {
         match self.setup_to_do()? {
             Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(turn, cmd),
             Some(cmd) => self.run_setup(turn, cmd),
@@ -4775,6 +4932,9 @@ impl ThreadActor {
                 slash_commands,
                 models,
             } => {
+                if let Some(place) = &self.place {
+                    place.is_loaded();
+                }
                 if !models.is_empty() {
                     self.core.set_models(&self.thread.harness, models);
                 }
@@ -4882,9 +5042,13 @@ impl ThreadActor {
                     },
                 ])?;
                 self.turn = Some(turn);
+                self.place = Some(self.core.turns.began());
                 self.turn_started = true;
             }
             HarnessEvent::TurnStarted => {
+                if let Some(place) = &self.place {
+                    place.is_loaded();
+                }
                 self.turn_started = true;
                 self.new_agent_begins(true);
             }
@@ -5400,6 +5564,11 @@ impl ThreadActor {
             });
         }
         self.word_is_over(status);
+        // The next in line may go. (The thread's own next turn is behind it.)
+        self.place = None;
+        if let Some(said) = self.held.take() {
+            self.waited(said, "Stopped before memory was freed up");
+        }
         // Nothing is set up for a turn that is over.
         self.stop_setup();
         self.setup_asked = None;

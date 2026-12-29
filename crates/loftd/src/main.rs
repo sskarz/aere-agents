@@ -161,6 +161,7 @@ fn main() -> Result<()> {
         return runtime.block_on(web_status(paths, new_link, sign_out_all));
     }
     leave_agents_session();
+    loftd::open_files::make_room();
     paths.ensure_dirs()?;
     loft_config::set_asks_dir(paths.asks_dir());
     init_tracing(&paths, cli.foreground)?;

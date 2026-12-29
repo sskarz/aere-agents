@@ -70,7 +70,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | ↑ in an empty box brings back a queued message, by agent | **Differs**: ↑ goes through what was sent before (`ui/recall.rs`) | small | yes |
 | Edit or resend an older message | **Has it** as today: neither has a plain Edit on a sent message; Rust can fork or undo from a turn instead | – | no |
 | A message that couldn't be sent: words come back, "Try again" | **Has it** in the main: Retry on the failed turn | – | no |
-| Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | Has it, without the limit: it goes in today's app too. Only a coordinator starts no more than 24 threads before the person writes | medium | no |
+| Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | **Has it as today's app does since PR 461** (`loft-core/src/turns.rs`): no limit on their number; while the computer is short on memory turns go one at a time, and the chat says "Waiting for memory to free up" | – | no |
 | A typed message answers the open question (`Pane/UI/AgentQuestionParts.swift`) | **Has it** since pull request 27 | – | no |
 
 ## 4. What a chat shows

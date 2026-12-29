@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::project_tools::address;
+use crate::thread::{Outgoing, Room};
 use aere_inbox::Talk;
 use loft_protocol::{Doomed, Loses, ProjectDefaults};
 
@@ -1011,22 +1012,37 @@ async fn a_busy_coordinator_gets_it_later_and_a_full_one_does_not() {
         "{}",
         again.text
     );
-    for nth in 1..aere_tools::limits::QUEUED {
-        let thread = lead.thread(&format!("Part {nth}")).await.id;
-        went(
-            &lead
-                .agent(&thread)
-                .writes("Site", &format!("Later {nth}"))
-                .await,
-        );
-    }
     let thread = lead.thread("Part").await.id;
     let it = lead.agent(&thread);
+    // As if it had written them before, some of them when its project had another name.
+    for nth in 0..aere_tools::limits::QUEUED {
+        let from = MessageFrom::OtherThread {
+            number: 1,
+            project: format!("work {}", nth % 2),
+            thread: thread.clone(),
+            may_answer: false,
+        };
+        let message = Outgoing {
+            from: Some(from),
+            ..Outgoing::typed(format!("Later {nth}"), Vec::new())
+        };
+        let room = Room::Queue(aere_tools::limits::QUEUED);
+        let deliver = |reply| ThreadCmd::Deliver {
+            message,
+            room,
+            step: None,
+            reply,
+        };
+        lead.core().thread_call(&theirs, deliver).await.unwrap();
+    }
     refused(
         &it.writes("Site", "Too late").await,
         "has too many messages waiting",
     );
     assert!(lead.lines_in(&it.chat).is_empty());
+    // It doesn't fill the line of another one.
+    let other = lead.thread("Part").await.id;
+    went(&lead.agent(&other).writes("Site", "In time").await);
     lead.log(|log| log.holds = false);
     lead.is_told(&theirs, "Later").await;
     // It didn't arrive, so the same may go again.
