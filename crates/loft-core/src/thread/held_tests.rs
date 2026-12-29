@@ -28,6 +28,8 @@ const ASKS: &str = "asks";
 const DEAF: &str = "deaf";
 /// With this one it ends at the first message, before that has gone out.
 const ENDS: &str = "ends";
+/// With this one it ends too, once more is written into that turn.
+const ENDS_LATER: &str = "ends later";
 /// With this one it ends right after it was told what is allowed.
 const TOLD: &str = "told";
 
@@ -48,17 +50,24 @@ impl Harness for Other {
             return Ok(SessionHandle::pair().0);
         }
         let is_told = cfg.cwd.join(TOLD).exists();
-        if is_told || cfg.cwd.join(ENDS).exists() {
+        let is_later = cfg.cwd.join(ENDS_LATER).exists();
+        if is_told || is_later || cfg.cwd.join(ENDS).exists() {
             let (handle, mut ends) = SessionHandle::pair();
             tokio::spawn(async move {
                 while let Some(command) = ends.commands.recv().await {
-                    if let SessionCommand::StartTurn(input) = command {
-                        // Codex says so before anything goes to it.
-                        ends.emit(HarnessEvent::TurnStarted);
-                        if is_told {
-                            ends.emit(HarnessEvent::ToldAllowed(input.allowed));
+                    match command {
+                        SessionCommand::StartTurn(input) => {
+                            // Codex says so before anything goes to it.
+                            ends.emit(HarnessEvent::TurnStarted);
+                            if is_told {
+                                ends.emit(HarnessEvent::ToldAllowed(input.allowed));
+                            }
+                            if !is_later {
+                                break;
+                            }
                         }
-                        break;
+                        SessionCommand::Steer(_) | SessionCommand::Shutdown => break,
+                        _ => {}
                     }
                 }
             });
@@ -196,6 +205,13 @@ impl Room {
         assert!(self.answer(&held.id, DecisionKind::AllowOnce).await);
     }
 
+    /// The yes to that one goes to the agent's session.
+    async fn allow_and_send(&self, at: usize) {
+        self.allow(at).await;
+        let is_sent = |_: &_, _: &_| self.requests()[at].detail[HELD] == true;
+        wait_for(&self.core, &self.id, is_sent).await;
+    }
+
     async fn ask(&self, request: Request) {
         self.core.handle(request).await.unwrap();
     }
@@ -232,7 +248,8 @@ impl Room {
         assert_eq!(self.line(), []);
         self.say("and now").await;
         assert_eq!(self.heard(), "");
-        let kept = self.requests();
+        let mut kept = self.requests();
+        kept.retain(RuntimeRequest::is_held);
         assert!(kept.iter().all(|r| r.detail[HELD] == true), "{kept:?}");
     }
 
@@ -563,6 +580,94 @@ async fn a_no_to_what_is_asked_again_stays_one() {
     assert!(!room.retry(&unheard).await);
     room.done(2).await;
     room.heard_nothing().await;
+}
+
+/// Taking one yes back leaves the one that is on its way.
+#[tokio::test]
+async fn a_yes_on_its_way_stays_when_the_next_is_taken_back() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push held:pull").await;
+    let flag = room.dir.path().join(ENDS_LATER);
+    std::fs::write(&flag, "").unwrap();
+    let room = room.again();
+    room.allow_and_send(0).await;
+    room.allow(1).await;
+    let out = Request::Dequeue {
+        thread_id: room.id.clone(),
+        id: room.line()[0].id,
+    };
+    room.ask(out).await;
+    let steer = Request::Steer {
+        thread_id: room.id.clone(),
+        text: "more".into(),
+        attachments: vec![],
+    };
+    room.ask(steer).await;
+    room.done(2).await;
+    std::fs::remove_file(flag).unwrap();
+    let open = room.open();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].title, "Shell: push");
+    // Tried again, it is only what the person wrote.
+    let failed = thread_snapshot(&room.core, &room.id).1.remove(1);
+    assert!(room.retry(&failed).await);
+    room.done(3).await;
+    let talk = room.talk();
+    assert_eq!(talk.last().unwrap().1, "echo: more", "{talk:?}");
+}
+
+#[tokio::test]
+async fn a_no_that_stops_the_agent_takes_a_yes_back() {
+    let room = Room::new().await;
+    let ask = Request::SendMessage {
+        thread_id: room.id.clone(),
+        text: "held:push approve".into(),
+        attachments: vec![],
+    };
+    room.ask(ask).await;
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
+    let (held, asked): (Vec<_>, Vec<_>) = room.open().into_iter().partition(|r| r.is_held());
+    assert!(room.answer(&held[0].id, DecisionKind::AllowOnce).await);
+    assert_eq!(room.line().len(), 1);
+    assert!(room.answer(&asked[0].id, DecisionKind::DenyAndStop).await);
+    room.done(1).await;
+    room.heard_nothing().await;
+}
+
+/// Aere is quit while the agent still starts: the yes goes with its message
+/// when that goes again, and is asked for again when it doesn't.
+#[tokio::test]
+async fn a_yes_on_its_way_outlives_a_quit() {
+    for is_chat in [false, true] {
+        let mut room = Room::new().await;
+        if is_chat {
+            room = room.chat().await;
+        }
+        room.other().await;
+        room.say("held:push").await;
+        let flag = room.folder().join(ENDS_LATER);
+        std::fs::write(&flag, "").unwrap();
+        let room = room.again();
+        room.allow_and_send(0).await;
+        room.core.shutdown().await;
+        std::fs::remove_file(flag).unwrap();
+        let room = room.again();
+        if room.line().is_empty() {
+            assert_eq!(room.open().len(), 1);
+            room.allow(0).await;
+        } else {
+            assert_eq!(room.open(), []);
+            let on = Request::SendMessage {
+                thread_id: room.id.clone(),
+                text: "go on".into(),
+                attachments: vec![],
+            };
+            room.ask(on).await;
+        }
+        wait_for(&room.core, &room.id, |_, _| room.heard().contains("push")).await;
+        assert_eq!(room.heard().matches("(allowed: ").count(), 1);
+    }
 }
 
 /// The agent has the yes, whatever became of the turn: it isn't given twice.

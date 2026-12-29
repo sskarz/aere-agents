@@ -731,6 +731,9 @@ impl ThreadActor {
                         self.holds = false;
                         self.waits_for = None;
                         self.stop_session().await;
+                        if let Err(err) = self.unsay_not_told() {
+                            tracing::error!(?err, "keep what was allowed");
+                        }
                         // What was asked in a turn that nothing ends now.
                         if let Err(err) = self
                             .expire_requests()
@@ -1055,7 +1058,7 @@ impl ThreadActor {
             ThreadCmd::Dequeue { id, reply } => {
                 let is_yes = |m: &QueuedMessage| m.id == id && m.from == Some(MessageFrom::Allowed);
                 let done = if self.queue.iter().any(is_yes) {
-                    self.take_back_yes()
+                    self.take_yes_out_of_line()
                 } else {
                     self.queue.retain(|m| m.id != id);
                     self.save_queue()
@@ -3926,6 +3929,9 @@ impl ThreadActor {
                 reply: answer,
             })
             .map_err(|_| internal("harness session closed"))?;
+        if decision == DecisionKind::DenyAndStop {
+            self.take_back_yes()?;
+        }
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
         if plan {
@@ -5152,6 +5158,7 @@ impl ThreadActor {
             events.extend(self.drop_held(None).unwrap_or_default());
             // A yes that came while it was being stopped, too.
             events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
+            events.extend(self.drop_sent_yes());
         } else {
             events.extend(self.not_told(ends.as_ref()));
             if !self.yes_waits() {

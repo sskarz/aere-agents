@@ -95,9 +95,20 @@ impl ThreadActor {
         Ok(unsaid(requests).collect())
     }
 
-    /// The person's yes is taken back, with its message: they stopped, took
-    /// that message out of the line, or went to another agent.
+    /// The person's yes is taken back, with its message: they stopped, or
+    /// went to another agent.
     pub(super) fn take_back_yes(&mut self) -> CoreResult<()> {
+        self.take_yes_out_of_line()?;
+        let events = self.drop_sent_yes();
+        if !events.is_empty() {
+            self.core.commit(events)?;
+        }
+        Ok(())
+    }
+
+    /// The same for what still waits in line. One that went out before is
+    /// told, or asked for again.
+    pub(super) fn take_yes_out_of_line(&mut self) -> CoreResult<()> {
         let before = self.queue.clone();
         let events = self.drop_yes()?;
         if !events.is_empty()
@@ -108,6 +119,18 @@ impl ThreadActor {
         }
         self.goes_ahead = false;
         Ok(())
+    }
+
+    /// Whether the agent heard those isn't known, so its message isn't sent
+    /// a second time either.
+    pub(super) fn drop_sent_yes(&mut self) -> Vec<Event> {
+        let turn = self.turn_id();
+        let mut sent = std::mem::take(&mut self.yes_on_its_way);
+        sent.append(&mut self.yes_not_told);
+        for request in &mut sent {
+            mark(request, turn.as_ref());
+        }
+        said(sent).collect()
     }
 
     /// The session told the agent of these.
@@ -138,7 +161,14 @@ impl ThreadActor {
             .collect()
     }
 
-    /// The same, with no turn running.
+    /// Aere ends in the turn that was to tell the agent. Whoever puts its
+    /// message back in line when it starts again finds the yes with it.
+    pub(super) fn unsay_not_told(&mut self) -> CoreResult<()> {
+        let untold = std::mem::take(&mut self.yes_not_told);
+        self.unsay(untold)
+    }
+
+    /// [`Self::not_told`], with no turn running.
     pub(super) fn say_not_told(&mut self) {
         let events = self.not_told(None);
         if !events.is_empty()
@@ -148,11 +178,9 @@ impl ThreadActor {
         }
     }
 
-    /// The same, to be written down with what else happens.
+    /// What waits in line, to be written down with what else happens.
     pub(super) fn drop_yes(&mut self) -> CoreResult<Vec<Event>> {
         let mut events = self.forget_yes()?;
-        self.yes_on_its_way.clear();
-        self.yes_not_told.clear();
         let before = self.queue.len();
         self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
         if self.queue.len() < before {
