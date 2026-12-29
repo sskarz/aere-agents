@@ -9,20 +9,22 @@ use std::time::{Duration, Instant};
 
 use aere_secure::{GREETING_TIME, Gate, Guest, Next, Now, Step, Way};
 use aere_wire::{
-    About, AlertOffer, Artifact, ArtifactAsk, ArtifactCard, ArtifactEdit, ArtifactItem,
-    ArtifactState, Card, CardKind, ChatEdit, DeviceKind, Ending, Event, FileState, Greeting, Id,
-    Mark, Media, MediaState, Note, NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST,
-    PortMessage, PortProblem, Presses, ProjectChange, Projects, QueueEdit, Refusal,
-    Request as Asked, Route, Stream, Thread as Row, phone_may_press,
+    About, AgentSettings, AlertOffer, Artifact, ArtifactAsk, ArtifactCard, ArtifactEdit,
+    ArtifactItem, ArtifactState, Card, CardKind, ChatEdit, DeviceKind, Ending, Event, FileState,
+    Greeting, Id, KeyAnswer, KeyChange, Mark, Media, MediaState, NextAgent, Note, NoteChange,
+    NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage, PortProblem, Presses, ProjectChange,
+    Projects, QueueEdit, Refusal, Request as Asked, Route, SettingChange, Stream, Thread as Row,
+    phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ProjectId, Request, Response,
-    RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId, ThreadStatus, Topic,
+    ErrorBody, Event as EngineEvent, ForkKind, HarnessId, HarnessStatus, ProjectId, Request,
+    Response, RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId, ThreadStatus, Topic,
 };
 
-use crate::agents::{self, Agent};
+use crate::agents::{self, Agent, Picker};
 use crate::artifacts::{self, Served};
 use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
 use crate::chat::{LiveChat, engine_id, wire_id};
@@ -30,10 +32,12 @@ use crate::engine::{Change, Engine};
 use crate::files::Files;
 use crate::folders;
 use crate::jobs::{
-    self, GONE, Message, NO_AGENT, NO_PROJECT, Offers, Place, Problem, Start, Typed,
+    self, GONE, Message, NO_AGENT, NO_PROJECT, Next as NextInChat, Offers, Place, Problem, Start,
+    Typed,
 };
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
+use crate::settings;
 use crate::text::{agent_name, one_line};
 use crate::work::Work;
 
@@ -67,6 +71,7 @@ const CANT: &str = "That machine can't do that.";
 /// Of an artifact. A longer name isn't cut, it is something else.
 const MAX_TITLE_BYTES: usize = 10_000;
 const TOO_LONG: &str = "That message is too long.";
+const NOT_OPEN: &str = "This project isn\u{2019}t open on that machine any more.";
 const COORDINATOR_STAYS: &str = "A project's own chat goes with its project.";
 
 /// About this machine.
@@ -140,6 +145,8 @@ pub(crate) enum Done {
 pub(crate) enum Fresh {
     Notes(ProjectId, Vec<Note>),
     Artifacts(ProjectId, Vec<ArtifactItem>),
+    /// How new chats begin.
+    Settings,
 }
 
 pub(crate) struct Host {
@@ -171,6 +178,8 @@ pub(crate) struct Host {
     /// When the engine couldn't say its projects and chats.
     look_again: Option<Instant>,
     begins: jobs::Begins,
+    /// Whoever holds it is changing one of the person's keys.
+    puts_key: Arc<tokio::sync::Mutex<()>>,
     notes: Kept<Note>,
     artifacts: Kept<ArtifactItem>,
     served: Arc<Mutex<Served>>,
@@ -204,6 +213,9 @@ struct Conn {
     said: HashMap<(Said, String, Option<Id>), Event>,
     follows_notes: bool,
     notes: Option<Notes>,
+    /// The page with how agents work is open there, and as it was said last.
+    follows_settings: bool,
+    settings: Option<AgentSettings>,
     artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
     /// Those it asked about, by the chat that names them. It hears when one changes.
     named: HashMap<Id, HashSet<Id>>,
@@ -314,6 +326,7 @@ impl Host {
             chats_at: None,
             look_again: None,
             begins: jobs::Begins::default(),
+            puts_key: Arc::default(),
             notes: Kept::default(),
             artifacts: Kept::default(),
             served: Arc::default(),
@@ -367,6 +380,8 @@ impl Host {
             said: HashMap::new(),
             follows_notes: false,
             notes: None,
+            follows_settings: false,
+            settings: None,
             artifacts: HashMap::new(),
             named: HashMap::new(),
         };
@@ -777,7 +792,11 @@ impl Host {
 
     pub fn changed(&mut self, change: Change, now: Now) {
         match &change {
-            Change::Settings => self.say_notes(),
+            Change::Settings => {
+                self.say_notes();
+                self.say_agents();
+                self.say_settings();
+            }
             Change::Missed => self.start_over(now),
             Change::Event(envelope) => {
                 match &mut self.state {
@@ -921,6 +940,10 @@ impl Host {
                 self.rest();
             }
             Done::Look { conn, event } => {
+                // A key that came or went is there before the answer is.
+                if matches!(event, Event::KeyChanged { .. }) {
+                    self.say_settings();
+                }
                 if let Some(one) = self.conns.get_mut(&conn) {
                     one.looks = one.looks.saturating_sub(1);
                     self.say(conn, event);
@@ -931,6 +954,7 @@ impl Host {
                 self.take_status(kind, status);
                 self.ask_limits(now);
                 self.list_at.get_or_insert(now.steady);
+                self.say_settings();
                 self.next_presses(now);
             }
             Done::Offers(kind, asked, offers, commands) => {
@@ -958,6 +982,9 @@ impl Host {
                     }
                 }
                 self.say_agents();
+                self.say_settings();
+                // What a project's threads begin with.
+                self.list_at.get_or_insert(now.steady + LIST_PAUSE);
             }
             Done::Limits(kind, info) => {
                 if let Some(agent) = self.agents.get_mut(kind.as_str()) {
@@ -1277,8 +1304,8 @@ impl Host {
         let Some(agent) = self.agents.get(kind.as_str()) else {
             return;
         };
-        let usual = self.engine.usual_mode(kind);
-        let options = agent.wire_options(kind, Some((thread, chat)), usual);
+        let usual = self.engine.usual(kind);
+        let options = agent.wire_options(kind, Some((thread, chat)), &usual);
         let commands = agent.wire_commands(kind, Some((thread, chat)));
         let (full, used) = (live.chat.full(), live.chat.used());
         // Another agent that says nothing takes back what the one before said.
@@ -1311,7 +1338,7 @@ impl Host {
             return;
         };
         let is_phone = *kind == DeviceKind::Phone;
-        let (projects, chats) = self.work.list();
+        let (projects, chats) = self.work.list(&self.agents);
         let agent = |(kind, agent): (&String, &Agent)| {
             agent.is_installed.then(|| aere_wire::Agent {
                 kind: kind.clone(),
@@ -1343,6 +1370,12 @@ impl Host {
             keeps_notes: yes,
             shows_artifacts: yes,
             lists_artifacts: yes,
+            changes_projects: yes.filter(|_| is_phone),
+            switches_agents: yes.filter(|_| is_phone),
+            switches_project_agents: yes.filter(|_| is_phone),
+            makes_folders: yes.filter(|_| is_phone),
+            takes_free_modes: yes.filter(|_| is_phone),
+            takes_settings: yes.filter(|_| is_phone),
             ..Projects::default()
         };
         if one.projects.as_ref() == Some(&all) {
@@ -1405,6 +1438,10 @@ impl Host {
         match fresh {
             Some(Fresh::Notes(project, list)) => self.notes.put(project, list, now.steady),
             Some(Fresh::Artifacts(project, list)) => self.artifacts.put(project, list, now.steady),
+            Some(Fresh::Settings) => {
+                self.say_agents();
+                self.say_settings();
+            }
             None => {}
         }
         self.say_notes();
@@ -1456,6 +1493,26 @@ impl Host {
                 one.notes = Some(notes.clone());
                 let notes = notes.clone();
                 self.say(conn, Event::Notes { notes });
+            }
+        }
+    }
+
+    /// To the phones that have that page open, if it is another than they heard last.
+    fn say_settings(&mut self) {
+        let follows = |(id, one): (&u64, &Conn)| one.follows_settings.then_some(*id);
+        let conns: Vec<_> = self.conns.iter().filter_map(follows).collect();
+        if conns.is_empty() {
+            return;
+        }
+        let now = settings::now(&*self.engine, &self.agents);
+        for conn in conns {
+            let Some(one) = self.conns.get_mut(&conn) else {
+                continue;
+            };
+            if one.settings.as_ref() != Some(&now) {
+                one.settings = Some(now.clone());
+                let settings = now.clone();
+                self.say(conn, Event::Settings { settings });
             }
         }
     }
@@ -1753,7 +1810,7 @@ impl Host {
         for (name, agent) in self.agents.iter().filter(|(_, agent)| agent.is_installed) {
             let kind = HarnessId(name.clone());
             let of = |said| (said, name.clone(), None);
-            let options = agent.wire_options(&kind, None, self.engine.usual_mode(&kind));
+            let options = agent.wire_options(&kind, None, &self.engine.usual(&kind));
             all.push((of(Said::Options), Event::Options { options }));
             let commands = agent.wire_commands(&kind, None);
             all.push((of(Said::Commands), Event::Commands { commands }));
@@ -1866,12 +1923,34 @@ impl Host {
                 self.say(conn, Event::Media { id, media });
             }
             // Another machine's person looks at them there.
-            Asked::Artifact { .. } | Asked::Notes { .. } | Asked::Note { .. } if !is_phone => {}
+            Asked::Artifact { .. }
+            | Asked::Notes { .. }
+            | Asked::Note { .. }
+            | Asked::Settings { .. }
+            | Asked::ChangeKey { .. }
+                if !is_phone => {}
+            Asked::Settings { on } => {
+                if let Some(one) = self.conns.get_mut(&conn) {
+                    (one.follows_settings, one.settings) = (on, None);
+                }
+                self.say_settings();
+            }
+            Asked::ChangeKey { id, change } => self.change_key(conn, id, change),
+
             Asked::Artifact { id, chat, ask } => self.show_artifact(conn, id, chat, ask, now),
-            // Not here yet, and [`Projects`] says so.
-            Asked::ProjectSettings { id, .. } => {
-                let settings = None;
-                self.say(conn, Event::ProjectSettings { id, settings });
+            Asked::ProjectSettings { id, project } => {
+                let none = Event::ProjectSettings {
+                    id: id.clone(),
+                    settings: None,
+                };
+                let known = self.work.project(&engine_id(project));
+                let Some(known) = known.filter(|_| is_phone) else {
+                    return self.say(conn, none);
+                };
+                let (engine, project) = (self.engine.clone(), known.id.clone());
+                let look = settings::of_project(engine, project, self.models_of(known));
+                let job = look.map(|settings| Event::ProjectSettings { id, settings });
+                self.look(conn, none, job.boxed());
             }
             Asked::Media { id, .. } => {
                 let media = Media::new(MediaState::Missing);
@@ -1943,6 +2022,10 @@ impl Host {
                 let state = FileState { have, problem };
                 self.say(conn, Event::File { id, state });
             }
+            Asked::ChangeKey { id, .. } if asked.has_short_id() => {
+                let (id, answer) = (id.clone(), key_problem("That\u{2019}s too long for a key."));
+                self.say(conn, Event::KeyChanged { id, answer });
+            }
             _ => {
                 // An id that is too long isn't sent back.
                 if let Some(id) = asked.press().filter(|_| asked.has_short_id()) {
@@ -1951,6 +2034,33 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// It isn't kept with the presses: it has a key in it. One that is sent twice is only kept twice.
+    fn change_key(&mut self, conn: u64, id: String, change: KeyChange) {
+        let busy = Event::KeyChanged {
+            id: id.clone(),
+            answer: key_problem("That machine is busy. Try again."),
+        };
+        // One at a time, over all lines: it asks a service, and goes on without the line it came on.
+        let (engine, turn) = (self.engine.clone(), self.puts_key.clone());
+        let turn = match &change {
+            KeyChange::Put { .. } => match turn.try_lock_owned() {
+                Ok(turn) => Some(turn),
+                Err(_) => return self.say(conn, busy),
+            },
+            KeyChange::Remove { .. } => None,
+        };
+        let job = async move {
+            let change = async move {
+                let _turn = turn;
+                settings::change_key(engine, change).await
+            };
+            let answer = tokio::spawn(change).await;
+            let answer = answer.unwrap_or_else(|_| key_problem(jobs::CANT_DO));
+            Event::KeyChanged { id, answer }
+        };
+        self.look(conn, busy, job.boxed());
     }
 
     fn shut(&mut self, conn: u64, stream: i64) {
@@ -2026,6 +2136,11 @@ impl Host {
             let next = one.queue.front().map(|press| &press.asked);
             let begins = match next.filter(|_| self.looking_for > 0) {
                 Some(Asked::NewChat { agent, project, .. }) => Some((agent.clone(), *project)),
+                Some(Asked::Send {
+                    next: Some(next),
+                    project,
+                    ..
+                }) => Some((Some(next.agent.clone()), Some(*project))),
                 Some(Asked::Send {
                     project,
                     chat: None,
@@ -2125,6 +2240,13 @@ impl Host {
         let thread = |chat: Id| self.work.threads.get(&ThreadId(engine_id(chat)));
         match asked {
             Asked::Send { text, .. } if text.is_empty() => Begun::Done(None),
+            Asked::Send { next: Some(_), .. } if !is_phone => Begun::no(CANT),
+            // There is none that another agent could go on with.
+            Asked::Send {
+                next: Some(_),
+                chat: None,
+                ..
+            } => Begun::no(GONE),
             Asked::Send {
                 project,
                 chat: None,
@@ -2161,10 +2283,20 @@ impl Host {
                 chat: Some(chat),
                 text,
                 files,
+                next,
                 ..
             } => match thread(chat) {
+                // (Outside projects another one goes on in a chat of its own: [`Asked::NewChat`].)
+                Some(_) if next.is_some() && project == Id::NO_PROJECT => Begun::no(CANT),
                 Some(thread) if self.work.project_of(thread) == project => {
                     let (thread, message) = (thread.clone(), message(text, files));
+                    match next.map(|next| self.next_in_chat(&thread, next)) {
+                        Some(Err(problem)) => return Begun::Done(Some(problem)),
+                        Some(Ok(next)) => {
+                            return Begun::job(jobs::hand_on(engine, thread.id, next, message));
+                        }
+                        None => {}
+                    }
                     let answers = match self.answered(&thread, &message, read) {
                         Some(Answered::Form(form)) => {
                             return self.fill_in(form, message, is_phone, now);
@@ -2196,10 +2328,17 @@ impl Host {
             } => {
                 let setup = setup.unwrap_or_default();
                 let project = project.filter(|project| *project != Id::NO_PROJECT);
-                // Another agent for a chat that is there: [`Projects::switches_agents`] isn't said. A project's thread is never that.
-                if setup.goes_on_from.is_some() && project.is_none() {
-                    return Begun::no(CANT);
-                }
+                // Another agent for a chat that is there. A project's thread is never that.
+                let goes_on_from = match setup.goes_on_from.filter(|_| project.is_none()) {
+                    None => None,
+                    Some(_) if !is_phone => return Begun::no(CANT),
+                    Some(from) => match thread(from) {
+                        Some(from) if self.work.is_plain(from) => Some(from.id.clone()),
+                        // Asked for again, once it was made.
+                        None if thread(chat).is_some() => None,
+                        _ => return Begun::no(GONE),
+                    },
+                };
                 let place = match (project, folder.filter(|folder| !folder.trim().is_empty())) {
                     (Some(project), _) => match self.work.project(&engine_id(project)) {
                         Some(project) => Place::Project(project.id.clone()),
@@ -2221,16 +2360,18 @@ impl Host {
                 let Some(agent) = self.agent_for(agent, project) else {
                     return Begun::no(NO_AGENT);
                 };
-                let known = self.agents.get(agent.as_str());
                 let start = Start {
                     id: ThreadId(engine_id(chat)),
                     place,
-                    models: known.map(|it| it.models.clone()).unwrap_or_default(),
-                    modes: known.map(|it| it.modes.clone()).unwrap_or_default(),
+                    goes_on_from,
+                    offers: self.offers_of(&agent),
                     agent,
                     picks: setup.picks,
                     own_copy: setup.own_copy,
-                    is_phone,
+                    picker: Picker {
+                        is_phone,
+                        is_sure: setup.is_sure == Some(true),
+                    },
                     message: message(text, files),
                     begins: self.begins.clone(),
                 };
@@ -2294,6 +2435,7 @@ impl Host {
                 chat,
                 option,
                 value,
+                is_sure,
                 ..
             } => {
                 let Some(thread) = thread(chat) else {
@@ -2301,8 +2443,8 @@ impl Host {
                 };
                 let offered = match self.agents.get(thread.harness.as_str()) {
                     Some(agent) => {
-                        let usual = engine.usual_mode(&thread.harness);
-                        agent.options(&thread.harness, Some(thread), usual)
+                        let usual = engine.usual(&thread.harness);
+                        agent.options(&thread.harness, Some(thread), &usual)
                     }
                     None => Vec::new(),
                 };
@@ -2313,7 +2455,8 @@ impl Host {
                 }) else {
                     return Begun::no("This chat doesn\u{2019}t offer that any more.");
                 };
-                if is_phone && !aere_wire::phone_may_pick(&value, offered) {
+                let is_sure = is_sure == Some(true);
+                if !(Picker { is_phone, is_sure }).may(&value, offered) {
                     return Begun::no(ONLY_ON_THE_HOST);
                 }
                 let failed = format!("{} couldn\u{2019}t be changed right now.", offered.name);
@@ -2399,7 +2542,12 @@ impl Host {
             Asked::Alerts { .. } | Asked::TryAlert { .. } => {
                 Begun::no("That machine can\u{2019}t send alerts yet.")
             }
-            Asked::ChangeNote { .. } | Asked::ArtifactEdit { .. } if !is_phone => Begun::no(CANT),
+            Asked::ChangeNote { .. } | Asked::ArtifactEdit { .. } | Asked::ChangeSetting { .. }
+                if !is_phone =>
+            {
+                Begun::no(CANT)
+            }
+            Asked::ChangeSetting { change, .. } => self.change_setting(change),
             Asked::ChangeNote { change, .. } => self.change_note(change),
             Asked::ArtifactEdit {
                 project,
@@ -2543,10 +2691,65 @@ impl Host {
         self.picked_for_threads(project).or_else(coordinator)
     }
 
+    fn offers_of(&self, agent: &HarnessId) -> Offers {
+        let known = self.agents.get(agent.as_str());
+        let offers = known.map(|it| Offers {
+            models: it.models.clone(),
+            modes: it.modes.clone(),
+            ..Offers::default()
+        });
+        offers.unwrap_or_default()
+    }
+
+    /// The agent that a phone wants to go on with a project's chat.
+    fn next_in_chat(&self, thread: &Thread, next: NextAgent) -> Result<NextInChat, String> {
+        if !self.is_ready(&next.agent)
+            || !self
+                .engine
+                .agents()
+                .iter()
+                .any(|it| it.as_str() == next.agent)
+        {
+            let name = agent_name(&next.agent);
+            return Err(format!(
+                "{name} isn\u{2019}t set up on that machine any more."
+            ));
+        }
+        let agent = HarnessId(next.agent);
+        let project = self.work.project(thread.project_id.as_str());
+        let project = project.filter(|_| thread.is_coordinator());
+        let had = project.and_then(|it| it.defaults.picked(Seat::Coordinator, &agent));
+        Ok(NextInChat {
+            had: had.map(str::to_owned),
+            offers: self.offers_of(&agent),
+            agent,
+            picks: next.picks,
+            picker: Picker {
+                is_phone: true,
+                is_sure: next.is_sure == Some(true),
+            },
+        })
+    }
+
+    fn change_setting(&self, change: SettingChange) -> Begun {
+        let step = match settings::step(&*self.engine, &self.agents, change) {
+            Ok(step) => step,
+            Err(problem) => return Begun::Done(Some(problem)),
+        };
+        let take = settings::take(self.engine.clone(), step);
+        Begun::Job(take.map(|problem| (problem, Some(Fresh::Settings))).boxed())
+    }
+
+    /// What its coordinator and its threads use, for the page with a project's settings.
+    fn models_of(&self, project: &loft_protocol::Project) -> Vec<aere_wire::PickOption> {
+        let coordinator = self.work.coordinator(&project.id);
+        let main = coordinator.map(|it| it.harness.clone());
+        settings::models_of(project, main.or_else(|| self.any_agent()), &self.agents)
+    }
+
     fn change_project(&mut self, change: ProjectChange, is_phone: bool, now: Now) -> Begun {
         let engine = self.engine.clone();
         let known = |project: Id| self.work.project(&engine_id(project));
-        const NOT_OPEN: &str = "This project isn\u{2019}t open on that machine any more.";
         match change {
             ProjectChange::Add {
                 folder,
@@ -2616,8 +2819,49 @@ impl Host {
                     },
                 ))
             }
-            ProjectChange::Instruct { .. } | ProjectChange::Model { .. } => Begun::no(CANT),
+            ProjectChange::Instruct { .. } | ProjectChange::Model { .. } if !is_phone => {
+                Begun::no(CANT)
+            }
+            ProjectChange::Instruct {
+                project,
+                text,
+                before,
+            } => match known(project) {
+                Some(project) => {
+                    let project = project.id.clone();
+                    Begun::job(settings::instruct(engine, project, text, before))
+                }
+                None => Begun::no(NOT_OPEN),
+            },
+            ProjectChange::Model {
+                project,
+                option,
+                value,
+            } => {
+                let Some(project) = known(project) else {
+                    return Begun::no(NOT_OPEN);
+                };
+                let offered = self.models_of(project);
+                let picked = settings::picked_model(project, &offered, &option, &value);
+                let (seat, agent, model) = match picked {
+                    Err(problem) => return Begun::Done(Some(problem)),
+                    Ok(None) => return Begun::Done(None),
+                    Ok(Some(picked)) => picked,
+                };
+                let project = project.id.clone();
+                Begun::job(async move {
+                    let took = engine.pick_model(project, seat, agent, model).await;
+                    took.err().map(|_| jobs::CANT_DO.to_owned())
+                })
+            }
         }
+    }
+}
+
+fn key_problem(why: &str) -> KeyAnswer {
+    KeyAnswer {
+        problem: Some(why.to_owned()),
+        may_insist: None,
     }
 }
 
@@ -2662,7 +2906,14 @@ fn wire(work: &Work, chat: &mut LiveChat, home: &Path, now: Now) -> aere_wire::C
     let is_unseen = work.is_unseen(&chat.thread.id);
     let folder = chat.thread.folder.as_ref();
     let folder = folder.map(|folder| folders::short(Path::new(folder), home));
+    // The one outside projects that it goes on from with another agent, as long as that is there.
+    let parent = chat.thread.parent.as_ref();
+    let parent = parent.filter(|it| it.kind == ForkKind::Handoff && work.is_plain(&chat.thread));
+    let earlier = parent.and_then(|it| work.threads.get(&it.thread_id));
+    let earlier = earlier.filter(|it| work.is_plain(it));
+    chat.goes_on_from(earlier);
     let mut wire = chat.wire(project, asks, is_unseen, now.unix.saturating_mul(1_000));
+    wire.state.earlier = earlier.map(|it| wire_id(it.id.as_str()));
     wire.state.folder = folder;
     wire
 }

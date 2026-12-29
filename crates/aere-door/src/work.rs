@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use aere_wire::{Id, Project as WireProject, Thread as WireThread};
+use loft_protocol::project_models::Seat;
 use loft_protocol::{
     Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, RuntimeRequest, Snapshot,
     Thread, ThreadId, ThreadStatus, WorkFolder, picture_kind,
@@ -12,6 +13,7 @@ use loft_protocol::{
 use crate::asks::Asks;
 use crate::chat::{ASLEEP, title, wire_id};
 use crate::engine::Engine;
+use crate::settings::{Agents, begins_with};
 use crate::text::{agent_name, one_line};
 
 /// A bigger picture stays here, and the device draws a stamp.
@@ -248,7 +250,7 @@ impl Work {
     }
 
     /// The projects, and the chats outside them.
-    pub fn list(&self) -> (Vec<WireProject>, Vec<WireThread>) {
+    pub fn list(&self, agents: &Agents) -> (Vec<WireProject>, Vec<WireThread>) {
         let mut by_project: HashMap<&ProjectId, Vec<&Thread>> = HashMap::new();
         for thread in self.threads.values().filter(|thread| is_begun(thread)) {
             by_project
@@ -281,7 +283,9 @@ impl Work {
                 needs_you: rows.filter(|row| row.group == "needsYou").count() as i64,
                 coordinator,
                 threads,
-                thread_models: None,
+                thread_agent: project.defaults.agent.as_ref().map(ToString::to_string),
+                thread_models: begins_with(project, Seat::Threads, agents),
+                coordinator_models: begins_with(project, Seat::Coordinator, agents),
                 is_muted: project.is_muted.then_some(true),
             }
         });

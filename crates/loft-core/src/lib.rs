@@ -19,6 +19,7 @@ mod cleanup;
 mod context;
 mod deleting;
 mod device_role;
+mod device_settings;
 mod device_shelf;
 pub mod devices;
 mod earlier_chats;
@@ -336,6 +337,7 @@ pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
+pub use device_settings::{DeviceKey, DeviceUsual};
 pub use pages::Installed;
 pub use turns::TurnRules;
 
@@ -3315,7 +3317,8 @@ impl Core {
                 share_workspace,
                 at_turn,
             } => {
-                self.fork_thread(&thread_id, harness, share_workspace, at_turn)
+                let id = ThreadId::new();
+                self.fork_thread(id, &thread_id, harness, share_workspace, at_turn)
                     .await
             }
             Request::ReloadConfig => self.reload_config(),

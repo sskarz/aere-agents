@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId, NewIcon,
-    PermissionMode, Project, ProjectId, Request, Response, RuntimeRequest, Snapshot, Thread,
-    ThreadId, Topic,
+    ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId, KeyService,
+    LocalServer, NewIcon, PermissionMode, Project, ProjectId, Request, Response, RuntimeRequest,
+    SecretString, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use uuid::Uuid;
 
@@ -19,6 +20,22 @@ pub trait Engine: Send + Sync + 'static {
     /// A new chat with the id that the device made, so that one asked for twice is there once. A chat that is there already is
     /// answered as it is. No project: a chat outside all of them.
     fn new_chat(&self, new: NewChat) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>>;
+
+    /// Another agent goes on from a chat outside projects, in one of its own with the id that the device made.
+    fn goes_on(
+        &self,
+        id: ThreadId,
+        from: ThreadId,
+        agent: HarnessId,
+    ) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>>;
+
+    /// The agent that a thread was given didn't get its message: it is again as it was `before`, how much its agent may do included. `had`:
+    /// the model that a coordinator's project had for the one it goes back from.
+    fn goes_back(
+        &self,
+        before: Thread,
+        had: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
 
     /// The same for a project.
     fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>>;
@@ -34,9 +51,47 @@ pub trait Engine: Send + Sync + 'static {
     /// The agents it can start, whether they are installed or not.
     fn agents(&self) -> Vec<HarnessId>;
 
-    /// How much an agent may do without asking in a new chat where nobody picked it: the person's own setting here. `None`: as the
-    /// agent is by itself. An agent without an automatic mode stays as it is too.
-    fn usual_mode(&self, agent: &HarnessId) -> Option<PermissionMode>;
+    /// How a new chat with the agent begins where nobody picked anything: the person's own settings here.
+    fn usual(&self, agent: &HarnessId) -> Usual;
+
+    fn set_usual(
+        &self,
+        agent: HarnessId,
+        change: UsualChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// Whether projects may answer each other without asking the person.
+    fn answers_projects(&self) -> bool;
+
+    fn set_answers_projects(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// The person's own keys, as the settings here show them: never one itself.
+    fn keys(&self) -> Vec<ServiceKey>;
+
+    /// Kept once its service took it, or when the person is sure (`anyway`).
+    fn put_key(&self, key: NewKey, anyway: bool) -> BoxFuture<'_, Result<(), NotKept>>;
+
+    fn remove_key(&self, service: KeyService) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// What a project's agents are told.
+    fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>>;
+
+    /// `over`: what stood there until now. A conflict if that is something else by then.
+    fn instruct(
+        &self,
+        project: ProjectId,
+        text: String,
+        over: String,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// Which model a project's coordinator or its threads use with that agent. `None`: automatic. For threads the agent goes with it.
+    fn pick_model(
+        &self,
+        project: ProjectId,
+        seat: Seat,
+        agent: HarnessId,
+        model: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
 
     /// The project that holds the chats outside projects. It isn't shown as one.
     fn is_chats(&self, project: &Project) -> bool;
@@ -65,6 +120,38 @@ pub trait Engine: Send + Sync + 'static {
         version: u32,
         file: String,
     ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>>;
+}
+
+/// `None`: as the agent is by itself. One without an automatic mode stays as it is too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usual {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// How much it may do without asking.
+    pub mode: Option<PermissionMode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsualChange {
+    Model(Option<String>),
+    Effort(Option<String>),
+    Mode(Option<PermissionMode>),
+}
+
+/// One of the person's own, on its way in. (Not to be written down: an address can hold a password too.)
+#[derive(Clone, PartialEq, Eq)]
+pub enum NewKey {
+    Key(KeyService, SecretString),
+    /// The address of a server of theirs. `None`: it wants no key.
+    Server(LocalServer, String, Option<SecretString>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotKept {
+    /// For the person.
+    pub why: String,
+    /// It couldn't be told whether it works: it is kept all the same if they are sure.
+    pub may_insist: bool,
 }
 
 /// Something an agent made.

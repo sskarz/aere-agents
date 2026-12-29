@@ -8,22 +8,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use aere_secure::Now;
-use aere_wire::{
-    Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP, START_ALL,
-};
+use aere_wire::{Card, CardKind, FilePart, FileState, Folders, Id, Question, SKIP, START_ALL};
 use loft_protocol::{
     CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo, NewIcon,
     Pay, PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Stamp,
     Thread, ThreadId, ThreadStatus, Topic, TurnStatus, folder_name,
 };
 
-use crate::agents::{self, Agent, MODE, OWN};
+use crate::agents::{self, Agent, MODE, MODEL, OWN, Picker, THINKING};
 use crate::asks::NOT_WAITING;
 use crate::chat::{self, engine_id};
 use crate::engine::{Engine, Made, NewChat, NewProject};
 use crate::files::{self, Files, NOT_THERE};
 use crate::folders;
-use crate::text::one_line;
+use crate::text::{agent_name, one_line};
 
 pub(crate) type Problem = Option<String>;
 
@@ -123,6 +121,186 @@ pub(crate) async fn send(
     None
 }
 
+/// As with every chat that a phone begins: what makes one ask first that never does.
+fn ask_first(engine: &dyn Engine, thread: &Thread) -> Option<Request> {
+    // Its mode is the usual one, or was picked here already. As it is by itself, the agent may never ask.
+    let is_usual = || engine.usual(&thread.harness).mode.is_none();
+    let never_asks = match thread.permission_mode {
+        None => !is_usual(),
+        Some(mode) => mode == PermissionMode::FullAccess || thread.mode_unsure && !thread.mode_open,
+    };
+    let first = agents::level_value(PermissionMode::AskAll);
+    agents::set(thread, MODE, &first).filter(|_| never_asks)
+}
+
+/// The agent that goes on with a chat, as the person picked it.
+pub(crate) struct Next {
+    pub agent: HarnessId,
+    /// As far as it is known.
+    pub offers: Offers,
+    pub picks: BTreeMap<String, String>,
+    pub picker: Picker,
+    /// For a coordinator: the model that its project has for that agent until now.
+    pub had: Option<String>,
+}
+
+/// What was picked of it. A model or an amount of thinking by its value, a mode as well.
+struct Picked {
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+}
+
+impl Next {
+    /// `Err`: one of the picks isn't there, or takes a person who was warned.
+    async fn picked(&self, engine: &dyn Engine) -> Result<Picked, String> {
+        let (offered, _) = offered(engine, &self.agent, &self.offers, &self.picks).await;
+        if let Some(problem) = agents::problem(&self.picks, &offered, &self.agent, self.picker) {
+            return Err(problem);
+        }
+        // One of those that are gone answers differently only for a mode.
+        let picked = |id: &str| {
+            let option = offered.iter().find(|option| option.id == id)?;
+            let value = self.picks.get(id)?;
+            let is_there = option.choices.iter().any(|choice| choice.value == *value);
+            is_there.then(|| value.clone())
+        };
+        let named = |id| picked(id).filter(|value| value != agents::USUAL);
+        Ok(Picked {
+            model: named(MODEL),
+            effort: named(THINKING),
+            mode: picked(MODE),
+        })
+    }
+}
+
+/// What a new chat with `agent` can be, as [`Agent::options`], and its usual mode. What isn't known of `offers` and was picked is asked for.
+async fn offered(
+    engine: &dyn Engine,
+    kind: &HarnessId,
+    known: &Offers,
+    picks: &BTreeMap<String, String>,
+) -> (Vec<aere_wire::PickOption>, Option<PermissionMode>) {
+    let mut agent = Agent {
+        models: known.models.clone(),
+        modes: known.modes.clone(),
+        ..Agent::default()
+    };
+    let is_unknown = |(option, value): (&String, &String)| match option.as_str() {
+        MODE => agent.modes.is_empty() && value != OWN,
+        _ => agent.models.is_empty(),
+    };
+    if picks.iter().any(is_unknown) {
+        let offers = offers(engine, kind.clone()).await;
+        (agent.models, agent.modes) = (offers.models, offers.modes);
+    }
+    let usual = engine.usual(kind);
+    (agent.options(kind, None, &usual), usual.mode)
+}
+
+/// Why another agent can't go on with a chat now.
+struct Busy {
+    why: String,
+    /// `None`: it is gone.
+    thread: Option<Box<Thread>>,
+}
+
+/// Only one at rest, where nothing waits.
+async fn at_rest(engine: &dyn Engine, chat: &ThreadId) -> Result<Thread, Busy> {
+    let looked = engine.look(Topic::Thread(chat.clone())).await;
+    let Ok(Snapshot::Thread {
+        thread,
+        turns,
+        requests,
+        queue,
+        ..
+    }) = looked
+    else {
+        let why = GONE.into();
+        return Err(Busy { why, thread: None });
+    };
+    let is_idle = matches!(
+        thread.status,
+        ThreadStatus::Idle | ThreadStatus::Error | ThreadStatus::Archived
+    );
+    let is_busy = turns.iter().any(|turn| turn.status == TurnStatus::Running);
+    let is_asked = requests.iter().any(|one| one.status == RequestStatus::Open);
+    if !is_idle || is_busy || is_asked || thread.is_waiting() {
+        let name = agent_name(thread.harness.as_str());
+        let why = format!(
+            "{name} is still at work in that chat. Stop it first, or wait until it is done."
+        );
+        let thread = Some(Box::new(thread));
+        return Err(Busy { why, thread });
+    }
+    if !queue.is_empty() {
+        let (why, thread) = (MESSAGE_WAITS.into(), Some(Box::new(thread)));
+        return Err(Busy { why, thread });
+    }
+    Ok(thread)
+}
+
+/// Another agent does the work in a project's chat from `message` on. The chat stays the same one, and the agent that was there comes back if
+/// the message can't be sent.
+pub(crate) async fn hand_on(
+    engine: Arc<dyn Engine>,
+    chat: ThreadId,
+    next: Next,
+    message: Message,
+) -> Problem {
+    if !message.has_all() {
+        return Some(NOT_THERE.into());
+    }
+    let picked = match next.picked(&*engine).await {
+        Ok(picked) => picked,
+        Err(problem) => return Some(problem),
+    };
+    let before = match at_rest(&*engine, &chat).await {
+        Ok(thread) => thread,
+        // It has the chat already, picked there meanwhile or with the message before this one, and may be at work.
+        Err(Busy {
+            thread: Some(thread),
+            ..
+        }) if thread.harness == next.agent => *thread,
+        Err(busy) => return Some(busy.why),
+    };
+    let set = |harness: HarnessId, model, effort| Request::SetThreadHarness {
+        thread_id: chat.clone(),
+        harness,
+        model,
+        effort,
+    };
+    let is_other = before.harness != next.agent;
+    let mut thread = before.clone();
+    if is_other {
+        let to = set(next.agent.clone(), picked.model, picked.effort);
+        thread = match engine.ask(to).await {
+            Ok(Response::Thread { thread }) => thread,
+            Ok(_) => return Some(CANT_DO.into()),
+            Err(error) => return Some(why(&error, CANT_DO)),
+        };
+    }
+    let mode = match &picked.mode {
+        Some(mode) => agents::set(&thread, MODE, mode),
+        // It is as a chat that is begun with it.
+        None if is_other && next.picker.is_phone => ask_first(&*engine, &thread),
+        None => None,
+    };
+    let mut problem = None;
+    if let Some(mode) = mode {
+        let took = engine.ask(mode).await;
+        problem = took.err().map(|error| why(&error, CANT_DO));
+    }
+    if problem.is_none() {
+        problem = send(engine.clone(), thread, message, None).await;
+    }
+    if problem.is_some() && is_other {
+        // (The engine writes down if that fails too.)
+        engine.goes_back(before, next.had).await.ok();
+    }
+    problem
+}
+
 /// To the project's own chat, which is made if there is none yet.
 pub(crate) async fn send_to_coordinator(
     engine: Arc<dyn Engine>,
@@ -145,22 +323,12 @@ pub(crate) async fn send_to_coordinator(
         Err(error) => return Some(why(&error, CANT_START)),
     };
     // As with every other chat that a phone begins.
-    if is_phone && !thread.is_started() {
-        // Its mode is the usual one, or was picked here already. As it is by itself, the agent may never ask.
-        let is_usual = || engine.usual_mode(&thread.harness).is_none();
-        let never_asks = match thread.permission_mode {
-            None => !is_usual(),
-            Some(mode) => {
-                mode == PermissionMode::FullAccess || thread.mode_unsure && !thread.mode_open
-            }
-        };
-        let ask_first = agents::level_value(PermissionMode::AskAll);
-        if never_asks
-            && let Some(request) = agents::set(&thread, MODE, &ask_first)
-            && let Err(error) = engine.ask(request).await
-        {
-            return Some(why(&error, CANT_START));
-        }
+    if is_phone
+        && !thread.is_started()
+        && let Some(request) = ask_first(&*engine, &thread)
+        && let Err(error) = engine.ask(request).await
+    {
+        return Some(why(&error, CANT_START));
     }
     send(engine, thread, message, answers).await
 }
@@ -359,12 +527,13 @@ pub(crate) struct Start {
     pub id: ThreadId,
     pub place: Place,
     pub agent: HarnessId,
+    /// The chat outside projects whose work it goes on with, in that one's folder.
+    pub goes_on_from: Option<ThreadId>,
     /// As far as they are known. Empty: the agent is asked.
-    pub models: Vec<ModelInfo>,
-    pub modes: Vec<ModeInfo>,
+    pub offers: Offers,
     pub picks: BTreeMap<String, String>,
     pub own_copy: Option<bool>,
-    pub is_phone: bool,
+    pub picker: Picker,
     pub message: Message,
     pub begins: Begins,
 }
@@ -437,22 +606,8 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     if !start.message.has_all() {
         return Some(NOT_THERE.into());
     }
-    let mut agent = Agent {
-        models: start.models,
-        modes: start.modes,
-        ..Agent::default()
-    };
-    let is_unknown = |(option, value): (&String, &String)| match option.as_str() {
-        MODE => agent.modes.is_empty() && value != OWN,
-        _ => agent.models.is_empty(),
-    };
-    if start.picks.iter().any(is_unknown) {
-        let offers = offers(&*engine, start.agent.clone()).await;
-        (agent.models, agent.modes) = (offers.models, offers.modes);
-    }
-    let usual = engine.usual_mode(&start.agent);
-    let offered = agent.options(&start.agent, None, usual);
-    if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.is_phone) {
+    let (offered, usual) = offered(&*engine, &start.agent, &start.offers, &start.picks).await;
+    if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.picker) {
         return Some(problem);
     }
     let (project, folder) = match start.place {
@@ -473,9 +628,30 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
         folder,
         is_own_copy: start.own_copy.unwrap_or(true),
     };
-    let thread = match engine.new_chat(new).await {
+    let before = start.goes_on_from;
+    let made = match &before {
+        None => engine.new_chat(new).await,
+        Some(before) => {
+            // Made already, whatever has become of the one before since.
+            if let Ok(Snapshot::Thread { thread, .. }) =
+                engine.look(Topic::Thread(new.id.clone())).await
+            {
+                return begun(engine, thread, start.message, start.picker.is_phone).await;
+            }
+            match at_rest(&*engine, before).await {
+                Ok(thread) if thread.status == ThreadStatus::Archived => {
+                    return Some(GONE.into());
+                }
+                Ok(_) => engine.goes_on(new.id, before.clone(), new.agent).await,
+                Err(busy) => return Some(busy.why),
+            }
+        }
+    };
+    let thread = match made {
         Ok(Made::New(thread)) => thread,
-        Ok(Made::There(thread)) => return begun(engine, thread, start.message).await,
+        Ok(Made::There(thread)) => {
+            return begun(engine, thread, start.message, start.picker.is_phone).await;
+        }
         Err(error) => return Some(why(&error, CANT_START)),
     };
     let mut requests = Vec::new();
@@ -490,16 +666,19 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     for option in &offered {
         let picked = start.picks.get(&option.id).filter(|value| {
             let mut choices = option.choices.iter();
-            // A new chat is as the agent is by itself without being told.
-            let is_so = **value == OWN && option.value == OWN;
+            // A new chat is as the agent is by itself without being told. (One that goes on has the mode of the one before.)
+            let is_so = before.is_none() && **value == OWN && option.value == OWN;
             !is_so && choices.any(|choice| choice.value == **value)
         });
         requests.extend(picked.and_then(|value| agents::set(&thread, &option.id, value)));
     }
-    let never_asks = usual == Some(PermissionMode::FullAccess);
-    if start.is_phone && never_asks && !start.picks.contains_key(MODE) {
-        let ask_first = agents::level_value(PermissionMode::AskAll);
-        requests.extend(agents::set(&thread, MODE, &ask_first));
+    if start.picker.is_phone && !start.picks.contains_key(MODE) {
+        if before.is_some() {
+            requests.extend(ask_first(&*engine, &thread));
+        } else if usual == Some(PermissionMode::FullAccess) {
+            let first = agents::level_value(PermissionMode::AskAll);
+            requests.extend(agents::set(&thread, MODE, &first));
+        }
     }
     let mut problem = None;
     for request in requests {
@@ -518,12 +697,24 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             .ask(Request::DeleteThread { thread_id: id })
             .await
             .ok();
+    } else if let Some(thread_id) = before
+        && at_rest(&*engine, &thread_id).await.is_ok()
+    {
+        // Its work goes on in the new one. (Left open it is only in the way, unless somebody wrote there meanwhile.)
+        let force = false;
+        let away = Request::ArchiveThread { thread_id, force };
+        engine.ask(away).await.ok();
     }
     problem
 }
 
 /// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
-async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
+async fn begun(
+    engine: Arc<dyn Engine>,
+    thread: Thread,
+    message: Message,
+    is_phone: bool,
+) -> Problem {
     let looked = engine.look(Topic::Thread(thread.id.clone())).await;
     let Ok(Snapshot::Thread { items, queue, .. }) = looked else {
         // It may have been said.
@@ -533,8 +724,17 @@ async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Pro
         ItemBody::UserMessage { text, .. } => Some(text),
         _ => None,
     });
+    let is_bare = said.clone().next().is_none() && queue.is_empty() && !thread.is_started();
     if said.any(|text| *text == message.text) || queue.iter().any(|one| one.text == message.text) {
         return None;
+    }
+    // This engine stopped before it was set up as it was meant to be.
+    if is_phone
+        && is_bare
+        && let Some(request) = ask_first(&*engine, &thread)
+        && let Err(error) = engine.ask(request).await
+    {
+        return Some(why(&error, CANT_START));
     }
     send(engine, thread, message, None).await
 }
@@ -589,10 +789,7 @@ pub(crate) async fn add_project(
 }
 
 pub(crate) async fn make_folder(path: String, home: PathBuf, is_phone: bool) -> Problem {
-    if is_phone {
-        return Some(ONLY_ON_THE_HOST.into());
-    }
-    off_thread(move || folders::make(&path, &home))
+    off_thread(move || folders::make(&path, &home, is_phone))
         .await
         .unwrap_or_else(|| Some(CANT_DO.into()))
 }
@@ -650,7 +847,7 @@ pub(crate) async fn take_part(
 }
 
 /// The models and modes of an agent.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Offers {
     pub models: Vec<ModelInfo>,
     pub modes: Vec<ModeInfo>,

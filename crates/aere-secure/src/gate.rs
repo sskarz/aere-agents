@@ -383,16 +383,13 @@ impl Gate {
         if peer.is_some_and(|peer| peer != device.id) {
             return Err(Refusal::WrongProof);
         }
-        let kind = if self.is_phone(&device.id) {
-            DeviceKind::Phone
-        } else {
-            device.kind
-        };
         if let Some(index) = self.known(&device.id, guest) {
             let known = &mut self.devices[index];
             known.last_seen = now.unix;
             known.name = device.name;
             known.is_direct |= guest.is_direct;
+            // What the person allowed. What it says now it could have made up, to be let do what only a phone, or only another machine, may.
+            let kind = known.kind;
             return Ok(Step::Welcome {
                 device: device.id,
                 kind,
@@ -416,6 +413,11 @@ impl Gate {
         }
         self.to_ask_again.remove(&device.id);
         guest.is_waiting = true;
+        let kind = if self.is_phone(&device.id) {
+            DeviceKind::Phone
+        } else {
+            device.kind
+        };
         self.asking = Some(Asking {
             guest: guest.number,
             device: device.id,

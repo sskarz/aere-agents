@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 use url::Url;
 
 const LONGEST_KEY: usize = 512;
@@ -86,6 +87,9 @@ pub(crate) struct Keys {
     /// while its service was asked keeps nothing.
     round: AtomicU64,
     waiting: Mutex<Option<openrouter::Waiting>>,
+    /// The round in which one was last removed.
+    removed: Mutex<BTreeMap<KeyService, u64>>,
+    changed: watch::Sender<()>,
 }
 
 /// What came of asking. `Problem` says it for the person.
@@ -243,10 +247,17 @@ impl Keys {
             web,
             round: AtomicU64::default(),
             waiting: Mutex::default(),
+            removed: Mutex::default(),
+            changed: watch::Sender::default(),
         }
     }
 
-    fn shown(&self) -> Vec<ServiceKey> {
+    /// Hears of every change to what is shown.
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    pub(crate) fn shown(&self) -> Vec<ServiceKey> {
         let kept = lock(&self.kept);
         let shown = kept.iter().map(|(&service, one)| ServiceKey {
             service,
@@ -288,7 +299,18 @@ impl Keys {
             loft_config::replace_private(file, &serde_json::to_vec(&whole)?)?;
         }
         *kept = now;
+        self.changed.send_replace(());
         Ok(())
+    }
+
+    /// One that is still being tried isn't kept after all.
+    fn remove(&self, service: KeyService) -> std::io::Result<()> {
+        self.change(|all| {
+            // (Under the lock, as for Cancel.)
+            let round = self.round.load(Ordering::SeqCst);
+            lock(&self.removed).insert(service, round);
+            all.remove(&service);
+        })
     }
 
     /// Whether `round` is still the last that the person began.
@@ -313,7 +335,8 @@ impl Keys {
         let mut stopped = false;
         let done = self.change(|all| {
             // (Under the lock, and so before or after a press of Cancel.)
-            stopped = !self.is_on(round);
+            let removed = lock(&self.removed).get(&service).copied();
+            stopped = !self.is_on(round) || removed.is_some_and(|at| at >= round);
             if !stopped {
                 all.insert(service, one);
             }
@@ -751,7 +774,7 @@ impl Core {
                 return Ok(self.keys_are().await);
             }
             KeyChange::Remove { service } => keys
-                .change(|all| drop(all.remove(&service)))
+                .remove(service)
                 .map_err(|err| {
                     let why = format!("The key couldn't be deleted: {err}.");
                     ErrorBody::new(ErrorCode::Internal, why)

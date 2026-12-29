@@ -382,6 +382,12 @@ pub(crate) enum ThreadCmd {
         effort: Option<String>,
         reply: Reply,
     },
+    /// Another agent was to go on, and didn't get its message: the thread is
+    /// again as it was `before`.
+    GoesBack {
+        before: Box<Thread>,
+        reply: Reply,
+    },
     Rename {
         title: String,
         reply: Reply,
@@ -1662,6 +1668,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.pick_agent(harness, model, effort));
+            }
+            ThreadCmd::GoesBack { before, reply } => {
+                let _ = reply.send(self.go_back(*before));
             }
             ThreadCmd::Reverted {
                 ordinal,
@@ -4775,12 +4784,7 @@ impl ThreadActor {
 
     /// The thread's mode.
     fn picked(&self) -> Picked {
-        Picked {
-            level: self.thread.permission_mode,
-            id: self.thread.mode_id.clone(),
-            open: self.thread.mode_open,
-            unsure: self.thread.mode_unsure,
-        }
+        low_usage::mode_of_thread(&self.thread)
     }
 
     fn set_picked(&mut self, picked: Picked) {

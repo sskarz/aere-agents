@@ -6,10 +6,11 @@
 //! asks the person about new ones and holds a phone to less than another
 //! machine. It turns what they say into requests, and
 //! [`Core::handle_device`] lets through only those named here: whatever the
-//! door gets wrong, a device reaches no file, no terminal, no setting and no
-//! browser. A new request is refused until somebody adds it. What isn't a
-//! request is in `device_shelf.rs`: what agents made, read only, and the one
-//! setting that a phone may change.
+//! door gets wrong, a device reaches no file, no terminal and no browser. A
+//! new request is refused until somebody adds it. What isn't a request is in
+//! `device_shelf.rs` (what agents made, read only, and whether chats
+//! remember) and in `device_settings.rs`: the few settings that a phone may
+//! change, each by its own function.
 
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
@@ -74,6 +75,17 @@ impl Core {
                 return self
                     .respond(&thread_id, request_id, decision, answer, None, true)
                     .await;
+            }
+            // One that the person turned off gets no chat from afar. Nor does
+            // any get one that isn't to go on.
+            Request::SetThreadHarness {
+                ref harness,
+                ref thread_id,
+                ..
+            } => {
+                self.check_turned_on(harness)?;
+                self.check_thread_goes_on(thread_id)?;
+                request
             }
             // The same on a card.
             Request::PressCard {
@@ -170,12 +182,7 @@ impl Core {
         if let Some(thread) = self.with_store(|s| s.thread(&id))? {
             return Ok((thread, false));
         }
-        if !crate::harness_config(&self.config(), &harness).enabled {
-            return Err(ErrorBody::new(
-                ErrorCode::Unsupported,
-                "this agent is turned off",
-            ));
-        }
+        self.check_turned_on(&harness)?;
         let thread = match project {
             None => {
                 let (folder, own_copy) = folder.unzip();
@@ -241,6 +248,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::SetModel { .. }
         | Request::SetEffort { .. }
         | Request::SetPermissionMode { .. }
+        | Request::SetThreadHarness { .. }
         | Request::SetThreadWorkspace { .. }
         | Request::RenameThread { .. }
         | Request::ArchiveThread { .. }
@@ -276,7 +284,7 @@ fn no(what: &str) -> ErrorBody {
 
 /// Folders are named by it, so it is what it says it is: such a number, as
 /// this engine writes them.
-fn check_id(id: &str) -> CoreResult<()> {
+pub(crate) fn check_id(id: &str) -> CoreResult<()> {
     // What the chats outside projects remember is kept under that one.
     let is_free = |it: &uuid::Uuid| !it.is_nil() && *it != crate::project_notes::CHATS;
     let is_one = uuid::Uuid::parse_str(id).is_ok_and(|it| is_free(&it) && it.to_string() == id);
@@ -392,7 +400,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 34, "{named:?}");
+        assert_eq!(named.len(), 35, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

@@ -7,12 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
+use loft_protocol::project_models::Seat;
 use loft_protocol::*;
 use serde_json::json;
 
 use uuid::Uuid;
 
-use crate::engine::{Change, Engine, Made, MadeThing, NewChat, NewProject, ServedFile};
+use crate::engine::{
+    Change, Engine, Made, MadeThing, NewChat, NewKey, NewProject, NotKept, ServedFile, Usual,
+    UsualChange,
+};
 
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
@@ -38,6 +42,20 @@ pub struct State {
     pub changes: VecDeque<Change>,
     /// `None`: it asks first.
     pub usual_mode: Option<Option<PermissionMode>>,
+    pub usual_model: Option<String>,
+    pub usual_effort: Option<String>,
+    pub answers_projects: bool,
+    pub keys: Vec<ServiceKey>,
+    /// What came of trying the next key.
+    pub key_trouble: Option<NotKept>,
+    /// Of the project.
+    pub instructions: String,
+    /// What it did that isn't a request.
+    pub did: Vec<String>,
+    /// Gets to work once another chat got its message.
+    pub works_after: Option<ThreadId>,
+    /// It is usually not installed.
+    pub has_opencode: bool,
     /// None is installed.
     pub has_no_agents: bool,
     /// Models of a company of their own, and what pays for them.
@@ -238,6 +256,12 @@ impl State {
             }
             Event::ProjectBack { project } => self.projects.push(project.clone()),
             Event::ProjectAdded { project } => self.projects.push(project.clone()),
+            Event::ProjectUpdated { project } => {
+                let mut projects = self.projects.iter_mut();
+                if let Some(one) = projects.find(|one| one.id == project.id) {
+                    *one = project.clone();
+                }
+            }
             Event::ItemUpserted { item } => {
                 self.items.retain(|one| one.id != item.id);
                 self.items.push(item.clone());
@@ -273,7 +297,8 @@ impl State {
         Ok(match request {
             Request::ProbeHarness { harness } => Response::HarnessStatus {
                 status: HarnessStatus {
-                    installed: harness.as_str() != "opencode" && !self.has_no_agents,
+                    installed: (harness.as_str() != "opencode" || self.has_opencode)
+                        && !self.has_no_agents,
                     path: None,
                     version: None,
                     error: None,
@@ -336,6 +361,12 @@ impl State {
                 );
                 item.thread_id = thread_id;
                 self.happen(Event::ItemUpserted { item });
+                if let Some(id) = self.works_after.take() {
+                    let mut threads = self.threads.iter().filter(|one| one.id == id);
+                    let mut thread = threads.next().expect("the chat").clone();
+                    thread.status = ThreadStatus::Running;
+                    self.happen(Event::ThreadUpdated { thread });
+                }
                 // A turn that began.
                 Response::Pong
             }
@@ -458,6 +489,23 @@ impl State {
                     .retain(|(id, ..)| id.to_string() != artifact_id.as_str());
                 changed
             }
+            Request::SetThreadHarness {
+                thread_id,
+                harness,
+                model,
+                effort,
+            } => {
+                let mut threads = self.threads.iter();
+                let mut thread = threads
+                    .find(|it| it.id == thread_id)
+                    .expect("a chat")
+                    .clone();
+                (thread.harness, thread.model, thread.effort) = (harness, model, effort);
+                thread.permission_mode = self.usual_mode.unwrap_or(Some(PermissionMode::AskAll));
+                let now = thread.clone();
+                self.happen(Event::ThreadUpdated { thread: now });
+                Response::Thread { thread }
+            }
             Request::DeleteThread { thread_id } => {
                 self.happen(Event::ThreadDeleted { thread_id });
                 Response::Ok
@@ -534,6 +582,25 @@ impl State {
     }
 }
 
+impl Fake {
+    fn set(
+        &self,
+        what: String,
+        change: impl FnOnce(&mut State) + Send + 'static,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if state.cant_set {
+                return Err(ErrorBody::new(ErrorCode::Internal, "read-only"));
+            }
+            state.did.push(what);
+            change(&mut state);
+            Ok(())
+        }
+        .boxed()
+    }
+}
+
 impl Engine for Fake {
     fn ask(&self, request: Request) -> BoxFuture<'_, Result<Response, ErrorBody>> {
         async {
@@ -564,6 +631,57 @@ impl Engine for Fake {
             let thread = made.clone();
             state.happen(Event::ThreadCreated { thread });
             Ok(Made::New(made))
+        }
+        .boxed()
+    }
+
+    fn goes_on(
+        &self,
+        id: ThreadId,
+        from: ThreadId,
+        agent: HarnessId,
+    ) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if let Some(thread) = state.threads.iter().find(|thread| thread.id == id) {
+                return Ok(Made::There(thread.clone()));
+            }
+            state.did.push(format!("{agent} goes on from {from}"));
+            let before = state.threads.iter().find(|thread| thread.id == from);
+            let before = before.expect("a chat").clone();
+            let made = Thread {
+                id,
+                harness: agent,
+                started_at_ms: None,
+                parent: Some(ThreadParent {
+                    thread_id: before.id.clone(),
+                    turn_id: None,
+                    kind: ForkKind::Handoff,
+                    detached: false,
+                    source: None,
+                }),
+                // Its mode is that of the one before.
+                ..before
+            };
+            let thread = made.clone();
+            state.happen(Event::ThreadCreated { thread });
+            Ok(Made::New(made))
+        }
+        .boxed()
+    }
+
+    fn goes_back(
+        &self,
+        before: Thread,
+        had: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            state
+                .did
+                .push(format!("back to {}, had {had:?}", before.harness));
+            state.happen(Event::ThreadUpdated { thread: before });
+            Ok(())
         }
         .boxed()
     }
@@ -622,9 +740,123 @@ impl Engine for Fake {
             .into()
     }
 
-    fn usual_mode(&self, _: &HarnessId) -> Option<PermissionMode> {
-        let usual = self.state().usual_mode;
-        usual.unwrap_or(Some(PermissionMode::AskAll))
+    fn usual(&self, _: &HarnessId) -> Usual {
+        let state = self.state();
+        Usual {
+            model: state.usual_model.clone(),
+            effort: state.usual_effort.clone(),
+            mode: state.usual_mode.unwrap_or(Some(PermissionMode::AskAll)),
+        }
+    }
+
+    fn set_usual(
+        &self,
+        agent: HarnessId,
+        change: UsualChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(
+            format!("{agent} begins with {change:?}"),
+            move |state| match change {
+                UsualChange::Model(model) => state.usual_model = model,
+                UsualChange::Effort(effort) => state.usual_effort = effort,
+                UsualChange::Mode(mode) => state.usual_mode = Some(mode),
+            },
+        )
+    }
+
+    fn answers_projects(&self) -> bool {
+        self.state().answers_projects
+    }
+
+    fn set_answers_projects(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("projects answer each other: {on}"), move |state| {
+            state.answers_projects = on;
+        })
+    }
+
+    fn keys(&self) -> Vec<ServiceKey> {
+        self.state().keys.clone()
+    }
+
+    fn put_key(&self, key: NewKey, anyway: bool) -> BoxFuture<'_, Result<(), NotKept>> {
+        async move {
+            let mut state = self.state();
+            let line = match &key {
+                NewKey::Key(service, key) => format!("Key({service:?}, {key:?})"),
+                NewKey::Server(server, at, key) => format!("Server({server:?}, {at:?}, {key:?})"),
+            };
+            state.did.push(format!("{line}, anyway: {anyway}"));
+            let trouble = state.key_trouble.take();
+            if let Some(trouble) = trouble.filter(|it| !(it.may_insist && anyway)) {
+                return Err(trouble);
+            }
+            let (service, server, shown, has_key) = match key {
+                NewKey::Key(service, _) => (service, None, "sk-\u{2026}4f2a".to_owned(), false),
+                NewKey::Server(server, at, key) => {
+                    (KeyService::Local, Some(server), at, key.is_some())
+                }
+            };
+            state.keys.retain(|one| one.service != service);
+            state.keys.push(ServiceKey {
+                service,
+                server,
+                shown,
+                is_connected: false,
+                has_key,
+                check: KeyCheck::Works,
+            });
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn remove_key(&self, service: KeyService) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("no key of {service:?}"), move |state| {
+            state.keys.retain(|one| one.service != service);
+        })
+    }
+
+    fn instructions(&self, _: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {
+        async { Ok(self.state().instructions.clone()) }.boxed()
+    }
+
+    fn instruct(
+        &self,
+        _: ProjectId,
+        text: String,
+        over: String,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if let Some(words) = state.overtaken_by.take() {
+                state.instructions = words.into();
+            }
+            if state.instructions != over {
+                return Err(ErrorBody::new(ErrorCode::Conflict, "They were changed."));
+            }
+            state.did.push(format!("instructions: {text}"));
+            state.instructions = text;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn pick_model(
+        &self,
+        project: ProjectId,
+        seat: Seat,
+        agent: HarnessId,
+        model: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.set(format!("{seat:?} of {agent}: {model:?}"), move |state| {
+            let its = state.threads.iter().find(|it| it.is_coordinator());
+            let its = its.map(|it| it.harness.clone());
+            let mut projects = state.projects.iter_mut();
+            let one = projects.find(|it| it.id == project).expect("a project");
+            one.defaults.pick(seat, &agent, model, its.as_ref());
+            let project = one.clone();
+            state.happen(Event::ProjectUpdated { project });
+        })
     }
 
     fn is_chats(&self, project: &Project) -> bool {
