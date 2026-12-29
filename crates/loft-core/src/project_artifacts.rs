@@ -1494,6 +1494,7 @@ impl Core {
         let artifact = self.artifact(id).await?;
         let project = self.project_of_place(artifact.place)?.id;
         let chat = self.hears_of(&artifact, to)?;
+        self.check_thread_goes_on(&chat.id)?;
         let (label, chat_id) = (label(&chat), uuid(chat.id.as_str())?);
         let one = artifact.clone();
         // Written down first: whatever happens then, none goes out twice.

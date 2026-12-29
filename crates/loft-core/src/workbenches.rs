@@ -4,9 +4,11 @@
 //! Taking one away never follows a link and touches nothing outside it: links are unlinked, copies go with git's knowledge, and what else lies
 //! there goes only when the person said so.
 
+use crate::named_projects::is_there;
 use crate::worktrees::{blocking, slug_or, worktree_start};
 use crate::{Core, CoreResult};
-use loft_git::worktree as wt;
+use anyhow::Context as _;
+use loft_git::{Versions, worktree as wt};
 use loft_protocol::{
     ErrorBody, ErrorCode, PartCopy, Thread, ThreadWorkspace, WorkFolder, WorkbenchPart,
 };
@@ -16,6 +18,17 @@ use std::path::{Path, PathBuf};
 /// The files an agent keeps its own settings in, in the folder it starts in: nobody's work.
 const AGENTS_OWN: [&str; 3] = [".claude", ".codex", ".gemini"];
 const SETTINGS: [&str; 3] = ["settings.json", "settings.local.json", ".DS_Store"];
+
+/// `command` in the entry `name` of the workbench it is run in. (An entry's name needs no quotes. `cmd` takes one line only, and a shell's last
+/// one may be a comment.)
+pub(crate) fn in_entry(name: &str, command: &str) -> String {
+    let (here, end) = if cfg!(windows) {
+        (".\\", "")
+    } else {
+        ("./", "\n")
+    };
+    format!("cd {here}{name} && ({}{end})", command.trim())
+}
 
 /// How the entries of a workbench are filled.
 pub(crate) enum Fill {
@@ -159,8 +172,10 @@ struct Maker<'a> {
     prefix: &'a str,
     slug: &'a str,
     env: &'a HashMap<String, String>,
-    /// The copies already made: they are taken back if another can't be.
-    made: Vec<(PathBuf, PathBuf, Option<String>)>,
+    /// Agents are kept out of it: nothing of it is copied.
+    private: Option<&'a Path>,
+    /// The repositories whose copies are already made (or half made), each with its new branch: they are taken back if another can't be.
+    made: Vec<(PathBuf, Option<String>)>,
 }
 
 impl Maker<'_> {
@@ -174,15 +189,12 @@ impl Maker<'_> {
     ) -> anyhow::Result<PartCopy> {
         let branch = wt::unique_branch(repo, self.prefix, self.slug);
         let at = self.bench.join(name);
+        self.made.push((repo.to_owned(), Some(branch.clone())));
         wt::add(repo, &at, &branch, start)?;
-        self.made
-            .push((repo.to_owned(), at.clone(), Some(branch.clone())));
         let config = loft_config::ProjectConfig::load(repo);
-        wt::copy_untracked(repo, &at, &config.worktree.copy);
+        wt::copy_untracked(repo, &at, &config.worktree.copy, self.private);
         if let Some(setup) = config.worktree.setup.filter(|c| !c.trim().is_empty()) {
-            // (An entry's name needs no quotes. `cmd` takes one line only, and a shell's last one may be a comment.)
-            let end = if cfg!(windows) { "" } else { "\n" };
-            setups.push(format!("cd {name} && ({}{end}) && cd ..", setup.trim()));
+            setups.push(format!("{} && cd ..", in_entry(name, &setup)));
         }
         Ok(PartCopy {
             repo: repo.to_string_lossy().into_owned(),
@@ -191,10 +203,24 @@ impl Maker<'_> {
         })
     }
 
+    /// Nothing stays: neither the folder, whatever git or a full disk left there, nor its branches.
     fn take_back(&mut self) {
-        for (repo, at, branch) in self.made.drain(..) {
-            let _ = wt::remove(&repo, &at, true);
-            if let Some(branch) = branch {
+        // The links first: nothing that comes after may lead out of here.
+        let entries = std::fs::read_dir(self.bench).into_iter().flatten();
+        for at in entries.flatten().map(|entry| entry.path()) {
+            if is_link(&at)
+                && let Err(err) = unlink(&at)
+            {
+                tracing::warn!(at = %at.display(), %err, "a link of a workbench stays");
+                return;
+            }
+        }
+        if let Err(err) = wt::set_aside(self.bench) {
+            tracing::warn!("a workbench that couldn't be made stays: {err:#}");
+        }
+        for (repo, branch) in self.made.drain(..) {
+            let _ = wt::prune(&repo);
+            if let Some(branch) = branch.filter(|b| wt::has_branch(&repo, b)) {
                 let _ = wt::delete_branch(&repo, &branch);
             }
         }
@@ -208,6 +234,7 @@ pub(crate) fn make(
     prefix: &str,
     slug: &str,
     env: &HashMap<String, String>,
+    private: Option<&Path>,
 ) -> anyhow::Result<Made> {
     if let Some(parent) = bench.parent() {
         std::fs::create_dir_all(parent)?;
@@ -221,18 +248,12 @@ pub(crate) fn make(
         prefix,
         slug,
         env,
+        private,
         made: Vec::new(),
     };
     let made = fill_it(&mut maker, fill);
     if made.is_err() {
         maker.take_back();
-        // Its links, and then the folder, which has to be empty by then.
-        for entry in std::fs::read_dir(bench).into_iter().flatten().flatten() {
-            if is_link(&entry.path()) {
-                let _ = unlink(&entry.path());
-            }
-        }
-        let _ = std::fs::remove_dir(bench);
     }
     made
 }
@@ -243,42 +264,53 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
         Fill::New(folders) => {
             let mut used = HashSet::new();
             for folder in folders {
-                let name = entry_name(&folder.path, &mut used);
                 let own = folder.name().to_owned();
-                // (The copy is of the whole git project the folder is in.)
-                let repo = (folder.own_copy)
-                    .then(|| loft_git::repo_root(Path::new(&folder.path)))
-                    .flatten()
-                    .map(|root| loft_config::canonicalize(&root).unwrap_or(root));
-                let copy = match repo {
-                    Some(repo) if loft_git::has_commits(&repo) => {
-                        let (start, base) = worktree_start(&repo, None, maker.env)?;
-                        let copy = maker.copy(&name, &repo, &start, base, &mut setups)?;
-                        if let Ok(inside) = Path::new(&folder.path).strip_prefix(&repo)
-                            && !inside.as_os_str().is_empty()
-                        {
-                            let inside = inside.to_string_lossy().replace('\\', "/");
-                            notes.push(format!(
-                                "{own} is part of a bigger git project: the thread's copy holds all of it, with {own} at {name}/{inside}."
-                            ));
-                        }
-                        Some(copy)
+                // It was picked a while ago.
+                if !is_there(&folder.path) {
+                    notes.push(format!(
+                        "{own} isn't there any more, so this thread works without it."
+                    ));
+                    continue;
+                }
+                let name = entry_name(&folder.path, &mut used);
+                let has = match folder.own_copy {
+                    true => loft_git::versions(Path::new(&folder.path))
+                        .with_context(|| format!("{own} can't be copied now"))?,
+                    false => Versions::NoGit,
+                };
+                let copy = if has == Versions::Some {
+                    // (The copy is of the whole git project the folder is in.)
+                    let repo = loft_git::repo_root(Path::new(&folder.path))
+                        .with_context(|| format!("{own} can't be copied now"))?;
+                    let repo = loft_config::canonicalize(&repo).unwrap_or(repo);
+                    let (start, base) = worktree_start(&repo, None, maker.env)?;
+                    let copy = maker.copy(&name, &repo, &start, base, &mut setups)?;
+                    if let Ok(inside) = Path::new(&folder.path).strip_prefix(&repo)
+                        && !inside.as_os_str().is_empty()
+                    {
+                        let inside = inside.to_string_lossy().replace('\\', "/");
+                        notes.push(format!(
+                            "{own} is part of a bigger git project: the thread's copy holds all of it, with {own} at {name}/{inside}."
+                        ));
                     }
-                    _ => {
-                        if folder.own_copy {
-                            notes.push(format!(
-                                "{own} has no saved versions (git) to copy now, so this thread works right in it."
-                            ));
-                        }
-                        link(Path::new(&folder.path), &maker.bench.join(&name))?;
-                        None
+                    Some(copy)
+                } else {
+                    if folder.own_copy {
+                        notes.push(format!(
+                            "{own} has no saved versions (git) to copy now, so this thread works right in it."
+                        ));
                     }
+                    link(Path::new(&folder.path), &maker.bench.join(&name))?;
+                    None
                 };
                 parts.push(WorkbenchPart {
                     name,
                     folder: folder.path,
                     copy,
                 });
+            }
+            if parts.is_empty() {
+                anyhow::bail!("None of the project's folders are there any more");
             }
         }
         Fill::Again(before) => {
@@ -289,8 +321,8 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                         let repo = Path::new(&copy.repo);
                         wt::prune(repo)?;
                         if wt::has_branch(repo, &copy.branch) {
+                            maker.made.push((repo.to_owned(), None));
                             wt::add_existing(repo, &at, &copy.branch)?;
-                            maker.made.push((repo.to_owned(), at, None));
                             Some(copy.clone())
                         } else {
                             // Its work is in the base, or it had none.
@@ -318,6 +350,12 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
             parts: others,
             ref_prefix,
         } => {
+            if !loose_files(&bench, &others).is_empty() {
+                notes.push(
+                    "Files that lay beside the project's folders stayed in the first chat's folder."
+                        .to_owned(),
+                );
+            }
             for (n, part) in others.into_iter().enumerate() {
                 let copy = match &part.copy {
                     Some(copy) => {
@@ -427,7 +465,9 @@ impl Core {
         let env = self.env_async().await;
         let prefix = self.config().worktrees.branch_prefix.clone();
         let at = bench.clone();
-        let made = blocking(move || make(&at, fill, &prefix, &slug, &env)).await?;
+        let private = self.private_dir();
+        let make = move || make(&at, fill, &prefix, &slug, &env, private.as_deref());
+        let made = blocking(make).await?;
         tracing::info!(path = %bench.display(), folders = made.parts.len(), "workbench made");
         let path = bench.to_string_lossy().into_owned();
         thread.cwd = path.clone();

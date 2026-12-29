@@ -539,6 +539,9 @@ impl Engine for Fake {
             let project = new.project.map_or(CHATS.into(), |project| project.0);
             let mut made = thread(new.id.as_str(), &project);
             made.harness = new.agent;
+            if new.is_own_copy {
+                made.workspace = loft_protocol::ThreadWorkspace::NewWorktree { base: None };
+            }
             made.folder = new.folder;
             let thread = made.clone();
             state.happen(Event::ThreadCreated { thread });

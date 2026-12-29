@@ -1,0 +1,486 @@
+//! Where a project's threads and the chats work when something is in the way: folders that changed, went or belong to Aere, git that can't
+//! tell, projects from before and those that are put away. And whose files the person's yes is for.
+
+use crate::named_projects_tests::{Home, fake, picked, project_in, real, thread_in};
+use crate::tests::{git, thread_snapshot, wait_for};
+use loft_protocol::{
+    Event, HarnessId, Project, Request, Response, Thread, ThreadStatus, ThreadWorkspace,
+};
+use std::path::Path;
+
+/// `folder` has a setup command and a check.
+fn configure(folder: &str, check: &str) {
+    let at = Path::new(folder).join(".agentloft");
+    std::fs::create_dir_all(&at).unwrap();
+    let text = format!("[[verify]]\nname = 'Test'\ncommand = '{check}'\n");
+    std::fs::write(at.join("config.toml"), text).unwrap();
+}
+
+/// The commands of the checks that the person has to allow first, or `None` when they ran, each fine.
+async fn asked_first(home: &Home, thread: &Thread) -> Option<Vec<String>> {
+    let run = Request::RunVerify {
+        thread_id: thread.id.clone(),
+        check: None,
+    };
+    match home.core.handle(run).await.unwrap() {
+        Response::VerifyAsk { checks } => Some(checks.into_iter().map(|c| c.command).collect()),
+        Response::VerifyResults { results } => {
+            assert!(results.iter().all(|r| r.passed), "{results:?}");
+            None
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn allow(home: &Home, thread: &Thread, commands: Vec<String>) {
+    let allow = Request::AllowCommands {
+        project_id: thread.project_id.clone(),
+        thread_id: Some(thread.id.clone()),
+        commands,
+    };
+    home.core.handle(allow).await.unwrap();
+}
+
+async fn put_away(home: &Home, project: &Project, archived: bool) {
+    let put = Request::ArchiveProject {
+        project_id: project.id.clone(),
+        archived,
+    };
+    home.core.handle(put).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_yes_to_one_folders_files_is_none_to_anothers() {
+    let home = Home::new();
+    let (one, two) = (home.repo("one"), home.repo("two"));
+    configure(&one, "echo ok");
+    configure(&two, "echo ok");
+    let project = home.project("P", &[&one]).await;
+    let first = home.thread(&project).await;
+    let ask = asked_first(&home, &first).await.unwrap();
+    assert_eq!(ask, ["echo ok"]);
+    allow(&home, &first, ask).await;
+    let brought = [loft_harness::Brought {
+        file: ".mcp.json".into(),
+        name: "db".into(),
+        what: "db".into(),
+        whole: Some("db".into()),
+    }];
+    let core = &home.core;
+    let on = core.works_on(&first);
+    core.approve_setup(&on, "make");
+    core.approve_files(&on, &fake(), &brought);
+
+    // For a copy of that folder it counts, and for every thread in it.
+    let first = home.say(&first.id, "hello").await;
+    assert!(matches!(first.workspace, ThreadWorkspace::Worktree { .. }));
+    let again = home.thread(&project).await;
+    for thread in [&first, &again] {
+        let on = core.works_on(thread);
+        assert!(core.setup_approved(&on, "make"));
+        assert!(core.files_approved(&on, &fake(), &brought));
+        assert!(!core.files_approved(&on, &HarnessId::claude(), &brought));
+    }
+    assert_eq!(asked_first(&home, &again).await, None);
+
+    // The same words in the folder that the project has now are another's.
+    let project = home.edit(&project, vec![picked(&two)]).await;
+    let other = home.thread(&project).await;
+    let both = home.edit(&project, vec![picked(&one), picked(&two)]).await;
+    let both = home.thread(&both).await;
+    let both = home.say(&both.id, "hello").await;
+    let chat = home.chat(Some(&two), false).await;
+    for thread in [&other, &both, &chat] {
+        let on = core.works_on(thread);
+        assert!(!core.setup_approved(&on, "make"));
+        assert!(!core.files_approved(&on, &fake(), &brought));
+        assert!(asked_first(&home, thread).await.is_some());
+    }
+
+    // The one from before still has its yes.
+    assert_eq!(asked_first(&home, &first).await, None);
+
+    // Nobody answers for a thread of another project.
+    let elsewhere = home.project("Q", &[&two]).await;
+    let wrong = Request::AllowCommands {
+        project_id: elsewhere.id,
+        thread_id: Some(first.id),
+        commands: vec!["echo ok".into()],
+    };
+    assert!(home.core.handle(wrong).await.is_err());
+}
+
+#[tokio::test]
+async fn the_checks_of_several_folders_each_run_in_theirs() {
+    let home = Home::new();
+    let (app, site) = (home.repo("app"), home.repo("site"));
+    for folder in [&app, &site] {
+        configure(folder, "echo ok>ran.txt");
+        git(Path::new(folder), &["add", "."]);
+        git(Path::new(folder), &["commit", "-qm", "checks"]);
+    }
+    let project = home.project("All", &[&app, &site]).await;
+    let thread = home.thread(&project).await;
+    let thread = home.say(&thread.id, "Tidy the shed").await;
+    let ask = asked_first(&home, &thread).await.unwrap();
+    assert_eq!(ask.len(), 2);
+    assert_ne!(ask[0], ask[1], "it says where");
+    let ran = |name: &str| Path::new(&thread.cwd).join(name).join("ran.txt").exists();
+    allow(&home, &thread, ask[..1].to_vec()).await;
+    assert_eq!(asked_first(&home, &thread).await.unwrap(), ask[1..]);
+    assert!(!ran("app") && !ran("site"), "none before all are allowed");
+    allow(&home, &thread, ask).await;
+    assert_eq!(asked_first(&home, &thread).await, None);
+    assert!(ran("app") && ran("site"));
+}
+
+#[tokio::test]
+async fn a_folder_that_git_cant_read_is_never_worked_in_instead_of_a_copy() {
+    let home = Home::new();
+    let repo = home.repo("app");
+    let project = home.project("P", &[&repo]).await;
+    let dot_git = Path::new(&repo).join(".git");
+    let aside = Path::new(&repo).join("git-aside");
+    std::fs::rename(&dot_git, &aside).unwrap();
+    std::fs::write(&dot_git, "this is no git file").unwrap();
+    let copy = ThreadWorkspace::NewWorktree { base: None };
+    for thread in [
+        home.thread(&project).await,
+        home.chat(Some(&repo), true).await,
+    ] {
+        assert_eq!(thread.workspace, copy);
+        assert!(home.send(&thread.id, "hello").await.is_err());
+        let (now, turns, _, _) = thread_snapshot(&home.core, &thread.id);
+        assert_eq!((now.workspace, turns.len()), (copy.clone(), 0));
+    }
+    let both = home
+        .edit(&project, vec![picked(&repo), picked(&home.folder("notes"))])
+        .await;
+    let bench = home.thread(&both).await;
+    assert!(home.send(&bench.id, "hello").await.is_err());
+    let worktrees = home.dir.path().join("home/worktrees/p");
+    let left = std::fs::read_dir(worktrees).map_or(0, |entries| entries.count());
+    assert_eq!(left, 0, "nothing half made stays");
+
+    // It can again: the same thread goes on.
+    std::fs::remove_file(&dot_git).unwrap();
+    std::fs::rename(&aside, &dot_git).unwrap();
+    let now = home.say(&bench.id, "hello").await;
+    assert!(matches!(now.workspace, ThreadWorkspace::Workbench { .. }));
+}
+
+#[tokio::test]
+async fn a_folder_without_versions_is_worked_in_and_the_person_is_told() {
+    let home = Home::new();
+    let empty = home.folder("empty");
+    git(Path::new(&empty), &["init", "-q", "-b", "main"]);
+    let project = home.project("P", &[&empty]).await;
+    let thread = home.thread(&project).await;
+    assert_eq!(thread.workspace, ThreadWorkspace::Local);
+    home.say(&thread.id, "hello").await;
+    let items = thread_snapshot(&home.core, &thread.id).2;
+    let said = serde_json::to_string(&items).unwrap();
+    assert!(said.contains("has no saved versions yet"), "{said}");
+}
+
+#[tokio::test]
+async fn aeres_own_things_and_a_whole_disk_are_no_folders_to_work_in() {
+    let home = Home::new();
+    let own = home.dir.path().join("home");
+    let chat = home.chat(None, false).await;
+    let mut ways = vec![
+        own.clone(),
+        own.join("chats"),
+        chat.cwd.into(),
+        own.join("scratch"),
+        own.join("worktrees"),
+    ];
+    for way in &ways {
+        std::fs::create_dir_all(way).unwrap();
+    }
+    ways.extend(own.ancestors().last().map(Path::to_owned));
+    for way in &ways {
+        let path = way.to_string_lossy().into_owned();
+        let look = home
+            .core
+            .handle(Request::LookAtFolder { path: path.clone() });
+        assert!(
+            matches!(look.await, Ok(Response::Folders { folders }) if folders.is_empty()),
+            "{path}"
+        );
+        let add = Request::AddProject {
+            path: path.clone(),
+            name: None,
+        };
+        // (The folder of all chats is what they are kept under.)
+        if *way != own.join("chats") {
+            assert!(home.core.handle(add).await.is_err(), "{path}");
+        }
+        let new = Request::CreateChat {
+            harness: fake(),
+            folder: Some(path.clone()),
+            own_copy: false,
+        };
+        assert!(home.core.handle(new).await.is_err(), "{path}");
+    }
+    // What the person has Aere clone or make is theirs.
+    let theirs = own.join("projects/site");
+    std::fs::create_dir_all(&theirs).unwrap();
+    home.project("Site", &[&real(&theirs)]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_the_place_of_a_picked_folder_isnt_followed() {
+    let home = Home::new();
+    let (app, notes) = (home.repo("app"), home.folder("notes"));
+    let project = home.project("All", &[&app, &notes]).await;
+    let begun = home.thread(&project).await;
+    let private = home.dir.path().join("home/private");
+    std::fs::remove_dir_all(&notes).unwrap();
+    std::os::unix::fs::symlink(&private, &notes).unwrap();
+    let begun = home.say(&begun.id, "Tidy the shed").await;
+    let ThreadWorkspace::Workbench { path, parts } = &begun.workspace else {
+        panic!("{:?}", begun.workspace)
+    };
+    assert_eq!(parts.len(), 1);
+    assert!(!Path::new(path).join("notes").exists());
+    let items = thread_snapshot(&home.core, &begun.id).2;
+    let said = serde_json::to_string(&items).unwrap();
+    assert!(said.contains("notes isn't there any more"), "{said}");
+    let next = home.thread(&project).await;
+    assert_eq!(next.folder.as_deref(), Some(&*app));
+}
+
+/// Threads from before projects had folders keep the one they are of when the project gets others, or none.
+#[tokio::test]
+async fn threads_from_before_keep_their_folder() {
+    let mut home = Home::new();
+    let (repo, other) = (home.repo("app"), home.repo("other"));
+    let project = home.project("App", &[&repo]).await;
+    let copy = home.thread(&project).await;
+    let copy = home.say(&copy.id, "Tidy the shed").await;
+    let ThreadWorkspace::Worktree { path, branch, .. } = copy.workspace.clone() else {
+        panic!("{:?}", copy.workspace)
+    };
+    let mut events = Vec::new();
+    let mut old = project.clone();
+    old.folders = Vec::new();
+    old.defaults.worktree = None;
+    events.push(Event::ProjectUpdated { project: old });
+    let mut thread = copy.clone();
+    thread.folder = None;
+    events.push(Event::ThreadUpdated { thread });
+    home.core.commit(events).unwrap();
+    home.core = Home::start(home.dir.path());
+    home.core.recover().unwrap();
+    assert_eq!(home.now(&copy.id).folder.as_deref(), Some(&*repo));
+
+    for folders in [vec![picked(&other)], vec![]] {
+        let project = home.core.project(&project.id).unwrap();
+        home.edit(&project, folders).await;
+        home.archive(&copy.id, false).await.unwrap();
+        assert!(!Path::new(&path).exists());
+        let trees = git(Path::new(&repo), &["worktree", "list"]);
+        assert_eq!(trees.lines().count(), 1, "{trees}");
+        let back = Request::UnarchiveThread {
+            thread_id: copy.id.clone(),
+        };
+        let back = thread_in(home.core.handle(back).await.unwrap());
+        assert_eq!(back.cwd, path);
+        assert_eq!(git(Path::new(&path), &["branch", "--show-current"]), branch);
+    }
+    let remove = Request::RemoveProject {
+        project_id: project.id.clone(),
+    };
+    home.core.handle(remove).await.unwrap();
+    assert!(!Path::new(&path).exists());
+    let trees = git(Path::new(&repo), &["worktree", "list"]);
+    assert_eq!(trees.lines().count(), 1, "{trees}");
+}
+
+#[tokio::test]
+async fn nothing_begins_in_a_project_that_is_put_away() {
+    let home = Home::new();
+    let project = home.project("Old", &[]).await;
+    let (thread, gone) = (home.thread(&project).await, home.thread(&project).await);
+    home.say(&thread.id, "hello").await;
+    home.archive(&gone.id, false).await.unwrap();
+    // One message is worked on, the next one waits for it.
+    home.send(&thread.id, "slow").await.unwrap();
+    let thread_id = thread.id.clone();
+    let in_line = Request::Enqueue {
+        thread_id: thread_id.clone(),
+        text: "and then".into(),
+        attachments: vec![],
+        answers: None,
+    };
+    home.core.handle(in_line).await.unwrap();
+    put_away(&home, &project, true).await;
+    let at_rest = |t: &Thread, turns: &[loft_protocol::Turn]| {
+        t.status == ThreadStatus::Idle && turns.iter().all(|t| t.status.is_terminal())
+    };
+    wait_for(&home.core, &thread.id, at_rest).await;
+    let queue = || home.core.with_store(|s| s.queue(&thread.id)).unwrap();
+    assert_eq!(queue().len(), 1, "it stays in line");
+
+    let one = queue().remove(0).id;
+    let turn_id = thread_snapshot(&home.core, &thread.id).1[0].id.clone();
+    let refused = [
+        Request::SendMessage {
+            thread_id: thread_id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+        },
+        Request::Enqueue {
+            thread_id: thread_id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+            answers: None,
+        },
+        Request::SendQueued {
+            thread_id: thread_id.clone(),
+            id: one,
+        },
+        Request::RetryTurn {
+            thread_id: thread_id.clone(),
+            turn_id,
+        },
+        Request::ForkThread {
+            thread_id: thread_id.clone(),
+            harness: None,
+            share_workspace: false,
+            at_turn: None,
+        },
+        Request::UnarchiveThread {
+            thread_id: gone.id.clone(),
+        },
+        Request::CreateThread {
+            project_id: project.id.clone(),
+            harness: fake(),
+            title: None,
+        },
+    ];
+    for request in refused {
+        let what = format!("{request:?}");
+        let answer = home.core.handle(request).await.unwrap_err();
+        assert_eq!(answer.message, crate::named_projects::ARCHIVED, "{what}");
+    }
+    // Whoever sends it.
+    let message = crate::Outgoing::typed("hello".into(), Vec::new());
+    let sent = home
+        .core
+        .send_in(&thread.id, message, crate::Way::Scheduled);
+    assert!(sent.await.is_err());
+    assert_eq!(home.now(&gone.id).status, ThreadStatus::Archived);
+    assert_eq!(thread_snapshot(&home.core, &thread.id).1.len(), 2);
+
+    put_away(&home, &project, false).await;
+    home.say(&thread.id, "hello").await;
+}
+
+#[tokio::test]
+async fn the_folder_of_a_project_that_is_put_away_gets_a_new_one() {
+    let home = Home::new();
+    let repo = home.repo("app");
+    let add = || Request::AddProject {
+        path: repo.clone(),
+        name: None,
+    };
+    let old = project_in(home.core.handle(add()).await.unwrap());
+    let same = project_in(home.core.handle(add()).await.unwrap());
+    assert_eq!(same.id, old.id);
+    put_away(&home, &old, true).await;
+    let new = project_in(home.core.handle(add()).await.unwrap());
+    assert_ne!(new.id, old.id);
+    assert!(!new.is_archived);
+}
+
+#[tokio::test]
+async fn a_project_has_so_many_folders_and_a_name_that_can_be_read() {
+    let home = Home::new();
+    let folders: Vec<String> = (0..=loft_protocol::MAX_PROJECT_FOLDERS)
+        .map(|n| home.folder(&format!("f{n}")))
+        .collect();
+    let new = |name: &str, count: usize| Request::NewProject {
+        name: name.into(),
+        folders: folders[..count].iter().map(|f| picked(f)).collect(),
+        icon: None,
+    };
+    let most = loft_protocol::MAX_PROJECT_FOLDERS;
+    assert!(home.core.handle(new("x", most + 1)).await.is_err());
+    let full = project_in(home.core.handle(new("x", most)).await.unwrap());
+    assert_eq!(full.folders.len(), most);
+    for (said, name) in [
+        ("a\u{202e}b\u{200b}", "ab"),
+        (" \u{202e}\n", "Untitled project"),
+        ("", "Untitled project"),
+    ] {
+        let project = project_in(home.core.handle(new(said, 0)).await.unwrap());
+        assert_eq!(project.name, name);
+    }
+}
+
+#[tokio::test]
+async fn what_lay_beside_a_projects_folders_is_told_about_in_a_fork() {
+    let home = Home::new();
+    let project = home
+        .project("All", &[&home.repo("app"), &home.folder("notes")])
+        .await;
+    let thread = home.thread(&project).await;
+    let thread = home.say(&thread.id, "Tidy the shed").await;
+    std::fs::write(Path::new(&thread.cwd).join("plan.md"), "x").unwrap();
+    let fork = Request::ForkThread {
+        thread_id: thread.id.clone(),
+        harness: None,
+        share_workspace: false,
+        at_turn: None,
+    };
+    let Response::Forked { thread: fork, .. } = home.core.handle(fork).await.unwrap() else {
+        panic!("no fork")
+    };
+    assert!(!Path::new(&fork.cwd).join("plan.md").exists());
+    home.say(&fork.id, "hello").await;
+    let items = thread_snapshot(&home.core, &fork.id).2;
+    let said = serde_json::to_string(&items).unwrap();
+    assert!(said.contains("stayed in the first chat's folder"), "{said}");
+}
+
+/// An agent that has something done every night gets a copy where the person wants copies, whatever it asked for.
+#[tokio::test]
+async fn an_agents_automation_isnt_put_into_the_persons_folder() {
+    let home = Home::new();
+    let project = home.project("P", &[&home.repo("app")]).await;
+    let asks = home.thread(&project).await;
+    let mode = Request::SetPermissionMode {
+        thread_id: asks.id.clone(),
+        mode: Some(loft_protocol::PermissionMode::FullAccess),
+        id: None,
+        agent: None,
+    };
+    home.core.handle(mode).await.unwrap();
+    for (from, is_apart) in [(Some(asks.id.clone()), true), (None, false)] {
+        let spec = loft_protocol::AutomationSpec {
+            name: "Nightly".into(),
+            prompt: "hello".into(),
+            project_id: project.id.clone(),
+            schedule: loft_protocol::Schedule::Once {
+                at_ms: loft_store::now_ms() + 3_600_000,
+            },
+            enabled: true,
+            harness: Some(fake()),
+            model: None,
+            effort: None,
+            permission_mode: Some(loft_protocol::PermissionMode::ReadOnly),
+            worktree: false,
+            reuse_thread: false,
+        };
+        let saved = home.core.save_automation(None, spec, from).unwrap();
+        let Response::Automation { automation } = saved else {
+            panic!("{saved:?}")
+        };
+        let run = Request::RunAutomation { id: automation.id };
+        let ran = thread_in(home.core.handle(run).await.unwrap());
+        assert_eq!(ran.workspace.is_apart(), is_apart, "{:?}", ran.workspace);
+    }
+}

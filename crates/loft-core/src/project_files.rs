@@ -12,11 +12,11 @@
 use crate::{Core, agent_env, harness_config, lock};
 use loft_harness::{Brought, Harness, ProjectFiles};
 use loft_protocol::{
-    DecisionKind, HarnessId, PermissionMode, ProjectId, RequestId, RequestKind, RequestStatus,
-    RuntimeRequest, ThreadId, ThreadStatus, TurnId,
+    DecisionKind, HarnessId, PermissionMode, RequestId, RequestKind, RequestStatus, RuntimeRequest,
+    ThreadId, ThreadStatus, ThreadWorkspace, TurnId,
 };
 use sha2::{Digest as _, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What stands for `brought` in the approvals: other files, other words or
 /// another order give another one. `None` when it can't be told whether it
@@ -32,43 +32,80 @@ fn print_of(brought: &[Brought]) -> Option<String> {
     Some(format!("{:x}", hash.finalize()))
 }
 
-/// Where the answers are kept: apart from the project's commands.
-fn key(project: &ProjectId, harness: &HarnessId) -> String {
-    format!("{project}/{harness}")
+/// Where the answers are kept: by what the thread works on
+/// ([`Core::works_on`]), apart from the project's commands.
+fn key(works_on: &str, harness: &HarnessId) -> String {
+    format!("{harness}/{works_on}")
 }
 
 impl Core {
     pub(crate) fn files_approved(
         &self,
-        project: &ProjectId,
+        works_on: &str,
         harness: &HarnessId,
         brought: &[Brought],
     ) -> bool {
-        print_of(brought).is_some_and(|print| self.is_allowed(&key(project, harness), &print))
+        print_of(brought).is_some_and(|print| self.is_allowed(&key(works_on, harness), &print))
     }
 
     /// Remember the yes to `brought`, with the project's allowed commands.
-    pub(crate) fn approve_files(
-        &self,
-        project: &ProjectId,
-        harness: &HarnessId,
-        brought: &[Brought],
-    ) {
+    pub(crate) fn approve_files(&self, works_on: &str, harness: &HarnessId, brought: &[Brought]) {
         let Some(print) = print_of(brought) else {
             return;
         };
-        if let Err(err) = self.allow(&key(project, harness), vec![print]) {
+        if let Err(err) = self.allow(&key(works_on, harness), vec![print]) {
             tracing::warn!(err = %err.message, "couldn't keep the approval of a project's files");
         }
         // The agent's commands there may be more now.
         lock(&self.commands).retain(|(agent, _), _| agent != harness.as_str());
     }
 
-    /// What the project's files bring for an agent that starts in `cwd`.
-    /// Blocking.
-    pub(crate) fn project_files(&self, harness: &dyn Harness, cwd: &Path) -> Vec<Brought> {
+    /// What the project's files bring for an agent that starts in `cwd`, or
+    /// comes upon in what lies in `workspace`. Blocking.
+    pub(crate) fn project_files(
+        &self,
+        harness: &dyn Harness,
+        cwd: &Path,
+        workspace: &ThreadWorkspace,
+    ) -> Vec<Brought> {
         let hcfg = harness_config(&self.config(), &harness.id());
-        harness.project_files(cwd, &agent_env(&self.env(), &hcfg))
+        let env = agent_env(&self.env(), &hcfg);
+        let mut brought = harness.project_files(cwd, &env);
+        let ThreadWorkspace::Workbench { path, parts } = workspace else {
+            return brought;
+        };
+        for part in parts {
+            // By where a link leads: that is what the agent would read.
+            let at = match &part.copy {
+                Some(_) => Path::new(path).join(&part.name),
+                None => PathBuf::from(&part.folder),
+            };
+            for mut one in harness.project_files(&at, &env) {
+                // What is above it, or in the repository it is a copy of, is
+                // found from where the agent starts, or by nobody.
+                let is_in = !one.file.starts_with("../") && !Path::new(&one.file).is_absolute();
+                if is_in {
+                    one.file = format!("{}/{}", part.name, one.file);
+                    brought.push(one);
+                }
+            }
+        }
+        brought
+    }
+
+    /// Whether the agent can start without `brought`. What lies in a
+    /// workbench's folders no agent can be told to pass over.
+    pub(crate) fn leaves_out(
+        harness: &dyn Harness,
+        brought: &[Brought],
+        workspace: &ThreadWorkspace,
+    ) -> bool {
+        let is_in_a_part = |b: &Brought| match workspace {
+            ThreadWorkspace::Workbench { parts, .. } => (b.file.split_once('/'))
+                .is_some_and(|(first, _)| parts.iter().any(|part| part.name == first)),
+            _ => false,
+        };
+        harness.leaves_out(brought) && !brought.iter().any(is_in_a_part)
     }
 
     /// What a program that only asks the agent something in `cwd` is to do
@@ -79,30 +116,33 @@ impl Core {
         harness: &dyn Harness,
         cwd: &Path,
     ) -> Option<ProjectFiles> {
-        let brought = self.project_files(harness, cwd);
-        if brought.is_empty() {
-            return Some(ProjectFiles::BringNothing);
-        }
         let (project, threads) = self
             .with_store(|s| Ok((s.project_by_path(&cwd.to_string_lossy())?, s.threads()?)))
             .unwrap_or_default();
-        let mut here = threads.iter().filter(|t| Path::new(&t.cwd) == cwd);
-        let project = project
-            .map(|p| p.id)
-            .or_else(|| Some(here.clone().next()?.project_id.clone()));
+        let mut here = threads;
+        here.retain(|t| Path::new(&t.cwd) == cwd);
+        let bench = here
+            .iter()
+            .map(|t| &t.workspace)
+            .find(|w| matches!(w, ThreadWorkspace::Workbench { .. }));
+        let workspace = bench.unwrap_or(&ThreadWorkspace::Local);
+        let brought = self.project_files(harness, cwd, workspace);
+        if brought.is_empty() {
+            return Some(ProjectFiles::BringNothing);
+        }
         let id = harness.id();
         // An agent with full access works here: it could run all of it.
-        let full = here.any(|t| {
+        let full = here.iter().any(|t| {
             t.status != ThreadStatus::Archived
                 && t.harness == id
                 && t.permission_mode == Some(PermissionMode::FullAccess)
         });
-        if full || project.is_some_and(|p| self.files_approved(&p, &id, &brought)) {
+        let mut works_on: Vec<String> = here.iter().map(|t| self.works_on(t)).collect();
+        works_on.extend(project.as_ref().map(Self::works_on_root));
+        if full || (works_on.iter()).any(|on| self.files_approved(on, &id, &brought)) {
             return Some(ProjectFiles::Allowed);
         }
-        harness
-            .leaves_out(&brought)
-            .then_some(ProjectFiles::LeftOut)
+        Self::leaves_out(harness, &brought, workspace).then_some(ProjectFiles::LeftOut)
     }
 }
 
@@ -112,6 +152,8 @@ pub(crate) fn request(
     turn: Option<TurnId>,
     harness: &dyn Harness,
     brought: &[Brought],
+    // Whether it can start without them ([`Core::leaves_out`]).
+    without: bool,
 ) -> RuntimeRequest {
     let agent = crate::forks::harness_display(&harness.id());
     let mut files: Vec<&str> = brought.iter().map(|b| b.file.as_str()).collect();
@@ -136,7 +178,6 @@ pub(crate) fn request(
             serde_json::json!([name, b.what, is_all])
         })
         .collect();
-    let without = harness.leaves_out(brought);
     let mut options = vec![DecisionKind::AllowOnce];
     if without {
         options.push(DecisionKind::Deny);
@@ -818,11 +859,11 @@ mod tests {
             what: "the same".into(),
             whole: whole.map(str::to_owned),
         };
-        let (project, agent) = (ProjectId::new(), HarnessId::claude());
+        let (project, agent) = ("p\n4 /one".to_owned(), HarnessId::claude());
         let yes = [one("a", Some("x")), one("b", Some("y"))];
         core.approve_files(&project, &agent, &yes);
         assert!(core.files_approved(&project, &agent, &yes));
-        assert!(!core.files_approved(&ProjectId::new(), &agent, &yes));
+        assert!(!core.files_approved("p\n4 /two", &agent, &yes));
         assert!(!core.files_approved(&project, &bench.agent.id(), &yes));
         for other in [
             vec![one("a", Some("x"))],
@@ -844,7 +885,48 @@ mod tests {
         let again = Bench::core(&bench.dir.join("again"), &bench.agent);
         assert!(again.files_approved(&project, &agent, &yes));
         let print = print_of(&yes).unwrap();
-        assert!(!again.command_allowed(&project, &print));
+        assert!(!again.is_allowed(&project, &print));
+    }
+
+    #[test]
+    fn what_lies_in_a_workbenchs_folders_is_asked_about_too() {
+        let bench = Bench::new(false);
+        let at = bench.dir.join("bench");
+        let app = bench.project("bench/app", "run-app");
+        let site = bench.project("site", "run-site");
+        let part = |name: &str, folder: &Path, copy| loft_protocol::WorkbenchPart {
+            name: name.into(),
+            folder: folder.to_string_lossy().into_owned(),
+            copy,
+        };
+        let copy = loft_protocol::PartCopy {
+            repo: "/code/app".into(),
+            branch: "aere/x".into(),
+            base: "main".into(),
+        };
+        let workspace = ThreadWorkspace::Workbench {
+            path: at.to_string_lossy().into_owned(),
+            parts: vec![part("app", &app, Some(copy)), part("web", &site, None)],
+        };
+        // (Off this thread, which everything else here waits for.)
+        let core = &bench.core;
+        let found = |workspace: &ThreadWorkspace| {
+            std::thread::scope(|scope| {
+                let find = || core.project_files(&bench.agent, &at, workspace);
+                scope.spawn(find).join().unwrap()
+            })
+        };
+        let brought = found(&workspace);
+        let files: Vec<&str> = brought.iter().map(|b| b.file.as_str()).collect();
+        assert_eq!(files, ["app/agent.json", "web/agent.json"]);
+        assert!(brought[1].what.contains("run-site"));
+        assert!(!Core::leaves_out(&bench.agent, &brought, &workspace));
+        assert!(found(&ThreadWorkspace::Local).is_empty());
+        // Its own file can be left out, as anywhere else.
+        bench.project("bench", "run-all");
+        let own = found(&ThreadWorkspace::Local);
+        assert_eq!(own.len(), 1);
+        assert!(Core::leaves_out(&bench.agent, &own, &workspace));
     }
 
     #[test]
@@ -860,7 +942,8 @@ mod tests {
                 needs_them,
                 ..Default::default()
             };
-            request(&ThreadId::new(), None, &agent, brought)
+            let without = Core::leaves_out(&agent, brought, &ThreadWorkspace::Local);
+            request(&ThreadId::new(), None, &agent, brought, without)
         };
         let (yes, no, stop) = (
             DecisionKind::AllowOnce,

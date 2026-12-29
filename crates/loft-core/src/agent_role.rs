@@ -752,7 +752,7 @@ impl Core {
             words.push_str(".\n\nIts prompt:\n\n");
         }
         // They see all there is in it, in the order it is in.
-        let prompt = spec.prompt.replace(crate::agent_limits::unseen, "\u{fffd}");
+        let prompt = spec.prompt.replace(loft_protocol::unseen, "\u{fffd}");
         words.push_str(&shorten(&prompt, PROMPT_SHOWN));
         Ok(words)
     }

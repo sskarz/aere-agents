@@ -1399,9 +1399,12 @@ pub enum Request {
         check: Option<String>,
     },
     /// The person was shown these commands of a project's checks or actions
-    /// and allowed them, to the letter, from now on.
+    /// and allowed them, to the letter, from now on: for the folders that
+    /// `thread_id` works on, else for the project's own.
     AllowCommands {
         project_id: ProjectId,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
         commands: Vec<String>,
     },
 }

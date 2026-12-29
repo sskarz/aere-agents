@@ -644,7 +644,8 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
         let (now, _, _, _) = thread_snapshot(&f.core, &t.id);
         Path::new(&now.cwd).join("ran.txt").exists()
     };
-    let allowed = || f.core.setup_approved(&me.project_id, "echo > ran.txt");
+    let works_on = f.core.works_on(&me);
+    let allowed = || f.core.setup_approved(&works_on, "echo > ran.txt");
     for decision in [DecisionKind::AllowOnce, DecisionKind::Deny] {
         // Also with the agent left to its own habits.
         let unset = Request::SetPermissionMode {
@@ -684,7 +685,7 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
         if decision == DecisionKind::AllowOnce {
             assert!(!allowed(), "a yes for this thread is for no other");
             // One the person gave for the project isn't for an agent's.
-            f.core.approve_setup(&me.project_id, "echo > ran.txt");
+            f.core.approve_setup(&works_on, "echo > ran.txt");
             assert!(allowed());
         }
     }
@@ -1012,7 +1013,7 @@ async fn the_person_is_told_what_an_automation_does() {
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
-    assert!(!said.contains(crate::agent_limits::unseen), "{said:?}");
+    assert!(!said.contains(loft_protocol::unseen), "{said:?}");
 }
 
 /// An automation that changed while the person looked at it isn't the one

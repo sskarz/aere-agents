@@ -1682,6 +1682,7 @@ mod tests {
         // A yes to a command is worth a terminal.
         let allow = Request::AllowCommands {
             project_id: f.project_id.clone(),
+            thread_id: None,
             commands: vec!["id".into()],
         };
         assert!(f.core.check_remote(&allow, &WEB).is_err());

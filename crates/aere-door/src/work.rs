@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use aere_wire::{Id, Project as WireProject, Thread as WireThread};
 use loft_protocol::{
     Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, RuntimeRequest, Snapshot,
-    Thread, ThreadId, ThreadStatus, WorkFolder,
+    Thread, ThreadId, ThreadStatus, WorkFolder, picture_kind,
 };
 
 use crate::asks::Asks;
@@ -144,7 +144,11 @@ impl Work {
     fn icon(&self, project: &Project) -> Option<String> {
         match &project.icon {
             None => Some(project.stamp.name()),
-            Some(file) => self.pictures.get(file).cloned().flatten(),
+            // (One that can't travel leaves the stamp that stands behind it.)
+            Some(file) => {
+                let picture = self.pictures.get(file).cloned().flatten();
+                picture.or_else(|| Some(project.stamp.name()))
+            }
         }
     }
 
@@ -214,7 +218,7 @@ impl Work {
         let of_chats =
             of_chats.filter_map(|chat| Some((chat.updated_at_ms, chat.folder.as_ref()?)));
         let mut folders: Vec<_> = of_projects.chain(of_chats).collect();
-        folders.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        folders.sort_by_key(|(used, folder)| (std::cmp::Reverse(*used), *folder));
         let mut seen = HashSet::new();
         folders.retain(|(_, folder)| seen.insert(*folder));
         folders
@@ -356,7 +360,7 @@ fn picture(file: &str) -> Option<String> {
     let mut bytes = Vec::new();
     let file = std::fs::File::open(file).ok()?;
     file.take(MAX_PICTURE + 1).read_to_end(&mut bytes).ok()?;
-    let is_fine = !bytes.is_empty() && bytes.len() as u64 <= MAX_PICTURE;
+    let is_fine = picture_kind(&bytes).is_some() && bytes.len() as u64 <= MAX_PICTURE;
     let data = is_fine.then(|| base64::engine::general_purpose::STANDARD.encode(bytes))?;
     Some(format!("picture\n{data}"))
 }

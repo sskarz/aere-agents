@@ -6,7 +6,7 @@ use crate::{Core, CoreResult, internal, projects};
 use loft_protocol::{
     DiffFileStat, DiffResult, DiffScope, DirEntry, ErrorBody, ErrorCode, FileContent, FsRoot,
     GitFileActionKind, ItemBody, ItemStatus, MessageFrom, ProjectId, ReadDetail, Response,
-    ThreadId, Turn, TurnStatus, VerifyCheckResult, VerifyCheckSpec,
+    ThreadId, ThreadWorkspace, Turn, TurnStatus, VerifyCheckResult, VerifyCheckSpec,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -111,10 +111,8 @@ impl Core {
                 // Its worktree was cleaned up (the next message makes a new
                 // one): until then its files, terminal and turn diffs are
                 // the project's.
-                let released = matches!(
-                    thread.workspace,
-                    loft_protocol::ThreadWorkspace::Released { .. }
-                ) && !Path::new(&thread.cwd).exists();
+                let released = matches!(thread.workspace, ThreadWorkspace::Released { .. })
+                    && !Path::new(&thread.cwd).exists();
                 match (released, thread.folder) {
                     (true, Some(folder)) if Path::new(&folder).is_dir() => folder,
                     (true, _) => return self.root_dir(&FsRoot::Project(thread.project_id)),
@@ -137,7 +135,7 @@ impl Core {
         let Ok(Some(thread)) = self.with_store(|s| s.thread(id)) else {
             return false;
         };
-        let loft_protocol::ThreadWorkspace::Workbench { parts, .. } = &thread.workspace else {
+        let ThreadWorkspace::Workbench { parts, .. } = &thread.workspace else {
             return false;
         };
         let links = parts.iter().filter(|part| part.copy.is_none());
@@ -276,11 +274,12 @@ impl Core {
             .with_store(|s| s.project(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let config = loft_config::ProjectConfig::load(Path::new(&project.root_path));
+        let works_on = Self::works_on_root(&project);
         Ok(config
             .actions
             .into_iter()
             .map(|a| loft_protocol::ProjectAction {
-                allowed: self.command_allowed(id, &a.command),
+                allowed: self.is_allowed(&works_on, &a.command),
                 name: a.name,
                 command: a.command,
                 icon: a.icon,
@@ -321,10 +320,25 @@ impl Core {
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         // Prefer the thread's checkout `.agentloft/config.toml` so worktree edits
-        // to checks take effect immediately; fall back to the project root.
-        let mut checks = loft_config::ProjectConfig::load(&cwd).verify;
-        if checks.is_empty() && cwd != Path::new(&project.root_path) {
-            checks = loft_config::ProjectConfig::load(Path::new(&project.root_path)).verify;
+        // to checks take effect immediately; fall back to the folder it is of.
+        // (Not to the project's own: that can be another one.)
+        let checks_in = |dir: &Path| loft_config::ProjectConfig::load(dir).verify;
+        let mut checks = checks_in(&cwd);
+        if let ThreadWorkspace::Workbench { parts, .. } = &thread.workspace {
+            for part in parts {
+                let mut its = checks_in(&cwd.join(&part.name));
+                if its.is_empty() {
+                    its = checks_in(Path::new(&part.folder));
+                }
+                checks.extend(its.into_iter().map(|c| loft_config::VerifyCheck {
+                    name: format!("{}: {}", part.name, c.name),
+                    command: crate::workbenches::in_entry(&part.name, &c.command),
+                }));
+            }
+        } else if checks.is_empty()
+            && let Some(folder) = self.repo_of(&thread, &project)
+        {
+            checks = checks_in(&folder);
         }
         if let Some(name) = check.map(str::trim).filter(|s| !s.is_empty()) {
             checks.retain(|c| c.name == name);
@@ -335,9 +349,10 @@ impl Core {
                 ));
             }
         }
+        let works_on = self.works_on(&thread);
         let ask: Vec<_> = checks
             .iter()
-            .filter(|c| !self.command_allowed(&project.id, &c.command))
+            .filter(|c| !self.is_allowed(&works_on, &c.command))
             .map(|c| VerifyCheckSpec {
                 name: c.name.clone(),
                 command: c.command.clone(),
@@ -457,9 +472,17 @@ impl Core {
                 .map_err(internal)?
         };
         if repo.is_none() {
-            return Ok(empty(
-                "This project is not a git repository, so changes can't be tracked.",
-            ));
+            let is_bench = self.with_store(|s| s.thread(thread_id))?.is_some_and(|t| {
+                matches!(
+                    t.workspace,
+                    ThreadWorkspace::Workbench { .. } | ThreadWorkspace::NewWorkbench { .. }
+                )
+            });
+            return Ok(empty(if is_bench {
+                "This thread works in several folders. Their changes aren't shown here yet."
+            } else {
+                "This project is not a git repository, so changes can't be tracked."
+            }));
         }
         enum Plan {
             WorkingTree,

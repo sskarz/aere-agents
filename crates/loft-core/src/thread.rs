@@ -1679,6 +1679,10 @@ impl ThreadActor {
     /// that agents wrote to a coordinator the person stopped.
     fn send_first_queued(&mut self) -> CoreResult<Response> {
         self.write_end()?;
+        if self.core.is_put_away(&self.thread) {
+            // What is in line stays there.
+            return Ok(Response::Ok);
+        }
         if self.is_between() {
             // Then it does, by itself.
             self.send_next = true;
@@ -3066,7 +3070,9 @@ impl ThreadActor {
         let mode = crate::agent_limits::thread_level(self.thread.permission_mode);
         mode != PermissionMode::FullAccess
             && (self.started_by_an_agent()
-                || !self.core.setup_approved(&self.thread.project_id, cmd))
+                || !self
+                    .core
+                    .setup_approved(&self.core.works_on(&self.thread), cmd))
     }
 
     fn started_by_an_agent(&self) -> bool {
@@ -3289,7 +3295,8 @@ impl ThreadActor {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !self.started_by_an_agent() && !is_elsewhere {
-                    self.core.approve_setup(&self.thread.project_id, &cmd);
+                    let works_on = self.core.works_on(&self.thread);
+                    self.core.approve_setup(&works_on, &cmd);
                 }
                 self.run_setup(turn, cmd)?;
             }
@@ -3323,8 +3330,13 @@ impl ThreadActor {
     const FILES_REQUEST: &'static str = "agentloft-project-files";
 
     fn ask_files(&mut self, harness: &dyn Harness, brought: Vec<Brought>) -> CoreResult<()> {
-        let request =
-            crate::project_files::request(&self.thread.id, self.turn_id(), harness, &brought);
+        let request = crate::project_files::request(
+            &self.thread.id,
+            self.turn_id(),
+            harness,
+            &brought,
+            Core::leaves_out(harness, &brought, &self.thread.workspace),
+        );
         let id = request.id.clone();
         self.open_card(request, Self::FILES_REQUEST.to_owned())?;
         self.files_asked = Some((id, brought));
@@ -3357,13 +3369,13 @@ impl ThreadActor {
         let leaves_out = self
             .core
             .harness(&self.thread.harness)
-            .is_some_and(|h| h.leaves_out(&brought));
+            .is_some_and(|h| Core::leaves_out(&*h, &brought, &self.thread.workspace));
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !is_elsewhere {
-                    let project = &self.thread.project_id;
+                    let works_on = self.core.works_on(&self.thread);
                     self.core
-                        .approve_files(project, &self.thread.harness, &brought);
+                        .approve_files(&works_on, &self.thread.harness, &brought);
                 }
                 self.files_answered =
                     Some((self.thread.harness.clone(), brought, ProjectFiles::Allowed));
@@ -3980,8 +3992,9 @@ impl ThreadActor {
             return;
         };
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
+        let workspace = self.thread.workspace.clone();
         let find = move || {
-            let brought = core.project_files(&*harness, Path::new(&cwd));
+            let brought = core.project_files(&*harness, Path::new(&cwd), &workspace);
             (harness.id(), cwd, brought)
         };
         self.files_found = tokio::task::spawn_blocking(find).await.ok();
@@ -4006,9 +4019,11 @@ impl ThreadActor {
         let found = found.filter(|(agent, cwd, _)| agent == id && *cwd == self.thread.cwd);
         let brought = match found {
             Some((_, _, brought)) => brought,
-            None => self
-                .core
-                .project_files(&*harness, Path::new(&self.thread.cwd)),
+            None => self.core.project_files(
+                &*harness,
+                Path::new(&self.thread.cwd),
+                &self.thread.workspace,
+            ),
         };
         let answered = self
             .files_answered
@@ -4019,10 +4034,8 @@ impl ThreadActor {
             // It may change without a trace: the answer is for this once.
             self.files_answered = None;
         }
-        let approved = |brought| {
-            self.core
-                .files_approved(&self.thread.project_id, id, brought)
-        };
+        let works_on = self.core.works_on(&self.thread);
+        let approved = |brought| self.core.files_approved(&works_on, id, brought);
         let (project_files, by_mode) = match answered {
             _ if brought.is_empty() => (ProjectFiles::BringNothing, false),
             // First of all: a no here holds whatever was said elsewhere.
@@ -5114,8 +5127,10 @@ impl ThreadActor {
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
         let is_completed = status == TurnStatus::Completed;
-        // One that was put away meanwhile stays so.
-        let goes_on = (is_completed || is_held) && !self.thread.is_resolved();
+        // One that was put away meanwhile stays so, by itself or with its
+        // project.
+        let is_put_away = self.thread.is_resolved() || self.core.is_put_away(&self.thread);
+        let goes_on = (is_completed || is_held) && !is_put_away;
         self.send_next = goes_on && !self.queue.is_empty();
         self.turn_ended(status);
         if is_completed

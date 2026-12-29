@@ -3948,7 +3948,9 @@ async fn a_suggested_next_message_lasts_until_the_next_turn() {
     );
     std::fs::write(&config, "[threads]\nsuggest_next = true\n").unwrap();
     core.handle(Request::ReloadConfig).await.unwrap();
-    let thread = new_thread(&core, dir.path()).await;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let thread = new_thread(&core, &project).await;
     let send = |text: &str| Request::SendMessage {
         thread_id: thread.id.clone(),
         text: text.into(),
@@ -6583,6 +6585,7 @@ async fn verify_asks(core: &Arc<Core>, thread: &Thread, check: Option<&str>) -> 
 async fn allow(core: &Arc<Core>, project: &ProjectId, commands: &[&str]) {
     core.handle(Request::AllowCommands {
         project_id: project.clone(),
+        thread_id: None,
         commands: commands.iter().map(|&c| c.to_owned()).collect(),
     })
     .await
@@ -6681,6 +6684,7 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
 
     let nowhere = Request::AllowCommands {
         project_id: ProjectId::new(),
+        thread_id: None,
         commands: vec!["npm test".into()],
     };
     let err = core.handle(nowhere).await.unwrap_err();
@@ -6729,6 +6733,7 @@ async fn verify_checks_and_hunk_patch() {
     f.core
         .handle(Request::AllowCommands {
             project_id: thread.project_id.clone(),
+            thread_id: Some(thread.id.clone()),
             commands: checks.into_iter().map(|c| c.command).collect(),
         })
         .await

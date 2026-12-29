@@ -309,7 +309,10 @@ impl Core {
         let own = project.defaults.agent.as_ref() == Some(&harness);
         let id = ThreadId::new();
         // (A chat, or a thread of a project without folders: one of its own.)
-        let place = self.place_in(&project, &id, Some(a.spec.worktree))?;
+        // An agent that saved it may ask for a copy, never for the person's
+        // folder where they want copies.
+        let own_copy = (a.spec.worktree || !a.saved_by_agent).then_some(a.spec.worktree);
+        let place = self.place_in(&project, &id, own_copy)?;
         self.say_at_start(&id, place.notice);
         let now = now_ms();
         let thread = Thread {

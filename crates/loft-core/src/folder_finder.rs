@@ -18,6 +18,10 @@ const MAX_SEEN: usize = 2_000;
 #[cfg(not(target_os = "macos"))]
 const MAX_WALKED: usize = 30_000;
 const MAX_WAIT: Duration = Duration::from_millis(700);
+/// A disk can hang for ever: who asked is told that nothing was found.
+const MAX_HUNG: Duration = Duration::from_secs(5);
+/// One search at a time, also when the one before hangs.
+static SEARCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// What programs keep for themselves.
 const THEIR_OWN: [&str; 12] = [
     "Library",
@@ -118,11 +122,15 @@ fn elsewhere(words: &str, home: &Path, until: Instant) -> Vec<PathBuf> {
     while !level.is_empty() {
         let mut deeper = Vec::new();
         for dir in level {
-            if walked >= MAX_WALKED || found.len() >= MAX_SEEN || Instant::now() >= until {
+            if walked >= MAX_WALKED {
                 return found;
             }
             walked += 1;
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                // (One folder can hold a million.)
+                if found.len() >= MAX_SEEN || Instant::now() >= until {
+                    return found;
+                }
                 let name = entry.file_name();
                 if !entry.file_type().is_ok_and(|kind| kind.is_dir())
                     || is_hidden(&name.to_string_lossy())
@@ -292,10 +300,13 @@ fn find(name: &str, home: &Path, worked_in: &[PathBuf], wait: Duration) -> Vec<P
 impl Core {
     /// `Request::FindFolders`.
     pub(crate) async fn find_folders(&self, name: String) -> CoreResult<Response> {
-        let Some(home) = std::env::home_dir() else {
-            return Ok(Response::Folders {
-                folders: Vec::new(),
-            });
+        let nothing = Response::Folders {
+            folders: Vec::new(),
+        };
+        let env = self.env_async().await;
+        let home = env.get("HOME").or_else(|| env.get("USERPROFILE"));
+        let Some(home) = home.filter(|home| !home.is_empty()).map(PathBuf::from) else {
+            return Ok(nothing);
         };
         let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
         let mut worked_in: Vec<PathBuf> = (projects.iter())
@@ -307,18 +318,26 @@ impl Core {
         worked_in.extend(live.filter_map(|t| t.folder.as_ref().map(PathBuf::from)));
         worked_in.sort();
         worked_in.dedup();
-        let folders = crate::worktrees::blocking(move || {
-            let home = loft_config::canonicalize(&home).unwrap_or(home);
-            Ok(find(&name, &home, &worked_in, MAX_WAIT)
-                .into_iter()
-                .map(|path| FoundFolder {
-                    is_git: loft_git::repo_root(&path).is_some(),
-                    path: path.to_string_lossy().into_owned(),
-                })
-                .collect())
-        })
-        .await?;
-        Ok(Response::Folders { folders })
+        let search = async {
+            let turn = SEARCHING.lock().await;
+            crate::worktrees::blocking(move || {
+                let _turn = turn;
+                let home = loft_config::canonicalize(&home).unwrap_or(home);
+                Ok(find(&name, &home, &worked_in, MAX_WAIT)
+                    .into_iter()
+                    .map(|path| FoundFolder {
+                        // Git isn't started in folders nobody picked.
+                        is_git: false,
+                        path: path.to_string_lossy().into_owned(),
+                    })
+                    .collect())
+            })
+            .await
+        };
+        match tokio::time::timeout(MAX_HUNG, search).await {
+            Ok(folders) => Ok(Response::Folders { folders: folders? }),
+            Err(_) => Ok(nothing),
+        }
     }
 }
 
