@@ -8,10 +8,10 @@ use super::{SteerMessage, WorkspaceView, harness_name};
 use crate::store::Outgoing;
 use aere_box::Agent;
 use aere_box::queue::{Delivery, Key, MOST_QUEUED, Style};
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{BufferPoint, TextareaState};
 use gpui_kit::{Context, Entity, Focusable as _, KeyBinding, Window, actions};
 use loft_client::model::ThreadModel;
-use loft_protocol::{MessageFrom, QueuedMessage, ThreadId, TurnId};
+use loft_protocol::{QueuedMessage, ThreadId, TurnId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,7 +97,10 @@ pub(super) struct MessageBox {
     notes: HashMap<ThreadId, Note>,
     /// Antigravity's own setting, and the turn it was read for.
     sends_immediately: bool,
-    read_for: Option<(ThreadId, Option<TurnId>)>,
+    read_for: HashMap<ThreadId, Option<TurnId>>,
+    /// The chat whose turn was stopped here: what waits in it comes back into the box, also what the agent had but hadn't
+    /// read when it stopped.
+    comes_back: Option<ThreadId>,
     /// In a test: where its settings are.
     #[cfg(all(test, feature = "test-support"))]
     pub(super) antigravity: Option<PathBuf>,
@@ -119,11 +122,7 @@ pub(super) struct Note {
 
 /// Whether the person wrote a queued message, or answered or passed it on: it is theirs to change, and waits over the box.
 pub(crate) fn is_the_persons(m: &QueuedMessage) -> bool {
-    m.most.is_none()
-        && matches!(
-            &m.from,
-            None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None })
-        )
+    m.is_the_persons()
 }
 
 /// What the empty box says. `sends_immediately`: Antigravity's own setting.
@@ -219,6 +218,9 @@ impl WorkspaceView {
         way: Way,
         cx: &mut Context<Self>,
     ) {
+        if self.message_box.comes_back.as_ref() == Some(&id) {
+            self.message_box.comes_back = None;
+        }
         let ways = self.ways(&id, cx);
         let is_running = self.is_running(&id, cx);
         let can_steer = (self.store.read(cx).workspace.thread(&id))
@@ -319,6 +321,29 @@ impl WorkspaceView {
             && self.queue_key(thread_id, Key::LeaderReturn, window, cx)
     }
 
+    /// What the box says from now on, which nobody typed.
+    pub(super) fn fill_box(
+        &mut self,
+        thread_id: &ThreadId,
+        composer: &Entity<TextareaState>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        composer.update(cx, |c, cx| {
+            c.set_value(text.to_owned(), window, cx);
+            c.set_selected_range(text.len()..text.len(), cx);
+        });
+        self.message_box.folded = None;
+        // The draft that is kept is this one now.
+        if text.trim().is_empty() {
+            self.typed.remove(thread_id);
+        } else {
+            self.typed.insert(thread_id.clone());
+        }
+        self.queue_draft_save(thread_id, composer, cx);
+    }
+
     /// Something was typed: no Return after ⌃X, and undo is the text's again.
     pub(super) fn box_changed(&mut self) {
         self.message_box.leader_at = None;
@@ -401,7 +426,7 @@ impl WorkspaceView {
     }
 
     /// One of Codex's own commands: it takes nothing but words, so what else is in the box stays there.
-    pub(super) fn goes_by_itself(
+    pub(super) fn takes_only_words(
         &self,
         thread_id: &ThreadId,
         typed: &str,
@@ -429,7 +454,7 @@ impl WorkspaceView {
     ) -> bool {
         let is_on_first_line = self.composers.get(thread_id).is_some_and(|c| {
             let c = c.read(cx);
-            is_on_first_line(&c.value(), c.cursor())
+            is_on_first_line(&c, &c.value(), c.cursor())
         });
         is_on_first_line && self.queue_key(thread_id, Key::UpOnFirstLine, window, cx)
     }
@@ -442,11 +467,18 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_enter_of_before(cx) || self.queue_key(thread_id, Key::ControlReturn, window, cx)
-        {
+        if self.is_enter_of_before(cx) {
             return;
         }
-        if crate::host::is_mac() {
+        let is_mac = crate::host::is_mac();
+        // There it is also what says yes to a card.
+        let approves = !is_mac
+            && !self.holds_a_message(thread_id, cx)
+            && (self.selected_model(cx)).is_some_and(|m| m.open_requests().next().is_some());
+        if !approves && self.queue_key(thread_id, Key::ControlReturn, window, cx) {
+            return;
+        }
+        if is_mac {
             cx.propagate();
         } else {
             self.steer_or_approve(thread_id, composer, window, cx);
@@ -550,9 +582,29 @@ impl WorkspaceView {
         let id = thread_id.clone();
         self.store.update(cx, |s, cx| s.interrupt(id, cx));
         let comes_back = (self.ways(thread_id, cx)).is_some_and(|ways| !ways.goes_after_stop);
+        if comes_back {
+            self.message_box.comes_back = Some(thread_id.clone());
+            self.bring_back(thread_id, window, cx);
+        }
+    }
+
+    fn bring_back(&mut self, thread_id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = self.waiting(thread_id, cx);
-        if comes_back && !waiting.is_empty() {
+        if !waiting.is_empty() {
             self.back_into_the_box(thread_id, waiting, window, cx);
+        }
+    }
+
+    /// Something changed in this chat: once a turn that was stopped here is over, what is in line by then comes back too.
+    pub(super) fn look_for_the_stopped(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.message_box.comes_back.as_ref() == Some(thread_id) && !self.is_busy(thread_id, cx) {
+            self.message_box.comes_back = None;
+            self.bring_back(thread_id, window, cx);
         }
     }
 
@@ -836,19 +888,17 @@ impl WorkspaceView {
         let Some(model) = thread.read(cx).model.as_ref() else {
             return;
         };
-        let of = (
-            model.thread.id.clone(),
-            model.running_turn().map(|t| t.id.clone()),
-        );
+        let thread_id = model.thread.id.clone();
+        let turn = model.running_turn().map(|t| t.id.clone());
         let is_it = Agent::of(model.thread.harness.as_str()) == Some(Agent::Antigravity);
         // Elsewhere the file is on that computer: what Antigravity does by default.
         if !is_it
-            || self.message_box.read_for.as_ref() == Some(&of)
+            || self.message_box.read_for.get(&thread_id) == Some(&turn)
             || self.store.read(cx).is_elsewhere()
         {
             return;
         }
-        self.message_box.read_for = Some(of);
+        self.message_box.read_for.insert(thread_id, turn);
         let file =
             std::env::home_dir().map(|home| home.join(".gemini/antigravity-cli/settings.json"));
         #[cfg(all(test, feature = "test-support"))]
@@ -889,6 +939,16 @@ impl WorkspaceView {
         self.composer_placeholder[thread_id].clone()
     }
 
+    pub(crate) fn files_in(&self, thread_id: &ThreadId) -> Vec<String> {
+        let files = self.attachments.get(thread_id).into_iter().flatten();
+        files.map(|file| file.name.clone()).collect()
+    }
+
+    /// Where Antigravity's settings are.
+    pub(crate) fn reads(&mut self, file: PathBuf) {
+        self.message_box.antigravity = Some(file);
+    }
+
     pub(crate) fn listed_now(&self) -> Vec<String> {
         (self.completion.as_ref()).map_or(Vec::new(), |list| list.items.clone())
     }
@@ -896,15 +956,21 @@ impl WorkspaceView {
 
 fn sends_immediately(file: &Path) -> bool {
     use std::io::Read as _;
+    // (Opening a pipe would wait for ever.)
+    if !std::fs::metadata(file).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let mut settings = String::new();
     let read = std::fs::File::open(file)
         .and_then(|file| file.take(MOST_SETTINGS).read_to_string(&mut settings));
     read.is_ok() && aere_box::queue::antigravity_sends_immediately(&settings)
 }
 
-fn is_on_first_line(text: &str, caret: usize) -> bool {
-    text.get(..caret)
-        .is_none_or(|before| !before.contains('\n'))
+/// The first line as it is drawn: a long one goes on under it.
+fn is_on_first_line(composer: &TextareaState, text: &str, caret: usize) -> bool {
+    let is_first = text.get(..caret).is_none_or(|t| !t.contains('\n'));
+    let place = BufferPoint::new(0, caret);
+    is_first && composer.display_map().buffer_pos_to_display_pos(place).row == 0
 }
 
 /// A new line where the caret is, with the next number, letter or bullet in a list. One step to undo.
@@ -927,13 +993,6 @@ pub(crate) fn new_line_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_first_line_ends_at_the_first_break() {
-        assert!(is_on_first_line("", 0));
-        assert!(is_on_first_line("one\ntwo", 3));
-        assert!(!is_on_first_line("one\ntwo", 4));
-    }
 
     #[test]
     fn antigravitys_setting_is_read_from_its_file() {

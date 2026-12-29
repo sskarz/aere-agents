@@ -2411,12 +2411,16 @@ impl Core {
                     .await
             }
             Request::SendQueueNow { thread_id, first } => {
-                let ran = is_at_work(&self.load_thread(&thread_id)?);
+                let (stops, mut stopped) = oneshot::channel();
                 let sent = self
-                    .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow { first, reply })
+                    .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow {
+                        first,
+                        stops,
+                        reply,
+                    })
                     .await?;
                 // It was stopped for that, and its threads as with any stop.
-                if ran {
+                if stopped.try_recv().is_ok() {
                     self.stop_below(&thread_id).await?;
                 }
                 Ok(sent)

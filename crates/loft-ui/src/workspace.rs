@@ -2569,7 +2569,9 @@ impl WorkspaceView {
         let id = thread.read(cx).id.clone();
         if !self.observed.contains_key(&id) {
             // (An agent may write in a chat that isn't on the screen any more. The inbox shows something of every chat.)
-            let sub = cx.observe(thread, |this, thread, cx| {
+            let sub = cx.observe_in(thread, window, |this, thread, window, cx| {
+                let id = thread.read(cx).id.clone();
+                this.look_for_the_stopped(&id, window, cx);
                 let store = this.store.read(cx);
                 if store.inbox_open || store.panes().contains(&thread.read(cx).id) {
                     cx.notify();
@@ -2730,16 +2732,12 @@ impl WorkspaceView {
             slash::Typed::Done => return,
             slash::Typed::Message(typed) => typed,
         };
-        if self.goes_by_itself(thread_id, &typed, cx) {
-            if self.has_room_for_one_more(thread_id, window, cx) {
-                composer.update(cx, |c, cx| c.set_value("", window, cx));
-                let said = "takes only typed words. The files and selection stay here for your next message.";
-                let name = typed.split_whitespace().next().unwrap_or_default();
-                self.note(thread_id, format!("Codex’s {name} {said}"), false, cx);
-                self.cue.update(cx, |cue, cx| cue.sent(cx));
-                let message = crate::store::Outgoing::new(typed, Vec::new());
-                self.hand_in(thread_id.clone(), message, way, cx);
-            }
+        if self.takes_only_words(thread_id, &typed, cx) {
+            // It has no place for files or notes, and they are never dropped unsaid.
+            let said =
+                "takes only typed words. The files and selection stay here for your next message.";
+            let name = typed.split_whitespace().next().unwrap_or_default();
+            self.note(thread_id, format!("Codex's {name} {said}"), false, cx);
             return;
         }
         let has_images = self
@@ -2842,7 +2840,7 @@ impl WorkspaceView {
                 _ => false,
             };
             if done {
-                composer.update(cx, |c, cx| c.set_value("", window, cx));
+                self.fill_box(thread_id, composer, "", window, cx);
                 cx.notify();
                 return;
             }
@@ -2850,7 +2848,7 @@ impl WorkspaceView {
         if let Some(kind) = report.filter(|_| pasted.is_empty() && no_notes)
             && let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned()
         {
-            composer.update(cx, |c, cx| c.set_value("", window, cx));
+            self.fill_box(thread_id, composer, "", window, cx);
             let client = self.store.read(cx).client();
             thread.update(cx, |t, cx| t.add_card(kind, client, cx));
             return;
@@ -2922,7 +2920,7 @@ impl WorkspaceView {
             }
         }
         let images = self.attachments.remove(thread_id).unwrap_or_default();
-        composer.update(cx, |c, cx| c.set_value("", window, cx));
+        self.fill_box(thread_id, composer, "", window, cx);
         let message = crate::store::Outgoing::new(text, images);
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
@@ -7313,6 +7311,8 @@ fn suggestion(thread: &loft_protocol::Thread) -> Option<&str> {
     thread
         .suggestion
         .as_deref()
+        // (An agent offers no command: Tab and Return would run it.)
+        .filter(|text| !text.trim_start().starts_with('/'))
         .filter(|_| thread.status == loft_protocol::ThreadStatus::Idle)
 }
 

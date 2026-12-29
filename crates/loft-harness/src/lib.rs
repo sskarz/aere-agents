@@ -361,6 +361,9 @@ pub enum HarnessEvent {
     /// among its extra arguments). The core asks for one anyway; the first
     /// to come is offered.
     PromptSuggestion(String),
+    /// The agent has read this message, which went into its running turn
+    /// (Codex says so of each).
+    Read(String),
     /// A cross-harness context handoff attached to the current turn was
     /// delivered (`injected = true`: native injection; `false`: inline).
     HandoffDelivered {

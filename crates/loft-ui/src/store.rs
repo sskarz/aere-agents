@@ -3200,9 +3200,18 @@ impl AppStore {
         };
         let revision = self.selection_revision;
         let like_copy = like.workspace != loft_protocol::ThreadWorkspace::Local;
-        self.request(request, cx, move |store, resp, cx| {
-            let Response::Thread { thread } = resp else {
-                return;
+        self.request_result(request, cx, move |store, result, cx| {
+            let thread = match result {
+                Ok(Response::Thread { thread }) => thread,
+                Ok(_) => return,
+                Err(err) => {
+                    store.fail(err.message, cx);
+                    // What it was to begin with isn't lost.
+                    if !words.is_empty() {
+                        store.give_back(like.id, Outgoing::new(words, Vec::new()), cx);
+                    }
+                    return;
+                }
             };
             let thread_id = thread.id.clone();
             if like.model != thread.model {
@@ -3230,10 +3239,16 @@ impl AppStore {
             }
             // There before it opens.
             let set = Request::SetDraft {
-                thread_id: thread.id,
-                text: words,
+                thread_id: thread.id.clone(),
+                text: words.clone(),
             };
-            store.request(set, cx, |store, _, cx| select(store, cx));
+            store.request_result(set, cx, move |store, result, cx| {
+                select(store, cx);
+                if result.is_err() {
+                    let words = Outgoing::new(words, Vec::new());
+                    store.give_back(thread.id, words, cx);
+                }
+            });
         });
     }
 

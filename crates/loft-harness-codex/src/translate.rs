@@ -2026,6 +2026,11 @@ impl Translator {
                     self.compacting = item.get("id").and_then(Value::as_str).map(str::to_owned);
                 }
                 self.passes(item);
+                if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+                    let text = item.pointer("/content/0/text").and_then(Value::as_str);
+                    let read = text.map(|t| Out::Event(HarnessEvent::Read(t.to_owned())));
+                    return read.into_iter().collect();
+                }
                 item_started(item, &self.cwd)
                     .map(|e| vec![Out::Event(e)])
                     .unwrap_or_default()
@@ -4219,6 +4224,24 @@ echo two"###,
             Out::Send(v) if v["method"] == method => Some(v),
             _ => None,
         })
+    }
+
+    #[test]
+    fn codex_says_which_message_it_read() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T".into());
+        t.turn_id = Some("U".into());
+        let read = json!({"method": "item/started", "params": {"threadId": "T", "turnId": "U", "item":
+            {"type": "userMessage", "id": "m", "content": [{"type": "text", "text": "and this"}]}}});
+        let out = t.on_value(&read);
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Read(text))] if text == "and this"),
+            "{out:?}"
+        );
+        // One with only a picture has no words to go by.
+        let picture = json!({"method": "item/started", "params": {"threadId": "T", "turnId": "U", "item":
+            {"type": "userMessage", "id": "n", "content": [{"type": "localImage", "path": "/a.png"}]}}});
+        assert!(t.on_value(&picture).is_empty());
     }
 
     #[test]

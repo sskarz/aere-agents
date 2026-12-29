@@ -245,6 +245,8 @@ pub(crate) enum ThreadCmd {
     /// See `Request::SendQueueNow`.
     SendQueueNow {
         first: Option<u64>,
+        /// Told when a turn is stopped for it.
+        stops: oneshot::Sender<()>,
         reply: Reply,
     },
     /// Carry on when the usage limit resets, or don't.
@@ -486,6 +488,10 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         needs_mode: false,
         send_next: false,
         goes_after_stop: false,
+        goes_first: None,
+        is_stopped_by_person: false,
+        unread: Vec::new(),
+        back_in_line: Vec::new(),
         for_the_turn: Vec::new(),
         unwritten_end: None,
         goes_back: false,
@@ -567,6 +573,15 @@ struct ThreadActor {
     send_next: bool,
     /// The person stopped the turn, and what is in line goes right after.
     goes_after_stop: bool,
+    /// The one in line that goes before the others, when they go next.
+    goes_first: Option<u64>,
+    /// The running turn was told to stop, and hasn't yet.
+    is_stopped_by_person: bool,
+    /// What went into the running turn and wasn't read yet.
+    unread: Vec<own_ways::Unread>,
+    /// What the agent was sent of those that are in line again since the
+    /// last turn ended.
+    back_in_line: Vec<String>,
     /// Those in line that go into the running turn once the agent runs a tool.
     for_the_turn: Vec<u64>,
     unwritten_end: Option<UnwrittenEnd>,
@@ -979,7 +994,10 @@ impl ThreadActor {
                 let _ = reply.send(sent);
             }
             ThreadCmd::Steer { message, reply } => {
-                let _ = reply.send(if message.from.is_none() && self.waits_for_a_step() {
+                let is_theirs = message.from.is_none();
+                let _ = reply.send(if is_theirs && self.is_ending() {
+                    self.wait_for_the_end(message)
+                } else if is_theirs && self.waits_for_a_step() {
                     self.wait_for_a_step(message)
                 } else {
                     self.steer(message, false)
@@ -991,6 +1009,8 @@ impl ThreadActor {
                     Ok(None) => {
                         if message.from.is_none() {
                             self.person_goes_on();
+                            self.goes_after_stop |= self.is_ending()
+                                && self.ways().is_some_and(|ways| ways.goes_after_stop);
                         }
                         self.enqueue(message)
                     }
@@ -1078,8 +1098,12 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res.map(|_| Response::Ok));
             }
-            ThreadCmd::SendQueueNow { first, reply } => {
-                let _ = reply.send(self.send_all_queued(first));
+            ThreadCmd::SendQueueNow {
+                first,
+                stops,
+                reply,
+            } => {
+                let _ = reply.send(self.send_all_queued(first, stops));
             }
             ThreadCmd::SendQueued { id, reply } => {
                 self.person_goes_on();
@@ -1714,6 +1738,9 @@ impl ThreadActor {
         if self.goes_on_first() {
             // After the turn that does.
             return Ok(Response::Ok);
+        }
+        if let Some(sent) = self.send_the_persons_first() {
+            return sent;
         }
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
         let is_persons = |m: &QueuedMessage| matches!(m.from, None | Some(MessageFrom::Answer));
@@ -3030,6 +3057,7 @@ impl ThreadActor {
             ));
         }
         let (text, attachments) = (message.prompt(), message.attachments.clone());
+        let as_queued = self.queued(message.clone());
         let item = self.new_item(
             Some(turn.id.clone()),
             ItemBody::UserMessage {
@@ -3039,6 +3067,7 @@ impl ThreadActor {
             },
             ItemStatus::Completed,
         )?;
+        let item_id = item.id.clone();
         self.thread.updated_at_ms = now_ms();
         let mut events = vec![
             Event::ItemUpserted { item },
@@ -3061,7 +3090,7 @@ impl ThreadActor {
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::Steer(TurnInput {
-                    text,
+                    text: text.clone(),
                     images,
                     handoff: None,
                     name_for: None,
@@ -3074,6 +3103,7 @@ impl ThreadActor {
                 "the agent session closed; the message wasn't sent",
             ));
         }
+        self.went_in(item_id, as_queued, text);
         Ok(Response::Ok)
     }
 
@@ -4462,7 +4492,11 @@ impl ThreadActor {
                 self.left_open.remove(&native_id);
                 self.items.insert(native_id, item.id.clone());
                 self.core.live().insert(item.id.clone(), item.clone());
+                let is_subagents = item.parent_id.is_some();
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
+                if !is_subagents {
+                    self.went_on();
+                }
                 self.a_step_began();
             }
             HarnessEvent::ItemDelta {
@@ -4604,6 +4638,7 @@ impl ThreadActor {
                 }
                 item.status = status;
                 item.updated_at_ms = now_ms();
+                self.step_ended(&item);
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
             }
             HarnessEvent::RequestOpened {
@@ -4697,6 +4732,8 @@ impl ThreadActor {
             }
             HarnessEvent::Title(title) => self.on_agents_title(&title)?,
             HarnessEvent::PromptSuggestion(text) => self.offer_suggestion(text),
+            HarnessEvent::Read(text) => self.has_read(&text),
+            HarnessEvent::Notice { text, .. } if self.is_back_in_line(&text) => {}
             HarnessEvent::Notice { level, text } => {
                 let item = self.new_item(
                     self.turn_id(),
@@ -4982,6 +5019,8 @@ impl ThreadActor {
             let item = item.inspect_err(unread).ok();
             events.extend(item.map(|item| Event::ItemUpserted { item }));
         }
+        // (Said before the turn's end is.)
+        self.unread_back_in_line(status, &mut events);
         self.pending_start = None;
         self.after_compact = None;
         self.pending_handoff_ctx = None;
@@ -5141,6 +5180,14 @@ impl ThreadActor {
         let was_stopped = std::mem::take(&mut self.goes_after_stop);
         let goes_after = was_stopped && status == TurnStatus::Interrupted;
         let goes_on = (is_completed || is_held || goes_after) && !self.thread.is_resolved();
+        self.is_stopped_by_person = false;
+        if !goes_on {
+            self.goes_first = None;
+        } else if goes_after && self.goes_first.is_none() {
+            // They stopped it for what they wrote, not for what agents did.
+            let theirs = self.queue.iter().find(|m| m.is_the_persons());
+            self.goes_first = theirs.map(|m| m.id);
+        }
         self.for_the_turn.clear();
         self.send_next = goes_on && !self.queue.is_empty();
         self.turn_ended(status);

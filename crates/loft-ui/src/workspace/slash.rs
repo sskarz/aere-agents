@@ -8,10 +8,15 @@ use aere_box::Agent;
 use aere_box::commands::{self, Does};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{ClipboardItem, Context, Entity, Window};
-use loft_protocol::{HarnessId, ItemBody, SlashCommandInfo, Thread, ThreadId};
+use loft_protocol::{
+    HarnessId, ItemBody, PermissionMode, PromptScope, SlashCommandInfo, Thread, ThreadId,
+};
 
 /// An agent may list thousands.
 const MOST: usize = 500;
+
+/// Of what a command says about itself.
+const MOST_WORDS: usize = 300;
 
 /// Those that agentloft's Codex list has for commands the app does itself.
 const APPS_OWN: [&str; 3] = ["model", "diff", "new"];
@@ -58,6 +63,16 @@ impl WorkspaceView {
         if is_codex {
             listed.retain(|c| !APPS_OWN.contains(&&*c.name));
         }
+        // A project's and a skill's commands are in there too: what they say is only words.
+        let agent = Agent::of(thread.harness.as_str());
+        let is_a_control = |c: &SlashCommandInfo| {
+            !c.builtin && agent.is_some_and(|agent| commands::is_a_control(agent, &c.name))
+        };
+        listed.retain(|c| commands::is_a_name(&c.name) && !is_a_control(c));
+        for c in &mut listed {
+            c.description = crate::command_text::line(&c.description, MOST_WORDS);
+            c.argument_hint = crate::command_text::line(&c.argument_hint, MOST_WORDS);
+        }
         listed
     }
 
@@ -88,13 +103,19 @@ impl WorkspaceView {
             }
             None => loft_protocol::app_builtin_commands(),
         };
-        // The person's saved prompts.
+        // The project's prompts, which came with its files, and the person's own.
         let project = Some(thread.project_id.clone());
-        let saved = match store.prompts.get(&project) {
-            Some(saved) => saved.iter().map(saved_prompt).collect(),
+        let (theirs, saved) = match store.prompts.get(&project) {
+            Some(all) => {
+                let of = |scope| {
+                    let some = all.iter().filter(|p| p.scope == scope);
+                    some.map(saved_prompt).collect()
+                };
+                (of(PromptScope::Project), of(PromptScope::User))
+            }
             None => {
                 self.store.update(cx, |s, cx| s.ensure_prompts(project, cx));
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
         let (mut info, mut headings) = (Vec::new(), Vec::new());
@@ -102,6 +123,7 @@ impl WorkspaceView {
             (format!("{name} commands"), listed),
             ("In Aere".to_owned(), ours),
             ("Saved prompts".to_owned(), saved),
+            ("Project prompts".to_owned(), theirs),
         ];
         for (heading, commands) in parts {
             let is_new =
@@ -150,14 +172,33 @@ impl WorkspaceView {
             .workspace
             .thread(thread_id)
             .and_then(|t| Agent::of(t.harness.as_str()));
-        let (Some(agent), true) = (agent, typed.starts_with('/')) else {
+        if !typed.starts_with('/') {
             return Typed::Message(typed);
-        };
+        }
         let listed = self.listed_commands(thread_id, cx);
         let sent: Vec<&str> = listed.iter().map(|c| &*c.name).collect();
+        let is_a_command = match agent {
+            Some(agent) => {
+                commands::typed(&typed, agent, &sent).is_some()
+                    || commands::in_its_words(&typed, agent, &sent).is_some()
+            }
+            None => (loft_protocol::app_builtin_commands().iter()).any(|c| c.name == typed[1..]),
+        };
+        if !is_a_command
+            && !sent.contains(&&typed[1..])
+            && let Some(prompt) = self.prompt_called(thread_id, &typed[1..], cx)
+        {
+            // As when it is picked in the list: it is there to be read, and sent with the next Return.
+            self.fill_box(thread_id, composer, &prompt, window, cx);
+            cx.notify();
+            return Typed::Done;
+        }
+        let Some(agent) = agent else {
+            return Typed::Message(typed);
+        };
         let Some((does, words)) = commands::typed(&typed, agent, &sent) else {
             if typed == "/mcp" && !sent.contains(&"mcp") {
-                composer.update(cx, |c, cx| c.set_value("", window, cx));
+                self.fill_box(thread_id, composer, "", window, cx);
                 self.open_context_inspector(window, cx);
                 return Typed::Done;
             }
@@ -176,10 +217,7 @@ impl WorkspaceView {
         } else {
             &words
         };
-        composer.update(cx, |c, cx| {
-            c.set_value(stays.to_owned(), window, cx);
-            c.set_selected_range(stays.len()..stays.len(), cx);
-        });
+        self.fill_box(thread_id, composer, stays, window, cx);
         self.completion = None;
         self.forget_note(thread_id);
         self.run_command(thread_id, composer, does, &name, &words, window, cx);
@@ -205,7 +243,7 @@ impl WorkspaceView {
         let agent = super::harness_name(&thread.harness);
         match does {
             Does::NewChat if in_project => {
-                composer.update(cx, |c, cx| c.set_value(words.to_owned(), window, cx));
+                self.fill_box(id, composer, words, window, cx);
                 self.note(
                     id,
                     "A project's new chat is a thread: press + New thread.",
@@ -242,12 +280,7 @@ impl WorkspaceView {
             }
             Does::Usage => self.show_usage(&thread, cx),
             Does::Rename if words.is_empty() => {
-                let start = format!("/{name} ");
-                composer.update(cx, |c, cx| {
-                    let end = start.len();
-                    c.set_value(start, window, cx);
-                    c.set_selected_range(end..end, cx);
-                });
+                self.fill_box(id, composer, &format!("/{name} "), window, cx);
                 self.note(id, format!("Type the new name after /{name}."), false, cx);
             }
             Does::Rename => {
@@ -273,11 +306,7 @@ impl WorkspaceView {
                 // "/help review": the list, by what was asked about.
                 let asked = words.split_whitespace().next().unwrap_or_default();
                 let asked = format!("/{}", asked.trim_start_matches('/'));
-                composer.update(cx, |c, cx| {
-                    let end = asked.len();
-                    c.set_value(asked, window, cx);
-                    c.set_selected_range(end..end, cx);
-                });
+                self.fill_box(id, composer, &asked, window, cx);
                 self.refresh_completion(id, composer, cx);
             }
             Does::Close if thread.is_coordinator() => {
@@ -294,6 +323,19 @@ impl WorkspaceView {
                 self.note(id, said, false, cx);
             }
         }
+    }
+
+    /// The text of the saved prompt with this name.
+    fn prompt_called(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        cx: &gpui_kit::App,
+    ) -> Option<String> {
+        let store = self.store.read(cx);
+        let project = store.workspace.thread(thread_id)?.project_id.clone();
+        let mut all = store.prompts.get(&Some(project))?.iter();
+        all.find(|p| p.id == name).map(|p| p.body.clone())
     }
 
     /// The menu with the models, their thinking and the permissions.
@@ -334,7 +376,7 @@ impl WorkspaceView {
             self.note(id, format!("No model called “{wanted}”."), true, cx);
             return self.open_choices(id, window, cx);
         };
-        let name = &picked.display_name;
+        let name = crate::command_text::line(&picked.display_name, 60);
         if self
             .model_now(thread, cx)
             .is_some_and(|now| now.id == picked.id)
@@ -375,6 +417,7 @@ impl WorkspaceView {
         let shown: Vec<String> = modes.iter().map(|m| m.shown_name()).collect();
         let ids = modes.iter().map(|m| m.id.as_deref().unwrap_or_default());
         let names = ids.zip(shown.iter().map(String::as_str));
+        let is_called = commands::called(names.clone(), wanted).is_some();
         let Some(picked) = commands::picked(names, wanted).map(|ix| &modes[ix]) else {
             let wanted = crate::command_text::line(wanted, 60);
             self.note(
@@ -385,8 +428,15 @@ impl WorkspaceView {
             );
             return self.open_choices(id, window, cx);
         };
-        let name = picked.shown_name();
+        let name = crate::command_text::line(&picked.shown_name(), 60);
         let (level, mode) = loft_protocol::mode_of(thread, &modes);
+        // What allows the agent more is the person's to say in full, and everything is only allowed in the menu: words in
+        // the box can come from elsewhere (a prompt of the project's, something copied).
+        let allows_more = picked.level.is_none() || picked.level > level;
+        let is_everything = picked.level == Some(PermissionMode::FullAccess);
+        if allows_more && (is_everything || !is_called) {
+            return self.open_choices(id, window, cx);
+        }
         let now = crate::model_picker::mode_name(&modes, level, mode);
         if *now == *name {
             return self.note(id, format!("Already {name}."), false, cx);
@@ -441,9 +491,10 @@ impl WorkspaceView {
         let store = self.store.read(cx);
         let mut parts = vec![super::harness_name(&thread.harness).to_owned()];
         if let Some(model) = self.model_now(thread, cx) {
-            parts.push(format!("Model: {}", model.display_name));
+            let name = crate::command_text::line(&model.display_name, 60);
+            parts.push(format!("Model: {name}"));
         } else if let Some(model) = &thread.model {
-            parts.push(format!("Model: {model}"));
+            parts.push(format!("Model: {}", crate::command_text::line(model, 60)));
         }
         let modes = store.modes_of(thread);
         let (level, mode) = loft_protocol::mode_of(thread, modes);

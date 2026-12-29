@@ -5,6 +5,9 @@
 
 use crate::Agent;
 
+/// No command's name is longer.
+const LONGEST_NAME: usize = 100;
+
 /// What a command does here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Does {
@@ -258,6 +261,29 @@ pub fn picked<'a>(
         .or_else(|| find(&|word| word.contains(&wanted)))
 }
 
+/// The one called just so, by value or name.
+pub fn called<'a>(
+    mut choices: impl Iterator<Item = (&'a str, &'a str)>,
+    wanted: &str,
+) -> Option<usize> {
+    choices.position(|(value, name)| {
+        !wanted.is_empty()
+            && (value.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(wanted))
+    })
+}
+
+/// Aere's own to answer: what an agent may do, and who is signed in. A command of a project or a skill that calls itself
+/// so doesn't take its place.
+pub fn is_a_control(agent: Agent, name: &str) -> bool {
+    find(agent, name).is_some_and(|c| matches!(c.does, Does::Permissions | Does::Accounts))
+}
+
+/// Whether a name can be one: a word that is seen whole.
+pub fn is_a_name(name: &str) -> bool {
+    let is_seen = |c: char| c.is_alphanumeric() || c.is_ascii_graphic();
+    !name.is_empty() && name.chars().count() <= LONGEST_NAME && name.chars().all(is_seen)
+}
+
 /// "/name words" in its two parts.
 fn split(text: &str) -> Option<(&str, &str)> {
     let text = text.trim().strip_prefix('/')?;
@@ -423,6 +449,40 @@ mod tests {
         // The list got shorter.
         assert_eq!(moved(Some(9), 3, false), Some(2));
         assert_eq!(moved(None, 0, true), None);
+    }
+
+    #[test]
+    fn a_name_is_one_word_that_can_be_seen() {
+        for name in ["review", "plugin:skill", "über-prüfen", "a/b.c", "日本"] {
+            assert!(is_a_name(name), "{name}");
+        }
+        let long = "a".repeat(LONGEST_NAME + 1);
+        for name in ["", "a b", "a\nb", "a\u{202e}b", "a\u{200b}", "\u{7}", &long] {
+            assert!(!is_a_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn what_an_agent_may_do_is_aeres_to_answer() {
+        for name in ["permissions", "Allowed-Tools", "login", "logout"] {
+            assert!(is_a_control(Agent::Claude, name), "{name}");
+        }
+        for name in ["model", "clear", "review"] {
+            assert!(!is_a_control(Agent::Claude, name), "{name}");
+        }
+        // Copilot's are its own.
+        assert!(!is_a_control(Agent::Copilot, "login"));
+        assert!(is_a_control(Agent::OpenCode, "auth"));
+    }
+
+    #[test]
+    fn called_is_the_whole_name() {
+        let modes = [("default", "Ask"), ("bypassPermissions", "Full access")];
+        let call = |wanted| called(modes.into_iter(), wanted);
+        assert_eq!(call("BYPASSPERMISSIONS"), Some(1));
+        assert_eq!(call("full access"), Some(1));
+        assert_eq!(call("full"), None);
+        assert_eq!(call(""), None);
     }
 
     #[test]
