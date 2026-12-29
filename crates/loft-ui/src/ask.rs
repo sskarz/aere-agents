@@ -10,6 +10,8 @@ pub(crate) mod permission;
 mod run;
 pub(crate) mod sheet;
 
+pub(crate) use sheet::TEXT as MOST_OF_A_LINE;
+
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -71,6 +73,17 @@ pub(crate) fn shown_as_box<E: gpui_kit::InteractiveElement>(of: E) -> E {
     of
 }
 
+/// Where a question of another machine stands among those that were asked with it.
+#[derive(Clone)]
+pub(crate) struct Among {
+    pub at: usize,
+    pub count: usize,
+    /// They answered this one before.
+    pub was_asked: bool,
+    /// Its name there.
+    pub request: String,
+}
+
 /// The open form for one question or plan request.
 pub struct AskForm {
     pub(crate) request: RuntimeRequest,
@@ -79,6 +92,8 @@ pub struct AskForm {
     agent: SharedString,
     /// The project whose coordinator's chat shows it, when it isn't the chat that asked.
     on_card_of: Option<loft_protocol::ProjectId>,
+    /// On another machine the questions come one by one: this is which of them it is.
+    among: Option<Among>,
     /// It stands in the chat that asked, where it has keys of its own.
     is_its_own: bool,
     /// Whose mark stands on it.
@@ -230,6 +245,7 @@ impl AskForm {
             store,
             agent,
             on_card_of: None,
+            among: None,
             is_its_own: true,
             other,
             feedback,
@@ -262,20 +278,11 @@ impl AskForm {
         }
     }
 
-    /// A question of a chat on another machine, in that chat.
-    pub(crate) fn from_there(
-        project: loft_protocol::ProjectId,
-        request: RuntimeRequest,
-        store: Entity<AppStore>,
-        agent: SharedString,
-        takes_keys: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self {
-            on_card_of: Some(project),
-            ..Self::new(request, store, agent, takes_keys, window, cx)
-        }
+    /// It is a question of a chat on another machine, and stands in that chat.
+    pub(crate) fn stands_there(mut self, project: loft_protocol::ProjectId, among: Among) -> Self {
+        self.on_card_of = Some(project);
+        self.among = Some(among);
+        self
     }
 
     /// What was typed and not sent, and whether the keys still go there.

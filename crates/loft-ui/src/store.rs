@@ -4415,7 +4415,12 @@ impl AppStore {
         );
     }
 
+    /// Stops what runs in this chat, here or on another machine.
     pub fn interrupt(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some((machine, chat)) = thread_id.is_there() {
+            let act = loft_protocol::MachineAct::Stop { chat: chat.into() };
+            return self.do_there(machine, act, cx);
+        }
         self.request(Request::Interrupt { thread_id }, cx, |_, _, _| {});
     }
 
