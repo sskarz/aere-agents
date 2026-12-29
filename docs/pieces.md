@@ -380,6 +380,7 @@ From today's apps, for whoever compares:
 - **A chat follows its end until the reader moves it up** (aere-browser PR 456, bugs-and-lessons #2486): after that no broken line, question, failed message or new text pulls the reader down.
 - **On the phone** (PR 456): Allow and Don't Allow are there at once; a request that was cut can't be allowed there, so `isCut` and the whole text keep being sent. Face ID before allowing is the phone's own switch: the engine never counts on it.
 - **The working mark** is the ink trail "Paper Feed" on the Mac and the phone: the pen stays at the right, the paper slides, it rests while something waits for the person and stands still with Reduce Motion.
+- **The settings gear** was redrawn on the Mac and the phone, because it read as a sun: six teeth, 24 by 24, one pen, stroke 2.2, round caps and joins: `M9.9 5.4L10.3 2.3L13.7 2.3L14.1 5.4A7 7 0 0 1 16.7 6.8L19.6 5.7L21.3 8.6L18.8 10.5A7 7 0 0 1 18.7 13.7L21.3 15.2L19.4 18.3L16.9 17.1A7 7 0 0 1 14 18.7L13.6 21.6L10.2 21.6L9.9 18.6A7 7 0 0 1 7.1 17.1L4.5 18.2L2.9 15.3L5.2 13.5A7 7 0 0 1 5.3 10.5L2.7 8.6L4.6 5.7L7.3 6.9ZM12 9.1A2.9 2.9 0 1 0 12.1 14.9 2.9 2.9 0 0 0 12 9.1`. Use it wherever this app draws its own.
 
 ## Later
 
