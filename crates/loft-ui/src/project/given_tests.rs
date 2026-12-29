@@ -562,7 +562,7 @@ fn instructions_and_a_skill_are_taken_out_there_and_had_back(cx: &mut TestAppCon
 #[gpui::test]
 fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    let engine = app.has_made(given("One", &[], &["Letters"]));
+    let engine = app.has_made(given("One", &["/w/House"], &["Letters"]));
     app.store
         .update(app.cx, |store, _| store.remote = Some("box".into()));
     app.clicks("tab Context");
@@ -578,6 +578,19 @@ fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     app.plays(1_000);
     app.clicks("turn Letters");
     assert!(!engine.borrow().context.skills[0].is_on);
+    // Nothing there opens or shows what is on that one's disk: the menus begin with what else can be done.
+    let first = |app: &mut Shown| {
+        app.cx.simulate_keystrokes("down enter");
+        app.draws();
+    };
+    app.clicks("options Letters");
+    first(&mut app);
+    assert!(engine.borrow().context.skills[0].is_on);
+    app.clicks("page Folders");
+    app.plays(1_000);
+    app.clicks("options House");
+    first(&mut app);
+    assert!(engine.borrow().context.folders.is_empty());
 }
 
 /// The window with the settings was closed, say.

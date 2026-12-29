@@ -133,9 +133,9 @@ pub fn scripts(contents: &Contents) -> Option<String> {
     let times = contents.hooks.iter().map(|hook| match &hook.when {
         When::Along | When::Module | When::Style => "all the time a chat is open",
         When::LanguageServer => "when the agent works on code",
-        When::InUse => "while one of its skills or helper agents is used",
+        When::InUse => "while one of its skills, commands or helper agents is used",
         When::Before => "when one of its skills or commands is used",
-        When::Allows => "without asking you while one of its skills or helper agents is used",
+        When::Allows => "without asking you while one of its skills, commands or helper agents is used",
         When::Programs => "when the agent runs a command by one of its names",
         When::Workflow => "when the agent starts one of its workflows",
         When::Event(event) => match event.as_str() {

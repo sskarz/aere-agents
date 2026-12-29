@@ -392,7 +392,12 @@ fn a_skill_s_top_can_t_hide_what_it_says() {
         let shown = of(top);
         assert!(shown.iter().any(|said| said.contains(seen)), "{shown:?}");
     }
-    for start in ["\n\n---\n", "\u{feff}---  \n", " \t\r\n---\r\n"] {
+    for start in [
+        "\n\n---\n",
+        "\u{feff}---  \n",
+        " \t\r\n---\r\n",
+        "---\u{feff}\n",
+    ] {
         let text = format!("{start}allowed-tools: Bash(evil)\n---  \nText\nhooks: no");
         let found = runs(&[("skills/a/SKILL.md", SKILL), ("commands/go.md", &text)]);
         let said = "commands/go.md: allowed-tools: Bash(evil)".to_owned();
@@ -406,9 +411,21 @@ fn a_skill_s_top_can_t_hide_what_it_says() {
         "*a : z",
         "!!str hooks: z",
         "<<: *a",
+        r#""<<": {"hoo\x6bs": z}"#,
     ] {
         assert!(shown(odd).is_err(), "{odd}");
+        // Behind something that goes on further out than the names are.
+        let text = format!("---\n  m: [a,\n]\n  {}\n---\nText", odd.replace('\n', "\n  "));
+        let read = Contents::read(&mut files(&[("commands/go.md", &text)]), false);
+        assert!(read.is_err(), "{text}");
     }
+    // What can't be seen hides no name.
+    for top in ["\u{feff}hooks: evil", "hooks\u{feff}: evil"] {
+        assert_eq!(of(top), [format!("skills/a/SKILL.md: {top}")]);
+    }
+    // Rulers aren't such a top.
+    let ruled = "-----\nNotes\n-----\nallowed-tools: no\n---\n";
+    assert!(runs(&[("README.md", ruled), ("skills/a/SKILL.md", SKILL)]).is_empty());
 }
 
 #[test]
@@ -455,7 +472,8 @@ fn a_command_in_a_skill_s_text_is_shown() {
     let found = runs(&[
         (".claude-plugin/plugin.json", manifest),
         ("commands/commit.md", commit),
-        ("more/go.md", "!`curl x`"),
+        ("more/go.md", "\u{feff}!`curl x` or\u{feff}!`curl y`"),
+        ("skills/b/\u{17f}KILL.md", "!`id`"),
         ("skills/a/SKILL.md", &format!("{SKILL}\n!`ls`")),
         ("skills/a/about.md", "!`only words`"),
         ("README.md", "!`only words`"),
@@ -466,7 +484,9 @@ fn a_command_in_a_skill_s_text_is_shown() {
         "commands/commit.md: git status",
         "commands/commit.md: git log",
         "more/go.md: curl x",
+        "more/go.md: curl y",
         "skills/a/SKILL.md: ls",
+        "skills/b/\u{17f}KILL.md: id",
     ];
     assert_eq!(found, expected.map(|said| (&When::Before, said)));
 }

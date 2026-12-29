@@ -581,12 +581,10 @@ impl Reader<'_> {
             }
             let text = String::from_utf8_lossy(&file.bytes);
             let lines = text.split(['\n', '\r']);
-            let is_blank = |line: &str| line.chars().all(|c| c.is_whitespace() || is_unseen(c));
-            let mut lines = lines.skip_while(|line| is_blank(line));
-            if !lines
-                .next()
-                .is_some_and(|line| line.trim().ends_with("---"))
-            {
+            let mut lines = lines.skip_while(|line| line.chars().all(is_space));
+            // (A longer line of them is a ruler.)
+            let starts = |line: &str| line.trim_matches(is_space) == "---";
+            if !lines.next().is_some_and(starts) {
                 continue;
             }
             let top = lines.take_while(|line| line.trim_end() != "---");
@@ -612,11 +610,8 @@ impl Reader<'_> {
         let sources = sources.filter_map(|(_, command)| command.get("source")?.as_str());
         paths.extend(sources.flat_map(|source| self.paths(source, None)));
         let skills = self.files.all().map(|(path, _)| path);
-        let is_skill = |path: &str| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            name.eq_ignore_ascii_case("SKILL.md")
-        };
-        paths.extend(skills.filter(|path| is_skill(path)).map(str::to_owned));
+        let skills = skills.filter(|path| crate::take::is_a_skill_s(path));
+        paths.extend(skills.map(str::to_owned));
         let mut found = Vec::new();
         for path in paths {
             let Some(file) = self.files.get(&path) else {
@@ -961,6 +956,11 @@ fn named_only(said: &str, env: &mut BTreeMap<String, String>) -> String {
     said.to_owned()
 }
 
+/// What Claude Code takes for blank: JavaScript has U+FEFF among them, Rust doesn't.
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || is_unseen(c)
+}
+
 /// The commands in a skill's text, as Claude Code finds them.
 fn inline(text: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -974,7 +974,7 @@ fn inline(text: &str) -> Vec<String> {
     }
     for (at, _) in text.match_indices("!`") {
         let before = text[..at].chars().next_back();
-        if before.is_none_or(char::is_whitespace)
+        if before.is_none_or(is_space)
             && let Some((command, _)) = text[at + 2..].split_once('`')
         {
             found.push(command.trim().to_owned());
@@ -1060,8 +1060,8 @@ fn says(line: &str, key: &str) -> bool {
     line.match_indices(key).any(|(at, word)| {
         let before = line[..at].chars().next_back();
         let rest = line[at + word.len()..].trim_start_matches(['"', '\'']);
-        before.is_none_or(|c| c.is_whitespace() || "{,\"'".contains(c))
-            && rest.trim_start().starts_with(':')
+        before.is_none_or(|c| is_space(c) || "{,\"'".contains(c))
+            && rest.trim_start_matches(is_space).starts_with(':')
     })
 }
 
@@ -1081,18 +1081,19 @@ fn said(top: &[&str], keys: &[&str]) -> Option<String> {
 
 /// Whether the names above a text could be others than they look: `"hoo\x6bs": …`, `? hooks`, `*name`, `{…}`.
 fn is_odd(top: &[&str]) -> bool {
-    let deep = |line: &str| line.len() - line.trim_start().len();
     let lines = || {
-        top.iter()
-            .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        let lines = top.iter().map(|line| {
+            let said = line.trim_start_matches(is_space);
+            (line.len() - said.len(), said)
+        });
+        lines.filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
     };
-    let Some(first) = lines().map(|line| deep(line)).min() else {
+    // The first name says how far in they all are; what goes on from a line before can be further out.
+    let Some((first, _)) = lines().next() else {
         return false;
     };
-    let mut names = lines()
-        .filter(|line| deep(line) == first)
-        .map(|line| line.trim_start());
-    names.any(|line| {
+    let mut names = lines().filter(|(deep, _)| *deep <= first);
+    names.any(|(_, line)| {
         let is_quoted = line.starts_with(['"', '\'']);
         // ("---x: y" is a name; some take it for the end.)
         line.starts_with("---")
@@ -1101,7 +1102,7 @@ fn is_odd(top: &[&str]) -> bool {
                 && line
                     .split(':')
                     .next()
-                    .is_some_and(|name| name.contains('\\'))
+                    .is_some_and(|name| name.contains('\\') || name.contains("<<"))
     })
 }
 

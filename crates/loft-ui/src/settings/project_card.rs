@@ -669,7 +669,10 @@ impl ProjectCard {
                 })),
             Page::Tools => {
                 button("marketplace", "Marketplace").on_click(cx.listener(|this, _, window, cx| {
-                    // (In its place, not over it.)
+                    // (In its place, not over it: like every other way out.)
+                    if this.stays(window, cx) {
+                        return;
+                    }
                     window.close_dialog(cx);
                     market::open(&this.store, &this.project, window, cx);
                 }))

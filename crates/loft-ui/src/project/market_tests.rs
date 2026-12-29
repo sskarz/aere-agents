@@ -577,4 +577,16 @@ fn from_the_settings_the_marketplace_comes_in_their_place(cx: &mut TestAppContex
     app.clicks("marketplace");
     app.plays(1_000);
     assert!(app.sees("market") && !app.is_set_up());
+    // Not while something isn't saved, until the person was told.
+    app.sets_up(Page::Memory);
+    app.clicks("new-note");
+    app.types("Peas");
+    app.clicks("page Tools and skills");
+    app.plays(1_000);
+    app.clicks("marketplace");
+    app.plays(1_000);
+    assert!(app.is_set_up() && !app.sees("market"));
+    app.clicks("marketplace");
+    app.plays(1_000);
+    assert!(app.sees("market") && !app.is_set_up());
 }
