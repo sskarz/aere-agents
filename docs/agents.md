@@ -64,6 +64,22 @@ One that can't open a conversation again in a new process isn't ended (`HarnessE
 
 A chat whose agent has had nothing to do (the list above) for 8 seconds (30 after work in the background) moves to the version that is installed, if that is another one and was seen to start (`Harness::starts`): its agent is ended, and the next message starts the new one. How a new one is noticed is in `loft-core/src/agent_versions.rs`. While the new one doesn't start, or nobody knows yet, an agent with nothing to do isn't ended after `idle_timeout_minutes` either: the chat would come back on one that is broken. `starts` must also say yes when nobody is signed in; `each_starts_with_nobody_signed_in` in `crates/loftd/tests/real_agents.rs` asks the real programs.
 
+## What pays for a chat
+
+A small tag on the model says it: a plan, an API key, a balance, or nothing. It is only what the agent itself says, or what decides it for sure; else there is no tag. No part of a key is read: only which kind of account there is, and the name of a variable.
+
+| Agent | Asked | What decides |
+|---|---|---|
+| Claude Code | `initialize` answers with `account` | `apiKeySource` first, then the plan. A variable is only named if it came from the person's shell |
+| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in: it leaves keys in the environment alone. With another provider's models, nothing is said |
+| OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, without the settings of a project, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model whose price is 0 is free, where the company doesn't say 0 for what a plan covers |
+| Antigravity | The tier its session says | |
+| Copilot, Kiro | – | They don't say |
+
+It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh.
+
+**Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
+
 ## Codex's commands
 
 Codex can say late, or never, that a command has ended ([openai/codex#64531](https://github.com/openai/codex/issues/64531); seen on a Mac when the command leaves something running that holds its output). So an end counts also after its turn, and in a later one. While a command stands open that Codex has gone on from, Codex is asked what still runs (`thread/backgroundTerminals/list`, after 5 seconds, then less and less often), and a command that is missing twice in a row has ended. While the person is asked about one, it isn't looked for: it hasn't run (its `processId` is null). What still runs after the turn is asked for once in 10 minutes, or an agent whose command ended unsaid would never rest.

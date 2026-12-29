@@ -656,6 +656,7 @@ impl Core {
         }])?;
         self.clear_cards_about(&thread.project_id, id);
         self.sites_thread_deleted(id);
+        self.who_pays.forget_chat(id);
         self.browser_thread_deleted(id);
         Ok(Response::Ok)
     }

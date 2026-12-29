@@ -136,6 +136,20 @@ impl Room {
         self.settle().await;
     }
 
+    /// The engine does what waited, the last first: `between` happens to it after that one.
+    pub async fn go_on_backwards(&mut self, between: impl FnOnce(&mut super::fake::State)) {
+        self.is_slow = false;
+        let mut between = Some(between);
+        for job in std::mem::take(&mut self.waits).into_iter().rev() {
+            let done = job.await;
+            self.host.done(done, self.now);
+            if let Some(between) = between.take() {
+                between(&mut self.engine.state());
+            }
+        }
+        self.settle().await;
+    }
+
     /// Whether there were any.
     fn tell_changes(&mut self) -> bool {
         let changes = std::mem::take(&mut self.engine.state().changes);

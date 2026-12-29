@@ -9,6 +9,7 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod pay;
 mod project_files;
 mod subagents;
 pub mod translate;
@@ -460,6 +461,11 @@ fn probe_session(
         }
     }
     let mut models = translate::offered_models(&session);
+    if let Some(pay) = pay::antigravity(&session).filter(|_| agent == HarnessId::ANTIGRAVITY) {
+        for model in &mut models {
+            model.pay = Some(pay.clone());
+        }
+    }
     let modes = translate::offered_modes(&session, agent);
     let mut next = 2;
     // Kiro publishes each model's efforts and default in its model list,
@@ -676,6 +682,26 @@ impl Harness for AcpHarness {
             self.id == HarnessId::KIRO,
             &self.id,
         )
+    }
+
+    fn pays_by_model(&self) -> bool {
+        self.id == HarnessId::OPENCODE
+    }
+
+    fn say_who_pays(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        models: &mut [loft_protocol::ModelInfo],
+    ) -> Result<()> {
+        if self.pays_by_model() {
+            let binary = match binary {
+                Some(b) => b,
+                None => self.which(env)?,
+            };
+            pay::OpenCode::ask(&binary, env)?.say(models);
+        }
+        Ok(())
     }
 
     fn starts(&self, env: &HashMap<String, String>, binary: &Path) -> Result<()> {

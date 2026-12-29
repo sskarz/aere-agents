@@ -68,6 +68,8 @@ enum Pending {
     TurnStart,
     /// The skills Codex has (`skills/list`).
     Skills,
+    /// The account it works with (`account/read`).
+    Account,
     /// `/goal <objective>`: Codex starts working toward it by itself.
     GoalStart,
     /// The model, effort and mode, ahead of a request that starts work.
@@ -162,6 +164,8 @@ pub struct Translator {
     /// Session settings applied at thread start / per turn.
     pub cwd: String,
     pub model: Option<String>,
+    /// Where the thread's models come from, as Codex names it.
+    provider: Option<String>,
     /// Reasoning effort, sent with every `turn/start`.
     pub effort: Option<String>,
     pub mode: Option<PermissionMode>,
@@ -744,6 +748,11 @@ impl Translator {
                 "capabilities": { "experimentalApi": true },
             }),
         )
+    }
+
+    /// Who pays: it only looks at what it knows, nothing goes out.
+    fn ask_account(&mut self) -> Out {
+        Out::Send(self.request(Pending::Account, "account/read", json!({})))
     }
 
     /// Put the picked model and mode into what opens a thread.
@@ -1833,7 +1842,9 @@ impl Translator {
                 | Pending::LetGo
                 | Pending::Terminals
                 | Pending::GoalShow
-                | Pending::GoalSay(_) => vec![],
+                | Pending::GoalSay(_)
+                // (An older Codex doesn't know the question.)
+                | Pending::Account => vec![],
                 Pending::Other | Pending::Query { .. } => vec![Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
                     text: format!("Codex: {msg}"),
@@ -1878,6 +1889,9 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
+                let provider = result.get("modelProvider").and_then(Value::as_str);
+                self.provider = provider.map(str::to_owned);
+                out.push(self.ask_account());
                 while let Some((text, images, handoff)) = self.queued.pop_front() {
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
@@ -1901,6 +1915,10 @@ impl Translator {
                 vec![Out::Event(HarnessEvent::CommandsAvailable(codex_commands(
                     &list,
                 )))]
+            }
+            Pending::Account => {
+                let pay = crate::pay::read(result, self.provider.as_deref());
+                vec![Out::Event(HarnessEvent::Pays(pay))]
             }
             Pending::TurnStart => {
                 if let Some(mode) = mode {
@@ -2079,6 +2097,7 @@ impl Translator {
                 }
                 delta(p, DeltaChannel::Output)
             }
+            "account/updated" if self.thread_id.is_some() => vec![self.ask_account()],
             "account/rateLimits/updated" => {
                 self.rate_limits = p.get("rateLimits").cloned();
                 vec![]
@@ -3329,6 +3348,51 @@ mod tests {
             events(&out)[0],
             HarnessEvent::SessionReady { native_session_id, .. } if native_session_id == "child"
         ));
+    }
+
+    #[test]
+    fn a_session_says_what_pays_for_it() {
+        use loft_protocol::Pay;
+        let pays = |out: &[Out]| -> Vec<Option<Pay>> {
+            let all = events(out).into_iter();
+            let all = all.filter_map(|event| match event {
+                HarnessEvent::Pays(pay) => Some(pay.clone()),
+                _ => None,
+            });
+            all.collect()
+        };
+        let plan = json!({"type": "chatgpt", "planType": "plus"});
+        let key = json!({"type": "apiKey"});
+        let own = Some("openai");
+        for (provider, account, pay) in [
+            (own, &plan, Pay::plan("plus")),
+            (own, &key, Some(Pay::api_key().saved_in("Codex"))),
+            (own, &Value::Null, None),
+            (Some("ollama"), &key, None),
+        ] {
+            let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+            t.initialize();
+            // Before there is a session nothing is asked.
+            let changed = r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#;
+            assert!(sent_to(&t.on_line(changed), "account/read").is_empty());
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let start = sent_to(&out, "thread/start")[0]["id"].clone();
+            let ready =
+                json!({"id": start, "result": {"thread": {"id": "T"}, "modelProvider": provider}});
+            let mut out = t.on_line(&ready.to_string());
+            // Said at the start, and again once somebody signs in.
+            for _ in 0..2 {
+                let asked = sent_to(&out, "account/read");
+                assert_eq!(asked.len(), 1);
+                let answer = json!({"id": asked[0]["id"], "result": {"account": account,
+                    "requiresOpenaiAuth": true}});
+                assert_eq!(
+                    pays(&t.on_line(&answer.to_string())),
+                    std::slice::from_ref(&pay)
+                );
+                out = t.on_line(changed);
+            }
+        }
     }
 
     #[test]

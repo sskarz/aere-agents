@@ -140,6 +140,8 @@ pub struct Translator {
     says_no_plan: bool,
     /// It works with an API key.
     has_key: bool,
+    /// The keys it was started with.
+    pub(crate) given: crate::pay::Given,
     /// Whether Claude has produced anything in this process: a total that
     /// arrives after that may already count some of the first turn.
     replied: bool,
@@ -1729,6 +1731,9 @@ impl Translator {
             let has = has.and_then(Value::as_str).filter(|m| fits(m));
             self.mode_now = has.map(str::to_owned).or_else(|| self.began_in.clone());
             out = self.on_mode(None);
+            if let Some(pay) = crate::pay::read(v, self.given) {
+                out.push(Out::Event(HarnessEvent::Pays(pay)));
+            }
         }
         if v.pointer("/response/response/commands").is_some() {
             let commands = commands(v);
@@ -2231,7 +2236,7 @@ pub fn models(response: &Value) -> Vec<loft_protocol::ModelInfo> {
                     .flatten()
                     .filter_map(|e| e.as_str().map(str::to_owned))
                     .collect(),
-                default_effort: None,
+                ..Default::default()
             })
         })
         .collect()
