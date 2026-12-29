@@ -270,6 +270,8 @@ pub(crate) enum ThreadCmd {
     Interrupt {
         /// Not because a thread above this one is stopped.
         by_person: bool,
+        /// `Request::StopWork`.
+        background: bool,
         reply: Reply,
     },
     /// Hold a message until the running turn completes (see
@@ -538,6 +540,17 @@ const LINE_FULL: &str = "too many messages wait for this thread";
 /// Whether a message didn't go because too many wait there already.
 pub(crate) fn is_line_full(err: &ErrorBody) -> bool {
     err.code == ErrorCode::Conflict && err.message == LINE_FULL
+}
+
+/// A subagent's call that has its receipt: it works on in the background.
+fn is_launched(call: &ItemBody) -> bool {
+    matches!(
+        call,
+        ItemBody::ToolCall {
+            output: Some(_),
+            ..
+        }
+    )
 }
 
 /// What `thread` is while no turn runs: failed, if its latest turn did and
@@ -1439,12 +1452,22 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.show_view(title, html, make));
             }
-            ThreadCmd::Interrupt { by_person, reply } => {
-                let _ = reply.send(if by_person {
+            ThreadCmd::Interrupt {
+                by_person,
+                background,
+                reply,
+            } => {
+                let alone = background && self.works_on_alone() && !self.starts_again();
+                let mut answer = if by_person {
                     self.stopped_by_person()
                 } else {
                     self.interrupt()
-                });
+                };
+                if alone {
+                    self.stop_background();
+                    answer = Ok(Response::Ok);
+                }
+                let _ = reply.send(answer);
             }
             ThreadCmd::AgentInfo { kind, reply } => {
                 // Starts the agent if it isn't running (it answers at once),
@@ -2087,6 +2110,15 @@ impl ThreadActor {
         matches!(self.thread.status, ThreadStatus::Idle | ThreadStatus::Error)
     }
 
+    /// What the thread is while a turn runs: a subagent from before may still
+    /// wait for the person.
+    fn at_work(&self) -> ThreadStatus {
+        match self.requests.is_empty() {
+            true => ThreadStatus::Running,
+            false => ThreadStatus::WaitingApproval,
+        }
+    }
+
     /// What the thread is while no turn runs: failed, if its latest turn did
     /// and neither it nor another agent goes on without a word of the person's.
     fn at_rest(&self) -> ThreadStatus {
@@ -2237,6 +2269,34 @@ impl ThreadActor {
         } else {
             Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
         }
+    }
+
+    /// What the agent left at work ends, though no turn runs.
+    fn stop_background(&mut self) {
+        let harness = self.session_harness.as_ref();
+        let harness = harness.and_then(|id| self.core.harnesses.get(id.as_str()));
+        let can_stop = harness.is_some_and(|h| h.capabilities().stops_background);
+        if let Some(session) = self.session.as_ref().filter(|_| can_stop) {
+            let _ = session.commands.send(SessionCommand::Interrupt);
+            return;
+        }
+        self.restart_session = true;
+        let notice = HarnessEvent::Notice {
+            level: NoticeLevel::Info,
+            text: format!(
+                "Stopped in the background: {}",
+                self.thread.waiting_on.join(", ")
+            ),
+        };
+        self.on_harness_event(notice);
+    }
+
+    /// Whether no turn runs, only what the agent left at work.
+    fn works_on_alone(&self) -> bool {
+        self.turn.is_none()
+            && self.pending_start.is_none()
+            && self.session.is_some()
+            && !self.thread.waiting_on.is_empty()
     }
 
     /// As after a turn that is stopped, nothing goes on alone, nor does
@@ -3312,7 +3372,7 @@ impl ThreadActor {
             // An agent started this thread and gave it no title.
             self.given_title = Some(self.thread.title.clone());
         }
-        self.thread.status = ThreadStatus::Running;
+        self.thread.status = self.at_work();
         self.thread.updated_at_ms = now;
         self.thread.stopped_at_ms = None;
         self.set_resolved(false);
@@ -3541,10 +3601,21 @@ impl ThreadActor {
 
     /// What was asked ahead of the message that the turn is for isn't answered
     /// any more: another turn's or process' question may have the same name.
+    /// A subagent of a process that is still there waits for its answer.
     fn close_what_it_asked(&mut self) {
-        let events = self.expire_requests().and_then(|mut events| {
-            if self.handovers == 0 && self.thread.status == ThreadStatus::WaitingApproval {
-                self.thread.status = ThreadStatus::Running;
+        let kept = match self.session.is_some() {
+            true => self.asked_by_subagents(),
+            false => Ok(HashSet::new()),
+        };
+        let events = kept.and_then(|kept| self.expire_but(&kept));
+        let events = events.and_then(|mut events| {
+            let is = match self.thread.status {
+                _ if !self.requests.is_empty() => ThreadStatus::WaitingApproval,
+                ThreadStatus::WaitingApproval if self.handovers == 0 => ThreadStatus::Running,
+                as_it_is => as_it_is,
+            };
+            if is != self.thread.status {
+                self.thread.status = is;
                 self.thread.updated_at_ms = now_ms();
                 let thread = self.thread.clone();
                 events.push(Event::ThreadUpdated { thread });
@@ -5294,7 +5365,7 @@ impl ThreadActor {
                     model: None,
                     harness: Some(self.thread.harness.clone()),
                 };
-                self.thread.status = ThreadStatus::Running;
+                self.thread.status = self.at_work();
                 self.thread.doing = None;
                 self.thread.updated_at_ms = now;
                 self.core.sites_turn_ended(&self.thread.id);
@@ -5859,14 +5930,7 @@ impl ThreadActor {
                 .iter()
                 .filter(|(native, id)| {
                     live.get(*id).is_some_and(|i| {
-                        let launched = self.subagents.contains_key(*native)
-                            && matches!(
-                                &i.body,
-                                ItemBody::ToolCall {
-                                    output: Some(_),
-                                    ..
-                                }
-                            );
+                        let launched = self.subagents.contains_key(*native) && is_launched(&i.body);
                         // Non-subagent background tools (e.g. Antigravity's
                         // backgrounded `run_command` / `schedule`) stay open
                         // after the turn until the agent reports them done.
@@ -5909,8 +5973,26 @@ impl ThreadActor {
         self.core.sites_turn_ended(&self.thread.id);
         // What can't be read now doesn't keep the turn from ending.
         let unread = |err: &ErrorBody| tracing::warn!(err = %err.message, "end a turn");
+        let kept = match status {
+            TurnStatus::Completed => self.asked_by_subagents(),
+            _ => Ok(HashSet::new()),
+        };
+        let kept = kept.inspect_err(unread).unwrap_or_default();
+        if status == TurnStatus::Completed
+            && let Some(session) = &self.session
+        {
+            // The agent may still wait for what nobody answers any more.
+            let goes = self.requests.iter().filter(|(id, _)| !kept.contains(id));
+            for (_, native) in goes {
+                let _ = session.commands.send(SessionCommand::Respond {
+                    native_request_id: native.clone(),
+                    decision: DecisionKind::Deny,
+                    reply: None,
+                });
+            }
+        }
         events.extend(
-            self.expire_requests()
+            self.expire_but(&kept)
                 .inspect_err(unread)
                 .unwrap_or_default(),
         );
@@ -6067,6 +6149,7 @@ impl ThreadActor {
         }
         // Else it would be called failed until it is known who goes on.
         self.thread.status = match self.may_change(status) {
+            _ if !self.requests.is_empty() => ThreadStatus::WaitingApproval,
             true => ThreadStatus::Idle,
             false => self.at_rest(),
         };
@@ -6382,6 +6465,42 @@ impl ThreadActor {
     /// Nobody waits for an answer any more: every open request expires, and
     /// an answer that still comes for one reaches nothing.
     fn expire_requests(&mut self) -> CoreResult<Vec<Event>> {
+        self.expire_but(&HashSet::new())
+    }
+
+    /// What subagents that work on in the background asked: their steps, and
+    /// questions the agent doesn't say whose they are. (It takes back what
+    /// nobody waits for any more itself.)
+    fn asked_by_subagents(&self) -> CoreResult<HashSet<RequestId>> {
+        let is_step = |id: &ItemId| {
+            let live = self.core.live();
+            live.get(id).is_some_and(|step| step.parent_id.is_some())
+        };
+        let works = |id: &ItemId| {
+            let live = self.core.live();
+            live.get(id).is_some_and(|item| is_launched(&item.body))
+        };
+        if self.requests.is_empty() || !self.subagents.values().any(works) {
+            return Ok(HashSet::new());
+        }
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        let its = requests.into_iter().filter(|request| {
+            let native = self.requests.get(&request.id);
+            let is_agents = native.is_some_and(|native| {
+                !self.agent_asked.contains_key(native) && !self.secret_asked.contains_key(native)
+            });
+            is_agents
+                && match &request.item_id {
+                    Some(step) => is_step(step),
+                    None => {
+                        request.kind == RequestKind::Question && !projects::is_ask_person(request)
+                    }
+                }
+        });
+        Ok(its.map(|request| request.id).collect())
+    }
+
+    fn expire_but(&mut self, kept: &HashSet<RequestId>) -> CoreResult<Vec<Event>> {
         // Whoever waits on the agent's own asks hears no.
         self.agent_asked.clear();
         self.secret_asked.clear();
@@ -6389,7 +6508,10 @@ impl ThreadActor {
             return Ok(Vec::new());
         }
         let requests = self.core.with_store(|s| s.requests(&self.thread.id));
-        let open = std::mem::take(&mut self.requests);
+        let open: HashMap<_, _> = self
+            .requests
+            .extract_if(|id, _| !kept.contains(id))
+            .collect();
         Ok(requests?
             .into_iter()
             .filter(|r| r.status == RequestStatus::Open && open.contains_key(&r.id))

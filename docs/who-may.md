@@ -285,6 +285,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `resume_at_reset` | no | yes | |
 | `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
 | `interrupt` | no | yes | Stops the running turn; or, where the agent has to start again and only waits for its background work, that work |
+| `stop_work` | no | yes | The same, or what the agent left at work in the background |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question. Elsewhere: no yes to setting up a browser |
 | `list_threads` | no | no | agentloft's own, as above |

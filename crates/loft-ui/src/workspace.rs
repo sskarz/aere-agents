@@ -181,7 +181,7 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::separator(),
             MenuItem::action("Toggle Light/Dark", ToggleTheme),
         ]),
-        Menu::new("Agent").items([MenuItem::action("Stop Turn", Interrupt)]),
+        Menu::new("Agent").items([MenuItem::action("Stop", Interrupt)]),
     ]
 }
 
@@ -4507,7 +4507,7 @@ impl WorkspaceView {
 
     pub(crate) fn interrupt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.store.read(cx).active_thread().cloned();
-        if let Some(id) = id.filter(|id| self.is_busy(id, cx)) {
+        if let Some(id) = id.filter(|id| self.can_stop(id, cx)) {
             self.stop(&id, window, cx);
         }
     }
@@ -5504,7 +5504,7 @@ impl WorkspaceView {
         };
 
         let asks_in_words = question_in(model).is_some();
-        let can_stop = self.is_busy(&thread_id, cx);
+        let can_stop = self.can_stop(&thread_id, cx);
         // Under the message box of a chat that hasn't begun: where it works.
         // (A coordinator is always in its project's.)
         let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();

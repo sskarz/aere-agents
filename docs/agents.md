@@ -70,10 +70,16 @@ OpenCode (2.6.7 and later) runs its subagents in the background, each in a sessi
 
 - Aere tells OpenCode, and no other agent, that it takes `opencode/child-session-updates` (in `initialize`, `clientCapabilities._meta`). It is the only way to hear when a helper ends, and what it does once the main answer is over. Without it, all that is marked stops with the answer.
 - It says nothing of a helper from before it was last started, also when that gets more to do. Such a step isn't waited for.
-- Stop ends the main answer only. The helpers work on, and the agent answers once more when they are done, outside any turn and with no word of when that is over.
+- What a helper asks for stays on the card when the main answer ends, and the thread goes on waiting for the person. A card goes when its helper ends, or with a Stop. The same goes for Claude Code's subagents.
+- When a helper ends, OpenCode wakes the agent, which writes once more with no prompt open and no word of when it is done. Aere makes a turn of that, over once the agent has been quiet: 5 seconds after its words, 60 after a step or a thought (`translate/by_itself.rs`).
+- Stop ends the helpers too, also when nothing but them is at work, and one alone can be stopped at its step. `session/cancel` doesn't reach a helper, `session/close` with its id does. But whoever waited for a helper is woken when it ends, so those that others work for come after them and the agent itself last: with `session/cancel` while it answers, else with `session/close` and `session/resume`.
+- `Request::Interrupt` stops an answer only, so that one which comes too late ends nothing else. `Request::StopWork` also stops what works on without one: the Stop button sends it then, but not in the first second after an answer ended.
+- A helper has 3 seconds to end, all of them together 12. One that hasn't is said to work on, never to have stopped. If no answer runs, or the conversation doesn't open again, OpenCode's process is ended instead, and the next message begins another one with the same conversation. So it goes at once with an agent that can't stop its background work itself (`Capabilities::stops_background`).
+- While something is being stopped, what it still asks is answered with "cancelled" without the person, and a helper that begins is stopped as well.
+- An earlier chat that is opened again comes without its helpers' words: `session/load` leaves them out.
 - The name of a helper is what a model called it, and is never shown as what the helper asks to do.
 
-Recorded with 2.6.7 and 2.7.0 (npm `@opencode/cli-*`) and a stand-in model: `fixtures/opencode-2.*-helper*.jsonl`.
+Recorded with 2.6.7 and 2.7.0 (npm `@opencode/cli-*`) and a stand-in model: `fixtures/opencode-2.*-helper*.jsonl`, `opencode-2.7.0-goes-on-by-itself.jsonl`.
 
 ## When an agent is ended
 

@@ -451,6 +451,9 @@ pub struct Capabilities {
     /// The client may choose the native session id up front (Claude).
     pub client_session_id: bool,
     pub steer: bool,
+    /// [`SessionCommand::Interrupt`] also ends what it left at work in the
+    /// background; with another that takes the end of its process.
+    pub stops_background: bool,
     pub live_model_switch: bool,
     pub live_mode_switch: bool,
     /// Effort changes reach a running session; otherwise the core restarts

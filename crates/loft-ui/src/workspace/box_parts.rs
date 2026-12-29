@@ -307,8 +307,8 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_busy = self.is_busy(thread_id, cx);
-        let send = (!is_busy || self.holds_a_message(thread_id, cx)).then(|| {
+        let (is_busy, can_stop) = (self.is_busy(thread_id, cx), self.can_stop(thread_id, cx));
+        let send = (!can_stop || self.holds_a_message(thread_id, cx)).then(|| {
             let (id, composer) = (thread_id.clone(), composer.clone());
             let says = if asks_in_words {
                 "Answer (return)"
@@ -331,7 +331,7 @@ impl WorkspaceView {
             .aria_label(says)
             .tooltip(move |window, cx| Tooltip::new(says).build(window, cx))
         });
-        let stop = is_busy.then(|| {
+        let stop = can_stop.then(|| {
             let id = thread_id.clone();
             let square = div().size(px(9.)).rounded(px(2.)).bg(p.foreground);
             round_button(
@@ -345,7 +345,11 @@ impl WorkspaceView {
             .border_color(p.red)
             .debug_selector(|| "stop".into())
             .aria_label("Stop")
-            .tooltip(|window, cx| Tooltip::new("Stop (esc)").build(window, cx))
+            .tooltip(move |window, cx| {
+                // Escape is for an answer.
+                let says = if is_busy { "Stop (esc)" } else { "Stop" };
+                Tooltip::new(says).build(window, cx)
+            })
         });
         h_flex()
             .flex_none()
