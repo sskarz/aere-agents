@@ -794,3 +794,30 @@ async fn what_is_typed_while_a_chat_moves_is_kept() {
         assert_eq!(now.draft, Some(text));
     }
 }
+
+/// Another window sends while this one asks for a copy: the message was let through for the folder before.
+#[tokio::test]
+async fn a_message_on_its_way_never_begins_beside_the_copy_that_was_asked_for() {
+    let home = Home::new();
+    let folder = home.repo("one");
+    let chat = home.chat(Some(&folder), false).await;
+    let copy = Request::SetChatFolder {
+        thread_id: chat.id.clone(),
+        folder: Some(folder),
+        own_copy: true,
+    };
+    home.core.handle(copy).await.unwrap();
+    let sent = (home.core).thread_call(&chat.id, |reply| crate::ThreadCmd::SendMessage {
+        message: crate::thread::Outgoing {
+            text: "hello".into(),
+            ..Default::default()
+        },
+        by_person: true,
+        reply,
+    });
+    let err = sent.await.unwrap_err();
+    assert!(err.message.contains("Send it once more"), "{err:?}");
+    assert!(thread_snapshot(&home.core, &chat.id).1.is_empty());
+    let there = home.say(&chat.id, "hello").await;
+    assert!(matches!(there.workspace, ThreadWorkspace::Worktree { .. }));
+}

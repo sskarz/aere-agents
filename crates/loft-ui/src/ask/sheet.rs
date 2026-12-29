@@ -556,8 +556,10 @@ impl AskForm {
     fn mark(&mut self, option: Option<usize>, cx: &mut Context<Self>) {
         self.marked = option;
         if let Some(option) = option {
-            // (The question's own words are the first there.)
-            self.rows.scroll_to_item(option + 1);
+            // (The question's own words are the first there, or the second.)
+            let goes = (self.among.as_ref()).map_or(Goes::Open, |among| among.goes);
+            let before = 1 + usize::from(matches!(goes, Goes::ToAgent | Goes::ToTool));
+            self.rows.scroll_to_item(option + before);
         }
         cx.notify();
     }

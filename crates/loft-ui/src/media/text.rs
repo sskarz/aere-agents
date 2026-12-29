@@ -225,12 +225,13 @@ pub(crate) fn is_too_much(text: &str) -> bool {
         block.into_iter().zip(MOST).map(part).sum()
     };
     for (line, is_code) in lines(text) {
-        let words = line.trim_start();
+        // (No other sign makes a line empty for the parser, so none begins the count anew.)
+        let words = line.trim_start_matches([' ', '\t']);
         if !is_code || fence_of(words).is_some() {
             // (Some end a line with it.)
             all[0] += 1 + line.bytes().filter(|c| *c == b'\r').count();
         }
-        if is_code || words.is_empty() {
+        if is_code || words.trim_end_matches(['\r', '\n']).is_empty() {
             work += works(std::mem::take(&mut block));
             continue;
         }

@@ -4254,7 +4254,11 @@ impl AppStore {
             answers: None,
         };
         self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => store.send_queue_now(thread_id, None, cx),
+            Ok(_) => {
+                let sent = thread_id.clone();
+                cx.emit(StoreEvent::Sent { thread_id: sent });
+                store.send_queue_now(thread_id, None, cx);
+            }
             Err(err) => {
                 store.fail(err.message, cx);
                 store.give_back(thread_id, message, cx);

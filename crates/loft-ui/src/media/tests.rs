@@ -343,8 +343,15 @@ fn code_takes_no_answer_its_pictures() {
         format!("```\n```\u{a0}\n```\n{slow}"),
         format!("\u{feff}```\n```\n{slow}"),
         format!("a\n<x>\n```\n\n~~~\n```\n{slow}"),
+        // A line that only looks empty.
+        format!("{}\n\u{a0}\n", "[".repeat(29)).repeat(1_500),
+        format!("{}\n\u{c}\n", "[".repeat(29)).repeat(1_500),
     ] {
-        assert!(is_too_much(&not), "{:?}", &not[..20]);
+        assert!(
+            is_too_much(&not),
+            "{:?}",
+            not.chars().take(20).collect::<String>()
+        );
     }
     assert!(!is_too_much(&format!("```\n{slow}")));
 }

@@ -3673,6 +3673,34 @@ async fn enqueue(core: &Arc<Core>, id: &ThreadId, text: &str) {
     .unwrap();
 }
 
+/// Only what is sent from the box takes the draft with it.
+#[tokio::test]
+async fn what_is_typed_stays_the_draft_when_a_queued_message_goes() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let types = async |text: &str| {
+        let types = Request::SetDraft {
+            thread_id: thread.id.clone(),
+            text: text.into(),
+        };
+        f.core.handle(types).await.unwrap();
+    };
+    let draft = || thread_snapshot(&f.core, &thread.id).0.draft;
+    types("slow one").await;
+    enqueue(&f.core, &thread.id, "slow one two three four five six").await;
+    assert_eq!(draft(), None);
+    enqueue(&f.core, &thread.id, "second").await;
+    types("typed since").await;
+    wait_for(&f.core, &thread.id, |_, turns| {
+        turns.len() == 2
+            && turns
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Completed)
+    })
+    .await;
+    assert_eq!(draft().as_deref(), Some("typed since"));
+}
+
 #[tokio::test]
 async fn queued_messages_go_one_per_completed_turn_in_their_order() {
     let f = fixture();
