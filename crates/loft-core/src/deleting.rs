@@ -36,8 +36,8 @@ const TO_FINISH: Duration = Duration::from_secs(10);
 /// How often an agent that doesn't start is asked to delete its own copies,
 /// once for each start of the daemon.
 const START_TRIES: u32 = 3;
-/// So many of them are waited for at most.
-const MAX_OWED: usize = 300;
+/// So many of them are waited for at most: more than anybody deletes at once, and still a small file.
+const MAX_OWED: usize = 10_000;
 /// Worktrees looked into side by side.
 const LOOKS_AT_ONCE: usize = 4;
 const UNCOMMITTED: &str = "has changes that aren't committed";
