@@ -9,7 +9,7 @@ const HELD: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// What ⌘W closes.
 #[derive(Debug, PartialEq)]
-enum Innermost {
+pub(super) enum Innermost {
     /// Settings-like pages in the conversation's place.
     Page,
     Artifact,
@@ -24,7 +24,7 @@ enum Innermost {
 }
 
 impl WorkspaceView {
-    fn innermost(&self, cx: &App) -> Innermost {
+    pub(super) fn innermost(&self, cx: &App) -> Innermost {
         let store = self.store.read(cx);
         if store.automations_open || store.inbox_open || store.board_open {
             return Innermost::Page;

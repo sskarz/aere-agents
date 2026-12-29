@@ -383,7 +383,12 @@ impl WorkspaceView {
     // -- pasted text ------------------------------------------------------------
 
     /// A long pasted text waits as a chip.
-    pub(super) fn fold(&mut self, thread_id: &ThreadId, text: String, cx: &mut Context<Self>) {
+    pub(super) fn fold_pasted(
+        &mut self,
+        thread_id: &ThreadId,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         self.pasted
             .entry(thread_id.clone())
             .or_default()
@@ -501,17 +506,13 @@ impl WorkspaceView {
             return;
         }
         let is_mac = crate::host::is_mac();
-        // There it is also what says yes to a card.
-        let approves = !is_mac
-            && !self.holds_a_message(thread_id, cx)
-            && (self.selected_model(cx)).is_some_and(|m| m.open_requests().next().is_some());
-        if !approves && self.queue_key(thread_id, Key::ControlReturn, window, cx) {
+        if self.queue_key(thread_id, Key::ControlReturn, window, cx) {
             return;
         }
         if is_mac {
             cx.propagate();
         } else {
-            self.steer_or_approve(thread_id, composer, window, cx);
+            self.steer(thread_id, composer, window, cx);
         }
     }
 

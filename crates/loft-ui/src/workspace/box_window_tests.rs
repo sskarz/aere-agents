@@ -107,7 +107,7 @@ impl Shown<'_> {
         self.draws();
     }
 
-    fn keys(&mut self, keys: &str) {
+    fn press_keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.draws();
     }
@@ -139,7 +139,7 @@ impl Shown<'_> {
     }
 
     /// The person picks these files, which are there, in the system's window.
-    fn picks(&mut self, names: &[&str]) {
+    fn picks_files(&mut self, names: &[&str]) {
         let folder = self._home.path().to_owned();
         let paths: Vec<_> = names.iter().map(|name| folder.join(name)).collect();
         for path in &paths {
@@ -221,13 +221,13 @@ fn return_goes_the_agents_own_way(cx: &mut TestAppContext) {
     for (agent, goes) in ways {
         app.is_with(agent);
         app.puts_in("go on");
-        app.keys("enter");
+        app.press_keys("enter");
         assert_eq!(app.asked(), [goes], "{agent}");
         assert_eq!(app.holds(), "", "{agent}");
     }
     app.ends(CHAT);
     app.puts_in("and now");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [sent("and now")]);
 }
 
@@ -246,22 +246,22 @@ fn the_other_way_has_each_agents_own_key(cx: &mut TestAppContext) {
         // (⇥ in an empty box goes to the next button.)
         app.goes_into_the_box();
         app.puts_in("later");
-        app.keys(keys);
+        app.press_keys(keys);
         assert_eq!(app.asked(), [goes], "{agent}");
         assert_eq!(app.holds(), "", "{agent}");
         // With nothing in the box there is nothing to send.
-        app.keys(keys);
+        app.press_keys(keys);
         assert_eq!(app.asked(), [], "{agent}");
     }
     // Claude Code's: behind what waits, and all of it now.
     app.is_with("claude");
     app.puts_in("now");
-    app.keys("ctrl-enter");
+    app.press_keys("ctrl-enter");
     assert_eq!(app.asked(), [queued("now"), SentNow(None)]);
-    app.keys("ctrl-enter");
+    app.press_keys("ctrl-enter");
     assert_eq!(app.asked(), []);
     app.has_waiting(waiting(&["one"]));
-    app.keys("ctrl-enter");
+    app.press_keys("ctrl-enter");
     assert_eq!(app.asked(), [SentNow(None)]);
 }
 
@@ -270,15 +270,15 @@ fn the_return_after_the_leader_queues_for_two_seconds(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("opencode", vec![]);
     app.puts_in("one");
-    app.keys("ctrl-x");
+    app.press_keys("ctrl-x");
     app.waits(2_000);
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [steered("one")]);
     // Something typed in between: it is forgotten.
     app.puts_in("tw");
-    app.keys("ctrl-x");
+    app.press_keys("ctrl-x");
     app.puts_in("o");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [steered("two")]);
 }
 
@@ -287,19 +287,19 @@ fn what_waits_is_taken_back_with_the_agents_own_key(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", waiting(&["one", "two"]));
     app.puts_in("three");
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), [TookOut(1), TookOut(2)]);
     assert_eq!(app.holds(), "one\ntwo\nthree");
     app.has_waiting(vec![]);
     // Now ↑ only goes up.
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), []);
 
     for (agent, key) in [("codex", "alt-up"), ("opencode", "ctrl-u")] {
-        app.keys("secondary-a backspace");
+        app.press_keys("secondary-a backspace");
         app.is_with(agent);
         app.has_waiting(waiting(&["one", "two"]));
-        app.keys(key);
+        app.press_keys(key);
         assert_eq!(app.asked(), [TookOut(2)], "{agent}");
         assert_eq!(app.holds(), "two", "{agent}");
     }
@@ -310,11 +310,11 @@ fn up_takes_back_only_from_the_first_line(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", waiting(&["one"]));
     app.puts_in("first");
-    app.keys("shift-enter");
+    app.press_keys("shift-enter");
     app.puts_in("second");
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), []);
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), [TookOut(1)]);
 }
 
@@ -324,7 +324,7 @@ fn a_message_that_just_went_does_not_come_back(cx: &mut TestAppContext) {
     app.works("claude", waiting(&["one"]));
     let gone = ErrorBody::new(loft_protocol::ErrorCode::NotFound, "gone");
     app.stands_in(Err(gone));
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), [TookOut(1)]);
     assert_eq!(app.holds(), "");
 }
@@ -333,17 +333,17 @@ fn a_message_that_just_went_does_not_come_back(cx: &mut TestAppContext) {
 fn escape_stops_and_only_codex_gives_the_queue_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", waiting(&["one"]));
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [Stopped]);
     assert_eq!(app.holds(), "");
     app.is_with("codex");
     app.puts_in("two");
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [Stopped, TookOut(1)]);
     assert_eq!(app.holds(), "one\ntwo");
     app.has_waiting(vec![]);
     app.ends(CHAT);
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [], "nothing runs");
 }
 
@@ -351,15 +351,15 @@ fn escape_stops_and_only_codex_gives_the_queue_back(cx: &mut TestAppContext) {
 fn copilot_stops_on_the_second_escape(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("copilot", vec![]);
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), []);
     assert_eq!(app.note().as_deref(), Some("esc again to stop"));
     app.waits(600);
     assert_eq!(app.note(), None);
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [], "too late");
     app.waits(100);
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [Stopped]);
     assert_eq!(app.note(), None);
 }
@@ -370,12 +370,12 @@ fn escape_closes_the_list_first_and_works_in_the_conversation_too(cx: &mut TestA
     app.works("claude", vec![]);
     app.puts_in("/");
     assert!(!app.listed().is_empty());
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!((app.listed().len(), app.asked()), (0, vec![]));
-    app.keys("backspace");
+    app.press_keys("backspace");
     // The conversation has the keys.
     app.cx.update(|window, cx| window.blur(cx));
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [Stopped]);
 }
 
@@ -430,7 +430,7 @@ fn what_an_agent_wrote_does_not_wait_over_the_box(cx: &mut TestAppContext) {
     for theirs in [by_most, by_name] {
         app.works("claude", vec![theirs]);
         assert!(!app.shows("queued-0"));
-        app.keys("up");
+        app.press_keys("up");
         assert_eq!(app.asked(), []);
     }
 }
@@ -441,12 +441,12 @@ fn twenty_wait_at_most(cx: &mut TestAppContext) {
     let many = |count: usize| waiting(&vec!["again"; count]);
     app.works("antigravity", many(20));
     app.puts_in("one more");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), []);
     // (Return, which nobody took, is also typed here. In the app it isn't.)
     assert_eq!(app.holds().trim_end(), "one more");
     app.has_waiting(many(19));
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [queued("one more")]);
 }
 
@@ -461,7 +461,7 @@ fn after_a_failed_turn_a_message_goes_behind_what_waits(cx: &mut TestAppContext)
     });
     app.has_waiting(waiting(&["one"]));
     app.puts_in("two");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [queued("two"), SentNow(None)]);
 }
 
@@ -510,11 +510,11 @@ fn a_list_goes_on_by_itself(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");
     app.puts_in("1. milk");
-    app.keys("shift-enter");
+    app.press_keys("shift-enter");
     app.puts_in("bread");
-    app.keys("alt-enter");
+    app.press_keys("alt-enter");
     assert_eq!(app.holds(), "1. milk\n2. bread\n3. ");
-    app.keys("shift-enter");
+    app.press_keys("shift-enter");
     assert_eq!(app.holds(), "1. milk\n2. bread\n");
     assert_eq!(app.asked(), []);
 }
@@ -531,17 +531,17 @@ fn the_list_has_the_agents_commands_and_then_aeres(cx: &mut TestAppContext) {
     app.puts_in("re");
     assert_eq!(app.listed(), ["review", "resume", "rename"]);
     // None is marked yet: ⇥ fills the first.
-    app.keys("tab");
+    app.press_keys("tab");
     assert_eq!(app.holds(), "/review ");
     assert_eq!(app.asked(), []);
-    app.keys("secondary-a backspace");
+    app.press_keys("secondary-a backspace");
     app.puts_in("/re");
-    app.keys("down down enter");
+    app.press_keys("down down enter");
     assert_eq!(app.holds(), "/resume ");
     // Return with none marked sends what is there.
-    app.keys("secondary-a backspace");
+    app.press_keys("secondary-a backspace");
     app.puts_in("/compact");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [sent("/compact")]);
     assert_eq!(app.listed().len(), 0);
 }
@@ -560,7 +560,7 @@ fn the_terminals_own_commands_are_aeres_and_never_reach_the_agent(cx: &mut TestA
     });
     let mut runs = |typed: &str| {
         app.puts_in(typed);
-        app.keys("escape enter");
+        app.press_keys("escape enter");
         (app.asked(), app.note().unwrap_or_default())
     };
     let (asked, note) = runs("/model sonnet");
@@ -581,7 +581,7 @@ fn the_terminals_own_commands_are_aeres_and_never_reach_the_agent(cx: &mut TestA
     );
     let mut runs = |typed: &str| {
         app.puts_in(typed);
-        app.keys("escape enter");
+        app.press_keys("escape enter");
         (app.asked(), app.note().unwrap_or_default())
     };
     let (asked, note) = runs("/status");
@@ -592,9 +592,9 @@ fn the_terminals_own_commands_are_aeres_and_never_reach_the_agent(cx: &mut TestA
     assert_eq!(note, "Type the new name after /rename.");
     assert_eq!(app.holds(), "/rename ");
     // The note goes with the next message.
-    app.keys("secondary-a backspace");
+    app.press_keys("secondary-a backspace");
     app.puts_in("hello");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!((app.asked(), app.note()), (vec![sent("hello")], None));
 }
 
@@ -604,7 +604,7 @@ fn a_command_waits_for_its_own_turn(cx: &mut TestAppContext) {
     app.works("claude", vec![]);
     app.changes(|thread| thread.slash_commands = vec!["compact".into()]);
     app.puts_in("/compact ");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [queued("/compact")]);
 }
 
@@ -616,7 +616,7 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
     let copied = gpui::ClipboardItem::new_string(long.clone());
     app.cx.write_to_clipboard(copied);
     app.puts_in("Look:");
-    app.keys("secondary-v");
+    app.press_keys("secondary-v");
     assert_eq!(app.holds(), "Look:");
     assert!(app.shows("paste-0"));
     // Undo takes it back, redo brings it again.
@@ -624,17 +624,17 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
         true => "cmd-shift-z",
         false => "ctrl-y",
     };
-    app.keys("secondary-z");
+    app.press_keys("secondary-z");
     assert!(!app.shows("paste-0"));
     assert_eq!(app.holds(), "Look:");
-    app.keys(redo);
+    app.press_keys(redo);
     assert!(app.shows("paste-0"));
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [sent(&format!("Look:\n\n{long}"))]);
     assert!(!app.shows("paste-0"));
     app.cx
         .write_to_clipboard(gpui::ClipboardItem::new_string("short".into()));
-    app.keys("secondary-v");
+    app.press_keys("secondary-v");
     assert_eq!(app.holds(), "short");
 }
 
@@ -656,7 +656,7 @@ fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
     app.clicks("add-files");
     app.waits(500);
     assert!(!app.shows("add-files"), "it closes");
-    app.picks(&["notes.txt"]);
+    app.picks_files(&["notes.txt"]);
     assert_eq!(app.has_files(), ["notes.txt"]);
     let told = app.tells();
     // Photos takes only pictures.
@@ -664,7 +664,7 @@ fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
     app.waits(500);
     app.clicks("add-photos");
     app.waits(500);
-    app.picks(&["other.txt"]);
+    app.picks_files(&["other.txt"]);
     assert_eq!(app.has_files(), ["notes.txt"]);
     assert_eq!(*told.borrow(), [crate::attachments::ONLY_PHOTOS]);
 }
@@ -692,7 +692,7 @@ fn the_shortcut_to_send_now_steers(cx: &mut TestAppContext) {
     for (agent, goes) in ways {
         app.is_with(agent);
         app.puts_in("now");
-        app.keys("secondary-enter");
+        app.press_keys("secondary-enter");
         assert_eq!(app.asked(), [goes], "{agent}");
     }
 }
@@ -706,7 +706,7 @@ fn the_shortcut_says_yes_to_a_card_when_the_box_is_empty(cx: &mut TestAppContext
     app.waits(5_000);
     app.answered(CHAT);
     app.goes_into_the_box();
-    app.keys("secondary-enter");
+    app.press_keys("secondary-enter");
     assert_eq!(app.answered(CHAT), 1);
     assert_eq!(app.asked(), []);
 }
@@ -717,9 +717,9 @@ fn up_goes_up_in_a_long_line_first(cx: &mut TestAppContext) {
     app.works("claude", waiting(&["one"]));
     let long = "many words ".repeat(30);
     app.puts_in(&long);
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), [], "the line goes on over several rows");
-    app.keys("up up up up up");
+    app.press_keys("up up up up up");
     assert_eq!(app.asked()[0], TookOut(1));
 }
 
@@ -728,7 +728,7 @@ fn up_goes_up_in_a_long_line_first(cx: &mut TestAppContext) {
 fn what_codex_had_not_read_comes_back_when_it_has_stopped(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("codex", vec![]);
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [Stopped]);
     app.has_waiting(waiting(&["not read"]));
     assert_eq!(app.asked(), [], "it still stops");
@@ -740,7 +740,7 @@ fn what_codex_had_not_read_comes_back_when_it_has_stopped(cx: &mut TestAppContex
     assert_eq!(app.asked(), []);
 
     // Not when it was stopped elsewhere, nor when one more was written meanwhile, which goes next.
-    app.keys("secondary-a backspace");
+    app.press_keys("secondary-a backspace");
     app.works("codex", vec![]);
     app.has_waiting(waiting(&["not read"]));
     app.ends(CHAT);
@@ -758,9 +758,9 @@ fn what_has_no_room_goes_on_waiting(cx: &mut TestAppContext) {
     app.waits(500);
     app.clicks("add-files");
     app.waits(500);
-    app.picks(&["mine.txt"]);
+    app.picks_files(&["mine.txt"]);
     app.goes_into_the_box();
-    app.keys("up");
+    app.press_keys("up");
     assert_eq!(app.asked(), []);
     assert_eq!(app.has_files(), ["mine.txt"]);
 }
@@ -771,9 +771,9 @@ fn codex_own_commands_take_only_words(cx: &mut TestAppContext) {
     app.rests("codex");
     let long = ["a line"; 11].join("\n");
     (app.cx).write_to_clipboard(gpui::ClipboardItem::new_string(long));
-    app.keys("secondary-v");
+    app.press_keys("secondary-v");
     app.puts_in("/review");
-    app.keys("escape enter");
+    app.press_keys("escape enter");
     assert_eq!(app.asked(), []);
     let said = "Codex's /review takes only typed words. The files and selection stay here for your next message.";
     assert_eq!(app.note().as_deref(), Some(said));
@@ -786,7 +786,7 @@ fn a_new_chat_begins_with_the_words_after_the_command(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");
     app.puts_in("/new fix the login");
-    app.keys("escape enter");
+    app.press_keys("escape enter");
     assert_eq!(app.asked(), [New]);
     assert_eq!(app.holds(), "");
     // There is none: the words are back.
@@ -795,7 +795,7 @@ fn a_new_chat_begins_with_the_words_after_the_command(cx: &mut TestAppContext) {
         "no",
     )));
     app.puts_in("/new fix the login");
-    app.keys("escape enter");
+    app.press_keys("escape enter");
     assert_eq!(app.asked(), [New]);
     assert_eq!(app.holds(), "fix the login");
 }
@@ -809,7 +809,7 @@ fn a_message_that_could_not_be_queued_is_back_in_the_box(cx: &mut TestAppContext
         "no",
     )));
     app.puts_in("now");
-    app.keys("ctrl-enter");
+    app.press_keys("ctrl-enter");
     assert_eq!(app.asked(), [queued("now")], "and nothing is stopped");
     assert_eq!(app.holds(), "now");
 }
@@ -822,7 +822,7 @@ fn the_draft_that_is_kept_goes_with_the_message(cx: &mut TestAppContext) {
     app.waits(500);
     assert_eq!(app.kept_drafts(), ["go on"]);
     app.changes(|thread| thread.draft = Some("go on".into()));
-    app.keys("enter");
+    app.press_keys("enter");
     app.waits(500);
     assert_eq!(app.kept_drafts(), [""]);
 }
@@ -832,7 +832,7 @@ fn the_draft_that_is_kept_goes_with_the_message(cx: &mut TestAppContext) {
 fn copilots_second_escape_is_in_the_same_chat(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("copilot", vec![]);
-    app.keys("escape");
+    app.press_keys("escape");
     app.gets("another", 3);
     app.opens("another");
     app.view.update_in(app.cx, |view, window, cx| {
@@ -844,7 +844,7 @@ fn copilots_second_escape_is_in_the_same_chat(cx: &mut TestAppContext) {
     app.waits(600);
     app.asks(CHAT, "may it");
     app.goes_into_the_box();
-    app.keys("escape");
+    app.press_keys("escape");
     assert_eq!(app.asked(), [Stopped]);
 }
 
@@ -858,10 +858,10 @@ fn antigravitys_own_setting_says_what_return_does(cx: &mut TestAppContext) {
     app.works("antigravity", vec![]);
     app.draws();
     app.puts_in("at once");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [steered("at once")]);
     app.puts_in("later");
-    app.keys("alt-m");
+    app.press_keys("alt-m");
     assert_eq!(app.asked(), [queued("later")]);
 }
 
@@ -883,12 +883,12 @@ fn a_saved_prompt_is_written_out(cx: &mut TestAppContext) {
     let listed = app.listed();
     // What came with the project's files stands under its own heading, and takes no command's place.
     assert_eq!(listed[listed.len() - 2..], ["tidy", "ship"]);
-    app.keys("escape");
+    app.press_keys("escape");
     app.puts_in("tidy");
-    app.keys("escape enter");
+    app.press_keys("escape enter");
     assert_eq!(app.asked(), []);
     assert_eq!(app.holds(), "Tidy up the code.");
-    app.keys("enter");
+    app.press_keys("enter");
     assert_eq!(app.asked(), [sent("Tidy up the code.")]);
 }
 
@@ -915,9 +915,9 @@ fn words_in_the_box_never_allow_everything(cx: &mut TestAppContext) {
     });
     let mut runs = |typed: &str| {
         app.puts_in(typed);
-        app.keys("escape enter");
+        app.press_keys("escape enter");
         let asked = app.asked();
-        app.keys("escape");
+        app.press_keys("escape");
         app.goes_into_the_box();
         asked
     };
@@ -947,7 +947,7 @@ fn an_agent_suggests_no_command(cx: &mut TestAppContext) {
             thread.suggestion = Some(suggested.into());
         });
         app.goes_into_the_box();
-        app.keys("tab");
+        app.press_keys("tab");
         assert_eq!(app.holds(), taken);
     }
 }

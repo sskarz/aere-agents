@@ -3837,7 +3837,7 @@ impl WorkspaceView {
         let folds = aere_box::paste::folds(&text, &current.unwrap_or_default());
         if folds {
             // A chip, not a wall of text.
-            self.fold(id, text, cx);
+            self.fold_pasted(id, text, cx);
         }
         folds
     }

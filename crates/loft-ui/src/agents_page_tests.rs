@@ -68,7 +68,7 @@ fn page(cx: &mut TestAppContext) -> (Shown<'_>, Said, Entity<SettingsView>) {
 
 impl Shown<'_> {
     /// Opens a menu and takes its entry number `at`.
-    fn picks(&mut self, menu: &'static str, at: usize) {
+    fn picks_at(&mut self, menu: &'static str, at: usize) {
         self.clicks(menu);
         for _ in 0..=at {
             self.cx.simulate_keystrokes("down");
@@ -329,22 +329,22 @@ fn the_menu_of_an_agent_does_the_rest(cx: &mut TestAppContext) {
         harness: agent("claude"),
         action,
     };
-    app.picks(menu, 4);
+    app.picks_at(menu, 4);
     app.waits(400);
     app.clicks("agent-asks-yes");
     let account = None;
     assert_eq!(asked_of(&said), [of(AgentAction::SignOut { account })]);
-    app.picks(menu, 5);
+    app.picks_at(menu, 5);
     app.waits(400);
     app.clicks("agent-asks-yes");
     assert_eq!(asked_of(&said), [of(AgentAction::Remove)]);
 
-    app.picks(menu, 3);
+    app.picks_at(menu, 3);
     assert!(app.sees("Claude Code: Off"));
-    app.picks(menu, 3);
+    app.picks_at(menu, 3);
     assert!(app.sees("Claude Code: ✓ Ready · your Claude plan"));
 
-    app.picks(menu, 1);
+    app.picks_at(menu, 1);
     assert!(app.sees("agent-back") && !app.sees("agents-check"));
     app.clicks("agent-back");
     assert!(app.sees("agents-check"));
@@ -355,7 +355,7 @@ fn the_menu_of_an_agent_does_the_rest(cx: &mut TestAppContext) {
 fn a_key_is_checked_then_kept_and_never_stays_in_the_window(cx: &mut TestAppContext) {
     let (mut app, said, _view) = page(cx);
     changed(&said);
-    app.picks("keys-add", 1);
+    app.picks_at("keys-add", 1);
     app.waits(400);
     said.borrow_mut().to_changes = vec![
         KeyAnswer::Not {
@@ -381,7 +381,7 @@ fn a_key_is_checked_then_kept_and_never_stays_in_the_window(cx: &mut TestAppCont
     assert!(app.sees("Anthropic sk-ant-…a1b2: ✓ Works"));
 
     // Changing it begins with an empty field.
-    app.picks("keys-menu-Anthropic", 0);
+    app.picks_at("keys-menu-Anthropic", 0);
     app.waits(400);
     app.clicks("keys-add-it");
     let key = SecretString::new("");
@@ -401,7 +401,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
     changed(&said);
     let works = vec![anthropic(KeyCheck::Works)];
     let closes = |app: &mut Shown<'_>, engine_has: Vec<ServiceKey>| {
-        app.picks("keys-add", 1);
+        app.picks_at("keys-add", 1);
         app.waits(400);
         app.cx.simulate_input("sk-ant-made-up");
         said.borrow_mut().to_changes = vec![has(works.clone())];
@@ -424,7 +424,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
     assert!(app.sees("keys-menu-Anthropic"));
 
     // And so does another page of Settings.
-    app.picks("keys-add", 1);
+    app.picks_at("keys-add", 1);
     app.waits(400);
     crate::items::built::is_on_its_way();
     app.clicks("keys-add-it");
@@ -442,7 +442,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
 fn openrouter_is_connected_in_the_browser(cx: &mut TestAppContext) {
     let (mut app, said, _view) = page(cx);
     changed(&said);
-    app.picks("keys-add", 0);
+    app.picks_at("keys-add", 0);
     app.waits(400);
     let kept = ServiceKey {
         service: KeyService::OpenRouter,
@@ -472,7 +472,7 @@ fn a_key_goes_only_after_a_yes(cx: &mut TestAppContext) {
     assert!(app.sees("Anthropic sk-ant-…a1b2: Key was refused"));
     assert!(app.sees("OpenCode: ✓ Ready"));
     changed(&said);
-    app.picks("keys-menu-Anthropic", 2);
+    app.picks_at("keys-menu-Anthropic", 2);
     app.waits(400);
     assert_eq!(changed(&said), []);
     said.borrow_mut().to_changes = vec![has(vec![])];
@@ -488,7 +488,7 @@ fn a_server_found_here_comes_with_its_address(cx: &mut TestAppContext) {
     said.borrow_mut().keys.found = vec![LocalServer::Ollama];
     app.clicks("agents-check");
     changed(&said);
-    app.picks("keys-add", 4);
+    app.picks_at("keys-add", 4);
     app.waits(400);
     app.clicks("keys-add-it");
     let change = |server, address: &str, key: Option<&str>| KeyChange::Address {
@@ -502,7 +502,7 @@ fn a_server_found_here_comes_with_its_address(cx: &mut TestAppContext) {
     // (The engine still looks at that one.)
     app.clicks("keys-cancel");
     assert_eq!(changed(&said), [KeyChange::Cancel]);
-    app.picks("keys-add", 5);
+    app.picks_at("keys-add", 5);
     app.waits(400);
     app.cx.simulate_input("https://models.example/v1");
     app.clicks("keys-add-it");
@@ -522,7 +522,7 @@ fn chats_start_the_same_way_with_every_agent(cx: &mut TestAppContext) {
     crate::host::write_setting(&paths, &key, value).unwrap();
     let _view = app.settings(Section::Agents);
     assert!(app.sees("New chats start in: Different for each agent"));
-    app.picks("agents-start-in", 1);
+    app.picks_at("agents-start-in", 1);
     assert!(app.sees("New chats start in: Accept edits"));
     let config = crate::host::load_config(&paths).unwrap();
     assert_eq!(config.threads.start_in, "accept-edits");
