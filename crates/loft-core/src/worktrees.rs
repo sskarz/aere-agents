@@ -173,8 +173,7 @@ impl Core {
             ThreadWorkspace::NewWorkbench { parts } => {
                 // (Boxed: whoever waits for this needn't have room for it.)
                 Box::pin(self.first_bench(&mut thread, parts, slug_or(text, "thread"))).await?;
-                let made = std::mem::replace(&mut thread, self.load_thread(id)?);
-                (thread.cwd, thread.workspace) = (made.cwd, made.workspace);
+                thread = self.as_it_is_now(thread);
                 thread.updated_at_ms = now_ms();
                 lock(&self.threads).remove(id);
                 return self.save_thread(&thread);
@@ -261,9 +260,8 @@ impl Core {
         if let ThreadWorkspace::Worktree { path, .. } = &workspace {
             thread.cwd = path.clone();
         }
-        // (It may have been renamed meanwhile, say.)
-        let made = std::mem::replace(&mut thread, self.load_thread(id)?);
-        (thread.cwd, thread.workspace) = (made.cwd, workspace);
+        thread.workspace = workspace;
+        thread = self.as_it_is_now(thread);
         thread.updated_at_ms = now_ms();
         // Before the worktree is the thread's: stopped in between, it is
         // made anew, and never used without its setup.
@@ -272,6 +270,20 @@ impl Core {
         // An actor spawned earlier (e.g. by a model switch) has the old cwd.
         lock(&self.threads).remove(id);
         self.save_thread(&thread)
+    }
+
+    /// `made` with what changed while its place was made (it may have been
+    /// renamed, or given a folder). One that is being deleted stays as it was,
+    /// so that its copy is known and goes too.
+    fn as_it_is_now(&self, made: Thread) -> Thread {
+        match self.load_thread(&made.id) {
+            Ok(now) => Thread {
+                cwd: made.cwd,
+                workspace: made.workspace,
+                ..now
+            },
+            Err(_) => made,
+        }
     }
 
     pub(crate) async fn merge_thread(

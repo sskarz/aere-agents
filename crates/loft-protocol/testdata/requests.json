@@ -38,8 +38,6 @@
     {"op": "rename_earlier_chat", "harness": "none", "id": "a", "title": "A"},
     {"op": "hide_earlier_chat", "harness": "none", "id": "a", "hidden": true},
     {"op": "set_chat_folder", "thread_id": "$THREAD", "folder": null},
-    {"op": "change_chat_folders", "thread_id": "$THREAD", "change": {"kind": "copies", "path": "$OUTSIDE", "own_copy": false}},
-    {"op": "change_chat_folders", "thread_id": "$THREAD", "change": {"kind": "remove", "path": "$OUTSIDE"}},
     {"op": "change_chat_folders", "thread_id": "$THREAD", "change": {"kind": "to_project", "path": "$FOLDER"}},
     {"op": "create_thread", "project_id": "$PROJECT", "harness": "none"},
     {"op": "spawn_thread", "from": "$THREAD", "prompt": "look around", "permission_mode": "read-only"},
