@@ -2492,7 +2492,15 @@ impl Core {
                 last = turns.last().map(|turn| turn.id.clone());
                 let last = turns.last();
                 let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
-                let is_persons = first.is_some_and(|m| m.from.is_none());
+                // They answered it, and stopped it after that.
+                let is_stopped = |m: &QueuedMessage| {
+                    let stopped = turns
+                        .last()
+                        .filter(|t| Rest::after(t) == Some(Rest::Stopped));
+                    m.from == Some(MessageFrom::Answer)
+                        && stopped.is_some_and(|t| t.ended_at_ms >= Some(m.queued_at_ms))
+                };
+                let is_persons = first.is_some_and(|m| m.from.is_none() || is_stopped(&m));
                 Ok(match last {
                     None => false,
                     Some(turn) if turn.status == TurnStatus::Completed => false,
