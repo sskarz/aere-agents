@@ -11,6 +11,9 @@ const GONE: [&str; 6] = [
     "embed",
 ];
 
+/// How often a drawing is gone through at most. (An honest one is clean after the first time.)
+const PASSES: usize = 8;
+
 /// `svg` without scripts, foreign objects, pages in it and event handlers, whatever their namespace prefix, and without `javascript:` addresses, also
 /// where letters are written as character entities. A space stays for each, so that what stood around it doesn't become one itself. One pass, so that no file can make it slow. (No text: nothing is left of it.)
 pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
@@ -85,22 +88,34 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
 }
 
 /// The same for a file that a browser opens by itself. No header says there that it is UTF-8, so it says nothing else of itself either; and
-/// no style sheet makes another page of it.
+/// no style sheet makes another page of it. What goes can leave a handler's name beside another one's value, so it is gone through until
+/// nothing goes any more. One made to go on and on is left empty.
 pub(crate) fn alone(svg: &[u8]) -> Vec<u8> {
     let text = as_text(svg);
-    let says = text
+    let mut text = &*text;
+    while let Some((_, after)) = text
         .strip_prefix("<?xml")
-        .filter(|rest| rest.starts_with([' ', '\t', '\n', '\r']));
-    let text = says
+        .filter(|rest| rest.starts_with([' ', '\t', '\n', '\r']))
         .and_then(|rest| rest.split_once("?>"))
-        .map_or(&*text, |(_, after)| after);
-    let left = String::from_utf8_lossy(&stripped(text.as_bytes())).into_owned();
-    left.replace("<?xml-stylesheet", "<?no-stylesheet").into()
+    {
+        text = after;
+    }
+    let mut left = text.as_bytes().to_vec();
+    for _ in 0..PASSES {
+        let less = stripped(&left);
+        if less == left {
+            let left = String::from_utf8_lossy(&left);
+            return left.replace("<?xml-stylesheet", "<?no-stylesheet").into();
+        }
+        left = less;
+    }
+    Vec::new()
 }
 
 /// The text of a file: UTF-16 where it begins with its mark, UTF-8, else Latin-1. Without the characters that no XML may have: a browser
 /// that takes the file for another encoding reads something else around them.
 pub(crate) fn as_text(data: &[u8]) -> String {
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     let wide = |of: fn([u8; 2]) -> u16| {
         let units = data[2..].as_chunks().0.iter().copied().map(of);
         char::decode_utf16(units)
@@ -437,6 +452,9 @@ mod tests {
             assert_eq!(alone(svg.as_bytes()), left);
         }
         assert_eq!(alone(b"<svg>\xE9<g/></svg>"), "<svg>\u{e9}<g/></svg>");
+        assert_eq!(alone(b"\xEF\xBB\xBF<svg>\xE9</svg>"), "<svg>\u{e9}</svg>");
+        let twice = b"<?xml version='1.0'?><?xml version='1.0' encoding='x'?><svg/>";
+        assert_eq!(alone(twice), "<svg/>");
         // A browser that went by what it said of itself read a script.
         let hidden = b"<?xml version='1.0' encoding='ISO-2022-JP'?><svg><scr\x1B(Bipt>a()</svg>";
         let left = alone(hidden);
@@ -450,6 +468,34 @@ mod tests {
             assert_eq!(alone(&marked), "<svg> <g/>\u{e9}</svg>");
             assert!(!alone(&wide(of, "<svg><script>a()</script></svg>")).contains("a()"));
         }
+    }
+
+    #[test]
+    fn a_name_never_gets_the_value_of_what_went() {
+        for split in [
+            "onload onx=\"\"=\"a()\"",
+            "onload= onx=\"\"\"a()\"",
+            "onload<script/>=\"a()\"",
+            "onload<!ATTLIST>=\"a()\"",
+            "onload onx=\"\"<script/> ony=''=\"a()\"",
+            "onload='<script/>' onload<script/> onx=\"\"='a()'",
+        ] {
+            let left = alone(format!("<svg {split}><g/></svg>").as_bytes());
+            let left = String::from_utf8(left).unwrap();
+            assert!(
+                !left.contains("a()") && left.ends_with("><g/></svg>"),
+                "{left}"
+            );
+        }
+        // Each time one goes, the one around it is put together.
+        let nested = |deep: usize| {
+            let inner = (0..deep).fold("<script/>".to_owned(), |inner, _| {
+                format!(" onx{inner}=\"\"")
+            });
+            alone(format!("<svg onload{inner}=\"a()\"/>").as_bytes())
+        };
+        assert_eq!(nested(PASSES - 3).trim_ascii_end(), b"<svg  />");
+        assert_eq!(nested(PASSES), b"");
     }
 
     #[test]
@@ -484,6 +530,8 @@ mod tests {
             for start in ["", "j", "<script>"] {
                 let svg = start.to_owned() + &piece.repeat(crate::limits::SVG_BYTES / piece.len());
                 assert!(stripped(svg.as_bytes()).len() <= 2 * svg.len());
+                let part = svg.get(..svg.len() / PASSES).unwrap_or_default();
+                assert!(alone(part.as_bytes()).len() <= 2 * part.len());
             }
         }
     }

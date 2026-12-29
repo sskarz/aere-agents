@@ -172,7 +172,12 @@ impl Payload {
         for name in as_text {
             let data = self.files.remove(&name).unwrap_or_default();
             let mut name = name + ".txt";
-            while self.files.contains_key(&name) {
+            // (Also not a folder's, nor one that a Mac takes for the same.)
+            let is_in = |of: &str, name: &str| {
+                (of.get(..name.len())).is_some_and(|start| start.eq_ignore_ascii_case(name))
+                    && matches!(of.as_bytes().get(name.len()), None | Some(b'/'))
+            };
+            while self.files.keys().any(|of| is_in(of, &name)) {
                 name += ".txt";
             }
             self.files.insert(name, data);
@@ -278,7 +283,14 @@ mod tests {
 
     #[test]
     fn a_saved_file_never_takes_anothers_place() {
-        let files = ["index.html", "a.xml", "a.xml.txt", "img/a.xml"];
+        let files = [
+            "index.html",
+            "a.xml",
+            "a.xml.txt",
+            "img/a.xml",
+            "b.xml",
+            "B.xml.txt/c.js",
+        ];
         let files = files.map(|name| (name.to_owned(), format!("<{name}/>").into_bytes()));
         let saved = Payload::checked(Kind::Page, "index.html".into(), files.into()).unwrap();
         let saved = saved.for_browsers();
@@ -287,7 +299,8 @@ mod tests {
         assert_eq!(said("a.xml.txt.txt"), "<a.xml/>");
         assert_eq!(said("img/a.xml.txt"), "<img/a.xml/>");
         assert!(said("index.html").ends_with("<index.html/>"));
-        assert_eq!(saved.files().len(), 4);
+        assert_eq!(said("b.xml.txt.txt"), "<b.xml/>");
+        assert_eq!(saved.files().len(), 6);
     }
 
     #[test]

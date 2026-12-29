@@ -743,6 +743,7 @@ mod tests {
                 &b"<a/>"[..],
                 b"\n <a/>",
                 b"\xEF\xBB\xBF<a/>",
+                b"\xEF\xBB\xBF<a>\xE9</a>",
                 b"\xFF\xFE<\0a\0",
                 b"\0<\0a",
             ] {

@@ -1833,6 +1833,11 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         let wide = format!("<?xml version=\"1.0\"?>{plain}");
         let wide: Vec<u8> = wide.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let page = format!("<html xmlns=\"{xhtml}\"><script>{run}</script></html>");
+        // (Its mark says UTF-8, and one byte at its end is none.)
+        let marked = page.replace("</html>", "\u{1}</html>");
+        let mut marked = format!("\u{FEFF}{marked}").into_bytes();
+        let at = marked.iter().position(|byte| *byte == 1).unwrap();
+        marked[at] = 0xE9;
         let asks = format!("<script>asked = fetch('data:,a').then(() => {{ {run} }})</script>");
         let folder = tempfile::tempdir().unwrap();
         let was = folder.path().join("was");
@@ -1846,6 +1851,7 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
             ("page.svgz", page.as_bytes()),
             ("page.ehtml", asks.as_bytes()),
             ("page.xml", page.as_bytes()),
+            ("marked.xml", &marked),
         ] {
             std::fs::write(was.join(name), data).unwrap();
         }
