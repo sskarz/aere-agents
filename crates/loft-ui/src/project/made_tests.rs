@@ -13,6 +13,8 @@ use std::{cell::RefCell, rc::Rc};
 mod given_tests;
 #[path = "models_tests.rs"]
 mod models_tests;
+#[path = "tools_tests.rs"]
+mod tools_tests;
 
 /// How the store knows the workspace it follows.
 const WORKSPACE: u64 = 9;
@@ -43,6 +45,9 @@ struct Kept {
     context: ProjectContext,
     /// The skills that were removed.
     skills_gone: Vec<ProjectSkill>,
+    tools_gone: Vec<loft_protocol::ProjectTool>,
+    /// What comes of trying a tool.
+    found: loft_protocol::ToolFound,
     /// The folder that was removed last, and its place.
     folder_gone: Option<(usize, ProjectFolder)>,
     /// It knows nothing of what a project is given, or can't read any of it.
@@ -148,6 +153,18 @@ impl Kept {
                 self.changes(change)?;
                 Ok(self.given())
             }
+            Request::CheckToolDraft { draft, .. } if draft.name.is_empty() => {
+                Err(ErrorBody::new(ErrorCode::Conflict, "Give it a name."))
+            }
+            Request::CheckToolDraft { .. }
+            | Request::CheckProjectTool { .. }
+            | Request::FinishToolSignIn { .. } => Ok(Response::ToolFound {
+                found: self.found.clone(),
+            }),
+            Request::StartToolSignIn { .. } => Ok(Response::ToolSignInPage {
+                url: "https://example.com/sign-in?state=1".into(),
+            }),
+            Request::StopToolSignIn { .. } | Request::StopToolCheck { .. } => Ok(Response::Ok),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);

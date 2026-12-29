@@ -1114,6 +1114,23 @@ mod tools {
         assert!(kit.put_tool_back(first.id).is_err(), "the project is gone");
     }
 
+    /// Its service is told, once, and only when nobody can have it back.
+    #[test]
+    fn a_tool_that_cant_come_back_gives_up_its_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let (first, second) = (add(&kit, discord()), add(&kit, draft("Second", "x", &[])));
+        kit.keep_sign_in(&first, "their sign-in").unwrap();
+        assert_eq!(kit.let_go(first.id), None, "it is still there");
+        kit.remove_tool(first.id).unwrap();
+        assert_eq!(kit.all_sign_ins(), ["their sign-in"]);
+        assert_eq!(kit.let_go(second.id), None, "another one was removed");
+        assert_eq!(kit.let_go(first.id).as_deref(), Some("their sign-in"));
+        assert_eq!(kit.let_go(first.id), None);
+        assert!(kit.put_tool_back(first.id).is_err());
+        assert!(kit.all_sign_ins().is_empty());
+    }
+
     #[test]
     fn what_is_damaged_is_never_written_over() {
         let dir = tempfile::tempdir().unwrap();

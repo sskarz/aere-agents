@@ -167,6 +167,8 @@ pub(crate) fn dispatch(
             }
             return true;
         }
+        // Said only to a program that asks for a project's tool.
+        ServerMsg::Tool => return true,
         ServerMsg::Snapshot { sub_id, snapshot } => ClientEvent::Snapshot { sub_id, snapshot },
         ServerMsg::Event { sub_id, event } => ClientEvent::Event { sub_id, event },
         ServerMsg::Delta { sub_id, delta } => ClientEvent::Delta { sub_id, delta },

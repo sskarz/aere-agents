@@ -11,6 +11,7 @@ pub(crate) mod given;
 mod notes;
 mod plan;
 pub(crate) mod threads;
+pub(crate) mod tools;
 
 use crate::store::AppStore;
 use gpui_kit::{App, Entity};

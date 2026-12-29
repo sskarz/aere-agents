@@ -681,7 +681,7 @@ impl SettingsView {
 /// the computer can read (`/proc/<pid>/cmdline`): there the browser is
 /// sent to a page of the user's own that goes on to the link instead, and
 /// that is deleted again.
-fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
+pub(crate) fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
     #[cfg(target_os = "linux")]
     if let Some(page) = redirect_page(url) {
         cx.open_url(&format!("file://{}", page.display()));
@@ -732,8 +732,8 @@ fn redirect_html(url: &str) -> String {
         .collect();
     format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
-         <meta http-equiv=\"refresh\" content=\"0;url={attr}\"><title>Agentloft</title>\
-         <a href=\"{attr}\">Open Agentloft</a>\n"
+         <meta http-equiv=\"refresh\" content=\"0;url={attr}\"><title>Opening…</title>\
+         <a href=\"{attr}\">Continue</a>\n"
     )
 }
 

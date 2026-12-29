@@ -39,7 +39,7 @@ type Done = Result<ToolFound, ErrorBody>;
 #[derive(Default)]
 pub(crate) struct Servers {
     /// Checks that run. Set, one stops.
-    checks: Mutex<HashMap<(ProjectId, Uuid), Arc<AtomicBool>>>,
+    pub(crate) checks: Mutex<HashMap<(ProjectId, Uuid), Arc<AtomicBool>>>,
     /// The last draft that was tried, and what came of it: it is saved with
     /// that.
     tried: Mutex<Option<(ProjectId, Draft, Found)>>,
