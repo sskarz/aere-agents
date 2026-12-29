@@ -5,7 +5,7 @@
 use super::super::*;
 use super::page::{Chat, ThereView};
 use super::*;
-use crate::ask::{Among, AskForm};
+use crate::ask::{Among, AskForm, Goes};
 use crate::command_text;
 use aere_wire::{Ask, AskOption, Tool};
 use gpui_kit::Focusable as _;
@@ -29,6 +29,15 @@ pub(super) struct Asked {
     parts: Vec<String>,
 }
 
+fn goes(question: &aere_wire::Question) -> Goes {
+    match question {
+        it if it.source.is_some() => Goes::ToTool,
+        it if !it.is_secret => Goes::Open,
+        it if it.is_stored == Some(true) => Goes::Stored,
+        _ => Goes::ToAgent,
+    }
+}
+
 /// The question as it came.
 pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
     use std::hash::{Hash as _, Hasher as _};
@@ -38,10 +47,10 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         question.position_count = question.position_count.clamp(0, 99);
         question.position_index = question.position_index.clamp(0, 99);
     }
-    // Where a secret goes stands in the first line. If that isn't shown whole, it can't be given here.
+    // Where that machine puts a secret stands in the first line. If that isn't shown whole, it can't be given here.
     let first = ask.question.as_ref().and_then(|question| {
         let line = question.text.split('\n').next().unwrap_or_default();
-        question.hides_answer().then(|| command_text::words(line))
+        (goes(question) == Goes::Stored).then(|| command_text::words(line))
     });
     if first.is_some_and(|line| line.chars().count() > crate::ask::MOST_OF_A_LINE) {
         ask.question = None;
@@ -74,6 +83,9 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
             question.multi_select,
             question.allows_other,
             question.is_secret,
+            question.is_stored,
+            // Back at one they answered, there is a way on.
+            question.answered_before,
         )
             .hash(&mut hasher);
         for option in &question.options {
@@ -344,6 +356,7 @@ impl ThereView {
                 count: place(question.position_count),
                 was_asked: question.answered_before == Some(true),
                 request: ask.id.clone(),
+                goes: goes(question),
             };
             let now = cx.background_executor().now();
             let is_typing = (store.read(cx).requests_just_came).borrow().is_typing(now);
