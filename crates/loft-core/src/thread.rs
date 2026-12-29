@@ -4675,8 +4675,9 @@ impl ThreadActor {
         {
             return Ok(());
         }
-        if let Some(item) = self.core.summary_to_add(&self.thread, false)? {
-            self.core.commit(vec![Event::ItemUpserted { item }])?;
+        // (Once for each fork.)
+        if let Some(text) = self.core.inherited(&self.thread, false)? {
+            self.core.add_summary(&self.thread.id, text)?;
         }
         self.handoff_pending = true;
         Ok(())

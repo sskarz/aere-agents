@@ -273,6 +273,7 @@ impl Harness for Agent {
 struct Machine {
     dir: tempfile::TempDir,
     told: Arc<Mutex<Told>>,
+    window: Mutex<Option<WindowListens>>,
 }
 
 impl Machine {
@@ -282,6 +283,7 @@ impl Machine {
         Self {
             dir,
             told: Arc::default(),
+            window: Mutex::default(),
         }
     }
 
@@ -297,8 +299,19 @@ impl Machine {
         self.dir.path().join("home/kept")
     }
 
-    /// The daemon as `loftd` starts it.
+    /// The daemon, with a window of the person's.
     fn start(&self, undo_wait: Duration) -> Arc<Core> {
+        let core = self.start_alone(undo_wait);
+        *lock(&self.window) = Some(core.window_listens());
+        core
+    }
+
+    fn close_window(&self) {
+        lock(&self.window).take();
+    }
+
+    /// The daemon as `loftd` starts it.
+    fn start_alone(&self, undo_wait: Duration) -> Arc<Core> {
         let home = self.dir.path().join("home");
         let paths = loft_config::Paths::new(&home);
         paths.ensure_dirs().unwrap();
@@ -512,6 +525,15 @@ async fn settled(
         }
     };
     tokio::time::timeout(HUNG, said).await.expect("it is said")
+}
+
+/// `one` begins, and stands in line for something.
+async fn waits<T>(one: &mut (impl Future<Output = T> + Unpin)) {
+    tokio::select! {
+        biased;
+        _ = one => panic!("it doesn't wait"),
+        () = std::future::ready(()) => {}
+    }
 }
 
 async fn until(what: &str, is: impl Fn() -> bool) {
@@ -744,16 +766,15 @@ async fn an_agent_that_doesnt_start_is_asked_three_times() {
     assert!(news.try_recv().is_err(), "nothing new to say");
     drop(core);
 
-    let core = machine.start(FOREVER);
+    let core = machine.start_alone(FOREVER);
     let mut news = core.subscribe();
     core.spawn_deletions().await.unwrap();
     // It waits for a window that hears it, in another daemon if need be.
     assert!(news.try_recv().is_err());
     drop(core);
-    let core = machine.start(FOREVER);
+    let core = machine.start_alone(FOREVER);
     let mut news = core.subscribe();
-    core.window_listens();
-    core.window_listens();
+    let _windows = [core.window_listens(), core.window_listens()];
     let (of, said) = settled(&mut news).await;
     assert_eq!(of, None);
     assert!(news.try_recv().is_err(), "once");
@@ -1620,8 +1641,8 @@ async fn a_fork_goes_on_from_a_chat_that_is_gone() {
 #[tokio::test]
 async fn what_an_agent_says_once_a_fork_has_begun_is_told() {
     let machine = Machine::new();
-    let core = machine.start(FOREVER);
-    // No window is there yet: it is said once one is.
+    let core = machine.start_alone(FOREVER);
+    // No window is there, or none any more: it is said once one is.
     for (takes, is_said) in [
         (
             Takes::Refuses,
@@ -1646,8 +1667,7 @@ async fn what_an_agent_says_once_a_fork_has_begun_is_told() {
         })
         .await;
         let mut news = core.subscribe();
-        core.window_listens();
-        core.deleting.was_seen.store(false, Ordering::Relaxed);
+        let _window = core.window_listens();
         let (_, said) = settled(&mut news).await;
         assert_eq!(said, is_said);
     }
@@ -1720,6 +1740,145 @@ async fn what_only_a_deleted_fork_would_have_read_goes_too() {
         machine.asked() == [session.clone()]
     })
     .await;
+}
+
+/// While one is being deleted, the agent is asked for another.
+#[tokio::test]
+async fn of_several_that_go_at_once_the_agents_delete_every_copy() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let mut chats = Vec::new();
+    for _ in 0..2 {
+        let id = machine.chat(&core, &project, "hello").await;
+        let session = core.load_thread(&id).unwrap().native_session_id.unwrap();
+        delete(&core, chat(&id), true).await;
+        chats.push(session);
+    }
+    chats.sort();
+    let last = core.deleting.last.lock().await;
+    for open in lock(&core.deleting.open).values() {
+        open.now.notify_one();
+    }
+    let fake = HarnessId(HarnessId::FAKE.into());
+    until("both are on their way", || core.owed_by(&fake).len() == 2).await;
+    core.ask_agents(&[], Asks::Now).await;
+    assert!(machine.asked().is_empty(), "they are still there");
+    drop(last);
+    until("the agent is asked", || machine.asked().len() == 2).await;
+    let mut asked = machine.asked();
+    asked.sort();
+    assert_eq!(asked, chats);
+    until("nothing is left to do", || core.owed_by(&fake).is_empty()).await;
+}
+
+/// A chat, its fork and the fork of that: the first two go, one before the
+/// other.
+#[tokio::test]
+async fn a_fork_of_a_deleted_fork_knows_the_first_chat_too() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let first = machine.chat(&core, &project, "hello").await;
+    let second = fork(&core, &first).await.id;
+    write(&core, &second, "And the tulips?").await;
+    let third = fork(&core, &second).await.id;
+    let only_goes = fork(&core, &second).await.id;
+    let deletion = delete(&core, chat(&second), true).await;
+    let goes_too = delete(&core, chat(&only_goes), true).await;
+    let open = [&deletion, &goes_too].map(|one| core.make_final(&one.id).unwrap());
+    core.delete_now(chat(&first)).await.unwrap();
+    let summary = |id: &ThreadId| core.with_store(|s| s.context_summary(id)).unwrap();
+    assert!(summary(&second).unwrap().contains("hello"));
+    assert_eq!(summary(&only_goes), None, "nobody will read it");
+    let [open, goes_too_open] = open;
+    core.finish(deletion.id.clone(), open).await;
+    assert!(!is_stored(&core, &second));
+    let said = summary(&third).unwrap();
+    assert!(said.contains("hello") && said.contains("tulips"), "{said}");
+    core.finish(goes_too.id.clone(), goes_too_open).await;
+}
+
+/// The person deletes a chat and closes the window.
+#[tokio::test]
+async fn what_happens_without_a_window_is_said_in_the_next() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let grows = own_chat(&core).await;
+    delete(&core, chat(&grows.id), true).await;
+    std::fs::write(Path::new(&grows.cwd).join("one.txt"), "mine").unwrap();
+    machine.close_window();
+    ends(&core, &grows.project_id).await;
+    until("it is kept for a window", || {
+        core.deleting_saved(|saved| (!saved.unsaid.is_empty(), false))
+    })
+    .await;
+    let mut news = core.subscribe();
+    let window = core.window_listens();
+    let (_, said) = settled(&mut news).await;
+    assert!(
+        said.starts_with("A chat's folder has files in it"),
+        "{said}"
+    );
+
+    // Of two windows nobody knows which one it was deleted in. A new one
+    // doesn't know of it.
+    let stays_open = core.window_listens();
+    for (closes, is_known) in [(None, true), (Some(window), false)] {
+        let grows = own_chat(&core).await;
+        let deletion = delete(&core, chat(&grows.id), true).await;
+        std::fs::write(Path::new(&grows.cwd).join("one.txt"), "mine").unwrap();
+        let _new = core.window_listens();
+        drop(closes);
+        ends(&core, &grows.project_id).await;
+        let (id, _) = settled(&mut news).await;
+        assert_eq!(id, is_known.then_some(deletion.id));
+    }
+    drop(stays_open);
+}
+
+/// Of a folder with too much in it nobody can say that it is as it was.
+#[tokio::test]
+async fn a_chats_own_folder_with_too_many_files_is_kept() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    let big = own_chat(&core).await;
+    let modules = Path::new(&big.cwd).join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for n in 0..400 {
+        std::fs::write(modules.join(format!("{n}.js")), "").unwrap();
+    }
+    let zebra = |at: &Path| at.join("zebra.py");
+    std::fs::write(zebra(Path::new(&big.cwd)), "mine").unwrap();
+    let loses = look_at(&core, &chat(&big.id)).await.loses;
+    assert!(loses.has_more_files && loses.files > 0);
+    delete(&core, chat(&big.id), true).await;
+    std::fs::write(zebra(Path::new(&big.cwd)), "and more").unwrap();
+    ends(&core, &big.project_id).await;
+    let kept = std::fs::read_to_string(zebra(&machine.kept_at("hello")));
+    assert_eq!(kept.unwrap(), "and more");
+    // git would look in vain for a worktree of its own, wherever in there.
+    let has_copy = own_chat(&core).await;
+    let at = PathBuf::from(&has_copy.cwd);
+    std::fs::rename(
+        machine.kept_at("hello/node_modules"),
+        at.join("node_modules"),
+    )
+    .unwrap();
+    std::fs::create_dir(at.join("wt")).unwrap();
+    std::fs::write(at.join("wt/.git"), "gitdir: elsewhere").unwrap();
+    // They were told so.
+    while let Ok(new) = news.try_recv() {
+        let is_said =
+            matches!(new, BusMsg::Event(e) if matches!(e.event, Event::DeleteSettled { .. }));
+        assert!(!is_said);
+    }
+    delete(&core, chat(&has_copy.id), true).await;
+    ends(&core, &has_copy.project_id).await;
+    let (_, said) = settled(&mut news).await;
+    assert!(said.contains("has a copy that git knows in it"), "{said}");
+    assert!(at.join("wt/.git").exists());
 }
 
 /// The folder made for a chat goes with it, if the person knows what is in
@@ -1807,7 +1966,6 @@ async fn files_in_a_chats_own_folder_are_named_before_they_go() {
 async fn files_of_old_archived_chats_are_kept_and_the_person_is_told_where() {
     let machine = Machine::new();
     let core = machine.start(FOREVER);
-    core.window_listens();
     let mut news = core.subscribe();
     let mut old = Vec::new();
     for file in [None, Some("one.txt"), Some("two.txt")] {
@@ -1834,6 +1992,66 @@ async fn files_of_old_archived_chats_are_kept_and_the_person_is_told_where() {
     let (_, said) = settled(&mut news).await;
     assert!(said.starts_with("A chat's folder has files in it, so it's kept in "));
     assert!(said.ends_with(" 1 more is kept too."), "{said}");
+}
+
+/// The hourly look takes its time with those before it.
+#[tokio::test]
+async fn an_old_chat_that_leaves_the_archive_in_time_stays() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    core.config
+        .write()
+        .unwrap()
+        .threads
+        .delete_archived_after_days = 7;
+    for _ in 0..2 {
+        let mut chat = own_chat(&core).await;
+        chat.status = ThreadStatus::Archived;
+        chat.updated_at_ms = 1;
+        core.commit(vec![Event::ThreadUpdated { thread: chat }])
+            .unwrap();
+    }
+    let last = core.deleting.last.lock().await;
+    let looks = tokio::spawn({
+        let core = core.clone();
+        async move { core.delete_expired_archived().await }
+    });
+    let old = core.with_store(|s| s.threads()).unwrap();
+    let is_stopped = |id| lock(&core.threads).get(id).is_none();
+    until("the first one is on its way", || is_stopped(&old[0].id)).await;
+    let stays = old[1].id.clone();
+    let mut returns = Box::pin(core.unarchive_thread(&stays));
+    waits(&mut returns).await;
+    drop(last);
+    returns.await.unwrap();
+    assert_eq!(looks.await.unwrap(), 1);
+    let there = core.load_thread(&stays).unwrap();
+    assert_eq!(there.status, ThreadStatus::Idle);
+    assert!(Path::new(&there.cwd).exists());
+}
+
+/// Two windows take it out of the archive, and its agent is at work already
+/// when the second is let in.
+#[tokio::test]
+async fn a_thread_leaves_the_archive_once() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.in_copy(&core, &project, "").await;
+    let mut thread = core.load_thread(&id).unwrap();
+    let mut put = |status| {
+        thread.status = status;
+        let thread = thread.clone();
+        core.commit(vec![Event::ThreadUpdated { thread }]).unwrap();
+    };
+    put(ThreadStatus::Archived);
+    let making = core.worktree_lock.lock().await;
+    let mut returns = Box::pin(core.unarchive_thread(&id));
+    waits(&mut returns).await;
+    put(ThreadStatus::Running);
+    drop(making);
+    returns.await.unwrap();
+    assert_eq!(core.load_thread(&id).unwrap().status, ThreadStatus::Running);
 }
 
 /// A new daemon wouldn't know that this one hadn't said it yet.

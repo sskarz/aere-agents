@@ -37,7 +37,9 @@ impl Going {
         match &self.called {
             Called::Project { .. } => loses.asks() || !loses.copies.is_empty(),
             // (It begins anew from its own words anyway.)
-            Called::Chat { .. } => loses.working + loses.background + loses.files > 0,
+            Called::Chat { .. } => {
+                loses.working + loses.background + loses.files > 0 || loses.has_more_files
+            }
             _ => loses.asks(),
         }
     }
@@ -544,7 +546,7 @@ impl AppStore {
             } => {
                 let is_ours = match id {
                     Some(id) => self.knows_deletion(id),
-                    // From before this start of the engine: one window says it.
+                    // Whoever deleted it is gone: one window says it.
                     None => crate::windows::speaks(cx.entity_id(), self.remote(), cx),
                 };
                 if is_ours {
