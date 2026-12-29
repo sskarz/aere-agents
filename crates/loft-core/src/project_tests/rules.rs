@@ -1635,13 +1635,15 @@ async fn a_muted_project_calls_nobody() {
             notices = lead.core().subscribe();
         }
     }
-    // (One that came late would come before this one's.)
+    // (One that came late would come before this one's. That of the whole
+    // project, once nothing works any more, is about no thread and may.)
     lead.core().handle(mute(&lead, false)).await.unwrap();
     let last = lead.thread("do: run id").await.id;
     let called = tokio::time::timeout(HUNG, async {
         loop {
             if let crate::BusMsg::Event(event) = notices.recv().await.unwrap()
                 && let Event::NoticeShown { thread_id, .. } = &event.event
+                && thread_id.is_some()
             {
                 return thread_id.clone();
             }
