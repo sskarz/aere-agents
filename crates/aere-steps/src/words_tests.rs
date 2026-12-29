@@ -436,6 +436,57 @@ fn a_command_is_read_as_a_shell_reads_it() {
         ("rm {a,b}.txt", "Deleting files"),
         ("rm a?.txt", "Deleting files"),
         ("open 'example.com/cb?token=abc123'", "Opening cb"),
+        (
+            "git commit -m \"$(cat <<'EOF'\nFix: don't crash (really\n1) drop `rm -rf x`\nEOF\n)\" && rm -rf build",
+            "Saving a commit and deleting build",
+        ),
+        (
+            "git commit -m \"$(cat <<'EOF'\n1) drop `rm -rf build`\nEOF\n)\"",
+            "Saving a commit",
+        ),
+        (
+            "find . -type f -exec grep -q x {} \\; -exec rm {} +",
+            "Finding files and deleting files",
+        ),
+        ("bash -euo pipefail -c 'rm -rf build'", "Deleting build"),
+        ("bash -o pipefail -c 'ls'", "Listing files"),
+        ("bash <<'EOF'\ncd a\nrm -rf build\nEOF", "Deleting build"),
+        ("bash tools/a.sh <<'EOF'\nrm b\nEOF", "Running a.sh"),
+        (
+            "echo $'it\\'s'; rm -rf build",
+            "Printing a message and deleting build",
+        ),
+        ("eval \"rm a\"", "Deleting a"),
+        ("doas rm a", "Deleting a"),
+        ("npx -y rimraf dist", "Deleting dist"),
+        ("[[ $a =~ ^(rm|x)$ ]] && ls", "Listing files"),
+        ("[[ -f a && -f b ]]; rm a", "Deleting a"),
+        ("names=(rm x); ls", "Listing files"),
+        (
+            "perl -0777 -i -pe 's/KEY=.*/KEY=a.secret/' .env",
+            "Running a script",
+        ),
+        ("python3 -uc 'k=\"a/secret\"'", "Running a script"),
+        (
+            "node -p \"require('./package.json').version\"",
+            "Running a script",
+        ),
+        ("node --eval 'a.b'", "Running a script"),
+        ("bash -e build.sh", "Running build.sh"),
+        ("python3 'print(a.secret)'", "Running a script"),
+        (
+            "sed -e 's/A/x/' -e 's/B/secret/' < a.txt > b.txt",
+            "Reading text",
+        ),
+        ("ls | xargs sed -i '' 's/OLD/secret/'", "Listing files"),
+        ("xargs sed -i '' 's/OLD/secret/'", "Editing a file"),
+        ("sed -i '' -e 's/a/b/' a.txt", "Editing a.txt"),
+        ("sed -i.bak 's/a/b/' a.txt", "Editing a.txt"),
+        ("sed -n 1,20p a.txt", "Reading a.txt"),
+        ("sed -ne 1,20p a.txt", "Reading a.txt"),
+        ("awk -F: '{print $1}' a.txt", "Reading a.txt"),
+        ("open -a Foo --args --password secret", "Opening Foo"),
+        ("git 'https://a.com/x?key=SECRET'", "Running git"),
     ] {
         assert_eq!(shell(line), expected, "{line}");
     }

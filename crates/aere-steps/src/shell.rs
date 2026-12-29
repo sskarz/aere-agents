@@ -46,9 +46,16 @@ struct Program {
     writes: Option<String>,
 }
 
-const DELETE: [&str; 5] = ["rm", "rmdir", "trash", "unlink", "shred"];
+const DELETE: [&str; 6] = ["rm", "rmdir", "trash", "unlink", "shred", "rimraf"];
+
+const SHELLS: [&str; 3] = ["sh", "bash", "zsh"];
 
 impl Program {
+    /// A shell that reads what it runs.
+    fn is_bare_shell(&self) -> bool {
+        SHELLS.contains(&self.name.as_str()) && names(&self.args).is_empty()
+    }
+
     /// The names it deletes: none when only the program knows them.
     fn deletes(&self) -> Option<Vec<&str>> {
         match self.name.as_str() {
@@ -96,7 +103,16 @@ fn programs(line: &str) -> Vec<Program> {
 fn in_line(line: &str, depth: usize) -> Vec<Program> {
     let commands = split(line, depth).into_iter();
     commands
-        .flat_map(|command| in_command(&command.words, command.writes, depth))
+        .flat_map(|command| {
+            let all = in_command(&command.words, command.writes, depth);
+            match command.text {
+                // (What a shell is given to read is code, too: `bash <<EOF`.)
+                Some(text) if depth > 0 && all.first().is_some_and(Program::is_bare_shell) => {
+                    in_line(&text, depth - 1)
+                }
+                _ => all,
+            }
+        })
         .collect()
 }
 
@@ -111,11 +127,12 @@ fn in_command(words: &[String], writes: Option<String>, depth: usize) -> Vec<Pro
     match name.as_str() {
         "cd" | "pushd" | "popd" | "export" | "source" | "." | "set" | "[" | "[[" | "test"
         | "true" | ":" => return inner,
-        "sh" | "bash" | "zsh" if depth > 0 => {
+        shell if depth > 0 && SHELLS.contains(&shell) => {
             if let Some(code) = code(args) {
                 return in_line(code, deeper);
             }
         }
+        "eval" if depth > 0 => return in_line(&args.join(" "), deeper),
         "find" | "fd" if depth > 0 => {
             let runs = [
                 "-exec",
@@ -127,10 +144,10 @@ fn in_command(words: &[String], writes: Option<String>, depth: usize) -> Vec<Pro
                 "--exec",
                 "--exec-batch",
             ];
-            let mut parts = args.splitn(2, |arg| runs.contains(&arg.as_str())).skip(1);
-            let command = parts.next().unwrap_or_default();
-            let command = command.split(|arg| arg == ";" || arg == "+").next();
-            inner = in_command(command.unwrap_or_default(), None, deeper);
+            for command in args.split(|arg| runs.contains(&arg.as_str())).skip(1) {
+                let command = command.split(|arg| arg == ";" || arg == "+").next();
+                inner.extend(in_command(command.unwrap_or_default(), None, deeper));
+            }
         }
         _ => {}
     }
@@ -139,12 +156,22 @@ fn in_command(words: &[String], writes: Option<String>, depth: usize) -> Vec<Pro
     inner
 }
 
-/// The code that a shell is given to run: `-lc 'ls -la'`.
-fn code(args: &[String]) -> Option<&str> {
-    let is_flag = |arg: &&String| arg.starts_with(['-', '+']);
-    let has_code =
-        (args.iter().take_while(is_flag)).any(|flag| !flag.starts_with("--") && flag.contains('c'));
-    let args = without_flags(args, &["-o", "+o", "-O"]);
+/// The code that a shell is given to run: `-lc 'ls -la'`, `-euo pipefail -c ls`.
+fn code(mut args: &[String]) -> Option<&str> {
+    let mut has_code = false;
+    while let Some((flag, rest)) = args.split_first() {
+        if !flag.starts_with(['-', '+']) {
+            break;
+        }
+        args = rest;
+        if flag.starts_with("--") {
+            continue;
+        }
+        has_code |= flag.contains('c');
+        if flag.ends_with(['o', 'O']) {
+            args = args.get(1..).unwrap_or_default();
+        }
+    }
     args.first().filter(|_| has_code).map(String::as_str)
 }
 
@@ -168,6 +195,8 @@ fn without_prefixes(mut words: &[String]) -> &[String] {
                 &[]
             }
             "sudo" => &["-u", "-g", "-h", "-p", "-C", "-T", "-U", "-D", "-R"],
+            "doas" => &["-u", "-C"],
+            "npx" | "bunx" => &["-p", "--package"],
             "env" => &["-u", "-C", "-S"],
             "nice" => &["-n"],
             "timeout" => &["-s", "-k"],
@@ -204,6 +233,8 @@ fn without_flags<'a>(mut args: &'a [String], valued: &[&str]) -> &'a [String] {
 struct Command {
     words: Vec<String>,
     writes: Option<String>,
+    /// What follows its line: `<<EOF`.
+    text: Option<String>,
 }
 
 /// The word after an arrow is no word of the command.
@@ -219,8 +250,8 @@ struct Split {
     commands: Vec<Command>,
     word: Option<String>,
     arrow: Option<Arrow>,
-    /// The ends of the texts that follow this line.
-    texts: Vec<String>,
+    /// The texts that follow this line: whose they are, and what ends them.
+    texts: Vec<(usize, String)>,
 }
 
 impl Split {
@@ -233,13 +264,24 @@ impl Split {
         if self.commands.is_empty() {
             self.commands.push(Command::default());
         }
-        let command = self.commands.last_mut().expect("there is one");
+        let last = self.commands.len() - 1;
+        let command = &mut self.commands[last];
         match self.arrow.take() {
             None => command.words.push(word),
             Some(Arrow::Writes) if !word.starts_with("/dev/") => command.writes = Some(word),
             Some(Arrow::Writes | Arrow::Other) => {}
-            Some(Arrow::Text) => self.texts.push(word),
+            Some(Arrow::Text) => self.texts.push((last, word)),
         }
+    }
+
+    /// `[[ $a =~ ^(rm|ls)$ ]]`: until its end, brackets and arrows are words.
+    fn is_in_test(&self) -> bool {
+        let words = self.commands.last().map(|command| &command.words[..]);
+        words.is_some_and(|words| {
+            words.first().is_some_and(|word| word == "[[")
+                && words.last().is_some_and(|word| word != "]]")
+                && self.word.as_ref().is_none_or(|word| word != "]]")
+        })
     }
 
     fn end_command(&mut self) {
@@ -282,6 +324,17 @@ fn split(line: &str, depth: usize) -> Vec<Command> {
                 quote = (!is_quoted).then_some(c);
                 split.word.get_or_insert_default();
             }
+            // `$'it\'s'`
+            '$' if next == Some('\'') && !is_quoted => {
+                let close = closing_quote(&letters, at + 1);
+                split.word.get_or_insert_default();
+                let mut text = letters[at + 1..close].iter();
+                while let Some(&c) = text.next() {
+                    let c = if c == '\\' { text.next() } else { Some(&c) };
+                    split.push(*c.unwrap_or(&'\\'));
+                }
+                at = letters.len().min(close + 1);
+            }
             '$' if next == Some('(') => {
                 let close = closing(&letters, at).unwrap_or(letters.len());
                 if letters.get(at + 1) != Some(&'(') {
@@ -299,6 +352,12 @@ fn split(line: &str, depth: usize) -> Vec<Command> {
             }
             _ if is_quoted => split.push(c),
             '#' if split.word.is_none() => at = line_end(&letters, at),
+            '(' | ')' | '<' | '>' | '&' | '|' if split.is_in_test() => split.push(c),
+            // A list: `names=(rm ls)`.
+            '(' if split.word.as_ref().is_some_and(|word| word.ends_with('=')) => {
+                let close = closing(&letters, start).unwrap_or(letters.len());
+                at = letters.len().min(close + 1);
+            }
             // A sum: `((a << 2))`.
             '(' if next == Some('(')
                 && let Some(close) = closing(&letters, start)
@@ -332,14 +391,10 @@ fn split(line: &str, depth: usize) -> Vec<Command> {
             }
             '\n' => {
                 split.end_command();
-                for end in std::mem::take(&mut split.texts) {
-                    while at < letters.len() {
-                        let line = at..line_end(&letters, at);
-                        at = letters.len().min(line.end + 1);
-                        if letters[line].iter().collect::<String>().trim() == end {
-                            break;
-                        }
-                    }
+                for (whose, end) in std::mem::take(&mut split.texts) {
+                    let from = at;
+                    at = after_text(&letters, at, &end);
+                    split.commands[whose].text = Some(letters[from..at].iter().collect());
                 }
             }
             ';' | '&' | '|' | '(' | ')' => split.end_command(),
@@ -362,20 +417,57 @@ fn line_end(letters: &[char], at: usize) -> usize {
     length.map_or(letters.len(), |length| at + length)
 }
 
+/// Where the line after `end` begins, or the text does.
+fn after_text(letters: &[char], mut at: usize, end: &str) -> usize {
+    while at < letters.len() {
+        let line = at..line_end(letters, at);
+        at = letters.len().min(line.end + 1);
+        if letters[line].iter().collect::<String>().trim() == end {
+            break;
+        }
+    }
+    at
+}
+
+/// The end of the text in `$'…'` that begins at `at`.
+fn closing_quote(letters: &[char], mut at: usize) -> usize {
+    while let Some(c) = letters.get(at).filter(|c| **c != '\'') {
+        at += if *c == '\\' { 2 } else { 1 };
+    }
+    at.min(letters.len())
+}
+
 /// The bracket that closes the one at `open`.
 fn closing(letters: &[char], open: usize) -> Option<usize> {
-    let (mut depth, mut quote, mut is_escaped) = (0, None, false);
-    for (at, &c) in letters.iter().enumerate().skip(open) {
-        if std::mem::take(&mut is_escaped) {
-            continue;
-        }
+    let (mut depth, mut quote) = (0, None);
+    // The ends of the texts that follow this line: a message of a commit in `$(cat <<'EOF' …)` has quotes and brackets of its own.
+    let mut texts = Vec::new();
+    let mut at = open;
+    while let Some(&c) = letters.get(at) {
+        let next = letters.get(at + 1);
+        at += 1;
         match (c, quote) {
-            ('\\', None | Some('"')) => is_escaped = true,
+            ('\\', None | Some('"')) => at += 1,
             (_, Some(open)) => quote = quote.filter(|_| c != open),
+            ('$', None) if next == Some(&'\'') => at = closing_quote(letters, at + 1) + 1,
             ('"' | '\'', None) => quote = Some(c),
             ('(', None) => depth += 1,
-            (')', None) if depth == 1 => return Some(at),
+            (')', None) if depth == 1 => return Some(at - 1),
             (')', None) => depth -= 1,
+            ('<', None) if next == Some(&'<') => {
+                let arrow = letters[at..].iter().take_while(|c| **c == '<').count();
+                at += arrow;
+                if arrow == 1 {
+                    let rest = letters[at..].iter().skip_while(|c| "- \t".contains(**c));
+                    let word = rest.take_while(|c| !c.is_whitespace() && !";&|<>()".contains(**c));
+                    texts.push(word.filter(|c| !"'\"\\".contains(**c)).collect::<String>());
+                }
+            }
+            ('\n', None) => {
+                for end in std::mem::take(&mut texts) {
+                    at = after_text(letters, at, &end);
+                }
+            }
             _ => {}
         }
     }
@@ -391,6 +483,8 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
             &["-t", "-T", "-g", "--type", "--glob", "-m", "-A", "-B", "-C"]
         }
         "head" | "tail" => &["-n", "-c"],
+        "sed" => &["-e", "-ne", "-ie", "-f", "-nf"],
+        "awk" => &["-f", "-v", "-F", "-i"],
         _ => &[],
     };
     let mut plain = Vec::new();
@@ -398,7 +492,7 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
     while let Some(word) = words.next() {
         if valued.contains(&word) {
             words.next();
-        } else if !word.starts_with('-') {
+        } else if !word.starts_with('-') && !word.is_empty() {
             plain.push(word);
         }
     }
@@ -451,8 +545,10 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
             "clone" => say("Downloading", "a project"),
             "checkout" | "switch" => say("Switching", "branches"),
             "add" => say("Staging", "changes"),
-            "" => say("Running", "git"),
-            _ => say("Running", &format!("git {}", one_line(sub, 30))),
+            _ if !sub.is_empty() && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+                say("Running", &format!("git {}", one_line(sub, 30)))
+            }
+            _ => say("Running", "git"),
         },
         "gh" => say("Using", "GitHub"),
         "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "brew" | "cargo" | "swift" | "go"
@@ -481,10 +577,11 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
         "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh" | "deno"
         | "osascript" => {
             // (With `-c` the word is the code itself.)
-            let is_flag = |arg: &&String| arg.starts_with('-');
-            let is_code = (args.iter().take_while(is_flag))
-                .any(|flag| ["-c", "-e", "-lc"].contains(&flag.as_str()));
-            if !is_code && sub.contains(['.', '/']) {
+            let is_code = (args.iter())
+                .take_while(|arg| arg.starts_with('-'))
+                .any(|flag| takes_code(program, flag));
+            let is_file = |c: char| c.is_alphanumeric() || "._-/~+@\\:".contains(c);
+            if !is_code && sub.contains(['.', '/']) && sub.chars().all(is_file) {
                 say("Running", &last_part(sub))
             } else {
                 say("Running", "a script")
@@ -502,7 +599,15 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
         "kill" | "pkill" | "killall" => say("Stopping", "a program"),
         "which" | "type" | "whereis" | "command" => say("Looking", "up a program"),
         "date" | "cal" => say("Checking", "the date"),
-        "open" => say("Opening", &named("a file")),
+        "open" => {
+            // (What follows is for the app.)
+            let own = args.iter().take_while(|arg| *arg != "--args");
+            let path = own.filter(|arg| !arg.starts_with('-')).last();
+            say(
+                "Opening",
+                &path.map_or("a file".to_owned(), |p| last_part(p)),
+            )
+        }
         "sleep" => say("Waiting", "a moment"),
         "diff" | "cmp" => say("Comparing", "files"),
         "wc" => say("Counting", "lines"),
@@ -512,11 +617,40 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
         "tar" if unpacks(args) => say("Unpacking", "files"),
         "tar" => say("Packing", "files"),
         "jq" => say("Reading", "JSON"),
-        "sed" | "awk" if has("-i") => say("Editing", &named("a file")),
-        // (Its last word is the file only when there are two: the first is what it does.)
-        "sed" | "awk" if plain.len() > 1 => say("Reading", &named("a file")),
-        "sed" | "awk" => say("Reading", "text"),
+        "sed" | "awk" => {
+            // What it does isn't said, it can be anything: its first word, if no flag has it.
+            let has_own = (args.iter())
+                .any(|arg| arg == "-f" || program == "sed" && valued.contains(&arg.as_str()));
+            let files = if has_own {
+                &plain[..]
+            } else {
+                plain.get(1..).unwrap_or_default()
+            };
+            let file = files.last().map(|path| last_part(path));
+            match args
+                .iter()
+                .any(|arg| program == "sed" && arg.starts_with("-i"))
+                || has("-i")
+            {
+                true => say("Editing", &file.unwrap_or_else(|| "a file".to_owned())),
+                false => say("Reading", &file.unwrap_or_else(|| "text".to_owned())),
+            }
+        }
         _ => say("Running", "a command"),
+    }
+}
+
+/// Whether the word after this flag is code: `-c`, `-uc`, `--eval`.
+fn takes_code(program: &str, flag: &str) -> bool {
+    let ends: &[char] = match program {
+        "node" => &['e', 'p'],
+        "perl" => &['e', 'E'],
+        "ruby" | "osascript" => &['e'],
+        _ => &['c'],
+    };
+    match flag.strip_prefix("--") {
+        Some(name) => ["eval", "print", "command"].contains(&name),
+        None => flag.ends_with(ends),
     }
 }
 
