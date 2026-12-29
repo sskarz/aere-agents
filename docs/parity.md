@@ -167,7 +167,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
 | "New chats start in": one mode for all agents | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
-| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`) | – | no |
+| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`), with OpenCode's Go plan | – | no |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |

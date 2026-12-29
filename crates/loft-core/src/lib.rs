@@ -448,7 +448,7 @@ pub struct Core {
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
-    plan_limits: Mutex<HashMap<String, (std::time::Instant, CoreResult<serde_json::Value>)>>,
+    plan_limits: Mutex<HashMap<String, plan_use::Answer>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
     /// The worktree setup command the user allowed per project (by id),
@@ -1433,6 +1433,7 @@ impl Core {
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         // (First: who asks it now sees by this that their answer is old.)
         self.who_pays.forget_agent(harness);
+        self.forget_plan(harness);
         let had = lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
         self.forget_status(harness);
@@ -1567,13 +1568,10 @@ impl Core {
     /// with a brief cache so hovering the footer and opening Settings ▸ Usage
     /// share the same answer.
     async fn plan_limits(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
-        const FRESH: Duration = Duration::from_secs(30);
         let came = std::time::Instant::now();
         let kept = || {
-            let (at, said) = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
-            // What another one was told meanwhile will do, a failure too.
-            let is_new = at > came || (!refresh && said.is_ok() && at.elapsed() < FRESH);
-            is_new.then(|| said.map(|info| Response::AgentInfo { info }))
+            let last = self.last_answer(harness, refresh, came)?;
+            Some(last.told().map(|info| Response::AgentInfo { info }))
         };
         if let Some(kept) = kept() {
             return kept;
@@ -1589,13 +1587,20 @@ impl Core {
         if let Some(kept) = kept() {
             return kept;
         }
-        let said = self.start_for_limits(harness, h, turn.clone()).await;
-        if let Ok(info) = &said {
-            self.plan_use.heard(harness, info);
+        // Once more if somebody signed in or out meanwhile, or a reply failed.
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            let said = self
+                .start_for_limits(harness, h.clone(), turn.clone())
+                .await;
+            if let Some(answer) = self.keep_answer(harness, said, began) {
+                return answer.told().map(|info| Response::AgentInfo { info });
+            }
         }
-        let kept = (std::time::Instant::now(), said.clone());
-        lock(&self.plan_limits).insert(harness.as_str().to_owned(), kept);
-        said.map(|info| Response::AgentInfo { info })
+        Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "its account just changed",
+        ))
     }
 
     async fn start_for_limits(
@@ -1624,10 +1629,11 @@ impl Core {
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;
         got.ok_or_else(|| {
-            ErrorBody::new(
-                ErrorCode::Unsupported,
-                "this agent doesn't report plan limits",
-            )
+            let why = match harness.as_str() {
+                HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                _ => "this agent doesn't report plan limits",
+            };
+            ErrorBody::new(ErrorCode::Unsupported, why)
         })
     }
 
@@ -4985,6 +4991,8 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod go_plan_tests;
 #[cfg(test)]
 mod named_places_tests;
 #[cfg(test)]

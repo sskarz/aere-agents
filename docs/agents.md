@@ -111,6 +111,20 @@ It stands on each model (`ModelInfo::pay`). A chat's own session may say somethi
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
 
+## OpenCode's Go plan
+
+How much of it is used isn't in ACP. OpenCode's own service says it (2.x): `GET /api/experimental/usage/limits`, once `opencode auth list` has answered, which is when it has settled whose account it is. `data.go` has `rolling` (5 hours), `weekly` and `monthly`, each with `percent`, `limited` and `resetsAt`. Without `go` there is no such plan; `data: null` means nobody is signed in to an OpenCode account (a key alone doesn't do: the app says to sign in); an answer without `data` means its website is out of reach. Tried with 2.5.1, 2.6.7 and 2.7.0, a made-up account and a stand-in for the website. The two older ones also say "out of reach" for a sign-in that has ended. No saved key is read, and of the answer only the numbers are kept (`aere-limits/src/opencode.rs`).
+
+It costs a start of its program, a second or so. So one look counts for all chats, for 3 minutes, a failed one for 1 minute, and:
+
+- where a chat on the plan begins, the service that is started for what pays is asked this too, not a second one;
+- else it is started when somebody opens the usage card of a chat on the plan or Settings ▸ Usage, when a reply on the plan has ended, for an iPhone that is connected, or when another agent runs low and this one would go on with a model of the plan; each only if the last answer is too old;
+- after a reply on the plan that failed it is asked afresh, and a sign-in or sign-out here forgets it.
+
+While it doesn't answer, what it said before is shown for an hour, without a limit that began anew since.
+
+Only a chat whose model is `opencode-go/…` shows it, and only for that it counts as near a limit. What OpenCode says a chat costs is each token at the model's list price, on the plan too: there it is "at API rates", not "spent". It is one sum for the chat, so after a move to a model that is paid per use it stays "at API rates".
+
 ## Codex's commands
 
 Codex can say late, or never, that a command has ended ([openai/codex#64531](https://github.com/openai/codex/issues/64531); seen on a Mac when the command leaves something running that holds its output). So an end counts also after its turn, and in a later one. While a command stands open that Codex has gone on from, Codex is asked what still runs (`thread/backgroundTerminals/list`, after 5 seconds, then less and less often), and a command that is missing twice in a row has ended. While the person is asked about one, it isn't looked for: it hasn't run (its `processId` is null). What still runs after the turn is asked for once in 10 minutes, or an agent whose command ended unsaid would never rest.

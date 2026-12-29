@@ -23,7 +23,7 @@ use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
-    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
+    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SaysPlan, SessionCommand,
     SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{HarnessId, PermissionMode};
@@ -770,15 +770,27 @@ impl Harness for AcpHarness {
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
         models: &mut [loft_protocol::ModelInfo],
-    ) -> Result<()> {
-        if self.pays_by_model() {
-            let binary = match binary {
-                Some(b) => b,
-                None => self.which(env)?,
-            };
-            pay::OpenCode::ask(&binary, env)?.say(models);
+    ) -> Result<Option<loft_harness::AskPlan>> {
+        if !self.pays_by_model() {
+            return Ok(None);
         }
-        Ok(())
+        let binary = match binary {
+            Some(b) => b,
+            None => self.which(env)?,
+        };
+        let (opencode, asked) = pay::OpenCode::ask(binary, env)?;
+        opencode.say(models);
+        Ok(asked.map(|asked| -> loft_harness::AskPlan { Box::new(move || asked.go_plan()) }))
+    }
+
+    fn says_plan(&self, model: Option<&str>) -> SaysPlan {
+        if self.id != HarnessId::OPENCODE {
+            SaysPlan::InSession
+        } else if model.is_some_and(aere_limits::opencode::is_on_go) {
+            SaysPlan::Apart
+        } else {
+            SaysPlan::NotOf
+        }
     }
 
     fn starts(&self, env: &HashMap<String, String>, binary: &Path) -> Result<()> {
@@ -848,13 +860,19 @@ impl Harness for AcpHarness {
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
     ) -> Result<Option<serde_json::Value>> {
-        if self.id != HarnessId::ANTIGRAVITY {
+        if !matches!(
+            self.id.as_str(),
+            HarnessId::ANTIGRAVITY | HarnessId::OPENCODE
+        ) {
             return Ok(None);
         }
         let binary = match binary {
             Some(b) => b,
             None => self.which(env)?,
         };
+        if self.id == HarnessId::OPENCODE {
+            return pay::go_plan(binary, env);
+        }
         let args = self.agent_args(&binary, env);
         let zone = &chrono::Local;
         probe_antigravity_usage(&binary, &args, env, self.auth_hint, COMMANDS_WAIT, zone).map(Some)
@@ -1944,7 +1962,7 @@ done
         // Other ACP agents don't say.
         let env = HashMap::new();
         assert!(
-            AcpHarness::opencode()
+            AcpHarness::copilot()
                 .plan_limits(&env, None)
                 .unwrap()
                 .is_none()

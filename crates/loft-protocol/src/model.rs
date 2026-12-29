@@ -1321,11 +1321,14 @@ impl<'a> ChatUse<'a> {
     /// As it was when a turn with this usage ended.
     pub fn said(usage: &'a Usage) -> Self {
         let whole = usage.whole.as_ref();
+        let at_rates = usage.at_rates || whole.is_some_and(|w| w.at_rates);
+        let cost = whole.and_then(|w| w.cost_usd);
         Self {
             reply: usage.reply.as_ref(),
             whole: whole.and_then(|w| w.tokens.as_ref()),
-            cost_usd: whole.and_then(|w| w.cost_usd),
-            at_rates: usage.at_rates || whole.is_some_and(|w| w.at_rates),
+            // A plan's chat for nothing has no price to tell.
+            cost_usd: cost.filter(|cost| !at_rates || *cost > 0.),
+            at_rates,
         }
     }
 
