@@ -82,11 +82,20 @@ impl Words {
 
     /// (Cut before it, so that it always stands there.)
     pub(crate) fn and_deleting(self, what: &str) -> Self {
-        let rest = one_line(&self.rest, 100);
+        self.and(&[format!("deleting {what}")])
+    }
+
+    /// "files, deleting build and pushing changes".
+    pub(crate) fn and(self, also: &[String]) -> Self {
+        let Some((last, before)) = also.split_last() else {
+            return self;
+        };
+        let mut rest = one_line(&self.rest, 100);
+        for one in before {
+            rest += &format!(", {one}");
+        }
         Self {
-            rest: format!("{rest} and deleting {what}")
-                .trim_start()
-                .to_owned(),
+            rest: format!("{rest} and {last}").trim_start().to_owned(),
             ..self
         }
     }
