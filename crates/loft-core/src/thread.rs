@@ -45,6 +45,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
+/// Of what the person is told that a chat goes on without.
+const MAX_WARNED: usize = 20;
 /// Of the threads that one notice names.
 const NAMED_THREADS: usize = 10;
 /// What an agent is sent to go on with a turn that was cut off.
@@ -130,6 +132,11 @@ pub(crate) enum ThreadCmd {
     Rest {
         agent: HarnessId,
         done: oneshot::Sender<()>,
+    },
+    /// Something of the project's that this chat goes on without: says
+    /// `text`, once.
+    Warn {
+        text: String,
     },
     /// A new version of `agent` was tried.
     NewVersion {
@@ -540,6 +547,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         setup_runs: None,
         files_found: None,
         session_given: None,
+        warned: Default::default(),
         files_asked: None,
         files_answered: Answers::default(),
         files_by_mode: false,
@@ -688,6 +696,8 @@ struct ThreadActor {
     files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
     /// What the running agent was given copies of: they stay as long.
     session_given: Option<GivenNow>,
+    /// What the person was told that this chat goes on without.
+    warned: std::collections::HashSet<String>,
     /// What the project's own files bring for the agent, asked about before
     /// it starts: the request asking, and what was found.
     files_asked: Option<(RequestId, Brings)>,
@@ -1042,6 +1052,13 @@ impl ThreadActor {
 
     fn on_command(&mut self, cmd: ThreadCmd) {
         match cmd {
+            ThreadCmd::Warn { text } => {
+                // (So many that nobody reads them: an agent that starts its tools again and again.)
+                if self.warned.len() < MAX_WARNED && self.warned.insert(text.clone()) {
+                    let level = NoticeLevel::Warning;
+                    self.on_harness_event(HarnessEvent::Notice { level, text });
+                }
+            }
             ThreadCmd::NewVersion { agent } => self.look_again_for_version(&agent),
             ThreadCmd::AskAgent {
                 title,
@@ -4493,18 +4510,19 @@ impl ThreadActor {
                 .mcp_bridge
                 .as_ref()
                 .map(|b| {
-                    vec![loft_harness::McpServer {
-                        name: "agentloft".into(),
+                    // Each is this program, which has only the session's key.
+                    let server = |name: &str, args: &[&str]| loft_harness::McpServer {
+                        name: name.into(),
                         command: b.exe.to_string_lossy().into_owned(),
-                        args: vec![
-                            "mcp".into(),
-                            "--thread".into(),
-                            self.thread.id.to_string(),
-                            "--home".into(),
-                            b.home.to_string_lossy().into_owned(),
-                        ],
+                        args: (args.iter().map(|arg| (*arg).to_owned()))
+                            .chain(["--home".into(), b.home.to_string_lossy().into_owned()])
+                            .collect(),
                         env: vec![crate::SESSION_PASS_ENV.into()],
-                    }]
+                    };
+                    let ours = server("agentloft", &["mcp", "--thread", self.thread.id.as_str()]);
+                    let tools = gives.tools.iter();
+                    let tools = tools.map(|(name, id)| server(name, &["tool", &id.to_string()]));
+                    std::iter::once(ours).chain(tools).collect()
                 })
                 .unwrap_or_default(),
             // Our own tools (browser panel, thread reading) don't need prompts,
@@ -4625,11 +4643,11 @@ impl ThreadActor {
                 // would end it.
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
             }
+            self.session_given = None;
             self.yes_not_told.append(&mut self.yes_on_its_way);
             if self.turn.is_none() {
                 self.say_not_told();
             }
-            self.session_given = None;
             self.background_work_gone();
             self.forget_unprompted(harness);
         }

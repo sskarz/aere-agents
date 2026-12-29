@@ -11,7 +11,7 @@ mod words;
 
 pub use line::{Line, Running, Shown};
 pub use playful::Playful;
-pub use words::{Kind, Step, Words, words};
+pub use words::{Kind, Step, Words, server, words};
 
 #[cfg(test)]
 mod line_tests;

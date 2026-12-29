@@ -20,6 +20,7 @@ aere-fetch = { path = "crates/aere-fetch" }
 aere-programs = { path = "crates/aere-programs" }
 aere-reader = { path = "crates/aere-reader" }
 aere-secure = { path = "crates/aere-secure" }
+aere-servers = { path = "crates/aere-servers" }
 aere-door = { path = "crates/aere-door" }
 aere-artifacts = { path = "crates/aere-artifacts" }
 aere-tools = { path = "crates/aere-tools" }

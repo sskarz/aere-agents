@@ -87,12 +87,12 @@ enum Pending {
     Defaults(Option<Held>),
     /// Letting go of that thread.
     LetGo,
-    /// What the person allowed after its reviewer refused it.
-    AllowHeld,
     /// The project's skills, before the conversation opens.
     GiveSkills,
     /// The person's settings, for their own instructions.
     OwnWords,
+    /// What the person allowed after its reviewer refused it.
+    AllowHeld,
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -1804,14 +1804,6 @@ impl Translator {
                 return out;
             }
             Pending::LetGo => return vec![],
-            Pending::AllowHeld => {
-                let failed = v.get("error").is_some();
-                let notice = failed.then(|| HarnessEvent::Notice {
-                    level: NoticeLevel::Warning,
-                    text: "Codex didn't take what you allowed. It may hold it back again.".into(),
-                });
-                return notice.map(Out::Event).into_iter().collect();
-            }
             Pending::GiveSkills => {
                 let mut out = Vec::new();
                 if v.get("error").is_some() {
@@ -1837,6 +1829,14 @@ impl Translator {
                 });
                 out.extend(self.open_thread());
                 return out;
+            }
+            Pending::AllowHeld => {
+                let failed = v.get("error").is_some();
+                let notice = failed.then(|| HarnessEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Codex didn't take what you allowed. It may hold it back again.".into(),
+                });
+                return notice.map(Out::Event).into_iter().collect();
             }
             Pending::Terminals => {
                 if self.pending.values().any(|p| *p == Pending::Terminals) {
@@ -2002,9 +2002,9 @@ impl Translator {
                 | Pending::Settings(_)
                 | Pending::Defaults(_)
                 | Pending::LetGo
-                | Pending::AllowHeld
                 | Pending::GiveSkills
                 | Pending::OwnWords
+                | Pending::AllowHeld
                 | Pending::Terminals
                 | Pending::GoalShow
                 | Pending::GoalSay(_)
@@ -2103,9 +2103,9 @@ impl Translator {
             | Pending::Settings(_)
             | Pending::Defaults(_)
             | Pending::LetGo
-            | Pending::AllowHeld
             | Pending::GiveSkills
             | Pending::OwnWords
+            | Pending::AllowHeld
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],

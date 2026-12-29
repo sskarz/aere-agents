@@ -2,6 +2,7 @@
 //! What the person gives a project for its agents: words for every chat, skills, and folders beside its own. [`Given`] is what the engine has of it,
 //! for whoever shows it; [`GivenView`] is where the person changes it, a part on each page of the project's settings.
 
+use super::tools::{self, Act};
 use super::{Asking, went_away};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
@@ -11,6 +12,7 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -20,9 +22,9 @@ use gpui_kit::{
 };
 use loft_protocol::{
     ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectFolder, ProjectId,
-    ProjectSkill, Request, Response,
+    ProjectSkill, ProjectTool, Request, Response,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -43,6 +45,8 @@ pub(crate) struct Given {
     asking: Asking,
     /// So many changes were made here. What was asked before one is old.
     changes: u64,
+    /// The tools that are being tried.
+    pub checking: HashSet<String>,
     was_connected: bool,
     _subs: [Subscription; 2],
 }
@@ -74,6 +78,7 @@ impl Given {
             problem: None,
             asking: Asking::default(),
             changes: 0,
+            checking: HashSet::new(),
             _subs: subs,
         };
         this.ask(cx);
@@ -144,12 +149,40 @@ impl Given {
             then(problem, cx);
         });
     }
+
+    /// What can be done with a tool, but for what changes the project.
+    pub fn act(
+        &mut self,
+        act: Act,
+        tool: &ProjectTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (store, project) = (&self.store, &self.project);
+        match act {
+            Act::Edit => tools::open_card(store, project, Some(tool), window, cx),
+            Act::SignIn => tools::sign_in(store, project, &tool.id, &tool.name, cx),
+            Act::StopSignIn => tools::stop_sign_in(store, project, &tool.id, cx),
+            Act::Check if self.checking.insert(tool.id.clone()) => {
+                let (this, id) = (cx.weak_entity(), tool.id.clone());
+                tools::check(store, project, tool, cx, move |cx| {
+                    _ = this.update(cx, |this, cx| {
+                        this.checking.remove(&id);
+                        cx.notify();
+                    });
+                });
+                cx.notify();
+            }
+            Act::Check | Act::SignOut | Act::Turn(_) | Act::Remove => {}
+        }
+    }
 }
 
 /// Where something that is said belongs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
     Instructions,
+    Tools,
     Skills,
     Folders,
 }
@@ -439,7 +472,38 @@ impl GivenView {
         });
     }
 
+    fn act(
+        &mut self,
+        act: Act,
+        (ix, tool): (usize, &ProjectTool),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = tool.id.clone();
+        match act {
+            Act::Turn(is_on) => {
+                let change = ContextChange::TurnTool { id, is_on };
+                self.change(Part::Tools, change, cx, |_, _, _| {});
+            }
+            Act::SignOut => {
+                let change = ContextChange::SignOutOfTool { id };
+                self.change(Part::Tools, change, cx, |_, _, _| {});
+            }
+            Act::Remove => {
+                let change = ContextChange::RemoveTool { id: id.clone() };
+                let back = ContextChange::RestoreTool { id };
+                let name = tools::Look::of(tool).name.into();
+                self.remove(change, back, (Part::Tools, ix, name), cx);
+            }
+            act => (self.given.clone()).update(cx, |given, cx| given.act(act, tool, window, cx)),
+        }
+    }
+
     pub fn add(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
+        if part == Part::Tools {
+            tools::open_card(&self.store, &self.project, None, window, cx);
+            return;
+        }
         let view = cx.weak_entity();
         pick_folder(&self.store, window, cx, move |path, cx| {
             let change = match part {
@@ -600,24 +664,27 @@ impl GivenView {
         block("Instructions", vec![body.into_any_element()], p)
     }
 
-    /// Skills or folders, on a sheet of their own.
-    fn list(
+    /// Tools and skills, or folders, on a sheet of their own.
+    fn list<const N: usize>(
         &self,
-        part: Part,
         title: &'static str,
-        rows: Vec<AnyElement>,
+        parts: [(Part, Vec<AnyElement>); N],
         none: &'static str,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut rows = self.rows(part, rows, p, cx);
+        let (mut said, mut rows) = (Vec::new(), Vec::new());
+        for (part, of_it) in parts {
+            said.extend(self.said_of(part, p));
+            rows.extend(self.rows(part, of_it, p, cx));
+        }
         if rows.is_empty() {
             rows.push(nothing(none, p));
         }
         v_flex()
             .w_full()
             .gap(px(8.))
-            .children(self.said_of(part, p))
+            .children(said)
             .child(block(title, rows, p))
             .into_any_element()
     }
@@ -649,6 +716,102 @@ impl GivenView {
             rows.insert(at, row.into_any_element());
         }
         rows
+    }
+
+    fn tool(
+        &self,
+        ix: usize,
+        tool: &ProjectTool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let look = tools::Look::of(tool);
+        let is_checking = self.given.read(cx).checking.contains(&tool.id);
+        let is_elsewhere = self.store.read(cx).is_elsewhere();
+        let line_of_it = match is_checking {
+            true => "Checking…".into(),
+            false => look.line,
+        };
+        let is_bad = look.is_bad && !is_checking;
+        let acts = |act: Act| {
+            let tool = tool.clone();
+            cx.listener(move |this, _: &gpui_kit::ClickEvent, window, cx| {
+                this.act(act, (ix, &tool), window, cx);
+            })
+        };
+        let button = |id: &'static str, words: &'static str, act: Act| {
+            Button::new((id, ix))
+                .cursor_pointer()
+                .small()
+                .label(words)
+                .on_click(acts(act))
+        };
+        // (Its page answers to the computer the engine is on.)
+        let sign_in = match look.sign_in {
+            tools::SignIn::Waiting => Some(button("stop-sign-in", "Cancel", Act::StopSignIn)),
+            state if state.is_wanted() && !is_elsewhere => {
+                Some(button("sign-in", "Sign In", Act::SignIn))
+            }
+            _ => None,
+        };
+        let switched = tool.clone();
+        let switch = Switch::new(("tool", ix))
+            .cursor_pointer()
+            .small()
+            .checked(tool.is_on)
+            .on_click(cx.listener(move |this, is_on: &bool, window, cx| {
+                this.act(Act::Turn(*is_on), (ix, &switched), window, cx);
+            }));
+        let switch = div().child(switch);
+        let more = Button::new(("tool-options", ix));
+        #[cfg(all(test, feature = "test-support"))]
+        let (switch, more, sign_in) = {
+            let words = |what: &str| format!("{what} {}", look.name);
+            let (turn, options, signs) = (words("turn"), words("options"), words("sign in"));
+            (
+                switch.debug_selector(move || turn),
+                more.debug_selector(move || options),
+                sign_in.map(|button| button.debug_selector(move || signs)),
+            )
+        };
+        let (view, of) = (cx.weak_entity(), tool.clone());
+        let more = more
+            .cursor_pointer()
+            .icon(IconName::Ellipsis)
+            .ghost()
+            .xsmall()
+            .tooltip("Options")
+            .dropdown_menu(move |menu, _, _| {
+                let (view, tool) = (view.clone(), of.clone());
+                tools::menu(menu, &of, is_elsewhere, move |act, window, cx| {
+                    _ = view.update(cx, |this, cx| this.act(act, (ix, &tool), window, cx));
+                })
+            });
+        line()
+            .child(tools::plug(32., p))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(look.name))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if is_bad { p.danger } else { p.muted_foreground })
+                            .child(line_of_it),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(p.muted_foreground)
+                            .child(look.detail),
+                    ),
+            )
+            .children(sign_in)
+            .child(more)
+            .child(switch)
+            .into_any_element()
     }
 
     fn skill(
@@ -818,6 +981,11 @@ pub(crate) fn letter(name: &str, side: f32, p: &Palette) -> gpui_kit::Div {
     let first: String = first
         .map(|c| c.to_uppercase().collect())
         .unwrap_or_default();
+    tile(side, p).child(crate::ink::title(side * 0.44).child(first))
+}
+
+/// What such a picture is on.
+pub(crate) fn tile(side: f32, p: &Palette) -> gpui_kit::Div {
     div()
         .flex_none()
         .size(px(side))
@@ -829,7 +997,6 @@ pub(crate) fn letter(name: &str, side: f32, p: &Palette) -> gpui_kit::Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(crate::ink::title(side * 0.44).child(first))
 }
 
 /// The last part of a path, whichever system it is from.
@@ -861,18 +1028,22 @@ impl Render for GivenView {
         };
         place.child(match self.part {
             Part::Instructions => self.instructions(&p, cx),
-            Part::Skills => {
+            Part::Tools | Part::Skills => {
+                let tools = context.tools.iter().enumerate();
+                let tools = tools.map(|(ix, tool)| self.tool(ix, tool, &p, cx));
+                let tools = tools.collect();
                 let skills = context.skills.iter().enumerate();
                 let skills = skills.map(|(ix, skill)| self.skill(ix, skill, &p, cx));
                 let skills = skills.collect();
+                let rows = [(Part::Tools, tools), (Part::Skills, skills)];
                 let none = "No tools or skills yet.";
-                self.list(self.part, "Only in this project", skills, none, &p, cx)
+                self.list("Only in this project", rows, none, &p, cx)
             }
             Part::Folders => {
                 let folders = context.folders.iter().enumerate();
                 let folders = folders.map(|(ix, folder)| self.folder(ix, folder, &p, cx));
-                let folders = folders.collect();
-                self.list(self.part, "", folders, "No folders yet.", &p, cx)
+                let folders = [(Part::Folders, folders.collect())];
+                self.list("", folders, "No folders yet.", &p, cx)
             }
         })
     }

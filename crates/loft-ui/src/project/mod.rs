@@ -23,6 +23,7 @@ mod shelf;
 pub(crate) mod thread_panel;
 mod thread_row;
 pub(crate) mod threads;
+pub(crate) mod tools;
 
 pub(crate) use thread_row::tip;
 

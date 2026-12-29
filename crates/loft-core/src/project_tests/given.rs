@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 /// An agent that takes this much, and says how it was started. It runs what
 /// stands in a `.hook`, wherever that is.
-struct Taker(Takes, mpsc::UnboundedSender<(SessionConfig, SessionEnds)>);
+pub(super) struct Taker(Takes, mpsc::UnboundedSender<(SessionConfig, SessionEnds)>);
 
 impl Harness for Taker {
     fn id(&self) -> HarnessId {
@@ -39,17 +39,17 @@ impl Harness for Taker {
     }
 }
 
-const ALL: Takes = Takes {
+pub(super) const ALL: Takes = Takes {
     instructions: Some(Words::File),
     skills: Some(SkillsIn::Agents),
     folders: true,
 };
 
-struct Place {
-    dir: tempfile::TempDir,
-    core: Arc<Core>,
-    project: ProjectId,
-    sessions: mpsc::UnboundedReceiver<(SessionConfig, SessionEnds)>,
+pub(super) struct Place {
+    pub dir: tempfile::TempDir,
+    pub core: Arc<Core>,
+    pub project: ProjectId,
+    pub sessions: mpsc::UnboundedReceiver<(SessionConfig, SessionEnds)>,
 }
 
 /// The copies for agents can't be written, and so not taken away either.
@@ -63,6 +63,11 @@ impl Drop for Place {
 
 impl Place {
     async fn new(takes: Takes) -> Self {
+        Self::with(takes, |_, _| {}).await
+    }
+
+    /// With what `change` changes of the engine's options, in that folder.
+    pub(super) async fn with(takes: Takes, change: impl FnOnce(&Path, &mut CoreOptions)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for name in ["work", "aere", "more", "skills/letters", "skills/maths"] {
             std::fs::create_dir_all(dir.path().join(name)).unwrap();
@@ -72,17 +77,19 @@ impl Place {
             std::fs::write(dir.path().join(format!("skills/{name}/SKILL.md")), text).unwrap();
         }
         let (tx, sessions) = mpsc::unbounded_channel();
+        let mut options = CoreOptions {
+            paths: Some(loft_config::Paths::new(dir.path().join("aere"))),
+            chats_dir: dir.path().join("chats"),
+            attachments_dir: dir.path().join("attachments"),
+            secrets_dir: dir.path().join("secrets"),
+            worktrees_dir: dir.path().join("worktrees"),
+            ..Default::default()
+        };
+        change(dir.path(), &mut options);
         let core = Core::new(
             Store::open(&dir.path().join("db.sqlite")).unwrap(),
             vec![Arc::new(Taker(takes, tx))],
-            CoreOptions {
-                paths: Some(loft_config::Paths::new(dir.path().join("aere"))),
-                chats_dir: dir.path().join("chats"),
-                attachments_dir: dir.path().join("attachments"),
-                secrets_dir: dir.path().join("secrets"),
-                worktrees_dir: dir.path().join("worktrees"),
-                ..Default::default()
-            },
+            options,
         );
         let path = dir.path().join("work").to_string_lossy().into_owned();
         let add = Request::AddProject { path, name: None };
@@ -103,7 +110,7 @@ impl Place {
         path.to_string_lossy().into_owned()
     }
 
-    async fn tries(&self, change: ContextChange) -> crate::CoreResult<ProjectContext> {
+    pub(super) async fn tries(&self, change: ContextChange) -> crate::CoreResult<ProjectContext> {
         let change = Request::ChangeProjectContext {
             project_id: self.project.clone(),
             change,
@@ -114,7 +121,7 @@ impl Place {
         }
     }
 
-    async fn gives(&self, change: ContextChange) -> ProjectContext {
+    pub(super) async fn gives(&self, change: ContextChange) -> ProjectContext {
         self.tries(change).await.unwrap()
     }
 
@@ -165,7 +172,7 @@ impl Place {
         files.collect()
     }
 
-    async fn starts(&mut self, thread: &ThreadId) -> (SessionConfig, SessionEnds) {
+    pub(super) async fn starts(&mut self, thread: &ThreadId) -> (SessionConfig, SessionEnds) {
         self.send(thread).await;
         self.started().await
     }
@@ -176,7 +183,7 @@ impl Place {
     }
 
     /// The agent is done with its turn and gone, and the chat has seen it.
-    async fn ends(&self, thread: &ThreadId, ends: &SessionEnds) {
+    pub(super) async fn ends(&self, thread: &ThreadId, ends: &SessionEnds) {
         ends.events.send(HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed,
             error: None,
@@ -195,7 +202,7 @@ impl Place {
         crate::lock(&self.core.agents_folders).contains_key(thread)
     }
 
-    async fn thread(&self) -> ThreadId {
+    pub(super) async fn thread(&self) -> ThreadId {
         let make = Request::CreateThread {
             project_id: self.project.clone(),
             harness: HarnessId(HarnessId::FAKE.into()),
@@ -207,7 +214,7 @@ impl Place {
         }
     }
 
-    fn told(&self, thread: &ThreadId) -> Vec<String> {
+    pub(super) fn told(&self, thread: &ThreadId) -> Vec<String> {
         let (_, _, items, _) = thread_snapshot(&self.core, thread);
         let notices = items.into_iter().filter_map(|item| match item.body {
             ItemBody::Notice { text, .. } => Some(text),

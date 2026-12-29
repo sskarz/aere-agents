@@ -100,19 +100,29 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         }
         next = Some(Bytes::from(said));
     }
-    let (hears, says) = tokio::io::split(stream);
+    let (hears, mut says) = tokio::io::split(stream);
     let (out_tx, waiting) = outbox_of(agent.as_ref());
-    let inbox = match &agent {
+    let mut inbox = match &agent {
         Some(agent) => Inbox::of_an_agent(hears, agent.unheard()),
         None => Inbox::of_the_app(hears),
     };
-    // A read error (a message too long, a reset) ends the connection.
-    let frames = futures::stream::unfold(inbox, |mut inbox| async {
-        let frame = inbox.next().await.ok()?;
-        Some((frame, inbox))
-    });
-    let frames = futures::stream::iter(next).chain(frames);
     let serve = async {
+        // The same of an agent: whether it is one of its project's tools.
+        if let Some(agent) = &agent {
+            let Ok(said) = inbox.next().await else {
+                return;
+            };
+            if let Ok(ClientMsg::Tool { id }) = serde_json::from_slice(&said) {
+                return crate::tool::serve(inbox, &mut says, hub.core, agent, id).await;
+            }
+            next = Some(said);
+        }
+        // A read error (a message too long, a reset) ends the connection.
+        let frames = futures::stream::unfold(inbox, |mut inbox| async {
+            let frame = inbox.next().await.ok()?;
+            Some((frame, inbox))
+        });
+        let frames = futures::stream::iter(next).chain(frames);
         let frames = pin!(frames);
         let mut write = pin!(write_all(waiting, says));
         tokio::select! {
@@ -157,7 +167,10 @@ async fn write_all(mut waiting: Queue, mut to: impl AsyncWrite + Unpin) {
 }
 
 /// A length of four bytes, then `message`.
-async fn write_message(message: &[u8], to: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+pub(crate) async fn write_message(
+    message: &[u8],
+    to: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
     let length = u32::try_from(message.len()).map_err(io::Error::other)?;
     let length = length.to_be_bytes();
     if message.len() < PIECE {
@@ -374,7 +387,10 @@ where
             }
         };
         match msg {
-            ClientMsg::Key { .. } | ClientMsg::Attach | ClientMsg::Hello(_) => {}
+            ClientMsg::Key { .. }
+            | ClientMsg::Attach
+            | ClientMsg::Tool { .. }
+            | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
                     let Some(permit) = agent.slot() else {

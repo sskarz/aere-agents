@@ -18,6 +18,7 @@ mod mcp_tabs;
 mod outbox;
 mod pictures;
 mod reaper;
+pub mod tool;
 pub mod web;
 
 use anyhow::{Context as _, Result};

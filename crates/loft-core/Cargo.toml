@@ -15,6 +15,7 @@ aere-programs.workspace = true
 aere-artifacts.workspace = true
 aere-inbox.workspace = true
 aere-kit.workspace = true
+aere-servers.workspace = true
 aere-notes.workspace = true
 aere-tools.workspace = true
 aere-wire.workspace = true

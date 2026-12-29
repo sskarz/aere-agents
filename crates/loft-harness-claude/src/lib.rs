@@ -225,8 +225,8 @@ impl Harness for ClaudeHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let mut t = Translator::new();
-        t.given = pay::Given::of(&cfg.env);
         t.instructions = instructions(&cfg);
+        t.given = pay::Given::of(&cfg.env);
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();

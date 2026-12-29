@@ -831,3 +831,497 @@ fn what_was_removed_or_left_half_made_goes_after_a_day() {
     assert!(why(kit.put_back(&removed)).contains("isn’t there"));
     assert_eq!(kit.skills().unwrap().len(), 1);
 }
+
+mod tools {
+    use super::*;
+    use crate::tools::MAX_TOOLS;
+    use crate::{Draft, Found, Keys, Tool};
+    use aere_servers::{Launch, Wanted};
+
+    fn draft(name: &str, target: &str, keys: &[(&str, Option<&str>)]) -> Draft {
+        let keys = keys
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.map(str::to_owned)));
+        Draft {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            target: target.into(),
+            keys: keys.collect(),
+        }
+    }
+
+    fn discord() -> Draft {
+        draft(
+            "Discord",
+            "npx -y mcp-discord",
+            &[("DISCORD_TOKEN", Some("secret-token"))],
+        )
+    }
+
+    fn kit(dir: &tempfile::TempDir) -> Kit {
+        Kits::new(dir.path().join("kits")).of(Uuid::new_v4())
+    }
+
+    fn keys(list: &[(&str, &str)]) -> Keys {
+        list.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn add(kit: &Kit, draft: Draft) -> Tool {
+        let id = draft.id;
+        kit.save_tool(draft, None).unwrap();
+        kit.tool(id).unwrap()
+    }
+
+    /// Every file of the kit that has `text` in it.
+    fn files_with(kit: &Kit, text: &str) -> Vec<String> {
+        let files = std::fs::read_dir(&kit.folder)
+            .unwrap()
+            .map(|file| file.unwrap().path());
+        let has = files.filter(|file| std::fs::read_to_string(file).unwrap().contains(text));
+        has.map(|file| file.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_servers_name_is_safe_and_stays() {
+        let id = Uuid::parse_str("00000000-0000-4000-8000-000000003f9a").unwrap();
+        let name = |name: &str| {
+            let tool = r#"{"id":"00000000-0000-4000-8000-000000003f9a","name":"","target":"x"}"#;
+            let tool: Tool = serde_json::from_str(tool).unwrap();
+            assert_eq!((tool.id, tool.is_on), (id, true));
+            Tool {
+                name: name.into(),
+                ..tool
+            }
+            .server_name()
+        };
+        for (typed, expected) in [
+            ("Discord", "discord_3f9a"),
+            ("  My  Tool! ", "my-tool_3f9a"),
+            ("DISCORD?", "discord_3f9a"),
+            ("Aere", "my-aere_3f9a"),
+            ("agentloft", "my-agentloft_3f9a"),
+            ("日本", "tool_3f9a"),
+            ("a very long name for a tool", "a-very-long-name-for_3f9a"),
+        ] {
+            assert_eq!(name(typed), expected);
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        add(&kit, discord());
+        let wrong = |name: &str, target: &str, keys: &[(&str, Option<&str>)]| {
+            kit.drafted(draft(name, target, keys))
+                .map(|_| ())
+                .err()
+                .map(|why| why.0)
+        };
+        for (name, target, keys, expected) in [
+            ("", "x", &[][..], "Give it a name."),
+            (
+                "discord ",
+                "x",
+                &[],
+                "This project already has a tool called discord.",
+            ),
+            (
+                &"x".repeat(41),
+                "x",
+                &[],
+                "Use a shorter name (40 letters or fewer).",
+            ),
+            (
+                "T",
+                " ",
+                &[],
+                "Type the command it runs, or its web address.",
+            ),
+            ("T", "a\nb", &[], "Type the command on one line."),
+            (
+                "T",
+                "DISCORD_TOKEN=very-secret npx x",
+                &[],
+                "Add DISCORD_TOKEN as a key instead of typing it before the command.",
+            ),
+            ("T", "https://", &[], "That isn’t a web address."),
+            (
+                "T",
+                "http://example.com",
+                &[],
+                "Use an address that starts with https.",
+            ),
+            (
+                "T",
+                "x",
+                &[("", Some("v"))],
+                "Type each key’s name, like DISCORD_TOKEN.",
+            ),
+            (
+                "T",
+                "https://a.example",
+                &[("", Some("v"))],
+                "Type the header each key goes in, like Authorization.",
+            ),
+            (
+                "T",
+                "x",
+                &[("A B", Some("v"))],
+                "“A B” can’t be a key’s name. Use letters, numbers and underscores.",
+            ),
+            (
+                "T",
+                "https://a.example",
+                &[("A_B", Some("v"))],
+                "“A_B” can’t be a header’s name. Use letters, numbers and dashes.",
+            ),
+            (
+                "T",
+                "x",
+                &[("LD_PRELOAD", Some("v"))],
+                "“LD_PRELOAD” can’t be set here.",
+            ),
+            (
+                "T",
+                "x",
+                &[("Path", Some("v"))],
+                "“Path” can’t be set here.",
+            ),
+            (
+                "T",
+                "https://a.example",
+                &[("Host", Some("v"))],
+                "“Host” can’t be set here.",
+            ),
+            (
+                "T",
+                "x",
+                &[("K", Some("v")), ("k", Some("v"))],
+                "k is there twice.",
+            ),
+            ("T", "x", &[("K", Some(" "))], "Paste the key for K."),
+            ("T", "x", &[("K", None)], "Paste the key for K."),
+            (
+                "T",
+                "x",
+                &[("K", Some("a\nb"))],
+                "The key for K has a line break or another hidden character in it. Paste it again.",
+            ),
+            (
+                "T",
+                "x",
+                &[
+                    ("A", Some("v")),
+                    ("B", Some("v")),
+                    ("C", Some("v")),
+                    ("D", Some("v")),
+                    ("E", Some("v")),
+                    ("F", Some("v")),
+                    ("G", Some("v")),
+                ],
+                "A tool can have 6 keys.",
+            ),
+        ] {
+            assert_eq!(
+                wrong(name, target, keys).as_deref(),
+                Some(expected),
+                "{name:?} {target:?}"
+            );
+        }
+        assert!(
+            wrong("T", "./server", &[])
+                .unwrap()
+                .starts_with("Type the program’s whole path")
+        );
+        assert_eq!(wrong(" T ", "x y", &[("", None), ("K", Some(" v "))]), None);
+        for n in 1..MAX_TOOLS {
+            add(&kit, draft(&format!("T{n}"), "x", &[]));
+        }
+        assert_eq!(
+            wrong("T", "x", &[]).as_deref(),
+            Some("A project can have 20 tools of its own.")
+        );
+    }
+
+    #[test]
+    fn a_key_is_in_one_file_and_nowhere_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let printed = format!("{:?}", discord());
+        assert!(!printed.contains("secret-token"), "{printed}");
+        let tool = add(&kit, discord());
+        assert_eq!(files_with(&kit, "secret-token"), ["keys.json"]);
+        assert_eq!(files_with(&kit, "DISCORD_TOKEN").len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(kit.folder.join("keys.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The saved one stays, a new one beside it comes, one that isn't named goes.
+        let change = |keys| {
+            kit.save_tool(
+                Draft {
+                    id: tool.id,
+                    ..draft("Chat", "npx x", keys)
+                },
+                None,
+            )
+            .unwrap()
+        };
+        change(&[("DISCORD_TOKEN", None), ("OTHER", Some("another-key"))]);
+        assert_eq!(
+            kit.keys_of(tool.id).unwrap(),
+            keys(&[("DISCORD_TOKEN", "secret-token"), ("OTHER", "another-key")])
+        );
+        change(&[("OTHER", None)]);
+        assert_eq!(
+            kit.keys_of(tool.id).unwrap(),
+            keys(&[("OTHER", "another-key")])
+        );
+        change(&[]);
+        assert!(!kit.folder.join("keys.json").exists());
+        assert_eq!(kit.tools().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_tool_that_is_removed_takes_its_keys_and_comes_back_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let (first, second) = (add(&kit, discord()), add(&kit, draft("Second", "x", &[])));
+        kit.keep_sign_in(&first, "their sign-in").unwrap();
+        kit.remove_tool(first.id).unwrap();
+        assert_eq!(kit.tools().unwrap(), [second]);
+        assert!(
+            files_with(&kit, "secret-token").is_empty()
+                && files_with(&kit, "their sign-in").is_empty()
+        );
+        kit.put_tool_back(first.id).unwrap();
+        assert_eq!(kit.tools().unwrap()[0].id, first.id, "where it was");
+        assert_eq!(
+            kit.keys_of(first.id).unwrap(),
+            keys(&[("DISCORD_TOKEN", "secret-token")])
+        );
+        assert_eq!(
+            kit.sign_in_of(first.id).unwrap().as_deref(),
+            Some("their sign-in")
+        );
+        kit.put_tool_back(first.id).unwrap();
+        assert_eq!(kit.tools().unwrap().len(), 2, "once");
+        kit.remove_tool(first.id).unwrap();
+        kit.forget().unwrap();
+        assert!(kit.put_tool_back(first.id).is_err(), "the project is gone");
+    }
+
+    /// Its service is told, once, and only when nobody can have it back.
+    #[test]
+    fn a_tool_that_cant_come_back_gives_up_its_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let (first, second) = (add(&kit, discord()), add(&kit, draft("Second", "x", &[])));
+        kit.keep_sign_in(&first, "their sign-in").unwrap();
+        let out = |id| kit.remove_tool(id).unwrap().unwrap();
+        let before = out(first.id);
+        kit.put_tool_back(first.id).unwrap();
+        assert_eq!(kit.let_go(before.time), None, "it was put back");
+        let now = out(first.id);
+        assert_eq!(kit.all_sign_ins(), ["their sign-in"]);
+        assert_eq!(kit.let_go(before.time), None, "another time");
+        assert_eq!(kit.let_go(now.time).as_deref(), Some("their sign-in"));
+        assert_eq!(kit.let_go(now.time), None);
+        assert!(kit.put_tool_back(first.id).is_err());
+        assert!(kit.all_sign_ins().is_empty());
+        assert_eq!(kit.remove_tool(first.id), Ok(None), "it is gone");
+
+        // The one taken out after it takes its place.
+        kit.keep_sign_in(&second, "another").unwrap();
+        assert_eq!(out(second.id).gone, None);
+        let third = add(&kit, draft("Third", "x", &[]));
+        assert_eq!(out(third.id).gone.as_deref(), Some("another"));
+    }
+
+    #[test]
+    fn what_is_damaged_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let tool = add(&kit, discord());
+        for (file, ends) in [
+            ("keys.json", r#"{"keys": secret-token"#),
+            ("tools.json", "{"),
+        ] {
+            let good = std::fs::read(kit.folder.join(file)).unwrap();
+            std::fs::write(kit.folder.join(file), ends).unwrap();
+            let keep = Draft {
+                id: tool.id,
+                ..draft("Discord", "x", &[("DISCORD_TOKEN", None)])
+            };
+            for refused in [
+                kit.save_tool(keep, None).map(|_| ()),
+                kit.save_tool(draft("New", "x", &[("K", Some("v"))]), None)
+                    .map(|_| ()),
+                kit.remove_tool(tool.id).map(|_| ()),
+            ] {
+                let why = refused.unwrap_err().0;
+                assert!(
+                    why.contains("damaged") && !why.contains("secret-token"),
+                    "{why}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(kit.folder.join(file)).unwrap(),
+                ends
+            );
+            std::fs::write(kit.folder.join(file), good).unwrap();
+        }
+        assert_eq!(kit.tools().unwrap(), [tool]);
+    }
+
+    #[test]
+    fn a_problem_is_over_only_when_something_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let tool = add(&kit, discord());
+        let note = |found| {
+            kit.note_tool(&tool, &found).unwrap();
+            let now = kit.tool(tool.id).unwrap();
+            (now.problem, now.tool_count)
+        };
+        let fails = |is_known_at_start| Found::Fails {
+            why: "No.".into(),
+            is_known_at_start,
+        };
+        assert_eq!(note(Found::Works(3)), (None, Some(3)));
+        assert_eq!(note(fails(false)), (Some("No.".into()), Some(3)));
+        assert_eq!(note(Found::Starts).0.as_deref(), Some("No."));
+        assert_eq!(note(Found::Works(4)), (None, Some(4)));
+        note(fails(true));
+        assert_eq!(note(Found::Starts).0, None);
+        // Nothing is noted of one that is another by now.
+        let old = Tool {
+            target: "y".into(),
+            ..tool.clone()
+        };
+        assert!(!kit.note_tool(&old, &fails(false)).unwrap());
+    }
+
+    #[test]
+    fn a_sign_in_is_for_one_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let tool = add(&kit, draft("Web", "https://a.example/mcp", &[]));
+        let wants = |more| Found::Wants {
+            wanted: Wanted {
+                metadata: Some("https://a.example/m".into()),
+                scope: None,
+                more,
+            },
+            why: (!more).then(|| "Sign in.".into()),
+        };
+        let now = || kit.tool(tool.id).unwrap();
+        kit.note_tool(&tool, &wants(false)).unwrap();
+        assert!(now().problem.is_some() && now().sign_in.unwrap().is_wanted);
+        assert!(kit.keep_sign_in(&tool, "first").unwrap());
+        let signed_in = now().sign_in.unwrap();
+        assert!(signed_in.is_done && !signed_in.is_wanted && now().problem.is_none());
+        assert_eq!(
+            signed_in.said.metadata.as_deref(),
+            Some("https://a.example/m")
+        );
+        // It wants more: a check that works doesn't end that, a new sign-in does.
+        kit.note_tool(&tool, &wants(true)).unwrap();
+        kit.note_tool(&tool, &Found::Works(1)).unwrap();
+        assert!(now().sign_in.unwrap().is_wanted);
+        // A renewal is of the one that was read.
+        assert!(!kit.renew_sign_in(tool.id, "other", "second").unwrap());
+        assert!(kit.renew_sign_in(tool.id, "first", "second").unwrap());
+        assert_eq!(kit.drop_sign_in(tool.id, Some("first")).unwrap(), None);
+        assert_eq!(kit.sign_in_of(tool.id).unwrap().as_deref(), Some("second"));
+        // Another name keeps it, another address or a key of its own doesn't.
+        let as_ = |name, target, keys: &[(&str, Option<&str>)]| Draft {
+            id: tool.id,
+            ..draft(name, target, keys)
+        };
+        assert_eq!(
+            kit.save_tool(as_("Name", "https://a.example/mcp", &[]), None)
+                .unwrap(),
+            None
+        );
+        assert!(now().sign_in.unwrap().is_done);
+        assert_eq!(
+            kit.save_tool(as_("Name", "https://b.example/mcp", &[]), None)
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            (now().sign_in, kit.sign_in_of(tool.id).unwrap()),
+            (None, None)
+        );
+        assert!(
+            !kit.keep_sign_in(&tool, "late").unwrap(),
+            "made for the old address"
+        );
+        let there = now();
+        assert!(kit.keep_sign_in(&there, "third").unwrap());
+        let own = [("authorization", Some("Bearer mine-1"))];
+        assert_eq!(
+            kit.save_tool(as_("Name", "https://b.example/mcp", &own), None)
+                .unwrap()
+                .as_deref(),
+            Some("third")
+        );
+        assert_eq!(files_with(&kit, "third"), <[String; 0]>::default());
+    }
+
+    #[test]
+    fn a_tool_starts_with_its_keys_and_never_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = kit(&dir);
+        let tool = add(&kit, discord());
+        let launch = |tool: &Tool, given: &[(&str, &str)]| {
+            tool.launch(&keys(given), Some("/bin")).map_err(|why| why.0)
+        };
+        assert_eq!(
+            launch(&tool, &[]).unwrap_err(),
+            "Its key DISCORD_TOKEN is missing."
+        );
+        let Ok(Launch::Program {
+            command,
+            args,
+            keys: given,
+            path,
+            folder: None,
+        }) = launch(&tool, &[("DISCORD_TOKEN", "k"), ("OTHER", "o")])
+        else {
+            panic!("it is a program");
+        };
+        assert_eq!(
+            (command.as_str(), args, given, path.as_deref()),
+            (
+                "npx",
+                vec!["-y".into(), "mcp-discord".into()],
+                keys(&[("DISCORD_TOKEN", "k")]),
+                Some("/bin")
+            )
+        );
+        let web = Tool {
+            target: "https://a.example/mcp".into(),
+            key_names: vec![],
+            ..tool.clone()
+        };
+        assert!(matches!(launch(&web, &[]), Ok(Launch::Web { .. })));
+        // (Out of a file that somebody else wrote.)
+        let plain = Tool {
+            target: "http://a.example/mcp".into(),
+            ..web
+        };
+        assert!(launch(&plain, &[]).is_err());
+    }
+}

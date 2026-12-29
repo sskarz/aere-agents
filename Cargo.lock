@@ -165,6 +165,7 @@ dependencies = [
  "aere-inbox",
  "aere-notes",
  "aere-secure",
+ "aere-steps",
  "aere-wire",
  "base64 0.22.1",
  "futures",
@@ -216,6 +217,7 @@ dependencies = [
 name = "aere-kit"
 version = "0.0.0"
 dependencies = [
+ "aere-servers",
  "cap-fs-ext",
  "cap-std",
  "loft-config",
@@ -303,6 +305,25 @@ dependencies = [
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "aere-servers"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "loft-config",
+ "loft-harness",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+ "url",
+ "uuid",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5503,6 +5524,7 @@ dependencies = [
  "aere-limits",
  "aere-notes",
  "aere-programs",
+ "aere-servers",
  "aere-tools",
  "aere-wire",
  "anyhow",
@@ -5864,6 +5886,7 @@ dependencies = [
  "aere-door",
  "aere-fetch",
  "aere-secure",
+ "aere-servers",
  "aere-wire",
  "anyhow",
  "base64 0.22.1",
@@ -10864,6 +10887,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -12490,6 +12514,7 @@ dependencies = [
  "tracing-core",
  "typenum",
  "ureq",
+ "url",
  "usvg 0.46.0",
  "uuid",
  "winnow 0.7.15",

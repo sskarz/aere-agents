@@ -6,7 +6,7 @@ use crate::settings::project_card::{self, Page};
 use gpui_kit::component::WindowExt as _;
 use loft_protocol::{ContextChange, Event, ProjectId};
 
-fn skill(name: &str) -> ProjectSkill {
+pub(super) fn skill(name: &str) -> ProjectSkill {
     ProjectSkill {
         id: name.to_lowercase(),
         name: name.into(),
@@ -25,13 +25,14 @@ fn folder(path: &str, added_at_ms: i64) -> ProjectFolder {
     }
 }
 
-fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Kept {
+pub(super) fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Kept {
     let folders = folders.iter().zip(1..).map(|(path, at)| folder(path, at));
     Kept {
         context: ProjectContext {
             instructions: instructions.into(),
             folders: folders.collect(),
             skills: skills.iter().map(|name| skill(name)).collect(),
+            tools: Vec::new(),
             problem: None,
         },
         ..Kept::default()
@@ -86,6 +87,11 @@ impl Kept {
                 let back = self.skills_gone.extract_if(.., |s| s.id == *id);
                 has.skills.extend(back);
             }
+            ContextChange::SaveTool { .. }
+            | ContextChange::TurnTool { .. }
+            | ContextChange::RemoveTool { .. }
+            | ContextChange::RestoreTool { .. }
+            | ContextChange::SignOutOfTool { .. } => self.changes_tools(change),
         }
         Ok(())
     }
@@ -93,7 +99,7 @@ impl Kept {
 
 impl Shown<'_> {
     /// Another window changed what the project is given.
-    fn is_given(&mut self) {
+    pub(super) fn is_given(&mut self) {
         self.hears_that(Event::ProjectContextChanged {
             project_id: ProjectId("p".into()),
         });
@@ -211,7 +217,7 @@ fn the_filter_shows_one_kind(cx: &mut TestAppContext) {
     app.has_made(kept);
     app.clicks("tab Context");
     let kinds = ["skill Letters", "folder House", "note Other"];
-    for (steps, shown) in [(2, 0), (3, 1), (4, 2)] {
+    for (steps, shown) in [(3, 0), (4, 1), (5, 2)] {
         app.clicks("filter context");
         app.cx.simulate_keystrokes(&"down ".repeat(steps));
         app.cx.simulate_keystrokes("enter");

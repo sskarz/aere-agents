@@ -53,6 +53,15 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in and of nowhere else, never Aere's own. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
+**The MCP servers the person added to a project** ("tools" in the app; `crates/loft-core/src/project_servers.rs`) are the engine's to run. An agent is told to start `agentloftd tool <number>`, which shows the agent's key and joins its input and output to the tool (`ClientMsg::Tool`; from then on that connection carries nothing else). The engine has the program running, or talks to the address, with the tool's keys and the person's sign-in. So an agent
+
+- is given no key of a tool's, and neither is what the agent writes down of how it was started. Keys and sign-ins are in `private/kits`, in files only the person's account can read.
+- gets only tools of its own project that are on. One that is turned off, taken out or signed out of ends for the agents that have it.
+- asks before it uses one as it does for any other server's tools: its own program does that, in its own way, and the engine isn't asked.
+- adds, changes, tries and signs in to none.
+
+A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
+
 A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
@@ -152,6 +161,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 - **A note reaches agents with more rights than its writer has.** A message from an agent waits for the person where the other one may do more; a note doesn't. An agent that a web page led astray can write one that a coordinator in full access reads later. It is marked as somebody's words, not as the person's, and what the reader makes of it is up to its model.
 - **A mode is as strict as the agent's own program makes it.** Aere Agents tells the program which mode it runs in and answers what it asks; it doesn't stand between the program and the computer.
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
+- A tool of the project's does what it is asked by whoever has an agent's key. The question before a call is put by the agent's own program, so a command that an agent may run, and that can connect to the engine, can use the tool without one.
 - What was asked for while the session ran may still finish after it, as a thread it started. A script may run on until its time is up, but its next step in the browser is refused, unless another session of the thread has begun by then.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
 - Programs that show no key, or a wrong one, may hold connections open for ten seconds each. How many isn't limited.
@@ -185,8 +195,14 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
-| `project_context` | no | yes | An agent was given what is on when it started |
-| `change_project_context` | no | limits | Folders and skills only from where projects are kept |
+| `project_context` | no | yes | An agent was given what is on when it started. Without terminals, a browser sees of a tool only which program it runs or which site it is at |
+| `change_project_context` | no | limits | Folders and skills only from where projects are kept. Adding or changing a tool: only with terminals |
+| `check_tool_draft` | no | terminal | It starts the program, or asks the address |
+| `check_project_tool` | no | terminal | The same |
+| `stop_tool_check` | no | yes | |
+| `start_tool_sign_in` | no | no | Its page comes back to this computer |
+| `finish_tool_sign_in` | no | no | |
+| `stop_tool_sign_in` | no | yes | |
 | `list_notes` | no | yes | An agent has its `memory` tool |
 | `read_note` | no | yes | |
 | `save_note` | no | yes | As the person's |

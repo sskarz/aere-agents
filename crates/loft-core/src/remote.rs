@@ -48,6 +48,17 @@ fn terminals_off() -> ErrorBody {
     )
 }
 
+/// A program of a session's own choice is what a terminal is.
+fn tools(policy: &RemotePolicy) -> CoreResult<()> {
+    match policy.allow_terminal {
+        true => Ok(()),
+        false => Err(ErrorBody::new(
+            ErrorCode::Forbidden,
+            "Adding tools goes with terminals, which are off for browsers. Turn them on in the desktop app: Settings ▸ Web access.",
+        )),
+    }
+}
+
 /// The daemon's browser asked for by a session that isn't given it (`[web]
 /// allow_browser`).
 fn browser_off() -> ErrorBody {
@@ -864,8 +875,21 @@ impl Core {
                 | ContextChange::RemoveFolder { .. }
                 | ContextChange::TurnSkill { .. }
                 | ContextChange::RemoveSkill { .. }
-                | ContextChange::RestoreSkill { .. } => Ok(()),
+                | ContextChange::RestoreSkill { .. }
+                | ContextChange::TurnTool { .. }
+                | ContextChange::RemoveTool { .. }
+                | ContextChange::RestoreTool { .. }
+                | ContextChange::SignOutOfTool { .. } => Ok(()),
+                // It runs on this computer, outside any sandbox, or has
+                // this computer ask an address.
+                ContextChange::SaveTool { .. } => tools(policy),
             },
+            Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
+            Request::StopToolCheck { .. } | Request::StopToolSignIn { .. } => Ok(()),
+            // Its page comes back to this computer, not to the browser's.
+            Request::StartToolSignIn { .. } | Request::FinishToolSignIn { .. } => {
+                Err(forbidden("Signing in to a tool"))
+            }
             Request::CreateProject { parent, .. } => match parent {
                 Some(parent) => inside(
                     parent,
@@ -1092,6 +1116,12 @@ impl Core {
                 .handle(Request::GetSettings)
                 .await
                 .map(redact_settings_response),
+            // (A change is answered with how things are now.)
+            req @ (Request::ProjectContext { .. } | Request::ChangeProjectContext { .. })
+                if !policy.allow_terminal =>
+            {
+                self.handle(req).await.map(redact_tools)
+            }
             Request::UiFiles { known } => Ok(Response::UiFiles {
                 files: self.ui_files(known.as_deref(), true)?.map(Box::new),
             }),
@@ -1146,6 +1176,25 @@ impl Core {
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
     }
+}
+
+/// What a tool runs, and where it is, may have a key in it: a session that
+/// can't change one sees the program or the site alone.
+fn redact_tools(mut response: Response) -> Response {
+    use aere_servers::{address, words};
+    if let Response::ProjectContext { context } = &mut response {
+        for tool in &mut context.tools {
+            let target = match tool.is_web {
+                true => address::web(&tool.target).map(|url| address::origin(&url)),
+                false => words::split(&tool.target, None).and_then(|words| {
+                    let name = words[0].rsplit(['/', '\\']).next();
+                    name.map(str::to_owned)
+                }),
+            };
+            tool.target = target.unwrap_or_default();
+        }
+    }
+    response
 }
 
 /// Settings as a remote session sees them: agents' environment variables

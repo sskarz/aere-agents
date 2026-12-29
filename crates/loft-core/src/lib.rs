@@ -40,6 +40,8 @@ mod project_context;
 mod project_files;
 mod project_models;
 mod project_notes;
+mod project_servers;
+pub use project_servers::OpenTool;
 mod project_tools;
 mod projects;
 mod prompts;
@@ -362,6 +364,8 @@ pub struct Core {
     projects: projects::Projects,
     /// Where the things are that the person gave each project.
     places: Option<project_context::Places>,
+    /// What is under way with projects' tools.
+    servers: project_servers::Servers,
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
@@ -413,9 +417,9 @@ pub struct Core {
     /// Harnesses whose `list_models` answered (with effort levels, which a
     /// session's own list lacks).
     models_listed: Mutex<std::collections::HashSet<String>>,
-    who_pays: who_pays::WhoPays,
     /// When a chat last had to wait for an agent's list (`project_models`).
     models_asked: Mutex<HashMap<String, std::time::Instant>>,
+    who_pays: who_pays::WhoPays,
     /// Slash commands per (harness, folder), with when they were asked.
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
@@ -661,6 +665,7 @@ impl Core {
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
+            servers: Default::default(),
             starting_threads: Mutex::default(),
             deleting: Default::default(),
             shelf: Default::default(),
@@ -690,8 +695,8 @@ impl Core {
             modes: Mutex::default(),
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
-            who_pays: Default::default(),
             models_asked: Mutex::default(),
+            who_pays: Default::default(),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
@@ -2361,8 +2366,25 @@ impl Core {
         })
     }
 
+    /// A message goes its own way: some of the others end in one, and what
+    /// answers all of them takes so much room on the stack (0.7 MB in a debug
+    /// build) that it mustn't be there twice.
     pub async fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
         self.check_goes_on(&req)?;
+        match req {
+            Request::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                self.person_sends(&thread_id, text, attachments, Way::Send, None)
+                    .await
+            }
+            other => Box::pin(self.handle_other(other)).await,
+        }
+    }
+
+    async fn handle_other(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
         match req {
             Request::Ping => Ok(Response::Pong),
             Request::AddProject { path, name } => {
@@ -2516,14 +2538,7 @@ impl Core {
                 harness,
                 title,
             } => self.create_thread(project_id, harness, title),
-            Request::SendMessage {
-                thread_id,
-                text,
-                attachments,
-            } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send, None)
-                    .await
-            }
+            message @ Request::SendMessage { .. } => Box::pin(self.handle(message)).await,
             Request::Steer {
                 thread_id,
                 text,
@@ -2558,6 +2573,26 @@ impl Core {
             Request::ChangeProjectContext { project_id, change } => {
                 self.change_project_context(&project_id, change).await
             }
+            Request::CheckToolDraft { project_id, draft } => {
+                self.check_tool_draft(&project_id, draft).await
+            }
+            Request::CheckProjectTool {
+                project_id,
+                tool_id,
+            } => self.check_project_tool(&project_id, &tool_id).await,
+            Request::StopToolCheck {
+                project_id,
+                tool_id,
+            } => self.stop_tool_check(&project_id, &tool_id),
+            Request::StartToolSignIn {
+                project_id,
+                tool_id,
+            } => self.start_tool_sign_in(&project_id, &tool_id).await,
+            Request::FinishToolSignIn { tool_id, .. } => self.finish_tool_sign_in(&tool_id).await,
+            Request::StopToolSignIn {
+                project_id,
+                tool_id,
+            } => self.stop_tool_sign_in(&project_id, &tool_id),
             Request::StartPlanned {
                 project_id,
                 card,

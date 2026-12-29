@@ -31,6 +31,9 @@ enum Cmd {
         #[arg(long)]
         thread: String,
     },
+    /// Stdio MCP server that is one of a project's own tools; the daemon has
+    /// the tool itself (spawned by agent CLIs, not by hand).
+    Tool { id: String },
     /// Carry the daemon's connection over stdin and stdout, starting the
     /// daemon if it isn't running. Another computer's Agentloft runs this
     /// over SSH to reach this one: SSH has already said who it is.
@@ -112,6 +115,14 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?;
         return runtime.block_on(loftd::mcp::run(paths, loft_protocol::ThreadId(thread)));
+    }
+    if let Some(Cmd::Tool { id }) = cli.cmd {
+        // stdout carries the MCP protocol: log to a file only.
+        init_file_tracing(&paths, "mcp.log");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(loftd::tool::run(paths, id));
     }
     if let Some(Cmd::Device { args }) = cli.cmd {
         // Its answers go to stdout and stderr: no logging there.

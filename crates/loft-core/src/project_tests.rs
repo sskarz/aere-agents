@@ -28,6 +28,8 @@ mod models;
 mod notes;
 mod plans;
 mod rules;
+#[cfg(unix)]
+mod tools;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
 const HUNG: Duration = Duration::from_secs(60);

@@ -658,7 +658,7 @@ impl ProjectCard {
     }
 
     /// What is done on the page, beside its title.
-    fn beside_title(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn beside_title(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let add = |id, label, part: Part| {
             button(id, label).on_click(cx.listener(move |this, _, window, cx| {
                 this.given
@@ -671,11 +671,15 @@ impl ProjectCard {
                     this.memory
                         .update(cx, |memory, cx| memory.open(None, window, cx));
                 })),
-            Page::Tools => add("add-skill", "Add Skill…", Part::Skills),
+            Page::Tools => {
+                let tool = add("add-tool", "Add Tool…", Part::Tools);
+                let skill = add("add-skill", "Add Skill…", Part::Skills);
+                return vec![tool.into_any_element(), skill.into_any_element()];
+            }
             Page::Folders => add("add-folder", "Add…", Part::Folders),
-            _ => return None,
+            _ => return Vec::new(),
         };
-        Some(button.into_any_element())
+        vec![button.into_any_element()]
     }
 
     fn title(&self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {

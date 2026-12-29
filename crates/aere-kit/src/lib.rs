@@ -1,9 +1,10 @@
-//! What a project has of its own for its agents: the person's instructions, folders beside its own, and skills. In the layout of today's
+//! What a project has of its own for its agents: the person's instructions, folders beside its own, skills, and tools. In the layout of today's
 //! Aere (`ProjectKit` in sskarz/aere-browser), but one file for the lists:
 //!
 //! ```text
 //! <kits>/<project>/instructions.md     the person's words for every chat of the project, as they wrote them
 //!                 /kit.json            its folders, and the skills that are off
+//!                 /tools.json          its own MCP servers, and beside it their keys (tools.rs)
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
 //!                 /removed/<id>/       a skill that was removed, for a day
 //! <copies>/<project>/<what>-<layout>/  what an agent is given: read-only, and named after what is in it
@@ -19,9 +20,11 @@ mod skills;
 mod take;
 #[cfg(test)]
 mod tests;
+mod tools;
 
 pub use copies::{Copies, Copy, Held, Layout, Made};
 pub use skills::{Removed, Skill};
+pub use tools::{Draft, Found, Keys, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -64,12 +67,7 @@ pub(crate) fn no<T>(why: impl Into<String>) -> Result<T, Refusal> {
 }
 
 /// What can't be seen, or turns the text around it.
-pub(crate) fn is_unseen(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-}
+pub(crate) use aere_servers::words::is_unseen;
 
 /// A name out of somebody's files, in a sentence: a "?" for what can't be seen, and no longer than a line.
 pub(crate) fn shown(name: &str) -> String {
@@ -135,6 +133,7 @@ pub struct Kits {
     folder: PathBuf,
     /// One change at a time. (The folder is one engine's.)
     lock: Arc<Mutex<()>>,
+    taken: Arc<tools::Taken>,
 }
 
 impl Kits {
@@ -142,6 +141,7 @@ impl Kits {
         Self {
             folder,
             lock: Arc::default(),
+            taken: Arc::default(),
         }
     }
 
@@ -149,6 +149,7 @@ impl Kits {
         Kit {
             folder: self.folder.join(project.to_string()),
             lock: self.lock.clone(),
+            taken: self.taken.clone(),
         }
     }
 
@@ -178,6 +179,7 @@ impl Kits {
 pub struct Kit {
     folder: PathBuf,
     lock: Arc<Mutex<()>>,
+    taken: Arc<tools::Taken>,
 }
 
 impl Kit {
@@ -319,6 +321,7 @@ impl Kit {
     /// The project was removed.
     pub fn forget(&self) -> io::Result<()> {
         let _alone = self.alone();
+        self.forget_taken();
         copies::erase(&self.folder)
     }
 }
