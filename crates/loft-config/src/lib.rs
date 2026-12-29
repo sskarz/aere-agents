@@ -150,6 +150,11 @@ impl Paths {
         self.home.join("chats")
     }
 
+    /// Deleted threads' worktrees that had changes nobody committed.
+    pub fn kept_dir(&self) -> PathBuf {
+        self.home.join("kept")
+    }
+
     /// New projects (made from a name) live here, a folder each.
     pub fn projects_dir(&self) -> PathBuf {
         self.home.join("projects")

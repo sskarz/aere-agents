@@ -48,13 +48,16 @@ impl WorkspaceModel {
                     self.projects.push(project.clone());
                 }
             }
-            Event::ProjectUpdated { project } => {
+            Event::ProjectUpdated { project } | Event::ProjectBack { project } => {
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
                     Some(p) => *p = project.clone(),
-                    None => self.projects.push(project.clone()),
+                    None => {
+                        self.projects.push(project.clone());
+                        self.projects.sort_by_key(|p| p.created_at_ms);
+                    }
                 }
             }
-            Event::ProjectRemoved { project_id } => {
+            Event::ProjectRemoved { project_id } | Event::ProjectAside { project_id } => {
                 self.projects.retain(|p| &p.id != project_id);
                 self.threads.retain(|t| &t.project_id != project_id);
                 self.automations
@@ -63,20 +66,25 @@ impl WorkspaceModel {
             Event::AutomationUpdated { automation } => {
                 match self.automations.iter_mut().find(|a| a.id == automation.id) {
                     Some(a) => *a = automation.clone(),
-                    None => self.automations.push(automation.clone()),
+                    None => {
+                        self.automations.push(automation.clone());
+                        self.automations.sort_by_key(|a| a.created_at_ms);
+                    }
                 }
             }
             Event::AutomationDeleted { automation_id } => {
                 self.automations.retain(|a| &a.id != automation_id);
             }
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => {
                 match self.threads.iter_mut().find(|t| t.id == thread.id) {
                     Some(t) => *t = thread.clone(),
                     None => self.threads.push(thread.clone()),
                 }
                 self.sort();
             }
-            Event::ThreadDeleted { thread_id } => {
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id } => {
                 self.threads.retain(|t| &t.id != thread_id);
             }
             _ => return false,
@@ -150,7 +158,9 @@ impl ThreadModel {
         }
         self.seq = env.seq;
         match &env.event {
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => {
                 if thread.id != self.thread.id {
                     return false;
                 }
@@ -178,11 +188,17 @@ impl ThreadModel {
             Event::ProjectAdded { .. }
             | Event::ProjectUpdated { .. }
             | Event::ProjectRemoved { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. }
             | Event::ThreadDeleted { .. }
+            | Event::ThreadAside { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
-            | Event::ArtifactsChanged { .. } => return false,
+            | Event::ArtifactsChanged { .. }
+            | Event::DeleteSettled { .. }
+            | Event::NoticeShown { .. }
+            | Event::NoticeGone { .. } => return false,
         }
         true
     }

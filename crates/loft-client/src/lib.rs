@@ -298,6 +298,12 @@ impl Client {
         let _ = self.inner.tx.send(ClientMsg::PageFrameAck { sub_id, seq });
     }
 
+    /// Whether the person has a window of this client in front of them
+    /// ([`loft_protocol::PRESENCE`]).
+    pub fn in_front(&self, is: bool) {
+        let _ = self.inner.tx.send(ClientMsg::InFront { is });
+    }
+
     pub fn unsubscribe(&self, sub_id: u64) {
         let _ = self.inner.tx.send(ClientMsg::Unsubscribe { sub_id });
     }

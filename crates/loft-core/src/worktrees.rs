@@ -4,6 +4,7 @@
 //! back into the base branch, removed on archive or once its work is in the
 //! base (`crate::cleanup`), and made again by the next message.
 
+use crate::deleting::Copies;
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
@@ -154,6 +155,7 @@ impl Core {
         id: &ThreadId,
         text: &str,
     ) -> CoreResult<()> {
+        self.takes_its_place(id);
         // Most messages go to a thread with nothing to set up: they never
         // wait on another thread's worktree being made or cleaned up.
         if !needs_workspace(&self.load_thread(id)?.workspace) {
@@ -559,7 +561,7 @@ impl Core {
 impl Core {
     /// What thread `id` was doing ended with its actor: neither the next
     /// start of the daemon nor its coordinator has to take it for cut off.
-    fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
+    pub(crate) fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
         let (turns, items, requests) =
             self.with_store(|s| Ok((s.running_turns()?, s.in_progress_items()?, s.requests(id)?)))?;
         let items = items.into_iter().filter(|item| item.thread_id == *id);
@@ -585,20 +587,47 @@ impl Core {
         Ok(events)
     }
 
-    /// Delete a thread: stop it, remove its worktree (keeping the branch)
-    /// and checkpoint refs, then erase it from the store.
+    /// Delete a thread for good: stop it, remove its worktree (keeping the
+    /// branch, and what isn't committed) and checkpoint refs, then erase it
+    /// from the store.
     pub(crate) async fn delete_thread(self: &Arc<Self>, id: &ThreadId) -> CoreResult<Response> {
-        let thread = self.load_thread(id)?;
-        if thread.status != ThreadStatus::Archived {
-            self.archive_thread(id, true).await?;
+        let project = self.load_thread(id)?.project_id;
+        let mut copies = self.keeps_copies(&project)?;
+        self.delete_thread_with(id, &mut copies).await?;
+        Ok(Response::Ok)
+    }
+
+    /// The same, also for one that was set aside. `copies`: what becomes of
+    /// its worktree.
+    pub(crate) async fn delete_thread_with(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        copies: &mut Copies,
+    ) -> CoreResult<()> {
+        let there = |core: &Self| {
+            core.with_store(|s| s.thread_even_aside(id))?
+                .ok_or_else(not_found)
+        };
+        there(self)?;
+        self.stop_thread_actor(id).await?;
+        // From here on it has no actor that would write it anew.
+        let thread = there(self)?;
+        self.commit(self.end_what_ran(id)?)?;
+        let project = self.with_store(|s| s.project_even_aside(&thread.project_id))?;
+        let is_free = !self.shares_folder(&thread)?;
+        if let ThreadWorkspace::Worktree { path, .. } = &thread.workspace
+            && let Some(project) = &project
+            && is_free
+        {
+            let (repo, dir) = (PathBuf::from(&project.root_path), PathBuf::from(path));
+            copies.settle(id, repo, dir).await;
         }
-        // Archived before, its branch kept: it goes if its work is in the
+        // Its worktree is gone: its branch goes too if its work is in the
         // base (and nobody else is on it).
         let cfg = self.config().worktrees.clone();
-        let thread = self.load_thread(id)?;
         let landed_branch = match &thread.workspace {
             ThreadWorkspace::Worktree { path, branch, base }
-                if cfg.cleans_up() && cfg.delete_branch && !Path::new(path).exists() =>
+                if is_free && cfg.cleans_up() && cfg.delete_branch && !Path::new(path).exists() =>
             {
                 let head = thread
                     .pull_request
@@ -610,19 +639,21 @@ impl Core {
             _ => None,
         };
         let others_on_it = landed_branch.as_ref().is_some_and(|(branch, ..)| {
-            self.with_store(|s| s.threads()).is_ok_and(|threads| {
-                threads
-                    .iter()
-                    .any(|t| t.id != *id && t.workspace.branch() == Some(branch.as_str()))
-            })
+            self.with_store(|s| s.threads_and_aside())
+                .is_ok_and(|threads| {
+                    threads
+                        .iter()
+                        .any(|t| t.id != *id && t.workspace.branch() == Some(branch.as_str()))
+                })
         });
-        if let Some(project) = self.with_store(|s| s.project(&thread.project_id))? {
+        if let Some(project) = project {
             let repo = PathBuf::from(project.root_path);
             let prefix = format!("{}/{}", loft_git::REF_PREFIX, id.as_str());
             let landed_branch = landed_branch.filter(|_| !others_on_it);
             let _ = blocking(move || {
                 if loft_git::repo_root(&repo).is_some() {
                     loft_git::delete_refs(&repo, &prefix)?;
+                    // (Not one that a kept copy is on: git refuses that.)
                     if let Some((branch, base, head)) = landed_branch
                         && wt::has_branch(&repo, &branch)
                         && wt::branch_landed(&repo, &branch, &base, head.as_deref(), None)?
@@ -657,7 +688,7 @@ impl Core {
         self.clear_cards_about(&thread.project_id, id);
         self.sites_thread_deleted(id);
         self.browser_thread_deleted(id);
-        Ok(Response::Ok)
+        Ok(())
     }
 
     /// Delete the archived threads that have been archived for longer than

@@ -52,9 +52,10 @@ fn conflict(text: impl Into<String>) -> ErrorBody {
 
 impl Core {
     /// Another thread that isn't archived works in this thread's folder (a
-    /// fork sharing its worktree).
+    /// fork sharing its worktree), or will again if the person takes its
+    /// deletion back.
     pub(crate) fn shares_folder(&self, thread: &Thread) -> CoreResult<bool> {
-        Ok(self.with_store(|s| s.threads())?.iter().any(|t| {
+        Ok(self.with_store(|s| s.threads_and_aside())?.iter().any(|t| {
             t.id != thread.id && t.status != ThreadStatus::Archived && t.cwd == thread.cwd
         }))
     }
@@ -471,12 +472,14 @@ impl Core {
 
     /// What to look through in each git project.
     async fn leftover_scans(&self) -> CoreResult<Vec<(ProjectId, LeftoverScan)>> {
-        let threads = self.with_store(|s| s.threads())?;
+        // What can still be taken back isn't left over.
+        let (projects, threads) =
+            self.with_store(|s| Ok((s.projects_and_aside()?, s.threads_and_aside()?)))?;
         let prefix = self.config().worktrees.branch_prefix.clone();
         let worktrees_dir = self.opts().worktrees_dir.clone();
         let env = self.env_async().await;
         let mut scans = Vec::new();
-        for project in self.with_store(|s| s.projects())? {
+        for project in projects {
             let mine = threads.iter().filter(|t| t.project_id == project.id);
             let mut scan = LeftoverScan {
                 repo: PathBuf::from(&project.root_path),

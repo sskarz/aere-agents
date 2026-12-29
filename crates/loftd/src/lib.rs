@@ -101,6 +101,7 @@ pub struct Daemon {
     web_task: tokio::task::JoinHandle<()>,
     /// Does what projects' coordinators are to be told, when it is time.
     projects_task: tokio::task::JoinHandle<()>,
+    deletions_task: tokio::task::JoinHandle<()>,
     /// Deletes archived threads past `threads.delete_archived_after_days`.
     cleanup_task: tokio::task::JoinHandle<()>,
     /// Starts automations' runs when they are due.
@@ -242,6 +243,7 @@ impl Daemon {
         // A chat goes back to its agent before what waits in it is sent.
         let limits_task = core.spawn_limit_resumes();
         let projects_task = core.spawn_projects();
+        let deletions_task = core.spawn_deletions();
         let cleanup_task = core.spawn_archive_cleanup();
         let automations_task = core.spawn_automations();
         let pull_requests_task = core.spawn_pull_requests();
@@ -253,6 +255,7 @@ impl Daemon {
             task,
             web_task,
             projects_task,
+            deletions_task,
             cleanup_task,
             automations_task,
             limits_task,
@@ -271,6 +274,7 @@ impl Daemon {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         self.projects_task.abort();
+        self.deletions_task.abort();
         self.cleanup_task.abort();
         self.automations_task.abort();
         self.limits_task.abort();

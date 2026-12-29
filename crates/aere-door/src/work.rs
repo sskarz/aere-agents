@@ -61,6 +61,18 @@ impl Work {
         self.asks.load(open);
     }
 
+    pub fn threads_of(&self, project: &ProjectId) -> Vec<ThreadId> {
+        let its = self.threads.values().filter(|it| it.project_id == *project);
+        its.map(|thread| thread.id.clone()).collect()
+    }
+
+    fn forget(&mut self, thread: &ThreadId) {
+        self.threads.remove(thread);
+        self.words.remove(thread);
+        self.unseen.remove(thread);
+        self.asks.remove(thread);
+    }
+
     /// Returns whether the list may look different. `is_watched`: a device shows that chat now.
     pub fn hear(
         &mut self,
@@ -73,7 +85,9 @@ impl Work {
             return false;
         }
         match &envelope.event {
-            Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
+            Event::ProjectAdded { project }
+            | Event::ProjectUpdated { project }
+            | Event::ProjectBack { project } => {
                 if engine.is_chats(project) {
                     self.chats = Some(project.id.clone());
                 }
@@ -85,14 +99,20 @@ impl Work {
             Event::ProjectRemoved { project_id } => {
                 self.projects.retain(|project| project.id != *project_id);
             }
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+            // Its threads go with it, and nothing more is said of them.
+            Event::ProjectAside { project_id } => {
+                self.projects.retain(|project| project.id != *project_id);
+                for thread in self.threads_of(project_id) {
+                    self.forget(&thread);
+                }
+            }
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => {
                 self.threads.insert(thread.id.clone(), thread.clone());
             }
-            Event::ThreadDeleted { thread_id } => {
-                self.threads.remove(thread_id);
-                self.words.remove(thread_id);
-                self.unseen.remove(thread_id);
-                self.asks.remove(thread_id);
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id } => {
+                self.forget(thread_id);
             }
             Event::TurnUpdated { turn } if turn.status.is_terminal() => {
                 return !is_watched && self.unseen.insert(turn.thread_id.clone());

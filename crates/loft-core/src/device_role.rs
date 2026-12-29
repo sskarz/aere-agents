@@ -178,7 +178,7 @@ impl Core {
     }
 
     /// The same for a project. A folder that is one already stays as it is.
-    pub fn device_project(
+    pub async fn device_project(
         &self,
         id: ProjectId,
         path: String,
@@ -188,6 +188,7 @@ impl Core {
         if let Some(project) = self.with_store(|s| s.project(&id))? {
             return Ok((project, false));
         }
+        self.make_room_at(&path).await;
         self.project_at(id, path, name)
     }
 
@@ -411,10 +412,14 @@ mod tests {
 
         let path = f.dir.path().join("project").to_string_lossy().into_owned();
         let id = || ProjectId(uuid::Uuid::now_v7().to_string());
-        let (project, is_new) = f.core.device_project(id(), path.clone(), None).unwrap();
+        let (project, is_new) = f
+            .core
+            .device_project(id(), path.clone(), None)
+            .await
+            .unwrap();
         assert!(is_new);
         // The folder is a project already.
-        let (again, is_new) = f.core.device_project(id(), path, None).unwrap();
+        let (again, is_new) = f.core.device_project(id(), path, None).await.unwrap();
         assert!(!is_new && again.id == project.id);
         let thread = ThreadId(uuid::Uuid::now_v7().to_string());
         let in_project = f.core.device_thread(thread, Some(&project.id), fake());
@@ -454,7 +459,10 @@ mod tests {
             let thread = f.core.device_thread(ThreadId(id.into()), None, fake);
             assert_eq!(code(thread), ErrorCode::BadRequest, "{id}");
             let path = f.dir.path().to_string_lossy().into_owned();
-            let project = f.core.device_project(ProjectId(id.into()), path, None);
+            let project = f
+                .core
+                .device_project(ProjectId(id.into()), path, None)
+                .await;
             assert_eq!(code(project), ErrorCode::BadRequest, "{id}");
         }
     }

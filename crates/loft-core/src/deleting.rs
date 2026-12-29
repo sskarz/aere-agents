@@ -1,0 +1,1170 @@
+// Added for Aere Agents.
+//! Deleting a chat, a thread, a project's coordinator chat or a project at
+//! once, with Undo for a while.
+//!
+//! What is deleted is set aside first (`Event::ThreadAside`): nobody sees it
+//! any more and its agents stop, and nothing of it is touched. Undo brings it
+//! back as it was. Only then it is deleted for good, worktrees and the
+//! agents' own copies of the chats too. A daemon that is killed before that
+//! has deleted nothing. One that stops in an orderly way writes down what was
+//! about to go, and the next one finishes it before anybody can see it.
+
+use crate::forks::harness_display;
+use crate::worktrees::blocking;
+use crate::{Core, CoreResult, agent_env, harness_config, internal, lock};
+use anyhow::Context as _;
+use loft_git::contents::{self, Contents};
+use loft_git::worktree as wt;
+use loft_protocol::{
+    Deletion, DeletionId, Doomed, ErrorBody, ErrorCode, Event, HarnessId, ItemBody, ItemId, Loses,
+    Project, ProjectId, Response, Takes, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    UnsavedCopy,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
+use tokio::time::Instant;
+
+/// Somebody who takes it back at the last moment hears of it a little later.
+const MARGIN: Duration = Duration::from_millis(250);
+/// How often an agent that doesn't start is asked to delete its own copies,
+/// once for each start of the daemon.
+const START_TRIES: u32 = 3;
+/// So many of them are waited for at most.
+const MAX_OWED: usize = 300;
+/// Worktrees looked into side by side.
+const LOOKS_AT_ONCE: usize = 4;
+const UNCOMMITTED: &str = "has changes that aren't committed";
+
+/// What the person deleted that isn't gone yet.
+#[derive(Default)]
+pub(crate) struct Deleting {
+    /// Held while something is set aside: two windows that delete the same
+    /// do it once.
+    begins: tokio::sync::Mutex<()>,
+    /// Held while an agent is asked to delete its own copies.
+    asks: tokio::sync::Mutex<()>,
+    open: Mutex<HashMap<DeletionId, Open>>,
+    /// Those that are being finished.
+    going: Mutex<HashMap<DeletionId, Going>>,
+    saved: Mutex<Option<Saved>>,
+}
+
+/// One that Undo can still bring back.
+struct Open {
+    ending: Ending,
+    /// The new coordinator chat in place of this one.
+    new: Option<ThreadId>,
+    /// Finish it now.
+    now: Arc<Notify>,
+    /// Held as long as its agents are being stopped.
+    stops: Arc<tokio::sync::Mutex<()>>,
+    is_gone: watch::Receiver<bool>,
+    says_gone: watch::Sender<bool>,
+}
+
+struct Going {
+    project: ProjectId,
+    thread: Option<ThreadId>,
+    is_gone: watch::Receiver<bool>,
+}
+
+/// What it takes to finish one, also in the next daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Ending {
+    project: ProjectId,
+    /// `None`: the whole project.
+    thread: Option<ThreadId>,
+    /// Where its kept copies go: a folder of `<home>/kept`.
+    folder: String,
+    keep: bool,
+    /// The copies the person was told of, and what was in them.
+    told: Vec<(ThreadId, String)>,
+    /// The agents that they know keep their own copies.
+    keepers: Vec<HarnessId>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Owed {
+    agent: String,
+    /// The agent's own id of the chat.
+    chat: String,
+    failed_starts: u32,
+}
+
+/// `<private>/deleting.json`
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    ending: Vec<Ending>,
+    owed: Vec<Owed>,
+    /// Whether an agent keeps its own copies, as it said the last time.
+    keeps: BTreeMap<String, bool>,
+}
+
+/// What becomes of the worktrees of threads that are deleted for good.
+pub(crate) struct Copies {
+    /// `<home>/kept`
+    root: PathBuf,
+    folder: String,
+    keep: bool,
+    told: HashMap<ThreadId, String>,
+    /// Those that stayed though the person wasn't told so.
+    kept: Vec<Kept>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Kept {
+    path: PathBuf,
+    /// After "A thread's copy".
+    because: String,
+    is_problem: bool,
+}
+
+fn not_there() -> ErrorBody {
+    ErrorBody::new(ErrorCode::NotFound, "it isn't there (any more)")
+}
+
+/// "Aere Site-2026-12-14"
+fn kept_folder(project: &str, day: &str) -> String {
+    let is_odd = |c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c);
+    let safe = project.replace(is_odd, "-");
+    let safe = safe.trim_matches([' ', '.']);
+    let mut safe = if safe.is_empty() { "Project" } else { safe };
+    // A folder's name holds 255 bytes.
+    while safe.len() > 200 {
+        let last = safe.char_indices().next_back();
+        safe = &safe[..last.map_or(0, |(at, _)| at)];
+    }
+    format!("{safe}-{day}")
+}
+
+fn mark(contents: &Contents) -> String {
+    format!("{:x}", Sha256::digest(contents.said()))
+}
+
+/// The line of a person's error, short enough for a notice.
+fn one_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    crate::agent_limits::shorten(line.trim(), 200)
+}
+
+impl Copies {
+    /// The worktree `dir` of `thread`, which works there no more, goes: away
+    /// if nothing would be lost, else to the kept ones.
+    pub(crate) async fn settle(&mut self, thread: &ThreadId, repo: PathBuf, dir: PathBuf) {
+        let to = self.root.join(&self.folder);
+        let (keep, told) = (self.keep, self.told.get(thread).cloned());
+        let at = dir.clone();
+        let done = tokio::task::spawn_blocking(move || settle(&repo, &dir, &to, keep, told)).await;
+        match done {
+            Ok(kept) => self.kept.extend(kept),
+            Err(err) => tracing::error!(%err, copy = %at.display(), "a thread's copy stays"),
+        }
+    }
+
+    /// What the person hasn't been told, and whether something went wrong.
+    fn notice(&self) -> Option<(String, bool)> {
+        let kept = &self.kept;
+        let has_problem = kept.iter().any(|one| one.is_problem);
+        let first = kept.iter().find(|one| one.is_problem).or(kept.first())?;
+        let path = first.path.display();
+        let one = format!("A thread's copy {}, so it's kept in {path}.", first.because);
+        let more = match kept.len() - 1 {
+            0 => String::new(),
+            1 => " 1 more is kept too.".to_owned(),
+            n => format!(" {n} more are kept too."),
+        };
+        Some((one + &more, has_problem))
+    }
+}
+
+/// `None`: it is as the person was told.
+fn settle(repo: &Path, dir: &Path, to: &Path, keep: bool, told: Option<String>) -> Option<Kept> {
+    if dir.symlink_metadata().is_err() {
+        return None;
+    }
+    let stays = |path: &Path, because: &str, is_problem| {
+        Some(Kept {
+            path: path.to_owned(),
+            because: because.to_owned(),
+            is_problem,
+        })
+    };
+    // (Looked at again: the question may be a while ago.)
+    let now = Contents::of(dir);
+    let because = now.kept_because();
+    if !now.is_listed || !contents::is_worktree_of(repo, dir) {
+        return stays(dir, because.unwrap_or("can't be read by git"), true);
+    }
+    let remove = || {
+        let gone = wt::remove(repo, dir, true).and_then(|()| wt::prune(repo));
+        if let Err(err) = &gone {
+            tracing::warn!(%err, "a deleted thread's copy stays");
+        }
+        match dir.exists() {
+            true => stays(dir, "couldn't be removed", true),
+            false => None,
+        }
+    };
+    if now.files == 0 {
+        return match because {
+            Some(because) => stays(dir, because, false),
+            None => remove(),
+        };
+    }
+    let is_as_told = told.as_ref().is_some_and(|told| *told == mark(&now));
+    // Exactly what they said may go.
+    if !keep && now.is_only_files() && is_as_told {
+        return remove();
+    }
+    match keep_copy(repo, dir, to) {
+        Ok(place) if keep && told.is_some() => {
+            tracing::info!(place = %place.display(), "kept a deleted thread's copy");
+            None
+        }
+        Ok(place) => {
+            let changed = match told {
+                Some(_) => "changed after you were asked",
+                None => UNCOMMITTED,
+            };
+            stays(&place, because.unwrap_or(changed), false)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "a deleted thread's copy stays where it is");
+            stays(dir, "couldn't be moved", true)
+        }
+    }
+}
+
+/// Move the worktree `dir` into the folder `to`.
+fn keep_copy(repo: &Path, dir: &Path, to: &Path) -> anyhow::Result<PathBuf> {
+    let own = dir.file_name().context("no name")?.to_string_lossy();
+    make_private(to)?;
+    let mut place = to.join(&*own);
+    let mut n = 2;
+    while place.symlink_metadata().is_ok() {
+        place = to.join(format!("{own}-{n}"));
+        n += 1;
+    }
+    contents::move_worktree(repo, dir, &place)?;
+    Ok(place)
+}
+
+/// A folder that only this user can look into.
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(dir)
+}
+
+impl Deleting {
+    /// Reads or changes what is written down, and writes it down again if
+    /// that changed it.
+    fn saved<T>(&self, file: Option<&Path>, change: impl FnOnce(&mut Saved) -> (T, bool)) -> T {
+        let mut saved = lock(&self.saved);
+        let saved = saved.get_or_insert_with(|| {
+            file.and_then(|file| std::fs::read(file).ok())
+                .and_then(|json| serde_json::from_slice(&json).ok())
+                .unwrap_or_default()
+        });
+        let (answer, is_changed) = change(saved);
+        if is_changed
+            && let Some(file) = file
+            && let Err(err) = serde_json::to_vec_pretty(saved)
+                .map_err(std::io::Error::other)
+                .and_then(|json| loft_config::replace_private(file, &json))
+        {
+            tracing::warn!(%err, "couldn't write down what is being deleted");
+        }
+        answer
+    }
+}
+
+/// The chats that go, and what the person has to know of that.
+struct Doom {
+    project: Project,
+    /// All of them, the coordinator's too. For a project: those that aren't
+    /// set aside already.
+    threads: Vec<Thread>,
+    is_project: bool,
+}
+
+impl Core {
+    fn deleting_file(&self) -> Option<PathBuf> {
+        let private = self.opts().paths.as_ref()?.private_dir();
+        Some(private.join("deleting.json"))
+    }
+
+    fn deleting_saved<T>(&self, change: impl FnOnce(&mut Saved) -> (T, bool)) -> T {
+        self.deleting.saved(self.deleting_file().as_deref(), change)
+    }
+
+    // MARK: Looking
+
+    fn doom(&self, what: &Doomed) -> CoreResult<Doom> {
+        let of = |project_id: &ProjectId, threads, is_project| {
+            Ok(Doom {
+                project: self.project(project_id)?,
+                threads,
+                is_project,
+            })
+        };
+        match what {
+            Doomed::Thread { thread_id } => {
+                self.check_no_coordinator(thread_id)?;
+                let thread = self.load_thread(thread_id)?;
+                of(&thread.project_id.clone(), vec![thread], false)
+            }
+            Doomed::Coordinator { project_id } => {
+                let id = self.coordinator_of(project_id).ok_or_else(not_there)?;
+                let thread = self.load_thread(&id)?;
+                // Nothing to delete, and one more would be the same.
+                if !thread.is_started() {
+                    return Err(not_there());
+                }
+                of(project_id, vec![thread], false)
+            }
+            Doomed::Project { project_id } => {
+                let threads = self.with_store(|s| s.threads_of(project_id))?;
+                of(project_id, threads, true)
+            }
+        }
+    }
+
+    /// What Undo couldn't bring back, but for the copies.
+    fn loses(&self, doom: &Doom) -> CoreResult<Loses> {
+        let running = self.with_store(|s| s.running_turns())?;
+        let mut loses = Loses::default();
+        for thread in &doom.threads {
+            let is_at_work = matches!(
+                thread.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            ) || running.iter().any(|turn| turn.thread_id == thread.id)
+                || self.plan_use.is_changing(&thread.id);
+            let has_left_something = !thread.waiting_on.is_empty() || thread.starts_again;
+            // A chat outside projects goes on in the background meanwhile.
+            let stops = is_at_work || has_left_something && thread.role.is_some();
+            if stops && doom.is_project && thread.is_coordinator() {
+                loses.coordinator_works = true;
+            } else if stops {
+                loses.working += 1;
+            } else if has_left_something {
+                loses.background += 1;
+            } else if thread.is_started() && sessions_of(thread).is_empty() {
+                loses.unsaved += 1;
+            }
+        }
+        Ok(loses)
+    }
+
+    /// The agents of these chats that keep their own copies.
+    fn keepers(&self, threads: &[Thread]) -> Vec<HarnessId> {
+        let agents: BTreeSet<_> = threads.iter().flat_map(sessions_of).map(|s| s.0).collect();
+        let mut keepers: Vec<_> = agents.into_iter().map(HarnessId).collect();
+        keepers.retain(|agent| self.keeps_chats(agent));
+        keepers.sort_by_key(harness_display);
+        keepers
+    }
+
+    fn keeps_chats(&self, agent: &HarnessId) -> bool {
+        let said = self.deleting_saved(|saved| (saved.keeps.get(agent.as_str()).copied(), false));
+        said.unwrap_or_else(|| self.harness(agent).is_some_and(|it| it.keeps_chats()))
+    }
+
+    fn kept_dir(&self) -> PathBuf {
+        match &self.opts().paths {
+            Some(paths) => paths.kept_dir(),
+            // (Tests.)
+            None => self.opts().worktrees_dir.with_extension("kept"),
+        }
+    }
+
+    pub(crate) async fn look_at_delete(&self, what: &Doomed) -> CoreResult<Takes> {
+        let mut doom = self.doom(what)?;
+        let copies = self.unsaved_copies(&doom).await?;
+        // (git took its time.)
+        doom = self.doom(what)?;
+        let mut loses = self.loses(&doom)?;
+        loses.copies = copies;
+        let kept_in = self.kept_dir();
+        let home = std::env::home_dir();
+        let own = home
+            .as_deref()
+            .and_then(|home| kept_in.strip_prefix(home).ok());
+        let mut takes = Takes {
+            keepers: self.keepers(&doom.threads),
+            kept_in: match own {
+                Some(own) => format!("~/{}", own.display()),
+                None => kept_in.display().to_string(),
+            },
+            loses,
+            ..Takes::default()
+        };
+        if doom.is_project {
+            self.count_all(&doom, &mut takes).await;
+        }
+        Ok(takes)
+    }
+
+    /// Everything a project has.
+    async fn count_all(&self, doom: &Doom, takes: &mut Takes) {
+        let id = &doom.project.id;
+        let is_there = |t: &&Thread| t.is_started() || t.status == ThreadStatus::Archived;
+        takes.has_coordinator = doom.threads.iter().any(|t| t.is_coordinator());
+        let threads = doom.threads.iter().filter(|t| !t.is_coordinator());
+        takes.threads = threads.clone().filter(is_there).count() as u32;
+        takes.has_branches = threads.clone().any(|t| t.workspace.branch().is_some());
+        let automations = self.with_store(|s| s.automations()).unwrap_or_default();
+        let its = automations.iter().filter(|a| a.spec.project_id == *id);
+        takes.automations = its.count() as u32;
+        takes.allowed = self.count_allowed(id);
+        // What can't be read isn't counted, and goes all the same.
+        if let Ok(Response::Notes { notes, .. }) = self.list_notes(id).await {
+            takes.notes = notes.notes.len() as u32;
+        }
+        if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
+            (takes.artifacts, takes.artifact_bytes) = (count, bytes);
+        }
+    }
+
+    /// The worktrees that go with it and have changes nobody committed.
+    async fn unsaved_copies(&self, doom: &Doom) -> CoreResult<Vec<UnsavedCopy>> {
+        let repo = PathBuf::from(&doom.project.root_path);
+        let gone: HashSet<&ThreadId> = doom.threads.iter().map(|t| &t.id).collect();
+        let all = self.with_store(|s| s.threads_and_aside())?;
+        let mut seen = HashSet::new();
+        let mut looks = Vec::new();
+        for thread in &doom.threads {
+            let ThreadWorkspace::Worktree { path, .. } = &thread.workspace else {
+                continue;
+            };
+            // Somebody else goes on in it.
+            let is_shared = all.iter().any(|t| {
+                !gone.contains(&t.id) && t.status != ThreadStatus::Archived && t.cwd == thread.cwd
+            });
+            if is_shared || !seen.insert(path.clone()) {
+                continue;
+            }
+            looks.push((thread.clone(), PathBuf::from(path)));
+        }
+        let mut copies = Vec::new();
+        for some in looks.chunks(LOOKS_AT_ONCE) {
+            let looking: Vec<_> = (some.iter().cloned())
+                .map(|(thread, dir)| {
+                    let repo = repo.clone();
+                    tokio::task::spawn_blocking(move || look(&repo, &thread, &dir))
+                })
+                .collect();
+            for look in looking {
+                copies.extend(look.await.map_err(internal)?);
+            }
+        }
+        // As the lists of them are: t1 first.
+        copies.sort_by_key(|copy| copy.number);
+        Ok(copies)
+    }
+
+    // MARK: Deleting
+
+    /// `Request::Delete`
+    pub(crate) async fn delete(
+        self: &Arc<Self>,
+        what: Doomed,
+        told: Loses,
+        keep: bool,
+    ) -> CoreResult<Response> {
+        let core = self.clone();
+        // Whoever asked may be gone before it is done.
+        let begun = tokio::spawn(async move { core.begin_delete(&what, told, keep).await });
+        begun.await.map_err(internal)?
+    }
+
+    async fn begin_delete(
+        self: &Arc<Self>,
+        what: &Doomed,
+        told: Loses,
+        keep: bool,
+    ) -> CoreResult<Response> {
+        let _begins = self.deleting.begins.lock().await;
+        let _opening = match what {
+            Doomed::Coordinator { .. } => Some(self.projects.opening.lock().await),
+            _ => None,
+        };
+        let doom = self.doom(what)?;
+        if self.loses(&doom)?.is_more_than(&told) {
+            let takes = self.look_at_delete(what).await?;
+            return Ok(Response::Takes { takes });
+        }
+        let project = doom.project.id.clone();
+        // One thread's changes always stay.
+        let keep = keep || !doom.is_project;
+        let copies = told.copies;
+        let copies_kept = copies.iter().filter(|c| keep || c.always_kept).count() as u32;
+        let keepers = self.keepers(&doom.threads);
+        let ending = Ending {
+            project: project.clone(),
+            thread: (!doom.is_project).then(|| doom.threads[0].id.clone()),
+            folder: today(&doom.project),
+            keep,
+            told: copies.into_iter().map(|c| (c.thread_id, c.mark)).collect(),
+            keepers: keepers.clone(),
+        };
+        let mut events = vec![match &ending.thread {
+            Some(thread_id) => Event::ThreadAside {
+                thread_id: thread_id.clone(),
+            },
+            None => Event::ProjectAside {
+                project_id: project,
+            },
+        }];
+        let mut new = None;
+        if let Doomed::Coordinator { .. } = what {
+            let agent = doom.threads[0].harness.clone();
+            let thread = self.new_coordinator(&doom.project, agent)?;
+            new = Some(thread.id.clone());
+            events.push(Event::ThreadCreated { thread });
+        }
+        let id = DeletionId::new();
+        let stops = Arc::new(tokio::sync::Mutex::new(()));
+        let stopping = stops.clone().lock_owned().await;
+        let (says_gone, is_gone) = watch::channel(false);
+        let now = Arc::new(Notify::new());
+        let open = Open {
+            ending,
+            new,
+            now: now.clone(),
+            stops,
+            is_gone,
+            says_gone,
+        };
+        lock(&self.deleting.open).insert(id.clone(), open);
+        if let Err(err) = self.commit(events) {
+            lock(&self.deleting.open).remove(&id);
+            return Err(err);
+        }
+        let until = Instant::now() + self.opts().undo_wait + MARGIN;
+        let stop = doom.threads.iter().filter(|t| stops_at_once(t));
+        let stop: Vec<ThreadId> = stop.map(|t| t.id.clone()).collect();
+        tokio::spawn(see_through(
+            self.clone(),
+            id.clone(),
+            stop,
+            stopping,
+            until,
+            now,
+        ));
+        Ok(Response::Deletion {
+            deletion: Deletion {
+                id,
+                what: what.clone(),
+                undo_ms: self.opts().undo_wait.as_millis() as u64,
+                copies_kept,
+                keepers,
+            },
+        })
+    }
+
+    /// The agents of what was set aside stop, and it is as after any stop.
+    async fn stop_aside(self: &Arc<Self>, threads: Vec<ThreadId>) {
+        let mut stopping = tokio::task::JoinSet::new();
+        for id in threads {
+            let core = self.clone();
+            stopping.spawn(async move {
+                if let Err(err) = core.stop_thread_actor(&id).await {
+                    tracing::warn!(thread = %id, err = %err.message, "a deleted thread goes on");
+                } else if let Err(err) = core.rest_aside(&id) {
+                    tracing::warn!(thread = %id, err = %err.message, "what a deleted thread did");
+                }
+            });
+        }
+        while stopping.join_next().await.is_some() {}
+    }
+
+    fn rest_aside(&self, id: &ThreadId) -> CoreResult<()> {
+        self.commit(self.end_what_ran(id)?)?;
+        let Some(before) = self.with_store(|s| s.thread_even_aside(id))? else {
+            return Ok(());
+        };
+        let mut thread = before.clone();
+        thread.waiting_on.clear();
+        thread.starts_again = false;
+        thread.handover = None;
+        if matches!(
+            thread.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        ) {
+            thread.status = self.status_at_rest(&thread)?;
+        }
+        if thread != before {
+            self.save_thread(&thread)?;
+        }
+        Ok(())
+    }
+
+    // MARK: Undo
+
+    /// `Request::UndoDelete`
+    pub(crate) async fn undo_delete(self: &Arc<Self>, id: &DeletionId) -> CoreResult<Response> {
+        let has_begun = |new: &ThreadId| {
+            let there = self.with_store(|s| Ok((s.thread(new)?, s.queue(new)?)));
+            there.is_ok_and(|(thread, queue)| {
+                thread.is_some_and(|thread| thread.is_started()) || !queue.is_empty()
+            })
+        };
+        let new = (lock(&self.deleting.open).get(id)).and_then(|open| open.new.clone());
+        // Somebody wrote in the new chat: both can't be there.
+        if new.as_ref().is_some_and(has_begun) {
+            self.end_now(id);
+            return Err(not_there());
+        }
+        let open = lock(&self.deleting.open).remove(id).ok_or_else(not_there)?;
+        let core = self.clone();
+        let back = tokio::spawn(async move {
+            let _opening = match open.new {
+                Some(_) => Some(core.projects.opening.lock().await),
+                None => None,
+            };
+            // Its agents may still be stopping.
+            let _stopped = open.stops.lock().await;
+            core.bring_back(&open).await
+        });
+        back.await.map_err(internal)??;
+        Ok(Response::Ok)
+    }
+
+    async fn bring_back(self: &Arc<Self>, open: &Open) -> CoreResult<()> {
+        let mut events = Vec::new();
+        if let Some(new) = &open.new {
+            self.stop_thread_actor(new).await?;
+            events.push(Event::ThreadDeleted {
+                thread_id: new.clone(),
+            });
+        }
+        let ending = &open.ending;
+        match &ending.thread {
+            Some(id) => {
+                let thread = self.with_store(|s| s.thread_even_aside(id))?;
+                let thread = thread.ok_or_else(not_there)?;
+                events.push(Event::ThreadBack { thread });
+            }
+            None => {
+                // One of its threads that was deleted before may still go.
+                let mut gone: HashSet<ThreadId> = (lock(&self.deleting.open).values())
+                    .filter_map(|other| other.ending.thread.clone())
+                    .collect();
+                let going = lock(&self.deleting.going);
+                gone.extend(going.values().filter_map(|other| other.thread.clone()));
+                drop(going);
+                let id = &ending.project;
+                let (project, threads, automations) = self.with_store(|s| {
+                    Ok((
+                        s.project_even_aside(id)?,
+                        s.threads_of_and_aside(id)?,
+                        s.automations_and_aside()?,
+                    ))
+                })?;
+                let project = project.ok_or_else(not_there)?;
+                events.push(Event::ProjectBack { project });
+                let threads = threads.into_iter().filter(|t| !gone.contains(&t.id));
+                events.extend(threads.map(|thread| Event::ThreadBack { thread }));
+                let its = automations.into_iter();
+                let its = its.filter(|automation| automation.spec.project_id == *id);
+                events.extend(its.map(|automation| Event::AutomationUpdated { automation }));
+            }
+        }
+        let threads: Vec<Thread> = (events.iter())
+            .filter_map(|event| match event {
+                Event::ThreadBack { thread } => Some(thread.clone()),
+                _ => None,
+            })
+            .collect();
+        self.commit(events)?;
+        for thread in threads {
+            self.limit_changed(&thread.id, thread.limit);
+        }
+        self.automation_wake.notify_one();
+        if let Some(new) = &open.new {
+            self.sites_thread_deleted(new);
+            self.browser_thread_deleted(new);
+            let files = self.opts().attachments_dir.join(new.as_str());
+            let gone = blocking(move || Ok(std::fs::remove_dir_all(files).is_ok()));
+            let _ = gone.await;
+        }
+        Ok(())
+    }
+
+    // MARK: For good
+
+    /// There is no Undo for it any more.
+    fn end_now(&self, id: &DeletionId) {
+        if let Some(open) = lock(&self.deleting.open).get(id) {
+            open.now.notify_one();
+        }
+    }
+
+    /// Somebody writes in thread `id`: if it is there for a coordinator chat
+    /// that was deleted, that one can't come back beside it.
+    pub(crate) fn takes_its_place(&self, id: &ThreadId) {
+        for open in lock(&self.deleting.open).values() {
+            if open.new.as_ref() == Some(id) {
+                open.now.notify_one();
+            }
+        }
+    }
+
+    /// Nobody can take it back from here on, and it is finished in any case:
+    /// the next daemon does it if this one can't.
+    fn make_final(&self, id: &DeletionId) -> Option<Open> {
+        let open = {
+            let mut all = lock(&self.deleting.open);
+            let open = all.remove(id)?;
+            let going = Going {
+                project: open.ending.project.clone(),
+                thread: open.ending.thread.clone(),
+                is_gone: open.is_gone.clone(),
+            };
+            lock(&self.deleting.going).insert(id.clone(), going);
+            open
+        };
+        self.deleting_saved(|saved| (saved.ending.push(open.ending.clone()), true));
+        Some(open)
+    }
+
+    /// Whatever was deleted in `project` before is gone after this.
+    pub(crate) async fn finish_deletions(&self, project: &ProjectId, but: Option<&DeletionId>) {
+        let mut waits = Vec::new();
+        for (id, open) in lock(&self.deleting.open).iter() {
+            if open.ending.project == *project && Some(id) != but {
+                open.now.notify_one();
+                waits.push(open.is_gone.clone());
+            }
+        }
+        for (id, going) in lock(&self.deleting.going).iter() {
+            if going.project == *project && Some(id) != but {
+                waits.push(going.is_gone.clone());
+            }
+        }
+        for mut is_gone in waits {
+            // (An Undo that was faster ends the wait too.)
+            let _ = is_gone.wait_for(|is| *is).await;
+        }
+    }
+
+    async fn finish(self: &Arc<Self>, id: DeletionId, open: Open) {
+        if open.ending.thread.is_none() {
+            self.finish_deletions(&open.ending.project, Some(&id)).await;
+        }
+        let said = self.finish_one(&open.ending, open.new.as_ref()).await;
+        lock(&self.deleting.going).remove(&id);
+        open.says_gone.send_replace(true);
+        self.say_settled(Some(&id), said);
+        let said = self.ask_agents(&open.ending.keepers, false).await;
+        self.say_settled(Some(&id), said);
+    }
+
+    fn say_settled(&self, id: Option<&DeletionId>, said: Option<(String, bool)>) {
+        if let Some((text, is_problem)) = said {
+            let id = id.cloned();
+            let _ = self.commit(vec![Event::DeleteSettled {
+                id,
+                text,
+                is_problem,
+            }]);
+        }
+    }
+
+    /// What the person has to be told about it.
+    async fn finish_one(
+        self: &Arc<Self>,
+        ending: &Ending,
+        new: Option<&ThreadId>,
+    ) -> Option<(String, bool)> {
+        let mut copies = Copies {
+            root: self.kept_dir(),
+            folder: ending.folder.clone(),
+            keep: ending.keep,
+            told: ending.told.iter().cloned().collect(),
+            kept: Vec::new(),
+        };
+        let threads = self.with_store(|s| match &ending.thread {
+            Some(id) => Ok(s.thread_even_aside(id)?.into_iter().collect()),
+            None => s.threads_of_and_aside(&ending.project),
+        });
+        let threads: Vec<Thread> = threads.unwrap_or_default();
+        self.owe(&threads);
+        let cards = match (new, &ending.thread) {
+            (Some(_), Some(old)) => {
+                let items = self.with_store(|s| s.items(old)).unwrap_or_default();
+                Self::cards_that_wait(&items)
+            }
+            _ => Vec::new(),
+        };
+        let done = match &ending.thread {
+            Some(id) => self.delete_thread_with(id, &mut copies).await,
+            None => self.remove_project_with(&ending.project, &mut copies).await,
+        };
+        if let Err(err) = done
+            && err.code != ErrorCode::NotFound
+        {
+            // It stays out of sight, and the next daemon tries it again.
+            tracing::error!(project = %ending.project, err = %err.message, "couldn't delete it");
+            return copies.notice();
+        }
+        self.deleting_saved(|saved| {
+            let is_it = |one: &Ending| one.project == ending.project && one.thread == ending.thread;
+            saved.ending.retain(|one| !is_it(one));
+            ((), true)
+        });
+        if let Some(new) = new {
+            self.carry_over(new, cards).await;
+        }
+        copies.notice()
+    }
+
+    /// What threads still ask stands in the coordinator's new chat too.
+    async fn carry_over(self: &Arc<Self>, new: &ThreadId, cards: Vec<(ItemId, ItemBody)>) {
+        for (id, body) in cards {
+            let put = self.thread_call(new, |reply| crate::thread::ThreadCmd::PutCard {
+                id,
+                body,
+                step: None,
+                reply,
+            });
+            if let Err(err) = put.await {
+                tracing::debug!(err = %err.message, "a card isn't in the new chat");
+            }
+        }
+    }
+
+    /// Delete it now, with no Undo: from the person's phone, which has none.
+    pub(crate) async fn delete_now(self: &Arc<Self>, what: Doomed) -> CoreResult<Response> {
+        let doom = self.doom(&what)?;
+        if doom.is_project {
+            self.finish_deletions(&doom.project.id, None).await;
+        }
+        let agents = doom.threads.iter().flat_map(sessions_of);
+        let ending = Ending {
+            project: doom.project.id.clone(),
+            thread: (!doom.is_project).then(|| doom.threads[0].id.clone()),
+            folder: today(&doom.project),
+            keep: true,
+            told: Vec::new(),
+            keepers: agents.map(|(agent, _)| HarnessId(agent)).collect(),
+        };
+        let mut copies = Copies {
+            root: self.kept_dir(),
+            folder: ending.folder.clone(),
+            keep: true,
+            told: HashMap::new(),
+            kept: Vec::new(),
+        };
+        self.owe(&doom.threads);
+        match &ending.thread {
+            Some(id) => self.delete_thread_with(id, &mut copies).await?,
+            None => {
+                self.remove_project_with(&ending.project, &mut copies)
+                    .await?;
+            }
+        }
+        self.say_settled(None, copies.notice());
+        let core = self.clone();
+        tokio::spawn(async move {
+            let said = core.ask_agents(&ending.keepers, false).await;
+            core.say_settled(None, said);
+        });
+        Ok(Response::Ok)
+    }
+
+    /// For threads that go without having been set aside.
+    pub(crate) fn keeps_copies(&self, project: &ProjectId) -> CoreResult<Copies> {
+        Ok(Copies {
+            root: self.kept_dir(),
+            folder: today(&self.project(project)?),
+            keep: true,
+            told: HashMap::new(),
+            kept: Vec::new(),
+        })
+    }
+
+    // MARK: The daemon stops and starts
+
+    /// The daemon stops: nobody can take anything back any more, and the next
+    /// one finishes it.
+    pub(crate) fn hand_on_deletions(&self) {
+        let open = std::mem::take(&mut *lock(&self.deleting.open));
+        if !open.is_empty() {
+            let endings = open.into_values().map(|open| open.ending);
+            self.deleting_saved(|saved| (saved.ending.extend(endings), true));
+        }
+    }
+
+    /// The daemon starts: what the last one didn't finish is out of sight
+    /// before anybody looks.
+    pub(crate) fn take_up_deletions(&self) -> CoreResult<()> {
+        let endings = self.deleting_saved(|saved| (saved.ending.clone(), false));
+        let mut events = Vec::new();
+        for ending in endings {
+            let is_there = self.with_store(|s| {
+                Ok(match &ending.thread {
+                    Some(id) => s.thread_even_aside(id)?.is_some(),
+                    None => s.project_even_aside(&ending.project)?.is_some(),
+                })
+            })?;
+            events.extend(is_there.then_some(match ending.thread {
+                Some(thread_id) => Event::ThreadAside { thread_id },
+                None => Event::ProjectAside {
+                    project_id: ending.project,
+                },
+            }));
+        }
+        self.commit(events).map(|_| ())
+    }
+
+    /// Finish what the last daemon left, and ask the agents that didn't
+    /// start. After [`Core::recover`].
+    pub fn spawn_deletions(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let mut endings = core.deleting_saved(|saved| (saved.ending.clone(), false));
+            // A project's threads before the project.
+            endings.sort_by_key(|ending| ending.thread.is_none());
+            for ending in endings {
+                let said = core.finish_one(&ending, None).await;
+                core.say_settled(None, said);
+            }
+            let said = core.ask_agents(&[], true).await;
+            core.say_settled(None, said);
+        })
+    }
+
+    // MARK: The agents' own copies
+
+    /// Their agents are to delete their own copies of these chats.
+    fn owe(&self, threads: &[Thread]) {
+        let sessions: BTreeSet<_> = threads.iter().flat_map(sessions_of).collect();
+        if sessions.is_empty() {
+            return;
+        }
+        self.deleting_saved(|saved| {
+            for (agent, chat) in sessions {
+                let is_it = |one: &Owed| one.agent == agent && one.chat == chat;
+                if !saved.owed.iter().any(is_it) {
+                    saved.owed.push(Owed {
+                        agent,
+                        chat,
+                        failed_starts: 0,
+                    });
+                }
+            }
+            let many = saved.owed.len().saturating_sub(MAX_OWED);
+            saved.owed.drain(..many);
+            ((), true)
+        });
+    }
+
+    /// Ask the agents to delete what they still have of deleted chats. What
+    /// the person has to know of that: `told` are those they know keep it.
+    /// `is_again`: they were told about all but the last try.
+    async fn ask_agents(
+        self: &Arc<Self>,
+        told: &[HarnessId],
+        is_again: bool,
+    ) -> Option<(String, bool)> {
+        let _asks = self.deleting.asks.lock().await;
+        // Another chat may go on with the same one.
+        let threads = self.with_store(|s| s.threads_and_aside()).ok()?;
+        let held: HashSet<_> = threads.iter().flat_map(sessions_of).collect();
+        let owed = self.deleting_saved(|saved| {
+            let before = saved.owed.len();
+            let is_held = |one: &Owed| held.contains(&(one.agent.clone(), one.chat.clone()));
+            saved.owed.retain(|one| !is_held(one));
+            (saved.owed.clone(), saved.owed.len() != before)
+        });
+        let mut of_agents: BTreeMap<String, Vec<Owed>> = BTreeMap::new();
+        for one in owed {
+            of_agents.entry(one.agent.clone()).or_default().push(one);
+        }
+        let mut lines = Vec::new();
+        for (agent, chats) in of_agents {
+            let agent = HarnessId(agent);
+            let name = harness_display(&agent);
+            let line = match self.ask_agent_to_delete(&agent, &chats).await {
+                Asked::Later => None,
+                Asked::Done(None) => None,
+                Asked::Done(Some(why)) => {
+                    Some(format!("{name} couldn't delete its own copy: {why}"))
+                }
+                Asked::Cant => (!is_again && !told.contains(&agent))
+                    .then(|| format!("{name} can't delete chats, so it keeps its own copy.")),
+                Asked::DidntStart { is_last: true } => Some(format!(
+                    "{name} couldn't start to delete its own copy, so it keeps it."
+                )),
+                Asked::DidntStart { is_last: false } => (!is_again).then(|| {
+                    format!(
+                        "{name} couldn't start to delete its own copy. Aere asks it again the \
+                         next time it starts."
+                    )
+                }),
+            };
+            lines.extend(line);
+        }
+        let said = lines.join(" ");
+        match (said.is_empty(), is_again) {
+            (true, _) => None,
+            (false, true) => Some((said, false)),
+            (false, false) => Some((format!("Deleted from Aere. {said}"), false)),
+        }
+    }
+
+    async fn ask_agent_to_delete(&self, agent: &HarnessId, chats: &[Owed]) -> Asked {
+        let of = |saved: &mut Saved| {
+            let is_asked = |one: &Owed| {
+                one.agent == agent.as_str() && chats.iter().any(|chat| chat.chat == one.chat)
+            };
+            saved.owed.retain(|one| !is_asked(one));
+        };
+        let config = harness_config(&self.config(), agent);
+        let Some(harness) = self.harness(agent) else {
+            self.deleting_saved(|saved| (of(saved), true));
+            return Asked::Later;
+        };
+        if !config.enabled {
+            // Once it is used again.
+            return Asked::Later;
+        }
+        let env = agent_env(&*self.env_async().await, &config);
+        let binary = (config.path != "auto").then(|| PathBuf::from(&config.path));
+        let ids: Vec<String> = chats.iter().map(|one| one.chat.clone()).collect();
+        let asked = tokio::task::spawn_blocking(move || harness.delete_chats(&env, binary, &ids));
+        match asked.await.map_err(anyhow::Error::from).and_then(|it| it) {
+            Ok(answers) => {
+                let keeps = answers.is_none();
+                self.deleting_saved(|saved| {
+                    of(saved);
+                    saved.keeps.insert(agent.to_string(), keeps);
+                    ((), true)
+                });
+                let Some(answers) = answers else {
+                    return Asked::Cant;
+                };
+                let failed = answers.into_iter().find_map(Result::err);
+                Asked::Done(failed.map(|err| one_line(&format!("{err:#}"))))
+            }
+            Err(err) => {
+                tracing::warn!(%agent, err = %one_line(&format!("{err:#}")), "it didn't start to delete chats");
+                self.deleting_saved(|saved| {
+                    let mut is_last = false;
+                    saved.owed.retain_mut(|one| {
+                        if one.agent != agent.as_str() || !chats.iter().any(|c| c.chat == one.chat)
+                        {
+                            return true;
+                        }
+                        one.failed_starts += 1;
+                        let is_over = one.failed_starts >= START_TRIES;
+                        is_last |= is_over;
+                        !is_over
+                    });
+                    (Asked::DidntStart { is_last }, true)
+                })
+            }
+        }
+    }
+}
+
+/// How an agent took it that it was asked to delete its own copies.
+enum Asked {
+    /// It wasn't asked.
+    Later,
+    /// Why not all of them.
+    Done(Option<String>),
+    Cant,
+    DidntStart {
+        is_last: bool,
+    },
+}
+
+/// Waits as long as it can be taken back, and finishes it then.
+async fn see_through(
+    core: Arc<Core>,
+    id: DeletionId,
+    stop: Vec<ThreadId>,
+    stopping: OwnedMutexGuard<()>,
+    until: Instant,
+    now: Arc<Notify>,
+) {
+    core.stop_aside(stop).await;
+    drop(stopping);
+    let core = {
+        // Not kept from ending by this.
+        let weak = Arc::downgrade(&core);
+        drop(core);
+        tokio::select! {
+            () = tokio::time::sleep_until(until) => {}
+            () = now.notified() => {}
+        }
+        weak.upgrade()
+    };
+    if let Some(core) = core
+        && let Some(open) = core.make_final(&id)
+    {
+        core.finish(id, open).await;
+    }
+}
+
+/// Whether its agent stops as soon as it is deleted. That of a chat outside
+/// projects is left as it is, if it isn't at work: Undo loses nothing then.
+fn stops_at_once(thread: &Thread) -> bool {
+    thread.role.is_some()
+        || matches!(
+            thread.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        )
+}
+
+fn today(project: &Project) -> String {
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    kept_folder(&project.name, &day)
+}
+
+/// The agents that worked in it, and their own ids of the chat.
+fn sessions_of(thread: &Thread) -> Vec<(String, String)> {
+    let now = (thread.native_session_id.iter())
+        .map(|id| (thread.harness.as_str().to_owned(), id.clone()));
+    let earlier = (thread.harness_sessions.iter())
+        .filter_map(|(agent, was)| Some((agent.clone(), was.native_session_id.clone()?)));
+    let mut all: Vec<_> = now.chain(earlier).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// What of the worktree `dir` of `thread` nobody committed.
+fn look(repo: &Path, thread: &Thread, dir: &Path) -> Option<UnsavedCopy> {
+    if !dir.exists() || !contents::is_worktree_of(repo, dir) {
+        return None;
+    }
+    let is = Contents::of(dir);
+    (is.is_listed && is.files > 0).then(|| UnsavedCopy {
+        thread_id: thread.id.clone(),
+        number: thread.number(),
+        title: thread.title.clone(),
+        path: dir.display().to_string(),
+        files: is.files as u32,
+        has_more: is.has_more,
+        always_kept: is.kept_because().is_some(),
+        mark: mark(&is),
+    })
+}
+
+#[cfg(test)]
+#[path = "deleting_tests.rs"]
+mod tests;

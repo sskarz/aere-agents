@@ -625,7 +625,9 @@ async fn what_chats_remember_outlives_their_entry() {
     let id = ProjectId("61657265-6368-4174-8000-6e6f74657331".to_owned());
     let folder = lead.machine.path("sly");
     std::fs::create_dir(&folder).unwrap();
-    let sly = core.device_project(id, folder.to_string_lossy().into_owned(), None);
+    let sly = core
+        .device_project(id, folder.to_string_lossy().into_owned(), None)
+        .await;
     assert_eq!(sly.unwrap_err().code, ErrorCode::BadRequest);
 }
 

@@ -455,6 +455,7 @@ impl Machine {
             notes_dir: Some(self.path("notes")),
             artifacts_file: Some(self.path("private/artifacts.db")),
             artifact_undo: self.undo,
+            undo_wait: HUNG,
             paths: self.paths.clone(),
             skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),

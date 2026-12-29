@@ -7,6 +7,7 @@
 
 pub mod artifacts;
 pub mod automation;
+pub mod deleting;
 pub mod devices;
 pub mod door;
 pub mod ids;
@@ -18,6 +19,7 @@ pub mod workbench;
 
 pub use artifacts::*;
 pub use automation::*;
+pub use deleting::*;
 pub use devices::*;
 pub use door::*;
 pub use ids::*;
@@ -67,6 +69,10 @@ pub const DEFLATE: &str = "deflate";
 /// nothing between it and the browser is slower than memory. Only counts on
 /// the daemon's socket, never from a browser session.
 pub const SOUND: &str = "sound";
+/// Hello capability: this client says itself when the person has it in front
+/// of them ([`ClientMsg::InFront`]). Of any other they are said to be there
+/// as long as it is connected.
+pub const PRESENCE: &str = "presence";
 /// Messages at least this long are compressed for a [`DEFLATE`] client.
 pub const DEFLATE_FROM: usize = 8 * 1024;
 
@@ -106,6 +112,11 @@ pub enum ClientMsg {
     PageFrameAck {
         sub_id: u64,
         seq: u64,
+    },
+    /// The person has one of this client's windows in front of them now, or
+    /// none any more. From a client with [`PRESENCE`]; no answer.
+    InFront {
+        is: bool,
     },
 }
 
@@ -468,6 +479,27 @@ pub enum Request {
     /// work is in the base branch and `worktrees.delete_branch` is on.
     DeleteThread {
         thread_id: ThreadId,
+    },
+    /// What deleting this would take, and what of that Undo couldn't bring
+    /// back. Answers `Response::Takes`.
+    LookAtDelete {
+        what: Doomed,
+    },
+    /// Take it out of sight and stop its agents, and delete it for good once
+    /// there was time for `UndoDelete`. Answers `Response::Deletion`, or
+    /// `Response::Takes`, with nothing done, if more would be lost than the
+    /// person was `told`.
+    Delete {
+        what: Doomed,
+        #[serde(default)]
+        told: Loses,
+        /// A project's copies with uncommitted changes that the person was
+        /// told of stay, in `<home>/kept`. A thread's always do.
+        keep_copies: bool,
+    },
+    /// Bring back what `Delete` took. `NotFound`: it is deleted for good.
+    UndoDelete {
+        id: DeletionId,
     },
     /// Remove a worktree thread's worktree (and, per `[worktrees]`, its
     /// branch) once everything on it is in the base branch. The thread
@@ -1598,6 +1630,13 @@ pub enum Response {
     WorktreeLeftovers {
         leftovers: Vec<WorktreeLeftover>,
     },
+    /// What would be deleted (`Request::LookAtDelete`).
+    Takes {
+        takes: Takes,
+    },
+    Deletion {
+        deletion: Deletion,
+    },
     Json {
         value: serde_json::Value,
     },
@@ -1892,6 +1931,50 @@ pub enum Event {
     ThreadDeleted {
         thread_id: ThreadId,
     },
+    /// The person deleted it, and can still take that back: until then it is
+    /// nowhere to be seen. Then comes `ThreadBack` or `ThreadDeleted`.
+    ThreadAside {
+        thread_id: ThreadId,
+    },
+    /// It is there again, as it says now.
+    ThreadBack {
+        thread: Thread,
+    },
+    /// The same for a project, with all its threads and automations.
+    ProjectAside {
+        project_id: ProjectId,
+    },
+    /// Its threads and automations come after it.
+    ProjectBack {
+        project: Project,
+    },
+    /// What there is to say about something that is deleted for good: a copy
+    /// that stays, an agent that keeps its own. For the window that deleted
+    /// it. Without an `id` that was before the daemon started. Written down
+    /// nowhere.
+    DeleteSettled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<DeletionId>,
+        text: String,
+        /// Something went wrong with it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_problem: bool,
+    },
+    /// A notification about a project for a person who is away, in place of
+    /// the one with the same `key`. Written down nowhere.
+    NoticeShown {
+        project_id: ProjectId,
+        /// The thread that needs them. `None`: it is about the project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
+        key: String,
+        title: String,
+        body: String,
+    },
+    NoticeGone {
+        project_id: ProjectId,
+        key: String,
+    },
     /// A thread's queue as it is now (empty: nothing waits).
     QueueUpdated {
         thread_id: ThreadId,
@@ -1928,19 +2011,26 @@ impl Event {
             Event::ProjectAdded { .. }
             | Event::ProjectUpdated { .. }
             | Event::ProjectRemoved { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
-            | Event::ArtifactsChanged { .. } => None,
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
+            | Event::ArtifactsChanged { .. }
+            | Event::DeleteSettled { .. }
+            | Event::NoticeShown { .. }
+            | Event::NoticeGone { .. } => None,
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
             Event::ItemUpserted { item } => Some(&item.thread_id),
             Event::RequestOpened { request } | Event::RequestUpdated { request } => {
                 Some(&request.thread_id)
             }
-            Event::ThreadDeleted { thread_id } | Event::QueueUpdated { thread_id, .. } => {
-                Some(thread_id)
-            }
+            Event::ThreadDeleted { thread_id }
+            | Event::ThreadAside { thread_id }
+            | Event::QueueUpdated { thread_id, .. } => Some(thread_id),
         }
     }
 
@@ -1954,10 +2044,17 @@ impl Event {
                 | Event::ThreadCreated { .. }
                 | Event::ThreadUpdated { .. }
                 | Event::ThreadDeleted { .. }
+                | Event::ThreadAside { .. }
+                | Event::ThreadBack { .. }
+                | Event::ProjectAside { .. }
+                | Event::ProjectBack { .. }
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
                 | Event::ArtifactsChanged { .. }
+                | Event::DeleteSettled { .. }
+                | Event::NoticeShown { .. }
+                | Event::NoticeGone { .. }
         )
     }
 }

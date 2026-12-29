@@ -83,13 +83,13 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `rename_thread` | |
 | `archive_thread` | |
 | `unarchive_thread` | |
-| `delete_thread` | |
+| `delete_thread` | At once: a phone has no Undo |
 | `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
 | `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once |
 | `start_planned` | On a plan's card in that chat. Its threads get at most the coordinator's mode, which can be full access if it was given that here |
 | `set_thread_resolved` | |
 | `rename_project` | |
-| `remove_project` | Its files stay |
+| `remove_project` | At once. Its folder stays |
 | `probe_harness` | |
 | `list_models` | |
 | `list_commands` | |
@@ -161,6 +161,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `clone_project` | no | limits | The same |
 | `rename_project` | no | yes | |
 | `remove_project` | no | yes | |
+| `look_at_delete` | no | yes | What goes with a chat, thread or project, and which copies have changes |
+| `delete` | no | yes | It can be taken back for a while. The project's folder and copies with changes stay |
+| `undo_delete` | no | yes | |
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |

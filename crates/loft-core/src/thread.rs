@@ -173,7 +173,7 @@ pub(crate) enum ThreadCmd {
     PutCard {
         id: ItemId,
         body: ItemBody,
-        step: StepDone,
+        step: Option<StepDone>,
         reply: Reply,
     },
     /// The agent made or changed an artifact: its card, one for a turn.
@@ -1923,7 +1923,12 @@ impl ThreadActor {
         Ok(was_to)
     }
 
-    fn put_card(&mut self, id: ItemId, body: ItemBody, step: StepDone) -> CoreResult<Response> {
+    fn put_card(
+        &mut self,
+        id: ItemId,
+        body: ItemBody,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
         let item = match self.load_item(&id)? {
             Some(there) => Item {
                 body,
@@ -1936,7 +1941,7 @@ impl ThreadActor {
             },
         };
         self.core
-            .commit_step(vec![Event::ItemUpserted { item }], Some(step))?;
+            .commit_step(vec![Event::ItemUpserted { item }], step)?;
         Ok(Response::Ok)
     }
 

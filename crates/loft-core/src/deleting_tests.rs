@@ -1,0 +1,857 @@
+// Added for Aere Agents.
+//! What is deleted is out of sight at once, comes back as it was, and is gone
+//! for good after that, whatever happens to the daemon meanwhile.
+
+use super::*;
+use crate::tests::{git, thread_snapshot, wait_for};
+use crate::{BusMsg, CoreOptions};
+use loft_harness::fake::FakeHarness;
+use loft_harness::{Capabilities, Harness, SessionConfig, SessionHandle};
+use loft_protocol::{Request, Snapshot, Topic};
+use loft_store::Store;
+
+/// Longer than any test waits.
+const FOREVER: Duration = Duration::from_secs(3600);
+const HUNG: Duration = Duration::from_secs(60);
+
+// MARK: What becomes of a worktree
+
+struct Repo {
+    dir: tempfile::TempDir,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // (As git says it: `/private/var` on a Mac.)
+        make_repo(&dir.path().join("repo"));
+        Self { dir }
+    }
+
+    fn root(&self) -> PathBuf {
+        loft_config::canonicalize(self.dir.path())
+            .unwrap()
+            .join("repo")
+    }
+
+    /// A thread's copy, with these files nobody committed.
+    fn copy(&self, name: &str, files: &[&str]) -> PathBuf {
+        let copy = self.root().with_file_name(name);
+        let path = copy.to_string_lossy().into_owned();
+        let branch = format!("aere/{name}-{}", DeletionId::new());
+        git(
+            &self.root(),
+            &["worktree", "add", "-q", "-B", &branch, &path],
+        );
+        for file in files {
+            std::fs::write(copy.join(file), "mine").unwrap();
+        }
+        copy
+    }
+
+    fn kept(&self) -> PathBuf {
+        self.root().with_file_name("kept")
+    }
+
+    fn settle(&self, copy: &Path, keep: bool, told: Option<String>) -> Option<Kept> {
+        settle(&self.root(), copy, &self.kept(), keep, told)
+    }
+}
+
+fn make_repo(root: &Path) {
+    std::fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "t"]);
+    git(root, &["config", "user.email", "t@t"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    std::fs::write(root.join(".gitignore"), ".env\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "init"]);
+}
+
+fn told(copy: &Path) -> Option<String> {
+    Some(mark(&Contents::of(copy)))
+}
+
+#[test]
+fn a_copy_with_nothing_of_its_own_goes() {
+    let repo = Repo::new();
+    let copy = repo.copy("copy", &[]);
+    assert_eq!(repo.settle(&copy, true, None), None);
+    assert!(!copy.exists() && !repo.kept().exists());
+    let list = git(&repo.root(), &["worktree", "list"]);
+    assert_eq!(list.lines().count(), 1, "{list}");
+    // Once more, as after a daemon that ended in the middle of it.
+    assert_eq!(repo.settle(&copy, true, None), None);
+}
+
+#[test]
+fn a_copy_that_the_person_keeps_is_moved_and_works() {
+    let repo = Repo::new();
+    let copy = repo.copy("copy", &["new.txt"]);
+    assert_eq!(repo.settle(&copy, true, told(&copy)), None);
+    let place = repo.kept().join("copy");
+    assert!(!copy.exists());
+    assert_eq!(git(&place, &["status", "--porcelain"]), "?? new.txt");
+    // One of the same name stands beside it.
+    let again = repo.copy("copy", &["other.txt"]);
+    assert_eq!(repo.settle(&again, true, told(&again)), None);
+    assert!(place.join("new.txt").exists());
+    assert!(repo.kept().join("copy-2/other.txt").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(repo.kept()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn only_what_the_person_was_shown_is_removed() {
+    let repo = Repo::new();
+    let copy = repo.copy("shown", &["new.txt"]);
+    assert_eq!(repo.settle(&copy, false, told(&copy)), None);
+    assert!(!copy.exists() && !repo.kept().exists());
+
+    // It changed since.
+    let copy = repo.copy("changed", &["new.txt"]);
+    let was = told(&copy);
+    std::fs::write(copy.join("later.txt"), "more").unwrap();
+    let kept = repo.settle(&copy, false, was).unwrap();
+    assert_eq!(kept.because, "changed after you were asked");
+    assert!(!kept.is_problem);
+    assert_eq!(kept.path, repo.kept().join("changed"));
+    assert!(kept.path.join("later.txt").exists());
+
+    // Nobody said a word of it.
+    let copy = repo.copy("untold", &["new.txt"]);
+    let kept = repo.settle(&copy, false, None).unwrap();
+    assert_eq!(kept.because, UNCOMMITTED);
+    assert!(kept.path.join("new.txt").exists());
+
+    // More than files is in it.
+    let copy = repo.copy("odd", &["new.txt"]);
+    git(&copy, &["checkout", "-q", "--detach"]);
+    let kept = repo.settle(&copy, false, told(&copy)).unwrap();
+    assert!(kept.path.join("new.txt").exists(), "{kept:?}");
+}
+
+#[test]
+fn a_folder_that_isnt_the_projects_worktree_is_left_alone() {
+    let repo = Repo::new();
+    let folder = repo.root().with_file_name("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a"), "").unwrap();
+    let kept = repo.settle(&folder, false, None).unwrap();
+    assert_eq!(kept.path, folder);
+    assert!(kept.is_problem && folder.join("a").exists());
+    let other = Repo::new();
+    let copy = other.copy("copy", &[]);
+    assert!(repo.settle(&copy, false, None).unwrap().is_problem);
+    assert!(copy.exists());
+    // Nor what a link leads to.
+    #[cfg(unix)]
+    {
+        let link = repo.root().with_file_name("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert!(repo.settle(&link, false, None).is_some());
+        assert!(folder.join("a").exists() && link.symlink_metadata().is_ok());
+    }
+}
+
+#[test]
+fn a_kept_folder_has_a_name_every_system_takes() {
+    let day = "2026-12-14";
+    assert_eq!(kept_folder("Aere Site", day), "Aere Site-2026-12-14");
+    assert_eq!(kept_folder("../a/b\\c:\n", day), "-a-b-c---2026-12-14");
+    assert_eq!(kept_folder(" .. ", day), "Project-2026-12-14");
+    assert!(kept_folder(&"ä".repeat(300), day).len() < 255);
+}
+
+#[test]
+fn the_first_problem_is_said_and_the_rest_counted() {
+    let kept = |path: &str, is_problem| Kept {
+        path: path.into(),
+        because: "couldn't be moved".into(),
+        is_problem,
+    };
+    let mut copies = Copies {
+        root: PathBuf::new(),
+        folder: String::new(),
+        keep: true,
+        told: HashMap::new(),
+        kept: Vec::new(),
+    };
+    assert_eq!(copies.notice(), None);
+    copies.kept = vec![kept("a", false), kept("b", true)];
+    let said = "A thread's copy couldn't be moved, so it's kept in b. 1 more is kept too.";
+    assert_eq!(copies.notice(), Some((said.to_owned(), true)));
+}
+
+// MARK: The engine
+
+/// How an agent takes it to be asked to delete its own copies of chats.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Takes {
+    #[default]
+    Deletes,
+    Cant,
+    DoesntStart,
+    Refuses,
+}
+
+#[derive(Default)]
+struct Told {
+    takes: Takes,
+    /// The chats it was asked to delete.
+    asked: Vec<String>,
+}
+
+/// The fake agent, with own copies of its chats.
+struct Agent(Arc<Mutex<Told>>);
+
+impl Harness for Agent {
+    fn id(&self) -> HarnessId {
+        HarnessId(HarnessId::FAKE.into())
+    }
+    fn capabilities(&self) -> Capabilities {
+        FakeHarness.capabilities()
+    }
+    fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        FakeHarness.open_session(cfg)
+    }
+    fn keeps_chats(&self) -> bool {
+        lock(&self.0).takes == Takes::Cant
+    }
+    fn delete_chats(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        ids: &[String],
+    ) -> anyhow::Result<Option<Vec<anyhow::Result<()>>>> {
+        let mut told = lock(&self.0);
+        told.asked.extend_from_slice(ids);
+        match told.takes {
+            Takes::Deletes => Ok(Some(ids.iter().map(|_| Ok(())).collect())),
+            Takes::Cant => Ok(None),
+            Takes::DoesntStart => anyhow::bail!("no such program"),
+            Takes::Refuses => Ok(Some(vec![Err(anyhow::anyhow!("no\nway"))])),
+        }
+    }
+}
+
+/// A computer. Its disk outlives a daemon.
+struct Machine {
+    dir: tempfile::TempDir,
+    told: Arc<Mutex<Told>>,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        make_repo(&dir.path().join("work"));
+        Self {
+            dir,
+            told: Arc::default(),
+        }
+    }
+
+    fn takes(&self, takes: Takes) {
+        lock(&self.told).takes = takes;
+    }
+
+    fn asked(&self) -> Vec<String> {
+        lock(&self.told).asked.clone()
+    }
+
+    fn kept(&self) -> PathBuf {
+        self.dir.path().join("home/kept")
+    }
+
+    /// The daemon as `loftd` starts it.
+    fn start(&self, undo_wait: Duration) -> Arc<Core> {
+        let home = self.dir.path().join("home");
+        let paths = loft_config::Paths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let core = Core::new(
+            Store::open(&self.dir.path().join("db.sqlite")).unwrap(),
+            vec![Arc::new(Agent(self.told.clone()))],
+            CoreOptions {
+                paths: Some(paths),
+                flush_interval: Duration::from_millis(5),
+                stop_wait: Duration::from_millis(100),
+                worktrees_dir: home.join("worktrees"),
+                attachments_dir: home.join("attachments"),
+                secrets_dir: home.join("secrets"),
+                chats_dir: home.join("chats"),
+                undo_wait,
+                ..Default::default()
+            },
+        );
+        core.recover().unwrap();
+        core
+    }
+
+    async fn project(&self, core: &Arc<Core>) -> ProjectId {
+        let path = self.dir.path().join("work").to_string_lossy().into_owned();
+        let add = Request::AddProject { path, name: None };
+        match core.handle(add).await.unwrap() {
+            Response::Project { project } => project.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A chat in which `text` was answered (or is being).
+    async fn chat(&self, core: &Arc<Core>, project: &ProjectId, text: &str) -> ThreadId {
+        let create = Request::CreateThread {
+            project_id: project.clone(),
+            harness: HarnessId(HarnessId::FAKE.into()),
+            title: None,
+        };
+        let Response::Thread { thread } = core.handle(create).await.unwrap() else {
+            panic!("no chat")
+        };
+        write(core, &thread.id, text).await;
+        thread.id
+    }
+
+    /// One that works in a copy of its own, with `file` in it.
+    async fn in_copy(&self, core: &Arc<Core>, project: &ProjectId, file: &str) -> ThreadId {
+        let id = self.chat(core, project, "").await;
+        let set = Request::SetThreadWorkspace {
+            thread_id: id.clone(),
+            worktree: true,
+            base: None,
+        };
+        core.handle(set).await.unwrap();
+        write(core, &id, "hello").await;
+        if !file.is_empty() {
+            std::fs::write(copy_of(core, &id).join(file), "mine").unwrap();
+        }
+        id
+    }
+}
+
+async fn write(core: &Arc<Core>, chat: &ThreadId, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let send = Request::SendMessage {
+        thread_id: chat.clone(),
+        text: text.into(),
+        attachments: vec![],
+    };
+    core.handle(send).await.unwrap();
+    let is_slow = text.contains("slow") || text.contains("approve");
+    wait_for(core, chat, |thread, turns| {
+        turns.last().is_some_and(|t| t.status.is_terminal())
+            || is_slow && thread.status != ThreadStatus::Idle
+    })
+    .await;
+}
+
+fn copy_of(core: &Core, id: &ThreadId) -> PathBuf {
+    match &core.load_thread(id).unwrap().workspace {
+        ThreadWorkspace::Worktree { path, .. } => path.into(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn chat(id: &ThreadId) -> Doomed {
+    Doomed::Thread {
+        thread_id: id.clone(),
+    }
+}
+
+async fn look_at(core: &Arc<Core>, what: &Doomed) -> loft_protocol::Takes {
+    let look = Request::LookAtDelete { what: what.clone() };
+    match core.handle(look).await.unwrap() {
+        Response::Takes { takes } => takes,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn delete(core: &Arc<Core>, what: Doomed, keep_copies: bool) -> Deletion {
+    let told = look_at(core, &what).await.loses;
+    let delete = Request::Delete {
+        what,
+        told,
+        keep_copies,
+    };
+    match core.handle(delete).await.unwrap() {
+        Response::Deletion { deletion } => deletion,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn undo(core: &Arc<Core>, deletion: &Deletion) -> CoreResult<Response> {
+    let id = deletion.id.clone();
+    core.handle(Request::UndoDelete { id }).await
+}
+
+/// The time for Undo is over.
+async fn ends(core: &Arc<Core>, project: &ProjectId) {
+    let done = core.finish_deletions(project, None);
+    tokio::time::timeout(HUNG, done).await.expect("it ends");
+}
+
+fn listed(core: &Core) -> Vec<ThreadId> {
+    match core.snapshot(&Topic::Workspace).unwrap() {
+        Snapshot::Workspace { threads, .. } => threads.into_iter().map(|t| t.id).collect(),
+        _ => panic!("no list"),
+    }
+}
+
+fn is_stored(core: &Core, id: &ThreadId) -> bool {
+    let there = core.with_store(|s| s.thread_even_aside(id));
+    there.unwrap().is_some()
+}
+
+/// What the person is told in the end.
+async fn settled(
+    news: &mut tokio::sync::broadcast::Receiver<BusMsg>,
+) -> (Option<DeletionId>, String) {
+    let said = async {
+        loop {
+            if let BusMsg::Event(event) = news.recv().await.unwrap()
+                && let Event::DeleteSettled { id, text, .. } = &event.event
+            {
+                break (id.clone(), text.clone());
+            }
+        }
+    };
+    tokio::time::timeout(HUNG, said).await.expect("it is said")
+}
+
+async fn until(what: &str, is: impl Fn() -> bool) {
+    crate::project_tests::until(what, is).await;
+}
+
+#[tokio::test]
+async fn a_deleted_chat_is_out_of_sight_and_comes_back_as_it_was() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let other = machine.chat(&core, &project, "stays").await;
+    let was = thread_snapshot(&core, &id);
+    assert!(!look_at(&core, &chat(&id)).await.loses.asks());
+
+    let deletion = delete(&core, chat(&id), true).await;
+    assert_eq!(deletion.undo_ms, FOREVER.as_millis() as u64);
+    assert_eq!(listed(&core), std::slice::from_ref(&other));
+    assert!(core.snapshot(&Topic::Thread(id.clone())).is_err());
+    let send = Request::SendMessage {
+        thread_id: id.clone(),
+        text: "anybody?".into(),
+        attachments: vec![],
+    };
+    assert_eq!(
+        core.handle(send).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    // Another window can't delete it once more.
+    let again = Request::LookAtDelete { what: chat(&id) };
+    assert_eq!(
+        core.handle(again).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+
+    undo(&core, &deletion).await.unwrap();
+    assert_eq!(listed(&core).len(), 2);
+    assert_eq!(thread_snapshot(&core, &id), was);
+    // It goes on where it was.
+    write(&core, &id, "and on").await;
+    assert_eq!(thread_snapshot(&core, &id).1.len(), 2);
+    // Only once.
+    let late = undo(&core, &deletion).await.unwrap_err();
+    assert_eq!(late.code, ErrorCode::NotFound);
+    assert!(machine.asked().is_empty());
+}
+
+#[tokio::test]
+async fn it_is_gone_by_itself_after_a_while() {
+    let machine = Machine::new();
+    let core = machine.start(Duration::from_millis(1));
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let own = core.load_thread(&id).unwrap().native_session_id.unwrap();
+    let deletion = delete(&core, chat(&id), true).await;
+    until("it is gone", || !is_stored(&core, &id)).await;
+    let late = undo(&core, &deletion).await.unwrap_err();
+    assert_eq!(late.code, ErrorCode::NotFound);
+    // Its agent deletes its own copy too.
+    until("the agent was asked", || machine.asked() == [own.clone()]).await;
+    let file = machine.dir.path().join("home/private/deleting.json");
+    until("nothing is left to do", || {
+        let saved = std::fs::read(&file).unwrap();
+        let saved: Saved = serde_json::from_slice(&saved).unwrap();
+        saved.ending.is_empty() && saved.owed.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_chat_at_work_is_asked_about_and_stops() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "please approve this").await;
+    let unasked = Request::Delete {
+        what: chat(&id),
+        told: Loses::default(),
+        keep_copies: true,
+    };
+    let Response::Takes { takes } = core.handle(unasked).await.unwrap() else {
+        panic!("it was at work")
+    };
+    assert!(takes.loses.asks());
+    assert_eq!(takes.loses.working, 1);
+    assert_eq!(listed(&core), std::slice::from_ref(&id));
+
+    let deletion = delete(&core, chat(&id), true).await;
+    undo(&core, &deletion).await.unwrap();
+    let (thread, turns, items, requests) = thread_snapshot(&core, &id);
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_eq!(
+        turns.last().unwrap().status,
+        loft_protocol::TurnStatus::Interrupted
+    );
+    assert!(!items.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.status != loft_protocol::RequestStatus::Open),
+        "{requests:?}"
+    );
+}
+
+/// Its background work goes on: Undo loses nothing.
+#[tokio::test]
+async fn an_idle_chat_outside_projects_is_only_set_aside() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let create = Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+    };
+    let Response::Thread { thread } = core.handle(create).await.unwrap() else {
+        panic!("no chat")
+    };
+    let id = thread.id;
+    write(&core, &id, "hello").await;
+    let is_live = || lock(&core.threads).get(&id).is_some_and(|h| !h.is_closed());
+    assert!(is_live());
+    let deletion = delete(&core, chat(&id), true).await;
+    let stops = lock(&core.deleting.open)[&deletion.id].stops.clone();
+    drop(stops.lock().await);
+    assert!(is_live());
+    undo(&core, &deletion).await.unwrap();
+    assert!(is_live());
+}
+
+#[tokio::test]
+async fn what_an_agent_keeps_is_said_once() {
+    let machine = Machine::new();
+    machine.takes(Takes::Refuses);
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let deletion = delete(&core, chat(&id), true).await;
+    assert!(deletion.keepers.is_empty());
+    ends(&core, &project).await;
+    let (of, said) = settled(&mut news).await;
+    assert_eq!(of, Some(deletion.id));
+    assert_eq!(
+        said,
+        "Deleted from Aere. Fake couldn't delete its own copy: no"
+    );
+
+    // From then on they know before.
+    machine.takes(Takes::Cant);
+    let id = machine.chat(&core, &project, "hello").await;
+    let first = delete(&core, chat(&id), true).await;
+    assert!(first.keepers.is_empty());
+    ends(&core, &project).await;
+    let (_, said) = settled(&mut news).await;
+    assert_eq!(
+        said,
+        "Deleted from Aere. Fake can't delete chats, so it keeps its own copy."
+    );
+    let id = machine.chat(&core, &project, "hello").await;
+    let second = delete(&core, chat(&id), true).await;
+    assert_eq!(second.keepers, [HarnessId(HarnessId::FAKE.into())]);
+    ends(&core, &project).await;
+    drop(core.deleting.asks.lock().await);
+    machine.takes(Takes::Refuses);
+    let id = machine.chat(&core, &project, "hello").await;
+    let third = delete(&core, chat(&id), true).await;
+    ends(&core, &project).await;
+    assert_eq!(
+        settled(&mut news).await.0,
+        Some(third.id),
+        "not of the second"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_doesnt_start_is_asked_three_times() {
+    let machine = Machine::new();
+    machine.takes(Takes::DoesntStart);
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    delete(&core, chat(&id), true).await;
+    ends(&core, &project).await;
+    let (_, said) = settled(&mut news).await;
+    assert!(said.ends_with("Aere asks it again the next time it starts."));
+    core.shutdown().await;
+    drop(core);
+
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    core.spawn_deletions().await.unwrap();
+    assert_eq!(machine.asked().len(), 2);
+    assert!(news.try_recv().is_err(), "nothing new to say");
+    drop(core);
+
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    core.spawn_deletions().await.unwrap();
+    let (of, said) = settled(&mut news).await;
+    assert_eq!(of, None);
+    assert_eq!(
+        said,
+        "Fake couldn't start to delete its own copy, so it keeps it."
+    );
+    core.spawn_deletions().await.unwrap();
+    assert_eq!(machine.asked().len(), 3);
+}
+
+/// A chat that was taken over from another has the same one.
+#[tokio::test]
+async fn an_agents_own_chat_stays_while_another_goes_on_with_it() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let other = machine.chat(&core, &project, "hello").await;
+    let mut same = core.load_thread(&other).unwrap();
+    same.native_session_id = core.load_thread(&id).unwrap().native_session_id;
+    core.stop_thread_actor(&other).await.unwrap();
+    core.save_thread(&same).unwrap();
+    delete(&core, chat(&id), true).await;
+    ends(&core, &project).await;
+    core.ask_agents(&[], false).await;
+    assert!(machine.asked().is_empty());
+    delete(&core, chat(&other), true).await;
+    ends(&core, &project).await;
+    core.ask_agents(&[], false).await;
+    let shared = same.native_session_id.unwrap();
+    assert!(machine.asked().contains(&shared));
+}
+
+#[tokio::test]
+async fn a_daemon_that_is_killed_has_deleted_nothing() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.in_copy(&core, &project, "new.txt").await;
+    let copy = copy_of(&core, &id);
+    delete(&core, chat(&id), true).await;
+    assert!(listed(&core).is_empty());
+    drop(core);
+
+    let core = machine.start(FOREVER);
+    core.spawn_deletions().await.unwrap();
+    assert_eq!(listed(&core), [id]);
+    assert!(copy.join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn a_daemon_that_stops_hands_it_on() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.in_copy(&core, &project, "new.txt").await;
+    let copy = copy_of(&core, &id);
+    let deletion = delete(&core, chat(&id), true).await;
+    core.shutdown().await;
+    drop(core);
+
+    let core = machine.start(FOREVER);
+    // Before anything else is done.
+    assert!(listed(&core).is_empty());
+    assert!(is_stored(&core, &id));
+    core.spawn_deletions().await.unwrap();
+    assert!(!is_stored(&core, &id) && !copy.exists());
+    let folder = std::fs::read_dir(machine.kept()).unwrap().next().unwrap();
+    let kept = std::fs::read_dir(folder.unwrap().path()).unwrap();
+    let kept: Vec<_> = kept.map(|one| one.unwrap().path()).collect();
+    assert!(kept.len() == 1 && kept[0].join("new.txt").exists());
+    assert!(undo(&core, &deletion).await.is_err());
+    // It is done once.
+    drop(core);
+    let core = machine.start(FOREVER);
+    core.spawn_deletions().await.unwrap();
+    assert_eq!(machine.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_project_goes_with_all_that_is_its_own() {
+    let machine = Machine::new();
+    machine.takes(Takes::Cant);
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let what = Doomed::Project {
+        project_id: project.clone(),
+    };
+    let plain = machine.chat(&core, &project, "hello").await;
+    let clean = machine.in_copy(&core, &project, "").await;
+    let dirty = machine.in_copy(&core, &project, "new.txt").await;
+    let odd = machine.in_copy(&core, &project, "odd.txt").await;
+    let copies = [&clean, &dirty, &odd].map(|id| copy_of(&core, id));
+    git(&copies[2], &["checkout", "-q", "--detach"]);
+    let takes = look_at(&core, &what).await;
+    assert_eq!((takes.threads, takes.has_coordinator), (4, false));
+    assert!(takes.has_branches);
+    assert_eq!(takes.keepers, [HarnessId(HarnessId::FAKE.into())]);
+    let of = |id: &ThreadId| takes.loses.copies.iter().find(|copy| copy.thread_id == *id);
+    let copy = of(&dirty).unwrap();
+    assert_eq!((copy.files, copy.always_kept), (1, false));
+    assert_eq!(Path::new(&copy.path), copies[1]);
+    assert!(of(&odd).unwrap().always_kept);
+    assert_eq!(takes.loses.copies.len(), 2);
+
+    let deletion = delete(&core, what.clone(), false).await;
+    assert_eq!(deletion.copies_kept, 1);
+    assert!(listed(&core).is_empty());
+    assert!(core.project(&project).is_err());
+    assert!(copies.iter().all(|copy| copy.exists()), "nothing yet");
+    undo(&core, &deletion).await.unwrap();
+    assert_eq!(listed(&core).len(), 4);
+    for id in [&plain, &clean, &dirty, &odd] {
+        assert_eq!(thread_snapshot(&core, id).1.len(), 1);
+    }
+
+    delete(&core, what, false).await;
+    ends(&core, &project).await;
+    assert!(!is_stored(&core, &plain));
+    let there = core.with_store(|s| s.project_even_aside(&project));
+    assert!(there.unwrap().is_none());
+    assert!(copies.iter().all(|copy| !copy.exists()));
+    // The folder is the person's, and more than files stays.
+    assert!(machine.dir.path().join("work/a.txt").exists());
+    let folder = std::fs::read_dir(machine.kept()).unwrap().next().unwrap();
+    let mut kept = std::fs::read_dir(folder.unwrap().path()).unwrap();
+    assert!(
+        kept.next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("odd.txt")
+            .exists()
+    );
+    assert!(kept.next().is_none());
+}
+
+/// The same folder again, before the time for Undo is over.
+#[tokio::test]
+async fn a_folder_can_be_a_new_project_at_once() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let what = Doomed::Project {
+        project_id: project.clone(),
+    };
+    let deletion = delete(&core, what, true).await;
+    let again = machine.project(&core).await;
+    assert_ne!(again, project);
+    assert!(!is_stored(&core, &id));
+    assert!(undo(&core, &deletion).await.is_err());
+    assert!(listed(&core).is_empty());
+}
+
+#[tokio::test]
+async fn a_project_that_comes_back_leaves_what_was_deleted_before() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let gone = machine.chat(&core, &project, "hello").await;
+    let stays = machine.chat(&core, &project, "hello").await;
+    let first = delete(&core, chat(&gone), true).await;
+    let what = Doomed::Project {
+        project_id: project.clone(),
+    };
+    let second = delete(&core, what.clone(), true).await;
+    undo(&core, &second).await.unwrap();
+    assert_eq!(listed(&core), std::slice::from_ref(&stays));
+    undo(&core, &first).await.unwrap();
+    assert_eq!(listed(&core).len(), 2);
+
+    // For good, the project takes it along.
+    delete(&core, chat(&gone), true).await;
+    delete(&core, what, true).await;
+    ends(&core, &project).await;
+    assert!(!is_stored(&core, &gone) && !is_stored(&core, &stays));
+}
+
+/// A phone has no Undo: it is gone at once, and its copy is kept.
+#[tokio::test]
+async fn deleted_without_undo_keeps_the_copy() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    let project = machine.project(&core).await;
+    let before = machine.chat(&core, &project, "hello").await;
+    let first = delete(&core, chat(&before), true).await;
+    let id = machine.in_copy(&core, &project, "new.txt").await;
+    let copy = copy_of(&core, &id);
+    let delete = Request::DeleteThread {
+        thread_id: id.clone(),
+    };
+    core.handle(delete).await.unwrap();
+    assert!(!is_stored(&core, &id) && !copy.exists());
+    let (of, said) = settled(&mut news).await;
+    assert_eq!(of, None);
+    assert!(said.contains(UNCOMMITTED), "{said}");
+    // What was deleted elsewhere can still come back.
+    undo(&core, &first).await.unwrap();
+}
+
+/// Nothing happens in what the person can't see.
+#[tokio::test]
+async fn automations_of_a_deleted_project_rest() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let save = Request::SaveAutomation {
+        id: None,
+        spec: loft_protocol::AutomationSpec {
+            name: "Nightly".into(),
+            prompt: "hello".into(),
+            project_id: project.clone(),
+            schedule: loft_protocol::Schedule::Interval { minutes: 60 },
+            enabled: true,
+            harness: Some(HarnessId(HarnessId::FAKE.into())),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            worktree: false,
+            reuse_thread: false,
+        },
+        from: None,
+    };
+    core.handle(save).await.unwrap();
+    let what = Doomed::Project {
+        project_id: project.clone(),
+    };
+    assert_eq!(look_at(&core, &what).await.automations, 1);
+    let deletion = delete(&core, what, true).await;
+    let automations = || core.with_store(|s| s.automations()).unwrap().len();
+    assert_eq!(automations(), 0);
+    undo(&core, &deletion).await.unwrap();
+    assert_eq!(automations(), 1);
+}
