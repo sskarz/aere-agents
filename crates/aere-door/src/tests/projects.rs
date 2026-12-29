@@ -938,3 +938,30 @@ async fn a_card_far_up_in_a_watched_chat_is_still_pressed() {
         [Request::PressCard { .. }]
     ));
 }
+
+#[tokio::test]
+async fn a_project_is_muted_from_a_phone_and_the_phone_hears_it() {
+    let mut room = with_coordinator();
+    let conn = room.phone().await;
+    let mute = |id: &str, project: &str, is_muted: bool| {
+        asked(json!({ "project": { "id": id, "_1": {
+            "mute": { "project": project, "_1": is_muted } } } }))
+    };
+    for (id, is_muted) in [("a", true), ("b", false)] {
+        room.engine.told();
+        assert_eq!(room.press(conn, &mute(id, PROJECT, is_muted)).await, None);
+        let project_id = loft_protocol::ProjectId(PROJECT.into());
+        let asked = Request::MuteProject {
+            project_id,
+            is_muted,
+        };
+        assert_eq!(room.engine.told(), [asked]);
+        let mut project = room.engine.state().projects[0].clone();
+        project.is_muted = is_muted;
+        room.engine.happen(EngineEvent::ProjectUpdated { project });
+        let shown = listed(&mut room).await.is_muted;
+        assert_eq!(shown, is_muted.then_some(true));
+    }
+    let gone = mute("c", "0198f0a0-0000-7000-8000-0000000000ff", true);
+    assert!(room.press(conn, &gone).await.is_some());
+}

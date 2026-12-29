@@ -8,7 +8,7 @@ use crate::theme::Palette;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -123,6 +123,22 @@ impl NoteForm {
 
     pub fn is_changed(&self, cx: &App) -> bool {
         self.draft(cx) != self.filled
+    }
+
+    /// What is written in it, to tell it from what is written there later.
+    pub fn written(&self, cx: &App) -> String {
+        let draft = self.draft(cx);
+        let rule = if draft.is_rule { "rule" } else { "" };
+        [&draft.name, &draft.description, rule, &draft.body].join("\n")
+    }
+
+    pub fn name(&self, cx: &App) -> String {
+        self.name.read(cx).value().to_string()
+    }
+
+    pub fn say(&mut self, words: &'static str, cx: &mut Context<Self>) {
+        self.problem = Some(words.into());
+        cx.notify();
     }
 
     /// The list came again, with this in it or not.
@@ -304,7 +320,7 @@ impl NoteForm {
         });
     }
 
-    fn leave(&mut self, cx: &mut Context<Self>) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
         let is_saved = !self.is_changed(cx);
         cx.emit(NoteEvent::Left { is_saved });
     }
@@ -461,6 +477,18 @@ impl Render for NoteForm {
         let says = gpui_kit::InteractiveElement::debug_selector(says, || "what a note says".into());
         v_flex()
             .key_context(super::KEY_CONTEXT)
+            // (Return is a new line in the note, and is done with the other fields.)
+            .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                let has_keys = |field: &Entity<InputState>| {
+                    gpui_kit::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
+                };
+                if enter.secondary || has_keys(&this.name) || has_keys(&this.description) {
+                    cx.stop_propagation();
+                    if this.is_changed(cx) && !this.is_other {
+                        this.save(cx);
+                    }
+                }
+            }))
             .size_full()
             .px(px(14.))
             .child(top)

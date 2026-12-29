@@ -2466,8 +2466,8 @@ impl AppStore {
         let finished = has_finished(before, (after, has_limit));
         let before = before.map(|(status, _)| status);
         let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
-        if finished || needs_you {
-            let thread = self.workspace.threads.iter().find(|t| &t.id == id);
+        let thread = self.workspace.threads.iter().find(|t| &t.id == id);
+        if (finished || needs_you) && !thread.is_some_and(|t| self.is_muted(&t.project_id)) {
             let title = thread.map(|t| self.title_of(t)).unwrap_or_default();
             let agent = thread
                 .map(|t| crate::workspace::harness_name(&t.harness))
@@ -3178,6 +3178,21 @@ impl AppStore {
         );
     }
 
+    /// The person wants to hear nothing of this project's threads outside the
+    /// app.
+    pub fn is_muted(&self, project: &ProjectId) -> bool {
+        let project = self.workspace.projects.iter().find(|p| p.id == *project);
+        project.is_some_and(|project| project.is_muted)
+    }
+
+    pub fn mute_project(&mut self, project_id: ProjectId, is_muted: bool, cx: &mut Context<Self>) {
+        let request = Request::MuteProject {
+            project_id,
+            is_muted,
+        };
+        self.request(request, cx, |_, _, _| {});
+    }
+
     pub fn rename_project(&mut self, project_id: ProjectId, name: String, cx: &mut Context<Self>) {
         self.request(
             Request::RenameProject { project_id, name },
@@ -3186,10 +3201,15 @@ impl AppStore {
         );
     }
 
+    /// It isn't at the top of the sidebar any more.
+    pub(crate) fn forget_pin(&mut self, project: &ProjectId, _: &mut Context<Self>) {
+        self.pinned_projects.retain(|p| p != project);
+        self.save_sidebar();
+    }
+
     /// Remove a project from Agentloft (its threads too; files stay).
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        self.pinned_projects.retain(|p| *p != project_id);
-        self.save_sidebar();
+        self.forget_pin(&project_id, cx);
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
 

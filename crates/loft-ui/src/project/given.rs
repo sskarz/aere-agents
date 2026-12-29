@@ -1,25 +1,26 @@
 // Changed for Aere Agents: new here.
 //! What the person gives a project for its agents: words for every chat, skills, and folders beside its own. [`Given`] is what the engine has of it,
-//! for whoever shows it; [`GivenView`] is where the person changes it, in the project's settings.
+//! for whoever shows it; [`GivenView`] is where the person changes it, a part on each page of the project's settings.
 
 use super::{Asking, went_away};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
+use crate::settings::project_card::{block, nothing};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, Global, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
     div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    ContextChange, ErrorBody, ProjectContext, ProjectFolder, ProjectId, ProjectSkill, Request,
-    Response,
+    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectFolder, ProjectId,
+    ProjectSkill, Request, Response,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ const WORDS_CHARACTERS: usize = 1_000;
 /// So long what was removed can be had back.
 const UNDO: Duration = Duration::from_secs(8);
 pub(crate) const HINT: &str = "What every chat here should know";
+const EXAMPLE: &str = "Like: Keep posts short and friendly. Show me a draft before you post.";
 
 pub(crate) struct Given {
     store: Entity<AppStore>,
@@ -146,7 +148,7 @@ impl Given {
 
 /// Where something that is said belongs.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     Instructions,
     Skills,
     Folders,
@@ -172,6 +174,8 @@ pub(crate) struct GivenView {
     store: Entity<AppStore>,
     project: ProjectId,
     given: Entity<Given>,
+    /// What it shows now.
+    part: Part,
     text: Entity<TextareaState>,
     /// The instructions the person was shown last, which theirs go over.
     shown: Option<String>,
@@ -182,6 +186,10 @@ pub(crate) struct GivenView {
     is_saving: bool,
     /// They were changed somewhere else, and the person wrote here.
     is_other: bool,
+    /// These words weren't saved, and the person was told.
+    told: Option<String>,
+    /// What isn't saved is to be gone with it.
+    throws_away: bool,
     said: Option<(Part, SharedString)>,
     /// The one removed last, while it can be had back.
     removed: Option<Removed>,
@@ -196,11 +204,12 @@ impl GivenView {
         cx: &mut Context<Self>,
     ) -> Self {
         let given = cx.new(|cx| Given::new(store.clone(), project.clone(), cx));
-        let text = cx.new(|cx| TextareaState::new(window, cx).placeholder(HINT));
+        let text = cx.new(|cx| TextareaState::new(window, cx).placeholder(EXAMPLE));
         let subs = [
             cx.observe(&given, |this, _, cx| this.hears(cx)),
             cx.subscribe(&text, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.said = None;
                     this.hears(cx);
                 }
             }),
@@ -210,12 +219,15 @@ impl GivenView {
             store,
             project,
             given,
+            part: Part::Instructions,
             text,
             shown: None,
             filled: String::new(),
             fills: false,
             is_saving: false,
             is_other: false,
+            told: None,
+            throws_away: false,
             said: None,
             removed: None,
             _subs: subs,
@@ -233,11 +245,39 @@ impl GivenView {
 
     /// What isn't saved waits for the next view of this project.
     fn leave(&mut self, cx: &mut App) {
-        if let Some(shown) = self.shown.clone().filter(|_| self.is_changed(cx)) {
+        let is_kept = self.is_changed(cx) && !self.throws_away;
+        if let Some(shown) = self.shown.clone().filter(|_| is_kept) {
             let words = self.text.read(cx).value().to_string();
             let unsaved = &mut cx.default_global::<Unsaved>().0;
             unsaved.insert(self.project.clone(), (shown, words));
         }
+    }
+
+    pub fn show(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.part = part;
+        cx.notify();
+    }
+
+    /// There are words that aren't saved, and the person is told now. Not again for the same words.
+    pub fn holds(&mut self, words: &'static str, cx: &mut Context<Self>) -> bool {
+        let written = self.text.read(cx).value().to_string();
+        if !self.is_changed(cx) || self.told.as_ref() == Some(&written) {
+            return false;
+        }
+        self.told = Some(written);
+        self.said = Some((Part::Instructions, words.into()));
+        cx.notify();
+        true
+    }
+
+    /// The person closes it knowing that they aren't saved.
+    /// The keys go into the instructions.
+    pub fn write(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.text.update(cx, |text, cx| text.focus(window, cx));
+    }
+
+    pub fn throws_away(&mut self) {
+        self.throws_away = true;
     }
 
     /// There are words that aren't saved.
@@ -399,7 +439,7 @@ impl GivenView {
         });
     }
 
-    fn add(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn add(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         pick_folder(&self.store, window, cx, move |path, cx| {
             let change = match part {
@@ -469,49 +509,21 @@ pub(crate) fn pick_folder(
 }
 
 impl GivenView {
-    fn part(
-        &self,
-        part: Part,
-        title: &'static str,
-        action: Option<AnyElement>,
-        body: AnyElement,
-        p: &Palette,
-    ) -> AnyElement {
-        let said = self.said.as_ref().filter(|(of, _)| *of == part);
-        let said = said.map(|(_, said)| said.clone());
-        v_flex()
-            .gap_2()
-            .pt_6()
-            .child(
-                h_flex()
-                    .h(px(26.))
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .children(action),
-            )
-            .children(said.map(|said| {
-                let said = div().text_sm().text_color(p.danger).child(said);
-                #[cfg(all(test, feature = "test-support"))]
-                let said = said.debug_selector(|| "why not".into());
-                said
-            }))
-            .child(body)
-            .into_any_element()
+    /// What is said of a part of it.
+    fn said_of(&self, part: Part, p: &Palette) -> Option<AnyElement> {
+        let (_, said) = self.said.as_ref().filter(|(of, _)| *of == part)?;
+        let said = div()
+            .debug_selector(|| "why not".into())
+            .text_size(px(12.5))
+            .text_color(p.danger)
+            .child(said.clone());
+        Some(said.into_any_element())
     }
 
     fn instructions(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let is_changed = self.is_changed(cx);
         let named = |name: &'static str, button: Button| {
-            #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(move || name.into());
-            #[cfg(not(all(test, feature = "test-support")))]
-            let _ = name;
             button.cursor_pointer().small()
         };
         let save = (is_changed && !self.is_other).then(|| {
@@ -520,13 +532,12 @@ impl GivenView {
                 .primary()
                 .disabled(self.is_saving)
                 .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                .into_any_element()
         });
         let other = self.is_other.then(|| {
             h_flex()
                 .gap_2()
                 .items_center()
-                .text_sm()
+                .text_size(px(12.5))
                 .child(
                     div()
                         .flex_1()
@@ -535,29 +546,80 @@ impl GivenView {
                 )
                 .child(
                     named("keep my instructions", Button::new("keep-instructions"))
+                        .outline()
                         .label("Save Mine")
                         .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx))),
                 )
                 .child(
                     named("take their instructions", Button::new("take-instructions"))
+                        .outline()
                         .label("Show the New Ones")
                         .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
                 )
         });
-        let text = div();
-        #[cfg(all(test, feature = "test-support"))]
-        let text = text.debug_selector(|| "instructions text".into());
+        let count = self.text.read(cx).value().chars().count();
+        let count = div()
+            .flex_1()
+            .pl(px(2.))
+            .text_size(px(12.))
+            .text_color(match count > MAX_INSTRUCTIONS {
+                true => p.danger,
+                false => p.muted_foreground,
+            })
+            .child(format!(
+                "{} of {}",
+                grouped(count),
+                grouped(MAX_INSTRUCTIONS)
+            ));
+        let text = div()
+            .debug_selector(|| "instructions text".into())
+            // (Return alone is a new line, and the field makes one of any.)
+            .capture_action(cx.listener(|this, enter: &Enter, _, cx| {
+                if enter.secondary {
+                    cx.stop_propagation();
+                    if this.is_changed(cx) && !this.is_other && !this.is_saving {
+                        this.save(cx);
+                    }
+                }
+            }));
         let body = v_flex()
-            .gap_2()
-            .child(text.child(Textarea::new(&self.text).h(px(150.))))
-            .children(other);
-        self.part(
-            Part::Instructions,
-            "Instructions",
-            save,
-            body.into_any_element(),
-            p,
-        )
+            .px(px(12.))
+            .pt(px(12.))
+            .pb(px(8.))
+            .gap(px(6.))
+            .child(text.child(Textarea::new(&self.text).h(px(176.))))
+            .children(self.said_of(Part::Instructions, p))
+            .children(other)
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .items_center()
+                    .child(count)
+                    .children(save),
+            );
+        block("Instructions", vec![body.into_any_element()], p)
+    }
+
+    /// Skills or folders, on a sheet of their own.
+    fn list(
+        &self,
+        part: Part,
+        title: &'static str,
+        rows: Vec<AnyElement>,
+        none: &'static str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows = self.rows(part, rows, p, cx);
+        if rows.is_empty() {
+            rows.push(nothing(none, p));
+        }
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .children(self.said_of(part, p))
+            .child(block(title, rows, p))
+            .into_any_element()
     }
 
     /// The rows of a list, with the one that was removed last where it was.
@@ -567,13 +629,13 @@ impl GivenView {
         mut rows: Vec<AnyElement>,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<AnyElement> {
         if let Some(Removed { at, name, .. }) = self.removed.as_ref().filter(|r| r.part == part) {
             let undo = Button::new("undo-removal");
             #[cfg(all(test, feature = "test-support"))]
             let undo = undo.debug_selector(|| "undo removal".into());
             let at = rows.len().min(*at);
-            let row = line(p, at)
+            let row = line()
                 .text_sm()
                 .text_color(p.muted_foreground)
                 .child(div().min_w_0().truncate().child(format!("Removed {name}")))
@@ -586,27 +648,7 @@ impl GivenView {
                 );
             rows.insert(at, row.into_any_element());
         }
-        v_flex()
-            .when(!rows.is_empty(), |d| {
-                d.rounded(px(10.)).border_1().border_color(p.border)
-            })
-            .children(rows)
-            .into_any_element()
-    }
-
-    fn add_button(&self, part: Part, cx: &mut Context<Self>) -> AnyElement {
-        let (id, words) = match part {
-            Part::Skills => ("add-skill", "Add Skill…"),
-            _ => ("add-folder", "Add Folder…"),
-        };
-        Button::new(id)
-            .cursor_pointer()
-            .small()
-            .ghost()
-            .icon(IconName::Plus)
-            .label(words)
-            .on_click(cx.listener(move |this, _, window, cx| this.add(part, window, cx)))
-            .into_any_element()
+        rows
     }
 
     fn skill(
@@ -651,7 +693,7 @@ impl GivenView {
             )
         };
         let said = name.clone();
-        line(p, ix)
+        line()
             .child(letter(&name, 32., p))
             .child(
                 v_flex()
@@ -705,7 +747,7 @@ impl GivenView {
             remove.debug_selector(move || format!("remove {name}"))
         };
         let (path, said) = (folder.path.clone(), name.clone());
-        line(p, ix)
+        line()
             .child(Icon::new(IconName::Folder).size(px(18.)).flex_none())
             .child(
                 v_flex()
@@ -750,14 +792,24 @@ fn said_on_a_line(problem: &str) -> String {
     crate::command_text::words_on_a_line(problem, WORDS_CHARACTERS)
 }
 
-fn line(p: &Palette, ix: usize) -> gpui_kit::Div {
+fn line() -> gpui_kit::Div {
     h_flex()
         .py(px(10.))
-        .px(px(12.))
+        .px(px(13.))
         .gap(px(10.))
         .items_center()
         .claims_press()
-        .when(ix > 0, |d| d.border_t_1().border_color(p.border))
+}
+
+/// "4,000"
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let from_the_end = |ix: usize| digits.len() - ix;
+    let digits = digits.char_indices().flat_map(|(ix, digit)| {
+        let comma = ix > 0 && from_the_end(ix).is_multiple_of(3);
+        comma.then_some(',').into_iter().chain([digit])
+    });
+    digits.collect()
 }
 
 /// What stands for something that has no picture. White on a dark window too, as the pictures' tiles are.
@@ -800,35 +852,47 @@ impl Render for GivenView {
         let place = v_flex().key_context(super::KEY_CONTEXT);
         let given = self.given.read(cx);
         let context = given.context.clone();
-        let place = place.children(given.said().map(|said| {
-            let said = div().pt_6().text_sm().text_color(p.danger).child(said);
-            #[cfg(all(test, feature = "test-support"))]
-            let said = said.debug_selector(|| "what is wrong with it".into());
-            said
+        let place = place.gap(px(12.)).children(given.said().map(|said| {
+            let said = div().text_size(px(12.5)).text_color(p.danger).child(said);
+            said.debug_selector(|| "what is wrong with it".into())
         }));
         let Some(context) = context else {
             return place;
         };
-        let skills = (context.skills.iter().enumerate())
-            .map(|(ix, skill)| self.skill(ix, skill, &p, cx))
-            .collect();
-        let folders = (context.folders.iter().enumerate())
-            .map(|(ix, folder)| self.folder(ix, folder, &p, cx))
-            .collect();
-        let skills = self.rows(Part::Skills, skills, &p, cx);
-        let folders = self.rows(Part::Folders, folders, &p, cx);
-        let add_skill = Some(self.add_button(Part::Skills, cx));
-        let add_folder = Some(self.add_button(Part::Folders, cx));
-        place
-            .child(self.instructions(&p, cx))
-            .child(self.part(Part::Skills, "Skills", add_skill, skills, &p))
-            .child(self.part(Part::Folders, "Folders", add_folder, folders, &p))
+        place.child(match self.part {
+            Part::Instructions => self.instructions(&p, cx),
+            Part::Skills => {
+                let skills = context.skills.iter().enumerate();
+                let skills = skills.map(|(ix, skill)| self.skill(ix, skill, &p, cx));
+                let skills = skills.collect();
+                let none = "No tools or skills yet.";
+                self.list(self.part, "Only in this project", skills, none, &p, cx)
+            }
+            Part::Folders => {
+                let folders = context.folders.iter().enumerate();
+                let folders = folders.map(|(ix, folder)| self.folder(ix, folder, &p, cx));
+                let folders = folders.collect();
+                self.list(self.part, "", folders, "No folders yet.", &p, cx)
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn big_numbers_are_grouped() {
+        for (count, words) in [
+            (0, "0"),
+            (999, "999"),
+            (4_000, "4,000"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(grouped(count), words);
+        }
+    }
 
     #[test]
     fn a_folder_is_called_by_its_last_part() {

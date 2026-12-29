@@ -1737,6 +1737,55 @@ async fn a_person_who_is_away_is_called() {
     assert!(lead.press(&last, CardPress::Deny).await);
 }
 
+/// A muted project calls nobody, also after a restart, until it isn't any
+/// more. Its question waits all the same.
+#[tokio::test]
+async fn a_muted_project_calls_nobody() {
+    let mut lead = Lead::new(obey).await;
+    let mute = |lead: &Lead, is_muted| Request::MuteProject {
+        project_id: lead.project.clone(),
+        is_muted,
+    };
+    let muted = lead.core().handle(mute(&lead, true)).await.unwrap();
+    let Response::Project { project } = muted else {
+        panic!("{muted:?}")
+    };
+    assert!(project.is_muted);
+    let mut notices = lead.core().notices();
+    for command in ["do: run ls", "do: run pwd", "do: run date"] {
+        let runs = lead.thread(command).await.id;
+        lead.asked(&runs).await;
+        assert!(lead.press(&runs, CardPress::Deny).await);
+        let core = lead.core().clone();
+        until("it went on", || is_free(&core, &runs)).await;
+        while let Ok(notice) = notices.try_recv() {
+            assert!(matches!(notice, Notice::Clear { .. }), "it called");
+        }
+        if command != "do: run date" {
+            if command == "do: run pwd" {
+                // Also when its inbox can't be read any more.
+                let store = lead.core();
+                store
+                    .with_store(|store| store.put_inbox_aside(&lead.project))
+                    .unwrap();
+            }
+            lead = lead.again().await;
+            notices = lead.core().notices();
+        }
+    }
+    // (One that came late would come before this one's.)
+    lead.core().handle(mute(&lead, false)).await.unwrap();
+    lead.thread("do: run id").await;
+    let called = tokio::time::timeout(HUNG, async {
+        loop {
+            if let Notice::Show { body, .. } = notices.recv().await.unwrap() {
+                return body;
+            }
+        }
+    });
+    assert!(called.await.expect("a notice").contains("id"));
+}
+
 /// What it wrote but nobody committed is said once, before it is put away.
 #[tokio::test]
 async fn a_thread_with_uncommitted_work_isnt_done_yet() {

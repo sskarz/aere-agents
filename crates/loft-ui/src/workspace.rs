@@ -120,6 +120,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(crate::browser_paste::key_bindings());
     cx.bind_keys(crate::project::threads::key_bindings());
     cx.bind_keys(crate::panel::viewer::key_bindings());
+    cx.bind_keys(crate::settings::project_card::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
@@ -1015,6 +1016,10 @@ impl WorkspaceView {
                     let store = self.store.clone();
                     cx.defer(move |cx| store.update(cx, |s, cx| s.open_project(id, cx)));
                 }
+            }
+            // `projectsettings:<name>|<page>`: that project's settings.
+            Some(("projectsettings", words)) => {
+                crate::settings::project_card::show_named(self.store.clone(), words, window, cx);
             }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
             // (`right_option`…), through AppKit like the keyboard's.

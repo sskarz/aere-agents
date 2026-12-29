@@ -13,6 +13,7 @@ pub(crate) mod header;
 pub(crate) mod list;
 mod naming;
 pub(crate) mod new_thread;
+pub(crate) mod notebook;
 mod notes;
 mod plan;
 pub(crate) mod search;

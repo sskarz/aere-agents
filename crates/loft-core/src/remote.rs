@@ -710,6 +710,7 @@ impl Core {
             | Request::RunAutomation { .. }
             // Projects that already exist.
             | Request::RenameProject { .. }
+            | Request::MuteProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectContext { .. }
@@ -718,6 +719,7 @@ impl Core {
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
+            | Request::ForgetNotes { .. }
             | Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }

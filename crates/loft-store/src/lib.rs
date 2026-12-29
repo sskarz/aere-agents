@@ -1403,6 +1403,7 @@ mod tests {
             created_at_ms: 1,
             defaults: Default::default(),
             icon: None,
+            is_muted: false,
         }
     }
 

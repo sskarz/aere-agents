@@ -250,6 +250,7 @@ fn some_project() -> loft_protocol::Project {
         created_at_ms: 0,
         defaults: Default::default(),
         icon: None,
+        is_muted: false,
     }
 }
 
