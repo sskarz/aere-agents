@@ -487,7 +487,16 @@ async fn a_message_answers_the_question_that_is_shown() {
     assert_eq!(room.press(conn, &send("s2", "/compact")).await, None);
     let told = room.engine.told();
     assert!(matches!(&told[..], [Request::Enqueue { .. }]), "{told:?}");
-    assert_eq!(room.press(conn, &send("s3", "Both")).await, None);
+    // Nobody can have read the second one yet.
+    assert_eq!(room.press(conn, &send("s3", "And this")).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::Enqueue { answers: None, .. }]),
+        "{told:?}"
+    );
+    room.wait(2 * SECOND).await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("s4", "Both")).await, None);
     let told = room.engine.told();
     let [
         Request::RespondRequest {
@@ -549,4 +558,47 @@ async fn a_message_answers_only_what_was_there_to_read() {
     room.engine.told();
     assert_eq!(room.press(conn, &send("s3", "Both")).await, None);
     assert_eq!(said(&room).as_deref(), Some("new"));
+}
+
+/// It waited behind another press while the question came and was there for long enough.
+#[tokio::test]
+async fn a_message_answers_what_was_there_when_it_was_written() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.wait(2 * SECOND).await;
+    room.engine.told();
+    room.is_slow = true;
+    for (id, text) in [("s1", "Before"), ("s2", "Behind it")] {
+        room.line(conn, &aere_wire::line(&send(id, text))).await;
+    }
+    let detail = json!({ "questions": [
+        { "id": "a", "question": "Which?", "options": [{ "label": "One" }], "allow_other": true },
+    ] });
+    let mut request = request("r", RequestKind::Question, detail);
+    request.opened_at_ms = room.now.unix * 1_000;
+    room.engine.state().requests.push(request.clone());
+    room.engine.happen(EngineEvent::RequestOpened { request });
+    room.wait(5 * SECOND).await;
+    room.go_on().await;
+    let told: Vec<_> = (room.engine.told().into_iter())
+        .filter_map(|told| match told {
+            Request::Enqueue { text, answers, .. } => Some((text, answers)),
+            _ => None,
+        })
+        .collect();
+    let both = ["Before", "Behind it"].map(|text| (text.to_owned(), None));
+    assert_eq!(told, both);
+    // One that is written now is for it.
+    assert_eq!(room.press(conn, &send("s3", "One")).await, None);
+    let told = room.engine.told();
+    assert!(
+        told.iter().any(|told| matches!(
+            told,
+            Request::Enqueue {
+                answers: Some(_),
+                ..
+            }
+        )),
+        "{told:?}"
+    );
 }

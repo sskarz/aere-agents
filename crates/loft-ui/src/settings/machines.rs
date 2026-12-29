@@ -610,7 +610,8 @@ impl MachinesView {
 impl Render for MachinesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        self.just_came.borrow_mut().next_frame();
+        let now = cx.background_executor().now();
+        self.just_came.borrow_mut().next_frame(now);
         let Some(status) = self.store.read(cx).machines.status.clone() else {
             return v_flex();
         };

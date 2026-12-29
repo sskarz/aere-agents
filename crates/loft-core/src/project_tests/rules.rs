@@ -26,7 +26,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
             "form" => {
                 let question = |id: &str| {
                     let options = [json!({ "label": "Yes" }), json!({ "label": "No" })];
-                    json!({ "id": id, "question": format!("{id}?"), "options": options })
+                    json!({ "id": id, "question": format!("{id}?"), "options": options, "allow_other": true })
                 };
                 me.events.send(HarnessEvent::RequestOpened {
                     native_id: "form".to_owned(),
@@ -36,7 +36,12 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
                     related_item: None,
                 });
-                std::future::pending().await
+                loop {
+                    if let Some(decided) = crate::lock(&me.log).decided.get("form") {
+                        return format!("{decided:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
             }
             // Its end can't be written down when it comes, nor that the
             // agent goes on by itself.
@@ -1773,6 +1778,77 @@ async fn an_answer_waits_for_a_program_that_doesnt_start() {
             .any(|(text, from)| text.contains("Oak") && *from == Some(MessageFrom::Answer))
     })
     .await;
+}
+
+/// The person's words for the first of two questions, which closes as `gone`
+/// says before they get there.
+async fn too_late(lead: &Lead, gone: impl Fn(ThreadId, RequestId) -> Request) -> ThreadId {
+    lead.person_writes("Begin.").await;
+    let asks = lead.thread("do: form").await.id;
+    lead.asked(&asks).await;
+    let id = thread_snapshot(lead.core(), &asks).3[0].id.clone();
+    until("it waits for words", || lead.core().asks_for_words(&asks)).await;
+    let held = lead.core().hold_steps(&lead.project).await;
+    let press = Request::PressCard {
+        project_id: lead.project.clone(),
+        thread_id: asks.clone(),
+        request_id: id.clone(),
+        press: CardPress::Words { text: "Oak".into() },
+    };
+    let does = |what| {
+        let core = lead.core().clone();
+        tokio::spawn(async move { core.handle(what).await })
+    };
+    let pressed = does(press);
+    until("it was pressed", || !lead.core().asks_for_words(&asks)).await;
+    let went = does(gone(asks.clone(), id));
+    until("the question is gone", || !lead.is_open(&asks)).await;
+    until("and its turn", || lead.is_free(&asks)).await;
+    // And the agent's program.
+    lead.core().stop_thread_actor(&asks).await.unwrap();
+    drop(held);
+    pressed.await.unwrap().unwrap();
+    went.await.unwrap().unwrap();
+    asks
+}
+
+#[tokio::test]
+async fn words_that_come_too_late_wake_nothing_after_a_restart_either() {
+    let lead = Lead::new(obey).await;
+    let stop = |thread_id, _| Request::Interrupt { thread_id };
+    let asks = too_late(&lead, stop).await;
+    let is_it = |waiting: Vec<String>| waiting == ["Oak"];
+    until("they wait", || is_it(lead.waiting(&asks))).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert!(is_it(lead.waiting(&asks)));
+    assert_eq!(lead.turns(&asks).len(), 1);
+}
+
+#[tokio::test]
+async fn words_that_come_too_late_wait_for_a_program_that_doesnt_start() {
+    let lead = Lead::new(obey).await;
+    let settle = |thread_id, request_id| {
+        lead.log(|log| log.is_broken = true);
+        Request::RespondRequest {
+            thread_id,
+            request_id,
+            decision: DecisionKind::Deny,
+            reply: None,
+        }
+    };
+    let asks = too_late(&lead, settle).await;
+    until("it was tried", || lead.log(|log| log.failed_starts > 1)).await;
+    assert_eq!(lead.waiting(&asks).len(), 1);
+    lead.log(|log| log.is_broken = false);
+    until("it is told", || {
+        let told = lead.told(&asks);
+        let is_it =
+            |(text, from): &(String, _)| text.contains("Oak") && *from == Some(MessageFrom::Answer);
+        told.iter().filter(|it| is_it(it)).count() == 1
+    })
+    .await;
+    lead.rests(&asks).await;
 }
 
 /// A thread that can't go on after a restart: its coordinator hears why.

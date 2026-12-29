@@ -129,6 +129,7 @@ Aere's ink look, light and dark, motion, few words. **Spec:** `docs/features/log
 Since the first part went in, picked by Sanskar on 2026-12-26, for the Mac browser's pane and for this app alike:
 
 - **Cue moves** (the "Playful" version): he answers a tap, a drag and what the app does. In: `crates/aere-cue` (how he moves and looks), `crates/loft-ui/src/cue.rs` (where he is shown). Nothing moves at rest, loops go with the spinners' clock, and with less motion set in the system a pose only fades. He leans the same way towards "Allow" and "Deny". **Spec:** `docs/features/cue-mascot.md` and the shared `CuePlay.swift` in aere-browser.
+- **What an agent does is one line** that changes, instead of a list that grows (picked 2026-12-27): "Searching the web for “ink trails” 16s". A press opens the steps above it; what the agent says folds those before it. In: `crates/aere-steps` (the words of a step and the rules of the line), `NowLine` and `push_live_rows` in `crates/loft-ui/src/store.rs`, `render_now_line` in `items.rs`. **Spec:** `docs/features/agent-step-line.md` in aere-browser. What differs: helpers have their cards in the chat, so the line names one only while nothing else runs. Between two steps it says "Working". While the chat waits for the person there is no line, the card that asks is there. A step that was stopped or refused isn't said on the line, it is counted where its steps are folded. The window's width says whether there is little room.
 - **A long, busy chat opens and switches at once.** In the Mac browser every row of a chat was built anew each time one came back to it. Measured there on 2026-12-27: with 390 rows the app stood still for 1.0 s on the way to the chat and 0.65 s on the way out, with a short chat for less than 0.1 s. What cost the time: a view for every row, made on coming and thrown away on leaving; all of them restyled just before they were dropped; laying them out and freeing them. Reading Markdown and measuring text cost little. Here only the rows on the screen are drawn (GPUI's `ListState`), and an answer's Markdown is read when its row shows, then kept. Every change to the chat, in a project's page, a coordinator's chat and the side panel too, keeps these: build only what is on the screen; coming back to a chat builds nothing that is still there, and finds the place where one was; leaving a chat does nothing that grows with its length, and nothing to what is about to go; what an agent writes touches its own row alone, and nothing that isn't on the screen. **Done when** a test opens, leaves and comes back to a chat of 5,000 rows with an agent writing in it, and fails if the number of rows built grows with the length of the chat. A count, not a time: a time would be unsteady.
 
 ### 16. Projects in the app: `crates/loft-ui`
@@ -182,6 +183,87 @@ Asked for on 2026-12-27, for every agent: whether a chat runs on a plan or on an
 ### 18. Installers and updates: `packaging/`, `xtask`
 
 Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB), and `agents`, the agents' programs it may have downloaded (250 to 420 MB each). Publishing anything needs Sanskar's yes, each time.
+
+## The same as today's Aere Agents
+
+The app has to look and work as the agents part of today's Mac app does, one to one, before anyone compares the two by hand. [`parity.md`](parity.md) has every row: what today's app does, what this one does, and whether it blocks that comparison. These pieces take the rows that do. Each goes by today's code and pages in aere-browser, **down to words, sizes, order, colours, movement and keys**, keeps what `rules.md` says about being light, and changes its rows in `parity.md` in the same pull request. What agentloft has and today's app doesn't stays unless it stands in the way of a row.
+
+**Whose files are whose:** a piece makes new files for what is new. In `workspace.rs`, `items.rs`, `store.rs` and `keymap.rs`, which many need, it changes only its own functions and moves nothing around. Anything else that belongs to another piece: ask its thread.
+
+### 22. A project is a name
+
+- **Rows:** new project with only a name, folders optional and several, no git needed; the twelve stamps in six inks, or a picture; archived projects; a chat in any folder, with recent ones, search, "Own copy" or "Your files".
+- **Its files:** `Project` in `loft-protocol` and `loft-store` (with the way over from projects that are a folder), making projects in `loft-core`, `ui/folder_picker.rs`, `ui/project_icon.rs`, `ui/new_in.rs`, `ui/branch_picker.rs`, new `ui/project/sheet.rs`.
+- **Beware:** whatever takes `root_path` for granted: worktrees, checks, actions, the terminal, files, project settings, what agents may read. A project without a folder works in a folder of its own that Aere makes. The iPhone's "new project" (`aere-door`) becomes the same thing.
+
+### 23. The sidebar
+
+- **Rows:** ⌘N is a chat outside projects; the projects' list with stamp, name, red count and its menu; the chats' list, the last used first and all of them; a chat's menu; ⌘W closes a chat without deleting it; Cue on a row at work, needing you, done, with what hovering shows; unread marks that outlive a restart; the app's keys as today's, and no key given twice.
+- **Its files:** `ui/workspace/sidebar.rs`, `ui/keymap.rs`, `ui/settings/shortcuts.rs`, `ui/cue.rs`, unread marks in `ui/store.rs` and `loft-store`.
+
+### 24. Other machines in the sidebar
+
+- **Rows:** each connected machine with its heading, projects and chats, fold, "Show 12 more", "asleep"; a new project or chat on one of them ("Where").
+- **Its files:** `aere-door` (`reach/`), `loftd/src/door.rs`, `loft-core/src/machines*`, new `ui/workspace/machines.rs`. The rows themselves look as piece 23 draws them.
+- **Reviews:** security, since another machine's words and rights come in here.
+
+### 25. A project's page
+
+- **Rows:** the header with stamp, name, its menu, renaming by double-click and "Needs you · n"; the panel beside the coordinator with Threads and Context; artifacts as a shelf on top of Threads; the New thread card; a thread that opens in the panel, with "Reply in thread…", ⤢ and ‹; the groups' names; filters; a thread's row; words where there is no thread yet; ⌥⌘F.
+- **Its files:** `ui/project/mod.rs`, `ui/project/threads.rs`, `ui/panel/mod.rs`, new `ui/project/thread_panel.rs` and `ui/project/search.rs`. The Context tab itself is piece 16's.
+
+### 26. A new chat, and a chat's header
+
+- **Rows:** Recent under the box; the four chips for agent, model, permissions and thinking, shorter where it is narrow; the permissions' names and lines; the header with its underlined name, usage ring, history, to the side, + and ×; renaming there by double-click.
+- **Its files:** `ui/model_picker.rs`, `ui/agent_choice.rs`, `ui/usage_card.rs`, the hero and the header out of `ui/workspace.rs` into new `ui/workspace/header.rs` and `ui/workspace/new_chat.rs`. The history's list is piece 29's: here is only the button. What pays is piece 21's.
+
+### 27. The message box
+
+- **Rows:** + with Files, Photos and Screenshot; lists that go on by themselves; each agent's own "/" commands; each agent's own keys for queueing, steering, stopping and taking a message back.
+- **Its files:** `ui/workspace/compose.rs`, `ui/completion.rs`, `ui/recall.rs`, `ui/attachments.rs`, `ui/browser_paste.rs`, new `crates/aere-box` for the rules of lists and keys, without a window and tested by themselves.
+
+### 28. What a chat shows and asks
+
+- **Rows:** the words while it works; questions as sheets in place of the box, where a number only marks; the permission card, which no key allows; "Always allow in this project", with a list to take it back; threads and pull requests named in an answer as marks with their state; pictures from the web, video and audio in answers.
+- **Its files:** `ui/items.rs`, `ui/ask.rs`, `ui/project/cards.rs`, `ui/file_links.rs`, `ui/pictures.rs`, `ui/video.rs`, `loft-core/src/sites.rs`.
+- **Beware:** keep what `ui/just_came.rs` and "a message is the answer" do. Pictures from the web come last and by today's rules (`chat-media.md`), not looser: until then none is loaded.
+- **Reviews:** security.
+
+### 29. An agent's earlier chats
+
+- **Rows:** the history clock: the agent's own earlier chats, also those from its terminal, by folder, searched, opened and gone on with; `/resume`.
+- **Its files:** new `loft-core/src/earlier_chats.rs`, listing and loading in each `loft-harness-*`, new `ui/earlier_chats.rs`. Whose files an agent keeps are read, never changed.
+
+### 30. Taking back, and being told
+
+- **Rows:** a chat or thread deleted at once with Undo for eight seconds, a question only where something would be lost; Delete Project… with its exact numbers, keeping the copies, Undo; Start a New Coordinator Chat; notifications on Linux and Windows too, which open their chat and go when it is answered.
+- **Its files:** deleting in `loft-core` and `loft-store`, `confirm_delete` out of `ui/workspace.rs` into new `ui/workspace/deleting.rs`, `ui/attention.rs`.
+- **Beware:** what is deleted for good after the Undo, and by a daemon that stopped in between; the agents' own copies of a chat.
+
+### 31. Agents and projects in Settings
+
+- **Rows:** one plain page for all agents with status, plan, Sign out and Check Again; Antigravity set up and signed in by the app; the person's own keys, each checked; "New chats start in" for all; a project's settings card with General, Memory, Tools and skills, Folders, Allowed.
+- **Its files:** `ui/settings/agents.rs`, `ui/settings/projects.rs`, `ui/agent_setup.rs`, `loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`, `crates/aere-programs`, new `loft-core/src/keys.rs`.
+- **Reviews:** security: a key is kept like the secrets that exist, and is in no log, argument or answer.
+
+### 32. A project's own tools
+
+- **Rows:** a project's tools (server, keys, sign-in, "Try"); the marketplace.
+- After the Context tab, by the same thread.
+
+### 33. Artifacts as reworked
+
+- **Rows:** page width, filters, Library. Built from the new design once the owner has said yes to it, not from today's app.
+
+## New in today's app meanwhile
+
+What is added to today's app is added here too. Not yet given to anyone; none is built before its design is settled there.
+
+- **No fixed number of agents at work.** The limit on how many threads run at once goes, and its counter. What stays is only what keeps the computer from running out of memory, by looking at the memory.
+- **The coordinator hears at once.** The note about a finished thread goes about 1 s after its turn when no other thread works, instead of 20 s after. If it works on, 20 s after the first note. A failure or a question waits for no other thread: 5 s after the newest, at most 20 s after the first. While others work, routine notes wait up to 2 minutes as now (one constant). `crates/aere-inbox`.
+- **Projects' agents write to each other.** Coordinators, threads and chats outside projects write to another project's coordinator by its name, and get the answer back; `docs/features/project-to-project.md` in aere-browser has the limits, the line that names who wrote, and that it is never the person's yes.
+- **Another agent for a chat from the iPhone,** new folders from there, and the coordinator's models: what `aere-wire` and `aere-door` need is in aere-browser's pull request 460.
+- **Agents set themselves up,** and work on other machines over the secure line, each change shown and taken back; **each agent's plugins and skills in Settings,** from its own marketplace; **another computer's screen and terminal.** Designs are being looked at.
 
 ## Later
 
