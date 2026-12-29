@@ -259,3 +259,30 @@ fn a_picture_in_html_gets_its_room(cx: &mut TestAppContext) {
     );
     assert!(page >= line + 44., "{line} {page}");
 }
+
+/// While an answer is written, its pictures come as each of them is whole, and the last one with its end.
+#[gpui::test]
+fn pictures_come_while_the_answer_is_written(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let asked = app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    app.writes_this("chat", &["\n\n![Mi", "ne](/work/", "a.png)", "\n\nAnd"]);
+    app.draws();
+    assert_eq!(sorted(&asked), [(FILE.to_owned(), false)]);
+    app.writes_this("chat", &[" more.\n\n![Go", "ne](/work/gone.png)"]);
+    app.draws();
+    assert_eq!(sorted(&asked), []);
+    let last = app.state("chat").read_with(app.cx, |state, _| {
+        let last = state.model.as_ref().unwrap().items.last().unwrap();
+        assert!(state.media.growing.contains_key(&last.id));
+        last.clone()
+    });
+    let ItemBody::AssistantMessage { text } = &last.body else {
+        unreachable!()
+    };
+    app.has_said("chat", last.id.as_str(), text);
+    assert_eq!(sorted(&asked), [(GONE.to_owned(), false)]);
+    let growing = |state: &ThreadState, _: &App| state.media.growing.len();
+    assert_eq!(app.state("chat").read_with(app.cx, growing), 0);
+}

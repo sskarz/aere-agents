@@ -570,10 +570,9 @@ pub(crate) fn see(
     let numbers = numbers(there, &model.thread.project_id);
     let of = (text.len(), there.pulls.revision, numbers.len());
     if made.is_none_or(|made| made.of != of) {
-        let text = crate::media::set_apart(text);
-        let new = if may_name(&text) {
+        let new = if may_name(text) {
             let new = linked(
-                &text,
+                &crate::media::set_apart(text),
                 &Here {
                     has_thread: &|number| numbers.contains(&number),
                     repo: there.pulls.repos.get(&chat).and_then(Option::as_deref),

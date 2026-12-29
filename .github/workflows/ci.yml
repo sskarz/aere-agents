@@ -201,7 +201,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p loftd --lib -- google asker
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p loft-core --lib -- browser_app programs keys::
+          cargo test -p loft-core --lib -- browser_app programs keys:: chat_media allowed_here workbenches
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1).
       - name: Set up a browser where there is none
         run: cargo test -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
