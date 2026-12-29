@@ -16,6 +16,8 @@ fn sure(is_clear: bool) -> Read {
 const FILLED: char = '\u{1}';
 /// After it, if that can be many words.
 const MANY: char = '\u{2}';
+/// Filled in, and always a number.
+const NUMBER: char = '\u{3}';
 
 struct Word {
     text: String,
@@ -99,6 +101,17 @@ const SETTINGS: [&str; 20] = [
     "+e", "+u", "+x", "+o", "pipefail", "errexit", "nounset", "xtrace",
 ];
 
+/// A setting that is a number: what it is given is worked out.
+fn is_number_setting(name: &str) -> bool {
+    #[rustfmt::skip]
+    const NUMBERS: [&str; 22] = [
+        "columns", "lines", "seconds", "epochseconds", "random", "srandom", "lineno", "shlvl",
+        "histsize", "savehist", "histcmd", "optind", "tmout", "keytimeout", "mailcheck",
+        "listmax", "ttyidle", "errno", "uid", "euid", "gid", "egid",
+    ];
+    NUMBERS.contains(&&*name.to_lowercase())
+}
+
 /// A setting that changes how a shell reads or what it runs.
 fn is_special(name: &str) -> bool {
     const INSIDE: [&str; 11] = [
@@ -116,6 +129,7 @@ fn is_special(name: &str) -> bool {
     ];
     let name = name.to_lowercase();
     INSIDE.iter().any(|part| name.contains(part))
+        || ["fpath", "module_path"].contains(&&*name)
         || name.starts_with("ps")
         || name.starts_with("bash")
 }
@@ -138,6 +152,22 @@ fn is_name(text: &[char]) -> bool {
 
 fn is_name_text(text: &str) -> bool {
     text.starts_with(is_letter) && text.chars().all(is_in_name)
+}
+
+/// A number, with nothing in it to work out.
+fn is_worked_out(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.chars().all(|c| is_digit(c) || c == NUMBER)
+}
+
+/// Whether `word`, a `NAME=…`, sets something that changes nothing of what
+/// matters here.
+fn is_harmless(word: &Word, name: &str) -> bool {
+    let is_number = || {
+        let value = word.text.split_once('=').map(|(_, value)| value);
+        value.is_some_and(|value| value.is_empty() || is_worked_out(value))
+    };
+    !is_special(name) && (!is_number_setting(name) || is_number())
 }
 
 impl Reader {
@@ -273,7 +303,7 @@ impl Reader {
                 continue;
             }
             if let Some(set) = &word.sets {
-                sure(!is_special(set))?;
+                sure(is_harmless(&word, set))?;
                 continue;
             }
             if word.is_plain && PREFIXES.contains(&&*word.text) {
@@ -505,7 +535,7 @@ impl Reader {
                 self.at += 1;
                 while self
                     .next()
-                    .is_some_and(|c| is_in_name(c) || " +-*/%".contains(c))
+                    .is_some_and(|c| is_digit(c) || " +-*/%".contains(c))
                 {
                     self.at += 1;
                 }
@@ -531,6 +561,11 @@ impl Reader {
             self.at += 1;
             let goes_on = |c: char| is_in_name(c) || "{$#?@*!\\".contains(c);
             sure(!self.next().is_some_and(goes_on))?;
+            // Always a number.
+            if "?#$".contains(c) && self.next() != Some('[') {
+                text.push(NUMBER);
+                return Ok(());
+            }
         } else {
             // Only the sign.
             let ends = if is_quoted { " /.,|)%'\"\n" } else { " \t\n" };
@@ -555,10 +590,20 @@ fn check_words(words: &[Word], name: &str, is_after_command: bool) -> Read {
     sure(match name {
         "for" => match words {
             [one, of, ..] => {
-                one.is_plain && is_name_text(&one.text) && !is_special(&one.text) && of.is("in")
+                one.is_plain
+                    && is_name_text(&one.text)
+                    && !is_special(&one.text)
+                    && !is_number_setting(&one.text)
+                    && of.is("in")
             }
             _ => false,
         },
+        "[" | "[[" | "test" => return check_test(words, name),
+        // (zsh works out what these are given.)
+        "exit" | "return" | "shift" | "break" | "continue" => {
+            words.iter().all(|word| is_worked_out(&word.text))
+        }
+        "printf" if check_printf(words).is_err() => false,
         "printf" | "print" | "wait" => words.first().is_none_or(|word| {
             // (`{-v,x}` and `?v` are more than they look.)
             !word.text.starts_with(['-', FILLED])
@@ -567,12 +612,15 @@ fn check_words(words: &[Word], name: &str, is_after_command: bool) -> Read {
         "export" => {
             !is_after_command
                 && words.iter().all(|word| match &word.sets {
-                    Some(set) => !is_special(set),
+                    Some(set) => is_harmless(word, set),
                     None => word.is_plain && is_name_text(&word.text) && !is_special(&word.text),
                 })
         }
         "read" | "unset" => words.iter().all(|word| {
-            word.is_plain && !is_special(&word.text) && word.text.chars().all(is_setting)
+            word.is_plain
+                && !is_special(&word.text)
+                && !is_number_setting(&word.text)
+                && word.text.chars().all(is_setting)
         }),
         "set" => {
             !words.is_empty()
@@ -583,6 +631,71 @@ fn check_words(words: &[Word], name: &str, is_after_command: bool) -> Read {
         "jobs" => words.is_empty(),
         _ => true,
     })
+}
+
+/// The words of `[ … ]`, `[[ … ]]` and `test …`: numbers and names have to
+/// stand there as they are.
+fn check_test(words: &[Word], name: &str) -> Read {
+    let is_new = name == "[[";
+    let end = match name {
+        "[" => "]",
+        "[[" => "]]",
+        _ => "",
+    };
+    let words = match words {
+        [rest @ .., last] if last.is(end) => rest,
+        _ => words,
+    };
+    let is_number = |at: usize| {
+        let word = words.get(at);
+        word.is_some_and(|word| is_worked_out(&word.text))
+    };
+    for (at, word) in words.iter().enumerate() {
+        let next = words.get(at + 1);
+        sure(match &*word.text {
+            // (`[` wants the number itself.)
+            "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" if is_new => {
+                at > 0 && is_number(at - 1) && is_number(at + 1)
+            }
+            "-t" => next.is_none() || is_number(at + 1),
+            "-v" | "-R" => next.is_none_or(|word| word.is_plain && is_name_text(&word.text)),
+            _ => true,
+        })?;
+    }
+    if is_new {
+        return Ok(());
+    }
+    // Here a word that is filled in can be a sign itself, or many words.
+    let is_one = |word: &Word| is_worked_out(&word.text) || word.is_solid;
+    sure(words.iter().all(is_one))?;
+    if !words.iter().any(|word| word.text.contains([FILLED, MANY])) {
+        return Ok(());
+    }
+    sure(!words.iter().any(|word| word.text.contains(MANY)))?;
+    let words = match words {
+        [not, rest @ ..] if not.is("!") => rest,
+        _ => words,
+    };
+    let is_sign =
+        |word: &Word, signs: &str| word.is_plain && signs.split(' ').any(|sign| sign == word.text);
+    sure(match words {
+        [_] => true,
+        [sign, _] => is_sign(sign, "-n -z -e -f -d -s -r -w -x -L -h -S -p"),
+        [_, sign, _] => is_sign(sign, "= == != -eq -ne -lt -le -gt -ge -nt -ot -ef"),
+        _ => false,
+    })
+}
+
+/// What `printf` is given for a number is worked out in zsh.
+fn check_printf(words: &[Word]) -> Read {
+    let Some((format, rest)) = words.split_first() else {
+        return Ok(());
+    };
+    let wants_number = format.text.split('%').skip(1).any(|part| {
+        let part = part.trim_start_matches(|c| is_digit(c) || "-+ #.'$lhjztLq".contains(c));
+        part.starts_with(|c| "diouxXeEfFgGaAc*".contains(c))
+    });
+    sure(!wants_number || rest.iter().all(|word| is_worked_out(&word.text)))
 }
 
 /// A line of a text in which the shell fills in names: only those.

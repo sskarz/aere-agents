@@ -187,6 +187,76 @@ const NAME_NONE: &[&str] = &[
     "cd /x && source</dev/null ./e && pwd",
 ];
 
+/// Ours: what a shell works out when it wants a number.
+#[rustfmt::skip]
+const STAY_TOO: &[&str] = &[
+    "echo $((1 + 2 * 3))",
+    "[[ $? -eq 0 ]]",
+    "[[ $# -gt 1 ]] || exit 1",
+    "[[ -n $X ]]",
+    "[[ $X == a* ]]",
+    "[[ 1 -lt 2 ]]",
+    r#"[ "$X" -gt 0 ] && echo b"#,
+    r#"[ -n "$X" ]"#,
+    r#"[ ! -f "$X" ] && ls"#,
+    r#"[ "$X" = y ]"#,
+    r#"test "$X""#,
+    "[ $? -eq 0 ]",
+    "[ -f a -a -f b ]",
+    "[ -t 1 ]",
+    "[ -v HOME ]",
+    "make; exit $?",
+    "COLUMNS=200 ls",
+    "printf '%s\\n' \"a\"",
+    "printf '%d%%' 5",
+    "for i in 1 2; do continue 1; done",
+];
+#[rustfmt::skip]
+const MAY_LEAVE_TOO: &[&str] = &[
+    "echo $((X))",
+    "echo $((1 + X))",
+    "[[ X -eq 0 ]]",
+    "[[ $X -eq 0 ]]",
+    r#"[[ 0 -lt "$X" ]]"#,
+    "[[ -t X ]]",
+    "[[ -v $X ]]",
+    r#"[[ -v "a[0]" ]]"#,
+    r#"test -v "$X""#,
+    "test -v 'a[0]'",
+    r#"[ "$X" "$Y" ]"#,
+    r#"[ "$X" "$Y" "$Z" ]"#,
+    r#"[ "$@" ]"#,
+    "[ $X = y ]",
+    "[ $X ]",
+    r#"[ -f a -a "$X" "$Y" ]"#,
+    "[ -t X ]",
+    "exit X",
+    "shift $X",
+    "RANDOM=X",
+    "OPTIND=$X ls",
+    "export SECONDS=X",
+    "read SECONDS",
+    "for RANDOM in X; do ls; done",
+    "printf '%d' X",
+    r#"printf '%s %5.2f' a "$X""#,
+    "FPATH=/x ls",
+    "fpath=/x",
+    "export FPATH=/x",
+    "cat <<$?\nls\n0\ncd x",
+];
+
+#[test]
+fn numbers_with_nothing_to_work_out() {
+    for reads_notes in [true, false] {
+        for command in STAY_TOO {
+            assert!(!shell(reads_notes).leaves(command), "{command}");
+        }
+        for command in MAY_LEAVE_TOO {
+            assert!(shell(reads_notes).leaves(command), "{command}");
+        }
+    }
+}
+
 #[test]
 fn commands_that_stay_in_the_folder() {
     for command in STAY {
@@ -305,7 +375,7 @@ fn runs(id: &str, command: &str, status: ItemStatus) -> Item {
 }
 
 fn after(steps: &[Item]) -> ShellPlace {
-    let mut place = ShellPlace::new(shell(true));
+    let mut place = ShellPlace::new(shell(true), false);
     steps.iter().for_each(|step| place.note(step));
     place
 }
@@ -363,6 +433,25 @@ fn it_has_left_however_the_step_ended() {
 }
 
 #[test]
+fn what_was_before_counts_too() {
+    let ls = runs("1", "ls", ItemStatus::Completed);
+    let mut place = after(&[]);
+    assert!(place.wants_the_chat());
+    place.note_old(Some(&ls));
+    place.knows_the_chat();
+    assert!(!place.has_left() && !place.wants_the_chat());
+    // From another folder the same steps are others.
+    place.look_from(shell(true));
+    assert!(!place.wants_the_chat());
+    place.look_from(shell(false));
+    assert!(place.wants_the_chat());
+    place.note_old(None);
+    assert!(place.has_left(), "one that can't be read");
+    assert!(!place.wants_the_chat(), "it is known already");
+    assert!(ShellPlace::new(shell(true), true).may_have_left(None));
+}
+
+#[test]
 fn other_steps_that_leave_the_folder() {
     let leaves = |tool: &str, kind, input| {
         after(&[step("1", tool, kind, input, ItemStatus::Completed)]).has_left()
@@ -374,6 +463,13 @@ fn other_steps_that_leave_the_folder() {
         ("PowerShell", ToolKind::Other, json!({ "command": "ls" })),
         ("Run", ToolKind::Other, json!({ "command": "cd x" })),
         ("Run", ToolKind::Other, json!({ "cmd": ["cd", "x"] })),
+        ("Run", ToolKind::Other, json!({ "CommandLine": "cd x" })),
+        ("Run", ToolKind::Other, json!({ "command_line": "cd x" })),
+        (
+            "Run",
+            ToolKind::Other,
+            json!({ "command_line": "ls", "cmd": "cd x" }),
+        ),
         (
             "Agent",
             ToolKind::Subagent,

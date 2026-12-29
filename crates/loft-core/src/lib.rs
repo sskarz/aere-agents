@@ -453,8 +453,9 @@ pub struct Core {
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
-    /// Of the threads whose agent asked for a command. Comes after the store.
-    shell_places: Mutex<HashMap<ThreadId, shell_place::ShellPlace>>,
+    /// Of the threads whose agent did something since the start; `None` for
+    /// one that isn't a project's. Comes after the store.
+    shell_places: Mutex<HashMap<ThreadId, Option<shell_place::ShellPlace>>>,
     earlier_chats: Mutex<earlier_chats::EarlierChats>,
     /// Held while a chat of an agent's becomes a thread.
     opening_chats: Mutex<()>,

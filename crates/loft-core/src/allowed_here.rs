@@ -13,8 +13,10 @@ use crate::shell_place::{Shell, ShellPlace};
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     ALLOW_HERE, Allowed, DecisionKind, ErrorBody, ErrorCode, Event, ItemBody, MessageFrom,
-    NOT_HERE, PermissionMode, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadRole, ToolKind,
+    NOT_HERE, PermissionMode, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadId, ThreadRole,
+    ToolKind,
 };
+use loft_store::Store;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -203,46 +205,86 @@ impl Core {
     }
 
     /// Whether the agent's shell may be somewhere else than in the thread's
-    /// folder by now. The chat is read once; from then on its steps are noted
-    /// as they come (`commit_step`).
+    /// folder by now. The chat is read once; its steps are noted as they come
+    /// (`commit_step`).
     fn has_moved(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<bool> {
         let shell = self.shell_of(thread);
         self.with_store(|s| {
             // (Under the store's lock, so that no step is missed between.)
             let mut places = crate::lock(&self.shell_places);
-            let known = places.get(&thread.id).filter(|place| place.is_of(&shell));
-            if known.is_none() {
-                let mut place = ShellPlace::new(shell);
-                s.find_item_newest_first(&thread.id, |item| {
-                    place.note(&item);
+            let place = places.entry(thread.id.clone()).or_default();
+            let place = match place {
+                Some(place) => place,
+                None => place.insert(ShellPlace::new(
+                    shell.clone(),
+                    s.has_shell_left(&thread.id)?,
+                )),
+            };
+            place.look_from(shell);
+            if place.wants_the_chat() {
+                s.find_run_newest_first(&thread.id, |item| {
+                    place.note_old(item.as_ref());
                     place.has_left().then_some(())
                 })?;
-                places.insert(thread.id.clone(), place);
+                place.knows_the_chat();
+                if place.has_left() {
+                    s.shell_left(&thread.id)?;
+                }
             }
-            let place = &places[&thread.id];
             Ok(place.may_have_left(request.item_id.as_ref()))
         })
     }
 
     /// What was just written down. (Under the store's lock.)
-    pub(crate) fn note_steps<'a>(&self, events: impl Iterator<Item = &'a Event>) {
+    pub(crate) fn note_steps<'a>(
+        &self,
+        store: &mut Store,
+        events: impl Iterator<Item = &'a Event>,
+    ) {
         let mut places = crate::lock(&self.shell_places);
-        if places.is_empty() {
-            return;
-        }
         for event in events {
             match event {
-                Event::ItemUpserted { item } => {
-                    if let Some(place) = places.get_mut(&item.thread_id) {
-                        place.note(item);
+                Event::ItemUpserted { item } if matches!(item.body, ItemBody::ToolCall { .. }) => {
+                    let id = &item.thread_id;
+                    if !places.contains_key(id) {
+                        let place = self.new_place(store, id).unwrap_or_else(|err| {
+                            // It is looked for again at the next step.
+                            tracing::warn!(%err, "a chat's shell can't be looked up");
+                            None
+                        });
+                        places.insert(id.clone(), place);
+                    }
+                    let Some(Some(place)) = places.get_mut(id) else {
+                        continue;
+                    };
+                    let had_left = place.has_left();
+                    place.note(item);
+                    if place.has_left()
+                        && !had_left
+                        && let Err(err) = store.shell_left(id)
+                    {
+                        tracing::warn!(%err, "that a chat's shell left can't be kept");
                     }
                 }
                 Event::ThreadDeleted { thread_id } => {
                     places.remove(thread_id);
                 }
+                // Nothing was heard of what they did meanwhile.
+                Event::ThreadBack { .. } | Event::ProjectBack { .. } => places.clear(),
                 _ => {}
             }
         }
+    }
+
+    /// `None`: nothing is ever allowed for good in a chat like this.
+    fn new_place(&self, store: &Store, id: &ThreadId) -> anyhow::Result<Option<ShellPlace>> {
+        let thread = store.thread(id)?;
+        let is_thread = |t: &Thread| matches!(t.role, Some(ThreadRole::Thread { .. }));
+        let Some(thread) = thread.filter(is_thread) else {
+            return Ok(None);
+        };
+        let has_left = store.has_shell_left(id)?;
+        Ok(Some(ShellPlace::new(self.shell_of(&thread), has_left)))
     }
 
     /// Whether a yes to `what` would hold the next time too: a command that

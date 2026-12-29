@@ -437,6 +437,41 @@ async fn the_chat_is_read_once_for_where_the_shell_is() {
     assert_eq!(room.offers(&ls()).await, None);
 }
 
+/// That the shell left is kept with the chat: also when the step was seen
+/// before anything was asked, and calls itself something else in the end.
+#[tokio::test]
+async fn that_a_shell_left_outlives_the_engine() {
+    let room = Room::new().await;
+    let edit = json!({ "tool": "Edit", "kind": "file_change", "input": { "file_path": "/x" } });
+    room.offers(&edit).await;
+    let items = room.core().with_store(|s| s.items(&room.hand)).unwrap();
+    let is_step = |item: &loft_protocol::Item| matches!(item.body, ItemBody::ToolCall { .. });
+    let mut item = items.into_iter().rfind(is_step).unwrap();
+    item.id = loft_protocol::ItemId::new();
+    item.ordinal += 1_000;
+    let mut say = |kind: ToolKind, command: &str, status| {
+        if let ItemBody::ToolCall {
+            tool_kind, input, ..
+        } = &mut item.body
+        {
+            (*tool_kind, *input) = (kind, json!({ "command": command }));
+        }
+        item.status = status;
+        let event = loft_protocol::Event::ItemUpserted { item: item.clone() };
+        room.core().commit(vec![event]).unwrap();
+    };
+    let left = || {
+        let kept = room.core().with_store(|s| s.has_shell_left(&room.hand));
+        kept.unwrap()
+    };
+    say(ToolKind::Command, "cd vendor", ItemStatus::InProgress);
+    assert!(!left(), "it hasn't ended");
+    say(ToolKind::FileRead, "", ItemStatus::Completed);
+    assert!(left());
+    crate::lock(&room.core().shell_places).clear();
+    assert_eq!(room.offers(&ls()).await, None);
+}
+
 /// What an agent asks for beside the command isn't covered (Codex: more
 /// permissions, a connection, words for a command that runs).
 #[tokio::test]
