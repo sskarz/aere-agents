@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    CardPress, ContextChange, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody,
-    ItemStatus, Request, Response, ThreadId, ToolKind, Topic,
+    CardPress, ChatFolderChange, ContextChange, DecisionKind, ErrorBody, ErrorCode, FileContent,
+    FsRoot, ItemBody, ItemStatus, Request, Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -930,6 +930,14 @@ impl Core {
             Request::CreateChat { folder, .. } | Request::SetChatFolder { folder, .. } => {
                 self.check_remote_folders(folder.as_deref())
             }
+            Request::ChangeChatFolders { change, .. } => match change {
+                // (A project's folder is open to more than a chat's.)
+                ChatFolderChange::Add { path, .. } | ChatFolderChange::ToProject { path } => {
+                    self.check_remote_folders([path.as_str()])
+                }
+                // Those it has.
+                ChatFolderChange::Copies { .. } | ChatFolderChange::Remove { .. } => Ok(()),
+            },
             Request::LookAtFolder { path } => {
                 // One of a project's may be on a disk that is away.
                 let is_gone = !Path::new(path).exists();

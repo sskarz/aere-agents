@@ -4,7 +4,8 @@
 //! back into the base branch, removed on archive or once its work is in the
 //! base (`crate::cleanup`), and made again by the next message.
 
-use crate::deleting::Copies;
+use crate::chat_folders::copies_added;
+use crate::deleting::{Copies, OwnCopy, drop_done_branch};
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
@@ -172,6 +173,8 @@ impl Core {
             ThreadWorkspace::NewWorkbench { parts } => {
                 // (Boxed: whoever waits for this needn't have room for it.)
                 Box::pin(self.first_bench(&mut thread, parts, slug_or(text, "thread"))).await?;
+                let made = std::mem::replace(&mut thread, self.load_thread(id)?);
+                (thread.cwd, thread.workspace) = (made.cwd, made.workspace);
                 thread.updated_at_ms = now_ms();
                 lock(&self.threads).remove(id);
                 return self.save_thread(&thread);
@@ -258,7 +261,9 @@ impl Core {
         if let ThreadWorkspace::Worktree { path, .. } = &workspace {
             thread.cwd = path.clone();
         }
-        thread.workspace = workspace;
+        // (It may have been renamed meanwhile, say.)
+        let made = std::mem::replace(&mut thread, self.load_thread(id)?);
+        (thread.cwd, thread.workspace) = (made.cwd, workspace);
         thread.updated_at_ms = now_ms();
         // Before the worktree is the thread's: stopped in between, it is
         // made anew, and never used without its setup.
@@ -521,8 +526,20 @@ impl Core {
                 ));
             }
         }
+        let added = copies_added(&thread);
+        if !force && !added.is_empty() {
+            let dirs: Vec<PathBuf> = added.iter().map(|copy| copy.dir.clone()).collect();
+            let is_dirty = |dir: &PathBuf| dir.exists() && wt::is_dirty(dir).unwrap_or(true);
+            if blocking(move || Ok(dirs.iter().any(is_dirty))).await? {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    "The worktree has uncommitted changes",
+                ));
+            }
+        }
         // Everything in it is in the base: its branch can go too.
         let cfg = self.config().worktrees.clone();
+        let drop_added = cfg.cleans_up() && cfg.delete_branch;
         let drop_branch = cfg.cleans_up() && cfg.delete_branch && !shared;
         // Stop the agent session, then the thread's shell.
         self.stop_thread_actor(id).await?;
@@ -577,10 +594,15 @@ impl Core {
             blocking(move || crate::workbenches::remove(&bench, &parts, force, drop_branch))
                 .await?;
         }
+        // (Its next message makes them again.)
+        for copy in copies_added(&thread) {
+            put_away(copy, force, drop_added).await?;
+        }
         thread.landed = false;
         thread.status = ThreadStatus::Archived;
         thread.updated_at_ms = now_ms();
         thread.waiting_on.clear();
+        thread.nothing_waits();
         let mut events = self.end_what_ran(id)?;
         events.push(Event::ThreadUpdated {
             thread: thread.clone(),
@@ -617,6 +639,7 @@ impl Core {
             let copies = parts.iter().filter_map(|part| part.copy.as_ref());
             repos.extend(copies.map(|copy| PathBuf::from(&copy.repo)));
         }
+        repos.extend(copies_added(thread).into_iter().map(|copy| copy.repo));
         repos.sort();
         repos.dedup();
         Ok(repos)
@@ -693,6 +716,10 @@ impl Core {
             .filter(|other| other.id != *id)
             .collect();
         let mut own = self.own_copies(&thread, project.as_ref());
+        let added = copies_added(&thread);
+        for copy in &added {
+            copies.settle(copy.clone()).await;
+        }
         if is_free {
             for copy in &own {
                 copies.settle(copy.clone()).await;
@@ -714,35 +741,30 @@ impl Core {
         // Its copy is gone: the branch goes too if its work is in the base
         // (and nobody else is on it).
         let cfg = self.config().worktrees.clone();
-        let is_done = is_free && cfg.cleans_up() && cfg.delete_branch;
+        own.retain(|_| is_free);
+        own.extend(added);
         own.retain(|copy| {
-            let is_on_it = |other: &Thread| match &other.workspace {
-                ThreadWorkspace::Workbench { parts, .. } => {
-                    let mut copies = parts.iter().filter_map(|part| part.copy.as_ref());
-                    copies.any(|its| its.branch == copy.branch)
-                }
-                workspace => workspace.branch() == Some(copy.branch.as_str()),
+            let is_on_it = |other: &Thread| {
+                let is_works = match &other.workspace {
+                    ThreadWorkspace::Workbench { parts, .. } => {
+                        let mut copies = parts.iter().filter_map(|part| part.copy.as_ref());
+                        copies.any(|its| its.branch == copy.branch)
+                    }
+                    workspace => workspace.branch() == Some(copy.branch.as_str()),
+                };
+                is_works || (copies_added(other).iter()).any(|its| its.branch == copy.branch)
             };
-            is_done && !copy.dir.exists() && !others.iter().any(is_on_it)
+            let is_done = cfg.cleans_up() && cfg.delete_branch && !copy.dir.exists();
+            is_done && !others.iter().any(is_on_it)
         });
         let merged = (thread.pull_request.as_ref())
             .filter(|pr| pr.state == loft_protocol::PullRequestState::Merged)
             .and_then(|pr| pr.head.clone());
         for copy in own {
             // (Which of several copies a pull request is of isn't known.)
-            let head = merged.clone().filter(|_| copy.part.is_none());
-            let _ = blocking(move || {
-                let (repo, branch) = (&copy.repo, &copy.branch);
-                // (Not one that a kept copy is on: git refuses that.)
-                if loft_git::repo_root(repo).is_some()
-                    && wt::has_branch(repo, branch)
-                    && wt::branch_landed(repo, branch, &copy.base, head.as_deref(), None)?
-                {
-                    wt::delete_branch(repo, branch)?;
-                }
-                Ok(())
-            })
-            .await;
+            let is_its = copy.part.is_none() && copy.called.is_none();
+            let head = merged.clone().filter(|_| is_its);
+            drop_done_branch(copy, head).await;
         }
         // A chat outside projects may have worked in a repository.
         let (dir, prefix) = (
@@ -953,6 +975,49 @@ impl Core {
     }
 }
 
+impl Core {
+    /// The copies of a chat's added folders go with it, if nothing would be
+    /// lost with them.
+    pub(crate) async fn puts_away_added(&self, thread: &Thread, drops_branch: bool) -> bool {
+        let added = copies_added(thread);
+        let dirs: Vec<PathBuf> = added.iter().map(|copy| copy.dir.clone()).collect();
+        let is_dirty = |dir: &PathBuf| dir.exists() && wt::is_dirty(dir).unwrap_or(true);
+        if !matches!(
+            blocking(move || Ok(dirs.iter().any(is_dirty))).await,
+            Ok(false)
+        ) {
+            return false;
+        }
+        for copy in added {
+            if let Err(err) = put_away(copy, false, drops_branch).await {
+                // (What is gone already is made again with the next message.)
+                tracing::warn!(thread = %thread.id, err = %err.message, "a folder's copy stays");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Takes away a chat's own copy of a folder it was given.
+async fn put_away(copy: OwnCopy, force: bool, drops_branch: bool) -> CoreResult<()> {
+    let gone = copy.clone();
+    blocking(move || {
+        if gone.dir.exists() {
+            wt::remove(&gone.repo, &gone.dir, force)?;
+        }
+        if let Err(err) = wt::prune(&gone.repo) {
+            tracing::warn!(repo = %gone.repo.display(), "git keeps a worktree in mind: {err:#}");
+        }
+        Ok(())
+    })
+    .await?;
+    if drops_branch {
+        drop_done_branch(copy, None).await;
+    }
+    Ok(())
+}
+
 /// Whether the folder `thread` works in has its name, and none of `others`
 /// works there.
 fn is_made_for<'a>(thread: &Thread, others: impl IntoIterator<Item = &'a Thread>) -> bool {
@@ -964,7 +1029,7 @@ fn is_made_for<'a>(thread: &Thread, others: impl IntoIterator<Item = &'a Thread>
 
 /// Whether a thread's next message must first make it a worktree: a new
 /// one, or again after a cleanup.
-fn needs_workspace(workspace: &ThreadWorkspace) -> bool {
+pub(crate) fn needs_workspace(workspace: &ThreadWorkspace) -> bool {
     matches!(
         workspace,
         ThreadWorkspace::NewWorktree { .. }

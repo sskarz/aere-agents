@@ -46,7 +46,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | "Recent": the last five chats with their state, under the box | **Has it** (`ui/workspace/new_chat.rs`) | – | no |
 | Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Has it** (`choices` in `ui/workspace/new_chat.rs`, lists and widths in `ui/model_picker.rs`) | – | no |
 | Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Has it** (`mode_label` in `ui/workspace.rs`, `mode_line` in `ui/model_picker.rs`); an agent's own names go first | – | no |
-| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Has it** (`ui/workspace/projects.rs`, `ui/folder_search.rs`, `loft-core/src/named_projects.rs`) | – | no |
+| A chat's folders, behind the box's + and nowhere under it: any folder at any time, recent ones, search for folders, Own copy or Your files, Show in Finder, Add to the project, New Chat in Another Folder, Remove | **Has it** since piece 47 (`ui/workspace/add_menu.rs`, `ui/folder_search.rs`, `loft-core/src/chat_folders.rs`) | – | no |
 | Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Has it** (`ui/workspace/header.rs`), with place, pull request and actions for a project's threads. | – | no |
 | A name being found shows a pen, then writes itself in | **Has it** (`ui/workspace/header.rs`), where agents are asked for titles | – | no |
 | Double-click the name in the header to rename | **Has it** (`rename_in` in `ui/workspace/header.rs`) | – | no |
@@ -60,7 +60,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since piece 27: Files and Photos (`ui/workspace/box_parts.rs`, `ui/attachments.rs`). Screenshot there is one of the browser's page, which this app hasn't; its Browser tab sends one to the box itself | – | no |
+| "+" opens Files, Images, Folder and Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since pieces 27 and 47: Files, Images and Folder (`ui/workspace/add_menu.rs`, `ui/attachments.rs`). Screenshot there is one of the browser's page, which this app hasn't; its Browser tab sends one to the box itself | – | no |
 | Up to 10 files of 50 MB each | **Has it**: 10, each up to 50 MB; what is handed over from a browser or another computer goes up to 20 MB (`ui/attachments.rs`) | – | no |
 | Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** since piece 27 (`aere-box/src/lists.rs`) | – | no |
 | "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Has it** since piece 27: each agent's own (`aere-box/src/commands.rs`, `ui/workspace/slash.rs`) | – | no |

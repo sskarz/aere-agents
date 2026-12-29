@@ -14,6 +14,7 @@ mod asks;
 mod automations;
 mod browser;
 mod browser_app;
+mod chat_folders;
 mod chat_media;
 mod cleanup;
 mod context;
@@ -423,6 +424,9 @@ pub struct Core {
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
     worktree_lock: tokio::sync::Mutex<()>,
+    /// Held while the copy of a folder that one chat was given is made. (Not
+    /// `worktree_lock`: whoever holds that may wait for the chat itself.)
+    added_copies: tokio::sync::Mutex<()>,
     /// Which threads' pull requests are followed, and when each is due.
     pull_requests: pull_requests::PullRequests,
     named_pulls: named_pulls::NamedPulls,
@@ -721,6 +725,7 @@ impl Core {
             keys,
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
+            added_copies: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             named_pulls: Default::default(),
             media: Default::default(),
@@ -1948,6 +1953,8 @@ impl Core {
             let waiting = !thread.waiting_on.is_empty() || thread.starts_again;
             // A tab handed to a person closed with the browser.
             let handed = thread.handover.is_some();
+            // A folder waited for that agent.
+            let folders = thread.added.iter().any(|folder| folder.waits);
             if busy {
                 thread.status = ThreadStatus::Idle;
                 thread.updated_at_ms = now;
@@ -1959,8 +1966,9 @@ impl Core {
                     thread.left = None;
                 }
             }
-            if busy || waiting || handed {
+            if busy || waiting || handed || folders {
                 thread.waiting_on.clear();
+                thread.nothing_waits();
                 thread.starts_again = false;
                 thread.handover = None;
                 if thread.status != ThreadStatus::Archived {
@@ -2479,7 +2487,8 @@ impl Core {
             | Request::LookAtFolder { .. }
             | Request::FindFolders { .. }
             | Request::CreateChat { .. }
-            | Request::SetChatFolder { .. } => Box::pin(self.handle_named(req)).await,
+            | Request::SetChatFolder { .. }
+            | Request::ChangeChatFolders { .. } => Box::pin(self.handle_named(req)).await,
             Request::CreateProject {
                 parent,
                 name,
@@ -4106,6 +4115,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            added: Vec::new(),
             doing: None,
             own_model: false,
         })

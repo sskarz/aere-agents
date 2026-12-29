@@ -1447,6 +1447,7 @@ esac; done
         c.cwd = dir.clone();
         c.binary = Some(binary);
         c.given = loft_harness::Given {
+            has_new_folders: false,
             plugins: Vec::new(),
             instructions: Some(loft_harness::given::Instructions {
                 text: "Say quokka.".into(),

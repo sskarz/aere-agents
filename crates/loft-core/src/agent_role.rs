@@ -358,6 +358,7 @@ impl Core {
             | Request::LookAtFolder { .. }
             | Request::FindFolders { .. }
             | Request::SetChatFolder { .. }
+            | Request::ChangeChatFolders { .. }
             | Request::CreateProject { .. }
             | Request::CloneProject { .. }
             | Request::RenameProject { .. }

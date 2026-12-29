@@ -65,6 +65,7 @@ impl Repo {
             branch: String::new(),
             base: String::new(),
             part: None,
+            called: None,
         };
         settle(&copy, &self.kept(), keep, told)
     }
@@ -1329,6 +1330,7 @@ impl Bench {
             branch: String::new(),
             base: String::new(),
             part: Some("app".into()),
+            called: None,
         };
         let kept = self.repo.kept();
         let app = settle(&copy, &kept, false, None);

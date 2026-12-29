@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod always;
 mod artifacts;
+mod folders;
 mod given;
 mod many;
 #[cfg(unix)]

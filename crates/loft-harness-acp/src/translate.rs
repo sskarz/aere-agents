@@ -539,8 +539,14 @@ impl Translator {
         if !folders.is_empty() {
             params["additionalDirectories"] = json!(folders);
         }
+        if self.resume.is_some() {
+            // All but what is new was said as it began.
+            let is_new = given.has_new_folders;
+            without.retain(|what| is_new && *what == "folders");
+            says.retain(|_| is_new);
+        }
         says.extend(given::goes_without(&self.agent, &without));
-        let says = says.into_iter().filter(|_| self.resume.is_none());
+        let says = says.into_iter();
         says.map(|text| Self::notice(NoticeLevel::Warning, text))
             .collect()
     }
@@ -7141,6 +7147,7 @@ mod tests {
             t.id = id.into();
             t.is_antigravity = id == HarnessId::ANTIGRAVITY;
             t.given = Given {
+                has_new_folders: false,
                 plugins: Vec::new(),
                 instructions: Some(loft_harness::given::Instructions {
                     text: "Use tabs.".into(),

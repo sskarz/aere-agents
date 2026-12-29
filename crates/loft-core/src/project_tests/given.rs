@@ -70,7 +70,7 @@ impl Drop for Place {
 }
 
 impl Place {
-    async fn new(takes: Takes) -> Self {
+    pub(super) async fn new(takes: Takes) -> Self {
         Self::with(takes, |_, _| {}).await
     }
 

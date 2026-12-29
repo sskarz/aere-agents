@@ -9,6 +9,7 @@
 //! has deleted nothing. One that stops in an orderly way writes down what was
 //! about to go, and the next one finishes it before anybody can see it.
 
+use crate::chat_folders::copies_added;
 use crate::forks::harness_display;
 use crate::worktrees::{blocking, slug_or};
 use crate::{Core, CoreResult, agent_env, harness_config, internal, lock, workbenches};
@@ -180,6 +181,8 @@ pub(crate) struct OwnCopy {
     pub base: String,
     /// What it is called in the thread's workbench, if it is in one.
     pub part: Option<String>,
+    /// The folder that the person gave this chat alone, if it is of one.
+    pub called: Option<String>,
 }
 
 impl OwnCopy {
@@ -205,6 +208,23 @@ impl OwnCopy {
             None => name(Some(&self.dir)),
         }
     }
+}
+
+/// The branch of a copy that is gone goes too, if its work is in the base.
+/// `merged`: where its pull request was merged.
+pub(crate) async fn drop_done_branch(copy: OwnCopy, merged: Option<String>) {
+    let _ = blocking(move || {
+        let (repo, branch) = (&copy.repo, &copy.branch);
+        // (Not one that a kept copy is on: git refuses that.)
+        if loft_git::repo_root(repo).is_some()
+            && wt::has_branch(repo, branch)
+            && wt::branch_landed(repo, branch, &copy.base, merged.as_deref(), None)?
+        {
+            wt::delete_branch(repo, branch)?;
+        }
+        Ok(())
+    })
+    .await;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -239,7 +259,7 @@ fn mark(contents: &Contents) -> String {
 }
 
 /// The line of a person's error, short enough for a notice.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
     let line: String = line.chars().filter(|c| !c.is_control()).collect();
     crate::agent_limits::shorten(line.trim(), 200)
@@ -711,6 +731,7 @@ impl Core {
                     branch: branch.clone(),
                     base: base.clone(),
                     part: None,
+                    called: None,
                 });
                 copy.into_iter().collect()
             }
@@ -723,6 +744,7 @@ impl Core {
                         branch: copy.branch.clone(),
                         base: copy.base.clone(),
                         part: Some(part.name.clone()),
+                        called: None,
                     })
                 })
                 .collect(),
@@ -739,6 +761,8 @@ impl Core {
         for thread in &doom.threads {
             let is_bench = matches!(thread.workspace, ThreadWorkspace::Workbench { .. });
             let copies = self.own_copies(thread, Some(&doom.project));
+            let added = copies_added(thread).into_iter();
+            looks.extend(added.map(|copy| (thread, Some(copy))));
             if copies.is_empty() && !is_bench {
                 continue;
             }
@@ -930,6 +954,7 @@ impl Core {
         };
         let mut thread = before.clone();
         thread.waiting_on.clear();
+        thread.nothing_waits();
         thread.starts_again = false;
         thread.handover = None;
         if matches!(
@@ -1769,7 +1794,7 @@ fn look(thread: &Thread, copy: &OwnCopy) -> Option<UnsavedCopy> {
         thread_id: thread.id.clone(),
         number: thread.number(),
         title: thread.title.clone(),
-        part: copy.part.clone(),
+        part: copy.part.clone().or(copy.called.clone()),
         path: dir.display().to_string(),
         files: is.files as u32,
         has_more: is.has_more,

@@ -4130,6 +4130,7 @@ mod tests {
             t.fork_from = fork.map(str::to_owned);
             t.standing_note = Some("The note.".into());
             t.given = Given {
+                has_new_folders: false,
                 plugins: Vec::new(),
                 instructions: Some(given::Instructions {
                     text: "Use tabs.".into(),

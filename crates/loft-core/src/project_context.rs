@@ -6,11 +6,13 @@
 //!
 //! An agent is given it as it starts. One that runs goes on with what it had.
 
-use crate::named_projects::{Further, further_folders};
+use crate::named_projects::Further;
 use crate::project_files::Answers;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal};
 use aere_kit::{Copies, Held, Kit, Kits, Layout, Place, Refusal, Removed};
-use loft_harness::given::{Given, Instructions, Skills, SkillsIn, Words, goes_without};
+use loft_harness::given::{
+    Given, Instructions, Skills, SkillsIn, Words, goes_without, goes_without_folders,
+};
 use loft_harness::{Brought, Harness};
 use loft_protocol::{
     ContextChange, Event, PermissionMode, Project, ProjectContext, ProjectId, ProjectSkill,
@@ -57,6 +59,8 @@ pub(crate) struct Gives {
     /// What it gets when they say no: all but those.
     pub without: Given,
     pub notices: Vec<String>,
+    /// The same, also in a conversation that goes on.
+    pub says_now: Option<String>,
     /// The project's own MCP servers that are on: how each is called, and
     /// its number (`project_servers.rs`).
     pub tools: Vec<(String, Uuid)>,
@@ -342,7 +346,10 @@ impl Core {
         let Ok(id) = of(&project.id) else {
             return Gives::default();
         };
-        if self.is_chats(&project) {
+        let is_new = crate::chat_folders::has_new_folders(thread);
+        let (further, led_away) = self.all_folders(thread, &project);
+        let kits = self.places.as_ref().filter(|_| !self.is_chats(&project));
+        if kits.is_none() && further.is_empty() && led_away.is_empty() {
             return Gives::default();
         }
         let hcfg = crate::harness_config(&self.config(), &harness.id());
@@ -356,12 +363,19 @@ impl Core {
             let said = || self.files_answer(works_on, &harness.id(), answers, brought);
             brought.is_empty() || said() == Some(true)
         };
-        let (further, led_away) = further_folders(thread, &project);
-        let mut gives = match &self.places {
+        let mut gives = match kits {
             Some(places) => gives(&places.kits.of(id), &places.copies, &further, &to, &is_fine),
             None => Gives::default(),
         };
-        for folder in further.into_iter().filter(|_| harness.takes().folders) {
+        let takes = harness.takes().folders;
+        let goes_on = thread.native_session_id.is_some();
+        if !takes && !further.is_empty() && if goes_on { is_new } else { kits.is_none() } {
+            let agent = crate::forks::harness_display(&harness.id());
+            gives.says_now = Some(goes_without_folders(&agent));
+        }
+        gives.given.has_new_folders = is_new;
+        gives.without.has_new_folders = is_new;
+        for folder in further.into_iter().filter(|_| takes) {
             let brought = to.of_further(&folder);
             gives.add_folder(folder.path, brought, &is_fine);
         }
@@ -430,7 +444,13 @@ impl Core {
             ThreadWorkspace::NewWorkbench { .. } => {}
             _ => has.folders.extend(self.repo_of(thread, project)),
         }
-        given.retain(|folder| !has.left_out.contains(folder));
+        given.retain(|folder| {
+            // (Nor one with such files in it, or among them, unless the agent
+            // was told of that.)
+            let is_near = |out: &PathBuf| folder.starts_with(out) || out.starts_with(folder);
+            !has.left_out.contains(folder)
+                && (has.folders.contains(folder) || !has.left_out.iter().any(is_near))
+        });
         let is_full = thread.permission_mode == Some(PermissionMode::FullAccess);
         if is_full || given.iter().all(|folder| has.folders.contains(folder)) {
             return given;

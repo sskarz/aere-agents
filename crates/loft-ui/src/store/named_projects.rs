@@ -3,8 +3,10 @@
 
 use super::{AppStore, Outgoing, StoreEvent, load_list};
 use gpui_kit::Context;
-use loft_protocol::{NewIcon, Project, ProjectId, Request, Response, Thread, ThreadId};
-use std::collections::{HashMap, HashSet};
+use loft_protocol::{
+    ChatFolderChange, NewIcon, Project, ProjectId, Request, Response, Thread, ThreadId,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// So many folders are offered again.
 const RECENT: usize = 5;
@@ -20,8 +22,10 @@ pub(super) struct ChatFolders {
     copies_own: bool,
     /// The ones picked last, the newest first.
     recent: Vec<String>,
-    /// Chats whose folder the engine was asked to change and hasn't yet, with what was picked since.
-    placing: HashMap<ThreadId, Option<Place>>,
+    /// Chats whose folders the engine was asked to change and hasn't yet, with what was picked since.
+    placing: HashMap<ThreadId, VecDeque<Step>>,
+    /// Those of them where one of the changes failed.
+    missed: HashSet<ThreadId>,
     /// Sent meanwhile: it goes once the chat is there, for its agent would start in the folder before.
     waits: HashMap<ThreadId, Waiting>,
 }
@@ -46,8 +50,56 @@ fn joined(texts: [&String; 2]) -> String {
     texts.join("\n\n")
 }
 
-/// A folder, or none, and whether it is worked on in a copy.
-type Place = (Option<String>, bool);
+/// What the person does about a chat's folders. One after the other: what one means goes by what the one before left.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Step {
+    /// The folder a new chat is to begin in, or none, and whether it is worked on in a copy.
+    Place(Option<String>, bool),
+    /// One more: a new chat outside projects begins in its first.
+    Add(String),
+    /// Whether it is worked on in a copy. That can be said until it is used.
+    Copies(String, bool),
+    Remove(String),
+    /// The chat's project gets it.
+    ToProject(String),
+}
+
+impl Step {
+    /// What it means for `chat`. `is_apart`: it stands in no project; `copies_own`: how new chats work in a folder.
+    fn request(self, chat: &Thread, is_apart: bool, copies_own: bool) -> Request {
+        let thread_id = chat.id.clone();
+        let is_new = is_apart && !chat.is_started();
+        let begins_in = |folder, own_copy| Request::SetChatFolder {
+            thread_id: chat.id.clone(),
+            folder,
+            own_copy,
+        };
+        let is_first = |path: &String| is_new && chat.folder.as_ref() == Some(path);
+        let change = match self {
+            Self::Place(folder, own_copy) => return begins_in(folder, own_copy),
+            Self::Add(path) if is_new && chat.folder.is_none() => {
+                return begins_in(Some(path), copies_own);
+            }
+            Self::Copies(path, own_copy) if is_first(&path) => {
+                return begins_in(Some(path), own_copy);
+            }
+            // The next one is the first then.
+            Self::Remove(path) if is_first(&path) => {
+                let next = chat.added_folders().next();
+                let own_copy = next.is_some_and(|folder| folder.own_copy);
+                return begins_in(next.map(|folder| folder.path.clone()), own_copy);
+            }
+            Self::Add(path) => ChatFolderChange::Add {
+                path,
+                own_copy: None,
+            },
+            Self::Copies(path, own_copy) => ChatFolderChange::Copies { path, own_copy },
+            Self::Remove(path) => ChatFolderChange::Remove { path },
+            Self::ToProject(path) => ChatFolderChange::ToProject { path },
+        };
+        Request::ChangeChatFolders { thread_id, change }
+    }
+}
 
 impl ChatFolders {
     /// `is_elsewhere`: the window shows another computer, whose folders aren't those that this one's file has.
@@ -62,6 +114,7 @@ impl ChatFolders {
             copies_own: !said.iter().any(|mode| mode == YOUR_FILES),
             recent,
             placing: HashMap::new(),
+            missed: HashSet::new(),
             waits: HashMap::new(),
         }
     }
@@ -220,7 +273,12 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) -> Option<Outgoing> {
-        if !self.is_placing(thread) {
+        // (While its agent works a folder waits longer than a message.)
+        let is_at_work = |chat: &Thread| {
+            use loft_protocol::ThreadStatus::{Running, WaitingApproval};
+            matches!(chat.status, Running | WaitingApproval)
+        };
+        if !self.is_placing(thread) || self.workspace.thread(thread).is_some_and(is_at_work) {
             return Some(message);
         }
         match self.chat_folders.waits.get_mut(thread) {
@@ -271,40 +329,114 @@ impl AppStore {
             self.save_sidebar();
         }
         let own_copy = folder.is_some() && self.chat_folders.copies_own;
-        // One after the other: the engine keeps no order, and the last pick counts.
-        match self.chat_folders.placing.get_mut(&thread_id) {
-            Some(next) => *next = Some((folder, own_copy)),
-            None => self.places_chat(thread_id, (folder, own_copy), cx),
+        self.steps(thread_id, Step::Place(folder, own_copy), cx);
+    }
+
+    /// It begins with nothing: where the last one would have worked isn't where this one does.
+    pub(super) fn forgets_folders(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
+        let Some(chat) = self.workspace.thread(id) else {
+            return;
+        };
+        let has_first = chat.folder.is_some();
+        let added: Vec<String> = chat.added_folders().map(|f| f.path.clone()).collect();
+        for path in added {
+            self.steps(id.clone(), Step::Remove(path), cx);
+        }
+        if has_first {
+            self.set_chat_folder(id.clone(), None, None, cx);
         }
     }
 
-    fn places_chat(
+    pub(crate) fn change_chat_folders(
         &mut self,
         thread_id: ThreadId,
-        (folder, own_copy): Place,
+        step: Step,
         cx: &mut Context<Self>,
     ) {
-        let request = Request::SetChatFolder {
-            thread_id: thread_id.clone(),
-            own_copy,
-            folder,
+        // What the person picks for a new chat's folder is what new chats keep to.
+        if let Step::Copies(path, own_copy) = &step
+            && (self.workspace.thread(&thread_id))
+                .is_some_and(|chat| chat.folder.as_ref() == Some(path))
+        {
+            return self.set_chat_folder(thread_id, Some(path.clone()), Some(*own_copy), cx);
+        }
+        self.steps(thread_id, step, cx);
+    }
+
+    /// One after the other: the engine keeps no order.
+    fn steps(&mut self, thread_id: ThreadId, step: Step, cx: &mut Context<Self>) {
+        let Some(next) = self.chat_folders.placing.get_mut(&thread_id) else {
+            return self.takes_step(thread_id, step, None, cx);
         };
-        self.chat_folders.placing.insert(thread_id.clone(), None);
+        // The last pick of where it begins counts.
+        if matches!(
+            (next.back(), &step),
+            (Some(Step::Place(..)), Step::Place(..))
+        ) {
+            next.pop_back();
+        }
+        next.push_back(step);
+    }
+
+    /// `now`: the chat as the engine had it last.
+    fn takes_step(
+        &mut self,
+        thread_id: ThreadId,
+        step: Step,
+        now: Option<Thread>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = now.or_else(|| self.workspace.thread(&thread_id).cloned()) else {
+            return;
+        };
+        let is_apart = (self.project(&chat.project_id)).is_some_and(|p| self.is_chats(p));
+        let picked = match &step {
+            Step::Place(folder, _) => folder.clone(),
+            Step::Add(folder) => Some(folder.clone()),
+            _ => None,
+        };
+        let request = step.request(&chat, is_apart, self.chat_folders.copies_own);
+        let begins = matches!(request, Request::SetChatFolder { .. });
+        (self.chat_folders.placing).insert(thread_id.clone(), VecDeque::new());
         self.request_result(request, cx, move |store, answer, cx| {
-            if let Some(Some(next)) = store.chat_folders.placing.remove(&thread_id) {
-                return store.places_chat(thread_id, next, cx);
+            if answer.is_err() {
+                store.chat_folders.missed.insert(thread_id.clone());
             }
-            let waited = store.chat_folders.waits.remove(&thread_id);
-            let is_there = answer.is_ok();
-            match answer {
+            let now = match answer {
                 Ok(Response::Thread { thread }) => {
-                    if let Some(folder) = &thread.folder {
-                        store.picked_folder(folder);
+                    // (As the engine writes it, if that can be told.)
+                    if let Some(picked) = picked {
+                        let added = thread.added_folders().map(|f| &f.path);
+                        let all: Vec<_> = thread.folder.iter().chain(added).collect();
+                        let last = match begins {
+                            _ if all.contains(&&picked) => Some(&picked),
+                            true => thread.folder.as_ref(),
+                            false => all.last().copied(),
+                        };
+                        let its = last.unwrap_or(&picked).clone();
+                        store.picked_folder(&its);
                     }
+                    Some(thread)
                 }
-                Ok(_) => {}
-                Err(err) => store.fail(err.message, cx),
+                Ok(_) => None,
+                Err(err) => {
+                    store.fail(err.message, cx);
+                    None
+                }
+            };
+            let next = store.chat_folders.placing.get_mut(&thread_id);
+            if let Some(next) = next.and_then(VecDeque::pop_front) {
+                let after = store.chat_folders.placing.remove(&thread_id);
+                store.takes_step(thread_id.clone(), next, now, cx);
+                // (Those behind it stay behind it.)
+                if let Some(all) = store.chat_folders.placing.get_mut(&thread_id) {
+                    all.extend(after.unwrap_or_default());
+                    return;
+                }
             }
+            store.chat_folders.placing.remove(&thread_id);
+            let is_there = !store.chat_folders.missed.remove(&thread_id);
+            let waited = store.chat_folders.waits.remove(&thread_id);
             match waited.map(|waiting| waiting.message) {
                 Some(message) if is_there => store.send_outgoing(thread_id, message, cx),
                 Some(message) => store.give_back(thread_id, message, cx),

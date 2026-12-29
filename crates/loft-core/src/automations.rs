@@ -373,6 +373,7 @@ impl Core {
                     StartedBy::Person
                 },
             )?,
+            added: Vec::new(),
             doing: None,
             own_model: a.spec.model.is_some(),
         };
