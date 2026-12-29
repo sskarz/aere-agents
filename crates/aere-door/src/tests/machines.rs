@@ -928,7 +928,7 @@ impl Two {
     fn seen(&self, at: usize, own: &[[u8; 4]]) -> loft_protocol::Machine {
         let own: Vec<_> = own.iter().map(|it| IpAddr::from(*it)).collect();
         let one = &self.all[at];
-        let mut all = one.others.machines(one.room.host.gate.devices(), &own);
+        let mut all = one.others.machines(one.room.host.gate.devices(), &own, "this one");
         assert_eq!(all.len(), 1);
         all.remove(0)
     }
@@ -1006,7 +1006,7 @@ async fn its_projects_are_there_at_once_the_next_time() {
     let next = Arc::new(AtomicU64::new(9_000));
     let places = serde_json::from_str(&kept).expect("places");
     let again = Others::new(one.room.identity.clone(), "W", "linux", next, places);
-    let seen = again.machines(one.room.host.gate.devices(), &[]);
+    let seen = again.machines(one.room.host.gate.devices(), &[], "this one");
     assert_eq!(
         (&*seen[0].name, &seen[0].state),
         ("Shed", &MachineState::Off)
@@ -1017,6 +1017,23 @@ async fn its_projects_are_there_at_once_the_next_time() {
     let name = "  ".to_owned();
     two.does(0, MachineAct::Rename { name }).await;
     assert_ne!(two.seen(0, &[HERE]).name, "Shed");
+}
+
+/// Each says itself what it is called.
+#[tokio::test]
+async fn one_that_calls_itself_like_this_one_is_told_apart() {
+    let mut two = Two::connected().await;
+    let name = two.seen(0, &[HERE]).name;
+    let one = &two.all[0];
+    let devices = one.room.host.gate.devices();
+    let same = one.others.machines(devices, &[], &name.to_uppercase());
+    assert!(same[0].name.starts_with(&format!("{name} \u{00B7} ")), "{}", same[0].name);
+    // What the person called it is theirs.
+    let own = "Shed".to_owned();
+    two.does(0, MachineAct::Rename { name: own }).await;
+    let one = &two.all[0];
+    let devices = one.room.host.gate.devices();
+    assert_eq!(one.others.machines(devices, &[], "Shed")[0].name, "Shed");
 }
 
 #[tokio::test]

@@ -17,9 +17,55 @@ const MOST_BUTTONS: usize = 6;
 /// Of what a button says.
 const BUTTON_CHARACTERS: usize = 90;
 
+/// All a card shows, in characters. Whoever asks for more has to be answered there.
+const MOST_SHOWN: usize = 60_000;
+
+/// What the agent asks, as it is shown here.
+pub(super) struct Asked {
+    pub ask: Ask,
+    /// Its name here, of all that is asked in it: the same request in other words is another one, so that no answer goes to what the person
+    /// didn't see.
+    pub name: RequestId,
+    parts: Vec<String>,
+}
+
 /// The question as it came.
-pub(super) fn read(state: &MachineChatState) -> Option<Ask> {
-    serde::Deserialize::deserialize(state.ask.as_ref()?).ok()
+pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut ask: Ask = serde::Deserialize::deserialize(state.ask.as_ref()?).ok()?;
+    if let Some(question) = &mut ask.question {
+        question.options.truncate(aere_wire::MAX_CHOICES);
+        question.position_count = question.position_count.clamp(0, 99);
+        question.position_index = question.position_index.clamp(0, 99);
+    }
+    let mut parts = parts(&ask.tool);
+    let long = |text: &str| text.chars().count();
+    if parts.iter().map(|part| long(part)).sum::<usize>() > MOST_SHOWN {
+        parts.clear();
+        ask.tool.is_cut = Some(true);
+    }
+    if ask.tool.plan.as_deref().is_some_and(|plan| long(plan) > MOST_SHOWN) {
+        ask.tool.plan = Some(String::new());
+        ask.tool.is_cut = Some(true);
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    (&parts, &ask.tool.kind, &ask.tool.plan, ask.tool.is_cut).hash(&mut hasher);
+    for option in &ask.options {
+        (&option.id, &option.name, &option.kind).hash(&mut hasher);
+    }
+    if let Some(question) = &ask.question {
+        (&question.text, &question.source, question.position_index).hash(&mut hasher);
+        (question.multi_select, question.allows_other, question.is_secret).hash(&mut hasher);
+        for option in &question.options {
+            (&option.label, &option.detail).hash(&mut hasher);
+        }
+    }
+    let name = format!("{}:{:x}", ask.id, hasher.finish());
+    Some(Asked {
+        name: request_there(chat, &name),
+        ask,
+        parts,
+    })
 }
 
 fn is_yes(option: &AskOption) -> bool {
@@ -29,12 +75,15 @@ fn is_yes(option: &AskOption) -> bool {
 /// The buttons it gets: no yes to what isn't shown whole.
 fn buttons(ask: &Ask) -> Vec<&AskOption> {
     let is_cut = ask.tool.is_cut == Some(true);
-    let mut options: Vec<_> = (ask.options.iter())
-        .filter(|option| !(is_cut && is_yes(option)))
-        .take(MOST_BUTTONS)
-        .collect();
-    // The yes stands last, at the end of the card.
-    options.sort_by_key(|option| is_yes(option));
+    let is_whole = |option: &&AskOption| {
+        let name = command_text::words_on_a_line(&option.name, BUTTON_CHARACTERS + 1);
+        name.chars().count() <= BUTTON_CHARACTERS
+    };
+    let no = ask.options.iter().filter(|option| !is_yes(option)).take(2);
+    let mut options: Vec<_> = no.collect();
+    // The yes stands last, at the end of the card. (One whose name says more than fits is none.)
+    let yes = (ask.options.iter()).filter(|option| is_yes(option) && !is_cut);
+    options.extend(yes.filter(is_whole).take(MOST_BUTTONS - options.len()));
     options
 }
 
@@ -56,8 +105,9 @@ fn parts(tool: &Tool) -> Vec<String> {
             parts.push(text);
         }
     };
-    say(&tool.title);
+    // (A plan stands for itself. What comes with it is shown too.)
     if tool.plan.is_none() {
+        say(&tool.title);
         tool.detail.iter().for_each(|detail| say(detail));
     }
     let changes = || tool.changes.iter().flatten();
@@ -82,7 +132,7 @@ fn parts(tool: &Tool) -> Vec<String> {
         }
         say(&text);
     }
-    if tool.plan.is_none() {
+    if tool.plan.is_none() || tool.kind != "switch_mode" {
         tool.input.iter().for_each(|input| say(input));
     }
     // A command's name is only its first line once more.
@@ -100,7 +150,8 @@ fn parts(tool: &Tool) -> Vec<String> {
 }
 
 /// The agent's own question, as the form takes it.
-fn asked(ask: &Ask, chat: &ThreadId) -> Option<RuntimeRequest> {
+fn asked(asked: &Asked, chat: &ThreadId) -> Option<RuntimeRequest> {
+    let ask = &asked.ask;
     let question = ask.question.as_ref()?;
     let options = question.options.iter().map(|option| QuestionOption {
         label: command_text::words_on_a_line(&option.label, 200),
@@ -117,10 +168,10 @@ fn asked(ask: &Ask, chat: &ThreadId) -> Option<RuntimeRequest> {
         options: options.collect(),
         multi_select: question.multi_select,
         allow_other: question.allows_other,
-        secret: question.is_secret,
+        secret: question.hides_answer(),
     };
     Some(RuntimeRequest {
-        id: request_there(chat, &ask.id),
+        id: asked.name.clone(),
         thread_id: chat.clone(),
         turn_id: None,
         item_id: None,
@@ -147,18 +198,18 @@ impl ThereView {
         let id = chat.there()?;
         let ask = self.store.read(cx).other_machines.ask(&id).cloned();
         let name = match &ask {
-            Some(ask) => request_there(&id, &ask.id),
+            Some(asked) => asked.name.clone(),
             None => RequestId(String::new()),
         };
         self.let_go(chat, &id, &name, window, cx);
         let ask = ask?;
-        let card = match &ask.question {
+        let card = match &ask.ask.question {
             Some(_) => self.question(chat, &id, &ask, p, window, cx)?,
             None => self.permission(chat, &id, &name, &ask, p, cx),
         };
         // A long one scrolls: its buttons and the box below stay in the window.
         let card = PinnedCards {
-            id: SharedString::from(format!("{}-{}", name.0, position(&ask))),
+            id: SharedString::from(name.0),
             cards: vec![card],
         };
         Some(card.into_any_element())
@@ -178,7 +229,7 @@ impl ThereView {
         self.answered.retain(|request| !is_over(request));
         let mut had_keys = false;
         let (window_now, app) = (&*window, &*cx);
-        self.forms.retain(|request, (_, form)| {
+        self.forms.retain(|request, form| {
             let goes = is_over(request);
             had_keys |= goes && form.read(app).unsent(window_now, app).1;
             !goes
@@ -189,22 +240,37 @@ impl ThereView {
         }
     }
 
+    /// That machine is away, and its card with it until it is back: the keys go to the box.
+    pub(super) fn hide_card(&mut self, chat: &Chat, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = chat.there() else { return };
+        let of_chat = format!("{id}:");
+        let mut its = (self.forms.iter()).filter(|(request, _)| request.0.starts_with(&of_chat));
+        if its.any(|(_, form)| form.read(cx).unsent(window, cx).1) {
+            self.focus_box(Some(chat), window, cx);
+        }
+    }
+
     fn question(
         &mut self,
         chat: &Chat,
         id: &ThreadId,
-        ask: &Ask,
+        came: &Asked,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let request = asked(ask, id)?;
-        let (name, at) = (request.id.clone(), position(ask));
-        // The next of several may come under the same name.
-        if self.forms.get(&name).is_none_or(|(of, _)| *of != at) {
+        let (ask, name) = (&came.ask, &came.name);
+        let question = ask.question.as_ref()?;
+        if !self.forms.contains_key(name) {
+            let request = asked(came, id)?;
             let store = self.store.clone();
             let known = store.read(cx).known_there(id);
-            let agent = known.map_or_else(|| "The agent".into(), |chat| chat.agent_name.clone());
+            let agent = known.map_or("The agent", |chat| chat.agent_name.as_str());
+            // Not the agent wants to know it, but a tool server through it.
+            let agent = match &question.source {
+                Some(source) => format!("{agent} \u{00B7} {}", command_text::line(source, 60)),
+                None => agent.to_owned(),
+            };
             let project = ProjectId(format!("{CWD_THERE}{}", chat.machine));
             // Not from under somebody's hands: the rest of a sentence would answer it.
             let is_in_box = (self.boxes.get(&chat.key())).is_some_and(|writing| {
@@ -225,10 +291,10 @@ impl ThereView {
                     cx,
                 )
             });
-            self.forms.insert(name.clone(), (at, form));
+            self.forms.insert(name.clone(), form);
         }
-        let form = self.forms.get(&name)?.1.clone();
-        let question = ask.question.as_ref()?;
+        let form = self.forms.get(name)?.clone();
+        let at = question.position_index;
         let count = question.position_count;
         let step = |way: &'static str, icon, is_on: bool, back: bool| {
             let (chat, request) = (chat.clone(), ask.id.clone());
@@ -288,11 +354,12 @@ impl ThereView {
         chat: &Chat,
         id: &ThreadId,
         name: &RequestId,
-        ask: &Ask,
+        came: &Asked,
         p: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let is_answered = self.answered.contains(name);
+        let ask = &came.ask;
         let tool = &ask.tool;
         let agent = self.store.read(cx).known_there(id);
         let who = agent.map(|chat| command_text::line(&chat.agent_name, 60));
@@ -324,7 +391,7 @@ impl ThereView {
                 this.answer(&chat, &request, &option, name.clone(), cx);
             })));
         }
-        let mut body: Vec<AnyElement> = (parts(tool).into_iter())
+        let mut body: Vec<AnyElement> = (came.parts.iter())
             .map(|part| {
                 div()
                     .min_w_0()
@@ -335,14 +402,14 @@ impl ThereView {
                     .bg(p.muted)
                     .font_family(p.mono.clone())
                     .text_size(p.mono_size)
-                    .child(part)
+                    .child(part.clone())
                     .into_any_element()
             })
             .collect();
         if let Some(plan) = &tool.plan {
             let view =
                 crate::text::markdown(SharedString::from(format!("plan-{}", name.0)), plan.clone());
-            body = vec![crate::items::code_blocks(view).into_any_element()];
+            body.insert(0, crate::items::code_blocks(view).into_any_element());
         }
         if tool.is_cut == Some(true) {
             let machine = self
@@ -431,11 +498,6 @@ impl ThereView {
     }
 }
 
-/// Which of the questions asked together.
-fn position(ask: &Ask) -> i64 {
-    ask.question.as_ref().map_or(0, |q| q.position_index)
-}
-
 #[cfg(test)]
 mod words {
     use super::*;
@@ -464,6 +526,46 @@ mod words {
         };
         assert_eq!(names(&ask(json!({}))), ["Deny", "Allow", "Always"]);
         assert_eq!(names(&ask(json!({ "isCut": true }))), ["Deny"]);
+        // Many a yes doesn't push the no out, and none is there whose name isn't whole.
+        let mut many = ask(json!({}));
+        let option = |name: String| AskOption {
+            name,
+            ..many.options[0].clone()
+        };
+        let more: Vec<_> = (0..9).map(|n| option(format!("Yes {n}"))).collect();
+        let long = option("x".repeat(BUTTON_CHARACTERS + 1));
+        many.options.splice(0..0, more.into_iter().chain([long]));
+        let shown = names(&many);
+        assert_eq!((shown.len(), &*shown[0], &*shown[5]), (6, "Deny", "Yes 4"));
+        many.options.drain(..9);
+        assert_eq!(names(&many), ["Deny", "Allow", "Always"]);
+    }
+
+    #[test]
+    fn the_same_request_in_other_words_is_another_one() {
+        let chat = ThreadId::there("mini", "c");
+        let came = |ask: &Ask| {
+            let ask = Some(serde_json::to_value(ask).unwrap());
+            let state = MachineChatState { ask, ..Default::default() };
+            read(&chat, &state).unwrap()
+        };
+        let one = ask(json!({ "kind": "execute", "title": "ls" }));
+        let mut later = one.clone();
+        later.tool.output = Some("What it said meanwhile.".into());
+        assert_eq!(came(&one).name, came(&later).name);
+        later.tool.title = "rm -r /".into();
+        assert_ne!(came(&one).name, came(&later).name);
+        let mut long = one.clone();
+        long.tool.detail = Some("x".repeat(MOST_SHOWN + 1));
+        assert_eq!(buttons(&came(&long).ask).len(), 1);
+    }
+
+    #[test]
+    fn what_comes_with_a_plan_is_shown_too() {
+        let plan = ask(json!({ "kind": "switch_mode", "title": "Plan", "plan": "# Do it", "paths": ["a.txt"] }));
+        assert_eq!(parts(&plan.tool), ["a.txt"]);
+        let more = ask(json!({ "kind": "execute", "title": "Plan", "plan": "# Do it", "input": "rm" }));
+        assert_eq!(parts(&more.tool), ["rm"]);
     }
 
     #[test]

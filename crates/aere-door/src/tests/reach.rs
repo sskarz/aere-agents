@@ -363,6 +363,41 @@ fn a_line_that_stays_silent_is_given_up() {
     }
 }
 
+/// The page of one of its chats is opened meanwhile. Nothing can come of it yet, and nobody's answer is waited for less long.
+#[tokio::test]
+async fn looking_at_a_chat_disturbs_nothing_while_it_isnt_there() {
+    let mut pair = Pair::new();
+    pair.connect().await;
+    let before = pair.link.deadline();
+    assert!(pair.link.watch(Id::new(), pair.room.now.steady));
+    assert_eq!(pair.link.deadline(), before);
+    assert!(matches!(pair.link.state(), State::Waits { .. }));
+
+    let mut pair = Pair::allowed().await;
+    pair.is_near = false;
+    pair.break_line();
+    pair.settle().await;
+    let before = (pair.link.state().clone(), pair.link.deadline());
+    assert!(pair.link.watch(Id::new(), pair.room.now.steady));
+    assert_eq!((pair.link.state().clone(), pair.link.deadline()), before);
+}
+
+/// It goes on talking, but never says what came of it: the person hears that nobody knows, and it can't come back to it later.
+#[tokio::test]
+async fn a_press_isnt_open_for_ever() {
+    let mut pair = Pair::allowed().await;
+    let now = pair.room.now.steady;
+    let asked = pair.send("never answered");
+    pair.link.press(asked, now);
+    pair.link.take_out();
+    pair.link.tick(now + Duration::from_secs(120));
+    let over = pair.link.take_out();
+    let is_over = |act: &Act| {
+        matches!(act, Act::Done { press, problem: Some(_) } if press == "never answered")
+    };
+    assert!(over.iter().any(is_over), "{over:?}");
+}
+
 /// It proved that it is the one. Then it may take longer until its person sees the digits.
 #[tokio::test]
 async fn the_right_machine_has_more_time() {

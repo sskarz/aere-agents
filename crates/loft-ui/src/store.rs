@@ -1063,6 +1063,12 @@ fn freedom((level, name): &ModePick) -> u8 {
     }
 }
 
+/// The chats of this computer's on the screen.
+pub(crate) struct Shown {
+    selected: Option<ThreadId>,
+    layout: Vec<Vec<ThreadId>>,
+}
+
 pub struct AppStore {
     /// What was picked under the box of a chat with no message yet.
     pub picked: HashMap<ThreadId, Picked>,
@@ -2632,6 +2638,7 @@ impl AppStore {
             return self.open_there(&id, cx);
         }
         self.leave_place(cx);
+        self.unfold_here(cx);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         // Somewhere else than where it was going: it stays where it is.
         if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
@@ -2804,10 +2811,29 @@ impl AppStore {
     }
 
     /// Nothing of this computer's is on the screen: what is open is on another one.
-    pub(crate) fn leave_selected(&mut self) {
-        self.selected = None;
-        self.layout.clear();
+    pub(crate) fn leave_selected(&mut self) -> Shown {
         self.next_in_new_pane = false;
+        Shown {
+            selected: self.selected.take(),
+            layout: std::mem::take(&mut self.layout),
+        }
+    }
+
+    /// What was on the screen before, as far as it is still there.
+    pub(crate) fn come_back(&mut self, before: Shown, cx: &mut Context<Self>) {
+        let is_there = |id: &ThreadId| {
+            let thread = self.workspace.thread(id);
+            thread.is_some_and(|t| t.status != ThreadStatus::Archived)
+        };
+        let mut layout = before.layout;
+        layout.iter_mut().for_each(|column| column.retain(is_there));
+        layout.retain(|column| !column.is_empty());
+        let selected = before.selected.filter(is_there);
+        self.selected = selected.or_else(|| Some(layout.first()?.first()?.clone()));
+        self.layout = layout;
+        for id in self.panes() {
+            self.ensure_thread(&id, cx);
+        }
     }
 
     /// Take `thread` out of the layout (dropping a column left empty).
@@ -4739,9 +4765,10 @@ pub struct ThreadState {
     pub cards: Vec<InfoCard>,
     /// What a running turn's line says, and when to look at it again.
     pub(crate) now_line: NowLine,
+    stands_still: bool,
     /// How far the clock of the computer the engine is on is ahead of ours.
     engine_ahead_ms: Option<i64>,
-    ticker: Option<gpui_kit::Task<()>>,
+    pub(crate) ticker: Option<gpui_kit::Task<()>>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
     /// Threads this one's agent started that are still running: their
@@ -4785,6 +4812,18 @@ impl ThreadState {
         }
     }
 
+    pub(crate) fn id(&self) -> &ThreadId {
+        &self.id
+    }
+
+    /// Nobody hears how it goes on there: nothing counts, until it is heard of again.
+    pub(crate) fn stands_still(&mut self, stands: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.stands_still, stands) != stands {
+            self.look_at_line(cx);
+            cx.notify();
+        }
+    }
+
     fn new(id: ThreadId, store: WeakEntity<AppStore>, cx: &mut Context<Self>) -> Self {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         // Near the top of what is here: the turns before come in.
@@ -4809,6 +4848,7 @@ impl ThreadState {
             views: HashMap::new(),
             expanded: HashMap::new(),
             now_line: NowLine::default(),
+            stands_still: false,
             engine_ahead_ms: None,
             ticker: None,
             cards: Vec::new(),
@@ -5460,6 +5500,10 @@ impl ThreadState {
     /// when something on it may change, a second later at most.
     fn look_at_line(&mut self, cx: &mut Context<Self>) {
         self.ticker = None;
+        if self.stands_still {
+            self.now_line = NowLine::default();
+            return;
+        }
         let now_ms = self.engine_ms(cx);
         let running = self.model.as_ref().and_then(|model| {
             let turn = model.running_turn()?;

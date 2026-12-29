@@ -22,6 +22,9 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+/// Between two tellings of what is on the other machines.
+const MACHINES_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The door, or why there is none, for the person.
 pub(crate) type Doorway = Result<Arc<Door>, Arc<str>>;
 
@@ -186,6 +189,8 @@ pub(crate) async fn forward_machines(door: Doorway, sub_id: u64, out: Outbox) {
         if !send(machines).await {
             return;
         }
+        // All of them come at once: what changes again meanwhile comes with the next.
+        tokio::time::sleep(MACHINES_PAUSE).await;
     }
 }
 

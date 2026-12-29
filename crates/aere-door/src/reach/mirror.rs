@@ -7,16 +7,18 @@ use aere_wire::{Activity, Chat, Entry, FileChange, Tool};
 use loft_protocol::{
     AttachmentRef, Delta, DeltaChannel, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId,
     ItemStatus, MachineChatState, MessageFrom, NoticeLevel, ProjectId, Snapshot, Thread, ThreadId,
-    ToolKind, Turn, TurnId, TurnStatus,
+    ThreadStatus,    ToolKind, Turn, TurnId, TurnStatus,
 };
 use serde_json::{Value, json};
 
-use crate::text::one_line;
+use crate::text::{one_line, visible};
 
 /// Items of one entry have their numbers in between.
 const ROOM: u64 = 1 << 20;
 /// More than any machine of ours sends.
 const MAX_ENTRIES: usize = 4 * aere_wire::MAX_ENTRIES;
+/// Of all entries together: a step is one of its own.
+const MAX_ITEMS: usize = 10_000;
 const MAX_WAITING: usize = 50;
 /// No path begins with it, so nothing joined to it is a file here.
 const NOWHERE: &str = "there:";
@@ -71,11 +73,19 @@ impl Mirror {
             },
             around,
         );
-        if let Some(chat) = chat {
-            match self.shown.take() {
-                Some(shown) => self.tell_change(shown, chat, now_ms, &mut told),
-                None => self.tell_all(chat, now_ms, &mut told),
+        match (chat, self.shown.take()) {
+            (Some(chat), Some(shown)) => self.tell_change(shown, chat, now_ms, &mut told),
+            (Some(chat), None) => self.tell_all(chat, now_ms, &mut told),
+            // Nothing works in it any more, and nothing of it stays.
+            (None, Some(shown)) => {
+                self.seq += 1;
+                let thread = Thread {
+                    status: ThreadStatus::Idle,
+                    ..shown.thread
+                };
+                told.push(self.whole(thread, None, Vec::new()));
             }
+            (None, None) => {}
         }
         if self.state.as_ref() != Some(&state) {
             told.push(Told::Snapshot(Snapshot::MachineChat {
@@ -89,7 +99,7 @@ impl Mirror {
 
     fn tell_all(&mut self, chat: &Chat, now_ms: i64, told: &mut Vec<Told>) {
         let mut chat = chat.clone();
-        let older = chat.entries.len().saturating_sub(MAX_ENTRIES);
+        let older = chat.entries.len() - told_at_once(&chat);
         chat.entries.drain(..older);
         // (The number before the first one's is nobody's.)
         let is_cut = chat.is_cut || older > 0;
@@ -103,17 +113,22 @@ impl Mirror {
             places,
         };
         let items = (0..shown.chat.entries.len()).flat_map(|at| self.items(&shown, at));
-        told.push(Told::Snapshot(Snapshot::Thread {
+        let items = note.into_iter().chain(items).collect();
+        told.push(self.whole(shown.thread.clone(), shown.turn.clone(), items));
+        self.shown = Some(shown);
+    }
+
+    fn whole(&self, thread: Thread, turn: Option<Turn>, items: Vec<Item>) -> Told {
+        Told::Snapshot(Snapshot::Thread {
             seq: self.seq,
-            thread: shown.thread.clone(),
-            turns: shown.turn.iter().cloned().collect(),
-            items: note.into_iter().chain(items).collect(),
+            thread,
+            turns: turn.into_iter().collect(),
+            items,
             requests: Vec::new(),
             queue: Vec::new(),
             older: false,
             outline: Vec::new(),
-        }));
-        self.shown = Some(shown);
+        })
     }
 
     /// Over a chat that is told from its middle on.
@@ -158,7 +173,7 @@ impl Mirror {
                 .iter()
                 .zip(&chat.entries)
                 .any(|(a, b)| a.id != b.id || a.kind != b.kind)
-            || chat.entries.len() > MAX_ENTRIES;
+            || told_at_once(chat) < chat.entries.len();
         if is_told_whole {
             return self.tell_all(chat, now_ms, told);
         }
@@ -324,6 +339,26 @@ impl Mirror {
     }
 }
 
+/// So many of its newest entries.
+fn told_at_once(chat: &Chat) -> usize {
+    let mut items = 0;
+    let fits = |entry: &&Entry| {
+        items += 1 + entry.activity.as_ref().map_or(0, |it| it.tools.len());
+        items <= MAX_ITEMS
+    };
+    let newest = chat.entries.iter().rev().take(MAX_ENTRIES);
+    newest.take_while(fits).count()
+}
+
+/// No deeper than a card of Aere's: around it comes more, and what is too deep nobody can read.
+fn is_flat(value: &Value, room: usize) -> bool {
+    match value {
+        Value::Array(all) => room > 0 && all.iter().all(|one| is_flat(one, room - 1)),
+        Value::Object(all) => room > 0 && all.values().all(|one| is_flat(one, room - 1)),
+        _ => true,
+    }
+}
+
 /// The entries from here on are what the turn that runs is about.
 fn first_of_turn(chat: &Chat) -> usize {
     let is_asked = |entry: &Entry| entry.kind == "user";
@@ -332,12 +367,12 @@ fn first_of_turn(chat: &Chat) -> usize {
 
 fn body(entry: &Entry) -> ItemBody {
     let text = entry.text.clone();
-    let notice = |text| ItemBody::Notice {
+    let notice = |text: String| ItemBody::Notice {
         level: match entry.is_problem {
             Some(true) => NoticeLevel::Warning,
             _ => NoticeLevel::Info,
         },
-        text,
+        text: visible(&text),
     };
     match entry.kind.as_str() {
         "agent" => ItemBody::AssistantMessage { text },
@@ -357,7 +392,7 @@ fn body(entry: &Entry) -> ItemBody {
         "card" => {
             let card = entry.card.as_deref().map(serde_json::from_str::<Value>);
             match card {
-                Some(Ok(card)) if card.is_object() => ItemBody::Card { card, words: text },
+                Some(Ok(card)) if card.is_object() && is_flat(&card, 24) => ItemBody::Card { card, words: text },
                 _ => notice(text),
             }
         }

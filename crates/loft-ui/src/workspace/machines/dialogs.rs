@@ -134,7 +134,7 @@ pub(super) fn machine_menu(
                     .on_click(to(Help::TryAgain)),
             )
             .separator();
-        let menu = new_menu(&store, &id, view.clone())(menu, window, cx).separator();
+        let menu = new_menu(&store, &id, view.clone())(menu, window, cx);
         let rename = {
             let (store, machine) = (store.clone(), machine.clone());
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -151,6 +151,7 @@ pub(super) fn machine_menu(
                 .on_click(move |_, _, cx| settings(&page, cx)),
         )
         .item(PopupMenuItem::new("Rename\u{2026}").on_click(rename))
+        .separator()
         .item(
             PopupMenuItem::new(format!("Remove {name}\u{2026}"))
                 .on_click(move |_, window, cx| remove_machine(store.clone(), &machine, window, cx)),
@@ -199,12 +200,12 @@ pub(super) fn project_menu(
         };
         let (store, name) = (store.clone(), machine.name.clone());
         let (is_on, key, project) = (machine.is_on(), key.clone(), project.clone());
-        menu.separator()
-            .item(
-                PopupMenuItem::new("Rename\u{2026}")
-                    .disabled(!is_on)
-                    .on_click(rename),
-            )
+        menu.item(
+            PopupMenuItem::new("Rename\u{2026}")
+                .disabled(!is_on)
+                .on_click(rename),
+        )
+        .separator()
             .item(
                 PopupMenuItem::new("Remove Project\u{2026}")
                     .disabled(!is_on)
@@ -269,11 +270,12 @@ pub(super) fn ask_name(
 }
 
 fn rename_machine(store: Entity<AppStore>, machine: Machine, window: &mut Window, cx: &mut App) {
-    let title = format!("Rename \u{201C}{}\u{201D}", machine.name);
-    let note = format!(
-        "Only here. The other {} keeps its own name.",
-        said::noun(&machine.kind)
-    );
+    let title = format!("Rename {}", machine.name);
+    let there = match said::is_mac(&machine.kind) {
+        true => "The other Mac",
+        false => "That machine",
+    };
+    let note = format!("Only here. {there} keeps its own name.");
     let id = machine.id;
     ask_name(
         title,
@@ -296,7 +298,7 @@ fn rename_project(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = format!("Rename \u{201C}{}\u{201D}", project.name);
+    let title = format!("Rename {}", project.name);
     let note = format!(
         "It is called that on {} and on every device that opens it.",
         machine.name
@@ -362,7 +364,7 @@ fn remove_words(machine: &Machine) -> String {
 }
 
 fn remove_machine(store: Entity<AppStore>, machine: &Machine, window: &mut Window, cx: &mut App) {
-    let title = format!("Remove \u{201C}{}\u{201D}?", machine.name);
+    let title = format!("Remove {}?", machine.name);
     let id = machine.id.clone();
     ask(title, remove_words(machine), window, cx, move |cx| {
         let remove = Request::DoorRemove { id: id.clone() };
@@ -378,7 +380,7 @@ fn remove_project(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = format!("Remove \u{201C}{}\u{201D}?", project.name);
+    let title = format!("Remove {}?", project.name);
     let folder = match project.folder_line.starts_with("No folder") {
         true => "",
         false => " The folder, its branches and copies with unsaved work stay.",

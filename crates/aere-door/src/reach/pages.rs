@@ -33,6 +33,8 @@ struct Reader {
     machine: String,
     chat: Id,
     mirror: Mirror,
+    /// Its link counts it. (Not one too many.)
+    is_watched: bool,
     /// There is something new.
     wake: Arc<Notify>,
 }
@@ -90,9 +92,8 @@ impl Others {
         wake: Arc<Notify>,
         now: Instant,
     ) {
-        self.one(&machine, |link| {
-            link.watch(chat, now);
-        });
+        let mut is_watched = false;
+        self.one(&machine, |link| is_watched = link.watch(chat, now));
         // It may be here already: another window shows it.
         wake.notify_one();
         let mirror = Mirror::new(&machine, self.name_of(&machine).unwrap_or(name), chat);
@@ -101,6 +102,7 @@ impl Others {
             chat,
             mirror,
             wake,
+            is_watched,
         };
         self.pages.readers.insert(reader, new);
     }
@@ -119,7 +121,9 @@ impl Others {
 
     pub fn leave(&mut self, reader: u64) {
         if let Some(one) = self.pages.readers.remove(&reader) {
-            self.one(&one.machine, |link| link.unwatch(one.chat));
+            if one.is_watched {
+                self.one(&one.machine, |link| link.unwatch(one.chat));
+            }
         }
     }
 
@@ -190,8 +194,8 @@ impl Others {
 
     // What the person sees
 
-    /// Those that this machine opens. `own`: where it is itself.
-    pub fn machines(&self, devices: &[Allowed], own: &[IpAddr]) -> Vec<Machine> {
+    /// Those that this machine opens. `own`: where it is itself, and `here` what it is called.
+    pub fn machines(&self, devices: &[Allowed], own: &[IpAddr], here: &str) -> Vec<Machine> {
         let machine = |device: &Allowed| {
             let place = self.places.iter().find(|place| place.id == device.id)?;
             let one = self.known.get(&device.id);
@@ -207,6 +211,8 @@ impl Others {
                 Some(State::Waits { code }) => MachineState::Waits {
                     code: one_line(code, 20),
                 },
+                // Until it says what is on it, nobody knows more of it than before.
+                Some(State::On) if said.is_none() => MachineState::Connecting { again: false },
                 Some(State::On) => MachineState::On,
                 Some(State::Trouble(why)) => MachineState::Trouble {
                     why: trouble(why, place.route.as_ref(), own),
@@ -233,7 +239,22 @@ impl Others {
                 chats: known.chats.clone(),
             })
         };
-        devices.iter().filter_map(machine).collect()
+        let mut all: Vec<_> = devices.iter().filter_map(machine).collect();
+        // Each says itself what it is called. Two that say the same, or one that says it is this one, are told apart by their keys.
+        let named: Vec<_> = (all.iter())
+            .map(|one| (one.id.clone(), one.name.to_lowercase()))
+            .collect();
+        for one in &mut all {
+            let name = one.name.to_lowercase();
+            let is_others = |(id, other): &(String, String)| *id != one.id && *other == name;
+            if self.name_of(&one.id).is_none()
+                && (name == here.to_lowercase() || named.iter().any(is_others))
+            {
+                let key = one.id.chars().filter(char::is_ascii_alphanumeric).take(4);
+                one.name = format!("{} \u{00B7} {}", one.name, key.collect::<String>());
+            }
+        }
+        all
     }
 
     /// What the person calls it here.

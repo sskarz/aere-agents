@@ -395,6 +395,11 @@ impl Waiting {
             let plan = visible(plan);
             tool.plan = Some(plan.clone());
             tool.detail = Some(serde_json::json!({ "plan": plan }).to_string());
+            // A device shows the plan. A yes to it mustn't be one to something else as well.
+            let is_all = self.command().is_none()
+                && tool.changes.as_ref().is_none_or(Vec::is_empty)
+                && detail.get("diff").is_none_or(is_empty);
+            tool.is_cut = (!is_all).then_some(true);
             return;
         }
         // Both, since nobody knows here which of them the agent goes by.

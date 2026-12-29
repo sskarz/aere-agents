@@ -143,10 +143,17 @@ fn chat(one: Thread) -> MachineChat {
             .branch
             .filter(|branch| branch.len() <= 255 && one_line(branch, 255) == *branch),
         pulls: (one.pulls.into_iter().flatten())
-            .filter(|pull| pull.len() <= 1_000 && pull.starts_with("https://"))
+            .filter(|pull| is_address(pull))
             .take(MAX_PULLS)
             .collect(),
     }
+}
+
+/// One that says where it leads: "https://github.com@evil.example" doesn't.
+fn is_address(text: &str) -> bool {
+    let host = text.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next());
+    let is_plain = |host: &str| !host.is_empty() && !host.contains(['@', '\\']);
+    text.len() <= 1_000 && host.is_some_and(is_plain) && one_line(text, 1_000) == *text
 }
 
 /// A path goes back to that machine as it is, so one with something hidden in it is left out rather than changed.

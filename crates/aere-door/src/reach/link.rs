@@ -273,8 +273,7 @@ impl Link {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        let press = self.presses.front().filter(|_| !self.is_on());
-        let press = press.map(|press| press.until);
+        let press = self.presses.front().map(|press| press.until);
         self.again
             .into_iter()
             .chain(self.patience)
@@ -293,9 +292,8 @@ impl Link {
         if self.again.take_if(|at| *at <= now).is_some() {
             self.dial(now);
         }
-        if !self.is_on() {
-            self.let_presses_go(now);
-        }
+        // Also while it is there: one that never says what came of a press mustn't come back to it when the person has gone on.
+        self.let_presses_go(now);
     }
 
     pub fn is_on(&self) -> bool {
@@ -506,6 +504,10 @@ impl Link {
 
     /// Something of theirs has to come soon.
     fn ask(&mut self, request: &Request, now: Instant) {
+        // (Nothing can come of it, and what is going on meanwhile, such as its person's answer, takes its own time.)
+        if !self.is_on() {
+            return;
+        }
         self.say(request);
         self.patience.get_or_insert(now + ANSWER_TIME);
     }
@@ -560,11 +562,13 @@ impl Link {
                 if let Some(watched) = self.watched.get_mut(&chat.id) {
                     let id = chat.id;
                     watched.is_gone = false;
-                    watched.chat = Some(*chat);
+                    // (A machine keeps to the limits before it sends. One that doesn't is held to them here.)
+                    watched.chat = Some(chat.fitted());
                     self.out.push(Act::Chat(id));
                 }
             }
             Some(Event::Changed { change }) => {
+                let change = change.fitted();
                 let id = change.chat;
                 let Some(watched) = self.watched.get_mut(&id) else {
                     return;

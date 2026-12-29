@@ -303,11 +303,12 @@ impl Looks for FolderSheet {
     }
 }
 
-/// "Folders on Mac mini". `at`: where to begin, if not in its home folder.
+/// "Folders on Mac mini". `at`: where to begin, if not in its home folder, which is `home` once it is known.
 pub(super) fn choose_folder(
     store: &Entity<AppStore>,
     machine: &str,
     at: Option<String>,
+    home: Option<String>,
     window: &mut Window,
     cx: &mut App,
     then: impl Fn(MachineFolder, &mut Window, &mut App) + 'static,
@@ -317,7 +318,10 @@ pub(super) fn choose_folder(
         let sub = cx.observe(&store, |this: &mut FolderSheet, _, cx| this.look_again(cx));
         let mut sheet = FolderSheet {
             store,
-            looker: Looker::new(machine),
+            looker: Looker {
+                home,
+                ..Looker::new(machine)
+            },
             picked: None,
             wanted: None,
             said: None,
@@ -328,11 +332,20 @@ pub(super) fn choose_folder(
         sheet
     });
     window.open_dialog(cx, move |dialog, _, _| {
+        let entered = sheet.clone();
         dialog
             .centered()
             .w(px(520.))
             .close_button(false)
             .child(sheet.clone())
+            // (Return is Use. That closes it by itself, and only when there is something to use.)
+            .on_ok(move |_, window, cx| {
+                let entered = entered.clone();
+                window.defer(cx, move |window, cx| {
+                    entered.update(cx, |sheet, cx| sheet.use_it(window, cx));
+                });
+                false
+            })
     });
 }
 
@@ -739,17 +752,26 @@ pub(crate) fn open(
         sheet
     });
     window.open_dialog(cx, move |dialog, _, _| {
+        let entered = sheet.clone();
         dialog
             .centered()
             .w(px(480.))
             .title("New project")
             .child(sheet.clone())
+            // (Return creates it, wherever it is pressed. It closes once it is made.)
+            .on_ok(move |_, window, cx| {
+                let entered = entered.clone();
+                window.defer(cx, move |window, cx| {
+                    entered.update(cx, |sheet, cx| sheet.make(window, cx));
+                });
+                false
+            })
     });
 }
 
 impl NewProject {
     fn go_to(&mut self, machine: String, cx: &mut Context<Self>) {
-        if machine == self.looker.machine {
+        if machine == self.looker.machine || self.is_making {
             return;
         }
         // (A folder of one machine means nothing on another.)
@@ -769,6 +791,17 @@ impl NewProject {
         }
     }
 
+    fn may_make(&self, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        let Some(machine) = store.other_machines.get(&self.looker.machine) else {
+            return false;
+        };
+        !self.is_making
+            && said::as_a_place(machine, now_ms()).1.is_none()
+            && self.called(cx).chars().any(char::is_alphabetic)
+            && (!machine.needs_folder || self.folder.is_some())
+    }
+
     fn make(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.called(cx);
         let store = self.store.read(cx);
@@ -776,8 +809,7 @@ impl NewProject {
             self.problem = Some("That machine isn\u{2019}t in your list any more.".into());
             return cx.notify();
         };
-        let (_, problem) = said::as_a_place(machine, now_ms());
-        if self.is_making || name.is_empty() || problem.is_some() {
+        if !self.may_make(cx) {
             return;
         }
         let agents = machine.agents.iter().flatten();
@@ -803,8 +835,11 @@ impl NewProject {
         self.problem = None;
         let (sheet, handle, view) = (cx.weak_entity(), window.window_handle(), self.view.clone());
         self.store.update(cx, |s, cx| {
+            let revision = s.selection_revision;
             s.act_there(&key.clone(), act, cx, move |s, result, cx| {
-                if result.is_ok() {
+                // Not once the person went on to something else: what they type there mustn't go to that machine.
+                if result.is_ok() && sheet.upgrade().is_some() && s.selection_revision == revision
+                {
                     let what = What::Project { id, thread: None };
                     s.open_when_there(Place { machine: key, what }, COMES_WITHIN, cx);
                 }
@@ -813,6 +848,7 @@ impl NewProject {
                         _ = sheet.update(cx, |sheet, cx| {
                             sheet.is_making = false;
                             match result {
+                                // (Nothing else can stand over it: while it is made it opens nothing.)
                                 Ok(_) => window.close_dialog(cx),
                                 Err(why) => sheet.problem = Some(why),
                             }
@@ -842,6 +878,9 @@ impl NewProject {
             let id = SharedString::from(format!("recent-{at}"));
             folder_row(id, folder, looker.note(folder, true), is_chosen, None, p)
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.is_making {
+                        return;
+                    }
                     // (A second press takes it back: a folder isn't needed.)
                     let is_it = this.folder.as_ref() == Some(&picked);
                     this.folder = (!is_it).then(|| picked.clone());
@@ -874,9 +913,12 @@ impl NewProject {
             .cursor_pointer()
             .small()
             .label(title)
+            .disabled(self.is_making)
             .on_click(cx.listener(|this, _, window, cx| {
                 let sheet = cx.weak_entity();
                 let machine = this.looker.machine.clone();
+                let home = this.looker.home.clone();
+                let at = this.folder.as_ref().and_then(|folder| parent(&folder.path));
                 let then = move |folder: MachineFolder, _: &mut Window, cx: &mut App| {
                     _ = sheet.update(cx, |sheet, cx| {
                         sheet.added = Some(folder.clone());
@@ -884,7 +926,7 @@ impl NewProject {
                         cx.notify();
                     });
                 };
-                choose_folder(&this.store, &machine, None, window, cx, then);
+                choose_folder(&this.store, &machine, at, home, window, cx, then);
             }));
         #[cfg(all(test, feature = "test-support"))]
         let other = other.debug_selector(|| "other folder".into());
@@ -936,10 +978,7 @@ impl Render for NewProject {
             true => format!("FOLDER ON {name}"),
             false => format!("FOLDER ON {name} (OPTIONAL)"),
         };
-        let may_make = may_be_there
-            && !self.is_making
-            && !self.called(cx).is_empty()
-            && (!needs_folder || self.folder.is_some());
+        let may_make = self.may_make(cx);
         let create = Button::new("create")
             .cursor_pointer()
             .primary()

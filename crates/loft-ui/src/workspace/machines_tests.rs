@@ -569,3 +569,155 @@ fn a_machine_that_is_taken_off_the_list_takes_its_page_with_it(cx: &mut TestAppC
     app.hears_machines(vec![]);
     assert_eq!(app.place(), None);
 }
+
+#[gpui::test]
+fn what_was_here_before_comes_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
+    app.has_project(3, vec![super::project::member("one", "one", json!({})), super::project::member("two", "two", json!({}))]);
+    app.store.update(app.cx, |store, cx| {
+        store.select_thread(id("one"), cx);
+        store.layout = vec![vec![id("one")], vec![id("two")]];
+    });
+    app.draws();
+    app.clicks("chat c on Mac mini");
+    assert_eq!(app.selected(), None);
+    app.keys("secondary-w");
+    let panes = |app: &Shown| app.store.read_with(app.cx, |store, _| store.panes());
+    assert_eq!(panes(&app), [id("one"), id("two")]);
+    assert_eq!(app.selected(), Some(id("one")));
+    // Also when that machine is taken off the list, but nothing that went meanwhile.
+    app.clicks("chat c on Mac mini");
+    app.hears_of("one", |thread| thread.status = loft_protocol::ThreadStatus::Archived);
+    app.hears_machines(vec![]);
+    assert_eq!(panes(&app), [id("two")]);
+    assert_eq!(app.selected(), Some(id("two")));
+}
+
+#[gpui::test]
+fn nothing_goes_on_where_nobody_hears_of_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut one = json!({"chats": [row("c", json!({}))]});
+    app.has_machines(vec![machine(one.clone())]);
+    app.clicks("chat c on Mac mini");
+    let mut works = said("c", "chats");
+    if let Snapshot::Thread { turns, .. } = &mut works {
+        let turn = json!({"id": "t", "thread_id": there("c"), "ordinal": 0, "status": "running", "started_at_ms": 1_000});
+        turns.push(serde_json::from_value(turn).unwrap());
+    }
+    app.hears_chat("c", works);
+    let counts = |app: &Shown| (app.store).read_with(app.cx, |store, cx| store.counts_there(&there("c"), cx));
+    assert!(counts(&app));
+    one["state"] = json!({"kind": "trouble", "why": "asleep"});
+    app.hears_machines(vec![machine(one.clone())]);
+    assert!(!counts(&app), "it sleeps");
+    one["state"] = json!({"kind": "on"});
+    app.hears_machines(vec![machine(one)]);
+    assert!(counts(&app), "it is back");
+    app.keys("secondary-w");
+    assert!(!counts(&app), "it isn't on the screen");
+}
+
+fn new_project(app: &mut Shown) {
+    let (view, store) = (app.view.downgrade(), app.store.clone());
+    app.cx.update(|window, cx| {
+        crate::workspace::machines::new_project_there(&store, MINI.into(), view, window, cx)
+    });
+    app.settles();
+    app.acts();
+}
+
+#[gpui::test]
+fn return_makes_a_project_only_when_it_can_be_made(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let answers = app.has_machines(vec![machine(json!({"needs_folder": true}))]);
+    let folder = json!({"path": "/home/a/code", "name": "code", "is_git": false});
+    let folder: MachineFolder = serde_json::from_value(folder).unwrap();
+    *answers.borrow_mut() = Box::new(move |act| match act {
+        MachineAct::Folders { .. } => Ok(Response::MachineFolders {
+            folders: MachineFolders {
+                path: Some("/home/a".into()),
+                parent: None,
+                recent: vec![folder.clone()],
+                folders: vec![],
+                is_cut: false,
+                problem: None,
+            },
+        }),
+        _ => Err(ErrorBody::new(loft_protocol::ErrorCode::Conflict, "Not there.")),
+    });
+    new_project(&mut app);
+    app.keys("enter");
+    app.writes_in("Shed");
+    app.keys("enter");
+    assert_eq!(app.acts(), [], "it needs a folder");
+    assert!(app.sees("create there"), "and stays open");
+    app.clicks("folder code");
+    app.keys("enter");
+    assert_eq!(app.acts().len(), 1);
+    app.settles();
+    assert!(app.sees("create there"), "it says why it wasn't made");
+}
+
+/// A machine may take its time. What the person does meanwhile isn't interrupted.
+#[gpui::test]
+fn a_project_that_comes_late_doesnt_open_by_itself(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_machines(vec![machine(json!({}))]);
+    new_project(&mut app);
+    app.writes_in("Shed");
+    built::is_on_its_way();
+    app.clicks("create there");
+    let acts = app.acts();
+    let [MachineAct::AddProject { id, .. }] = &acts[..] else {
+        panic!("{acts:?}")
+    };
+    app.keys("escape");
+    app.settles();
+    assert!(!app.sees("create there"));
+    built::arrives();
+    let mut made = notes();
+    made["id"] = json!(id);
+    app.hears_machines(vec![machine(json!({"projects": [made]}))]);
+    assert_eq!(app.place(), None);
+}
+
+#[gpui::test]
+fn return_uses_the_folder_that_was_picked(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let answers = app.has_machines(vec![machine(json!({}))]);
+    let folder = |name: &str| MachineFolder {
+        path: format!("/Users/a/{name}"),
+        name: name.into(),
+        is_git: false,
+    };
+    *answers.borrow_mut() = Box::new(move |act| match act {
+        MachineAct::Folders { path } => Ok(Response::MachineFolders {
+            folders: MachineFolders {
+                path: Some(path.clone().unwrap_or_else(|| "/Users/a".into())),
+                parent: None,
+                recent: vec![],
+                folders: vec![folder("code")],
+                is_cut: false,
+                problem: None,
+            },
+        }),
+        _ => Ok(Response::Ok),
+    });
+    new_project(&mut app);
+    app.clicks("other folder");
+    app.settles();
+    app.keys("enter");
+    app.settles();
+    assert!(app.sees("use folder"), "not the whole home folder");
+    app.clicks("folder code");
+    app.keys("enter");
+    app.settles();
+    assert!(!app.sees("use folder"));
+    app.clicks("create there");
+    let acts = app.acts();
+    assert!(
+        matches!(&acts[..], [MachineAct::AddProject { folder, .. }] if folder == "/Users/a/code"),
+        "{acts:?}"
+    );
+}

@@ -179,7 +179,10 @@ impl ThereView {
         };
         let ask = match now.is_on {
             true => self.ask_card(chat, p, window, cx),
-            false => None,
+            false => {
+                self.hide_card(chat, window, cx);
+                None
+            }
         };
         let has_ask = ask.is_some();
         let waiting = now.waiting.iter().map(|text| ("Waits", text));
@@ -471,7 +474,7 @@ impl ThereView {
         let is_too_soon = chat.is_new && !writing.sending.is_empty();
         let problem = match text.chars().count() {
             _ if is_too_soon => Some("The chat is just starting. Send this in a moment."),
-            MOST_CHARACTERS.. => Some("That message is too long to send to another machine."),
+            n if n > MOST_CHARACTERS => Some("That message is too long to send to another machine."),
             _ => None,
         };
         if let Some(problem) = problem {

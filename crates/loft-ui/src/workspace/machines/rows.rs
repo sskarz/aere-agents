@@ -157,6 +157,11 @@ impl WorkspaceView {
         moves.map_or((1., 1.), |m| (m.body_open, m.rest_open))
     }
 
+    /// This computer's rows are folded away, and nothing of them is seen.
+    pub(in super::super) fn is_shut(&self) -> bool {
+        self.moves(HERE).0 <= 0.
+    }
+
     /// Whether the left side is sorted by machine.
     pub(in super::super) fn has_machines(&self, cx: &App) -> bool {
         !self.store.read(cx).other_machines.all.is_empty()
@@ -596,7 +601,7 @@ impl WorkspaceView {
                     .gap(px(3.))
                     .items_center()
                     .map(|d| match has_status {
-                        true => d.flex_none().max_w(gpui_kit::relative(0.55)),
+                        true => d.flex_none().max_w(gpui_kit::relative(0.6)),
                         false => d.flex_1(),
                     })
                     .child(div().min_w_0().truncate().child(of.name.clone()))
@@ -609,8 +614,11 @@ impl WorkspaceView {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if is_empty && id != HERE {
-                    return this.look_after(&id, cx);
+                match is_empty {
+                    // (There is nothing to fold.)
+                    true if id == HERE => return,
+                    true => return this.look_after(&id, cx),
+                    false => {}
                 }
                 let id = id.clone();
                 this.store

@@ -168,7 +168,7 @@ impl WorkspaceView {
         if by_machine {
             let mut rows = side_rows::rows().pb(px(side_rows::GAP));
             let mut height = 0.;
-            for of in &lists.projects {
+            for of in lists.projects.iter().filter(|_| !self.is_shut()) {
                 rows = rows.children(self.project_rows(of, &with, cx));
                 height += self.projects_height(of, window);
             }

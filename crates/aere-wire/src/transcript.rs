@@ -216,6 +216,16 @@ impl Chat {
 }
 
 impl ChatChange {
+    /// What is new in it held to the limits, as [`Chat::fitted`] holds a whole chat.
+    pub fn fitted(&self) -> ChatChange {
+        ChatChange {
+            state: self.state.as_ref().map(ChatState::fitted),
+            entries: (self.entries.as_ref())
+                .map(|entries| entries.iter().map(Entry::fitted).collect()),
+            ..self.clone()
+        }
+    }
+
     /// About how much of a line it takes.
     pub(crate) fn rough_bytes(&self) -> usize {
         let mut bytes = 120 + self.grew.as_ref().map_or(0, String::len);

@@ -396,15 +396,19 @@ fn what_cant_be_drawn_is_shown_in_words() {
 }
 
 #[test]
-fn one_that_is_gone_keeps_what_was_seen() {
-    let now = chat(vec![Entry::new(1, "agent", "Hello")]);
+fn one_that_is_gone_leaves_nothing_that_works() {
+    let mut now = chat(vec![Entry::new(1, "agent", "Hello")]);
+    now.state.turn = Some(1);
+    now.state.turn_seconds = Some(3.0);
     let mut mirror = Mirror::new("a key", "Mac mini", now.id);
     let mut app = App::default();
     app.hear(mirror.tell(Some(&now), 5_000));
+    assert!(app.running().is_some());
     app.hear(mirror.tell(None, 5_000));
+    assert!(app.running().is_none());
     let state = app.state.as_ref().expect("a state");
     assert_eq!((state.is_gone, &*state.title), (true, "New grid"));
-    assert_eq!(app.items.len(), 1);
+    assert_eq!(app.items.len(), 0);
     assert_eq!(mirror.tell(None, 5_000), []);
     // Never there at all.
     let told = Mirror::new("a key", "Mac mini", now.id).tell(None, 5_000);
@@ -412,6 +416,27 @@ fn one_that_is_gone_keeps_what_was_seen() {
         &told[..],
         [Told::Snapshot(Snapshot::MachineChat { state, .. })] if state.is_gone
     ));
+}
+
+#[test]
+fn a_card_as_deep_as_a_well_is_words() {
+    let deep = |levels: usize| {
+        let mut card = Entry::new(1, "card", "t3 asks something");
+        let inner = "[".repeat(levels) + &"]".repeat(levels);
+        card.card = Some(format!(r#"{{"id":"x","kind":{inner}}}"#));
+        bodies(&chat(vec![card])).remove(0)
+    };
+    assert!(matches!(deep(20), ItemBody::Card { .. }));
+    assert!(matches!(deep(100), ItemBody::Notice { .. }));
+}
+
+/// Thousands of entries with hundreds of steps each: the newest are told, and never too many.
+#[test]
+fn no_chat_is_too_long_to_be_told() {
+    let tools = || vec![tool("read", "completed"); aere_wire::MAX_TOOLS];
+    let entries: Vec<_> = (0..300).map(|n| steps(n, tools(), false)).collect();
+    let app = told(&chat(entries));
+    assert!((5_000..=10_001).contains(&app.items.len()), "{}", app.items.len());
 }
 
 /// Numbers and counts that no machine of ours would send.

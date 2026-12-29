@@ -8,7 +8,7 @@ use super::*;
 use crate::ask::AskForm;
 use crate::pictures::SafeImage;
 use gpui_kit::Div;
-use gpui_kit::StyledImage as _;
+use gpui_kit::{Focusable as _, StyledImage as _};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -84,10 +84,12 @@ pub(in super::super) struct ThereView {
     pub(super) new: HashMap<String, New>,
     /// By machine: the folders last used there.
     pub(super) folders: HashMap<String, MachineFolders>,
-    pub(super) forms: HashMap<RequestId, (i64, Entity<AskForm>)>,
+    pub(super) forms: HashMap<RequestId, Entity<AskForm>>,
     /// Answered, and that machine hasn't said what came of it.
     pub(super) answered: HashSet<RequestId>,
     watched: HashMap<ThreadId, Subscription>,
+    /// The box of what is shown now takes the keys.
+    wants_keys: bool,
     /// The person did something here, and the machine has been there since: a turn that ends now is seen.
     is_attended: bool,
     _subs: Vec<Subscription>,
@@ -117,8 +119,12 @@ fn picture_of(letters: &str) -> Option<SafeImage> {
         static READ: std::cell::RefCell<HashMap<u64, Option<SafeImage>>> = Default::default();
     }
     const MOST: usize = 600;
-    let mut hasher = std::hash::DefaultHasher::new();
-    letters.hash(&mut hasher);
+    // Looked for with each frame, so not all of up to 64 KB is read: what is in a picture is summed up near its end.
+    let (bytes, mut hasher) = (letters.as_bytes(), std::hash::DefaultHasher::new());
+    bytes.len().hash(&mut hasher);
+    bytes[bytes.len().saturating_sub(256)..].hash(&mut hasher);
+    let step = (bytes.len() / 256).max(1);
+    bytes.iter().step_by(step).for_each(|b| b.hash(&mut hasher));
     READ.with_borrow_mut(|read| {
         if read.len() >= MOST {
             read.clear();
@@ -177,6 +183,7 @@ impl ThereView {
             forms: HashMap::new(),
             answered: HashSet::new(),
             watched: HashMap::new(),
+            wants_keys: false,
             is_attended: false,
             _subs: subs,
         }
@@ -222,6 +229,7 @@ impl ThereView {
         let place = self.store.read(cx).place_shown().cloned();
         let (own, thread) = self.chats(cx);
         let is_other = place != self.place;
+        let (mut is_new_page, mut had_keys) = (false, false);
         if is_other {
             let project = |place: &Option<Place>| match place {
                 Some(Place {
@@ -232,6 +240,11 @@ impl ThereView {
             };
             let is_same_project =
                 project(&place).is_some() && project(&place) == project(&self.place);
+            is_new_page = !is_same_project;
+            had_keys = self.boxes.values().any(|writing| {
+                let field = writing.field.read(cx);
+                field.focus_handle(cx).is_focused(window)
+            });
             // (From a thread one comes back to the threads.)
             self.shows_threads = thread.is_some() || is_same_project && self.shows_threads;
             if !is_same_project {
@@ -272,9 +285,13 @@ impl ThereView {
             keys.contains(key) || !is_empty || !writing.sending.is_empty()
         });
         self.new.retain(|key, _| keys.contains(key));
-        if is_other {
-            let chat = thread.as_ref().or(own.as_ref());
-            self.focus_box(chat, window, cx);
+        let chat = thread.as_ref().or(own.as_ref());
+        let is_seen = thread.is_some() || !self.is_narrow() || !self.shows_threads;
+        // (Back from a thread the keys go on only if they were there.)
+        if is_other && (thread.is_some() || is_new_page || had_keys)
+            || std::mem::take(&mut self.wants_keys)
+        {
+            self.focus_box(chat.filter(|_| is_seen), window, cx);
         }
         self.look_at(&ids, window, cx);
     }
@@ -409,6 +426,7 @@ impl ThereView {
         }
         if self.is_narrow() && self.shows_threads {
             self.shows_threads = false;
+            self.wants_keys = true;
             cx.notify();
             return true;
         }
@@ -711,6 +729,7 @@ impl ThereView {
                             .on_click(pick(Some(folder))),
                     );
                 }
+                let home = folders.and_then(|f| f.path.clone());
                 let (page, key, machine) = (page.clone(), key.clone(), machine.clone());
                 let beside = picked.as_ref().and_then(|f| make::parent(&f.path));
                 menu.separator().item(
@@ -723,6 +742,7 @@ impl ThereView {
                                 &store,
                                 &machine,
                                 beside.clone(),
+                                home.clone(),
                                 window,
                                 cx,
                                 move |folder, window, cx| {
@@ -906,6 +926,7 @@ impl ThereView {
                 false => "Pull request".into(),
             };
             let url = url.clone();
+            let leads = SharedString::from(url.clone());
             h_flex()
                 .id(SharedString::from(format!("pull-there-{id}-{at}")))
                 .flex_none()
@@ -920,6 +941,10 @@ impl ThereView {
                 .hover(|d| d.bg(p.hover))
                 .child(Icon::new(IconName::GitPullRequest).xsmall())
                 .child(title)
+                // (Where it leads, before it is pressed.)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(leads.clone()).build(window, cx)
+                })
                 .claims_press()
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

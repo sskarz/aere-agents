@@ -1253,7 +1253,10 @@ impl Running {
             // Asking the system for its networks takes no time.
             let networks = if_addrs::get_if_addrs().unwrap_or_default();
             let own = nearby::addresses(&networks);
-            self.others.machines(self.host.gate.devices(), &own)
+            {
+                let here = &self.settings.name;
+                self.others.machines(self.host.gate.devices(), &own, here)
+            }
         });
         self.machines.send_if_modified(|shown| {
             let is_new = *shown != machines;

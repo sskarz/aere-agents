@@ -69,7 +69,7 @@ struct Followed {
     /// `None`: nothing has come yet.
     state: Option<MachineChatState>,
     /// The question in it.
-    ask: Option<Rc<aere_wire::Ask>>,
+    ask: Option<Rc<ask::Asked>>,
     thread: Entity<ThreadState>,
 }
 
@@ -86,6 +86,8 @@ pub(crate) struct OtherMachines {
     /// Chats that begin with their first message, which isn't sent yet.
     unsent: HashSet<ThreadId>,
     open: Option<Place>,
+    /// What this window showed of this computer before.
+    before: Option<crate::store::Shown>,
     /// To be opened as soon as the machine lists it: it was just made there.
     wanted: Option<Place>,
 }
@@ -103,7 +105,7 @@ impl OtherMachines {
         self.chats.get(chat)?.state.as_ref()
     }
 
-    fn ask(&self, chat: &ThreadId) -> Option<&Rc<aere_wire::Ask>> {
+    fn ask(&self, chat: &ThreadId) -> Option<&Rc<ask::Asked>> {
         self.chats.get(chat)?.ask.as_ref()
     }
 
@@ -190,7 +192,7 @@ impl AppStore {
                 snapshot: Snapshot::MachineChat { state, .. },
                 ..
             } => {
-                chat.ask = ask::read(&state).map(Rc::new);
+                chat.ask = ask::read(chat.thread.read(cx).id(), &state).map(Rc::new);
                 chat.state = Some(state);
                 cx.notify();
             }
@@ -217,8 +219,9 @@ impl AppStore {
         if let Some(open) = &there.open
             && there.get(&open.machine).is_none()
         {
-            there.open = None;
+            self.leave_place(cx);
         }
+        let there = &mut self.other_machines;
         let OtherMachines { all, unsent, .. } = there;
         unsent.retain(|id| {
             let machine = id.is_there().map(|(machine, _)| machine);
@@ -311,8 +314,14 @@ impl AppStore {
                 client.unsubscribe(sub);
             }
         }
+        // Of what isn't on the screen, or can't be reached, nobody hears how it goes on: it stands still.
+        for (id, chat) in &there.chats {
+            let machine = id.is_there().and_then(|(machine, _)| there.get(machine));
+            let stands = !open.contains(id) || !machine.is_some_and(Machine::is_on);
+            (chat.thread).update(cx, |thread, cx| thread.stands_still(stands, cx));
+        }
         let Some(client) = client else { return };
-        for (id, chat) in &mut there.chats {
+        for (id, chat) in &mut self.other_machines.chats {
             match (open.contains(id), chat.sub) {
                 (true, None) => chat.sub = Some(client.subscribe(Topic::Thread(id.clone()))),
                 (false, Some(sub)) => {
@@ -336,7 +345,9 @@ impl AppStore {
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
-        self.leave_selected();
+        if self.other_machines.open.is_none() {
+            self.other_machines.before = Some(self.leave_selected());
+        }
         self.unfold_machine(&place.machine.clone(), cx);
         self.other_machines.open = Some(place);
         self.other_machines.wanted = None;
@@ -347,10 +358,13 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Something of this computer's is opened instead.
+    /// What was here before comes back, whether or not something else is opened in its place.
     pub(crate) fn leave_place(&mut self, cx: &mut Context<Self>) {
         self.other_machines.wanted = None;
         if self.other_machines.open.take().is_some() {
+            if let Some(before) = self.other_machines.before.take() {
+                self.come_back(before, cx);
+            }
             self.follow_what_is_open(cx);
             cx.notify();
         }
@@ -523,8 +537,9 @@ impl AppStore {
         let there = &self.other_machines;
         // The machine knows both by ids of its own, which are looked up in what came from it.
         if let Some(ask) = there.ask(thread)
-            && request_there(thread, &ask.id) == *request
+            && ask.name == *request
         {
+            let ask = &ask.ask;
             let options = ask.question.as_ref().map(|q| &*q.options);
             let (option, words) = in_its_words(press, options.unwrap_or_default());
             return Some(MachineAct::Answer {
@@ -649,6 +664,13 @@ impl AppStore {
         cx.try_global::<Folded>()
             .and_then(|f| f.0.get(&self.paths().home))
             .is_some_and(|f| f.contains(machine))
+    }
+
+    /// A row of this computer's is opened: it can be seen.
+    pub(crate) fn unfold_here(&self, cx: &mut App) {
+        if !self.other_machines.all.is_empty() {
+            self.unfold_machine(HERE, cx);
+        }
     }
 
     fn unfold_machine(&self, machine: &str, cx: &mut App) {
@@ -792,7 +814,14 @@ impl super::WorkspaceView {
     /// ⌘W: the innermost thing, then the page itself.
     pub(super) fn close_place(&mut self, cx: &mut Context<Self>) {
         if !self.back_in_place(cx) {
-            self.store.update(cx, |s, cx| s.leave_place(cx));
+            self.store.update(cx, |s, cx| {
+                s.leave_place(cx);
+                if s.selected.is_none()
+                    && let Some(chat) = s.last_chat(None)
+                {
+                    s.select_thread(chat, cx);
+                }
+            });
         }
     }
 }
@@ -837,6 +866,12 @@ mod stand_in {
 
         pub(crate) fn begins_there(&mut self, machine: &str, cx: &mut Context<Self>) {
             self.new_chat_there(machine, cx);
+        }
+
+        /// Whether something in it counts its seconds.
+        pub(crate) fn counts_there(&self, chat: &ThreadId, cx: &App) -> bool {
+            let chat = self.other_machines.thread(chat);
+            chat.is_some_and(|thread| thread.read(cx).ticker.is_some())
         }
 
         pub(crate) fn kept_there(&self) -> usize {

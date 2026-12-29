@@ -54,15 +54,18 @@ impl WorkspaceView {
             return self.close_place(cx);
         }
         let innermost = self.innermost(cx);
+        // (Also over something of another machine's, where no chat of this one is open.)
+        if innermost == Innermost::Page {
+            return self.store.update(cx, |s, cx| {
+                (s.automations_open, s.inbox_open, s.board_open) = (false, false, false);
+                cx.notify();
+            });
+        }
         let Some(shown) = self.store.read(cx).selected.clone() else {
             return;
         };
         match innermost {
-            Innermost::Nothing => {}
-            Innermost::Page => self.store.update(cx, |s, cx| {
-                (s.automations_open, s.inbox_open, s.board_open) = (false, false, false);
-                cx.notify();
-            }),
+            Innermost::Nothing | Innermost::Page => {}
             Innermost::Artifact => {
                 self.panel.update(cx, |panel, cx| panel.close_shown(cx));
             }
