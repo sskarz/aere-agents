@@ -264,7 +264,10 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **A new kind, "design":** a folder with `design.json` (one item a line) and one HTML file for each frame. Several frames on a canvas, moved, sized and written in by hand.
 - **The canvas's files are shared.** They are taken unchanged from aere-browser ("Aere Browser/Agents/Artifacts/Canvas"), as is `design-cases.json` with its cases: designs, merges, file names. The spec is `docs/features/designs.md` there; the page and the app speak as it says (`ready`, `changed`, `load`, `waits`, `free`).
 - **Joining changes:** a frame without a page stays unless this change took its page away; a frame that an agent removed stays when the person wrote in it; two new things with one id become two. An agent may write over a file that the person changed only after it has read that very file.
-- Comments keep their number and place. "Build This" hands the picked frames to a thread that codes. Documents and slides come later.
+- Comments keep their number and place. "Build This" hands the picked frames to a thread that codes.
+- **What agents are told** is `SKILL.md`, and `designs.md` beside it for one who makes a design (`ArtifactSkill.designs`). Take the short texts there: they say what there is, not how to work.
+- **Slides** are a design with `"slides": true` in `design.json`: pages of 1280×720 in the order of `frames`. `canvas-slides.js` loads between `canvas-hands.js` and `canvas-parts.js`, and the canvas also says `slide`. As PowerPoint: `slide-words.js` reads the words, `SlidesFile.swift` writes the file.
+- **Documents** are written in by the person on the page itself. The page is made from the Markdown, each block with its place in the file (`data-at`) and its text (`data-md`); `#aere-state` holds the Markdown and the file's name. `doc.js` does nothing until `load({canEdit: true})`, then says `ready`, `changed`, `picked`, `ask`, `free` and `escape`. `ArtifactDoc.merged` joins the person's changes with an agent's; its cases are in `tools/canvas/doc.test.mjs` (`--fuzz` for made-up ones).
 - The sandbox stays as strict as it is (`crates/loft-core/src/pages/artifact.rs`).
 - Starts when aere-browser's pull request 462 is merged: until then the canvas may still change.
 
