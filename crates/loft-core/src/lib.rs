@@ -956,6 +956,7 @@ impl Core {
             attachments: images,
             from: by.flatten(),
             most: None,
+            lifted: None,
             answers: None,
             is_typed: false,
         })
@@ -1928,7 +1929,8 @@ impl Core {
                 Event::QueueUpdated { thread_id, queue } if thread_id == id => Some(queue.clone()),
                 _ => None,
             });
-            let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
+            let (requests, before, thread) =
+                self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?, s.thread(id)?)))?;
             events.extend(thread::held::cut_off(
                 &turn.id,
                 requests,
@@ -1936,7 +1938,8 @@ impl Core {
             ));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
-            turn.error = Some(projects::RESTARTED.into());
+            let is_stopped = thread.is_some_and(|thread| projects::was_stopped(&thread, &turn));
+            turn.error = (!is_stopped).then(|| projects::RESTARTED.into());
             events.push(Event::TurnUpdated { turn });
         }
         for mut thread in threads {

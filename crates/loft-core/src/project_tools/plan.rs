@@ -155,6 +155,7 @@ impl Core {
             attachments: Vec::new(),
             from: Some(MessageFrom::Coordinator),
             most: Some(by),
+            lifted: None,
             answers: None,
             is_typed: false,
         };
