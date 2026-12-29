@@ -20,6 +20,8 @@ struct Engine {
     news: Vec<Event>,
     /// Closing would throw something away: it wants to be told twice.
     is_careful: bool,
+    /// The next chat isn't opened again.
+    is_away: bool,
     made: usize,
 }
 
@@ -34,6 +36,12 @@ impl Engine {
 
     fn answers(&mut self, request: &Request) -> Result<Response, ErrorBody> {
         match request {
+            Request::UnarchiveThread { .. } if std::mem::take(&mut self.is_away) => {
+                return Err(ErrorBody::new(
+                    loft_protocol::ErrorCode::Internal,
+                    "Not now.",
+                ));
+            }
             Request::CreateChat { .. } => {
                 self.made += 1;
                 let name = format!("new {}", self.made);
@@ -58,6 +66,11 @@ impl Engine {
                 for id in thread_ids {
                     self.change(id, |t| t.is_unread = false);
                 }
+            }
+            Request::DeleteThread { thread_id } => {
+                self.threads.retain(|t| &t.id != thread_id);
+                let thread_id = thread_id.clone();
+                self.news.push(Event::ThreadDeleted { thread_id });
             }
             _ => {}
         }
@@ -149,6 +162,12 @@ impl Shown<'_> {
         self.hears_all(engine);
     }
 
+    /// ⌘W, some time after the last one.
+    fn closes(&mut self, engine: &Rc<RefCell<Engine>>) {
+        self.waits(200);
+        self.presses_keys("secondary-w", engine);
+    }
+
     fn open(&self) -> String {
         let open = self.selected();
         open.map(|id| id.to_string()).unwrap_or_default()
@@ -220,14 +239,18 @@ fn a_new_chat_is_outside_projects(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn closing_a_chat_deletes_nothing_and_shows_the_one_used_last(cx: &mut TestAppContext) {
+fn closing_a_chat_deletes_nothing_and_shows_its_neighbour(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    let engine = app.stands(&["Garden"], &[("a", 1), ("b", 9), ("c", 5)]);
-    app.opens("c");
-    app.presses_keys("secondary-w", &engine);
-    assert_eq!(app.open(), "b");
-    assert!(!app.sees("chat c") && app.sees("chat a"));
-    app.presses_keys("secondary-w", &engine);
+    let chats = [("a", 1), ("b", 9), ("c", 5), ("not opened", 20)];
+    let engine = app.stands(&["Garden"], &chats);
+    for name in ["a", "b", "c", "b"] {
+        app.opens(name);
+    }
+    // The one opened after it; at the end the one before it.
+    app.closes(&engine);
+    assert_eq!(app.open(), "c");
+    assert!(!app.sees("chat b") && app.sees("chat a"));
+    app.closes(&engine);
     assert_eq!(app.open(), "a");
     let sent = built::sent();
     assert!(
@@ -239,25 +262,29 @@ fn closing_a_chat_deletes_nothing_and_shows_the_one_used_last(cx: &mut TestAppCo
 
     // The last one closed comes back first.
     app.presses_keys("secondary-shift-t", &engine);
-    assert_eq!(app.open(), "b");
+    assert_eq!(app.open(), "c");
+    // One that couldn't be opened is the next one again.
+    engine.borrow_mut().is_away = true;
     app.presses_keys("secondary-shift-t", &engine);
     assert_eq!(app.open(), "c");
+    app.presses_keys("secondary-shift-t", &engine);
+    assert_eq!(app.open(), "b");
     assert!(app.sees("chat b") && app.sees("chat c"));
     app.presses_keys("secondary-shift-t", &engine);
-    assert_eq!(app.open(), "c", "nothing is left to open");
+    assert_eq!(app.open(), "b", "nothing is left to open");
 }
 
 #[gpui::test]
 fn after_the_last_chat_comes_a_new_one(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    let engine = app.stands(&[], &[("only", 1)]);
+    let engine = app.stands(&[], &[("only", 1), ("saved", 5)]);
     app.opens("only");
-    app.presses_keys("secondary-w", &engine);
-    app.hears_all(&engine);
+    // Not one from the list, which nobody asked for.
+    app.closes(&engine);
     assert_eq!(app.open(), "new 1");
     // One that hasn't begun has nothing to close.
     built::sent();
-    app.presses_keys("secondary-w", &engine);
+    app.closes(&engine);
     assert_eq!((app.open().as_str(), engine.borrow().made), ("new 1", 1));
     let sent = built::sent();
     assert!(
@@ -269,12 +296,29 @@ fn after_the_last_chat_comes_a_new_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_held_key_closes_one_chat(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.stands(&[], &[("a", 1), ("b", 2), ("c", 3)]);
+    for name in ["a", "b", "c"] {
+        app.opens(name);
+    }
+    for _ in 0..10 {
+        app.presses_keys("secondary-w", &engine);
+        app.waits(30);
+    }
+    assert_eq!(app.open(), "b");
+    app.closes(&engine);
+    assert_eq!(app.open(), "a");
+}
+
+#[gpui::test]
 fn what_would_be_lost_is_asked_about_first(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.stands(&[], &[("a", 1), ("b", 9)]);
     engine.borrow_mut().is_careful = true;
-    app.opens("b");
-    app.presses_keys("secondary-w", &engine);
+    for name in ["a", "b"] {
+        app.opens(name);
+    }
     let forced = |sent: Vec<Request>| {
         let archived = sent.into_iter().filter_map(|r| match r {
             Request::ArchiveThread { force, .. } => Some(force),
@@ -282,12 +326,60 @@ fn what_would_be_lost_is_asked_about_first(cx: &mut TestAppContext) {
         });
         archived.collect::<Vec<_>>()
     };
+    let asks = |app: &mut Shown| {
+        use gpui_kit::component::WindowExt as _;
+        app.cx.update(|window, cx| window.has_active_dialog(cx))
+    };
+    // Esc in the question: nothing is closed.
+    app.closes(&engine);
+    assert!(asks(&mut app));
     assert_eq!(forced(built::sent()), [false]);
+    app.presses_keys("escape", &engine);
+    app.waits(500);
+    assert!(!asks(&mut app));
+    assert_eq!(forced(built::sent()), [false; 0]);
     assert_eq!(app.open(), "b", "it is still there");
-    app.store
-        .update(app.cx, |s, cx| s.close_chat(id("b"), true, cx));
-    app.hears_all(&engine);
+
+    app.closes(&engine);
+    assert!(asks(&mut app));
+    app.presses_keys("enter", &engine);
+    app.waits(500);
+    assert_eq!(forced(built::sent()), [false, true]);
     assert_eq!(app.open(), "a");
+}
+
+#[gpui::test]
+fn a_deleted_chat_makes_room_for_its_neighbour(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let coordinator = member(
+        COORDINATOR,
+        "Coordinator",
+        json!({"project_id": "Garden", "role": {"kind": "coordinator"}}),
+    );
+    let mut fix = helper(json!({}));
+    fix.project_id = coordinator.project_id.clone();
+    let [a, b] = ["a", "b"].map(|name| plain(name, json!({})));
+    let engine = app.stands_with(&["Garden"], vec![coordinator, fix, a, b]);
+    for name in ["a", "b"] {
+        app.opens(name);
+    }
+    // Here, then in another window: both ways the engine says that it is gone.
+    let gone = |app: &mut Shown, name: &str| {
+        let thread_id = id(name);
+        let request = Request::DeleteThread { thread_id };
+        engine.borrow_mut().answers(&request).unwrap();
+        app.hears_all(&engine);
+    };
+    gone(&mut app, "b");
+    assert_eq!(app.open(), "a");
+    app.opens(HELPER);
+    gone(&mut app, HELPER);
+    assert_eq!(app.open(), COORDINATOR);
+    app.opens("a");
+    (app.store).update(app.cx, |s, cx| s.delete_thread(id("a"), cx));
+    app.hears_all(&engine);
+    assert_eq!(app.open(), "new 1");
+    assert_eq!(engine.borrow().made, 1);
 }
 
 #[gpui::test]
@@ -302,18 +394,27 @@ fn the_innermost_closes_first(cx: &mut TestAppContext) {
     fix.project_id = coordinator.project_id.clone();
     let threads = vec![coordinator, fix, plain("chat", json!({}))];
     let engine = app.stands_with(&["Garden"], threads);
+    let board = |app: &mut Shown| {
+        app.store.update(app.cx, |s, cx| {
+            s.board_open = true;
+            cx.notify();
+        });
+        app.draws();
+    };
+    let has_board = |app: &Shown| app.store.read_with(app.cx, |s, _| s.board_open);
+    // With no chat there either.
+    board(&mut app);
+    app.closes(&engine);
+    assert!(!has_board(&app));
     app.opens(HELPER);
-    app.store.update(app.cx, |s, cx| {
-        s.board_open = true;
-        cx.notify();
-    });
-    app.presses_keys("secondary-w", &engine);
-    assert!(!app.store.read_with(app.cx, |s, _| s.board_open));
+    board(&mut app);
+    app.closes(&engine);
+    assert!(!has_board(&app));
     assert_eq!(app.open(), HELPER);
-    app.presses_keys("secondary-w", &engine);
+    app.closes(&engine);
     assert_eq!(app.open(), COORDINATOR, "the page of its project");
-    app.presses_keys("secondary-w", &engine);
-    assert_eq!(app.open(), "chat");
+    app.closes(&engine);
+    assert_eq!(app.open(), "new 1", "not a chat nobody asked for");
     let sent = built::sent();
     assert!(
         !sent
@@ -395,6 +496,22 @@ fn a_second_click_renames_in_the_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn as_many_rows_are_built_for_many_chats_as_for_some(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let rows = [300, 3_000].map(|count| {
+        let names: Vec<_> = (0..count).map(|n| format!("c{n}")).collect();
+        let chats: Vec<_> = (names.iter().zip(0i64..))
+            .map(|(name, at)| (name.as_str(), at))
+            .collect();
+        app.stands(&["Garden"], &chats);
+        built::take(&id("sidebar"), "row");
+        app.draws();
+        built::take(&id("sidebar"), "row")
+    });
+    assert_eq!(rows[0], rows[1]);
+}
+
+#[gpui::test]
 fn only_the_rows_in_sight_are_built(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let names: Vec<_> = (0..3_000).map(|n| format!("c{n}")).collect();
@@ -450,6 +567,81 @@ fn what_is_on_the_screen_is_seen(cx: &mut TestAppContext) {
     app.hears_all(&engine);
     assert_eq!(seen(built::sent()), ["b"]);
     assert_eq!(app.unread(), [""; 0]);
+
+    // Behind a page it isn't seen, until the page is gone.
+    app.store.update(app.cx, |s, cx| {
+        s.inbox_open = true;
+        cx.notify();
+    });
+    engine.borrow_mut().change(&id("b"), |t| t.is_unread = true);
+    app.hears_all(&engine);
+    assert_eq!(
+        (seen(built::sent()), app.unread()),
+        (vec![], vec!["b".to_owned()])
+    );
+    app.closes(&engine);
+    assert_eq!(seen(built::sent()), ["b"]);
+    assert_eq!(app.unread(), [""; 0]);
+}
+
+/// More than the engine takes at once.
+#[gpui::test]
+fn everything_can_be_read_at_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let threads = (0..1_201).map(|n| plain(&format!("c{n}"), json!({"is_unread": true})));
+    app.stands_with(&[], threads.collect());
+    app.store.update(app.cx, |s, cx| {
+        s.note_all_unread(cx);
+        s.mark_all_inbox_read(vec![], cx);
+    });
+    let asked: Vec<_> = (built::sent().into_iter())
+        .filter_map(|r| match r {
+            Request::MarkSeen { thread_ids } => Some(thread_ids.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [500, 500, 201]);
+}
+
+#[gpui::test]
+fn the_apps_keys_do_what_they_say(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let coordinator = member(
+        COORDINATOR,
+        "Coordinator",
+        json!({"project_id": "Garden", "role": {"kind": "coordinator"}}),
+    );
+    let mut fix = helper(json!({}));
+    fix.project_id = coordinator.project_id.clone();
+    let engine = app.stands_with(&["Garden"], vec![coordinator, fix, plain("a", json!({}))]);
+    app.opens("a");
+    app.presses_keys("secondary-s", &engine);
+    app.waits(1_000);
+    assert!(!app.sees("chat a"));
+    app.presses_keys("secondary-s", &engine);
+    app.waits(1_000);
+    assert!(app.sees("chat a"));
+
+    // A project's page: its threads beside it away and back, and looked for without ever going away.
+    app.opens(COORDINATOR);
+    app.waits(1_000);
+    assert!(app.sees("project thread Fix it"));
+    app.presses_keys("alt-secondary-p", &engine);
+    app.waits(1_000);
+    assert!(!app.sees("project thread Fix it"));
+    for _ in 0..2 {
+        app.presses_keys("alt-secondary-f", &engine);
+        app.waits(1_000);
+        assert!(app.sees("project thread Fix it"));
+    }
+
+    // Whoever waits, else a new chat.
+    engine
+        .borrow_mut()
+        .change(&id("a"), |t| t.status = ThreadStatus::WaitingApproval);
+    app.hears_all(&engine);
+    app.presses_keys("secondary-shift-a", &engine);
+    assert_eq!(app.open(), "a");
 }
 
 #[gpui::test]
@@ -477,7 +669,31 @@ fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
     let (face, goes_on, _) = app.cue_button();
     assert_eq!((face.eyes, goes_on), (Eyes::Open, false));
 
+    // What it left running is work, and its end is one.
+    let runs_on = |app: &mut Shown, on: Vec<String>| {
+        engine.borrow_mut().change(&id("b"), |t| t.waiting_on = on);
+        app.hears_all(&engine);
+    };
+    runs_on(&mut app, vec!["tests".into()]);
+    app.plays(1_000);
+    assert_eq!(app.cue_button().0.tilt, -2.);
+    runs_on(&mut app, vec![]);
+    assert_eq!(app.cue_button().0.eyes, Eyes::Happy);
+    app.plays(6_000);
+
+    // A chat that failed says so itself.
+    engine.borrow_mut().change(&id("b"), |t| {
+        (t.status, t.waits_for_person) = (ThreadStatus::Error, true)
+    });
+    app.hears_all(&engine);
+    assert!(app.cue_button().2.starts_with("Ask an agent"));
+    assert!(!app.sees("b waits"));
+    engine
+        .borrow_mut()
+        .change(&id("b"), |t| t.waits_for_person = false);
+
     becomes(&mut app, "b", ThreadStatus::WaitingApproval);
+    assert!(app.sees("b waits"));
     app.plays(4_000);
     let (face, goes_on, hint) = app.cue_button();
     assert_eq!((face.mark, goes_on), (Some(Mark::Bang), false));

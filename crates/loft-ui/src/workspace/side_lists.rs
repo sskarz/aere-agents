@@ -79,7 +79,7 @@ impl<'a> Look<'a, '_> {
         for thread in self.threads {
             let project = place.get(&thread.project_id).copied();
             if let Some(at) = project {
-                projects[at].needs += usize::from(needs_the_person(thread));
+                projects[at].needs += usize::from(needs_the_person(thread, false));
                 projects[at].is_open |= self.selected == Some(&thread.id);
             }
             let name = project.map_or("", |at| projects[at].project.name.as_str());
@@ -139,13 +139,13 @@ impl Lists<'_> {
     }
 }
 
-/// One thing in a project that waits for the person: a thread or its own chat that asks, or a thread that failed. (That the project's own chat
-/// failed is said on its page.)
-pub(super) fn needs_the_person(thread: &Thread) -> bool {
-    thread.needs_person()
-        || (thread.status == ThreadStatus::Error
-            && !thread.is_coordinator()
-            && !thread.is_resolved())
+/// Whether `thread` waits for the person, as the lists, Cue at their foot and his button count it: it asks something, or it is a project's
+/// thread that failed. (That a chat outside projects or a project's own chat failed is said where it is.)
+pub(super) fn needs_the_person(thread: &Thread, is_plain: bool) -> bool {
+    match thread.status {
+        ThreadStatus::Error => !is_plain && !thread.is_coordinator() && !thread.is_resolved(),
+        _ => thread.needs_person(),
+    }
 }
 
 fn parent(thread: &Thread) -> Option<&ThreadId> {
@@ -435,7 +435,12 @@ mod tests {
                 "p",
                 json!({"role": role(1), "status": "waiting_approval"}),
             ),
-            thread("failed", "p", json!({"role": role(2), "status": "error"})),
+            // (The engine says of every failed one that it waits.)
+            thread(
+                "failed",
+                "p",
+                json!({"role": role(2), "status": "error", "waits_for_person": true}),
+            ),
             thread("works", "p", json!({"role": role(3), "status": "running"})),
             thread(
                 "closed",
@@ -445,7 +450,7 @@ mod tests {
             thread(
                 "broken",
                 "q",
-                json!({"role": {"kind": "coordinator"}, "status": "error"}),
+                json!({"role": {"kind": "coordinator"}, "status": "error", "waits_for_person": true}),
             ),
         ];
         let mut all = All::new(&["p", "q"], threads);

@@ -32,4 +32,5 @@ mod view;
 
 pub use view::{
     AddSelectionToMessage, Copy, KEY_CONTEXT, Paste, SelectAll, TerminalEvent, TerminalView, init,
+    keeps,
 };

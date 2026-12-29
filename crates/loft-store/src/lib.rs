@@ -180,11 +180,15 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE IF NOT EXISTS marks (
         thread_id  TEXT PRIMARY KEY,
         used_at_ms INTEGER NOT NULL DEFAULT 0,
-        is_unread  INTEGER NOT NULL DEFAULT 0
+        is_unread  INTEGER NOT NULL DEFAULT 0,
+        -- A turn ended, but what it left running in the background hadn't.
+        has_ended  INTEGER NOT NULL DEFAULT 0
     );
     INSERT OR IGNORE INTO marks(thread_id, used_at_ms)
-        SELECT thread_id, MAX(COALESCE(json_extract(data, '$.ended_at_ms'),
-                                       json_extract(data, '$.started_at_ms'), 0))
+        SELECT thread_id, MAX(CASE 'integer'
+                WHEN json_type(data, '$.ended_at_ms') THEN json_extract(data, '$.ended_at_ms')
+                WHEN json_type(data, '$.started_at_ms') THEN json_extract(data, '$.started_at_ms')
+                ELSE 0 END)
         FROM turns WHERE json_valid(data) GROUP BY thread_id;
     UPDATE threads
         SET data = json_set(data, '$.used_at_ms',
@@ -1065,13 +1069,18 @@ fn note_use(conn: &Connection, event: &Event) -> Result<Option<ThreadId>> {
     };
     conn.prepare_cached(
         "INSERT INTO marks(thread_id, used_at_ms) VALUES (?1, ?2)
-         ON CONFLICT(thread_id) DO UPDATE SET used_at_ms = MAX(used_at_ms, excluded.used_at_ms)",
+         ON CONFLICT(thread_id) DO UPDATE SET used_at_ms =
+            CASE WHEN used_at_ms > ?3 THEN excluded.used_at_ms
+                 ELSE MAX(used_at_ms, excluded.used_at_ms) END",
     )?
-    .execute(params![thread.as_str(), at])?;
+    // (The clock was ahead for a while: that doesn't last.)
+    .execute(params![thread.as_str(), at, now_ms()])?;
     match event {
         Event::TurnStarted { .. } => {
-            conn.prepare_cached("UPDATE marks SET is_unread = 0 WHERE thread_id = ?1")?
-                .execute([thread.as_str()])?;
+            conn.prepare_cached(
+                "UPDATE marks SET is_unread = 0, has_ended = 0 WHERE thread_id = ?1",
+            )?
+            .execute([thread.as_str()])?;
             Ok(None)
         }
         Event::TurnUpdated { turn }
@@ -1174,13 +1183,16 @@ fn stored_thread(conn: &Connection, id: &ThreadId) -> Result<Option<Thread>> {
 }
 
 /// When the thread was last used, and whether its agent finished something
-/// that nobody has looked at: `has_finished` says that a turn ended now.
+/// that nobody has looked at: `has_finished` says that a turn ended now. What
+/// it left running in the background may end later, without a turn.
 fn marks(conn: &Connection, thread: &Thread, has_finished: bool) -> Result<(Option<i64>, bool)> {
     let kept = conn
-        .prepare_cached("SELECT used_at_ms, is_unread FROM marks WHERE thread_id = ?1")?
-        .query_row([thread.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .prepare_cached("SELECT used_at_ms, is_unread, has_ended FROM marks WHERE thread_id = ?1")?
+        .query_row([thread.id.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
-    let Some((used, was_unread)): Option<(i64, bool)> = kept else {
+    let Some((used, was_unread, had_ended)): Option<(i64, bool, bool)> = kept else {
         return Ok((None, false));
     };
     // A project's own chat says by its threads how it goes. What is done or
@@ -1195,10 +1207,13 @@ fn marks(conn: &Connection, thread: &Thread, has_finished: bool) -> Result<(Opti
         ThreadStatus::Error => true,
         _ => false,
     };
-    let is_unread = can_be && (was_unread || has_finished && is_at_end);
-    if is_unread != was_unread {
-        conn.prepare_cached("UPDATE marks SET is_unread = ?2 WHERE thread_id = ?1")?
-            .execute(params![thread.id.as_str(), is_unread])?;
+    let has_ended = can_be && (had_ended || has_finished);
+    let is_unread = can_be && (was_unread || has_ended && is_at_end);
+    let has_ended = has_ended && !is_at_end;
+    if (is_unread, has_ended) != (was_unread, had_ended) {
+        let sql = "UPDATE marks SET is_unread = ?2, has_ended = ?3 WHERE thread_id = ?1";
+        conn.prepare_cached(sql)?
+            .execute(params![thread.id.as_str(), is_unread, has_ended])?;
     }
     Ok((Some(used), is_unread))
 }
@@ -2082,6 +2097,97 @@ mod tests {
             let stored = store.thread(&t.id).unwrap().unwrap();
             assert_eq!(stored.is_unread, is_news, "{what}");
         }
+    }
+
+    /// What a turn left running may end long after it, with no turn of its
+    /// own: that is when there is something to see.
+    #[test]
+    fn what_ends_after_its_turn_is_news_then() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let mut t = thread(&p);
+        t.waiting_on = vec!["tests".into()];
+        let first = turn(&t, 1);
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated { thread: t.clone() },
+                Event::TurnStarted {
+                    turn: first.clone(),
+                },
+                ended(first, TurnStatus::Completed),
+            ])
+            .unwrap();
+        let becomes = |store: &mut Store, waiting_on: &[&str]| {
+            let mut thread = t.clone();
+            thread.waiting_on = waiting_on.iter().map(|on| (*on).to_owned()).collect();
+            store.commit(vec![Event::ThreadUpdated { thread }]).unwrap();
+            store.thread(&t.id).unwrap().unwrap().is_unread
+        };
+        assert!(!becomes(&mut store, &["tests"]));
+        assert!(becomes(&mut store, &[]));
+        store.mark_seen(std::slice::from_ref(&t.id)).unwrap();
+        // It was news once.
+        assert!(!becomes(&mut store, &[]));
+        // The next turn takes it all away.
+        let second = turn(&t, 2);
+        becomes(&mut store, &["more"]);
+        for event in [
+            Event::TurnStarted {
+                turn: second.clone(),
+            },
+            ended(second, TurnStatus::Completed),
+            Event::TurnStarted { turn: turn(&t, 3) },
+        ] {
+            store.commit(vec![event]).unwrap();
+        }
+        assert!(!becomes(&mut store, &[]));
+    }
+
+    /// From before there were marks: when each was used is read from its
+    /// turns, whatever stands there.
+    #[test]
+    fn an_older_database_says_when_its_threads_were_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        let p = project();
+        let [used, odd, never] = [(); 3].map(|()| thread(&p));
+        let mut events = vec![Event::ProjectAdded { project: p }];
+        for t in [&used, &odd, &never] {
+            events.push(Event::ThreadCreated { thread: t.clone() });
+        }
+        store.commit(events).unwrap();
+        for (t, ordinal) in [(&used, 1), (&used, 2), (&odd, 3)] {
+            let mut turn = turn(t, ordinal);
+            turn.id = format!("turn-{ordinal}").into();
+            store
+                .commit(vec![
+                    Event::TurnStarted { turn: turn.clone() },
+                    ended(turn, TurnStatus::Completed),
+                ])
+                .unwrap();
+        }
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE marks;
+                 UPDATE threads SET data = json_remove(data, '$.used_at_ms', '$.is_unread');
+                 UPDATE turns SET data = json_set(data, '$.ended_at_ms', 'zzz')
+                 WHERE json_extract(data, '$.ordinal') = 3;
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let says = |t: &Thread| {
+            let t = store.thread(&t.id).unwrap().unwrap();
+            (t.used_at_ms, t.is_unread)
+        };
+        // (What had ended before is no news.)
+        assert_eq!(says(&used), (Some(250), false));
+        assert_eq!(says(&odd), (Some(300), false));
+        assert_eq!(says(&never), (None, false));
     }
 
     #[test]

@@ -1119,6 +1119,34 @@ async fn an_unread_chat_is_unread_after_a_restart() {
     // Seen already: nothing more to say.
     core2.handle(seen).await.unwrap();
     assert!(bus.try_recv().is_err());
+    // There is an end to how many are looked for.
+    let thread_ids = (0..1_001).map(|_| ThreadId::new()).collect();
+    let refused = core2.handle(Request::MarkSeen { thread_ids }).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::BadRequest);
+}
+
+/// It stands in lists, menus and questions.
+#[tokio::test]
+async fn a_name_is_one_line_with_an_end() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let name = format!("  Two\nlines \u{202e} and {}", "more ".repeat(100));
+    let rename = Request::RenameThread {
+        thread_id: thread.id.clone(),
+        title: name.clone(),
+    };
+    f.core.handle(rename).await.unwrap();
+    let title = thread_snapshot(&f.core, &thread.id).0.title;
+    assert!(title.starts_with("Two lines and more more"), "{title}");
+    assert_eq!(title.chars().count(), 201);
+    let rename = Request::RenameProject {
+        project_id: thread.project_id.clone(),
+        name,
+    };
+    let Response::Project { project } = f.core.handle(rename).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(project.name, title);
 }
 
 #[tokio::test]

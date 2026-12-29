@@ -1255,8 +1255,8 @@ impl Render for AskForm {
                 let m = &e.keystroke.modifiers;
                 if this.focus.is_focused(window)
                     && !(m.platform || m.control || m.alt)
-                    && !this.ignores_key(cx)
-                    && this.on_key(&e.keystroke.key, window, cx)
+                    // (One that came too soon does nothing at all, further out neither.)
+                    && (this.ignores_key(cx) || this.on_key(&e.keystroke.key, window, cx))
                 {
                     cx.stop_propagation();
                 }

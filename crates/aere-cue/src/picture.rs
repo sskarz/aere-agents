@@ -308,7 +308,6 @@ fn on_card(card: Transform, to: Point, angle: f32, size: Point) -> Transform {
         .post_concat(card)
 }
 
-/// All of him, his foot at `foot`.
 /// Where his card's own points are in the view.
 fn card_at(foot: Point, scale: f32) -> Transform {
     Transform::from_translate(0., -HEIGHT)
@@ -326,6 +325,7 @@ fn shadow(out: &mut Shapes, body: &Body, seen: &Seen, foot: Point, scale: f32, i
     }
 }
 
+/// All of him, his foot at `foot`.
 fn body(
     out: &mut Shapes,
     body: &Body,
