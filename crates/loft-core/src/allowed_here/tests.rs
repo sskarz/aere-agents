@@ -121,7 +121,7 @@ fn a_yes_covers_files_of_the_project_alone() {
     let home = Some(top.join("home"));
     let of = |folder: &Path| roots(&[folder.to_str().unwrap()], home.clone());
     // Not the home folder, nor one that it is in.
-    assert_eq!(of(&work), [work.clone()]);
+    assert_eq!(of(&work), std::slice::from_ref(&work));
     for not in [top.join("home"), top.clone(), top.join("home/work/..")] {
         assert!(of(&not).is_empty(), "{}", not.display());
     }

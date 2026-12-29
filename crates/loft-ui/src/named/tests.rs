@@ -200,8 +200,8 @@ fn github_is_asked_when_it_may_say_something_new() {
     let mut pulls = Pulls::default();
     let begin = Instant::now();
     let numbers = |asked: Vec<NamedPull>| asked.iter().map(|pull| pull.number).collect::<Vec<_>>();
-    assert_eq!(numbers(pulls.to_ask(&all, begin)), [1, 2, 3]);
-    assert!(pulls.to_ask(&all, begin).is_empty());
+    assert_eq!(numbers(pulls.still_unknown(&all, begin)), [1, 2, 3]);
+    assert!(pulls.still_unknown(&all, begin).is_empty());
     let chat = ThreadId::from("chat".to_owned());
     assert!(pulls.wants_repo(&chat, begin));
     assert!(!pulls.wants_repo(&chat, begin));
@@ -221,6 +221,9 @@ fn github_is_asked_when_it_may_say_something_new() {
     assert!(!pulls.learn(&chat, repo, said));
     assert_eq!(pulls.revision, revision);
     assert!(!pulls.wants_repo(&chat, begin + ASK_AGAIN));
-    assert_eq!(numbers(pulls.to_ask(&all, begin + OPEN_FOR)), [1]);
-    assert_eq!(numbers(pulls.to_ask(&all, begin + ASK_AGAIN)), [1, 3]);
+    assert_eq!(numbers(pulls.still_unknown(&all, begin + OPEN_FOR)), [1]);
+    assert_eq!(
+        numbers(pulls.still_unknown(&all, begin + ASK_AGAIN)),
+        [1, 3]
+    );
 }

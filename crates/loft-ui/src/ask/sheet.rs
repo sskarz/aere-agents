@@ -95,7 +95,9 @@ pub(super) fn without_marks(text: &str) -> String {
     fn pairs(text: &str, mark: &str) -> String {
         let mut parts: Vec<&str> = text.split(mark).collect();
         // One that is alone stays.
-        let alone = (parts.len() % 2 == 0).then(|| parts.pop()).flatten();
+        let alone = (parts.len().is_multiple_of(2))
+            .then(|| parts.pop())
+            .flatten();
         let mut out = parts.concat();
         if let Some(last) = alone {
             out.push_str(mark);

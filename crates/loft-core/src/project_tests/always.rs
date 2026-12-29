@@ -269,7 +269,7 @@ async fn changes_are_allowed_for_the_projects_files() {
 #[tokio::test]
 async fn it_outlives_the_engine_and_not_the_project() {
     let mut machine = Machine::new(rest, rest);
-    let paths = loft_config::Paths::new(&machine.path("home"));
+    let paths = loft_config::Paths::new(machine.path("home"));
     std::fs::create_dir_all(paths.private_dir()).unwrap();
     machine.paths = Some(paths.clone());
     let lead = Lead::on(machine).await;

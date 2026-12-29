@@ -449,7 +449,7 @@ impl Pulls {
     }
 
     /// Which of `pulls` to ask about now; they count as asked.
-    fn to_ask(&mut self, pulls: &[Pull], now: Instant) -> Vec<NamedPull> {
+    fn still_unknown(&mut self, pulls: &[Pull], now: Instant) -> Vec<NamedPull> {
         // (The engine remembers as many.)
         if self.known.len() > 1_000 {
             self.known.clear();
@@ -601,7 +601,7 @@ fn ask(
     let now = Instant::now();
     let (pulls, wants_repo) = store.update(cx, |store, _| {
         let wants_repo = wants_repo && store.pulls.wants_repo(&chat, now);
-        (store.pulls.to_ask(pulls, now), wants_repo)
+        (store.pulls.still_unknown(pulls, now), wants_repo)
     });
     if pulls.is_empty() && !wants_repo {
         return;
