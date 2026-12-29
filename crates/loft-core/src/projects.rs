@@ -2369,9 +2369,12 @@ impl Core {
         let mut events = Vec::new();
         for turn in cut_off {
             let id = &turn.thread_id;
-            let (thread, items, queue) =
-                self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
+            let (thread, items, queue, requests) = self.with_store(|s| {
+                let (thread, items) = (s.thread(id)?, s.items(id)?);
+                Ok((thread, items, s.queue(id)?, s.requests(id)?))
+            })?;
             let Some(thread) = thread else { continue };
+            let is_untold = crate::thread::held::is_untold(&requests, &turn.id);
             let Some(role) = &thread.role else { continue };
             // What the person put into the turn themselves is theirs.
             let most = |from: &Option<MessageFrom>| turn.most.clone().filter(|_| from.is_some());
@@ -2400,7 +2403,9 @@ impl Core {
                                 text,
                                 attachments,
                                 from,
-                            } => Some(queued(text, attachments, from)),
+                            } if !(is_untold && from == Some(MessageFrom::Allowed)) => {
+                                Some(queued(text, attachments, from))
+                            }
                             _ => None,
                         })
                         .collect(),

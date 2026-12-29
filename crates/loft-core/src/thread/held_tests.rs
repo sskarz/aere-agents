@@ -635,6 +635,25 @@ async fn a_no_that_stops_the_agent_takes_a_yes_back() {
     room.heard_nothing().await;
 }
 
+/// The same when it is the card about the project's files.
+#[tokio::test]
+async fn a_no_to_the_projects_files_takes_a_yes_back() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push held:pull").await;
+    let flag = room.dir.path().join(ASKS);
+    std::fs::write(&flag, "").unwrap();
+    let room = room.again();
+    room.allow(0).await;
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
+    room.allow(1).await;
+    let asked = room.open().into_iter().find(|r| !r.is_held()).unwrap();
+    assert!(room.answer(&asked.id, DecisionKind::DenyAndStop).await);
+    room.done(2).await;
+    std::fs::remove_file(flag).unwrap();
+    room.heard_nothing().await;
+}
+
 /// Aere is quit while the agent still starts: the yes goes with its message
 /// when that goes again, and is asked for again when it doesn't.
 #[tokio::test]
@@ -653,7 +672,8 @@ async fn a_yes_on_its_way_outlives_a_quit() {
         room.core.shutdown().await;
         std::fs::remove_file(flag).unwrap();
         let room = room.again();
-        if room.line().is_empty() {
+        assert_eq!(room.line().is_empty(), is_chat);
+        if is_chat {
             assert_eq!(room.open().len(), 1);
             room.allow(0).await;
         } else {

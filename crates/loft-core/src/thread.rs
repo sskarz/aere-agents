@@ -3351,6 +3351,7 @@ impl ThreadActor {
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::DenyAndStop => {
+                self.take_back_yes()?;
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
@@ -3424,6 +3425,7 @@ impl ThreadActor {
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny | DecisionKind::DenyAndStop => {
+                self.take_back_yes()?;
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
@@ -5158,7 +5160,7 @@ impl ThreadActor {
             events.extend(self.drop_held(None).unwrap_or_default());
             // A yes that came while it was being stopped, too.
             events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
-            events.extend(self.drop_sent_yes());
+            events.extend(self.drop_sent_yes(ends.as_ref()));
         } else {
             events.extend(self.not_told(ends.as_ref()));
             if !self.yes_waits() {

@@ -99,7 +99,7 @@ impl ThreadActor {
     /// went to another agent.
     pub(super) fn take_back_yes(&mut self) -> CoreResult<()> {
         self.take_yes_out_of_line()?;
-        let events = self.drop_sent_yes();
+        let events = self.drop_sent_yes(self.turn_id().as_ref());
         if !events.is_empty() {
             self.core.commit(events)?;
         }
@@ -123,12 +123,11 @@ impl ThreadActor {
 
     /// Whether the agent heard those isn't known, so its message isn't sent
     /// a second time either.
-    pub(super) fn drop_sent_yes(&mut self) -> Vec<Event> {
-        let turn = self.turn_id();
+    pub(super) fn drop_sent_yes(&mut self, turn: Option<&TurnId>) -> Vec<Event> {
         let mut sent = std::mem::take(&mut self.yes_on_its_way);
         sent.append(&mut self.yes_not_told);
         for request in &mut sent {
-            mark(request, turn.as_ref());
+            mark(request, turn);
         }
         said(sent).collect()
     }
