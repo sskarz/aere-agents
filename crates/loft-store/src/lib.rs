@@ -286,14 +286,16 @@ impl Aside {
             Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
                 self.projects.contains(&project.id)
             }
-            Event::NotesChanged { project_id } | Event::ArtifactsChanged { project_id, .. } => {
-                self.projects.contains(project_id)
-            }
+            Event::NotesChanged { project_id }
+            | Event::AllowedChanged { project_id }
+            | Event::ProjectContextChanged { project_id }
+            | Event::ArtifactsChanged { project_id, .. } => self.projects.contains(project_id),
             Event::AutomationUpdated { automation } => {
                 self.projects.contains(&automation.spec.project_id)
             }
             Event::NoticeShown { project_id, .. } => self.projects.contains(project_id),
             Event::AutomationDeleted { .. }
+            | Event::ModelsChanged { .. }
             | Event::DeleteSettled { .. }
             | Event::NoticeGone { .. } => false,
             Event::TurnStarted { .. }

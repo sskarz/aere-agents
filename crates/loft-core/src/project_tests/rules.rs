@@ -1765,15 +1765,16 @@ async fn a_muted_project_calls_nobody() {
         panic!("{muted:?}")
     };
     assert!(project.is_muted);
-    let mut notices = lead.core().notices();
+    let mut notices = lead.core().subscribe();
     for command in ["do: run ls", "do: run pwd", "do: run date"] {
         let runs = lead.thread(command).await.id;
         lead.asked(&runs).await;
         assert!(lead.press(&runs, CardPress::Deny).await);
         let core = lead.core().clone();
         until("it went on", || is_free(&core, &runs)).await;
-        while let Ok(notice) = notices.try_recv() {
-            assert!(matches!(notice, Notice::Clear { .. }), "it called");
+        while let Ok(news) = notices.try_recv() {
+            let called = matches!(&news, crate::BusMsg::Event(event) if matches!(event.event, Event::NoticeShown { .. }));
+            assert!(!called, "it called");
         }
         if command != "do: run date" {
             if command == "do: run pwd" {
@@ -1784,7 +1785,7 @@ async fn a_muted_project_calls_nobody() {
                     .unwrap();
             }
             lead = lead.again().await;
-            notices = lead.core().notices();
+            notices = lead.core().subscribe();
         }
     }
     // (One that came late would come before this one's.)
@@ -1792,8 +1793,10 @@ async fn a_muted_project_calls_nobody() {
     lead.thread("do: run id").await;
     let called = tokio::time::timeout(HUNG, async {
         loop {
-            if let Notice::Show { body, .. } = notices.recv().await.unwrap() {
-                return body;
+            if let crate::BusMsg::Event(event) = notices.recv().await.unwrap()
+                && let Event::NoticeShown { body, .. } = &event.event
+            {
+                return body.clone();
             }
         }
     });
