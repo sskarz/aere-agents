@@ -1203,6 +1203,7 @@ done
     #[test]
     fn it_says_who_is_signed_in() {
         use loft_protocol::AccountState;
+        use serde_json::json;
         for (answer, label, state) in [
             (json!({"account": null}), None, AccountState::SignedOut),
             (

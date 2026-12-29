@@ -448,6 +448,42 @@ exec sleep 600
     assert_eq!(lab.over().await, failed("It was: login", true));
 }
 
+/// Its page shows a code to bring back only where the browser can't answer by itself.
+#[tokio::test]
+async fn antigravity_is_signed_in_to_from_here_and_from_elsewhere() {
+    let lab = lab();
+    let script = r#"#!/bin/sh
+case "$*" in
+    'login') echo 'Open https://google.example/here' ;;
+    'login --no-browser') echo 'Open https://google.example/away' ;;
+    *) echo "It was: $*" >&2; exit 1 ;;
+esac
+exec sleep 600
+"#;
+    loft_config::write_program(&lab.dir.path().join("bin/agy"), script).unwrap();
+    let antigravity = || HarnessId(HarnessId::ANTIGRAVITY.into());
+    for (from_elsewhere, page) in [
+        (false, "https://google.example/here"),
+        (true, "https://google.example/away"),
+    ] {
+        let sign_in = AgentAction::SignIn { from_elsewhere };
+        lab.ask_of(antigravity(), sign_in).await.unwrap();
+        let shown = lab
+            .until(|step| !matches!(step, Some(AgentStep::SigningIn { page: None, .. })))
+            .await;
+        let wanted = AgentStep::SigningIn {
+            page: Some(page.into()),
+            code: None,
+            takes_code: from_elsewhere,
+        };
+        assert_eq!(shown, Some(wanted));
+        lab.ask_of(antigravity(), AgentAction::Cancel)
+            .await
+            .unwrap();
+        lab.over().await;
+    }
+}
+
 /// What the engine itself was started with is nobody's business, and a
 /// project's own settings don't count when somebody signs in.
 #[tokio::test]
@@ -711,14 +747,13 @@ async fn one_that_is_at_work_is_not_taken_away() {
 }
 
 /// One that waits for the next message ends before its program is deleted, one
-/// that is in a turn doesn't.
+/// that is in a turn once that is over.
 #[tokio::test]
 async fn those_that_have_nothing_to_do_end() {
     let (f, thread, ends) = handed().await;
     let (fake, codex) = (HarnessId::FAKE, HarnessId::CODEX);
     let is_open = |ends: &loft_harness::SessionEnds| !ends.commands.is_closed();
-    f.core.rest_all(&HarnessId(fake.into())).await;
-    assert!(is_open(&ends));
+    f.core.rest_all(&HarnessId(codex.into())).await;
     ends.emit(loft_harness::HarnessEvent::TurnCompleted {
         status: loft_protocol::TurnStatus::Completed,
         usage: None,
@@ -973,9 +1008,12 @@ async fn opencode_is_signed_in_to_with_what_the_person_picks() {
         let way = way.to_owned();
         let pick = || AgentAction::Pick { way: way.clone() };
         // (Until the one before was heard.)
-        while lab.ask_of(agent(OPENCODE), pick()).await.is_err() {
-            tokio::task::yield_now().await;
-        }
+        let heard = async {
+            while lab.ask_of(agent(OPENCODE), pick()).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(EVER, heard).await.unwrap();
     }
     let shows =
         |step: Option<&AgentStep>| matches!(step, Some(AgentStep::SigningIn { page: Some(_), .. }));

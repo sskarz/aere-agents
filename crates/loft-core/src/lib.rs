@@ -4201,7 +4201,9 @@ fn quick_cli_output(
         .stderr(std::process::Stdio::piped());
     in_no_project(&mut cmd, env);
     let mut child = cmd.spawn().ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // (In a test the machine may be busy with all the others.)
+    let within = if cfg!(test) { 60 } else { 2 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(within);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().ok(),

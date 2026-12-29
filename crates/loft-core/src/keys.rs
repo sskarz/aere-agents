@@ -65,10 +65,22 @@ struct Kept {
 
 type All = BTreeMap<KeyService, Kept>;
 
+/// The file with them.
+#[derive(Default)]
+struct Read {
+    all: All,
+    /// What a newer Aere kept there and this one doesn't know: it stays.
+    unknown: serde_json::Map<String, serde_json::Value>,
+    /// It is there and couldn't be read: nothing is written over it.
+    is_closed: bool,
+}
+
 pub(crate) struct Keys {
     /// `None`: they are kept only as long as the engine runs (tests).
     file: Option<PathBuf>,
     kept: Mutex<All>,
+    unknown: serde_json::Map<String, serde_json::Value>,
+    is_closed: bool,
     web: Option<Arc<dyn Web>>,
     /// Which change is the last that the person began: one that was stopped
     /// while its service was asked keeps nothing.
@@ -222,10 +234,12 @@ fn usual_address(server: LocalServer) -> Option<Url> {
 
 impl Keys {
     pub fn new(file: Option<PathBuf>, web: Option<Arc<dyn Web>>) -> Self {
-        let kept = file.as_ref().map(read).unwrap_or_default();
+        let read = file.as_ref().map(read).unwrap_or_default();
         Self {
             file,
-            kept: Mutex::new(kept),
+            kept: Mutex::new(read.all),
+            unknown: read.unknown,
+            is_closed: read.is_closed,
             web,
             round: AtomicU64::default(),
             waiting: Mutex::default(),
@@ -260,7 +274,18 @@ impl Keys {
             if let Some(dir) = file.parent() {
                 loft_config::private_dir(dir)?;
             }
-            loft_config::replace_private(file, &serde_json::to_vec(&now)?)?;
+            if self.is_closed {
+                return Err(std::io::Error::other(
+                    "the file with the keys can't be read",
+                ));
+            }
+            let mut whole = self.unknown.clone();
+            for (service, one) in &now {
+                if let serde_json::Value::String(name) = serde_json::to_value(service)? {
+                    whole.insert(name, serde_json::to_value(one)?);
+                }
+            }
+            loft_config::replace_private(file, &serde_json::to_vec(&whole)?)?;
         }
         *kept = now;
         Ok(())
@@ -272,8 +297,10 @@ impl Keys {
     }
 
     fn begin(&self) -> u64 {
+        // (First: a page that is just being asked for sees by it that it isn't wanted any more.)
+        let round = self.round.fetch_add(1, Ordering::SeqCst) + 1;
         self.stop_waiting();
-        self.round.fetch_add(1, Ordering::SeqCst) + 1
+        round
     }
 
     fn stop_waiting(&self) {
@@ -494,22 +521,10 @@ impl Keys {
                 ));
             }
         }
-        // The address was changed, and its key left as it is.
-        let before = || {
-            let kept = lock(&self.kept);
-            let one = kept.get(&KeyService::Local)?;
-            (one.server == Some(server)).then(|| one.key.clone())?
-        };
         let key = match given {
             Some(key) => Some(key),
-            None => before(),
+            None => self.key_for(server, &at).map_err(|why| no(&why))?,
         };
-        if key.is_some() && !may_carry_key(&at) {
-            return Err(no(
-                "This server's saved key goes only over https or to this computer. Use an https \
-                 address.",
-            ));
-        }
         let found = self.check_server(&at, key.as_ref()).await;
         if let Some((why, may_anyway)) = found.why_not("The server")
             && !(may_anyway && anyway)
@@ -525,6 +540,46 @@ impl Keys {
         };
         self.keep(round, KeyService::Local, one)
             .map_err(|why| (why, false))
+    }
+
+    /// The key that is kept, when only the rest of the address was changed: it goes to no other host than the one it was given for.
+    fn key_for(&self, server: LocalServer, at: &Url) -> Result<Option<SecretString>, String> {
+        let kept = lock(&self.kept);
+        let one = kept.get(&KeyService::Local);
+        let Some(one) = one.filter(|one| one.server == Some(server)) else {
+            return Ok(None);
+        };
+        let was = one.address.as_deref().and_then(address);
+        match &one.key {
+            Some(_) if was.as_ref().map(Url::origin) != Some(at.origin()) => {
+                let was = was
+                    .as_ref()
+                    .and_then(Url::host_str)
+                    .unwrap_or("another address");
+                Err(format!(
+                    "The saved key is for {was}. Type the key for this address, or remove the server first."
+                ))
+            }
+            key => Ok(key.clone()),
+        }
+    }
+
+    /// Whether the server that was added still answers. One with a key is only asked when the person says so.
+    async fn looks_at_server(&self) {
+        let is_open = |one: &Kept| one.key.is_none();
+        if lock(&self.kept)
+            .get(&KeyService::Local)
+            .is_some_and(is_open)
+        {
+            self.check(KeyService::Local).await;
+        }
+    }
+
+    /// Whether agents get the variable `name` from here.
+    pub fn gives(&self, name: &str, has: &HashMap<String, String>) -> bool {
+        self.for_opencode(has)
+            .iter()
+            .any(|(given, _)| given == name)
     }
 
     /// Look again whether what is kept for `service` works.
@@ -616,27 +671,42 @@ fn masked(service: KeyService, key: Option<&SecretString>) -> String {
 }
 
 /// Nothing is said of what is in it, also when it makes no sense.
-fn read(file: &PathBuf) -> All {
+fn read(file: &PathBuf) -> Read {
     let text = match std::fs::read(file) {
         Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Read::default(),
         Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%err, "the person's keys can't be read");
-            }
-            return All::new();
+            tracing::warn!(%err, "the person's keys can't be read");
+            return Read {
+                is_closed: true,
+                ..Read::default()
+            };
         }
     };
-    serde_json::from_slice(&text).unwrap_or_else(|_| {
+    let mut read = Read::default();
+    let Ok(whole) = serde_json::from_slice::<serde_json::Map<_, _>>(&text) else {
         tracing::warn!("the file with the person's keys makes no sense");
-        All::new()
-    })
+        return read;
+    };
+    for (name, one) in whole {
+        let service = serde_json::from_value(serde_json::Value::String(name.clone()));
+        match (service, serde_json::from_value(one.clone())) {
+            (Ok(service), Ok(one)) => drop(read.all.insert(service, one)),
+            _ => {
+                tracing::warn!("a key in the file isn't one that this version knows");
+                read.unknown.insert(name, one);
+            }
+        }
+    }
+    read
 }
 
 impl Core {
     /// `Request::ServiceKeys`.
     pub(crate) async fn service_keys(&self) -> ServiceKeys {
+        let (found, ()) = tokio::join!(self.keys.found(), self.keys.looks_at_server());
         ServiceKeys {
-            found: self.keys.found().await,
+            found,
             kept: self.keys.shown(),
         }
     }

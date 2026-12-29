@@ -503,6 +503,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_harness: None,
         session_pid: None,
         restart_session: false,
+        rests_soon: false,
         waits_for: None,
         reset_waits: false,
         line_waits: false,
@@ -609,6 +610,8 @@ struct ThreadActor {
     /// A setting the running session can't take live changed: restart it
     /// (resuming the conversation) once it's idle.
     restart_session: bool,
+    /// The process ends once it has nothing left to do: it was started with a key, an account or a program that is gone.
+    rests_soon: bool,
     /// The same, once this is over. It gets no message before.
     waits_for: Option<starts_again::WaitsFor>,
     /// The limit was reset meanwhile: it goes on after.
@@ -757,8 +760,10 @@ impl ThreadActor {
                         return;
                     }
                     Some(ThreadCmd::Rest { agent, done }) => {
-                        if self.can_rest() && self.session_harness.as_ref() == Some(&agent) {
-                            self.stop_session().await;
+                        // (One at work does once it has nothing left to do.)
+                        if self.session_harness.as_ref() == Some(&agent) {
+                            self.rests_soon = true;
+                            self.rest_if_free().await;
                         }
                         let _ = done.send(());
                     }
@@ -862,6 +867,7 @@ impl ThreadActor {
                     }
                 }
             }
+            self.rest_if_free().await;
             self.restart_session |= self.is_free_to_start_again();
             if self.turn.is_none() && self.pending_start.is_none() {
                 if std::mem::take(&mut self.restart_session) {
@@ -900,6 +906,12 @@ impl ThreadActor {
             } else if self.rest_at.is_none() {
                 self.rest_at = self.rest_after().map(|d| tokio::time::Instant::now() + d);
             }
+        }
+    }
+
+    async fn rest_if_free(&mut self) {
+        if self.rests_soon && self.can_rest() {
+            self.stop_session().await;
         }
     }
 
@@ -4391,6 +4403,7 @@ impl ThreadActor {
     }
 
     async fn stop_session(&mut self) {
+        self.rests_soon = false;
         self.say_what_ends("The agent had to start again for its mode.");
         self.flush_dirty();
         let harness = self.session_harness.take();
