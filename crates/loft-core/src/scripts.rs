@@ -6,8 +6,8 @@
 //!
 //! - One script at a time per tab: they share its `state`, which is kept
 //!   here (in memory, for as long as the tab is open) between runs.
-//! - A few scripts at a time in the whole daemon: each has a thread and up
-//!   to 64 MB of its own.
+//! - Only so many scripts at a time in the whole daemon: each has a thread
+//!   and up to 64 MB of its own.
 
 use crate::{Core, CoreResult, lock, pages};
 use loft_page_exec::{Script, TabInfo, Tabs};
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Scripts running at once in the daemon.
-const AT_ONCE: usize = 8;
+const AT_ONCE: usize = 64;
 
 pub(crate) struct Scripts {
     /// Each tab's `state` as JSON, held while a script runs there.

@@ -162,11 +162,11 @@ async fn a_folder_that_git_cant_read_is_never_worked_in_instead_of_a_copy() {
     assert!(home.send(&bench.id, "hello").await.is_err());
     let worktrees = home.dir.path().join("home/worktrees/p");
     // What was set aside is being deleted meanwhile.
-    let aside = |name: &str| name.starts_with('.') && name.contains(".removing-");
+    let is_aside = |name: &str| name.starts_with('.') && name.contains(".removing-");
     let left: Vec<_> = std::fs::read_dir(worktrees)
         .map(|entries| entries.flatten().map(|it| it.file_name()).collect())
         .unwrap_or_default();
-    let stays = left.iter().find(|name| !aside(&name.to_string_lossy()));
+    let stays = left.iter().find(|name| !is_aside(&name.to_string_lossy()));
     assert_eq!(stays, None, "nothing half made stays");
 
     // It can again: the same thread goes on.

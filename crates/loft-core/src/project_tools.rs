@@ -35,28 +35,11 @@ mod earlier;
 mod plan;
 mod skills;
 
-/// Rows of `list_threads`.
-const LISTED: usize = 40;
-
-/// How [`Core::room_for`] refuses.
-const FULL: ErrorCode = ErrorCode::Unsupported;
-/// For the person, who pressed Start.
-const PLAN_FULL: &str = "The coordinator has as many threads open as it may. Resolve one first.";
-
-/// Resolved threads that are being opened again.
-pub(crate) type Opening = HashSet<ThreadId>;
-
-/// The place of one of them, until it is open or stays as it was.
-pub(crate) struct Reserved {
-    core: Arc<Core>,
-    thread: ThreadId,
-}
-
-impl Drop for Reserved {
-    fn drop(&mut self) {
-        lock(&self.core.starting_threads).remove(&self.thread);
-    }
-}
+/// Rows of `list_threads`, so that it stays one answer. How many there are
+/// is the coordinator's choice, and it hears of those left out.
+const LISTED: usize = 400;
+/// Copies that git looks into at once for them.
+const LOOKS_AT_ONCE: usize = 8;
 
 /// Done, or why not: both are answers for the agent.
 pub(crate) type Done = Result<Answer, Refusal>;
@@ -83,17 +66,6 @@ fn plain(text: &str) -> String {
 
 fn number(thread: &Thread) -> aere_tools::ThreadId {
     aere_tools::ThreadId(thread.number().unwrap_or_default())
-}
-
-/// The coordinator started it, or proposed it.
-fn is_coordinators(thread: &Thread) -> bool {
-    matches!(
-        thread.role,
-        Some(ThreadRole::Thread {
-            started_by: StartedBy::Coordinator | StartedBy::Plan,
-            ..
-        })
-    )
 }
 
 fn is_open(thread: &Thread) -> bool {
@@ -375,6 +347,7 @@ impl Core {
         }
         let last = turns.last();
         let state = match thread.status {
+            _ if self.turns.is_held(&thread.id) => crate::thread::WAITS_FOR_MEMORY.to_owned(),
             ThreadStatus::Running | ThreadStatus::WaitingApproval => "Working".to_owned(),
             _ if !thread.waiting_on.is_empty() => {
                 "Waiting for what it left running in the background".to_owned()
@@ -405,7 +378,12 @@ impl Core {
         let mut rows = Vec::new();
         let mut open: Vec<&Thread> = caller.threads.iter().filter(|t| is_open(t)).collect();
         open.sort_by_key(|t| t.number());
-        for thread in open.iter().skip(open.len().saturating_sub(LISTED)) {
+        let older = open.len().saturating_sub(LISTED);
+        let open = open.split_off(older);
+        let rests =
+            (open.iter()).filter(|t| matches!(t.status, ThreadStatus::Idle | ThreadStatus::Error));
+        let uncommitted = with_uncommitted(rests.flat_map(|t| copies_of(t)).collect()).await;
+        for thread in open {
             let (state, _, turns) = self.state_of(thread).map_err(trouble)?;
             let changes = turns.iter().rev().flat_map(|t| t.changes.iter().flatten());
             let mut changed: Vec<String> = Vec::new();
@@ -414,15 +392,13 @@ impl Core {
                     changed.push(file.path.clone());
                 }
             }
-            let uncommitted = matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error)
-                && !uncommitted_in(thread).await.is_empty();
             rows.push(words::Row {
                 thread: number(thread),
                 agent: agent(&thread.harness),
                 title: thread.title.clone(),
                 state,
                 place: Some(caller.place(thread)),
-                uncommitted,
+                uncommitted: copies_of(thread).iter().any(|c| uncommitted.contains(c)),
                 changed,
                 remarks: Vec::new(),
                 started_by: match thread.role {
@@ -452,7 +428,7 @@ impl Core {
             })
             .collect();
         resolved.sort_by_key(|one| one.thread.0);
-        Ok(words::list(&rows, &[], &resolved, nonce()))
+        Ok(words::list(&rows, older, &[], &resolved, nonce()))
     }
 
     fn read_for_agent(&self, caller: &Caller, id: aere_tools::ThreadId, last: usize) -> Done {
@@ -618,6 +594,7 @@ impl Core {
             place,
             forwarded,
             has_task,
+            waits_for_memory: self.turns.is_held(&thread.id),
         };
         Ok(words::started(&started, nonce()))
     }
@@ -643,32 +620,6 @@ impl Core {
         }
     }
 
-    /// Whether a project's coordinator has as many threads open as it may,
-    /// with those that are being opened. Those of the person and of
-    /// automations are theirs.
-    fn is_full(&self, project: &ProjectId, opening: &Opening) -> CoreResult<bool> {
-        let threads = self.with_store(|s| s.threads_of(project))?;
-        let of_coordinator = threads
-            .iter()
-            .filter(|t| (is_open(t) || opening.contains(&t.id)) && is_coordinators(t));
-        Ok(of_coordinator.count() >= limits::THREADS)
-    }
-
-    /// Before an agent opens `thread` again: its place is kept until that is
-    /// done, or didn't work.
-    pub(crate) fn room_for(self: &Arc<Self>, thread: &Thread) -> CoreResult<Reserved> {
-        let mut opening = lock(&self.starting_threads);
-        let is_counted = is_coordinators(thread) && thread.is_resolved();
-        if is_counted && self.is_full(&thread.project_id, &opening)? {
-            return Err(ErrorBody::new(FULL, "enough threads are open"));
-        }
-        opening.insert(thread.id.clone());
-        Ok(Reserved {
-            core: self.clone(),
-            thread: thread.id.clone(),
-        })
-    }
-
     /// The thread and its first message are written down in one stroke.
     /// `also`: what goes with it, about the thread that has its number.
     fn create_with_message(
@@ -679,20 +630,10 @@ impl Core {
         also: impl FnOnce(&Thread) -> CoreResult<Vec<Event>>,
     ) -> CoreResult<()> {
         let refused = |why: Problem| ErrorBody::new(ErrorCode::Conflict, Refusal::from(why).0);
-        // How many there are is counted before the next one comes.
-        let starting = lock(&self.starting_threads);
+        // Each has its number before the next one comes.
+        let _starting = lock(&self.starting_threads);
         let project = self.project(&thread.project_id);
         let project = project.map_err(|_| refused(Problem::ProjectGone))?;
-        if self.is_full(&project.id, &starting)? {
-            return Err(match by {
-                StartedBy::Plan => ErrorBody::new(FULL, PLAN_FULL),
-                _ => refused(Problem::ThreadsFull),
-            });
-        }
-        // (What the person starts isn't counted.)
-        if by == StartedBy::Coordinator && !self.may_start(&project.id) {
-            return Err(refused(Problem::StartedTooMany));
-        }
         thread.role = self.role_in(&project, by)?;
         self.seat_new(&project, thread);
         let also = also(thread)?;
@@ -717,7 +658,8 @@ impl Core {
 
     // MARK: Writing to each other
 
-    /// Counts a message from `me` to `to`, if it may go.
+    /// Counts a message from `me` to `to`, if it may go. `other`: the project
+    /// `to` is in, if it is another one.
     fn may_send(
         &self,
         me: &Thread,
@@ -728,11 +670,20 @@ impl Core {
         let id = |id: &str| wire(id).unwrap_or(aere_wire::Id::from(Uuid::nil()));
         let from = aere_inbox::Sender {
             chat: id(me.id.as_str()),
-            project: id(me.project_id.as_str()),
+            side: id(me.project_id.as_str()),
             is_coordinator: me.is_coordinator(),
         };
         let other = other.map(|other| id(other.as_str()));
         self.talk(|talk, now| talk.send(now, from, id(to.as_str()), other, text))
+    }
+
+    /// The threads of `project` wrote as much as they may before the person
+    /// writes.
+    fn too_many_exchanges(&self, project: &ProjectId) -> Refusal {
+        let count = wire(project.as_str())
+            .map(|project| self.talk(|talk, _| talk.exchanges(project)))
+            .unwrap_or_default();
+        Problem::TooManyExchanges(count).into()
     }
 
     fn did_not_arrive(&self, me: &Thread, to: &ThreadId) {
@@ -807,8 +758,7 @@ impl Core {
             Ok(()) => {}
             Err(Unsent::Repeat) => return Ok(words::already_sent(id)),
             Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
-            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
-            Err(Unsent::WaitsForPerson) => return Err(Problem::TooManyExchanges.into()),
+            Err(_) => return Err(self.too_many_exchanges(&caller.project.id)),
         }
         let wire = wire(to.id.as_str()).filter(|_| forward);
         if let Some(to) = wire {
@@ -823,7 +773,6 @@ impl Core {
                 }
                 Err(match err.code {
                     ErrorCode::Conflict => Problem::QueueFull(id),
-                    FULL => Problem::ThreadsFullToWake(id),
                     _ => Problem::CantWake(id),
                 }
                 .into())
@@ -867,11 +816,16 @@ impl Core {
             Ok(()) => {}
             Err(Unsent::Repeat) => return Ok(words::already_sent_to_project(&other.name)),
             Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
-            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
-            Err(Unsent::WaitsForPerson) => {
+            Err(why) => {
+                let is_with_it = why != Unsent::AcrossInAllFull;
                 return Err(refused(OtherProject::TooManyExchanges {
+                    count: if is_with_it {
+                        aere_inbox::Talk::MAX_ACROSS
+                    } else {
+                        aere_inbox::Talk::MAX_ACROSS_IN_ALL
+                    },
                     own: caller.project.name.clone(),
-                    other: other.name.clone(),
+                    other: is_with_it.then(|| other.name.clone()),
                 }));
             }
         }
@@ -909,8 +863,7 @@ impl Core {
             Ok(()) => {}
             Err(Unsent::Repeat) => return Ok(words::already_asked_coordinator()),
             Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
-            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
-            Err(Unsent::WaitsForPerson) => return Err(Problem::TooManyExchanges.into()),
+            Err(_) => return Err(self.too_many_exchanges(&caller.project.id)),
         }
         let message = Outgoing {
             text,
@@ -983,10 +936,7 @@ impl Core {
             step: None,
             reply,
         });
-        reopened.await.map_err(|err| match err.code {
-            FULL => Problem::ThreadsFullToReopen.into(),
-            _ => trouble(err),
-        })?;
+        reopened.await.map_err(trouble)?;
         Ok(words::reopened(id))
     }
 
@@ -1099,6 +1049,25 @@ async fn uncommitted_in(thread: &Thread) -> Vec<String> {
         files.extend(uncommitted(copy).await);
     }
     files
+}
+
+/// Those of the folders with something that nobody committed. A few are
+/// looked at at a time: each look starts git.
+async fn with_uncommitted(folders: HashSet<PathBuf>) -> HashSet<PathBuf> {
+    let mut folders = folders.into_iter();
+    let mut looks = tokio::task::JoinSet::new();
+    let mut found = HashSet::new();
+    loop {
+        while looks.len() < LOOKS_AT_ONCE
+            && let Some(folder) = folders.next()
+        {
+            looks.spawn(async move { (!uncommitted(&folder).await.is_empty()).then_some(folder) });
+        }
+        let Some(look) = looks.join_next().await else {
+            return found;
+        };
+        found.extend(look.ok().flatten());
+    }
 }
 
 /// The names of files that nobody committed; none if git can't say.

@@ -56,6 +56,7 @@ mod suggestions;
 mod terminals;
 mod thread;
 mod titles;
+mod turns;
 mod usage;
 mod voice;
 mod who_pays;
@@ -315,6 +316,8 @@ pub struct CoreOptions {
     /// How long an agent may have nothing to do before its process is
     /// ended, in place of `[harness.*] idle_timeout_minutes` (tests).
     pub idle_timeout: Option<Duration>,
+    /// What turns wait for.
+    pub turns: TurnRules,
 }
 
 pub use agent_setup::AgentParts;
@@ -324,6 +327,7 @@ pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use pages::Installed;
+pub use turns::{TurnRules, memory::is_short_of_memory};
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -360,6 +364,7 @@ impl Default for CoreOptions {
             env_ready: None,
             inbox_speed: 1,
             idle_timeout: None,
+            turns: TurnRules::default(),
         }
     }
 }
@@ -371,9 +376,10 @@ pub struct Core {
     places: Option<project_context::Places>,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
-    /// Threads that are being opened again. Held while a coordinator's open
-    /// ones are counted, and one more is made.
-    starting_threads: Mutex<project_tools::Opening>,
+    /// Held while a project's thread is made with its number.
+    starting_threads: Mutex<()>,
+    /// Which turns may run now, and which wait.
+    turns: Arc<turns::Turns>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -672,6 +678,7 @@ impl Core {
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
             starting_threads: Mutex::default(),
+            turns: Arc::new(turns::Turns::new(opts.turns.clone())),
             deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),

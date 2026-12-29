@@ -1044,6 +1044,11 @@ impl State {
                     if known.is_aside {
                         in_old_coordinator(known, event);
                     } else if known.is_coordinator {
+                        let project =
+                            by_other_side(known, event).then(|| wire(known.project.as_str()));
+                        if let Some(project) = project.flatten() {
+                            self.talk.other_side_wrote(project);
+                        }
                         if in_coordinator(now, known, home, event) && !coordinators.contains(id) {
                             coordinators.push(id.clone());
                         }
@@ -1078,6 +1083,7 @@ impl State {
         if self.unread.contains(&thread.project_id) {
             return;
         }
+        let mut started_alone = None;
         let home = self.home(&thread.project_id);
         if known.is_coordinator {
             home.coordinator = Some(thread.id.clone());
@@ -1088,6 +1094,13 @@ impl State {
                 about,
             };
             home.inbox.hear(now, started);
+            if home.inbox.was_started_alone(known.id) {
+                let project = wire(thread.project_id.as_str());
+                started_alone = project.map(|project| (project, known.id));
+            }
+        }
+        if let Some((project, thread)) = started_alone {
+            self.talk.started_alone(project, thread);
         }
         self.chats.insert(thread.id.clone(), known);
     }
@@ -1233,6 +1246,19 @@ fn in_old_coordinator(known: &mut Known, event: &Event) {
         }
         _ => {}
     }
+}
+
+/// Whether `event`, in a coordinator's chat, is the message of another
+/// project that begins its turn.
+fn by_other_side(known: &Known, event: &Event) -> bool {
+    let Event::ItemUpserted { item } = event else {
+        return false;
+    };
+    let is_new = item.turn_id.is_some() && item.turn_id == known.turn;
+    let ItemBody::UserMessage { from, .. } = &item.body else {
+        return false;
+    };
+    is_new && matches!(from, Some(MessageFrom::OtherProject { .. }))
 }
 
 /// Whether it may have changed whether the coordinator is free.
@@ -2109,14 +2135,6 @@ impl Core {
                     .hear(now, aere_inbox::Event::TurnUnqueued { thread });
             }
         });
-    }
-
-    /// Whether a coordinator may start one more thread before the person
-    /// writes.
-    pub(crate) fn may_start(&self, project: &ProjectId) -> bool {
-        let state = self.projects.state();
-        let home = state.homes.get(project);
-        home.is_none_or(|home| home.inbox.may_start())
     }
 
     pub(crate) fn is_coordinator(&self, id: &ThreadId) -> bool {

@@ -300,6 +300,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 - What was sized for six grows with the threads: messages a minute (for each sender and receiver), exchanges without the person, notes that wait, checks before merging.
 - **Not counted as another round:** after a message that counted, one more within 2 minutes about each other thread that was at work then. The same thread again counts. A line about another thread's branch doesn't say who a message is about. The person's own message starts everything again.
 - `skills/aere-projects.md` is the same file as in aere-browser.
+- **Built** (`crates/loft-core/src/turns.rs`). Still to come, with the checks of what threads change alike: they are asked for one round at a time and kept per pair of commits, and a note names at most six threads.
 - **Done when** forty threads of stand-in agents start, work and report side by side, and a thread for every note still comes to an end.
 
 ### 36. Projects' agents write to each other: `crates/aere-tools`, `aere-inbox`, `loft-core`
