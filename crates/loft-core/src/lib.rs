@@ -2297,7 +2297,24 @@ impl Core {
         })
     }
 
+    /// A message goes its own way: some of the others end in one, and what
+    /// answers all of them takes so much room on the stack (0.7 MB in a debug
+    /// build) that it mustn't be there twice.
     pub async fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
+        match req {
+            Request::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                self.person_sends(&thread_id, text, attachments, Way::Send, None)
+                    .await
+            }
+            other => Box::pin(self.handle_other(other)).await,
+        }
+    }
+
+    async fn handle_other(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
         match req {
             Request::Ping => Ok(Response::Pong),
             Request::AddProject { path, name } => self.add_project(path, name),
@@ -2417,14 +2434,7 @@ impl Core {
                 harness,
                 title,
             } => self.create_thread(project_id, harness, title),
-            Request::SendMessage {
-                thread_id,
-                text,
-                attachments,
-            } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send, None)
-                    .await
-            }
+            message @ Request::SendMessage { .. } => Box::pin(self.handle(message)).await,
             Request::Steer {
                 thread_id,
                 text,
