@@ -412,6 +412,7 @@ impl Core {
             | Request::UnarchiveThread { .. }
             | Request::DeleteThread { .. }
             | Request::SetDraft { .. }
+            | Request::MarkSeen { .. }
             | Request::StopSubagent { .. }
             | Request::AskOnce { .. }
             | Request::CleanUpWorktree { .. }
