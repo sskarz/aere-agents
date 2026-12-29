@@ -734,8 +734,8 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
 }
 
 /// Codex's own modes take nothing from the person's settings: not what a
-/// profile of theirs keeps closed, whatever came before, nor what they opened
-/// to work in a folder. And a chat outlives the profile it was in.
+/// profile of theirs denies, whatever came before, nor what they opened to
+/// work in a folder. And a chat outlives the profile it was in.
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
@@ -774,7 +774,8 @@ async fn codex_s_modes_keep_to_the_person_s_settings() {
     let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = door.local_addr().unwrap().port();
     let command = format!(
-        "cat '{closed}'; echo x > '{beside}/new' && echo BESIDE; \
+        "cat '{closed}'; echo x > made && echo MADE; \
+         echo x > '{beside}/new' && echo BESIDE; \
          bash -c 'echo > /dev/tcp/127.0.0.1/{port}' && echo REACHED; echo RAN"
     );
     let input = json!({ "cmd": command, "command": command });
@@ -802,18 +803,32 @@ async fn codex_s_modes_keep_to_the_person_s_settings() {
             let heard = session.turn(&computer).await;
             assert!(heard.contains("RAN"), "{mode}: {heard}");
             assert_eq!(heard.contains(KEPT), *mode == full, "{modes:?}, {mode}");
+            assert_eq!(heard.contains("MADE"), *mode != reads, "{modes:?}, {mode}");
+            assert_eq!(
+                heard.contains("REACHED"),
+                *mode == full,
+                "{modes:?}, {mode}"
+            );
         }
         id = session.id.clone();
         session.close().await;
     }
 
-    // Nothing picked, and the profile has another name since.
+    // The profile gets another name: while a chat has full access, and of one
+    // for which nothing was picked.
     let mut session = open(None, None);
     assert!(!session.turn(&computer).await.contains(KEPT));
     let id = session.id.clone();
     session.close().await;
+    let mut session = open(Some(full), None);
+    assert!(session.turn(&computer).await.contains(KEPT));
     let mine = mine.replace("permissions.mine", "permissions.renamed");
     set("default_permissions = \"renamed\"", &mine);
+    let mode = SessionCommand::SetPermissionMode(pick(asks));
+    session.handle.commands.send(mode).unwrap();
+    let heard = session.turn(&computer).await;
+    assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+    session.close().await;
     let mut session = open(None, id.clone());
     let heard = session.turn(&computer).await;
     assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
