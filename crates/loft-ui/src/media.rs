@@ -205,7 +205,8 @@ pub(crate) fn typed(store: &AppStore, thread: &ThreadId, words: &str, cx: &mut A
                     text,
                     from: Some(_),
                     ..
-                } => text.contains(address.as_str()),
+                }
+                | ItemBody::Card { words: text, .. } => text.contains(address.as_str()),
                 _ => false,
             })
         };

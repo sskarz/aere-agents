@@ -478,8 +478,6 @@ impl ThreadCmd {
     }
 }
 
-/// What `thread` is while no turn runs: failed, if its latest turn did and
-/// nothing goes on without a word of the person's.
 const LINE_FULL: &str = "too many messages wait for this thread";
 
 /// Whether a message didn't go because too many wait there already.
@@ -487,6 +485,8 @@ pub(crate) fn is_line_full(err: &ErrorBody) -> bool {
     err.code == ErrorCode::Conflict && err.message == LINE_FULL
 }
 
+/// What `thread` is while no turn runs: failed, if its latest turn did and
+/// nothing goes on without a word of the person's.
 pub(crate) fn at_rest(thread: &Thread, has_failed: bool) -> ThreadStatus {
     let goes_on = thread.limit.is_some_and(|limit| limit.resume)
         || thread.starts_again

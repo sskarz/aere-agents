@@ -101,10 +101,14 @@ impl Core {
             .into_iter()
             .filter(|other| other.id != caller.project.id && !self.is_chats(other))
             .partition(|other| other.is_archived);
+        let own = caller.own_project();
         let is_it = |other: &&Project| is_called(&other.name, name);
         // “Site” and “SITE” can both be meant.
         let bare = name.trim_matches(['"', '\u{201C}', '\u{201D}', '\'', ' ', '\n']);
         let is_exactly = |other: &&Project| other.name == name || other.name == bare;
+        if own.as_ref().is_some_and(is_exactly) {
+            return Err(refused(OtherProject::Own));
+        }
         let mut called: Vec<_> = others.iter().filter(is_exactly).collect();
         if called.is_empty() {
             called = others.iter().filter(is_it).collect();
@@ -119,7 +123,6 @@ impl Core {
                 }));
             }
         }
-        let own = caller.own_project();
         Err(refused(
             if own.is_some_and(|own| is_called(&own.name, name)) {
                 OtherProject::Own
@@ -239,13 +242,10 @@ impl Core {
             self.did_not_arrive(&caller.me, &to.id);
             return Err(cant_start(err));
         }
-        if let Err(err) = self.send_across(caller, &to, &peer, text, false).await {
-            // The person gets one with an agent of their own choice, as before.
-            if is_new && let Err(err) = self.delete_thread(&to.id).await {
-                tracing::warn!(thread = %to.id, err = %err.message, "it wasn't deleted either");
-            }
-            return Err(cant_start(err));
-        }
+        // (Where that fails the chat stays, empty: the person may have begun to write in it already.)
+        self.send_across(caller, &to, &peer, text, false)
+            .await
+            .map_err(cant_start)?;
         Ok(words::sent_across(&peer, Reached::First))
     }
 
@@ -281,9 +281,12 @@ impl Core {
         let last = last
             .map(|thread| thread.harness)
             .filter(|harness| self.is_set_up(harness));
-        let of_picked = || picked.keys().map(|one| HarnessId(one.clone()));
-        let last = last.or_else(|| of_picked().find(|harness| self.is_set_up(harness)));
-        Ok(last.unwrap_or_else(|| caller.me.harness.clone()))
+        if last.is_some() || picked.is_empty() {
+            return Ok(last.unwrap_or_else(|| caller.me.harness.clone()));
+        }
+        let mut of_picked: Vec<_> = picked.keys().map(|one| HarnessId(one.clone())).collect();
+        let ready = of_picked.iter().position(|one| self.is_set_up(one));
+        Ok(of_picked.swap_remove(ready.unwrap_or(0)))
     }
 
     /// The answer to a thread of another project, or a chat outside projects, that wrote to `caller` from `to`.

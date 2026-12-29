@@ -203,6 +203,8 @@ async fn a_name_that_two_projects_have_reaches_neither() {
     went(&me.writes("SITE", "To the second").await);
     lead.is_told(&two, "To the second").await;
 
+    lead.does(rename("WORK")).await;
+    refused(&me.writes("work", "Hi").await, "That's your own project");
     lead.does(rename("Site")).await;
     refused(
         &me.writes("Site", "Hi").await,
@@ -554,28 +556,27 @@ async fn a_coordinator_starts_with_the_persons_agent() {
     assert_eq!(runs(&shop), HAND);
 }
 
-/// One whose first message fails isn't left behind, for the person to find it with an agent they didn't pick.
+/// One whose first message fails has none, and the next one begins it.
 #[tokio::test]
-async fn a_coordinator_that_cant_start_isnt_there() {
-    // It can't be made, or it can't be told. (The first write is about the caller.)
-    for skip in 1..=4 {
+async fn a_coordinator_that_cant_start_can_later() {
+    // It can't be made, or it can't be told.
+    for skip in 0..4 {
         let lead = Lead::new(rest).await;
         lead.person_writes("Begin.").await;
+        lead.rests(&lead.chat).await;
         let site = other_project(&lead, "Site").await;
         let me = lead.agent(&lead.chat);
         lead.daemon.life.fails_once(skip);
         let sent = me.writes("Site", "Which red?").await;
         assert!(lead.daemon.life.has_failed());
         refused(&sent, "couldn't be started");
-        assert_eq!(lead.core().coordinator_of(&site), None, "{skip}");
         assert!(lead.lines_in(&lead.chat).is_empty());
-        let again = me.writes("Site", "Which red?").await;
-        went(&again);
-        assert!(
-            again.text.contains("starting for the first time"),
-            "{}",
-            again.text
-        );
+        went(&me.writes("Site", "Which red?").await);
+        let theirs = lead.core().coordinator_of(&site).expect("one");
+        lead.is_told(&theirs, "Which red?").await;
+        assert_eq!(lead.told(&theirs).len(), 1);
+        let all = lead.core().with_store(|s| s.threads_of(&site)).unwrap();
+        assert_eq!(all.len(), 1);
     }
 }
 
@@ -625,6 +626,10 @@ async fn the_agent_the_person_picked_starts() {
     refused(&sent, "it can't start: its agent (OpenCode) isn't ready");
     assert_eq!(lead.core().coordinator_of(&shop), None);
 
+    let hut = with("Hut", &["opencode", "kiro"]).await;
+    let sent = me.writes("Hut", "Which red?").await;
+    refused(&sent, "isn't ready");
+    assert_eq!(lead.core().coordinator_of(&hut), None);
     // Of two, one that is ready.
     let yard = with("Yard", &["opencode", HAND]).await;
     went(&me.writes("Yard", "Which red?").await);
