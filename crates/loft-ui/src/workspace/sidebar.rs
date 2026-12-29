@@ -12,6 +12,8 @@ const MARGIN: f32 = 11.;
 const STEP: f32 = 14.;
 /// So much above and below what is in sight is built too.
 const SPARE: f32 = 500.;
+/// Under the open project.
+const BREATH: f32 = 4.;
 /// The threads a search shows under their project. The others are on its page.
 const FOUND: usize = 30;
 
@@ -165,7 +167,28 @@ impl WorkspaceView {
                 .child(space(12.));
         }
 
-        if !searching || !lists.projects.is_empty() {
+        // With other machines this one has a heading too, in the place of these two.
+        let by_machine = self.has_machines(cx);
+        if by_machine {
+            let mut rows = side_rows::rows().pb(px(side_rows::GAP));
+            let mut height = 0.;
+            for of in lists.projects.iter().filter(|_| !self.is_shut()) {
+                rows = rows.children(self.project_rows(of, &with, cx));
+                height += self.projects_height(of, window);
+            }
+            let heights = |few: usize| {
+                let few = lists.chats.iter().take(few);
+                few.map(|row| self.chat_height(row.thread, window)).sum()
+            };
+            let chats = |few: usize| self.chats(&lists.chats[..few], &with, cx);
+            let projects = (rows, height);
+            if !searching || !lists.projects.is_empty() || !lists.chats.is_empty() {
+                let here = self.this_machine(&lists, projects, heights, chats, p, cx);
+                list = list.child(here);
+            }
+        }
+
+        if !by_machine && (!searching || !lists.projects.is_empty()) {
             let add = div()
                 .id("add-project")
                 .flex_none()
@@ -194,26 +217,7 @@ impl WorkspaceView {
                 rows = rows.child(side_rows::nothing("No projects yet.", p));
             }
             for of in &lists.projects {
-                rows = rows.child(self.project_row(of, p, cx));
-                let found = of.found.iter().take(FOUND);
-                rows = rows.children(found.map(|row| self.chat_row(row, STEP, &with, cx)));
-                if let Some(more) = of.found.len().checked_sub(FOUND).filter(|n| *n > 0) {
-                    let id = of.project.id.clone();
-                    let open =
-                        cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
-                            this.store
-                                .update(cx, |s, cx| s.open_project(id.clone(), cx));
-                            this.uncover(cx);
-                        });
-                    let title = format!("{more} more on its page");
-                    let id = format!("more-of-{}", of.project.id);
-                    rows = rows
-                        .child(side_rows::more_row(id, title, false, 0, STEP, p).on_click(open));
-                }
-                // (A breath under the open one.)
-                rows = rows.when(of.is_open && !searching, |d| {
-                    d.child(space(4. - side_rows::GAP))
-                });
+                rows = rows.children(self.project_rows(of, &with, cx));
             }
             let away = (!searching).then(|| self.archived_row(p, cx)).flatten();
             list = list
@@ -222,7 +226,14 @@ impl WorkspaceView {
                 .child(space(12.));
         }
 
-        if !searching || !lists.chats.is_empty() {
+        let is_here = !lists.projects.is_empty() || !lists.pinned.is_empty();
+        if by_machine {
+            let there = self.other_machines(p, window, cx);
+            if searching && there.is_empty() && lists.chats.is_empty() && !is_here {
+                list = list.child(side_rows::nothing("Nothing found.", p));
+            }
+            list = list.children(there);
+        } else if !searching || !lists.chats.is_empty() {
             list = list.child(side_rows::heading("Chats", p));
             list = match lists.chats.is_empty() {
                 true => list.child(side_rows::nothing(
@@ -231,7 +242,7 @@ impl WorkspaceView {
                 )),
                 false => list.child(self.chats(&lists.chats, &with, cx)),
             };
-        } else if lists.projects.is_empty() && lists.pinned.is_empty() {
+        } else if !is_here {
             list = list.child(side_rows::nothing("Nothing found.", p));
         }
 
@@ -262,6 +273,44 @@ impl WorkspaceView {
             .on_drag_move(cx.listener(Self::drags_over))
             .children(self.drop_hint(p, cx))
             .into_any_element()
+    }
+
+    /// A project, and what a search found in it.
+    fn project_rows(&self, of: &OfProject, with: &With, cx: &Context<Self>) -> Vec<AnyElement> {
+        let p = with.p;
+        let mut rows = vec![self.project_row(of, p, cx)];
+        let found = of.found.iter().take(FOUND);
+        rows.extend(found.map(|row| self.chat_row(row, STEP, with, cx)));
+        if let Some(more) = of.found.len().checked_sub(FOUND).filter(|n| *n > 0) {
+            let id = of.project.id.clone();
+            let open = cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
+                this.store
+                    .update(cx, |s, cx| s.open_project(id.clone(), cx));
+                this.uncover(cx);
+            });
+            let title = format!("{more} more on its page");
+            let id = format!("more-of-{}", of.project.id);
+            let row = side_rows::more_row(id, title, false, 0, STEP, p).on_click(open);
+            rows.push(row.into_any_element());
+        }
+        // (A breath under the open one.)
+        if of.is_open && self.query.is_empty() {
+            rows.push(space(BREATH - side_rows::GAP).into_any_element());
+        }
+        rows
+    }
+
+    /// How high [`Self::project_rows`] is, with what is left under it.
+    fn projects_height(&self, of: &OfProject, window: &Window) -> f32 {
+        let found = of.found.iter().take(FOUND);
+        let found: f32 = found.map(|row| self.chat_height(row.thread, window)).sum();
+        let more = if of.found.len() > FOUND { 1. } else { 0. };
+        let breath = if of.is_open && self.query.is_empty() {
+            BREATH
+        } else {
+            0.
+        };
+        (1. + more) * (side_rows::ROW + side_rows::GAP) + found + breath
     }
 
     /// The chats' rows: however many there are, only those in sight are built.
@@ -333,7 +382,7 @@ impl WorkspaceView {
     }
 
     /// On a phone the sidebar covers what was picked in it.
-    fn uncover(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn uncover(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_width != SIDEBAR_WIDTH {
             self.sidebar_open = false;
             cx.notify();

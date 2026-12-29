@@ -146,7 +146,7 @@ While an agent asks something, a message written in the message box *is* the ans
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
-**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its chats aren't shown here yet.
+**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its projects and chats stand in the sidebar (piece 24).
 
 ### 19. What a chat used: `crates/aere-wire`, `loft-core/src/usage.rs`, `loft-ui/src/settings/usage.rs`
 

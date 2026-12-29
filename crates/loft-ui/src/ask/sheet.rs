@@ -325,7 +325,7 @@ impl AskForm {
 
     /// The agent's turn waits on it. What it asked with `ask_person` holds nothing up, so the message box stays under it.
     pub(crate) fn holds_turn(&self) -> bool {
-        self.on_card_of.is_none() && !self.request.is_ask_person()
+        self.is_its_own && !self.request.is_ask_person()
     }
 
     /// It stands where the message box was, so it has the Stop button.
@@ -553,7 +553,7 @@ impl AskForm {
     /// What the footer says, the longest that fits first.
     fn hints(&self, has_keys: bool, in_field: bool, question: &Question) -> Vec<String> {
         // (A form on the coordinator's card leaves the keys where they are.)
-        if self.on_card_of.is_some() {
+        if !self.is_its_own {
             return Vec::new();
         }
         if self.run.was_asked() && question.secret {
@@ -598,7 +598,7 @@ impl AskForm {
             .truncate()
             .text_size(points(12.5))
             .font_weight(FontWeight::SEMIBOLD);
-        let asker = match self.on_card_of.is_some() {
+        let asker = match !self.is_its_own {
             // From there to the thread that asks. The name stands alone: in a sentence it could pass for the app's words.
             true => {
                 let asker = asker
@@ -767,7 +767,7 @@ impl AskForm {
                 }),
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            if this.on_card_of.is_none() {
+            if this.is_its_own {
                 window.focus(&this.focus, cx);
             }
             this.pick(option, window, cx)
@@ -997,7 +997,7 @@ impl AskForm {
                     .child(paper(p))
             }))
             .child(sheet);
-        if cx.reduce_motion() || self.on_card_of.is_some() {
+        if cx.reduce_motion() || !self.is_its_own {
             return sheets.into_any_element();
         }
         // It rises into place; the next question comes forward from the sheets behind.

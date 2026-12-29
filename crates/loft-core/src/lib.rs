@@ -1954,7 +1954,10 @@ impl Core {
                 replay: replay.into(),
             });
         }
-        if matches!(topic, Topic::Door | Topic::DoorPage | Topic::DoorAsks) {
+        if matches!(
+            topic,
+            Topic::Door | Topic::DoorPage | Topic::DoorAsks | Topic::Machines
+        ) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
                 "the door for other machines is the daemon's",
@@ -2014,6 +2017,7 @@ impl Core {
                 | Topic::Door
                 | Topic::DoorPage
                 | Topic::DoorAsks
+                | Topic::Machines
                 | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
@@ -2798,7 +2802,8 @@ impl Core {
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
             | Request::DoorConnect { .. }
-            | Request::DoorConfirm { .. } => Err(ErrorBody::new(
+            | Request::DoorConfirm { .. }
+            | Request::Machine { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "the door for other machines is handled by the daemon",
             )),

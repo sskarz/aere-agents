@@ -74,6 +74,8 @@ pub struct AskForm {
     agent: SharedString,
     /// The project whose coordinator's chat shows it, when it isn't the chat that asked.
     on_card_of: Option<loft_protocol::ProjectId>,
+    /// It stands in the chat that asked, where it has keys of its own.
+    is_its_own: bool,
     /// Whose mark stands on it.
     harness: Option<HarnessId>,
     /// The questions, and what was answered.
@@ -121,8 +123,8 @@ impl AskForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let agent = agent.into();
-        let harness = store.read(cx).workspace.thread(&request.thread_id);
-        let harness = harness.map(|thread| thread.harness.clone());
+        let harness = store.read(cx).known(&request.thread_id);
+        let harness = harness.map(|thread| HarnessId(thread.harness));
         let run = Run::new(request.questions());
         let mut subs = Vec::new();
         let other: Vec<Entity<InputState>> =
@@ -223,6 +225,7 @@ impl AskForm {
             store,
             agent,
             on_card_of: None,
+            is_its_own: true,
             other,
             feedback,
             secret_input,
@@ -249,7 +252,24 @@ impl AskForm {
     ) -> Self {
         Self {
             on_card_of: Some(project),
+            is_its_own: false,
             ..Self::new(request, store, thread, false, window, cx)
+        }
+    }
+
+    /// A question of a chat on another machine, in that chat.
+    pub(crate) fn from_there(
+        project: loft_protocol::ProjectId,
+        request: RuntimeRequest,
+        store: Entity<AppStore>,
+        agent: SharedString,
+        takes_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            on_card_of: Some(project),
+            ..Self::new(request, store, agent, takes_keys, window, cx)
         }
     }
 
@@ -755,7 +775,7 @@ impl Render for AskForm {
         div()
             .relative()
             // (The keys are for the chat's own.)
-            .when(self.on_card_of.is_none(), |d| {
+            .when(self.is_its_own, |d| {
                 d.track_focus(&self.focus).on_action(cx.listener(
                     |this, _: &crate::workspace::ApproveOnce, window, cx| {
                         if this.ignores_key(cx) {

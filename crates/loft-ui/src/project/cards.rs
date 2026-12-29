@@ -31,9 +31,13 @@ pub(super) const TITLE_CHARACTERS: usize = 200;
 /// More lines than these are run together.
 const MOST_LINES: usize = 12;
 
-/// An id as the engine's own requests have it. Cards write it the way the iPhone does, in capitals.
-fn plain_id(id: Id) -> String {
-    uuid::Uuid::from(id).to_string()
+/// The thread a card in `chat` names. The engine's own requests have ids in small letters, cards write them the way the iPhone does, in
+/// capitals. What another machine's chat names is on that machine.
+fn thread_in(chat: &ThreadId, id: Id) -> ThreadId {
+    match chat.is_there() {
+        Some((machine, _)) => ThreadId::there(machine, &id.to_string()),
+        None => ThreadId(uuid::Uuid::from(id).to_string()),
+    }
 }
 
 pub(super) fn one_line(text: &str, most: usize) -> String {
@@ -54,10 +58,7 @@ pub(crate) struct Asks {
 
 /// The request this card is about, and whether it waits.
 pub(crate) fn request_of(item: &Item) -> Option<(RequestId, bool)> {
-    let ItemBody::Card { card, .. } = &item.body else {
-        return None;
-    };
-    let asks = Asks::read(card)?;
+    let asks = Asks::of(item)?;
     Some((asks.request, asks.answer.is_none()))
 }
 
@@ -91,8 +92,20 @@ const RUN: &str = "Run: ";
 
 impl Asks {
     /// The card's thread asks something, if that is what the card is.
-    pub fn read(card: &serde_json::Value) -> Option<Self> {
-        let request = |id: &str| {
+    pub fn of(item: &Item) -> Option<Self> {
+        let ItemBody::Card { card, .. } = &item.body else {
+            return None;
+        };
+        Self::read(card, &item.thread_id)
+    }
+
+    /// `chat`: the one the card is in.
+    pub fn read(card: &serde_json::Value, chat: &ThreadId) -> Option<Self> {
+        let request = |id: &str, thread: &ThreadId| {
+            if thread.is_there().is_some() {
+                // It goes back with the card, never as a request of this computer's.
+                return Some(crate::workspace::machines::request_there(thread, id));
+            }
             let id = uuid::Uuid::parse_str(id).ok()?;
             Some(RequestId(id.to_string()))
         };
@@ -107,9 +120,9 @@ impl Asks {
                 no_always,
                 answer,
             } => Some(Self {
-                thread: ThreadId(plain_id(thread)),
+                request: request(&id, &thread_in(chat, thread))?,
+                thread: thread_in(chat, thread),
                 title: thread_title,
-                request: request(&id)?,
                 wants: Wants::Permission {
                     tool,
                     kind,
@@ -125,9 +138,9 @@ impl Asks {
                 question,
                 answer,
             } => Some(Self {
-                thread: ThreadId(plain_id(thread)),
+                request: request(&id, &thread_in(chat, thread))?,
+                thread: thread_in(chat, thread),
                 title: thread_title,
-                request: request(&id)?,
                 wants: Wants::Question(Box::new(question)),
                 answer,
             }),
@@ -175,12 +188,8 @@ impl Asks {
     /// Who asks: the thread, and the tool server that asks through it. The number comes first, since a thread may be called what another is.
     fn who(&self, store: &AppStore) -> String {
         let title = title_now(store, &self.thread, &self.title);
-        let number = store
-            .workspace
-            .thread(&self.thread)
-            .and_then(|t| t.number());
-        let who = match number {
-            Some(number) => format!("t{number} · {title}"),
+        let who = match store.known(&self.thread).and_then(|t| t.label) {
+            Some(label) => format!("{label} · {title}"),
             None => title,
         };
         match &self.wants {
@@ -195,8 +204,8 @@ impl Asks {
 
 /// What a thread is called now, or was when the card came.
 fn title_now(store: &AppStore, thread: &ThreadId, then: &str) -> String {
-    let now = store.workspace.thread(thread).map(|t| t.title.as_str());
-    let title = one_line(now.unwrap_or(then), TITLE_CHARACTERS);
+    let now = store.known(thread).map(|t| t.title);
+    let title = one_line(now.as_deref().unwrap_or(then), TITLE_CHARACTERS);
     if title.is_empty() {
         "A thread".to_owned()
     } else {
@@ -205,11 +214,11 @@ fn title_now(store: &AppStore, thread: &ThreadId, then: &str) -> String {
 }
 
 fn who(store: &AppStore, thread: &ThreadId, then: &str, after: &str) -> Who {
-    let there = store.workspace.thread(thread);
+    let there = store.known(thread);
     Who {
         name: format!("{}{after}", title_now(store, thread, then)).into(),
-        opens: there.map(|t| t.id.clone()),
-        cwd: there.map(|t| t.cwd.clone()),
+        opens: there.as_ref().map(|_| thread.clone()),
+        cwd: there.and_then(|t| t.cwd),
     }
 }
 
@@ -225,10 +234,7 @@ pub(super) fn in_sight(text: &str) -> String {
 /// Whether a question of one of its threads waits in a coordinator's chat: then nobody knows which one a message there answers.
 pub(crate) fn has_a_threads_question(model: &ThreadModel) -> bool {
     model.items.iter().any(|item| {
-        let ItemBody::Card { card, .. } = &item.body else {
-            return false;
-        };
-        Asks::read(card).is_some_and(|asks| {
+        Asks::of(item).is_some_and(|asks| {
             let is_question = matches!(asks.wants, Wants::Question(_));
             is_question && asks.answer.is_none() && asks.thread != model.thread.id
         })
@@ -250,10 +256,9 @@ pub(crate) fn ensure(
     let Some(Row::Item(ix)) = state.rows.get(row) else {
         return;
     };
-    let ItemBody::Card { card, .. } = &model.items[*ix].body else {
+    let Some(asks) = Asks::of(&model.items[*ix]) else {
         return;
     };
-    let Some(asks) = Asks::read(card) else { return };
     if asks.answer.is_some() || state.card_forms.contains_key(&asks.request) {
         return;
     }
@@ -285,7 +290,7 @@ pub(crate) fn render(
     if let Ok(away) = AwayLine::deserialize(&card["kind"]["away"]) {
         return away_line(thread, store, state, item, &away, p);
     }
-    if let Some(asks) = Asks::read(card) {
+    if let Some(asks) = Asks::of(item) {
         if let Some(answer) = &asks.answer {
             return answered(store, there, item, &asks, answer, p);
         }
@@ -299,7 +304,7 @@ pub(crate) fn render(
         Ok(CardKind::ThreadStarted {
             thread: id, title, ..
         }) => {
-            let who = who(there, &ThreadId(plain_id(id)), &title, "");
+            let who = who(there, &thread_in(&item.thread_id, id), &title, "");
             quiet(p)
                 .child(div().flex_none().child("Started"))
                 .child(news_name(who, item, store, p).min_w_0())
@@ -309,14 +314,17 @@ pub(crate) fn render(
             thread: Some(id),
             from,
             text,
-        }) => line(who(there, &ThreadId(plain_id(id)), &from, ":"), &text),
+        }) => line(
+            who(there, &thread_in(&item.thread_id, id), &from, ":"),
+            &text,
+        ),
         Ok(CardKind::Ended {
             thread: Some(id),
             from,
             text,
             how,
         }) => {
-            let who = who(there, &ThreadId(plain_id(id)), &from, ":");
+            let who = who(there, &thread_in(&item.thread_id, id), &from, ":");
             // Its last words say it all when it simply finished.
             let how = match how.as_str() {
                 "Finished" if !text.trim().is_empty() => String::new(),
@@ -326,6 +334,9 @@ pub(crate) fn render(
         }
         Ok(CardKind::Plan { items }) => {
             super::plan::render(thread, store, state, model, item, &items, p, cx)
+        }
+        Ok(CardKind::Artifact { .. }) if item.thread_id.is_there().is_some() => {
+            crate::workspace::machines::artifact_there(store, item, words.clone(), p)
         }
         Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
             super::artifact::chat_card(artifact, item, store, p)
@@ -386,6 +397,11 @@ fn words(
         Wants::Permission { tool, kind, .. } => permission_words(tool, kind),
         Wants::Question(question) => in_sight(&question.text),
     };
+    // On another machine: on which.
+    let is_command = matches!(&asks.wants, Wants::Permission { tool, .. } if tool.starts_with(RUN));
+    let machine = (there.machine_of(&asks.thread).filter(|_| is_command))
+        .map(|name| format!(" \u{b7} {}", one_line(name, TITLE_CHARACTERS)));
+    let machine = machine.unwrap_or_default();
     v_flex()
         .min_w_0()
         .gap(px(4.))
@@ -395,7 +411,7 @@ fn words(
                 .text_size(points(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted_foreground)
-                .child(format!("{first} \u{b7} {}", asks.who(there))),
+                .child(format!("{first} \u{b7} {}{machine}", asks.who(there))),
         )
         .child(div().min_w_0().text_size(points(14.)).child(asked))
         .children(why.map(|why| {
@@ -461,10 +477,17 @@ fn waits(
             offers_always,
             no_always,
         } => {
+            // Another machine takes a yes for good only from its own window.
+            let is_here = asks.thread.is_there().is_none();
             let is_shown = kind != "plan" && kind != "secret";
             let whole = is_shown && !tool.ends_with(NOT_ALL);
             let why = no_always.as_deref().map(in_sight);
-            (whole, is_shown && *offers_always, why, kind == "plan")
+            (
+                whole,
+                is_shown && is_here && *offers_always,
+                why,
+                kind == "plan",
+            )
         }
         Wants::Question(_) => (false, false, None, false),
     };
@@ -563,7 +586,7 @@ fn away_line(
     } else {
         AWAY_PARTS
     };
-    let (text, bold, links) = laid_out(away, count);
+    let (text, bold, links) = laid_out(away, &item.thread_id, count);
     let link = HighlightStyle {
         underline: Some(UnderlineStyle {
             thickness: px(1.),
@@ -595,7 +618,7 @@ fn away_line(
                 Some(id) => {
                     store.update(cx, |s, cx| {
                         // One that was deleted since has nothing to show.
-                        if s.workspace.thread(&id).is_some() {
+                        if s.known(&id).is_some() {
                             s.open_beside(id, cx);
                         }
                     });
@@ -615,7 +638,7 @@ type Range = std::ops::Range<usize>;
 type Link = (Range, Option<ThreadId>);
 
 /// The line's text, what of it is bold, and its links.
-fn laid_out(away: &AwayLine, count: usize) -> (String, Vec<Range>, Vec<Link>) {
+fn laid_out(away: &AwayLine, chat: &ThreadId, count: usize) -> (String, Vec<Range>, Vec<Link>) {
     let (mut text, mut bold, mut links) = (String::new(), vec![], vec![]);
     for piece in away.pieces(count) {
         let start = text.len();
@@ -624,7 +647,7 @@ fn laid_out(away: &AwayLine, count: usize) -> (String, Vec<Range>, Vec<Link>) {
         match piece {
             Piece::Bold(_) => bold.push(range),
             Piece::Text(_) => {}
-            Piece::Part(part) => links.push((range, Some(ThreadId(plain_id(part.thread))))),
+            Piece::Part(part) => links.push((range, Some(thread_in(chat, part.thread)))),
             Piece::More(_) => links.push((range, None)),
         }
     }
@@ -693,7 +716,7 @@ mod tests {
             "thread": THREAD, "threadTitle": "Fix it", "requestID": REQUEST, "tool": tool, "toolKind": kind,
             "offersAlways": false,
         }}});
-        Asks::read(&card).unwrap()
+        Asks::read(&card, &ThreadId::new()).unwrap()
     }
 
     #[test]
@@ -701,6 +724,17 @@ mod tests {
         let asks = permission("Run: ls", "execute");
         assert_eq!(asks.thread.0, THREAD.to_lowercase());
         assert_eq!(asks.request.0, REQUEST.to_lowercase());
+    }
+
+    #[test]
+    fn what_another_machine_names_is_never_a_thread_or_a_request_here() {
+        let card = json!({"id": THREAD, "kind": {"permission": {
+            "thread": THREAD, "threadTitle": "Fix it", "requestID": REQUEST, "tool": "Run: ls", "toolKind": "execute",
+            "offersAlways": false,
+        }}});
+        let asks = Asks::read(&card, &ThreadId::there("key", "CHAT")).unwrap();
+        assert_eq!(asks.thread, ThreadId::there("key", THREAD));
+        assert_ne!(asks.request.0, REQUEST.to_lowercase());
     }
 
     #[test]
@@ -723,7 +757,7 @@ mod tests {
                     "isSecret": is_secret, "positionIndex": 0, "positionCount": 1,
                 },
             }}});
-            Asks::read(&card).unwrap()
+            Asks::read(&card, &ThreadId::new()).unwrap()
         };
         assert!(question(false).form().is_some());
         assert!(question(true).form().is_none());
@@ -749,7 +783,7 @@ mod tests {
             vec![part(1, "One"), part(2, "T\nwo"), part(3, "Three")],
             "1 h".into(),
         );
-        let (text, bold, links) = laid_out(&away, 2);
+        let (text, bold, links) = laid_out(&away, &ThreadId::new(), 2);
         assert_eq!(text, "Finished: One and T wo. +1 more");
         assert_eq!(&text[bold[0].clone()], "Finished:");
         let words = links

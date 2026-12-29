@@ -519,6 +519,16 @@ where
                         let door = hub.door.clone();
                         tokio::spawn(crate::door::forward_asks(door, sub_id, out_tx.clone()))
                     }
+                    // (Only the app on this computer: anybody else is
+                    // told by the core that there is no such thing.)
+                    Topic::Machines if remote.is_none() => {
+                        let door = hub.door.clone();
+                        tokio::spawn(crate::door::forward_machines(door, sub_id, out_tx.clone()))
+                    }
+                    Topic::Thread(id) if remote.is_none() && id.is_there().is_some() => {
+                        let door = hub.door.clone();
+                        tokio::spawn(crate::door::forward_chat(door, id, sub_id, out_tx.clone()))
+                    }
                     Topic::AgentSetup => {
                         tokio::spawn(forward_agents(core.clone(), sub_id, out_tx.clone()))
                     }
@@ -647,6 +657,14 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             crate::door::of(hub)?.confirm(allow, code).await;
             Ok(Response::Ok)
         }
+        Request::Machine { machine, act } => {
+            match crate::door::of(hub)?.act(machine, act).await {
+                Ok(None) => Ok(Response::Ok),
+                Ok(Some(folders)) => Ok(Response::MachineFolders { folders }),
+                // For the person, in plain words.
+                Err(why) => Err(ErrorBody::new(ErrorCode::Unsupported, why)),
+            }
+        }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.
         Request::ReloadConfig => {
@@ -680,7 +698,11 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
             | Snapshot::Terminal { seq, .. }
             | Snapshot::Page { seq, .. }
             | Snapshot::Device { seq, .. } => *seq,
-            Snapshot::Devices { .. } | Snapshot::Door { .. } | Snapshot::AgentSetup { .. } => 0,
+            Snapshot::Devices { .. }
+            | Snapshot::Door { .. }
+            | Snapshot::Machines { .. }
+            | Snapshot::MachineChat { .. }
+            | Snapshot::AgentSetup { .. } => 0,
         };
         if out
             .send(ServerMsg::Snapshot { sub_id, snapshot })
@@ -1055,6 +1077,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
         | Topic::Door
         | Topic::DoorPage
         | Topic::DoorAsks
+        | Topic::Machines
         | Topic::AgentSetup => false,
     }
 }

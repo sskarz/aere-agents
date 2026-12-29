@@ -7,6 +7,7 @@ use crate::folder_search::{FolderSearch, FolderSearchEvent};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
+use crate::workspace::machines::{Elsewhere, PickedThere, where_tiles};
 use crate::{ink, project_icon};
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
@@ -17,10 +18,10 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     FoundFolder, MAX_PROJECT_FOLDERS, NewIcon, PickedFolder, Project, Request, Response, Stamp,
@@ -60,6 +61,12 @@ pub(crate) struct ProjectSheet {
     picks_icon: bool,
     /// On another computer a folder is found by its name.
     search: Option<Entity<FolderSearch>>,
+    /// It is made on another machine.
+    elsewhere: Option<(Entity<Elsewhere>, Subscription)>,
+    /// How often another place was picked: what belongs to it fades in.
+    switched: usize,
+    /// The name is that of the folder there that was picked: another folder brings its own.
+    name_of_folder: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -74,6 +81,22 @@ pub(crate) fn new_project(
     cx: &mut App,
 ) -> Entity<ProjectSheet> {
     open(store, For::New(from), folders, window, cx)
+}
+
+/// The sheet for a new project on this machine of the person's, or on this one.
+pub(crate) fn new_project_on(
+    store: &Entity<AppStore>,
+    machine: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let sheet = new_project(store, vec![], None, window, cx);
+    if machine.is_some() {
+        sheet.update(cx, |sheet, cx| {
+            sheet.go_to(machine, window, cx);
+            sheet.switched = 0;
+        });
+    }
 }
 
 /// The sheet with a project's name, icon and folders.
@@ -99,6 +122,7 @@ fn open(
     window.subscribe(&sheet, cx, closes).detach();
     let content = sheet.clone();
     window.open_dialog(cx, move |dialog, window, _| {
+        let entered = content.clone();
         dialog
             .centered()
             .w(crate::theme::dialog_width(window, WIDTH))
@@ -106,17 +130,19 @@ fn open(
             .close_button(false)
             // What was typed isn't lost to a click beside it.
             .overlay_closable(false)
-            // Return is the name field's or the list's, and may make nothing yet.
-            .on_ok({
-                let sheet = content.clone();
-                move |_, window, cx| {
-                    sheet.update(cx, |sheet, cx| {
-                        if sheet.keys.is_focused(window) {
+            // Return makes it wherever it is pressed, if there is enough to make it.
+            .on_ok(move |_, window, cx| {
+                let entered = entered.clone();
+                window.defer(cx, move |window, cx| {
+                    entered.update(cx, |sheet, cx| {
+                        // (In the search for a folder it picks the folder.)
+                        let search = sheet.search.as_ref().map(|it| it.focus_handle(cx));
+                        if !search.is_some_and(|it| it.contains_focused(window, cx)) {
                             sheet.create(cx);
                         }
                     });
-                    false
-                }
+                });
+                false
             })
             .child(content.clone())
     });
@@ -155,6 +181,17 @@ impl ProjectSheet {
             }
             _ => {}
         });
+        let mut subs = vec![typed];
+        if matches!(what, For::New(_)) {
+            subs.push(cx.observe(&store, |this, _, cx| {
+                // The machine that was picked may be taken off the list meanwhile.
+                if (this.elsewhere.as_ref()).is_some_and(|(there, _)| there.read(cx).is_gone(cx)) {
+                    this.is_making = false;
+                    (this.elsewhere, this.problem) = (None, None);
+                }
+                cx.notify();
+            }));
+        }
         let mut this = Self {
             store,
             what,
@@ -170,7 +207,10 @@ impl ProjectSheet {
             problem: None,
             picks_icon: false,
             search: None,
-            _subs: vec![typed],
+            elsewhere: None,
+            switched: 0,
+            name_of_folder: None,
+            _subs: subs,
         };
         if this.store.read(cx).is_elsewhere() {
             this.searches(window, cx);
@@ -191,7 +231,62 @@ impl ProjectSheet {
     /// A name takes a letter. (And what a folder is has to be known, or its threads would work in it together.)
     fn can_create(&self, cx: &App) -> bool {
         let has_letter = self.typed_name(cx).chars().any(char::is_alphabetic);
-        has_letter && self.looking.is_empty() && !self.is_making
+        let may_be_there = match &self.elsewhere {
+            Some((there, _)) => there.read(cx).may_make(cx),
+            None => self.looking.is_empty(),
+        };
+        has_letter && may_be_there && !self.is_making
+    }
+
+    /// Where it is made: `None` is here.
+    fn go_to(&mut self, machine: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.elsewhere.as_ref();
+        if self.is_making || at.map(|(at, _)| at.read(cx).machine()) == machine.as_deref() {
+            return;
+        }
+        self.problem = None;
+        self.switched += 1;
+        self.elsewhere = machine.map(|machine| {
+            let store = self.store.clone();
+            let there = cx.new(|cx| Elsewhere::new(&store, machine, cx));
+            let picked = cx.subscribe_in(&there, window, |this, _, picked, window, cx| {
+                this.took(picked, window, cx);
+            });
+            (there, picked)
+        });
+        cx.notify();
+    }
+
+    fn took(&mut self, picked: &PickedThere, window: &mut Window, cx: &mut Context<Self>) {
+        self.problem = None;
+        let typed = self.typed_name(cx);
+        if let PickedThere(Some(name)) = picked
+            && (typed.is_empty() || Some(&typed) == self.name_of_folder.as_ref())
+        {
+            self.name_of_folder = Some(name.trim().to_owned());
+            let name = name.clone();
+            (self.name).update(cx, |field, cx| field.set_value(name, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn create_there(&mut self, there: &Entity<Elsewhere>, cx: &mut Context<Self>) {
+        let (name, icon, this) = (self.typed_name(cx), self.icon(), cx.weak_entity());
+        there.update(cx, |there, cx| {
+            there.make(name, &icon, cx, move |answer, cx| {
+                _ = this.update(cx, |this, cx| {
+                    this.is_making = false;
+                    cx.notify();
+                    match answer {
+                        Ok(()) => cx.emit(Done),
+                        Err(why) => this.problem = Some(why.into()),
+                    }
+                });
+            });
+        });
+        self.is_making = true;
+        self.problem = None;
+        cx.notify();
     }
 
     /// One more folder, at its place in the list at once. What it is the engine says: it may be on its computer only.
@@ -379,6 +474,10 @@ impl ProjectSheet {
     fn create(&mut self, cx: &mut Context<Self>) {
         if !self.can_create(cx) {
             return;
+        }
+        if let Some((there, _)) = &self.elsewhere {
+            let there = there.clone();
+            return self.create_there(&there, cx);
         }
         let name = self.typed_name(cx);
         let folders: Vec<PickedFolder> = (self.folders.iter())
@@ -587,8 +686,17 @@ impl ProjectSheet {
             .context_menu(items)
     }
 
-    /// Everything about its folders, for a project on the engine's computer.
+    /// Everything about its folders.
     fn render_folders(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some((there, _)) = &self.elsewhere {
+            let (its, heading) = (there.read(cx), there.read(cx).heading(cx));
+            let can_look = its.problem(cx).is_none();
+            return v_flex()
+                .gap(px(8.))
+                .child(small_caps(&heading, p).truncate())
+                .when(can_look, |d| d.child(there.clone()))
+                .into_any_element();
+        }
         let rows: Vec<_> = (self.folders.iter().enumerate())
             .map(|(ix, folder)| {
                 let row = self.render_folder(ix, folder, p, window, cx);
@@ -653,8 +761,28 @@ impl ProjectSheet {
     }
 
     /// On which of the person's machines it is made: nothing to ask while there is only this one.
-    fn render_places(&self, _: &Palette, _: &mut Context<Self>) -> Option<AnyElement> {
-        None
+    fn render_places(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(self.what, For::New(_)) {
+            return None;
+        }
+        let picked = self.elsewhere.as_ref();
+        let picked = picked.map(|(there, _)| there.read(cx).machine().to_owned());
+        let this = cx.weak_entity();
+        let tiles = where_tiles(
+            &self.store,
+            picked.as_deref(),
+            p,
+            cx,
+            move |machine, window, cx| {
+                _ = this.update(cx, |this, cx| this.go_to(machine, window, cx));
+            },
+        )?;
+        let places = v_flex()
+            .mb(px(22.))
+            .gap(px(8.))
+            .child(small_caps("WHERE IT LIVES", p))
+            .child(tiles);
+        Some(places.into_any_element())
     }
 }
 
@@ -681,7 +809,7 @@ fn picture_of(data: &str) -> Option<gpui_kit::ImageSource> {
     crate::pictures::SafeImage::small(gpui_kit::ImageFormat::Png, png).map(Into::into)
 }
 
-fn small_caps(text: &'static str, p: &Palette) -> gpui_kit::Div {
+fn small_caps(text: &str, p: &Palette) -> gpui_kit::Div {
     div()
         .text_size(px(10.5))
         .line_height(px(14.))
@@ -707,7 +835,29 @@ impl Render for ProjectSheet {
             .px(px(6.))
             .child(ink::outline(Corners::Row, p.foreground))
             .child(Input::new(&self.name).appearance(false).w_full());
-        let create = Button::new("project-create");
+        let folders = div().child(self.render_folders(&p, window, cx));
+        let folders = match self.switched > 0 && !cx.reduce_motion() {
+            true => folders
+                .with_animation(
+                    ("project-place", self.switched),
+                    Animation::new(std::time::Duration::from_millis(200)),
+                    |d, along| d.opacity(along),
+                )
+                .into_any_element(),
+            false => folders.into_any_element(),
+        };
+        // What keeps it from being made there, else what came of the last try.
+        let there = self.elsewhere.as_ref();
+        let problem = there.and_then(|(there, _)| there.read(cx).problem(cx));
+        let problem = problem.map(SharedString::from).or(self.problem.clone());
+        let problem = problem.filter(|_| !self.is_making);
+        let create = Button::new("project-create")
+            .primary()
+            .label(button)
+            .min_w(px(90.))
+            .cursor_pointer()
+            .disabled(!self.can_create(cx))
+            .on_click(cx.listener(|this, _, _, cx| this.create(cx)));
         #[cfg(all(test, feature = "test-support"))]
         let create = create.debug_selector(|| "create project".into());
         let sheet = v_flex().id("project-sheet");
@@ -731,8 +881,8 @@ impl Render for ProjectSheet {
                     .child(name),
             )
             .children(self.render_places(&p, cx))
-            .child(self.render_folders(&p, window, cx))
-            .children(self.problem.clone().map(|problem| {
+            .child(folders)
+            .children(problem.map(|problem| {
                 div()
                     .mt(px(16.))
                     .text_size(px(12.5))
@@ -751,15 +901,7 @@ impl Render for ProjectSheet {
                             .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Done))),
                     )
-                    .child(
-                        create
-                            .primary()
-                            .label(button)
-                            .min_w(px(90.))
-                            .cursor_pointer()
-                            .disabled(!self.can_create(cx))
-                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
-                    ),
+                    .child(create),
             )
     }
 }

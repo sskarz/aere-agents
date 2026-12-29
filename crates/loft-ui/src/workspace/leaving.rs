@@ -68,6 +68,9 @@ impl WorkspaceView {
             return self.hide_dock(window, cx);
         }
         let innermost = self.innermost(cx);
+        if innermost != Innermost::Page && self.store.read(cx).place_shown().is_some() {
+            return self.close_place(cx);
+        }
         let shown = self.store.read(cx).selected.clone();
         match innermost {
             Innermost::Nothing => {}
@@ -124,6 +127,9 @@ impl WorkspaceView {
         let shown = store.selected.as_ref();
         let thread = shown.and_then(|id| store.workspace.thread(id));
         let is_covered = store.automations_open || store.inbox_open || store.board_open;
+        if !is_covered && store.place_shown().is_some() {
+            return self.back_in_place(cx);
+        }
         let Some(project) = thread
             .filter(|t| !is_covered && !t.is_coordinator())
             .map(|t| t.project_id.clone())

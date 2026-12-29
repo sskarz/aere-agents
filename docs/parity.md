@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 85 | 0 |
+| Has it | 87 | 0 |
 | Differs | 21 | 7 |
-| Missing | 12 | 8 |
+| Missing | 12 | 6 |
 | In work | 0 | 0 |
-| **All** | **118** | **15** |
+| **All** | **120** | **13** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -29,7 +29,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Has it** (`ui/workspace/side_lists.rs`, `side_menus.rs`): what the menu still lacks belongs to other rows (coordinator, archive). Pinning is under "More" | – | no |
 | "Archived" projects with their count under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
 | Chats list: agent's logo, title, how long ago, last used first, all of them | **Has it** (`ui/workspace/side_lists.rs`). A chat with something new isn't marked in the list, as today | – | no |
-| Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Missing**: machines can be connected (`ui/settings/machines.rs`), but their projects and chats aren't shown. Only a separate window on an SSH host exists (`ui/remote.rs`) | large | yes |
+| Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Has it** (`ui/workspace/machines/rows.rs`; the page of a project or chat there, with its question cards, is `page.rs`, `transcript.rs` and `ask.rs` beside it) | – | no |
 | Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Has it** (`ui/workspace/side_menus.rs`): agentloft's own entries are under "More". "Show Files" outside a Mac | – | no |
 | Double-click a row to rename it | **Has it** (`start_rename`) | – | no |
 | Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Has it** (`ui/workspace/cue_button.rs`, `aere-cue/src/peek.rs`), at the foot of the sidebar. His hello when a pane opens is left out: here it is always open | – | no |
@@ -182,7 +182,9 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`) | – | no |
-| New project or chat on another machine ("Where") | **Missing** (comes with machines in the sidebar) | medium | yes |
+| New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
+| "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Missing**: such a link opens this computer's own address | medium | no |
+| An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Missing** | large | no |
 | Cue, "Playful" (`cue-mascot.md`) | **Has it** (`aere-cue`), only in fewer places | – | no |
 
 ## In the Rust app, not in today's

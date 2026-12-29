@@ -1,19 +1,20 @@
 //! Two machines that are connected with each other. Both are ours, without a socket or a clock.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use aere_secure::{Gate, Identity, Pairing, Way, sign_of};
-use aere_wire::{About, Greeting, Refusal, Route};
-use loft_protocol::{DoorConnecting, DoorMachineState};
+use aere_wire::{About, Greeting, Id, Refusal, Route};
+use loft_protocol::{DoorConnecting, DoorMachineState, MachineAct, MachineState, Request};
+use tokio::sync::Notify;
 
 use super::fake::project;
 use super::room::Room;
 use crate::host::Out;
-use crate::reach::{Do, Found, Others};
+use crate::reach::{Came, Do, Found, Others};
 
 struct Machine {
     room: Room,
@@ -778,6 +779,29 @@ async fn one_that_forgot_this_machine_can_be_connected_again() {
     two.are_connected();
 }
 
+/// The app comes back to an engine that has just started: it asks for the chat on its screen before there are lines.
+#[tokio::test]
+async fn a_chat_that_was_asked_for_before_the_line_is_left_again() {
+    let mut two = Two::connected().await;
+    let machine = two.id(1);
+    let chat = two.seen(0, &[HERE]).projects[0].threads[0].id.clone();
+    let chat: Id = chat.parse().expect("an id");
+    two.break_lines();
+    let one = &mut two.all[0];
+    let (next, places) = (Arc::new(AtomicU64::new(100)), one.others.places().to_vec());
+    let identity = one.room.identity.clone();
+    one.others = Others::new(identity, "Workshop", "linux", next, places);
+    let now = one.room.now.steady;
+    let named = (machine.clone(), "Mac mini");
+    (one.others).read(1, named, chat, Arc::new(Notify::new()), now);
+    two.look(0, true);
+    two.settle().await;
+    assert!(!two.all[0].others.tell(1, 5_000).is_empty());
+    assert_eq!(two.all[0].others.watched(&machine), 1);
+    two.all[0].others.leave(1);
+    assert_eq!(two.all[0].others.watched(&machine), 0);
+}
+
 /// Any program can write into the file with the list.
 #[tokio::test]
 async fn one_that_nobody_allowed_here_is_never_opened() {
@@ -916,4 +940,209 @@ async fn it_says_where_it_is_now() {
     assert_ne!(there.places()[0].route, Some(newer.clone()));
     two.wait(3).await;
     assert_eq!(two.all[1].others.places()[0].route, Some(newer));
+}
+
+// What the app sees of them
+
+const HERE: [u8; 4] = [192, 0, 2, 7];
+const TAILNET: [u8; 4] = [100, 64, 0, 9];
+
+impl Two {
+    fn seen(&self, at: usize, own: &[[u8; 4]]) -> loft_protocol::Machine {
+        let own: Vec<_> = own.iter().map(|it| IpAddr::from(*it)).collect();
+        let one = &self.all[at];
+        let mut all = one
+            .others
+            .machines(one.room.host.gate.devices(), &own, "this one");
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
+    /// What came of it, once everything went where it goes.
+    async fn does(&mut self, at: usize, act: MachineAct) -> Option<Came> {
+        let (done, mut is_done) = tokio::sync::oneshot::channel();
+        let id = self.id(1 - at);
+        let one = &mut self.all[at];
+        one.others.act(&id, act, done, one.room.now.steady);
+        self.settle().await;
+        self.wait(1).await;
+        is_done.try_recv().ok()
+    }
+}
+
+#[tokio::test]
+async fn the_app_sees_what_is_there_and_why_it_isnt() {
+    use loft_protocol::MachineTrouble as Why;
+    let mut two = Two::connected().await;
+    let seen = two.seen(0, &[HERE]);
+    assert_eq!(seen.state, MachineState::On);
+    assert_eq!((seen.stale_since_ms, seen.last_seen_ms), (None, None));
+    let names: Vec<_> = seen.projects.iter().map(|one| &*one.name).collect();
+    assert_eq!(names, ["App", "App 2"]);
+    assert!(seen.agents.is_some_and(|agents| !agents.is_empty()));
+
+    // It goes away: what it said stays, and it is known since when.
+    two.is_near = false;
+    two.break_lines();
+    let lost = two.seen(0, &[HERE]);
+    assert_eq!(lost.projects, seen.projects);
+    assert!(lost.stale_since_ms.is_some_and(|at| at > 0));
+    assert!(!lost.is_on());
+    two.wait(30).await;
+    let why = |two: &Two, own: &[[u8; 4]]| match two.seen(0, own).state {
+        MachineState::Trouble { why } => why,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(why(&two, &[HERE]), Why::Asleep);
+    assert_eq!(why(&two, &[[10, 0, 0, 1]]), Why::Elsewhere);
+    assert_eq!(why(&two, &[]), Why::Offline);
+    let far = Route {
+        addresses: vec!["192.0.2.1".into(), "100.64.0.1".into()],
+        port: 47_370,
+    };
+    let id = two.id(1);
+    let one = &mut two.all[0];
+    let about = About {
+        kind: "linux".into(),
+        route: Some(far),
+    };
+    let gate = &one.room.host.gate;
+    one.others.is_mutual(&id, about, gate, one.room.now);
+    two.wait(30).await;
+    assert_eq!(why(&two, &[[10, 0, 0, 1]]), Why::TailscaleOff);
+    assert_eq!(why(&two, &[[10, 0, 0, 1], TAILNET]), Why::Asleep);
+    assert!(two.seen(0, &[HERE, TAILNET]).has_tailscale);
+    assert!(!two.seen(0, &[HERE]).has_tailscale);
+
+    // The person doesn't wait for its turn.
+    two.is_near = true;
+    assert_eq!(two.does(0, MachineAct::TryAgain).await, Some(Ok(None)));
+    assert!(two.seen(0, &[HERE]).is_on());
+}
+
+/// When Aere opens, before that machine has said anything.
+#[tokio::test]
+async fn its_projects_are_there_at_once_the_next_time() {
+    let mut two = Two::connected().await;
+    let name = " Shed\u{202E}\n ".to_owned();
+    two.does(0, MachineAct::Rename { name }).await;
+    let kept = serde_json::to_string(two.all[0].others.places()).expect("json");
+    let one = &two.all[0];
+    let next = Arc::new(AtomicU64::new(9_000));
+    let places = serde_json::from_str(&kept).expect("places");
+    let again = Others::new(one.room.identity.clone(), "W", "linux", next, places);
+    let seen = again.machines(one.room.host.gate.devices(), &[], "this one");
+    assert_eq!(
+        (&*seen[0].name, &seen[0].state),
+        ("Shed", &MachineState::Off)
+    );
+    assert_eq!(seen[0].projects.len(), 2);
+    assert!(seen[0].chats.is_empty(), "those aren't kept");
+    // Its own name again.
+    let name = "  ".to_owned();
+    two.does(0, MachineAct::Rename { name }).await;
+    assert_ne!(two.seen(0, &[HERE]).name, "Shed");
+}
+
+/// Each says itself what it is called.
+#[tokio::test]
+async fn one_that_calls_itself_like_this_one_is_told_apart() {
+    let mut two = Two::connected().await;
+    let name = two.seen(0, &[HERE]).name;
+    let one = &two.all[0];
+    let devices = one.room.host.gate.devices();
+    let same = one.others.machines(devices, &[], &name.to_uppercase());
+    assert!(
+        same[0].name.starts_with(&format!("{name} \u{00B7} ")),
+        "{}",
+        same[0].name
+    );
+    // What the person called it is theirs.
+    let own = "Shed".to_owned();
+    two.does(0, MachineAct::Rename { name: own }).await;
+    let one = &two.all[0];
+    let devices = one.room.host.gate.devices();
+    assert_eq!(one.others.machines(devices, &[], "Shed")[0].name, "Shed");
+}
+
+#[tokio::test]
+async fn the_person_does_things_there() {
+    let mut two = Two::connected().await;
+    let project = two.seen(0, &[HERE]).projects[0].clone();
+    let rename = |name: &str| MachineAct::RenameProject {
+        project: project.id.clone(),
+        name: name.into(),
+    };
+    assert_eq!(two.does(0, rename("Site")).await, Some(Ok(None)));
+    let told = two.all[1].room.engine.told();
+    let is_it =
+        |ask: &Request| matches!(ask, Request::RenameProject { name, .. } if name == "Site");
+    assert!(told.iter().any(is_it), "{told:?}");
+    let chat = Id::new().to_string();
+    let new = MachineAct::NewChat {
+        chat: chat.clone(),
+        folder: None,
+        agent: None,
+        text: "Good morning".into(),
+    };
+    assert_eq!(two.does(0, new).await, Some(Ok(None)));
+    let seen = two.seen(0, &[HERE]);
+    assert!(
+        seen.chats
+            .iter()
+            .any(|one| one.id.eq_ignore_ascii_case(&chat))
+    );
+
+    // Somebody looks at it, in two windows.
+    let id: Id = chat.parse().expect("an id");
+    let (machine, wake) = (two.id(1), Arc::new(Notify::new()));
+    for reader in [1, 2] {
+        let one = &mut two.all[0];
+        let now = one.room.now.steady;
+        one.others
+            .read(reader, (machine.clone(), "Mac mini"), id, wake.clone(), now);
+    }
+    two.settle().await;
+    for reader in [1, 2] {
+        let told = two.all[0].others.tell(reader, 5_000);
+        assert!(!told.is_empty());
+        assert_eq!(two.all[0].others.tell(reader, 5_000), []);
+    }
+    two.all[0].others.leave(1);
+    assert_eq!(two.all[0].others.tell(1, 5_000), []);
+
+    // What makes no sense goes nowhere, and what can't be done says so.
+    let nonsense = MachineAct::Stop {
+        chat: "../x".into(),
+    };
+    assert!(matches!(two.does(0, nonsense).await, Some(Err(_))));
+    let long = MachineAct::Send {
+        project: None,
+        chat: Some(chat),
+        text: "x".repeat(200_000),
+    };
+    assert!(matches!(two.does(0, long).await, Some(Err(_))));
+    two.is_near = false;
+    two.break_lines();
+    assert!(matches!(two.does(0, rename("Shop")).await, Some(Err(_))));
+    let gone = two.id(1);
+    two.all[0].others.remove(&gone);
+    assert!(matches!(two.does(0, rename("Shop")).await, Some(Err(_))));
+}
+
+#[tokio::test]
+async fn the_folders_there_are_shown() {
+    let mut two = Two::connected().await;
+    let came = two.does(0, MachineAct::Folders { path: None }).await;
+    let Some(Ok(Some(folders))) = came else {
+        panic!("{came:?}");
+    };
+    assert_eq!(folders.problem, None);
+    assert!(!folders.folders.is_empty() || !folders.recent.is_empty());
+    let path = Some("/nowhere at all".to_owned());
+    let came = two.does(0, MachineAct::Folders { path }).await;
+    let Some(Ok(Some(folders))) = came else {
+        panic!("{came:?}");
+    };
+    assert!(folders.folders.is_empty() && folders.problem.is_some());
 }

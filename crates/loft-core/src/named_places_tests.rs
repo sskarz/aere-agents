@@ -4,7 +4,7 @@
 use crate::named_projects_tests::{Home, fake, picked, project_in, real, thread_in};
 use crate::tests::{git, thread_snapshot, wait_for};
 use loft_protocol::{
-    Event, FsRoot, HarnessId, Project, Request, Response, Thread, ThreadStatus, ThreadWorkspace,
+    Event, HarnessId, Project, Request, Response, Thread, ThreadStatus, ThreadWorkspace,
     WorkbenchPart,
 };
 use std::path::{Path, PathBuf};
@@ -545,7 +545,7 @@ async fn files_are_read_through_the_links_of_a_workbench_only() {
     }
     let reads = async |path: &str| {
         let read = Request::ReadFile {
-            root: FsRoot::Thread(thread.id.clone()),
+            root: loft_protocol::FsRoot::Thread(thread.id.clone()),
             rel_path: path.into(),
             offset: 0,
         };

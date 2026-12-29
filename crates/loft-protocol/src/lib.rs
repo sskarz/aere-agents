@@ -13,6 +13,7 @@ pub mod devices;
 pub mod door;
 pub mod earlier;
 pub mod ids;
+pub mod machines;
 pub mod model;
 pub mod pages;
 pub mod pay;
@@ -30,6 +31,7 @@ pub use devices::*;
 pub use door::*;
 pub use earlier::*;
 pub use ids::*;
+pub use machines::*;
 pub use model::*;
 pub use pages::*;
 pub use pay::*;
@@ -1084,6 +1086,12 @@ pub enum Request {
         #[serde(default)]
         code: String,
     },
+    /// What the person does on another one of their machines ([`Machine::id`]). Answered once that machine did it, or said why not.
+    Machine {
+        machine: String,
+        #[serde(flatten)]
+        act: MachineAct,
+    },
     /// Agent-facing thread queries (ADR-0013). agentloft's own, kept for
     /// merges from there, as `SpawnThread` is.
     ListThreads {
@@ -1609,6 +1617,8 @@ pub enum Topic {
     /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
     /// may ask while no page is open. Nobody is reached because of this.
     DoorAsks,
+    /// The person's other machines with their projects and chats ([`Machine`]). While somebody follows this, there are lines to them.
+    Machines,
     /// The agents that are being set up or signed in to ([`AgentSetup`]).
     AgentSetup,
 }
@@ -1783,6 +1793,9 @@ pub enum Response {
     },
     DirListing {
         entries: Vec<DirEntry>,
+    },
+    MachineFolders {
+        folders: MachineFolders,
     },
     File {
         file: FileContent,
@@ -2080,6 +2093,20 @@ pub enum Snapshot {
     },
     /// Comes again whenever something changed.
     Door { status: DoorStatus },
+    /// Comes again whenever something changed.
+    Machines {
+        machines: Vec<Machine>,
+        /// What this computer is called, and what it is, for its own heading beside theirs.
+        #[serde(default)]
+        here: String,
+        #[serde(default)]
+        here_kind: String,
+    },
+    /// Beside a thread of another machine's ([`ThreadId::there`]), before it and whenever this changed.
+    MachineChat {
+        thread_id: ThreadId,
+        state: MachineChatState,
+    },
     /// Comes again whenever something changed.
     AgentSetup { agents: Vec<AgentSetup> },
     /// A device as it is now, with its latest picture if it has one.

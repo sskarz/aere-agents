@@ -88,6 +88,7 @@ mod find;
 mod handoff;
 mod header;
 mod leaving;
+pub(crate) mod machines;
 mod message_box;
 mod new_chat;
 mod projects;
@@ -331,7 +332,8 @@ pub struct WorkspaceView {
     pub(crate) sidebar_open: bool,
     /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
     /// picking something else closes the sidebar that covers it.
-    shown: Option<(Option<ThreadId>, bool, bool, bool)>,
+    #[expect(clippy::type_complexity, reason = "only ever compared")]
+    shown: Option<(Option<ThreadId>, Option<machines::Place>, bool, bool, bool)>,
     /// The sidebar's width this frame (the whole screen on a phone).
     sidebar_width: f32,
     pub panel: Entity<WorkbenchPanel>,
@@ -369,6 +371,8 @@ pub struct WorkspaceView {
     details_inset: f32,
     /// Cue, in the chat that has the focus.
     pub(crate) cue: Entity<crate::cue::CueView>,
+    /// The person's other machines.
+    there: machines::InWindow,
     /// Cue at the foot of the sidebar.
     cue_button: Entity<cue_button::CueButton>,
     /// The card floats over the conversation (one pane) rather than
@@ -531,6 +535,8 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }),
+            // Another window folded a machine's rows.
+            cx.observe_global::<machines::Folded>(|_, cx| cx.notify()),
             // Follow the system light/dark switch when theme = "system".
             cx.observe_window_appearance(window, |_, _, cx| theme::apply(cx)),
             // Switching native tabs: refresh the tab strip. Back from
@@ -597,6 +603,7 @@ impl WorkspaceView {
             search_open: false,
             welcomed: false,
             first_start: None,
+            there: Default::default(),
             runs_when_open: None,
             ready_to_type: None,
             tucked: None,
@@ -704,6 +711,7 @@ impl WorkspaceView {
                 }
                 format!("{} — {project}", t.title)
             })
+            .or_else(|| machines::title(store))
             .unwrap_or_else(|| "Agentloft".into());
         if title != self.window_title {
             window.set_window_title(&title);
@@ -6366,6 +6374,7 @@ impl Render for WorkspaceView {
         };
         self.details_inset = 0.;
         self.details_float = false;
+        let there = self.place_page(window, cx);
         let body = match selected {
             _ if inbox_open => {
                 let store = self.store.clone();
@@ -6390,6 +6399,10 @@ impl Render for WorkspaceView {
                     .clone()
                     .into_any_element()
             }
+            _ if let Some(page) = &there => {
+                self.welcomed = false;
+                page.clone().into_any_element()
+            }
             Some(thread) => {
                 self.welcomed = false;
                 self.first_start = None;
@@ -6405,6 +6418,7 @@ impl Render for WorkspaceView {
         self.sidebar_width = if phone { width } else { SIDEBAR_WIDTH };
         let shown = (
             self.store.read(cx).selected.clone(),
+            self.store.read(cx).place_shown().cloned(),
             automations_open,
             inbox_open,
             board_open,
@@ -6412,7 +6426,7 @@ impl Render for WorkspaceView {
         // (Or opened on one: straight to the thread it was on.)
         let picked = match &self.shown {
             Some(before) => *before != shown,
-            None => shown.0.is_some(),
+            None => shown.0.is_some() || shown.1.is_some(),
         };
         if phone && picked {
             self.sidebar_open = false;
@@ -6549,7 +6563,11 @@ impl Render for WorkspaceView {
             self.sides.fit(panel_min, panel_max);
         }
         let corner = self.corner(header_title.is_some(), &p, window, cx);
-        let header = self.render_header(header_title, beside, &p, window, cx);
+        let header = match &there {
+            Some(page) => self.place_header(page, room, &p, window, cx),
+            None => self.render_header(header_title, beside, &p, window, cx),
+        };
+        self.move_machines(window, cx);
         let sidebar = (side > 0.).then(|| {
             div()
                 .flex_none()

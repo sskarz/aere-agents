@@ -8,6 +8,8 @@
 
 #[path = "workspace/deleting_tests.rs"]
 mod deleting;
+#[path = "workspace/machines_tests.rs"]
+mod machines;
 #[path = "workspace/box_window_tests.rs"]
 mod message_box;
 #[path = "project/window_tests.rs"]

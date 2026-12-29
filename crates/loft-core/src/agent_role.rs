@@ -402,6 +402,8 @@ impl Core {
             Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 return Err(not_an_agents("Letting other machines in"));
             }
+            // What the person may do there, their agents here may not.
+            Request::Machine { .. } => return Err(not_an_agents("Using another machine")),
             Request::Shutdown { .. } => return Err(not_an_agents("Stopping the app")),
 
             // Speaking as the person, and what they do to threads.

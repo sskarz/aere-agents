@@ -386,6 +386,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_remove` | no | no | |
 | `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
+| `machine` | no | no | What the person does on another machine from here. That machine decides what this one may do there, as it does for an iPhone (below) |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

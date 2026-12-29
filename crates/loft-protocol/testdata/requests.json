@@ -194,6 +194,7 @@
     {"op": "door_remove", "id": "none"},
     {"op": "door_connect", "to": "none"},
     {"op": "door_confirm", "allow": false, "code": "none"},
+    {"op": "machine", "machine": "none", "act": "try_again"},
     {"op": "voice_status"},
     {"op": "voice_download", "model": "none"},
     {"op": "voice_cancel_download", "model": "none"},

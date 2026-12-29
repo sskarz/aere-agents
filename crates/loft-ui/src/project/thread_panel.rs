@@ -44,6 +44,10 @@ pub(crate) struct Beside {
 impl AppStore {
     /// `thread` in the panel of its project's page, if that is the page that shows; else on a page of its own.
     pub(crate) fn open_beside(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        // (One on another machine has a page of its own.)
+        if thread.is_there().is_some() {
+            return self.select_thread(thread, cx);
+        }
         let Some(found) = self.workspace.thread(&thread) else {
             return;
         };

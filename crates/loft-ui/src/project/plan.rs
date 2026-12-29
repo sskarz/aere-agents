@@ -65,6 +65,9 @@ pub(super) fn render(
     };
     let opens = |number: &str| {
         let number = number.strip_prefix('t')?.parse::<u32>().ok()?;
+        if item.thread_id.is_there().is_some() {
+            return store.read(cx).numbered_there(&item.thread_id, number);
+        }
         let threads = &store.read(cx).workspace.threads;
         let there = threads
             .iter()
