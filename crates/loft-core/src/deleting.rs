@@ -11,14 +11,13 @@
 
 use crate::forks::harness_display;
 use crate::worktrees::blocking;
-use crate::{Core, CoreResult, agent_env, harness_config, internal, lock};
-use anyhow::Context as _;
+use crate::{Core, CoreResult, agent_env, harness_config, internal, lock, workbenches};
 use loft_git::contents::{self, Contents};
 use loft_git::worktree as wt;
 use loft_protocol::{
     Deletion, DeletionId, Doomed, ErrorBody, ErrorCode, Event, HarnessId, ItemBody, ItemId, Loses,
     Project, ProjectId, Response, Takes, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
-    UnsavedCopy,
+    UnsavedCopy, WorkbenchPart,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -40,6 +39,7 @@ const MAX_OWED: usize = 300;
 /// Worktrees looked into side by side.
 const LOOKS_AT_ONCE: usize = 4;
 const UNCOMMITTED: &str = "has changes that aren't committed";
+const LOOSE: &str = "has files beside the project's folders";
 
 /// What the person deleted that isn't gone yet.
 #[derive(Default)]
@@ -52,6 +52,9 @@ pub(crate) struct Deleting {
     open: Mutex<HashMap<DeletionId, Open>>,
     /// Those that are being finished.
     going: Mutex<HashMap<DeletionId, Going>>,
+    /// Held while a thread goes for good: of two that work in one folder, the
+    /// second sees that it is the last.
+    pub last: tokio::sync::Mutex<()>,
     /// New coordinator chats that go because the ones before come back:
     /// nobody writes in them any more.
     leaves: Mutex<HashSet<ThreadId>>,
@@ -130,6 +133,42 @@ pub(crate) struct Copies {
     kept: Vec<Kept>,
 }
 
+/// A copy (a git worktree) that a thread has.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnCopy {
+    pub repo: PathBuf,
+    pub dir: PathBuf,
+    pub branch: String,
+    pub base: String,
+    /// What it is called in the thread's workbench, if it is in one.
+    pub part: Option<String>,
+}
+
+impl OwnCopy {
+    /// The workbench it is in.
+    fn bench(&self) -> Option<&Path> {
+        self.part.as_ref().and_then(|_| self.dir.parent())
+    }
+
+    /// Whether what is at its path can be it. What stands in the place of its
+    /// workbench can lead into another thread's.
+    fn is_in_place(&self) -> bool {
+        self.bench().is_none_or(workbenches::is_real)
+    }
+
+    /// What it is called among the kept ones.
+    fn name(&self) -> String {
+        let name = |dir: Option<&Path>| {
+            let name = dir.and_then(Path::file_name).unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        };
+        match &self.part {
+            Some(part) => format!("{}-{part}", name(self.bench())),
+            None => name(Some(&self.dir)),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Kept {
     path: PathBuf,
@@ -168,9 +207,29 @@ fn one_line(text: &str) -> String {
 }
 
 impl Copies {
-    /// The worktree `dir`, in which nobody works any more, goes: away if
-    /// nothing would be lost, else to the kept ones.
-    pub(crate) async fn settle(&mut self, repo: PathBuf, dir: PathBuf) {
+    /// `copy`, in which nobody works any more, goes: away if nothing would be
+    /// lost, else to the kept ones.
+    pub(crate) async fn settle(&mut self, copy: OwnCopy) {
+        let keep = self.keep;
+        let at = copy.dir.clone();
+        self.goes(at, move |to, told| settle(&copy, to, keep, told))
+            .await;
+    }
+
+    /// The same for the workbench at `bench`, once its copies were settled.
+    pub(crate) async fn settle_bench(&mut self, bench: PathBuf, parts: Vec<WorkbenchPart>) {
+        let at = bench.clone();
+        self.goes(at, move |to, told| {
+            settle_bench(&bench, &parts, to, told.is_some())
+        })
+        .await;
+    }
+
+    async fn goes(
+        &mut self,
+        at: PathBuf,
+        settle: impl FnOnce(&Path, Option<String>) -> Option<Kept> + Send + 'static,
+    ) {
         // (Read from a file, for one that the last daemon left.)
         let folder = Path::new(&self.folder);
         let to = self.root.join(
@@ -178,10 +237,8 @@ impl Copies {
                 .file_name()
                 .unwrap_or(std::ffi::OsStr::new("Project")),
         );
-        let at = dir.clone();
-        let (keep, told) = (self.keep, self.told.get(&*at.to_string_lossy()).cloned());
-        let done = tokio::task::spawn_blocking(move || settle(&repo, &dir, &to, keep, told)).await;
-        match done {
+        let told = self.told.get(&*at.to_string_lossy()).cloned();
+        match tokio::task::spawn_blocking(move || settle(&to, told)).await {
             Ok(kept) => self.kept.extend(kept),
             Err(err) => tracing::error!(%err, copy = %at.display(), "a thread's copy stays"),
         }
@@ -203,18 +260,20 @@ impl Copies {
     }
 }
 
+fn stays(path: &Path, because: &str, is_problem: bool) -> Option<Kept> {
+    Some(Kept {
+        path: path.to_owned(),
+        because: because.to_owned(),
+        is_problem,
+    })
+}
+
 /// `None`: it is as the person was told.
-fn settle(repo: &Path, dir: &Path, to: &Path, keep: bool, told: Option<String>) -> Option<Kept> {
-    if dir.symlink_metadata().is_err() {
+fn settle(copy: &OwnCopy, to: &Path, keep: bool, told: Option<String>) -> Option<Kept> {
+    let (repo, dir) = (&*copy.repo, &*copy.dir);
+    if dir.symlink_metadata().is_err() || !copy.is_in_place() {
         return None;
     }
-    let stays = |path: &Path, because: &str, is_problem| {
-        Some(Kept {
-            path: path.to_owned(),
-            because: because.to_owned(),
-            is_problem,
-        })
-    };
     // (Looked at again: the question may be a while ago.)
     let now = Contents::of(repo, dir);
     let because = now.kept_because();
@@ -222,7 +281,8 @@ fn settle(repo: &Path, dir: &Path, to: &Path, keep: bool, told: Option<String>) 
         return stays(dir, because.unwrap_or("can't be read by git"), true);
     }
     let remove = || {
-        let gone = wt::remove(repo, dir, true).and_then(|()| wt::prune(repo));
+        let holder = copy.bench().unwrap_or(dir);
+        let gone = wt::remove_beside(repo, dir, holder, true).and_then(|()| wt::prune(repo));
         if let Err(err) = &gone {
             tracing::warn!(%err, "a deleted thread's copy stays");
         }
@@ -242,7 +302,9 @@ fn settle(repo: &Path, dir: &Path, to: &Path, keep: bool, told: Option<String>) 
     if !keep && now.is_only_files() && is_as_told {
         return remove();
     }
-    match keep_copy(repo, dir, to) {
+    let kept = place_for(to, &copy.name())
+        .and_then(|place| contents::move_worktree(repo, dir, &place).map(|()| place));
+    match kept {
         Ok(place) if keep && told.is_some() => {
             tracing::info!(place = %place.display(), "kept a deleted thread's copy");
             None
@@ -261,17 +323,63 @@ fn settle(repo: &Path, dir: &Path, to: &Path, keep: bool, told: Option<String>) 
     }
 }
 
-/// Move the worktree `dir` into the folder `to`.
-fn keep_copy(repo: &Path, dir: &Path, to: &Path) -> anyhow::Result<PathBuf> {
-    let own = dir.file_name().context("no name")?.to_string_lossy();
+/// What is left of a workbench goes: links to the project's folders, never
+/// those, and what agents keep for themselves. Files that somebody put beside
+/// them are kept. `is_told`: the person knows of those.
+fn settle_bench(bench: &Path, parts: &[WorkbenchPart], to: &Path, is_told: bool) -> Option<Kept> {
+    if bench.symlink_metadata().is_err() {
+        return None;
+    }
+    if !workbenches::is_real(bench) {
+        return stays(bench, "was replaced by something else", true);
+    }
+    let mut copies = parts.iter().filter(|part| part.copy.is_some());
+    if copies.any(|part| bench.join(&part.name).symlink_metadata().is_ok()) {
+        // One had to stay where it is, and that was said.
+        return None;
+    }
+    let beside = workbenches::look_beside(bench, parts);
+    if beside.as_ref().is_ok_and(|it| it.is_known_to_git) {
+        return stays(bench, "has another copy that git knows in it", false);
+    }
+    let beside = beside.and_then(|it| workbenches::unlink_all(bench, parts).map(|()| it));
+    let gone = match beside {
+        Ok(it) if it.files == 0 && !it.has_more => wt::set_aside(bench),
+        // (There may be such a copy in what wasn't looked through.)
+        Ok(it) if it.has_more => return stays(bench, LOOSE, false),
+        Ok(_) => {
+            let name = bench.file_name().unwrap_or_default().to_string_lossy();
+            let kept = place_for(to, &name).and_then(|place| {
+                std::fs::rename(bench, &place)?;
+                Ok(place)
+            });
+            return match kept {
+                Ok(_) if is_told => None,
+                Ok(place) => stays(&place, LOOSE, false),
+                Err(err) => {
+                    tracing::warn!(%err, "a deleted thread's folder stays where it is");
+                    stays(bench, "couldn't be moved", true)
+                }
+            };
+        }
+        Err(err) => Err(err.into()),
+    };
+    gone.err().and_then(|err| {
+        tracing::warn!(%err, "a deleted thread's folder stays");
+        stays(bench, "couldn't be removed", true)
+    })
+}
+
+/// Where something called `own` can go in the folder `to`.
+fn place_for(to: &Path, own: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(!own.is_empty(), "no name");
     make_private(to)?;
-    let mut place = to.join(&*own);
+    let mut place = to.join(own);
     let mut n = 2;
     while place.symlink_metadata().is_ok() {
         place = to.join(format!("{own}-{n}"));
         n += 1;
     }
-    contents::move_worktree(repo, dir, &place)?;
     Ok(place)
 }
 
@@ -453,32 +561,67 @@ impl Core {
         }
     }
 
-    /// The worktrees that go with it and have changes nobody committed.
+    /// The copies that `thread` has: its worktree, or those in its workbench.
+    pub(crate) fn own_copies(&self, thread: &Thread, project: Option<&Project>) -> Vec<OwnCopy> {
+        match &thread.workspace {
+            ThreadWorkspace::Worktree { path, branch, base } => {
+                let repo = project.and_then(|project| self.repo_of(thread, project));
+                let copy = repo.map(|repo| OwnCopy {
+                    repo,
+                    dir: PathBuf::from(path),
+                    branch: branch.clone(),
+                    base: base.clone(),
+                    part: None,
+                });
+                copy.into_iter().collect()
+            }
+            ThreadWorkspace::Workbench { path, parts } => (parts.iter())
+                .filter_map(|part| {
+                    let copy = part.copy.as_ref()?;
+                    Some(OwnCopy {
+                        repo: PathBuf::from(&copy.repo),
+                        dir: Path::new(path).join(&part.name),
+                        branch: copy.branch.clone(),
+                        base: copy.base.clone(),
+                        part: Some(part.name.clone()),
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The copies that go with it and have changes nobody committed.
     async fn unsaved_copies(&self, doom: &Doom) -> CoreResult<Vec<UnsavedCopy>> {
-        let repo = PathBuf::from(&doom.project.root_path);
         let gone: HashSet<&ThreadId> = doom.threads.iter().map(|t| &t.id).collect();
         let all = self.with_store(|s| s.threads_and_aside())?;
         let mut seen = HashSet::new();
         let mut looks = Vec::new();
         for thread in &doom.threads {
-            let ThreadWorkspace::Worktree { path, .. } = &thread.workspace else {
+            let is_bench = matches!(thread.workspace, ThreadWorkspace::Workbench { .. });
+            let copies = self.own_copies(thread, Some(&doom.project));
+            if copies.is_empty() && !is_bench {
                 continue;
-            };
+            }
             // Somebody else goes on in it.
             let is_shared = all.iter().any(|t| {
                 !gone.contains(&t.id) && t.status != ThreadStatus::Archived && t.cwd == thread.cwd
             });
-            if is_shared || !seen.insert(path.clone()) {
+            if is_shared || !seen.insert(&thread.cwd) {
                 continue;
             }
-            looks.push((thread.clone(), PathBuf::from(path)));
+            looks.extend(copies.into_iter().map(|copy| (thread, Some(copy))));
+            looks.extend(is_bench.then_some((thread, None)));
         }
         let mut copies = Vec::new();
         for some in looks.chunks(LOOKS_AT_ONCE) {
             let looking: Vec<_> = (some.iter().cloned())
-                .map(|(thread, dir)| {
-                    let repo = repo.clone();
-                    tokio::task::spawn_blocking(move || look(&repo, &thread, &dir))
+                .map(|(thread, copy)| {
+                    let thread = thread.clone();
+                    tokio::task::spawn_blocking(move || match copy {
+                        Some(copy) => look(&thread, &copy),
+                        None => look_beside(&thread),
+                    })
                 })
                 .collect();
             for look in looking {
@@ -1315,13 +1458,40 @@ fn sessions_of(thread: &Thread) -> Vec<(String, String)> {
     all
 }
 
-/// What of the worktree `dir` of `thread` nobody committed.
-fn look(repo: &Path, thread: &Thread, dir: &Path) -> Option<UnsavedCopy> {
-    let is = Contents::of(repo, dir);
+/// What lies in the workbench of `thread` beside the project's folders.
+fn look_beside(thread: &Thread) -> Option<UnsavedCopy> {
+    let ThreadWorkspace::Workbench { path, parts } = &thread.workspace else {
+        return None;
+    };
+    let bench = Path::new(path);
+    if !workbenches::is_real(bench) {
+        return None;
+    }
+    let beside = workbenches::look_beside(bench, parts).ok()?;
+    (beside.files > 0).then(|| UnsavedCopy {
+        thread_id: thread.id.clone(),
+        number: thread.number(),
+        title: thread.title.clone(),
+        path: path.clone(),
+        files: beside.files,
+        has_more: beside.has_more,
+        always_kept: true,
+        ..UnsavedCopy::default()
+    })
+}
+
+/// What of `copy`, which `thread` has, nobody committed.
+fn look(thread: &Thread, copy: &OwnCopy) -> Option<UnsavedCopy> {
+    if !copy.is_in_place() {
+        return None;
+    }
+    let dir = &copy.dir;
+    let is = Contents::of(&copy.repo, dir);
     (is.is_listed && is.files > 0).then(|| UnsavedCopy {
         thread_id: thread.id.clone(),
         number: thread.number(),
         title: thread.title.clone(),
+        part: copy.part.clone(),
         path: dir.display().to_string(),
         files: is.files as u32,
         has_more: is.has_more,

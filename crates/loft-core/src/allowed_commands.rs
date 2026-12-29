@@ -21,11 +21,13 @@ type Commands = HashMap<String, BTreeSet<String>>;
 #[derive(Default)]
 pub(crate) struct AllowedCommands(Option<Commands>);
 
-/// Whether what is kept under `key` is about `project`: its commands, or one
-/// of its agents.
+/// Whether what is kept under `key` is about `project`: [`works_on`], after an
+/// agent and a `/` if it is about that one.
 fn is_of(key: &str, project: &ProjectId) -> bool {
-    let rest = key.strip_prefix(project.as_str());
-    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    // (What comes after it are folders, called whatever they are.)
+    let first = key.lines().next().unwrap_or_default();
+    let of = first.rsplit_once('/').map_or(first, |(_, project)| project);
+    of == project.as_str()
 }
 
 impl AllowedCommands {
@@ -114,7 +116,10 @@ impl Core {
         let mut allowed = crate::lock(&self.allowed_commands);
         let its = allowed.saved(file.as_deref()).iter();
         let its = its.filter(|(key, _)| is_of(key, project));
-        its.map(|(_, what)| what.len() as u32).sum()
+        let commands: u32 = its.map(|(_, what)| what.len() as u32).sum();
+        let mut setups = crate::lock(&self.setup_approved);
+        let setups = self.saved_setups(&mut setups).keys();
+        commands + setups.filter(|key| is_of(key, project)).count() as u32
     }
 
     /// The project is deleted: nothing is allowed there any more.
@@ -131,6 +136,13 @@ impl Core {
                 .and_then(|json| loft_config::replace_private(&file, &json))
         {
             tracing::warn!(%err, "a deleted project's allowed commands stay");
+        }
+        let mut setups = crate::lock(&self.setup_approved);
+        let setups = self.saved_setups(&mut setups);
+        let before = setups.len();
+        setups.retain(|key, _| !is_of(key, project));
+        if setups.len() != before {
+            self.save_setups(setups);
         }
     }
 

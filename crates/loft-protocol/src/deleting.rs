@@ -99,6 +99,10 @@ pub struct UnsavedCopy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u32>,
     pub title: String,
+    /// Which of the project's folders it is a copy of, if the thread works in
+    /// several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     /// Where it is, as long as Undo is there.
     pub path: String,
     pub files: u32,

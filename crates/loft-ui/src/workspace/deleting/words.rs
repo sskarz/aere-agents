@@ -5,6 +5,7 @@
 use crate::command_text::words_on_a_line;
 use crate::store::deleting::Going;
 use loft_protocol::{HarnessId, Loses, Takes, UnsavedCopy};
+use std::collections::HashSet;
 
 /// So much of a title there is room for in a question, on the line with Undo, and there if more is said.
 const IN_QUESTION: usize = 60;
@@ -100,9 +101,11 @@ fn loss(called: &Called, loses: &Loses) -> Option<String> {
 
 /// A thread's files stay, whatever becomes of it.
 fn files_kept(takes: &Takes) -> Option<String> {
-    let copy = takes.loses.copies.first()?;
+    let copies = &takes.loses.copies;
+    copies.first()?;
     let place = &takes.kept_in;
-    Some(match (copy.files, copy.has_more) {
+    let files = copies.iter().map(|copy| copy.files).sum::<u32>();
+    Some(match (files, copies.iter().any(|copy| copy.has_more)) {
         (0, _) => format!("Its copy of the project is kept in {place}."),
         (1, false) => format!("Its uncommitted file is kept in {place}."),
         (n, false) => format!("Its {n} uncommitted files are kept in {place}."),
@@ -323,9 +326,13 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
     let own = names(&takes.keepers).into_iter();
     keeps.extend(own.map(|agent| format!("{agent}’s own copies of its chats")));
     let copies = (!takes.loses.copies.is_empty()).then(|| {
-        let heading = match takes.loses.copies.len() {
-            1 => "1 thread's copy has changes that aren't committed:".to_owned(),
-            n => format!("{n} threads' copies have changes that aren't committed:"),
+        let copies = &takes.loses.copies;
+        // (One that works in several folders can have several.)
+        let threads: HashSet<_> = copies.iter().map(|copy| &copy.thread_id).collect();
+        let heading = match (threads.len(), copies.len()) {
+            (1, 1) => "1 thread's copy has changes that aren't committed:".to_owned(),
+            (1, _) => "1 thread's copies have changes that aren't committed:".to_owned(),
+            (n, _) => format!("{n} threads' copies have changes that aren't committed:"),
         };
         (heading, takes.loses.copies.iter().map(copy).collect())
     });
@@ -343,10 +350,14 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
 fn copy(copy: &UnsavedCopy) -> String {
     let number = copy.number.map(|n| format!("t{n}"));
     let title = Some(words_on_a_line(&copy.title, ON_LINE)).filter(|t| !t.is_empty());
+    let part = copy
+        .part
+        .as_ref()
+        .map(|part| words_on_a_line(part, ON_LINE));
     let more = if copy.has_more { "more than " } else { "" };
     let files = (copy.files > 0).then(|| format!("{more}{}", some(copy.files, "file", "files")));
     let always = copy.always_kept.then(|| "always kept".to_owned());
-    let parts: Vec<_> = [number, title, files, always]
+    let parts: Vec<_> = [number, title, part, files, always]
         .into_iter()
         .flatten()
         .collect();
@@ -550,6 +561,44 @@ mod tests {
         );
         assert_eq!(copies, ["t3 · Fix export · 4 files", "t5 · 1 file"]);
         assert_eq!(sheet.keep, "Keep these copies (moved to ~/.aere/kept)");
+    }
+
+    #[test]
+    fn a_thread_in_several_folders_has_several_copies() {
+        let app = UnsavedCopy {
+            part: Some("app".into()),
+            ..copy_of(3, "Fix export", 4)
+        };
+        let beside = UnsavedCopy {
+            part: None,
+            files: 1,
+            always_kept: true,
+            ..app.clone()
+        };
+        let takes = Takes {
+            kept_in: "~/.aere/kept".into(),
+            loses: Loses {
+                copies: vec![app, beside],
+                ..Loses::default()
+            },
+            ..Takes::default()
+        };
+        let (heading, copies) = sheet("Garden", &takes).copies.unwrap();
+        assert_eq!(
+            heading,
+            "1 thread's copies have changes that aren't committed:"
+        );
+        assert_eq!(
+            copies,
+            [
+                "t3 · Fix export · app · 4 files",
+                "t3 · Fix export · 1 file · always kept"
+            ]
+        );
+        assert_eq!(
+            files_kept(&takes).unwrap(),
+            "Its 5 uncommitted files are kept in ~/.aere/kept."
+        );
     }
 
     #[test]
