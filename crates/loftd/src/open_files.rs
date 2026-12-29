@@ -5,6 +5,7 @@
 /// Every agent at work is a few pipes and connections, and its thread a few
 /// files more. A system that starts programs with room for 256 (macOS) or
 /// 1,024 has none left for many agents.
+#[cfg(any(unix, test))]
 const WANTED: u64 = 8192;
 
 /// Asks the system for [`WANTED`], where it gives less unasked. Where it

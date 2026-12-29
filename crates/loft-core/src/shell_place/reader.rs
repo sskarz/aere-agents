@@ -104,12 +104,13 @@ const SETTINGS: [&str; 20] = [
 /// A setting that is a number: what it is given is worked out.
 fn is_number_setting(name: &str) -> bool {
     #[rustfmt::skip]
-    const NUMBERS: [&str; 22] = [
-        "columns", "lines", "seconds", "epochseconds", "random", "srandom", "lineno", "shlvl",
-        "histsize", "savehist", "histcmd", "optind", "tmout", "keytimeout", "mailcheck",
-        "listmax", "ttyidle", "errno", "uid", "euid", "gid", "egid",
+    const NUMBERS: [&str; 25] = [
+        "COLUMNS", "LINES", "SECONDS", "EPOCHSECONDS", "RANDOM", "SRANDOM", "LINENO", "SHLVL",
+        "HISTSIZE", "SAVEHIST", "HISTCMD", "OPTIND", "TMOUT", "KEYTIMEOUT", "MAILCHECK",
+        "LISTMAX", "TTYIDLE", "ERRNO", "UID", "EUID", "GID", "EGID", "FUNCNEST",
+        "TRY_BLOCK_ERROR", "TRY_BLOCK_INTERRUPT",
     ];
-    NUMBERS.contains(&&*name.to_lowercase())
+    NUMBERS.contains(&name)
 }
 
 /// A setting that changes how a shell reads or what it runs.
@@ -292,6 +293,8 @@ impl Reader {
                 self.redirect()?;
                 continue;
             }
+            // (`{name}>file` puts a number there.)
+            sure(!(self.is_next("<>") && is_place(&word.text)))?;
             // (`1&>file` is read in two ways.)
             sure(!(word.is_number() && self.next() == Some('&')))?;
             sure(!(is_closed || word.is("{") || word.is("}")))?;
@@ -505,8 +508,9 @@ impl Reader {
                 '\\' => {
                     let escaped = self.next().ok_or(Unclear)?;
                     self.check_line(escaped)?;
-                    // (Which backslashes stay doesn't matter: a name with one
-                    // is no command.)
+                    if !"$`\"\\\n".contains(escaped) {
+                        text.push('\\');
+                    }
                     text.push(escaped);
                     self.at += 1;
                 }
@@ -599,8 +603,8 @@ fn check_words(words: &[Word], name: &str, is_after_command: bool) -> Read {
             _ => false,
         },
         "[" | "[[" | "test" => return check_test(words, name),
-        // (zsh works out what these are given.)
-        "exit" | "return" | "shift" | "break" | "continue" => {
+        // (zsh works out what these are given. After `exit` nothing follows.)
+        "return" | "shift" | "break" | "continue" => {
             words.iter().all(|word| is_worked_out(&word.text))
         }
         "printf" if check_printf(words).is_err() => false,
@@ -686,16 +690,31 @@ fn check_test(words: &[Word], name: &str) -> Read {
     })
 }
 
+/// `{name}` or `{name[…]}`, for the number of a file.
+fn is_place(text: &str) -> bool {
+    let inside = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    inside.is_some_and(|name| name.contains('[') || is_name_text(name))
+}
+
 /// What `printf` is given for a number is worked out in zsh.
 fn check_printf(words: &[Word]) -> Read {
     let Some((format, rest)) = words.split_first() else {
         return Ok(());
     };
-    let wants_number = format.text.split('%').skip(1).any(|part| {
-        let part = part.trim_start_matches(|c| is_digit(c) || "-+ #.'$lhjztLq".contains(c));
-        part.starts_with(|c| "diouxXeEfFgGaAc*".contains(c))
+    if rest.iter().all(|word| is_worked_out(&word.text)) {
+        return Ok(());
+    }
+    let format = format.text.replace("%%", "");
+    // What it wants has to stand there as it is.
+    let is_plain = ![FILLED, MANY].iter().any(|c| format.contains(*c))
+        && !format.contains("\\u")
+        && !format.contains("\\U");
+    let wants_number = format.split('%').skip(1).any(|part| {
+        let is_size = |c| is_digit(c) || c == NUMBER || "-+ #.'$lhjztLq".contains(c);
+        let part = part.trim_start_matches(is_size);
+        part.starts_with(|c| "diouxXeEfFgGaAn*\\".contains(c))
     });
-    sure(!wants_number || rest.iter().all(|word| is_worked_out(&word.text)))
+    sure(is_plain && !wants_number)
 }
 
 /// A line of a text in which the shell fills in names: only those.

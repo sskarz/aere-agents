@@ -219,16 +219,6 @@ impl Folders {
     }
 }
 
-/// `path`, which is in Aere's folder `of`, without the links that lead to
-/// that folder. The rest is as Aere made it.
-fn without_links(path: &Path, of: &Path) -> Option<PathBuf> {
-    let settled = loft_config::canonicalize(of).ok()?;
-    let rest = path
-        .strip_prefix(of)
-        .or_else(|_| path.strip_prefix(&settled));
-    Some(settled.join(rest.ok()?))
-}
-
 /// The person's words for what went wrong.
 pub(crate) fn for_person(why: Problem) -> ErrorBody {
     match why {
@@ -809,25 +799,22 @@ impl Core {
     /// Where files of `me`'s agent may come from. Blocking.
     fn folders_of(&self, me: &Thread, project: &Project) -> Folders {
         let base = PathBuf::from(&me.cwd);
-        let opts = self.opts();
         let mut roots = Vec::new();
-        // Its own copy, or a chat's own folder: Aere made them, in its own.
-        let own = [&opts.worktrees_dir, &opts.chats_dir, &opts.scratch_dir];
-        let own = own.into_iter().find_map(|of| without_links(&base, of));
-        if let Some(own) = own {
+        // Its own copy, or a chat's own folder.
+        if let Some(own) = self.in_aeres(&base) {
             roots.push((base.clone(), own));
         }
-        // Without links since the person chose them.
         for given in self.agreed_folders(me, project) {
-            if roots.iter().all(|(_, root)| *root != given) {
-                roots.push((given.clone(), given));
+            let place = self.in_aeres(&given).unwrap_or_else(|| given.clone());
+            if roots.iter().all(|(_, root)| *root != place) {
+                roots.push((given, place));
             }
         }
         Folders {
             base,
             home: std::env::home_dir(),
             roots,
-            closed: opts.paths.as_ref().map(|paths| paths.private_dir()),
+            closed: self.private_dir(),
         }
     }
 

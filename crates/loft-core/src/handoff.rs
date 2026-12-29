@@ -464,11 +464,14 @@ fn requests(items: &[Item]) -> Vec<String> {
     asked.collect()
 }
 
+/// What another agent is told of `parent`. `goes`: nobody can read that after
+/// this.
 pub(crate) fn digest(
     parent: &Thread,
     harness_name: &str,
     items: &[Item],
     files: &[DiffFileStat],
+    goes: bool,
 ) -> String {
     let requests = requests(items);
     let outcome = items.iter().rev().find_map(|i| match &i.body {
@@ -534,10 +537,13 @@ pub(crate) fn digest(
     }
 
     let mut out = clip(&out, BUDGET);
-    out.push_str(&format!(
-        "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n\nThis is background context. Follow the user's next message below.\n",
-        parent.id
-    ));
+    if !goes {
+        out.push_str(&format!(
+            "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n",
+            parent.id
+        ));
+    }
+    out.push_str("\nThis is background context. Follow the user's next message below.\n");
     out
 }
 
@@ -705,8 +711,8 @@ mod tests {
             removed: 1,
             binary: false,
         }];
-        let a = digest(&parent, "Claude", &items, &files);
-        assert_eq!(a, digest(&parent, "Claude", &items, &files));
+        let a = digest(&parent, "Claude", &items, &files, false);
+        assert_eq!(a, digest(&parent, "Claude", &items, &files, false));
         assert!(a.contains("- Add a greet() function\n"), "{a}");
         assert!(a.contains("## Where it ended\nAdded greet() to main.py."));
         assert!(a.contains("- main.py (+3 −1)"));

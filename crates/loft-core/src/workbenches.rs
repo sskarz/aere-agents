@@ -12,6 +12,7 @@ use loft_git::{Versions, worktree as wt};
 use loft_protocol::{
     ErrorBody, ErrorCode, PartCopy, Thread, ThreadWorkspace, WorkFolder, WorkbenchPart,
 };
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -184,6 +185,8 @@ pub(crate) struct Beside {
     pub has_more: bool,
     /// git remembers where something in there is: it can't be moved like files.
     pub is_known_to_git: bool,
+    /// Where each file is, its size and when it was written, in a way that only says whether they are the same later.
+    pub mark: String,
 }
 
 /// So much of it is looked through.
@@ -192,7 +195,9 @@ const MAX_BESIDE: u32 = 50_000;
 /// (No link is followed.)
 pub(crate) fn look_beside(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Result<Beside> {
     let mut look = find_loose(bench, parts)?;
+    look.sort_unstable();
     let mut found = Beside::default();
+    let mut mark = Sha256::new();
     let mut seen = 0;
     while let Some(at) = look.pop() {
         seen += 1;
@@ -200,19 +205,33 @@ pub(crate) fn look_beside(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Res
             found.has_more = true;
             break;
         }
-        let is_dir = at.symlink_metadata()?.is_dir();
+        let is = at.symlink_metadata()?;
+        let is_dir = is.is_dir();
         if at.file_name().is_some_and(|name| name == ".git") {
             // (A repository of its own knows only the worktrees it has.)
-            found.is_known_to_git |= !is_dir || at.join("worktrees").exists();
+            let is_known = !is_dir || at.join("worktrees").exists();
+            found.is_known_to_git |= is_known;
+            mark.update(format!("{:?} {is_known}\n", at.strip_prefix(bench)));
+            // What git writes there anew with whatever it is told to keep.
+            for its in ["HEAD", "logs/HEAD", "logs/refs/stash", "packed-refs"] {
+                let its = at.join(its).symlink_metadata();
+                let its = its.map(|its| (its.len(), its.modified().ok()));
+                mark.update(format!("{:?}\n", its.ok()));
+            }
             found.files += 1;
         } else if is_dir {
-            for entry in std::fs::read_dir(&at)? {
-                look.push(entry?.path());
-            }
+            let there = std::fs::read_dir(&at)?.map(|entry| Ok(entry?.path()));
+            let mut there = there.collect::<std::io::Result<Vec<_>>>()?;
+            // (Whatever order the system lists them in.)
+            there.sort_unstable();
+            look.append(&mut there);
         } else {
             found.files += 1;
+            let its = at.strip_prefix(bench).unwrap_or(&at);
+            mark.update(format!("{its:?} {} {:?}\n", is.len(), is.modified().ok()));
         }
     }
+    found.mark = format!("{:x}", mark.finalize());
     Ok(found)
 }
 

@@ -158,9 +158,10 @@ pub(crate) enum ThreadCmd {
     },
     /// Try again to write down that a turn ended.
     WriteEnd,
-    /// The chat this one was forked from goes for good: keep what it still
-    /// needs of that.
+    /// The chat this one was forked from goes for good: this is what it
+    /// still needs of that.
     KeepSource {
+        source: ForkSource,
         reply: Reply,
     },
     /// The agent asks to do something that deletes or lasts beyond its
@@ -1273,8 +1274,8 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res);
             }
-            ThreadCmd::KeepSource { reply } => {
-                let _ = reply.send(self.keep_source());
+            ThreadCmd::KeepSource { source, reply } => {
+                let _ = reply.send(self.keep_source(source));
             }
             ThreadCmd::PutCard {
                 id,
@@ -2802,12 +2803,6 @@ impl ThreadActor {
             // agent runs.
             entry.left_mode |= self.thread.permission_mode.is_some();
         }
-        let (summary, source) = match started {
-            true => (None, None),
-            false => self.goes_on_from_summary()?,
-        };
-        let has_summary = summary.is_some();
-        events.extend(summary);
 
         let (default_model, _, default_effort) = self.core.defaults_for(&self.thread, &harness);
         let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
@@ -2840,10 +2835,6 @@ impl ThreadActor {
         if let Err(err) = self.core.commit(events) {
             self.thread = before;
             return Err(err);
-        }
-        self.handoff_pending |= has_summary;
-        if let Some(source) = source {
-            self.core.source_was_read(&source);
         }
         // It isn't the new one's reset.
         (self.reset_waits, self.reset_again) = (false, None);
@@ -3161,6 +3152,8 @@ impl ThreadActor {
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
         self.active_handoff = None;
         self.pending_handoff_ctx = None;
+
+        self.bring_what_was_said()?;
 
         // Plan any cross-harness handoff before starting the session or
         // deciding whether to idle-compact.
@@ -4767,38 +4760,17 @@ impl ThreadActor {
 
     /// For a native fork's first session: what it goes on from.
     fn native_fork_source(&self) -> Option<ForkSource> {
-        let parent = self.thread.parent.as_ref()?;
-        if self.thread.native_session_id.is_some() || parent.kind != ForkKind::Native {
-            return None;
-        }
-        let agent = &self.thread.harness;
-        let kept = (parent.source.as_deref())
-            .filter(|source| source.harness == *agent)
-            .cloned();
-        // The parent as it is now, also while Undo can bring it back.
-        let there = (self.core).with_store(|s| s.thread_even_aside(&parent.thread_id));
-        let turn = parent.turn_id.as_ref();
-        let now = there
-            .ok()
-            .flatten()
-            .and_then(|there| self.core.fork_source(&there, agent, turn).ok()?);
-        let Some(mut source) = kept else { return now };
-        if let Some(now) = now {
-            source.had_mode |= now.had_mode;
-            // It may have been at that turn when this was forked from it.
-            if now.native_session_id == source.native_session_id && now.native_turn.is_some() {
-                source.native_turn = now.native_turn;
-            }
-        }
-        Some(source)
+        self.core.native_fork_source(&self.thread)
     }
 
     /// `ThreadCmd::KeepSource`
-    fn keep_source(&mut self) -> CoreResult<Response> {
-        let source = self.native_fork_source().map(Box::new);
-        let parent = self.thread.parent.as_mut();
-        if let Some(parent) = parent.filter(|p| source.is_some() && p.source != source) {
-            let before = std::mem::replace(&mut parent.source, source);
+    fn keep_source(&mut self, source: ForkSource) -> CoreResult<Response> {
+        let is_its = |parent: &&mut loft_protocol::ThreadParent| {
+            // (Its first turn may be done meanwhile.)
+            parent.source.is_some() || self.thread.native_session_id.is_none()
+        };
+        if let Some(parent) = self.thread.parent.as_mut().filter(is_its) {
+            let before = parent.source.replace(Box::new(source));
             if let Err(err) = self.save_quietly() {
                 if let Some(parent) = self.thread.parent.as_mut() {
                     parent.source = before;
@@ -4809,37 +4781,25 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
-    /// A native fork that hasn't begun gets another agent, which can't go on
-    /// from the first one's session: it gets the summary that a fork for
-    /// another agent has.
-    fn goes_on_from_summary(&mut self) -> CoreResult<(Option<Event>, Option<ForkSource>)> {
-        let Some(parent) = self.thread.parent.as_ref() else {
-            return Ok((None, None));
-        };
-        if parent.kind != ForkKind::Native || self.thread.native_session_id.is_some() {
-            return Ok((None, None));
+    /// A native fork gets a message for an agent that has no session to go on
+    /// from: it is told what was said in the chat this is from.
+    fn bring_what_was_said(&mut self) -> CoreResult<()> {
+        let agent = self.thread.harness.as_str();
+        let has_session = self.thread.native_session_id.is_some()
+            || (self.thread.harness_sessions.get(agent))
+                .is_some_and(|s| s.native_session_id.is_some());
+        let parent = self.thread.parent.as_ref();
+        if !parent.is_some_and(|p| p.kind == ForkKind::Native)
+            || has_session
+            || self.native_fork_source().is_some()
+        {
+            return Ok(());
         }
-        let turn = parent.turn_id.as_ref();
-        let Some(text) = self.core.fork_summary(&parent.thread_id, turn)? else {
-            return Ok((None, None));
-        };
-        let item = Item {
-            started_at_ms: None,
-            ..self.new_item(
-                None,
-                ItemBody::ContextSummary { text },
-                ItemStatus::Completed,
-            )?
-        };
-        let parent = self.thread.parent.as_mut();
-        let source = parent.and_then(|parent| {
-            parent.kind = ForkKind::Handoff;
-            parent.source.take()
-        });
-        Ok((
-            Some(Event::ItemUpserted { item }),
-            source.map(|source| *source),
-        ))
+        if let Some(item) = self.core.summary_to_add(&self.thread, false)? {
+            self.core.commit(vec![Event::ItemUpserted { item }])?;
+        }
+        self.handoff_pending = true;
+        Ok(())
     }
 
     /// Looks up what the project's files bring for the agent, when it may be
@@ -6043,10 +6003,14 @@ impl ThreadActor {
                 entry.model = turn.model.clone();
                 entry.effort = self.thread.effort.clone();
                 // What it was forked from can go from here on.
-                let agent = &self.thread.harness;
-                let parent = self.thread.parent.as_mut();
-                let is_its = |source: &mut Box<ForkSource>| source.harness == *agent;
-                read = parent.and_then(|parent| parent.source.take_if(is_its));
+                if let Some(parent) = self.thread.parent.as_mut() {
+                    read = parent.source.take();
+                    let is_its = |s: &ForkSource| s.harness == self.thread.harness;
+                    if !read.as_deref().is_none_or(is_its) {
+                        // Another agent began it, from the summary.
+                        parent.kind = ForkKind::Handoff;
+                    }
+                }
             }
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
@@ -6358,6 +6322,9 @@ impl ThreadActor {
         let ordinal = self
             .core
             .with_store(|s| s.next_item_ordinal(&self.thread.id))?;
+        // The first place is for what was said in the chat it is from.
+        let is_native = |p: &loft_protocol::ThreadParent| p.kind == ForkKind::Native;
+        let ordinal = ordinal.max(self.thread.parent.as_ref().is_some_and(is_native).into());
         // Live (uncommitted-ordinal) items must also be counted.
         let live_max = self
             .core

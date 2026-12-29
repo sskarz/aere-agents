@@ -571,6 +571,7 @@ impl Core {
         keys: Vec<ToolKey>,
     ) -> CoreResult<Response> {
         let of = self.project(project)?;
+        self.check_not_archived(&of)?;
         // (The app looks again by itself.)
         let gone = || {
             let why = "Aere doesn’t have its files any more. Open it again.";

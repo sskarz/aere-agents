@@ -212,13 +212,13 @@ impl Core {
         self.with_store(|s| {
             // (Under the store's lock, so that no step is missed between.)
             let mut places = crate::lock(&self.shell_places);
-            let place = places.entry(thread.id.clone()).or_default();
-            let place = match place {
-                Some(place) => place,
-                None => place.insert(ShellPlace::new(
-                    shell.clone(),
-                    s.has_shell_left(&thread.id)?,
-                )),
+            if !matches!(places.get(&thread.id), Some(Some(_))) {
+                let has_left = s.has_shell_left(&thread.id)?;
+                let place = ShellPlace::new(shell.clone(), has_left);
+                places.insert(thread.id.clone(), Some(place));
+            }
+            let Some(Some(place)) = places.get_mut(&thread.id) else {
+                anyhow::bail!("a chat's shell isn't known");
             };
             place.look_from(shell);
             if place.wants_the_chat() {
@@ -247,12 +247,15 @@ impl Core {
                 Event::ItemUpserted { item } if matches!(item.body, ItemBody::ToolCall { .. }) => {
                     let id = &item.thread_id;
                     if !places.contains_key(id) {
-                        let place = self.new_place(store, id).unwrap_or_else(|err| {
-                            // It is looked for again at the next step.
-                            tracing::warn!(%err, "a chat's shell can't be looked up");
-                            None
-                        });
-                        places.insert(id.clone(), place);
+                        match self.new_place(store, id) {
+                            Ok(place) => places.insert(id.clone(), place),
+                            // It is looked for again at the next step, and
+                            // the chat is read when something is asked.
+                            Err(err) => {
+                                tracing::warn!(%err, "a chat's shell can't be looked up");
+                                continue;
+                            }
+                        };
                     }
                     let Some(Some(place)) = places.get_mut(id) else {
                         continue;

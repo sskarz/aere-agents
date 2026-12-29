@@ -441,6 +441,7 @@ impl Session {
     }
 
     /// A message the agent doesn't take: why not.
+    #[cfg(unix)]
     async fn fails(&mut self) -> String {
         self.says_go();
         let ends = async {
