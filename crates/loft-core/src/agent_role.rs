@@ -415,6 +415,7 @@ impl Core {
             | Request::Delete { .. }
             | Request::UndoDelete { .. }
             | Request::SetDraft { .. }
+            | Request::MarkSeen { .. }
             | Request::StopSubagent { .. }
             | Request::AskOnce { .. }
             | Request::CleanUpWorktree { .. }

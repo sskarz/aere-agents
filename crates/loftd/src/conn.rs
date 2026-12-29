@@ -227,6 +227,7 @@ fn quiet_op(op: &str) -> bool {
         op,
         "ping"
             | "set_draft"
+            | "mark_seen"
             | "find_files"
             | "list_dir"
             | "read_file"

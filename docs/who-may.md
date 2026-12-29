@@ -236,6 +236,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `search_threads` | no | yes | |
 | `rename_thread` | no | yes | |
 | `set_draft` | no | yes | |
+| `mark_seen` | no | yes | |
 | `set_permission_mode` | no | yes | |
 | `set_model` | no | yes | |
 | `set_effort` | no | yes | |

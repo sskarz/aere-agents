@@ -1393,6 +1393,22 @@ impl WorkbenchPanel {
         }
     }
 
+    /// Close the tab that shows, unless it is one that a project's page always has. Whether it was closed.
+    pub(crate) fn close_shown(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.store.read(cx).selected.clone() else {
+            return false;
+        };
+        let Some(panel) = self.threads.get(&id) else {
+            return false;
+        };
+        let shown = panel.active_tab().map(Open::kind);
+        if shown.is_none_or(|kind| BESIDE_A_PROJECT.contains(&kind)) {
+            return false;
+        }
+        self.close(&id, panel.active, cx);
+        true
+    }
+
     /// The kind of tab showing for the selected thread.
     pub fn active_tab(&self, cx: &gpui_kit::App) -> Option<Tab> {
         let id = self.store.read(cx).selected.clone()?;
@@ -2048,6 +2064,14 @@ impl Render for WorkbenchPanel {
         v_flex()
             .size_full()
             .bg(p.background)
+            // ⌘W with the keys in here closes what they are in.
+            .on_action(
+                cx.listener(|this, _: &crate::workspace::CloseInnermost, _, cx| {
+                    if !this.close_shown(cx) {
+                        cx.propagate();
+                    }
+                }),
+            )
             .child(strip)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()

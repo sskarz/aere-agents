@@ -1063,6 +1063,64 @@ async fn recovery_after_crash_interrupts_running_turns() {
     assert_eq!(thread_after.native_session_id, session_before);
 }
 
+/// What nobody has seen stays so over a restart, until it is seen.
+#[tokio::test]
+async fn an_unread_chat_is_unread_after_a_restart() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let before = thread_snapshot(&f.core, &thread.id).0;
+    assert_eq!((before.is_unread, before.used_at_ms), (false, None));
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, |t, turns| {
+        turn_done(t, turns) && t.is_unread
+    })
+    .await;
+    let used = thread_snapshot(&f.core, &thread.id).0.used_at_ms;
+    assert!(used.is_some());
+
+    let core2 = Core::new(
+        Store::open(&f.db).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions::default(),
+    );
+    core2.recover().unwrap();
+    let listed = |core: &Core| {
+        let Snapshot::Workspace { threads, .. } = core.snapshot(&Topic::Workspace).unwrap() else {
+            panic!()
+        };
+        let is_it = |t: &&Thread| t.id == thread.id;
+        let it = threads.iter().find(is_it).unwrap();
+        (it.is_unread, it.used_at_ms)
+    };
+    assert_eq!(listed(&core2), (true, used));
+
+    // Seen in one window, every window hears it. A chat that is gone is no reason to refuse.
+    let mut bus = core2.subscribe();
+    let seen = Request::MarkSeen {
+        thread_ids: vec![ThreadId::new(), thread.id.clone()],
+    };
+    core2.handle(seen.clone()).await.unwrap();
+    let Ok(BusMsg::Event(heard)) = bus.try_recv() else {
+        panic!("nothing was said")
+    };
+    let Event::ThreadUpdated { thread: heard } = &heard.event else {
+        panic!("{heard:?}")
+    };
+    assert!(heard.id == thread.id && !heard.is_unread);
+    // (Reading it is no use of it.)
+    assert_eq!(listed(&core2), (false, used));
+    // Seen already: nothing more to say.
+    core2.handle(seen).await.unwrap();
+    assert!(bus.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn unknown_harness_and_missing_thread_are_errors() {
     let f = fixture();

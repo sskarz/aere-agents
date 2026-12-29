@@ -2,7 +2,9 @@
 
 use crate::body::{Body, Eyes, HEIGHT, Mark, Part, Point, Stand, at};
 use crate::fleck::{Ink, Kind};
+use crate::peek::Peek;
 use crate::perch::{MATE_SIZE, Perch, Seen};
+use crate::play::{Play, Seat};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pattern, Pixmap,
     Rect, SpreadMode, Stroke, Transform,
@@ -307,6 +309,23 @@ fn on_card(card: Transform, to: Point, angle: f32, size: Point) -> Transform {
 }
 
 /// All of him, his foot at `foot`.
+/// Where his card's own points are in the view.
+fn card_at(foot: Point, scale: f32) -> Transform {
+    Transform::from_translate(0., -HEIGHT)
+        .post_scale(scale, scale)
+        .post_translate(foot.x, foot.y)
+}
+
+/// It falls to the right of him and below, whichever way he is turned.
+fn shadow(out: &mut Shapes, body: &Body, seen: &Seen, foot: Point, scale: f32, inks: &Inks) {
+    if body.share(Part::Pale) < 0.02 {
+        let shade = card_at(foot, scale).pre_translate(SHADE, SHADE);
+        let path = lines(&body.outline(&body.stand_leaning(seen.lean)), true);
+        out.add(path.clone(), Fill::Checks(inks.ink), None, shade);
+        out.add(path, Fill::Checks(inks.ink), Some(5.8), shade);
+    }
+}
+
 fn body(
     out: &mut Shapes,
     body: &Body,
@@ -318,9 +337,7 @@ fn body(
 ) {
     let faint = 1. - 0.5 * body.share(Part::Pale);
     let solid = |color| Fill::Solid(color, faint);
-    let card = Transform::from_translate(0., -HEIGHT)
-        .post_scale(scale, scale)
-        .post_translate(foot.x, foot.y);
+    let card = card_at(foot, scale);
     let stand = body.stand_leaning(seen.lean);
     let outline = body.outline(&stand);
     let paper = |out: &mut Shapes, path: Option<Path>, width: f32, place: Transform| {
@@ -342,13 +359,6 @@ fn body(
         }
     }
 
-    // The shadow falls to the right of him and below, whichever way he is turned.
-    if faint > 0.99 {
-        let shade = card.pre_translate(SHADE, SHADE);
-        let path = lines(&outline, true);
-        out.add(path.clone(), Fill::Checks(inks.ink), None, shade);
-        out.add(path, Fill::Checks(inks.ink), Some(5.8), shade);
-    }
     let sheet = lines(&outline, true);
     out.add(sheet.clone(), solid(inks.paper), None, card);
     // (It ends at his sides.)
@@ -465,8 +475,7 @@ fn eye(
 }
 
 /// What is before the edge: his fingertips on it, and what flies off him.
-fn before(out: &mut Shapes, perch: &Perch, inks: &Inks) {
-    let play = &perch.play;
+fn before(out: &mut Shapes, play: &Play, inks: &Inks) {
     let here = Transform::identity();
     if let (Some((tips, far)), Some(seat)) = (play.fingers(), play.seat()) {
         let scale = seat.scale;
@@ -536,7 +545,7 @@ fn before(out: &mut Shapes, perch: &Perch, inks: &Inks) {
 pub fn draw(perch: &Perch, inks: &Inks, now: f64) -> Option<Picture> {
     let play = &perch.play;
     let seat = *play.seat()?;
-    let (scale, pixels) = (seat.scale, inks.pixels);
+    let scale = seat.scale;
     let (mut behind, mut front) = (Shapes::default(), Shapes::default());
     let out = play.is_out();
     for (index, mate) in perch.mates.iter().enumerate() {
@@ -547,16 +556,50 @@ pub fn draw(perch: &Perch, inks: &Inks, now: f64) -> Option<Picture> {
                 seat.edge - mate.up.value + HEIGHT * size,
             );
             let seen = perch.seen(now, index + 1);
+            shadow(&mut behind, &mate.body, &seen, foot, size, inks);
             body(&mut behind, &mate.body, &seen, foot, size, 0., inks);
         }
     }
     if !play.is_gone() {
         let on = if out { &mut front } else { &mut behind };
         let seen = perch.seen(now, 0);
+        shadow(on, &play.body, &seen, play.foot(), scale, inks);
         body(on, &play.body, &seen, play.foot(), scale, play.now(), inks);
     }
-    before(&mut front, perch, inks);
+    before(&mut front, play, inks);
+    painted(&behind, &front, &seat, inks)
+}
 
+/// How he looks on his button at `now`, with the edge he looks over and the pen on it.
+pub fn draw_peek(peek: &Peek, inks: &Inks, now: f64) -> Option<Picture> {
+    let play = &peek.play;
+    let seat = *play.seat()?;
+    let (mut behind, mut front) = (Shapes::default(), Shapes::default());
+    let (seen, clock) = (peek.seen(now), play.now());
+    body(
+        &mut behind,
+        &play.body,
+        &seen,
+        play.foot(),
+        seat.scale,
+        clock,
+        inks,
+    );
+    let here = Transform::identity();
+    let mut edge = PathBuilder::new();
+    edge.move_to(4., 24.7);
+    edge.cubic_to(11., 24.2, 20., 25.1, 30., 24.4);
+    front.add(edge.finish(), Fill::Solid(inks.ink, 1.), Some(1.5), here);
+    if let Some(([from, to], cover)) = peek.pen(now) {
+        let line = lines(&[at(from, 24.6), at(to, 24.6)], false);
+        front.add(line, Fill::Solid(inks.red, cover), Some(2.), here);
+    }
+    before(&mut front, play, inks);
+    painted(&behind, &front, &seat, inks)
+}
+
+fn painted(behind: &Shapes, front: &Shapes, seat: &Seat, inks: &Inks) -> Option<Picture> {
+    let pixels = inks.pixels;
     // Nothing of what is behind the edge shows below it, nor anything outside his field.
     let edge = (seat.edge * pixels).round();
     let hidden = |all: [f32; 4]| [all[0], all[1], all[2], all[3].min(edge)];
