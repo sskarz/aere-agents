@@ -67,9 +67,10 @@ pub use ask::{Chat, NOT_ALL, Press, Reply, Settled, Wants, ask_person_answer};
 pub use away::{AwayLine, AwayPart, Piece, Standing, time_away};
 pub use forward::NotForwarded;
 pub use inbox::{
-    BATCH, Before, Chance, Do, Event, Inbox, MAX_CARDS, MAX_REPORTS, MAX_STARTS_WITHOUT_PERSON,
-    MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, REPORT_CHARACTERS, REPORTS_PER_MINUTE,
-    Report, Reported, Shown, Step, TurnEnd, Typed, Unreadable,
+    Before, Chance, Do, Event, GATHERS, Inbox, MAX_CARDS, MAX_REPORTS, MAX_STARTS_WITHOUT_PERSON,
+    MAX_WAIT_FOR_ITS_OWN, MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, QUIET,
+    REPORT_CHARACTERS, REPORTS_PER_MINUTE, Report, Reported, Shown, Step, TurnEnd, Typed,
+    Unreadable,
 };
 pub use note::{MAX_NOTES, NOTE_CHARACTERS, Origin};
 pub use phrase::{Phrase, PhraseInput};
