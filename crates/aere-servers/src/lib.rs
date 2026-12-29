@@ -32,7 +32,7 @@ mod without;
 pub mod words;
 
 pub use launch::Launch;
-pub use web::{Renewal, Wanted};
+pub use web::{Ask, Renew, Renewal, Wanted};
 
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -97,8 +97,8 @@ pub struct Hooks {
     /// Never twice at once. It may wait: then the tool does too. `false`: nobody listens any more.
     pub heard: Box<dyn Fn(Heard) -> bool + Send + Sync>,
     pub told: Box<dyn Fn(Problem) + Send + Sync>,
-    /// Asks for the next sign-in, for a web address the person signed in to. It may take a while.
-    pub renew: Option<Box<dyn Fn() -> Renewal + Send + Sync>>,
+    /// The person's sign-in to a web address that may have one.
+    pub renew: Option<Renew>,
 }
 
 /// One of a project's tools, open for one agent. Dropped, it ends, with everything it started.

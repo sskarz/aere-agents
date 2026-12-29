@@ -306,7 +306,9 @@ async fn a_draft_is_tried_before_it_is_saved_and_saved_with_what_was_found() {
 async fn a_check_ends_when_the_person_stops_it() {
     let place = place().await;
     let silent = place.dir.path().join("silent");
-    loft_config::write_program(&silent, "#!/bin/sh\ncat > /dev/null\n").unwrap();
+    let runs = place.dir.path().join("runs");
+    let script = format!("#!/bin/sh\n: > '{}'\ncat > /dev/null\n", runs.display());
+    loft_config::write_program(&silent, &script).unwrap();
     let silent = draft("Silent", &silent.to_string_lossy());
     let stop = async {
         until(async || !crate::lock(&place.core.servers.checks).is_empty()).await;
@@ -320,6 +322,27 @@ async fn a_check_ends_when_the_person_stops_it() {
     let (checked, ()) = tokio::join!(place.checks(&silent), stop);
     assert_eq!(checked.unwrap_err().code, ErrorCode::Stopped);
     assert!(crate::lock(&place.core.servers.checks).is_empty());
+
+    // So does one of a tool that goes meanwhile.
+    place.saves(&silent).await;
+    let id = || silent.id.clone();
+    let is_on = false;
+    for change in [
+        ContextChange::TurnTool { id: id(), is_on },
+        ContextChange::RemoveTool { id: id() },
+    ] {
+        let again = Request::CheckProjectTool {
+            project_id: place.project.clone(),
+            tool_id: id(),
+        };
+        let _ = std::fs::remove_file(&runs);
+        let goes = async {
+            until(async || runs.exists()).await;
+            place.gives(change).await;
+        };
+        let (checked, ()) = tokio::join!(place.asks(again), goes);
+        assert_eq!(checked.unwrap_err().code, ErrorCode::Stopped);
+    }
 }
 
 #[tokio::test]
@@ -664,10 +687,28 @@ async fn an_agent_or_a_browser_without_terminals_adds_no_tool() {
 
     // What it runs may have a key in it.
     place.saves(&draft).await;
-    let look = Request::ProjectContext { project_id };
-    let shown = place.core.handle_remote(look, &policy).await.unwrap();
-    let Response::ProjectContext { context } = shown else {
-        panic!("{shown:?}")
+    let web = self::draft("Web", &format!("https://example.com/mcp?key={KEY}"));
+    place.saves(&web).await;
+    let turn = ContextChange::TurnTool {
+        id: draft.id.clone(),
+        is_on: false,
     };
-    assert_eq!(context.tools[0].target, "server");
+    for request in [
+        Request::ProjectContext {
+            project_id: project_id.clone(),
+        },
+        // It may do this, and is answered with how things are now.
+        Request::ChangeProjectContext {
+            project_id,
+            change: turn,
+        },
+    ] {
+        let shown = place.core.handle_remote(request, &policy).await.unwrap();
+        let Response::ProjectContext { context } = shown else {
+            panic!("{shown:?}")
+        };
+        let mut targets: Vec<_> = context.tools.iter().map(|tool| &*tool.target).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["https://example.com", "server"]);
+    }
 }

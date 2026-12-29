@@ -15,14 +15,14 @@ use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal, lock};
 use aere_kit::{Draft, Found, Keys, Kit, Refusal, Tool};
 use aere_servers::check::{self, Checked};
 use aere_servers::sign_in::{self, Account, Refused};
-use aere_servers::{Heard, Hooks, Launch, Problem, Renewal, Server, Stop, Wanted};
+use aere_servers::{Ask, Heard, Hooks, Launch, Problem, Renew, Renewal, Server, Stop, Wanted};
 use loft_protocol::{
     Event, ProjectId, ProjectTool, Response, ThreadId, ToolDraft, ToolFound, ToolSignIn,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
@@ -32,7 +32,6 @@ const SIGN_IN_WORDS: &str = "You can in the project’s settings.";
 const GONE: &str = "This tool isn’t in the project any more.";
 
 type Heed = Box<dyn Fn(Heard) -> bool + Send + Sync>;
-type Renew = Box<dyn Fn() -> Renewal + Send + Sync>;
 type Done = Result<ToolFound, ErrorBody>;
 type End = Box<dyn Fn() + Send + Sync>;
 
@@ -53,7 +52,16 @@ pub(crate) struct Servers {
     sign_ins: Mutex<HashMap<Uuid, SignIn>>,
     /// One renewal at a time for each tool: a service gives each key for
     /// that out once, so two at once would end the sign-in.
-    renewing: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    renewing: Mutex<HashMap<Uuid, Arc<Mutex<Option<NotRenewed>>>>>,
+}
+
+/// The last renewal that didn't work: also the answer for whoever waited for
+/// it with the same sign-in.
+struct NotRenewed {
+    /// The sign-in's header.
+    of: String,
+    at: Instant,
+    why: Refused,
 }
 
 /// The last sign-in of a tool that was begun.
@@ -335,7 +343,8 @@ impl Core {
         let is_mended = Arc::new(is_mended);
         let failed = is_mended.clone();
         let (name, id) = (tool.name.clone(), tool.id);
-        let again = kit.clone();
+        let (again, was) = (kit.clone(), tool.target.clone());
+        let is_signed_in = renew.as_ref().is_some_and(|renew| renew.is_signed_in);
         let core = Arc::downgrade(self);
         let hears = move |what: Heard| {
             if let Some(is_told) = &*is_mended
@@ -366,8 +375,13 @@ impl Core {
         let mut open = lock(&self.servers.open);
         open.entry(id).or_default().insert(number, end);
         drop(open);
-        // (Turned off or taken out while it was opened: nobody ends it.)
-        if !again.tool(id).is_ok_and(|tool| tool.is_on) {
+        // (Turned off, taken out or signed out of while it was opened:
+        // nobody else ends it.)
+        let is_still = again.tool(id).is_ok_and(|tool| {
+            let is_in = tool.sign_in.as_ref().is_some_and(|sign_in| sign_in.is_done);
+            tool.is_on && tool.target == was && (is_in || !is_signed_in)
+        });
+        if !is_still {
             self.close_tool(id);
         }
         OpenTool {
@@ -434,7 +448,7 @@ impl Core {
     // -- the person's sign-in -----------------------------------------------
 
     /// `launch` with the person's sign-in, if there is one, and how to get
-    /// the next. Blocking.
+    /// the next, or the first. Blocking.
     fn signed_in(
         self: &Arc<Self>,
         kit: &Kit,
@@ -445,9 +459,10 @@ impl Core {
         let Launch::Web { url, headers } = launch else {
             return Ok((launch, None));
         };
-        let Some(account) = self.account(kit, project, tool, &url, None)? else {
+        if !may_sign_in(tool) {
             return Ok((Launch::Web { url, headers }, None));
-        };
+        }
+        let account = self.account(kit, project, tool, &url, None)?;
         let with = move |headers: &std::collections::BTreeMap<String, String>,
                          account: &Account| {
             let mut headers = headers.clone();
@@ -456,31 +471,49 @@ impl Core {
         };
         let launch = Launch::Web {
             url: url.clone(),
-            headers: with(&headers, &account),
+            headers: match &account {
+                Some(account) => with(&headers, account),
+                None => headers.clone(),
+            },
         };
         let (core, kit) = (Arc::downgrade(self), kit.clone());
         let (project, id, target) = (project.clone(), tool.id, tool.target.clone());
-        let used = Mutex::new(account.header());
-        let renew = move || {
+        let is_signed_in = account.is_some();
+        let used = Mutex::new(account.map(|account| account.header()));
+        let ask = move |what| {
             let Some(core) = core.upgrade() else {
                 return Renewal::Later("Aere is closing.".into());
             };
             let mut used = lock(&used);
-            let now = kit.tool(id).map_err(|why| Refused::Failed(why.0));
-            // (It is somewhere else now, with a sign-in of its own that is none of this one's.)
-            if now.as_ref().is_ok_and(|tool| tool.target != target) {
+            // (One that is only being typed isn't there, or somewhere else, with a sign-in of its own that is none of this one's.)
+            let now = kit
+                .tools()
+                .map(|tools| tools.into_iter().find(|tool| tool.id == id));
+            let now = match now {
+                Ok(now) => now.filter(|tool| tool.target == target),
+                Err(why) => return Renewal::Later(why.0),
+            };
+            let Some(now) = now else {
                 return Renewal::Over;
-            }
-            match now.and_then(|tool| core.account(&kit, &project, &tool, &url, Some(&used))) {
+            };
+            // (One that is good but not enough isn't renewed: it would be the
+            // same again.)
+            let refused = used.as_deref().filter(|_| what == Ask::Renewed);
+            match core.account(&kit, &project, &now, &url, refused) {
+                Ok(Some(account)) if used.as_ref() == Some(&account.header()) => Renewal::Over,
                 Ok(Some(account)) => {
-                    *used = account.header();
+                    *used = Some(account.header());
                     Renewal::Headers(with(&headers, &account))
                 }
                 Ok(None) | Err(Refused::SignedOut(_)) => Renewal::Over,
                 Err(why) => Renewal::Later(why.to_string()),
             }
         };
-        Ok((launch, Some(Box::new(renew))))
+        let renew = Renew {
+            is_signed_in,
+            ask: Box::new(ask),
+        };
+        Ok((launch, Some(renew)))
     }
 
     /// The person's sign-in to `tool` at `url`, renewed when it is about to
@@ -502,7 +535,8 @@ impl Core {
             .entry(tool.id)
             .or_default()
             .clone();
-        let _one = lock(&one);
+        let begun = Instant::now();
+        let mut last = lock(&one);
         let failed = |why: Refusal| Refused::Failed(why.0);
         let Some(kept) = kit.sign_in_of(tool.id).map_err(failed)? else {
             return Ok(None);
@@ -523,7 +557,20 @@ impl Core {
         if !is_refused && !account.is_old() {
             return Ok(Some(account));
         }
-        match sign_in::renewed(&account) {
+        let known = last.take();
+        let known = known.filter(|last| last.at > begun && last.of == account.header());
+        let renewed = match &known {
+            Some(last) => Err(last.why.clone()),
+            None => sign_in::renewed(&account),
+        };
+        if let Err(why) = &renewed {
+            *last = Some(NotRenewed {
+                of: account.header(),
+                at: known.map_or_else(Instant::now, |last| last.at),
+                why: why.clone(),
+            });
+        }
+        match renewed {
             Ok(fresh) => {
                 match kit.renew_sign_in(tool.id, &kept, &fresh.to_text()) {
                     Ok(true) => {}
@@ -684,7 +731,10 @@ impl Core {
         self.tools_changed(project);
         let now = kit.tool(tool.id).map_err(|why| refused(why.0))?;
         let checked = self.try_saved(kit, project, &now, stop);
-        Ok(shown_found(checked))
+        match stop.is_stopped() {
+            true => Err(sign_in_refused(&Refused::Cancelled)),
+            false => Ok(shown_found(checked)),
+        }
     }
 
     pub(crate) async fn finish_tool_sign_in(&self, id: &str) -> CoreResult<Response> {
@@ -808,11 +858,14 @@ impl Core {
     }
 
     pub(crate) fn stop_tool_check(&self, project: &ProjectId, id: &str) -> CoreResult<Response> {
-        let of = (project.clone(), id_of(id)?);
-        if let Some(running) = lock(&self.servers.checks).get(&of) {
+        self.stop_check(project, id_of(id)?);
+        Ok(Response::Ok)
+    }
+
+    pub(crate) fn stop_check(&self, project: &ProjectId, id: Uuid) {
+        if let Some(running) = lock(&self.servers.checks).get(&(project.clone(), id)) {
             running.stop();
         }
-        Ok(Response::Ok)
     }
 
     // -- changing them ------------------------------------------------------
@@ -850,6 +903,7 @@ impl Core {
         let Some(taken) = taken.await? else {
             return Ok(());
         };
+        self.stop_check(project, id);
         self.close_tool(id);
         if let Some(gone) = &taken.gone {
             self.end_sign_in(gone);

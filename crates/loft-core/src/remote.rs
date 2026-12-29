@@ -960,10 +960,12 @@ impl Core {
                 .handle(Request::GetSettings)
                 .await
                 .map(redact_settings_response),
-            Request::ProjectContext { project_id } if !policy.allow_terminal => self
-                .handle(Request::ProjectContext { project_id })
-                .await
-                .map(redact_tools),
+            // (A change is answered with how things are now.)
+            req @ (Request::ProjectContext { .. } | Request::ChangeProjectContext { .. })
+                if !policy.allow_terminal =>
+            {
+                self.handle(req).await.map(redact_tools)
+            }
             Request::UiFiles { known } => Ok(Response::UiFiles {
                 files: self.ui_files(known.as_deref(), true)?.map(Box::new),
             }),
@@ -1026,7 +1028,7 @@ fn redact_tools(mut response: Response) -> Response {
     if let Response::ProjectContext { context } = &mut response {
         for tool in &mut context.tools {
             let target = match tool.is_web {
-                true => address::web(&tool.target).map(|url| address::host(&url).to_owned()),
+                true => address::web(&tool.target).map(|url| address::origin(&url)),
                 false => words::split(&tool.target, None).and_then(|words| {
                     let name = words[0].rsplit(['/', '\\']).next();
                     name.map(str::to_owned)

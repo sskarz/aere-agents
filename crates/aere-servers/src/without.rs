@@ -43,6 +43,11 @@ pub(crate) struct Peek<'a> {
 impl<'a> Peek<'a> {
     /// `None`: this isn't one message.
     pub fn at(line: &'a [u8]) -> Option<Self> {
+        // (A list of these four, in their order, would be read as one too.)
+        let first = line.iter().find(|byte| !byte.is_ascii_whitespace());
+        if first != Some(&b'{') {
+            return None;
+        }
         serde_json::from_slice(line).ok()
     }
 

@@ -488,6 +488,7 @@ impl Core {
         });
         done.await?;
         if let Some(id) = is_turned_off.and_then(|id| Uuid::parse_str(&id).ok()) {
+            self.stop_check(project, id);
             self.close_tool(id);
         }
         Ok(())

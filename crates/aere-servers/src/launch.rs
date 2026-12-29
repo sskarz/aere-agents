@@ -56,14 +56,20 @@ impl Launch {
                         let (name, value) = arg.split_once(*between)?;
                         names_key(name).then_some(value)
                     });
-                    let value = arg.split_once('=').filter(|_| arg.starts_with('-'));
-                    let value = value.map_or(arg.as_str(), |(_, value)| value);
+                    // ("--url=…", "DATABASE_URL=…", or all of it)
+                    let value = arg.split_once('=').map(|(_, value)| value);
+                    let whole = (!arg.starts_with('-')).then_some(arg.as_str());
                     if let Some(key) = named {
                         secrets.push(key.trim().to_owned());
-                    } else if is_random(value) || (is_after_flag && !arg.starts_with('-')) {
-                        secrets.push(value.to_owned());
-                    } else if let Ok(url) = Url::parse(value) {
-                        of_address(&url, &mut secrets);
+                    } else if is_after_flag && !arg.starts_with('-') {
+                        secrets.push(arg.to_owned());
+                    }
+                    for value in [value, whole].into_iter().flatten() {
+                        if is_random(value) {
+                            secrets.push(value.to_owned());
+                        } else if let Ok(url) = Url::parse(value) {
+                            of_address(&url, &mut secrets);
+                        }
                     }
                     is_after_flag = arg.starts_with('-') && !arg.contains('=') && names_key(arg);
                 }
@@ -118,6 +124,10 @@ fn is_random(word: &str) -> bool {
 
 pub(crate) fn of_address(url: &Url, secrets: &mut Vec<String>) {
     secrets.extend(url.password().map(str::to_owned));
+    let name = url.username();
+    if url.password().is_none() && (name.len() >= 12 || is_random(name)) {
+        secrets.push(name.to_owned());
+    }
     let query = url.query().unwrap_or_default().split('&');
     for part in query.filter_map(|part| part.split_once('=')) {
         secrets.push(part.1.to_owned());

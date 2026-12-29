@@ -213,6 +213,15 @@ impl Draft {
             let Some(command) = command.and_then(|words| words.into_iter().next()) else {
                 return no("Type the command it runs, or its web address.");
             };
+            // (A shell would take it for a variable; here it would be a program's name, with a key in it that is shown.)
+            if let Some((name, _)) = command.split_once('=')
+                && is_key_name(name, false)
+            {
+                let name = crate::shown(name);
+                return no(format!(
+                    "Add {name} as a key instead of typing it before the command."
+                ));
+            }
             let is_name = !command.contains(std::path::is_separator);
             if !is_name && !Path::new(&command).is_absolute() {
                 return no(if cfg!(windows) {

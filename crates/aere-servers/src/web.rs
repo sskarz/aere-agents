@@ -6,7 +6,8 @@
 //! - A server that forgot the session (404) gets a new one, once, and the request is sent again.
 //! - A request that can't be answered gets an error of its own, in words, so no agent waits for ever.
 //! - A redirect to another site isn't followed: the key would go with it.
-//! - A sign-in that ran out (401) is renewed, once for each request, and the request is sent again.
+//! - A sign-in that ran out (401) is renewed, once for each request, and the request is sent again. So it is when the person signed in
+//!   anew since: for the first time, or to allow more (403).
 //! - When `initialize` doesn't work, the agent has a server with no tools here that says why.
 //!
 //! Not done: the separate GET stream (a server's messages outside any request), and picking a broken stream up again.
@@ -15,9 +16,12 @@ use crate::events::Events;
 use crate::without::{self, Peek};
 use crate::{Heard, Hooks, MAX_MESSAGE, Problem, address, launch, words};
 use bytes::Bytes;
+use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Read;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -28,12 +32,15 @@ use url::Url;
 /// How long a server may be silent in the middle of a request: tools can take minutes.
 const REQUEST: Duration = Duration::from_secs(600);
 const SHORT: Duration = Duration::from_secs(60);
-/// For all of `initialize`: with a sign-in that is renewed first, under the 30 s an agent gets to open a session.
+/// For all of `initialize`, however often it is sent: with a sign-in that is renewed on the way, under the 30 s an agent gets to open a
+/// session.
 const HELLO: Duration = Duration::from_secs(18);
 /// What follows a notification waits for it this long, and no longer.
 const IN_ORDER: Duration = Duration::from_secs(10);
+/// In a list of them, as an older server may send.
+const MAX_LISTED: usize = 1000;
 /// What isn't an answer is read this far, to say what it was.
-const MAX_ERROR: u64 = 1024 * 1024;
+const MAX_ERROR: usize = 1024 * 1024;
 /// Of requests side by side. One more is refused: waiting, it would hold up what cancels another.
 const MAX_RUNNING: usize = 32;
 /// Of notifications: more than one only when the server doesn't end its answer to one.
@@ -41,6 +48,22 @@ const MAX_TOLD: usize = 8;
 const MAX_HOPS: usize = 3;
 const SESSION: HeaderName = HeaderName::from_static("mcp-session-id");
 const VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
+
+/// The person's sign-in, for a server at a web address.
+pub struct Renew {
+    /// The headers it begins with have one.
+    pub is_signed_in: bool,
+    /// Asks for the next. It may take a while.
+    pub ask: Box<dyn Fn(Ask) -> Renewal + Send + Sync>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// The one that was used ran out: a newer one, renewed if there is none yet.
+    Renewed,
+    /// It is good, but not enough: only if the person signed in again since.
+    Newer,
+}
 
 /// What came of asking for the next sign-in.
 #[derive(Clone, PartialEq, Eq)]
@@ -134,6 +157,8 @@ struct Shared {
 #[derive(Default)]
 struct State {
     headers: BTreeMap<String, String>,
+    /// The person's sign-in is among them.
+    is_signed_in: bool,
     /// How often they were replaced.
     headers_count: u32,
     /// The last try that brought none: also the answer for what was under way with the same ones.
@@ -223,12 +248,14 @@ pub(crate) fn agent(for_url: &Url) -> ureq::Agent {
 
 impl Web {
     pub(crate) fn new(url: Url, headers: BTreeMap<String, String>, hooks: Hooks) -> Self {
+        let is_signed_in = (hooks.renew.as_ref()).is_some_and(|renew| renew.is_signed_in);
         Self(Arc::new(Shared {
             agent: agent(&url),
             url,
             hooks,
             state: Mutex::new(State {
                 headers,
+                is_signed_in,
                 ..State::default()
             }),
             running: Mutex::default(),
@@ -384,9 +411,10 @@ impl Shared {
     fn serve(&self, kind: Kind, line: &[u8], id: Option<&Value>) {
         let (mut may_reopen, mut may_renew) = (kind != Kind::Hello, self.hooks.renew.is_some());
         let mut later = None;
+        let by = (kind == Kind::Hello).then(|| Instant::now() + HELLO);
         let came = loop {
             let begun = Instant::now();
-            let came = self.post(kind, line, id);
+            let came = self.post(kind, line, id, by);
             if self.is_over() {
                 return;
             }
@@ -399,7 +427,7 @@ impl Shared {
                     // (Its sign-in may have run out while the server was away.)
                     if let Some(refused) = refused.filter(|refused| refused.status == 401)
                         && may_renew
-                        && self.newer_headers(&refused, begun) == Ok(true)
+                        && self.newer_headers(&refused, begun, Ask::Renewed) == Ok(true)
                     {
                         may_renew = false;
                         self.reopen();
@@ -407,9 +435,14 @@ impl Shared {
                 }
                 continue;
             }
-            if came.status == 401 && may_renew {
+            let asks = match Wanted::of(came.status, came.wants.as_deref()) {
+                Some(wanted) if wanted.more => Some(Ask::Newer),
+                Some(_) => Some(Ask::Renewed),
+                None => None,
+            };
+            if let Some(asks) = asks.filter(|_| may_renew) {
                 may_renew = false;
-                match self.newer_headers(&came, begun) {
+                match self.newer_headers(&came, begun, asks) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(why) => later = Some(why),
@@ -445,11 +478,12 @@ impl Shared {
         Some((session, state.headers_count))
     }
 
-    fn post(&self, kind: Kind, line: &[u8], id: Option<&Value>) -> Came {
+    /// `by`: when it is over, answered or not.
+    fn post(&self, kind: Kind, line: &[u8], id: Option<&Value>, by: Option<Instant>) -> Came {
         let mut came = Came::default();
         let mut to = self.url.clone();
         for hop in 0..=MAX_HOPS {
-            let response = match self.send(&to, kind, line, &mut came) {
+            let response = match self.send(&to, kind, line, by, &mut came) {
                 Ok(response) => response,
                 Err(failure) => {
                     came.failure = Some(failure);
@@ -511,6 +545,7 @@ impl Shared {
         to: &Url,
         kind: Kind,
         line: &[u8],
+        by: Option<Instant>,
         came: &mut Came,
     ) -> Result<Response<ureq::Body>, Failure> {
         let request = http::Request::post(to.as_str()).body(line);
@@ -528,7 +563,8 @@ impl Shared {
             Kind::Told => SHORT,
         };
         let request = self.agent.configure_request(request);
-        let all = matches!(kind, Kind::Hello | Kind::Again).then_some(HELLO);
+        let left = |by: Instant| by.saturating_duration_since(Instant::now());
+        let all = by.map(|by| left(by).max(Duration::from_secs(1)));
         let request = request
             .timeout_global(all)
             .timeout_send_body(Some(SHORT))
@@ -547,28 +583,37 @@ impl Shared {
         id: Option<&Value>,
         came: &mut Came,
     ) {
-        let body = response.body_mut().as_reader();
+        let mut body = response.body_mut().as_reader();
+        let mut chunk = vec![0; 16 * 1024];
         if !(is_fine && is_stream) {
-            let most = if is_fine {
-                MAX_MESSAGE as u64
-            } else {
-                MAX_ERROR
+            let most = if is_fine { MAX_MESSAGE } else { MAX_ERROR };
+            let (mut page, begun) = (Vec::new(), Instant::now());
+            // (A little at a time: one that never ends is let go of.)
+            let is_whole = loop {
+                if self.is_over() || begun.elapsed() > REQUEST {
+                    break false;
+                }
+                match body.read(&mut chunk) {
+                    Ok(0) => break true,
+                    Ok(read) => page.extend_from_slice(&chunk[..read]),
+                    Err(_) => break false,
+                }
+                if page.len() > most {
+                    break false;
+                }
             };
-            let mut page = Vec::new();
-            let read = body.take(most + 1).read_to_end(&mut page);
-            if is_fine && page.len() as u64 > most {
-                came.failure = Some(Failure::TooLong);
-            } else if is_fine && read.is_err() {
-                came.failure = Some(Failure::BrokeOff);
-            } else if is_fine {
-                self.take(page, kind, id, came);
-            } else {
+            if !is_fine {
                 came.page = page;
+            } else if page.len() > most {
+                came.failure = Some(Failure::TooLong);
+            } else if !is_whole {
+                came.failure = Some(Failure::BrokeOff);
+            } else {
+                self.take_all(&page, kind, id, came);
             }
             return;
         }
-        let mut body = body;
-        let (mut events, mut chunk) = (Events::default(), vec![0; 16 * 1024]);
+        let mut events = Events::default();
         // (What comes after the answer belongs to no request.)
         while !came.is_answered && came.refusal.is_none() && !self.is_over() {
             match body.read(&mut chunk) {
@@ -576,7 +621,7 @@ impl Shared {
                 Ok(read) => match events.add(&chunk[..read]) {
                     Ok(events) => {
                         for event in events {
-                            self.take(event, kind, id, came);
+                            self.take_all(&event, kind, id, came);
                         }
                     }
                     Err(()) => {
@@ -592,18 +637,20 @@ impl Shared {
         }
     }
 
-    /// A message (or, from an older server, a list of them).
-    fn take(&self, message: Vec<u8>, kind: Kind, id: Option<&Value>, came: &mut Came) {
-        let first = message.iter().find(|byte| !byte.is_ascii_whitespace());
-        if first == Some(&b'[') {
-            let list: Result<Vec<Box<serde_json::value::RawValue>>, _> =
-                serde_json::from_slice(&message);
-            for one in list.unwrap_or_default() {
-                self.take(one.get().as_bytes().to_owned(), kind, id, came);
-            }
-            return;
+    /// A message, or, from an older server, a list of them. (A list in a list is none.)
+    fn take_all(&self, said: &[u8], kind: Kind, id: Option<&Value>, came: &mut Came) {
+        let first = said.iter().find(|byte| !byte.is_ascii_whitespace());
+        if first != Some(&b'[') {
+            return self.take(said, kind, id, came);
         }
-        let Some(peek) = Peek::at(&message) else {
+        let list = serde_json::from_slice::<Listed>(said);
+        for one in list.map(|list| list.0).unwrap_or_default() {
+            self.take(one.get().as_bytes(), kind, id, came);
+        }
+    }
+
+    fn take(&self, message: &[u8], kind: Kind, id: Option<&Value>, came: &mut Came) {
+        let Some(peek) = Peek::at(message) else {
             return;
         };
         if id.is_some_and(|id| peek.answers(id)) {
@@ -625,7 +672,7 @@ impl Shared {
             came.is_answered = true;
         }
         if kind != Kind::Again {
-            self.hear(one_line(message));
+            self.hear(one_line(message.to_owned()));
         }
     }
 
@@ -638,10 +685,12 @@ impl Shared {
             (hello, state.session.take(), state.version.take())
         };
         let id = Peek::at(&hello).and_then(|peek| peek.id());
-        let came = self.post(Kind::Again, &hello, id.as_ref());
+        // (Others wait for this: it ends in time whatever the server does.)
+        let by = Some(Instant::now() + HELLO);
+        let came = self.post(Kind::Again, &hello, id.as_ref(), by);
         if came.is_answered {
             let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-            self.post(Kind::Told, ready, None);
+            self.post(Kind::Told, ready, None, by);
             return None;
         }
         let mut state = lock(&self.state);
@@ -651,7 +700,7 @@ impl Shared {
 
     /// One after the other: of several requests that were refused together, the first gets the next sign-in for all. `Err`: it can't be had just
     /// now, in a sentence.
-    fn newer_headers(&self, came: &Came, begun: Instant) -> Result<bool, String> {
+    fn newer_headers(&self, came: &Came, begun: Instant, asks: Ask) -> Result<bool, String> {
         let _alone = lock(&self.renewing);
         let known = {
             let state = lock(&self.state);
@@ -659,21 +708,25 @@ impl Shared {
                 return Ok(true);
             }
             let last = state.not_renewed.as_ref();
-            last.filter(|(count, at, _)| *count == state.headers_count && *at > begun)
+            last.filter(|_| asks == Ask::Renewed)
+                .filter(|(count, at, _)| *count == state.headers_count && *at > begun)
                 .map(|(_, _, renewal)| renewal.clone())
         };
         let renewal = known.unwrap_or_else(|| match &self.hooks.renew {
-            Some(renew) => renew(),
+            Some(renew) => (renew.ask)(asks),
             None => Renewal::Over,
         });
         let mut state = lock(&self.state);
         if let Renewal::Headers(headers) = renewal {
             state.headers = headers;
+            state.is_signed_in = true;
             state.headers_count += 1;
             state.asked_for = [false; 2];
             return Ok(true);
         }
-        state.not_renewed = Some((state.headers_count, Instant::now(), renewal.clone()));
+        if asks == Ask::Renewed {
+            state.not_renewed = Some((state.headers_count, Instant::now(), renewal.clone()));
+        }
         match renewal {
             Renewal::Later(why) => Err(why),
             _ => Ok(false),
@@ -683,10 +736,10 @@ impl Shared {
     /// Whether a sign-in is what the server wants, rather than another key than the one that was typed.
     fn sign_in(&self, came: &Came) -> Option<Wanted> {
         let wanted = Wanted::of(came.status, came.wants.as_deref())?;
-        if self.hooks.renew.is_some() {
+        let state = lock(&self.state);
+        if state.is_signed_in {
             return Some(wanted);
         }
-        let state = lock(&self.state);
         let has_own = (state.headers.keys()).any(|name| name.eq_ignore_ascii_case("authorization"));
         (state.headers.is_empty() || (wanted.metadata.is_some() && !has_own)).then_some(wanted)
     }
@@ -698,7 +751,11 @@ impl Shared {
         }
         let host = address::host(&self.url);
         let wanted = later.is_none().then(|| self.sign_in(&came)).flatten();
-        let mut secrets: Vec<String> = lock(&self.state).headers.values().cloned().collect();
+        let (is_signed_in, mut secrets) = {
+            let state = lock(&self.state);
+            let keys: Vec<String> = state.headers.values().cloned().collect();
+            (state.is_signed_in, keys)
+        };
         let has_key = !secrets.is_empty();
         launch::of_address(&self.url, &mut secrets);
         // An error page that is itself the answer to the request.
@@ -715,11 +772,7 @@ impl Shared {
         let own = came.refusal.as_ref().or(own.as_ref());
         let own = own.map(|own| words::sentence(own, &secrets));
         let why = if let Some(wanted) = &wanted {
-            let again = if self.hooks.renew.is_some() {
-                " again"
-            } else {
-                ""
-            };
+            let again = if is_signed_in { " again" } else { "" };
             if wanted.more {
                 format!("{host} needs you to sign in again and allow more.")
             } else {
@@ -758,6 +811,31 @@ impl Shared {
             (self.hooks.told)(problem);
         }
         self.hear(without::error(id, &why));
+    }
+}
+
+/// The first messages of a list.
+struct Listed<'a>(Vec<&'a RawValue>);
+
+impl<'de> Deserialize<'de> for Listed<'de> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Reads;
+        impl<'de> Visitor<'de> for Reads {
+            type Value = Listed<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+                let mut first = Vec::new();
+                while let Some(one) = list.next_element()? {
+                    if first.len() < MAX_LISTED {
+                        first.push(one);
+                    }
+                }
+                Ok(Listed(first))
+            }
+        }
+        from.deserialize_seq(Reads)
     }
 }
 

@@ -942,6 +942,12 @@ mod tools {
                 "Type the command it runs, or its web address.",
             ),
             ("T", "a\nb", &[], "Type the command on one line."),
+            (
+                "T",
+                "DISCORD_TOKEN=very-secret npx x",
+                &[],
+                "Add DISCORD_TOKEN as a key instead of typing it before the command.",
+            ),
             ("T", "https://", &[], "That isn’t a web address."),
             (
                 "T",

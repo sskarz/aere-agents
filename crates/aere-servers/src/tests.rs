@@ -246,7 +246,20 @@ impl Heads {
     }
 }
 
-fn hooks(renew: Option<Box<dyn Fn() -> Renewal + Send + Sync>>) -> (Hooks, Heads) {
+/// The person is signed in.
+fn signed_in(ask: impl Fn(Ask) -> Renewal + Send + Sync + 'static) -> Option<Renew> {
+    Some(Renew {
+        is_signed_in: true,
+        ask: Box::new(ask),
+    })
+}
+
+fn bearer(key: &str) -> Renewal {
+    let headers = [("Authorization".to_owned(), format!("Bearer {key}"))];
+    Renewal::Headers(headers.into())
+}
+
+fn hooks(renew: Option<Renew>) -> (Hooks, Heads) {
     let (says, hears) = channel();
     let told = Arc::new(Mutex::new(Vec::new()));
     let tells = told.clone();
@@ -875,13 +888,10 @@ fn a_sign_in_that_ran_out_is_renewed_once_for_all() {
     });
     let asked = Arc::new(Mutex::new(0));
     let asks = asked.clone();
-    let (hooks, heads) = hooks(Some(Box::new(move || {
+    let (hooks, heads) = hooks(signed_in(move |_| {
         *asks.lock().unwrap() += 1;
-        Renewal::Headers(BTreeMap::from([(
-            "Authorization".into(),
-            "Bearer new".into(),
-        )]))
-    })));
+        bearer("new")
+    }));
     let server = Server::open(
         "Tool",
         web(&there, &[("Authorization", "Bearer old")]),
@@ -910,12 +920,12 @@ fn a_sign_in_that_cant_be_renewed_says_why() {
     ] {
         let there = site(|_, stream| write(stream, "401 Unauthorized", "", ""));
         let launch = web(&there, &[("Authorization", "Bearer old")]);
-        let renew = Box::new(move || renewal.clone());
+        let renew = signed_in(move |_| renewal.clone());
         let found = check(
             "Tool",
             launch,
             &HashMap::new(),
-            Some(renew),
+            renew,
             LONG,
             &Stop::default(),
         );
@@ -954,6 +964,12 @@ fn what_looks_like_a_key_is_one() {
         (&["--header", "Authorization: Bearer hunter22"], "hunter22"),
         (&["https://me:hunter22@example.com/"], "hunter22"),
         (&["--url=https://example.com/?k=hunter22"], "hunter22"),
+        (&["-e", "DB_URL=postgres://me:hunter22@db/x"], "hunter22"),
+        (
+            &["https://hunter22hunter22@example.com/"],
+            "hunter22hunter22",
+        ),
+        (&["ID=a1b2c3d4e5f6a7b8c9d0"], "a1b2c3d4e5f6a7b8c9d0"),
         (&["sk0live1abcdefghij2klmnop"], "sk0live1abcdefghij2klmnop"),
         (
             &[
@@ -1054,7 +1070,10 @@ fn one_that_wants_more_allowed_says_so() {
             works(&asked, stream)
         }
     });
-    let (hooks, heads) = hooks(Some(Box::new(|| panic!("it isn’t old"))));
+    let (hooks, heads) = hooks(signed_in(|asks| {
+        assert_eq!(asks, Ask::Newer, "it isn’t old");
+        Renewal::Over
+    }));
     let launch = web(&there, &[("Authorization", "Bearer it")]);
     let server = Server::open("Tool", launch, &HashMap::new(), hooks);
     server.say(HELLO);
@@ -1067,4 +1086,117 @@ fn one_that_wants_more_allowed_says_so() {
         (wanted.scope.as_deref(), wanted.more),
         (Some("mail.send"), true)
     );
+}
+
+/// An open chat has it with its next call, without a new start.
+#[test]
+fn who_signs_in_later_needs_no_new_chat() {
+    let there = site(|asked, stream| {
+        let key = asked.headers.get("authorization").cloned();
+        match key.as_deref() {
+            _ if !asked.body.contains("tools/call") => works(&asked, stream),
+            None => write(stream, "401 Unauthorized", WANTS, ""),
+            Some("Bearer little") => {
+                let more = "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n";
+                write(stream, "403 Forbidden", more, "");
+            }
+            Some(_) => works(&asked, stream),
+        }
+    });
+    let (says, is_signed_in) = channel();
+    let is_signed_in = Mutex::new(is_signed_in);
+    let ask = move |asks| match is_signed_in.lock().unwrap().try_recv() {
+        Ok((expected, key)) if expected == asks => bearer(key),
+        _ => Renewal::Over,
+    };
+    let (hooks, heads) = hooks(Some(Renew {
+        is_signed_in: false,
+        ask: Box::new(ask),
+    }));
+    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    server.say(HELLO);
+    heads.line();
+    server.say(call(1));
+    let wants = "127.0.0.1 wants you to sign in.";
+    assert_eq!(heads.line()["error"]["message"], wants);
+    says.send((Ask::Renewed, "little")).unwrap();
+    server.say(call(2));
+    let more = "127.0.0.1 needs you to sign in again and allow more.";
+    assert_eq!(heads.line()["error"]["message"], more);
+    says.send((Ask::Newer, "enough")).unwrap();
+    server.say(call(3));
+    assert_eq!(heads.line()["result"]["went"], true);
+}
+
+#[test]
+fn a_key_that_is_renewed_on_the_way_isnt_said_either() {
+    let there = site(|asked, stream| {
+        if asked.headers["authorization"] == "Bearer old-token" {
+            return write(stream, "401 Unauthorized", "", "");
+        }
+        if !asked.body.contains("tools/list") {
+            return works(&asked, stream);
+        }
+        let error =
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":1,"message":"no fresh-token here"}}"#;
+        write(stream, "200 OK", JSON, error);
+    });
+    let launch = web(&there, &[("Authorization", "Bearer old-token")]);
+    let renew = signed_in(|_| bearer("fresh-token"));
+    let env = HashMap::new();
+    let found = check("Tool", launch, &env, renew, LONG, &Stop::default());
+    assert_eq!(found.problem.as_deref(), Some("no ••• here"));
+}
+
+#[test]
+fn a_list_is_taken_apart_once() {
+    let there = site(|asked, stream| {
+        let said: serde_json::Value = serde_json::from_str(&asked.body).unwrap_or_default();
+        let answer = match said["id"].as_i64() {
+            Some(1) => r#"[{"method":"a/b"}, 7, {"id":1,"result":1}]"#.to_owned(),
+            Some(2) => format!("{}{}", "[".repeat(500_000), "]".repeat(500_000)),
+            Some(3) => format!("[{}{{\"id\":3,\"result\":1}}]", "7,".repeat(2_000)),
+            _ => return works(&asked, stream),
+        };
+        write(stream, "200 OK", JSON, &answer);
+    });
+    let (hooks, heads) = hooks(None);
+    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    server.say(HELLO);
+    heads.line();
+    server.say(call(1));
+    assert_eq!(heads.line()["method"], "a/b");
+    assert_eq!(heads.line()["result"], 1);
+    for id in [2, 3] {
+        server.say(call(id));
+        let line = heads.line();
+        assert!(line["id"] == id && line["error"].is_object(), "{line}");
+    }
+}
+
+#[test]
+fn an_answer_that_never_ends_is_let_go_of() {
+    let (says, over) = channel();
+    let says = Mutex::new(says);
+    let there = site(move |asked, stream| {
+        if !asked.body.contains("tools/call") {
+            return works(&asked, stream);
+        }
+        let head = format!("HTTP/1.1 200 OK\r\n{JSON}Content-Length: 1000000\r\n\r\n");
+        let mut goes_on = stream.write_all(head.as_bytes()).is_ok();
+        says.lock().unwrap().send(false).unwrap();
+        while goes_on {
+            std::thread::sleep(Duration::from_millis(5));
+            goes_on = stream.write_all(b" ").is_ok();
+        }
+        says.lock().unwrap().send(true).unwrap();
+    });
+    let (hooks, heads) = hooks(None);
+    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    server.say(HELLO);
+    heads.line();
+    server.say(call(1));
+    assert_eq!(over.recv_timeout(LONG), Ok(false));
+    server.end();
+    assert_eq!(over.recv_timeout(LONG), Ok(true), "it hangs up");
 }

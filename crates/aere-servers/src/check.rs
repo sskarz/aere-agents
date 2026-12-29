@@ -1,11 +1,12 @@
 //! Trying a tool: long enough to list what it can do, as an agent would.
 
 use crate::without::Peek;
-use crate::{Heard, Hooks, Launch, Problem, Renewal, Server, Stop, Wanted, words};
+use crate::{Heard, Hooks, Launch, Problem, Renew, Renewal, Server, Stop, Wanted, words};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A first `npx` or `uvx` start downloads the tool.
@@ -39,7 +40,7 @@ impl Checked {
 
 struct Asking<'a> {
     hears: Receiver<Said>,
-    secrets: Vec<String>,
+    secrets: Arc<Mutex<Vec<String>>>,
     time: Duration,
     end: Instant,
     stop: &'a Stop,
@@ -53,8 +54,6 @@ enum Said {
     Look,
 }
 
-type Renew = Box<dyn Fn() -> Renewal + Send + Sync>;
-
 /// Starts it, asks what it can do, and ends it again. `stop`: set from another thread, it ends at once.
 pub fn check(
     name: &str,
@@ -67,7 +66,23 @@ pub fn check(
     if let Some(problem) = launch.problem() {
         return Checked::problem(problem);
     }
-    let secrets = launch.secrets();
+    let secrets = Arc::new(Mutex::new(launch.secrets()));
+    // (One that is renewed meanwhile is a secret too.)
+    let renew = renew.map(|renew| {
+        let secrets = secrets.clone();
+        let ask = move |what| {
+            let renewal = (renew.ask)(what);
+            if let Renewal::Headers(headers) = &renewal {
+                let mut secrets = secrets.lock().unwrap_or_else(PoisonError::into_inner);
+                secrets.extend(headers.values().cloned());
+            }
+            renewal
+        };
+        Renew {
+            is_signed_in: renew.is_signed_in,
+            ask: Box::new(ask),
+        }
+    });
     let (says, hears) = sync_channel(MAX_WAITING);
     let (tells, looks) = (says.clone(), says.clone());
     // (With no room for it there is something to be heard, and then it is seen too.)
@@ -212,7 +227,9 @@ impl Asking<'_> {
             }
             let error = peek.error.map(|error| error.get()).unwrap_or_default();
             let said = serde_json::from_str::<Error>(error).map(|error| error.message);
-            let said = words::sentence(&said.unwrap_or_default(), &self.secrets);
+            let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+            let said = words::sentence(&said.unwrap_or_default(), &secrets);
+            drop(secrets);
             // (A web address that wants a sign-in for one of its calls is told of right after its answer.)
             if let Ok(Said::Told(problem)) = self.hears.recv_timeout(Duration::from_millis(50)) {
                 return Err(Checked {
