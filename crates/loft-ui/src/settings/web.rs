@@ -675,8 +675,8 @@ impl SettingsView {
     }
 }
 
-/// Open a link whose fragment is a secret (the pairing token) in
-/// the browser. On Linux the URL would be the
+/// Open a link with a secret in it (the pairing token, where a key is
+/// brought) in the browser. On Linux the URL would be the
 /// command line of `xdg-open` and of the browser, which every account on
 /// the computer can read (`/proc/<pid>/cmdline`): there the browser is
 /// sent to a page of the user's own that goes on to the link instead, and

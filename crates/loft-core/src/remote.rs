@@ -657,6 +657,7 @@ impl Core {
             | Request::RunAutomation { .. }
             // Projects that already exist.
             | Request::RenameProject { .. }
+            | Request::MuteProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectContext { .. }
@@ -665,6 +666,7 @@ impl Core {
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
+            | Request::ForgetNotes { .. }
             | Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }
@@ -905,7 +907,10 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
-            Request::SetUpAgent { .. } => Err(forbidden("Setting up an agent")),
+            Request::SetUpAgent { .. } | Request::AgentAccounts { .. } => {
+                Err(forbidden("Setting up an agent"))
+            }
+            Request::ServiceKeys | Request::ChangeKeys { .. } => Err(forbidden("Handling keys")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }

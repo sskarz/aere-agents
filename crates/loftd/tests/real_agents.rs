@@ -210,7 +210,7 @@ impl Model {
             if name != "execute" {
                 return (name, input, id);
             }
-            let wanted = self.turn.lock().unwrap().names[0].clone();
+            let wanted = self.turn.lock().unwrap().names[0];
             let (server, tool) = wanted.split_once('_').unwrap();
             let code = format!(
                 "const found = JSON.stringify(await search({tool:?}));\n\

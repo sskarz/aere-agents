@@ -3,6 +3,7 @@
 
 use super::given_tests::{given, skill};
 use super::*;
+use crate::settings::project_card::Page;
 use crate::store::StoreEvent;
 use loft_protocol::{ContextChange, ProjectTool, SecretString, ToolDraft, ToolSignIn};
 
@@ -245,7 +246,7 @@ fn a_card_that_goes_stops_what_it_tries(cx: &mut TestAppContext) {
 fn a_sign_in_opens_its_page_and_is_waited_for(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(with_tools(vec![wants_sign_in()]));
-    app.changes_what_is_given();
+    app.sets_up(Page::Tools);
     app.clicks("sign in Discord");
     app.draws();
     let asked = super::asked(&engine);
@@ -289,7 +290,7 @@ fn a_check_that_was_stopped_is_no_error(cx: &mut TestAppContext) {
 fn a_tool_is_turned_off_and_had_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(with_tools(vec![tool("Discord"), tool("Maps")]));
-    app.changes_what_is_given();
+    app.sets_up(Page::Tools);
     app.clicks("turn Discord");
     assert!(!engine.borrow().context.tools[0].is_on);
     app.clicks("options Discord");

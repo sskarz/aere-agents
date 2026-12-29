@@ -591,6 +591,11 @@ async fn each_change_is_told_once() {
     };
     lead.note(back).await;
     assert_eq!(told().await, 1);
+    let forget = Request::ForgetNotes {
+        project_id: lead.project.clone(),
+    };
+    lead.core().handle(forget).await.unwrap();
+    assert_eq!(told().await, 1);
     let saved = lead.mate().create("release-flow.md", RELEASES).await;
     assert!(!saved.is_error);
     assert_eq!(told().await, 1);
@@ -600,6 +605,61 @@ async fn each_change_is_told_once() {
     };
     let list = lead.list().await;
     assert_eq!(by(&list, "release-flow.md"), "coordinator (Claude Code)");
+}
+
+/// All notes go with their earlier versions, and the project remembers anew.
+/// What the chats remember is another notebook.
+#[tokio::test]
+async fn a_project_forgets_everything() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let first = new_chat(core).await;
+    assert!(!first.create("release-flow.md", RELEASES).await.is_error);
+    let project_id = lead.project.clone();
+    for (file, name) in [
+        ("release-flow.md", "Release flow"),
+        ("colours.md", "Colours"),
+    ] {
+        let text = RELEASES.replace("Release flow", name);
+        assert!(!lead.mate().create(file, &text).await.is_error);
+    }
+    lead.note(lead.save(
+        NoteDraft {
+            name: "Mine".into(),
+            body: "Words".into(),
+            ..NoteDraft::default()
+        },
+        None,
+    ))
+    .await;
+    core.handle(lead.delete("colours.md")).await.unwrap();
+    let before = lead.list().await;
+    assert_eq!((before.notes.len(), before.gone.len()), (2, 1));
+
+    let forget = Request::ForgetNotes { project_id };
+    let Response::Notes { notes } = core.handle(forget.clone()).await.unwrap() else {
+        panic!("its notes")
+    };
+    assert_eq!((notes.notes.len(), notes.gone.len()), (0, 0));
+    assert_eq!(lead.list().await, notes);
+    // Forgotten twice is fine, and a new note is kept again.
+    core.handle(forget).await.unwrap();
+    assert!(
+        !lead
+            .mate()
+            .create("release-flow.md", RELEASES)
+            .await
+            .is_error
+    );
+    assert_eq!(lead.list().await.notes.len(), 1);
+
+    let chats = core.load_thread(&first.chat).unwrap().project_id;
+    let theirs = Request::ForgetNotes { project_id: chats };
+    assert_eq!(
+        core.handle(theirs).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert!(first.view().await.contains("release-flow.md"));
 }
 
 /// The entry goes, what the person wanted remembered doesn't. And nobody gets

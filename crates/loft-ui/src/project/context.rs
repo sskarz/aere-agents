@@ -4,11 +4,12 @@
 //!
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
-use super::given::{Given, GivenView, folder_name, last_part, letter, pick_folder};
+use super::given::{Given, folder_name, last_part, letter, pick_folder};
 use super::notes::{NoteEvent, NoteForm};
 use super::tools::{self, Act};
 use super::{Asking, went_away};
 use crate::press::ClaimsPress as _;
+use crate::settings::project_card::{self, Page};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -17,10 +18,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder as _,
-    px, size,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
+    div, prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::{
     ContextChange, ErrorBody, GoneNote, NoteInfo, NotesOverview, ProjectContext, ProjectFolder,
@@ -245,9 +246,6 @@ pub(crate) struct ContextView {
     was_connected: bool,
     problem: Option<SharedString>,
     given: Entity<Given>,
-    /// Where they are changed, when the settings are another computer's.
-    edits: Option<Entity<GivenView>>,
-    is_editing: bool,
     removed: Option<Removed>,
     filter: Filter,
     /// What the person looks for.
@@ -265,6 +263,8 @@ pub(crate) struct ContextView {
     /// The note that has the list's place, and those that were left with something not saved. A new one has no file.
     open: Option<Option<String>>,
     forms: HashMap<Option<String>, (Entity<NoteForm>, Subscription)>,
+    /// It has the keys once a note was done with by one.
+    focus: FocusHandle,
     _subs: [Subscription; 3],
 }
 
@@ -300,8 +300,6 @@ impl ContextView {
             asking: Asking::default(),
             problem: None,
             given,
-            edits: None,
-            is_editing: false,
             removed: None,
             filter: Filter::default(),
             search: None,
@@ -314,6 +312,7 @@ impl ContextView {
             pointer: WeakEntity::new_invalid(),
             open: None,
             forms: HashMap::new(),
+            focus: cx.focus_handle(),
             _subs: subs,
         };
         this.ask(cx);
@@ -435,7 +434,13 @@ impl ContextView {
         if !self.forms.contains_key(&file) {
             let (store, project) = (self.store.clone(), self.project.clone());
             let form = cx.new(|cx| NoteForm::new(store, project, note, window, cx));
-            let sub = cx.subscribe(&form, |this, form, event, cx| this.heard(&form, event, cx));
+            let sub = cx.subscribe_in(&form, window, |this, form, event, window, cx| {
+                this.heard(form, event, cx);
+                // The next key isn't for what stands behind it (a request that waits).
+                if this.open.is_none() && window.last_input_was_keyboard() {
+                    this.focus.focus(window, cx);
+                }
+            });
             self.forms.insert(file.clone(), (form, sub));
         }
         self.forms[&file]
@@ -777,18 +782,8 @@ impl ContextView {
     }
 
     /// To where the instructions and skills are changed.
-    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The settings are this computer's, and know no project of another one.
-        if self.store.read(cx).remote().is_none() {
-            crate::settings::open_project(self.store.clone(), self.project.clone(), cx);
-            return;
-        }
-        if self.edits.is_none() {
-            let (store, project) = (self.store.clone(), self.project.clone());
-            self.edits = Some(cx.new(|cx| GivenView::new(store, project, window, cx)));
-        }
-        self.is_editing = true;
-        cx.notify();
+    fn edit(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        project_card::show(self.store.clone(), self.project.clone(), page, window, cx);
     }
 
     fn act(&mut self, act: Act, tool: &ProjectTool, window: &mut Window, cx: &mut Context<Self>) {
@@ -953,7 +948,10 @@ impl ContextView {
                                     ),
                             ),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (store, project) = (this.store.clone(), this.project.clone());
+                        project_card::write_instructions(store, project, window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -971,7 +969,7 @@ impl ContextView {
         let picture = letter(&name, 50., p);
         let is_bad = problem.is_some();
         Self::tile(tile, picture, name, skill.is_on, problem, is_bad, p)
-            .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.edit(Page::Tools, window, cx)))
             .into_any_element()
     }
 
@@ -999,7 +997,7 @@ impl ContextView {
         )
         // (What it needs is said where it is changed.)
         .on_click(cx.listener(move |this, _, window, cx| match is_bad {
-            true => this.edit(window, cx),
+            true => this.edit(Page::Tools, window, cx),
             false => this.act(Act::Edit, &opens, window, cx),
         }))
         .context_menu(move |menu, _, _| {
@@ -1226,27 +1224,13 @@ impl Render for ContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let place = div().size_full().bg(p.background);
+        let place = place.when(self.focus.is_focused(window), |place| {
+            place
+                .key_context(super::KEY_CONTEXT)
+                .track_focus(&self.focus)
+        });
         if let Some(form) = (self.open.as_ref()).and_then(|file| self.forms.get(file)) {
             return place.child(form.0.clone());
-        }
-        if let Some(edits) = self.edits.clone().filter(|_| self.is_editing) {
-            let back = Button::new("leave-given");
-            #[cfg(all(test, feature = "test-support"))]
-            let back = back.debug_selector(|| "leave given".into());
-            let back = back.cursor_pointer().ghost().small();
-            let back = back.icon(IconName::ArrowLeft);
-            let back = back.on_click(cx.listener(|this, _, _, cx| {
-                this.is_editing = false;
-                cx.notify();
-            }));
-            let top = h_flex().h(px(44.)).flex_none().items_center().child(back);
-            let edits = div()
-                .id("given")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(edits);
-            return place.child(v_flex().size_full().px(px(14.)).child(top).child(edits));
         }
         if let Some(problem) = &self.problem {
             let problem = div().text_sm().text_color(p.danger).child(problem.clone());

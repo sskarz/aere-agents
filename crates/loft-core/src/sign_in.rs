@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
-//! Signing in to an agent out of sight: its own command for that, whose page
-//! and code the app shows instead of a terminal.
+//! Signing in to an agent out of sight, and out: its own command for that,
+//! whose page and code the app shows instead of a terminal.
 //!
 //! The agent opens the page, waits for the person and keeps what it is given;
 //! none of that passes through here. Of what it prints only the address of
@@ -40,8 +40,8 @@ pub(crate) struct Way {
 }
 
 impl Way {
-    /// `None`: only in a terminal. OpenCode asks there who is to be paid,
-    /// Kiro and Antigravity couldn't be tried.
+    /// `None`: not by a command. OpenCode has several (`opencode_accounts.rs`),
+    /// Kiro couldn't be tried.
     pub fn of(agent: &HarnessId, from_elsewhere: bool) -> Option<Self> {
         let (args, takes_code): (&[&str], _) = match (agent.as_str(), from_elsewhere) {
             (HarnessId::CLAUDE, _) => (&["auth", "login"], true),
@@ -50,9 +50,24 @@ impl Way {
             (HarnessId::CODEX, true) => (&["login", "--device-auth"], false),
             (HarnessId::COPILOT, false) => (&["login"], false),
             (HarnessId::COPILOT, true) => (&["login", "--device-code"], false),
+            (HarnessId::ANTIGRAVITY, false) => (&["login"], false),
+            (HarnessId::ANTIGRAVITY, true) => (&["login", "--no-browser"], true),
             _ => return None,
         };
         Some(Self { args, takes_code })
+    }
+
+    /// The one to sign out. `None`: it has no command for that.
+    pub fn out(agent: &HarnessId) -> Option<Self> {
+        let args: &[&str] = match agent.as_str() {
+            HarnessId::CLAUDE => &["auth", "logout"],
+            HarnessId::CODEX | HarnessId::ANTIGRAVITY | HarnessId::KIRO => &["logout"],
+            _ => return None,
+        };
+        Some(Self {
+            args,
+            takes_code: false,
+        })
     }
 }
 
@@ -136,6 +151,63 @@ pub(crate) async fn run(
     }
 }
 
+/// Sign out of an agent that takes that only while it is talked to (ACP).
+pub(crate) async fn out_while_talking(
+    program: &Path,
+    args: &[&str],
+    env: &HashMap<String, String>,
+) -> Result<(), String> {
+    use loft_harness::process::{Group, Lines, configure_group};
+    let mut command = tokio::process::Command::new(program);
+    configure_group(&mut command);
+    crate::in_no_project(command.as_std_mut(), env);
+    let mut child = command
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("It couldn't be started: {err}."))?;
+    // It ends with this.
+    let _group = child.id().map(Group::of);
+    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
+        return Err("It couldn't be started.".into());
+    };
+    let mut lines = Lines::new(stdout, MOST);
+    let asks = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "logout", "params": {}}),
+    ];
+    let silent = || "It didn't answer.".to_owned();
+    for ask in asks {
+        let line = format!("{ask}\n");
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|_| silent())?;
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
+                Ok(None) | Err(_) => return Err(silent()),
+            };
+            let said: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            if said["id"] != ask["id"] || said.get("method").is_some() {
+                continue;
+            }
+            if let Some(why) = said.get("error") {
+                return Err(last_line(why["message"].as_str().unwrap_or_default()));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// End the agent. One that is started by a script of its own is told by that.
 async fn end(child: &mut tokio::process::Child) {
     #[cfg(unix)]
@@ -200,7 +272,7 @@ fn page(text: &str) -> Option<String> {
 
 /// The first code of the kind that is typed into such a page, `ABCD-12345`,
 /// in a word of its own.
-fn code(text: &str) -> Option<String> {
+pub(crate) fn code(text: &str) -> Option<String> {
     let is_part = |part: &str| {
         (4..=5).contains(&part.len())
             && part

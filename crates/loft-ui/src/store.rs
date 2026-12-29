@@ -1761,7 +1761,8 @@ impl AppStore {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
             }
-            let mode = usual_mode(&h.default_permission_mode);
+            let mode = h.default_permission_mode.as_ref();
+            let mode = usual_mode(mode.unwrap_or(&config.threads.start_in));
             self.usual_modes.insert(id.to_owned(), mode);
             if !h.hidden_models.is_empty() {
                 self.hidden_models
@@ -2475,8 +2476,8 @@ impl AppStore {
         if finished && self.selected.as_ref() != Some(id) {
             self.unread.insert(id.clone());
         }
-        if finished || needs_you {
-            let thread = self.workspace.threads.iter().find(|t| &t.id == id);
+        let thread = self.workspace.threads.iter().find(|t| &t.id == id);
+        if (finished || needs_you) && !thread.is_some_and(|t| self.is_muted(&t.project_id)) {
             let title = thread.map(|t| self.title_of(t)).unwrap_or_default();
             let agent = thread
                 .map(|t| crate::workspace::harness_name(&t.harness))
@@ -3178,6 +3179,21 @@ impl AppStore {
         );
     }
 
+    /// The person wants to hear nothing of this project's threads outside the
+    /// app.
+    pub fn is_muted(&self, project: &ProjectId) -> bool {
+        let project = self.workspace.projects.iter().find(|p| p.id == *project);
+        project.is_some_and(|project| project.is_muted)
+    }
+
+    pub fn mute_project(&mut self, project_id: ProjectId, is_muted: bool, cx: &mut Context<Self>) {
+        let request = Request::MuteProject {
+            project_id,
+            is_muted,
+        };
+        self.request(request, cx, |_, _, _| {});
+    }
+
     pub fn rename_project(&mut self, project_id: ProjectId, name: String, cx: &mut Context<Self>) {
         self.request(
             Request::RenameProject { project_id, name },
@@ -3186,10 +3202,15 @@ impl AppStore {
         );
     }
 
+    /// It isn't at the top of the sidebar any more.
+    pub(crate) fn forget_pin(&mut self, project: &ProjectId, _: &mut Context<Self>) {
+        self.pinned_projects.retain(|p| p != project);
+        self.save_sidebar();
+    }
+
     /// Remove a project from Agentloft (its threads too; files stay).
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        self.pinned_projects.retain(|p| *p != project_id);
-        self.save_sidebar();
+        self.forget_pin(&project_id, cx);
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
 

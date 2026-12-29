@@ -5,7 +5,7 @@
 //! it started with after somebody signed in to another account. That counts
 //! for this chat alone.
 
-use crate::{Core, CoreResult, agent_env, harness_config, lock};
+use crate::{Core, CoreResult, harness_config, lock};
 use loft_protocol::{ErrorBody, Event, HarnessId, ModelInfo, Pay, Response, ThreadId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -260,14 +260,21 @@ impl Core {
         }
     }
 
-    /// A key that the person gave the agent in Settings isn't their shell's.
+    /// A key that the person gave the agent in Settings, or Aere for it, isn't
+    /// their shell's.
     pub(crate) fn with_source(&self, harness: &HarnessId, pay: Pay) -> Pay {
         let config = harness_config(&self.config(), harness);
         match &pay.variable {
-            Some(name) if config.env.contains_key(name) => Pay {
-                variable: None,
-                ..pay.saved_in("Aere")
-            },
+            Some(name)
+                if config.env.contains_key(name)
+                    || harness.as_str() == HarnessId::OPENCODE
+                        && self.keys.gives(name, &self.env()) =>
+            {
+                Pay {
+                    variable: None,
+                    ..pay.saved_in("Aere")
+                }
+            }
             _ => pay,
         }
     }
@@ -355,7 +362,7 @@ impl Core {
         let env = self.env_async().await;
         let config = harness_config(&self.config(), harness);
         let binary = (config.path != "auto").then(|| PathBuf::from(&config.path));
-        (agent_env(&env, &config), binary)
+        (self.env_with_keys(harness, &env, &config), binary)
     }
 
     /// `asked_at`: the account it was asked with ([`WhoPays::changed`]). If

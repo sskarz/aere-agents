@@ -1,18 +1,18 @@
 // Changed for Aere Agents: new here.
-//! "Models" on a project's page: a row for its coordinator and one for its
+//! "Models" in a project's settings: a row for its coordinator and one for its
 //! threads, each with its model as a menu and a line that says whether Aere
 //! picks it. The models are the agent's own, as it lists them
 //! (`loft_protocol::project_models` has the rules).
 
-use super::SettingsView;
+use super::project_card::{ProjectCard, row as setting};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _, v_flex};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, div,
 };
 use loft_protocol::project_models::{Seat, automatic, has_automatic, offered, without_notes};
@@ -28,13 +28,13 @@ struct Agent {
     hidden: Vec<String>,
 }
 
-impl SettingsView {
-    pub(super) fn project_models(
+impl ProjectCard {
+    pub(super) fn models(
         &mut self,
         project: &Project,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Vec<AnyElement> {
         let (main, others) = agents(project, self.store.read(cx));
         let used = project.defaults.agent.clone().unwrap_or(main.id.clone());
         self.store.update(cx, |store, cx| {
@@ -56,9 +56,9 @@ impl SettingsView {
         let rows = rows.map(|(seat, title, agent)| {
             let (value, line) = row(seat, agent, &project.defaults);
             let menu = self.models_menu(seat, value, project, cx);
-            self.setting_row(title, &line, menu, p)
+            setting(title, line, menu, p)
         });
-        v_flex().children(rows)
+        rows.into()
     }
 
     fn models_menu(

@@ -1,0 +1,181 @@
+//! Who gets the keys, through the whole engine: OpenCode does and no other agent, and no answer says one.
+
+use super::*;
+use crate::tests::{new_thread, thread_snapshot, wait_for};
+use loft_harness::fake::FakeHarness;
+use loft_harness::{Capabilities, Harness, SessionConfig, SessionHandle};
+use loft_protocol::{DecisionKind, Request, RequestStatus, Thread, ThreadStatus, TurnStatus};
+use loft_store::Store;
+
+/// The fake agent under another's name, and what each start of it was given.
+#[derive(Clone)]
+struct Named(&'static str, Arc<Mutex<Vec<HashMap<String, String>>>>);
+
+impl Harness for Named {
+    fn id(&self) -> HarnessId {
+        HarnessId(self.0.into())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        FakeHarness.capabilities()
+    }
+
+    fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        lock(&self.1).push((*cfg.env).clone());
+        FakeHarness.open_session(cfg)
+    }
+}
+
+struct Engine {
+    core: Arc<Core>,
+    services: Arc<Services>,
+    agents: [Named; 2],
+    dir: tempfile::TempDir,
+}
+
+fn engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let services = Arc::new(Services::default());
+    let agents = [HarnessId::OPENCODE, HarnessId::CODEX].map(|id| Named(id, Arc::default()));
+    let opts = crate::CoreOptions {
+        paths: Some(loft_config::Paths::new(dir.path().join("home"))),
+        secrets_dir: dir.path().join("secrets"),
+        web: Some(services.clone()),
+        ..Default::default()
+    };
+    let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+    let all = agents.clone().map(|one| Arc::new(one) as Arc<dyn Harness>);
+    let mut all = Vec::from(all);
+    all.push(Arc::new(FakeHarness));
+    Engine {
+        core: Core::new(store, all, opts),
+        services,
+        agents,
+        dir,
+    }
+}
+
+impl Engine {
+    async fn changes(&self, change: KeyChange) -> String {
+        let answer = self.core.handle(Request::ChangeKeys { change }).await;
+        serde_json::to_string(&answer.unwrap()).unwrap()
+    }
+
+    /// A chat with that agent.
+    async fn chat(&self, agent: &Named) -> Thread {
+        let dir = self.dir.path().join(agent.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let thread = new_thread(&self.core, &dir).await;
+        let request = Request::CreateThread {
+            project_id: thread.project_id,
+            harness: agent.id(),
+            title: None,
+        };
+        match self.core.handle(request).await.unwrap() {
+            Response::Thread { thread } => thread,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn says(&self, thread: &Thread, text: &str) {
+        let request = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: text.into(),
+            attachments: vec![],
+        };
+        self.core.handle(request).await.unwrap();
+    }
+
+    async fn answered(&self, thread: &Thread, times: usize) {
+        wait_for(&self.core, &thread.id, |thread, turns| {
+            let done = turns.iter().filter(|t| t.status == TurnStatus::Completed);
+            done.count() == times && thread.status == ThreadStatus::Idle
+        })
+        .await;
+    }
+}
+
+/// The key of each start.
+fn given(agent: &Named) -> Vec<Option<String>> {
+    let starts = lock(&agent.1);
+    let key = |env: &HashMap<String, String>| env.get("ANTHROPIC_API_KEY").cloned();
+    starts.iter().map(key).collect()
+}
+
+fn anthropic() -> KeyChange {
+    KeyChange::Key {
+        service: KeyService::Anthropic,
+        key: key(ANTHROPIC),
+        anyway: false,
+    }
+}
+
+const GONE: KeyChange = KeyChange::Remove {
+    service: KeyService::Anthropic,
+};
+
+#[tokio::test]
+async fn opencode_gets_the_keys_nobody_else_does_and_no_answer_has_one() {
+    let engine = engine();
+    engine.services.say(200, "{}");
+    let mut said = engine.changes(anthropic()).await;
+    assert!(said.contains("sk-ant-…0001"), "{said}");
+    let list = engine.core.handle(Request::ServiceKeys).await.unwrap();
+    said += &serde_json::to_string(&list).unwrap();
+    assert!(!said.contains(ANTHROPIC), "{said}");
+
+    let home = loft_config::Paths::new(engine.dir.path().join("home"));
+    let file = home.private_dir().join("keys.json");
+    let kept = || std::fs::read_to_string(&file).unwrap();
+    assert!(kept().contains(ANTHROPIC));
+
+    let mut chats = Vec::new();
+    for agent in &engine.agents {
+        let chat = engine.chat(agent).await;
+        engine.says(&chat, "hello").await;
+        engine.answered(&chat, 1).await;
+        chats.push(chat);
+    }
+    let [opencode, codex] = &engine.agents;
+    assert_eq!(given(opencode), [Some(ANTHROPIC.to_owned())]);
+    assert_eq!(given(codex), [None]);
+
+    // Its agent waited for the next message with it, and starts again without. The other's goes on.
+    assert!(!engine.changes(GONE).await.contains(ANTHROPIC));
+    assert!(!kept().contains(ANTHROPIC));
+    for chat in &chats {
+        engine.says(chat, "hello").await;
+        engine.answered(chat, 2).await;
+    }
+    assert_eq!(given(opencode), [Some(ANTHROPIC.to_owned()), None]);
+    assert_eq!(given(codex), [None]);
+}
+
+/// What it does isn't stopped for that, but it has the key no longer than that takes.
+#[tokio::test]
+async fn an_agent_at_work_loses_a_removed_key_once_it_is_done() {
+    let engine = engine();
+    engine.services.say(200, "{}");
+    engine.changes(anthropic()).await;
+    let [opencode, _] = &engine.agents;
+    let chat = engine.chat(opencode).await;
+    engine.says(&chat, "approve").await;
+    wait_for(&engine.core, &chat.id, |thread, _| {
+        thread.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    engine.changes(GONE).await;
+    let (_, _, _, requests) = thread_snapshot(&engine.core, &chat.id);
+    let open = requests.iter().find(|r| r.status == RequestStatus::Open);
+    let answer = Request::RespondRequest {
+        thread_id: chat.id.clone(),
+        request_id: open.expect("it was stopped").id.clone(),
+        decision: DecisionKind::AllowOnce,
+        reply: None,
+    };
+    engine.core.handle(answer).await.unwrap();
+    engine.answered(&chat, 1).await;
+    engine.says(&chat, "hello").await;
+    engine.answered(&chat, 2).await;
+    assert_eq!(given(opencode), [Some(ANTHROPIC.to_owned()), None]);
+}

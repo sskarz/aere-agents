@@ -142,7 +142,7 @@ pub(crate) struct Projects {
 struct State {
     clock: Clock,
     talk: Talk,
-    names: HashMap<ProjectId, String>,
+    names: HashMap<ProjectId, Named>,
     homes: HashMap<ProjectId, Home>,
     chats: HashMap<ThreadId, Known>,
     /// The person's apps that are connected.
@@ -203,7 +203,7 @@ impl Again {
 struct Undo {
     chats: Vec<(ThreadId, Option<Known>)>,
     homes: Vec<(ProjectId, Option<HomeBefore>)>,
-    removed: Vec<(ProjectId, Option<String>, Option<Home>)>,
+    removed: Vec<(ProjectId, Option<Named>, Option<Home>)>,
 }
 
 struct HomeBefore {
@@ -388,7 +388,14 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
     }
 }
 
-/// A message as its agent gets it.
+impl Core {
+    /// A message as its agent gets it now.
+    pub(crate) fn delivered(&self, from: Option<&MessageFrom>, text: &str) -> String {
+        sender(from).deliver(text, self.config().projects.answer_others)
+    }
+}
+
+/// The same, for whoever reads later what was said: nothing is allowed then.
 pub(crate) fn delivered(from: Option<&MessageFrom>, text: &str) -> String {
     sender(from).deliver(text, false)
 }
@@ -721,14 +728,40 @@ impl Home {
     }
 }
 
+/// What a project's inbox has to know of it.
+#[derive(Clone, Default)]
+struct Named {
+    name: String,
+    is_muted: bool,
+}
+
+impl Named {
+    fn of(project: &loft_protocol::Project) -> Self {
+        Self {
+            name: project.name.clone(),
+            is_muted: project.is_muted,
+        }
+    }
+
+    fn heard(&self) -> aere_inbox::Event {
+        aere_inbox::Event::Project {
+            name: self.name.clone(),
+            is_muted: self.is_muted,
+        }
+    }
+}
+
 impl State {
     fn home(&mut self, project: &ProjectId) -> &mut Home {
         let now = self.clock.now();
         let is_away = self.apps == 0;
-        let name = self.names.get(project).map_or("", String::as_str);
+        let named = self.names.get(project).cloned().unwrap_or_default();
         let done = self.done.get(project).copied().unwrap_or_default();
         self.homes.entry(project.clone()).or_insert_with(|| {
-            let mut home = Home::new(Inbox::new(name, done, chance()));
+            let mut home = Home::new(Inbox::new(&named.name, done, chance()));
+            if named.is_muted {
+                home.inbox.hear(now, named.heard());
+            }
             if is_away {
                 home.inbox.hear(now, aere_inbox::Event::Left);
             }
@@ -803,14 +836,11 @@ impl State {
         for event in events {
             match event {
                 Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
-                    self.names.insert(project.id.clone(), project.name.clone());
+                    let named = Named::of(project);
                     if let Some(home) = self.homes.get_mut(&project.id) {
-                        let named = aere_inbox::Event::Project {
-                            name: project.name.clone(),
-                            is_muted: false,
-                        };
-                        home.inbox.hear(now, named);
+                        home.inbox.hear(now, named.heard());
                     }
+                    self.names.insert(project.id.clone(), named);
                 }
                 Event::ProjectRemoved { project_id } => {
                     let name = self.names.remove(project_id);
@@ -1468,7 +1498,7 @@ impl State {
         }
         let running = store.running_turns()?;
         for project in store.projects()? {
-            self.names.insert(project.id.clone(), project.name.clone());
+            self.names.insert(project.id.clone(), Named::of(&project));
             let Some(threads) = threads.remove(&project.id) else {
                 match store.inbox(&project.id) {
                     Ok((_, done)) => {
@@ -1520,6 +1550,9 @@ impl State {
             None => Inbox::new(&project.name, done, chance()),
         };
         let mut home = Home::new(inbox);
+        if project.is_muted {
+            home.inbox.hear(now, Named::of(project).heard());
+        }
         home.inbox.hear(now, aere_inbox::Event::Left);
         for thread in threads {
             let Some(mut known) = Known::of(&thread) else {

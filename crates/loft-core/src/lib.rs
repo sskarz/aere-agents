@@ -9,6 +9,7 @@ mod agent_setup;
 mod agent_updates;
 mod agent_versions;
 mod allowed_commands;
+mod asks;
 mod automations;
 mod browser;
 mod browser_app;
@@ -20,7 +21,9 @@ pub mod devices;
 mod forks;
 mod handoff;
 mod item_pages;
+mod keys;
 mod limits;
+mod opencode_accounts;
 mod pages;
 mod plan_use;
 mod ports;
@@ -270,6 +273,9 @@ pub struct CoreOptions {
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
     pub agents: AgentParts,
+    /// Asks services about the person's own keys, and OpenCode's service
+    /// about its accounts. `None`: nobody is asked (tests).
+    pub web: Option<Arc<dyn asks::Web>>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -291,6 +297,7 @@ pub struct CoreOptions {
 
 pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
+pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 pub use pages::Installed;
 
@@ -318,6 +325,7 @@ impl Default for CoreOptions {
             fetch: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
+            web: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -355,6 +363,8 @@ pub struct Core {
     setup: Arc<browser_app::Setup>,
     /// Agents that are being set up or signed in to.
     setups: agent_setup::Setups,
+    /// The person's own keys, for OpenCode.
+    keys: Arc<keys::Keys>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
     /// Simulators and emulators (ADR-0020).
@@ -606,6 +616,11 @@ impl Core {
         let setup = Arc::new(browser_app::Setup::new(&opts.browser, chrome));
         let agents = opts.paths.as_ref().map(|p| p.agents_dir());
         let setups = agent_setup::Setups::new(&opts.agents, agents, opts.env.clone());
+        let file = opts
+            .paths
+            .as_ref()
+            .map(|p| p.private_dir().join("keys.json"));
+        let keys = Arc::new(keys::Keys::new(file, opts.web.clone()));
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
@@ -627,6 +642,7 @@ impl Core {
             live: Mutex::new(HashMap::new()),
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::new(programs),
+            keys,
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
@@ -798,7 +814,7 @@ impl Core {
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
                 if !text.trim().is_empty() {
                     texts.push(match from {
-                        Some(_) if !is_same => projects::delivered(from.as_ref(), &text),
+                        Some(_) if !is_same => self.delivered(from.as_ref(), &text),
                         _ => text,
                     });
                 }
@@ -1166,7 +1182,8 @@ impl Core {
                 });
             let mut auth = probe_harness_auth(&id, &path, &env);
             if let Some(auth) = &mut auth {
-                auth.in_app = sign_in::Way::of(&HarnessId(id), false).is_some();
+                auth.in_app =
+                    id == HarnessId::OPENCODE || sign_in::Way::of(&HarnessId(id), false).is_some();
             }
             loft_protocol::HarnessStatus {
                 installed: true,
@@ -1277,6 +1294,26 @@ impl Core {
         self.forget_agent(harness);
         self.take_new_version(harness).await;
         self.probe_harness(harness).await
+    }
+
+    /// [`agent_env`], with the person's own keys for the agent that takes them.
+    fn env_with_keys(
+        &self,
+        agent: &HarnessId,
+        base: &HashMap<String, String>,
+        hcfg: &loft_config::HarnessConfig,
+    ) -> HashMap<String, String> {
+        let mut env = agent_env(base, hcfg);
+        self.add_keys(agent, &mut env);
+        env
+    }
+
+    /// Those it isn't given anyway.
+    pub(crate) fn add_keys(&self, agent: &HarnessId, env: &mut HashMap<String, String>) {
+        if agent.as_str() == HarnessId::OPENCODE {
+            let keys = self.keys.for_opencode(env);
+            env.extend(keys);
+        }
     }
 
     /// Its program or its account changed, and either may offer other models.
@@ -2291,6 +2328,21 @@ impl Core {
                 }])?;
                 Ok(Response::Project { project })
             }
+            Request::MuteProject {
+                project_id,
+                is_muted,
+            } => {
+                let mut project = self
+                    .with_store(|s| s.project(&project_id))?
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+                if project.is_muted != is_muted {
+                    project.is_muted = is_muted;
+                    self.commit(vec![Event::ProjectUpdated {
+                        project: project.clone(),
+                    }])?;
+                }
+                Ok(Response::Project { project })
+            }
             Request::RemoveProject { project_id } => self.remove_project(&project_id).await,
             Request::GetSettings => self.get_settings(),
             Request::UsageReport {
@@ -2445,6 +2497,7 @@ impl Core {
                 file,
                 version,
             } => self.restore_note(&project_id, file, version).await,
+            Request::ForgetNotes { project_id } => self.forget_all_notes(&project_id).await,
             Request::ListArtifacts { project_id } => self.list_artifacts(&project_id).await,
             Request::ReadArtifact { artifact_id } => self.read_artifact(&artifact_id).await,
             Request::RenameArtifact { artifact_id, title } => {
@@ -3024,6 +3077,11 @@ impl Core {
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,
             Request::SetUpAgent { harness, action } => self.set_up_agent(&harness, action).await,
+            Request::AgentAccounts { harness } => self.agent_accounts(&harness).await,
+            Request::ServiceKeys => Ok(Response::ServiceKeys {
+                keys: self.service_keys().await,
+            }),
+            Request::ChangeKeys { change } => self.change_keys(change).await,
             Request::FindFiles { root, query, limit } => {
                 let dir = self.root_dir(&root)?;
                 let files = self.file_index(dir).await?;
@@ -3376,6 +3434,7 @@ impl Core {
             created_at_ms: now_ms(),
             defaults: Default::default(),
             icon: None,
+            is_muted: false,
         };
         self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
@@ -3918,7 +3977,7 @@ impl Core {
         };
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), &harness);
-        let env = agent_env(&base_env, &hcfg);
+        let env = self.env_with_keys(&harness, &base_env, &hcfg);
         let name = match harness.as_str() {
             HarnessId::CLAUDE => "claude",
             HarnessId::CODEX => "codex",
@@ -4168,7 +4227,9 @@ fn quick_cli_output(
         .stderr(std::process::Stdio::piped());
     in_no_project(&mut cmd, env);
     let mut child = cmd.spawn().ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // (In a test the machine may be busy with all the others.)
+    let within = if cfg!(test) { 60 } else { 2 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(within);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().ok(),
@@ -4338,43 +4399,40 @@ fn probe_harness_auth(
             })
         }
         HarnessId::ANTIGRAVITY => {
-            let has_creds = home.as_ref().is_some_and(|h| {
-                h.join(".gemini/antigravity-cli").is_dir()
-                    || h.join(".gemini/oauth_creds.json").is_file()
-                    || h.join(".config/antigravity").is_dir()
+            // (Its folder is there as soon as it ran once.)
+            let out = quick_cli_output(binary, &["login", "--status"], env)?;
+            let said = [&*out.stdout, &*out.stderr].map(String::from_utf8_lossy);
+            let signed_in = out.status.success();
+            if !signed_in
+                && !said
+                    .iter()
+                    .any(|t| t.to_lowercase().contains("not signed in"))
+            {
+                // One too old to say.
+                return None;
+            }
+            let account = said.iter().flat_map(|t| t.lines()).find_map(|line| {
+                let (_, whose) = line.split_once("Signed in as")?;
+                let whose = whose.trim_matches([':', '.', ' ']);
+                (signed_in && !whose.is_empty()).then(|| loft_harness::modes::line(whose, 120))
             });
             Some(loft_protocol::HarnessAuth {
-                signed_in: has_creds,
-                account: has_creds.then(|| "Google Antigravity".into()),
-                login_command: Some("agy acp --login".into()),
-                hint: (!has_creds).then(|| "Run `agy acp --login` to sign in.".into()),
-                in_app: false,
-            })
-        }
-        HarnessId::OPENCODE => {
-            let has_key = has_env("OPENAI_API_KEY")
-                || has_env("ANTHROPIC_API_KEY")
-                || has_env("OPENROUTER_API_KEY")
-                || has_env("GEMINI_API_KEY");
-            let auth_file = home
-                .as_ref()
-                .is_some_and(|h| h.join(".local/share/opencode/auth.json").is_file());
-            let signed_in = has_key || auth_file;
-            Some(loft_protocol::HarnessAuth {
                 signed_in,
-                account: signed_in.then(|| {
-                    if auth_file {
-                        "OpenCode auth".into()
-                    } else {
-                        "Provider API key".into()
-                    }
-                }),
-                login_command: Some("opencode auth login".into()),
-                hint: (!signed_in)
-                    .then(|| "Run `opencode auth login` to configure providers.".into()),
+                account,
+                login_command: Some("agy login".into()),
+                hint: (!signed_in).then(|| "Run `agy login` to sign in.".into()),
                 in_app: false,
             })
         }
+        // It works without an account. `Request::AgentAccounts` says which
+        // there are.
+        HarnessId::OPENCODE => Some(loft_protocol::HarnessAuth {
+            signed_in: true,
+            account: None,
+            login_command: Some("opencode auth login".into()),
+            hint: None,
+            in_app: false,
+        }),
         HarnessId::COPILOT => {
             // With a provider of the person's own there is nothing to sign in to.
             if has_env("COPILOT_PROVIDER_BASE_URL") {
@@ -4469,7 +4527,9 @@ pub(crate) fn thread_defaults(
 ) {
     let h = harness_config(config, harness);
     let set = |v: &str| (v != "auto" && !v.is_empty()).then(|| v.to_owned());
-    let mode = serde_json::from_value(serde_json::json!(h.default_permission_mode)).ok();
+    let mode = h.default_permission_mode.as_ref();
+    let mode = mode.unwrap_or(&config.threads.start_in);
+    let mode = serde_json::from_value(serde_json::json!(mode)).ok();
     (set(&h.default_model), mode, set(&h.default_effort))
 }
 

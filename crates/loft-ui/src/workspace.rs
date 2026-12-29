@@ -94,6 +94,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     // Every shortcut, with the user's own keys (Settings → Shortcuts).
     crate::keymap::apply(cx);
     cx.bind_keys(crate::browser_paste::key_bindings());
+    cx.bind_keys(crate::settings::project_card::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
@@ -910,6 +911,10 @@ impl WorkspaceView {
                 if let Some(id) = found.map(|p| p.id.clone()) {
                     self.store.update(cx, |s, cx| s.open_project(id, cx));
                 }
+            }
+            // `projectsettings:<name>|<page>`: that project's settings.
+            Some(("projectsettings", words)) => {
+                crate::settings::project_card::show_named(self.store.clone(), words, window, cx);
             }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
             // (`right_option`…), through AppKit like the keyboard's.
@@ -8654,7 +8659,10 @@ const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
 
 [harness.claude]
 # path = "auto"
-# default_permission_mode = "auto"
+# enabled = true
+
+[threads]
+# start_in = "auto"         # what new chats may do at first
 "##;
 
 /// What a turn-map tick's card says: the first line of the message at

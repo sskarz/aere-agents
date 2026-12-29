@@ -4,9 +4,9 @@
 
 use super::*;
 use crate::model_picker::ModelPicker;
-use crate::settings::Section;
+use crate::settings::project_card::Page;
 use loft_protocol::project_models::Seat;
-use loft_protocol::{HarnessId, ModelInfo, Project, ProjectDefaults, ProjectId};
+use loft_protocol::{HarnessId, ModelInfo, Project, ProjectDefaults};
 
 fn agent(id: &str) -> HarnessId {
     HarnessId(id.into())
@@ -78,7 +78,7 @@ impl Shown<'_> {
     }
 
     /// Presses keys in the menu of a row.
-    fn picks(&mut self, row: &'static str, keys: &str) -> ProjectDefaults {
+    pub(super) fn picks_by_keys(&mut self, row: &'static str, keys: &str) -> ProjectDefaults {
         self.clicks(row);
         self.plays(1_000);
         // (The menu may have come under the pointer.)
@@ -108,21 +108,14 @@ fn a_pick_for_threads_is_their_agent_and_model(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(Kept::default());
     app.has_agents();
-    let settings = app.settings(Section::Projects);
-    settings.update(app.cx, |view, cx| {
-        view.open_project(ProjectId("p".into()));
-        cx.notify();
-    });
-    // (All of its page.)
-    app.cx.simulate_resize(gpui::size(px(1200.), px(1200.)));
-    app.draws();
+    app.sets_up(Page::General);
 
     // Automatic, Opus, Sonnet; then what other agents have.
-    let picked = app.picks("threads-model", "down down down enter");
+    let picked = app.picks_by_keys("threads-model", "down down down enter");
     assert_eq!(picked.agent, Some(agent("claude")));
     assert_eq!(picked.model.as_deref(), Some("sonnet"));
     // (Their list opens towards the middle of the window.)
-    let picked = app.picks("threads-model", "down down down down left down enter");
+    let picked = app.picks_by_keys("threads-model", "down down down down left down enter");
     assert_eq!(picked.agent, Some(agent("opencode")));
     assert_eq!(picked.model.as_deref(), Some("maker/deep"));
     assert_eq!(
@@ -130,16 +123,16 @@ fn a_pick_for_threads_is_their_agent_and_model(cx: &mut TestAppContext) {
         Some("sonnet")
     );
     // The coordinator's own agent, without a model: as nobody had picked.
-    let picked = app.picks("threads-model", "down enter");
+    let picked = app.picks_by_keys("threads-model", "down enter");
     assert_eq!((picked.agent, picked.model), (None, None));
 
-    let picked = app.picks("coordinator-model", "down down enter");
+    let picked = app.picks_by_keys("coordinator-model", "down down enter");
     assert_eq!(
         picked.picked(Seat::Coordinator, &agent("claude")),
         Some("opus")
     );
     assert_eq!(picked.agent, None, "the threads' own is left alone");
-    let picked = app.picks("coordinator-model", "down enter");
+    let picked = app.picks_by_keys("coordinator-model", "down enter");
     assert!(picked.coordinator.is_empty());
     assert_eq!(app.project().defaults, picked);
 }

@@ -647,6 +647,21 @@ async fn another_project_is_written_to_by_name() {
         name: "work".into(),
     };
     assert_eq!(lead.told(&theirs)[1], ("Hi there".to_owned(), Some(from)));
+
+    // Whether it may answer by itself is the person's setting.
+    let heard = |text: &str| {
+        let log = crate::lock(&lead.machine.log);
+        let mut all = log.heard.iter().filter(|heard| heard.contains(text));
+        all.next().cloned().unwrap_or_default()
+    };
+    let allowed = "the person themselves turned on";
+    assert!(!heard("Hi there").to_lowercase().contains(allowed));
+    lead.rests(&theirs).await;
+    lead.core().config.write().unwrap().projects.answer_others = true;
+    let sent = to("site", "And now").await;
+    assert!(!sent.is_error, "{}", sent.text);
+    until("it is read", || !heard("And now").is_empty()).await;
+    assert!(heard("And now").to_lowercase().contains(allowed));
 }
 
 /// "t1" is this project's, also when another one has a t1.
@@ -1717,6 +1732,55 @@ async fn a_person_who_is_away_is_called() {
     };
     assert!(called.contains("id"), "while they were here: {called}");
     assert!(lead.press(&last, CardPress::Deny).await);
+}
+
+/// A muted project calls nobody, also after a restart, until it isn't any
+/// more. Its question waits all the same.
+#[tokio::test]
+async fn a_muted_project_calls_nobody() {
+    let mut lead = Lead::new(obey).await;
+    let mute = |lead: &Lead, is_muted| Request::MuteProject {
+        project_id: lead.project.clone(),
+        is_muted,
+    };
+    let muted = lead.core().handle(mute(&lead, true)).await.unwrap();
+    let Response::Project { project } = muted else {
+        panic!("{muted:?}")
+    };
+    assert!(project.is_muted);
+    let mut notices = lead.core().notices();
+    for command in ["do: run ls", "do: run pwd", "do: run date"] {
+        let runs = lead.thread(command).await.id;
+        lead.asked(&runs).await;
+        assert!(lead.press(&runs, CardPress::Deny).await);
+        let core = lead.core().clone();
+        until("it went on", || is_free(&core, &runs)).await;
+        while let Ok(notice) = notices.try_recv() {
+            assert!(matches!(notice, Notice::Clear { .. }), "it called");
+        }
+        if command != "do: run date" {
+            if command == "do: run pwd" {
+                // Also when its inbox can't be read any more.
+                let store = lead.core();
+                store
+                    .with_store(|store| store.put_inbox_aside(&lead.project))
+                    .unwrap();
+            }
+            lead = lead.again().await;
+            notices = lead.core().notices();
+        }
+    }
+    // (One that came late would come before this one's.)
+    lead.core().handle(mute(&lead, false)).await.unwrap();
+    lead.thread("do: run id").await;
+    let called = tokio::time::timeout(HUNG, async {
+        loop {
+            if let Notice::Show { body, .. } = notices.recv().await.unwrap() {
+                return body;
+            }
+        }
+    });
+    assert!(called.await.expect("a notice").contains("id"));
 }
 
 /// What it wrote but nobody committed is said once, before it is put away.

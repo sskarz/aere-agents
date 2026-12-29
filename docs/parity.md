@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 32 | 0 |
-| Differs | 50 | 37 |
-| Missing | 32 | 21 |
+| Has it | 40 | 0 |
+| Differs | 47 | 33 |
+| Missing | 27 | 20 |
 | In work | 4 | 4 |
-| **All** | **118** | **62** |
+| **All** | **118** | **57** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -128,15 +128,15 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Plan card for several threads (`project-lead.md`) | **In work**: the engine has it | small | yes |
 | "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** (`ui/project/cards.rs`); wording by the Mac's own model is missing | small | no |
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
-| "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Missing**: prepared in the engine, no switch | small | no |
+| "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
-| Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Missing** | medium | no |
+| Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Differs**: Forget Everything is there, in the project's settings (`ui/settings/project_memory.rs`); nothing tidies them yet, so there are no earlier sets, and no Show in Finder | medium | no |
 | Instructions and skills of a project | **In work** (Context tab) | large | yes |
 | A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **There**: in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Missing**: same | large | yes |
-| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Differs**: one page in Settings: name, icon, agent and model, workspace, remove (`ui/settings/projects.rs`) | medium | yes |
+| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`). Stamps, several folders and Archive come with piece 22, the list of what is allowed with 28, a project's tools with 32. Beside "Made …" the artifacts are counted, their size isn't said | – | no |
 | Models: coordinator and threads apart, "Automatic" (`project-models.md`) | **In work** as one setting for threads; "Automatic" wasn't found | medium | yes |
-| Mute a project's notifications | **Missing** | small | no |
+| Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
 | Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |
 | Copies left over, and what they take (settings) | **Has it** (`ui/settings/worktrees.rs`) | – | no |
 
@@ -159,12 +159,12 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Claude Code, Codex, Antigravity, Copilot, OpenCode, in this order | **Has it**, plus Kiro and own ACP agents | – | no |
-| Aere installs and signs in every one of them | **Differs**: not Antigravity (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | medium | yes |
-| One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Differs**: a page per agent with model, effort, mode, program, arguments, environment (`ui/settings/agents.rs`) | medium | yes |
-| Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Missing**: only environment variables per agent | medium | yes |
-| OpenCode's accounts listed and signed out | **Missing** | small | no |
+| Aere installs and signs in every one of them | **Has it** (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | – | no |
+| One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); model, effort, program, arguments and environment are behind an agent's "More Settings…" | – | no |
+| Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Has it** (`ui/settings/agent_keys.rs`, `loft-core/src/keys.rs`) | – | no |
+| OpenCode's accounts listed and signed out | **Has it** (`loft-core/src/opencode_accounts.rs`) | – | no |
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
-| "New chats start in": one mode for all agents | **Differs**: per agent | small | yes |
+| "New chats start in": one mode for all agents | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
 | Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Differs**: button in the message box, card (`ui/usage_card.rs`), limits also in Settings ▸ Usage | small | yes |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
