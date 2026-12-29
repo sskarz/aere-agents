@@ -2,7 +2,7 @@
 
 use crate::copies::{self, erase};
 use crate::take::{As, Entry, Kind, open_real, take};
-use crate::{Kit, MAX_SKILLS, Refusal, is_closed, is_unseen, no, shown};
+use crate::{HALF_MADE, Kit, MAX_SKILLS, Refusal, is_closed, is_unseen, no, shown};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -169,8 +169,6 @@ impl Kit {
     }
 }
 
-const HALF_MADE: &str = ".adding-";
-
 /// Whether it is a skill that was being added.
 pub(crate) fn is_half_made(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
@@ -178,7 +176,7 @@ pub(crate) fn is_half_made(path: &Path) -> bool {
 }
 
 /// The folders in `folder`, but for hidden ones and links.
-fn names(folder: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn names(folder: &Path) -> io::Result<Vec<String>> {
     let all = match fs::read_dir(folder) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         all => all?,
@@ -198,7 +196,7 @@ fn names(folder: &Path) -> io::Result<Vec<String>> {
 }
 
 /// A name in small letters, digits and dashes.
-fn dashed(name: &str) -> String {
+pub(crate) fn dashed(name: &str) -> String {
     let mut out = String::new();
     for c in name.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {

@@ -11,7 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -44,7 +44,7 @@ pub(crate) enum SignIn {
 }
 
 impl SignIn {
-    fn of(tool: &ProjectTool) -> Self {
+    pub fn of(tool: &ProjectTool) -> Self {
         let is = &tool.sign_in;
         match (is.is_waiting, is.is_wanted && tool.is_on, is.is_done) {
             (true, ..) => Self::Waiting,
@@ -73,15 +73,16 @@ pub(crate) struct Look {
     pub sign_in: SignIn,
 }
 
-fn tools(count: usize) -> String {
+/// "2 tools"
+pub(crate) fn count_of(count: usize) -> String {
     format!("{count} {}", if count == 1 { "tool" } else { "tools" })
 }
 
-fn on_a_line(words: &str) -> String {
+pub(crate) fn on_a_line(words: &str) -> String {
     crate::command_text::words_on_a_line(words, WORDS_CHARACTERS)
 }
 
-fn called(name: &str) -> String {
+pub(crate) fn called(name: &str) -> String {
     crate::command_text::words_on_a_line(name, NAME_CHARACTERS)
 }
 
@@ -112,7 +113,7 @@ impl Look {
             (SignIn::Wanted, None, Some(_)) => "Sign in to use all of it".into(),
             (SignIn::Wanted, ..) => "Sign in to use it".into(),
             (_, Some(problem), _) => format!("Couldn’t start: {}", on_a_line(problem)),
-            (_, None, Some(count)) => format!("{} · this project only", tools(count as usize)),
+            (_, None, Some(count)) => format!("{} · this project only", count_of(count as usize)),
             (_, None, None) => "This project only".into(),
         };
         let place = match tool.is_web {
@@ -144,7 +145,7 @@ impl Look {
 
 /// What stands for a tool, which has no picture.
 pub(crate) fn plug(side: f32, p: &Palette) -> gpui_kit::Div {
-    super::given::tile(side, p).child(Icon::new(IconName::Plug).size(px(side * 0.5)))
+    super::given::drawing(IconName::Plug, side, p)
 }
 
 // -- what can be done with one ------------------------------------------------
@@ -161,39 +162,69 @@ pub(crate) enum Act {
     Remove,
 }
 
-/// The menu of a tool, in a list or on its picture.
-/// `is_away`: its project was put away.
-pub(crate) fn menu(
-    menu: PopupMenu,
-    tool: &ProjectTool,
-    (is_elsewhere, is_away): (bool, bool),
+/// Where a menu of something the project has comes up.
+#[derive(Clone, Copy)]
+pub(crate) struct At {
+    pub is_elsewhere: bool,
+    /// Its project was put away: what it has can be seen and taken out, not changed.
+    pub is_away: bool,
+}
+
+impl At {
+    pub fn of(project: &ProjectId, store: &AppStore) -> Self {
+        let project = store.project(project);
+        Self {
+            is_elsewhere: store.is_elsewhere(),
+            is_away: project.is_some_and(|project| project.is_archived),
+        }
+    }
+}
+
+/// Items of a menu that do something with it.
+pub(crate) fn items(
     acts: impl Fn(Act, &mut Window, &mut App) + 'static,
-) -> PopupMenu {
+) -> impl Fn(&'static str, IconName, Act) -> PopupMenuItem {
     let acts = Rc::new(acts);
-    let item = |words: &'static str, icon: IconName, act: Act| {
+    move |words, icon, act| {
         let acts = acts.clone();
         let item = PopupMenuItem::new(words).icon(icon);
         item.on_click(move |_, window, cx| acts(act, window, cx))
-    };
-    let remove = item("Remove", IconName::Trash, Act::Remove);
-    if is_away {
+    }
+}
+
+/// What can be done about a sign-in. (The page answers to the computer the engine is on.)
+pub(crate) fn sign_in_items(
+    menu: PopupMenu,
+    is: SignIn,
+    is_elsewhere: bool,
+    item: &impl Fn(&'static str, IconName, Act) -> PopupMenuItem,
+) -> PopupMenu {
+    match is {
+        SignIn::Wanted if !is_elsewhere => menu.item(item("Sign In…", IconName::User, Act::SignIn)),
+        SignIn::WantsMore | SignIn::Done if !is_elsewhere => {
+            menu.item(item("Sign In Again…", IconName::User, Act::SignIn))
+        }
+        SignIn::Waiting => menu.item(item("Cancel Sign-In", IconName::X, Act::StopSignIn)),
+        _ => menu,
+    }
+}
+
+/// The menu of a tool, in a list or on its picture.
+pub(crate) fn menu(
+    menu: PopupMenu,
+    tool: &ProjectTool,
+    at: At,
+    acts: impl Fn(Act, &mut Window, &mut App) + 'static,
+) -> PopupMenu {
+    let item = items(acts);
+    let remove = item("Remove from Project", IconName::Trash, Act::Remove);
+    if at.is_away {
         return menu.item(remove);
     }
-    let sign_in = SignIn::of(tool);
     let menu = menu
         .item(item("Edit…", IconName::Pencil, Act::Edit))
         .item(item("Check Again", IconName::RefreshCw, Act::Check).disabled(!tool.is_on));
-    // (The page answers to the computer the engine is on.)
-    let menu = match sign_in {
-        SignIn::Wanted | SignIn::WantsMore if !is_elsewhere => {
-            menu.item(item("Sign In…", IconName::User, Act::SignIn))
-        }
-        SignIn::Done if !is_elsewhere => {
-            menu.item(item("Sign In Again…", IconName::User, Act::SignIn))
-        }
-        SignIn::Waiting => menu.item(item("Stop Signing In", IconName::X, Act::StopSignIn)),
-        _ => menu,
-    };
+    let menu = sign_in_items(menu, SignIn::of(tool), at.is_elsewhere, &item);
     let menu = match tool.sign_in.is_done {
         true => menu.item(item("Sign Out", IconName::LogOut, Act::SignOut)),
         false => menu,
@@ -204,7 +235,7 @@ pub(crate) fn menu(
         .item(remove)
 }
 
-fn says(message: String, cx: &mut Context<AppStore>) {
+pub(crate) fn says(message: String, cx: &mut Context<AppStore>) {
     cx.emit(StoreEvent::Notify {
         message,
         error: false,
@@ -245,7 +276,7 @@ fn came_to(name: &str, answer: Result<Response, ErrorBody>, after: Option<&str>)
         Ok(Response::ToolFound { found }) => match found.problem {
             _ if found.wants_sign_in => (format!("{name} wants you to sign in."), false),
             Some(why) => (format!("{name} couldn’t start: {}", on_a_line(&why)), true),
-            None => done(format!("{}.", tools(found.tools.len()))),
+            None => done(format!("{}.", count_of(found.tools.len()))),
         },
         Ok(_) => (format!("{name} couldn’t be checked."), true),
         Err(err) => (format!("{name}: {}", on_a_line(&err.message)), true),
@@ -621,6 +652,8 @@ pub(crate) fn open_card(
             .centered()
             .w(crate::theme::dialog_width(window, 480.))
             .title(title)
+            // (A press beside it would throw away what was typed.)
+            .overlay_closable(false)
             .child(shown.0.clone())
             // (↩ is the card's own.)
             .on_ok(|_, _, _| false)
@@ -668,8 +701,11 @@ impl Render for ToolCard {
                             .xsmall()
                             .disabled(is_busy)
                             .tooltip("Remove this key")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .debug_selector(|| "remove key".into())
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.keys.retain(|line| line.id != id);
+                                // (It took the keys away with it.)
+                                this.name.update(cx, |name, cx| name.focus(window, cx));
                                 this.edited(cx);
                             })),
                     )
@@ -710,7 +746,7 @@ impl Render for ToolCard {
                 (Some(words.to_owned()), false)
             }
             Status::Works(found) => (
-                Some(format!("It works: {} found.", tools(found.len()))),
+                Some(format!("It works: {} found.", count_of(found.len()))),
                 false,
             ),
             Status::SignIn(why) if is_elsewhere => (Some(why.clone()), false),
@@ -795,6 +831,7 @@ mod tests {
             name: "Discord".into(),
             target: target.into(),
             is_web: target.starts_with("https:"),
+            plugin: None,
             key_names: Vec::new(),
             is_on: true,
             tool_count: None,

@@ -1,0 +1,30 @@
+[package]
+name = "aere-market"
+description = "The agents' own plugin marketplaces as one list, and a plugin's files from where they say it is"
+version = "0.0.0"
+edition.workspace = true
+license = "GPL-3.0-only"
+repository = "https://github.com/sskarz/aere-agents"
+publish.workspace = true
+
+[dependencies]
+aere-kit = { workspace = true }
+aere-servers = { workspace = true }
+loft-config = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tempfile = { workspace = true }
+tracing = { workspace = true }
+unicode-normalization = { workspace = true }
+url = { workspace = true }
+# GitHub packs a repository as .tar.gz, Antigravity's marketplace has .zip files.
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

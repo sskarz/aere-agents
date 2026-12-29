@@ -786,6 +786,8 @@ pub enum StoreEvent {
     NotesChanged { project_id: ProjectId },
     /// What the person gave the project for its agents.
     ProjectContextChanged { project_id: ProjectId },
+    /// The marketplaces have something they didn't before.
+    MarketplacesChanged,
     /// What a project's threads may do without asking.
     AllowedChanged { project_id: ProjectId },
     /// An artifact of the project, or a comment on one, was made, changed or
@@ -2307,6 +2309,7 @@ impl AppStore {
                         Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
                             project_id: project_id.clone(),
                         }),
+                        Event::MarketplacesChanged => cx.emit(StoreEvent::MarketplacesChanged),
                         Event::ProjectContextChanged { project_id } => {
                             cx.emit(StoreEvent::ProjectContextChanged {
                                 project_id: project_id.clone(),

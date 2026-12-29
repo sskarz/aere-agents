@@ -159,6 +159,11 @@ gpui_kit::assets::icon_assets!(
         Image,
         Workflow,
         Plug,
+        // The marketplace.
+        Star,
+        Briefcase,
+        Brush,
+        Store,
         // Project actions (`actions.rs`): the icons guessed for them, and
         // a few more a project may name.
         FlaskConical,

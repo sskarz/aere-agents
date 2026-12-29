@@ -52,6 +52,7 @@ impl Harness for CodexHarness {
         Takes {
             instructions: Some(Words::Text),
             skills: Some(SkillsIn::Agents),
+            plugins: false,
             folders: true,
         }
     }
@@ -97,6 +98,24 @@ impl Harness for CodexHarness {
             serde_json::json!({ "cwds": [cwd] }),
         )?;
         Ok(translate::codex_commands(&translate::skills_from(&reply)))
+    }
+
+    fn marketplaces(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<serde_json::Value>> {
+        let path = env.get("PATH").map(String::as_str).unwrap_or("");
+        let Some(binary) = binary.or_else(|| loft_config::which("codex", path)) else {
+            return Ok(None);
+        };
+        // (Else it asks OpenAI's server too, slowly.)
+        let calls = [(
+            "plugin/list",
+            serde_json::json!({"marketplaceKinds": ["local"]}),
+        )];
+        let mut answers = app_server_calls_within(&binary, env, &calls, MARKETS_WAIT)?.into_iter();
+        answers.next().context("no answer")?.map(Some)
     }
 
     fn keeps_chats(&self) -> bool {
@@ -521,7 +540,19 @@ fn app_server_calls(
     env: &std::collections::HashMap<String, String>,
     calls: &[(&str, serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
-    with_app_server(binary, env, Duration::from_secs(15), |server| {
+    app_server_calls_within(binary, env, calls, Duration::from_secs(15))
+}
+
+/// How long the list of its plugins may take: it reads each one's files.
+const MARKETS_WAIT: Duration = Duration::from_secs(30);
+
+fn app_server_calls_within(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    calls: &[(&str, serde_json::Value)],
+    within: Duration,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    with_app_server(binary, env, within, |server| {
         let mut answers = Vec::new();
         for (method, params) in calls {
             match server(method, params.clone()) {
@@ -1005,6 +1036,30 @@ mod tests {
         assert_eq!(answers[2]["result"]["decision"], "decline");
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_program_is_asked_for_its_marketplaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let script = loft_harness::fake::stand_in(
+            &[
+                (r#""initialize""#, &[r#"{"id":1,"result":{}}"#.to_owned()]),
+                (
+                    r#""marketplaceKinds":["local"]"#,
+                    &[r#"{"id":2,"result":{"marketplaces":[]}}"#.to_owned()],
+                ),
+            ],
+            ("never", 1),
+            &dir.path().join("log"),
+            "",
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::new();
+        let said = CodexHarness.marketplaces(&env, Some(binary)).unwrap();
+        assert_eq!(said, Some(serde_json::json!({"marketplaces": []})));
+        assert_eq!(CodexHarness.marketplaces(&env, None).unwrap(), None);
     }
 
     /// The picked mode, and each one picked later, reach the program.

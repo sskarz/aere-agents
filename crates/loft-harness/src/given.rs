@@ -11,6 +11,9 @@ pub struct Given {
     /// Folders the agent may work in as it may in its own.
     pub folders: Vec<PathBuf>,
     pub skills: Option<Skills>,
+    /// Whole plugins, each a folder, for an agent that [takes](Takes) them.
+    /// Their MCP servers aren't in them: those are the project's tools.
+    pub plugins: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub enum SkillsIn {
 pub struct Takes {
     pub instructions: Option<Words>,
     pub skills: Option<SkillsIn>,
+    /// Claude Code's plugins, whole. Else it gets the skills in them.
+    pub plugins: bool,
     pub folders: bool,
 }
 

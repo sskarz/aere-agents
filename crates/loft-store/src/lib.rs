@@ -295,6 +295,7 @@ impl Aside {
             }
             Event::NoticeShown { project_id, .. } => self.projects.contains(project_id),
             Event::AutomationDeleted { .. }
+            | Event::MarketplacesChanged
             | Event::ModelsChanged { .. }
             | Event::DeleteSettled { .. }
             | Event::NoticeGone { .. } => false,
@@ -1575,6 +1576,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
         // They are files (`aere-notes`), or words: windows are told, nothing
         // else.
         Event::NotesChanged { .. }
+        | Event::MarketplacesChanged
         | Event::AllowedChanged { .. }
         | Event::ModelsChanged { .. }
         | Event::ProjectContextChanged { .. }

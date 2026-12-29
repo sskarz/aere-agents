@@ -13,6 +13,8 @@ use std::{cell::RefCell, rc::Rc};
 mod card_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
+#[path = "market_tests.rs"]
+mod market_tests;
 #[path = "models_tests.rs"]
 mod models_tests;
 #[path = "tools_tests.rs"]
@@ -54,6 +56,8 @@ struct Kept {
     /// Those the project works in, and those it did.
     folders: Vec<WorkFolder>,
     folders_gone: Vec<WorkFolder>,
+    /// The marketplace, and the plugins that were removed.
+    shop: market_tests::Shop,
     /// It knows nothing of what a project is given, or can't read any of it.
     is_without_context: bool,
     /// Every request but the lists.
@@ -178,6 +182,14 @@ impl Kept {
                 url: "https://example.com/sign-in?state=1".into(),
             }),
             Request::StopToolSignIn { .. } | Request::StopToolCheck { .. } => Ok(Response::Ok),
+            Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::AddMarketplace { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => self.sells(request),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -354,7 +366,7 @@ impl Shown<'_> {
     /// By the menu of the Context tab.
     fn begins_a_note(&mut self) {
         self.clicks("add context");
-        self.cx.simulate_keystrokes("down enter");
+        self.cx.simulate_keystrokes("down down down enter");
         self.draws();
     }
 

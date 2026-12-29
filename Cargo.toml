@@ -27,6 +27,7 @@ aere-tools = { path = "crates/aere-tools" }
 aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
 aere-kit = { path = "crates/aere-kit" }
+aere-market = { path = "crates/aere-market" }
 aere-notes = { path = "crates/aere-notes" }
 aere-ink = { path = "crates/aere-ink" }
 aere-limits = { path = "crates/aere-limits" }

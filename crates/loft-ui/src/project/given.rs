@@ -3,8 +3,9 @@
 //! has of it, for whoever shows it; [`GivenView`] is where the person changes it, a part on each page of the project's settings.
 
 use super::folders::{self, Place};
-use super::tools::{self, Act};
-use super::{Asking, went_away};
+use super::plugins::{self, Kit};
+use super::tools::{self, Act, At};
+use super::{Asking, plugin_pictures, went_away};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::{block, nothing};
@@ -14,17 +15,17 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Global, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId, ProjectSkill,
-    ProjectTool, Request, Response, WorkFolder,
+    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId, ProjectSkill, Request,
+    Response, WorkFolder,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -63,11 +64,13 @@ pub(crate) struct Given {
     project: ProjectId,
     /// `None` until the engine said.
     pub context: Option<ProjectContext>,
+    /// Its plugins and tools, as they are shown.
+    pub kit: Vec<Rc<Kit>>,
     pub problem: Option<SharedString>,
     asking: Asking,
     /// So many changes were made here. What was asked before one is old.
     changes: u64,
-    /// The tools that are being tried.
+    /// The plugins and tools that are being tried.
     pub checking: HashSet<String>,
     was_connected: bool,
     _subs: [Subscription; 2],
@@ -77,9 +80,16 @@ impl Given {
     pub fn new(store: Entity<AppStore>, project: ProjectId, cx: &mut Context<Self>) -> Self {
         let subs = [
             cx.subscribe(&store, |this, _, event, cx| {
-                if let StoreEvent::ProjectContextChanged { project_id } = event
-                    && *project_id == this.project
-                {
+                let is_it = match event {
+                    StoreEvent::ProjectContextChanged { project_id } => *project_id == this.project,
+                    // (A plugin may have a picture now, or another version.)
+                    StoreEvent::MarketplacesChanged => {
+                        let context = this.context.as_ref();
+                        context.is_some_and(|context| !context.plugins.is_empty())
+                    }
+                    _ => false,
+                };
+                if is_it {
                     this.ask(cx);
                 }
             }),
@@ -97,6 +107,7 @@ impl Given {
             store,
             project,
             context: None,
+            kit: Vec::new(),
             problem: None,
             asking: Asking::default(),
             changes: 0,
@@ -132,6 +143,7 @@ impl Given {
                 if !had && self.context.as_ref() == Some(&context) {
                     return;
                 }
+                self.kit = plugins::all(&context);
                 self.context = Some(context);
             }
             Ok(_) => return,
@@ -185,27 +197,35 @@ impl Given {
         });
     }
 
-    /// What can be done with a tool, but for what changes the project.
-    pub fn act(
-        &mut self,
-        act: Act,
-        tool: &ProjectTool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// What can be done with a plugin or a tool, but for what changes the project.
+    pub fn act(&mut self, act: Act, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) {
         let (store, project) = (&self.store, &self.project);
         match act {
-            Act::Edit => tools::open_card(store, project, Some(tool), window, cx),
-            Act::SignIn => tools::sign_in(store, project, &tool.id, &tool.name, cx),
-            Act::StopSignIn => tools::stop_sign_in(store, project, &tool.id, cx),
-            Act::Check if self.checking.insert(tool.id.clone()) => {
-                let (this, id) = (cx.weak_entity(), tool.id.clone());
-                tools::check(store, project, tool, cx, move |cx| {
+            Act::Edit => kit.open(store, project, window, cx),
+            Act::SignIn => {
+                if let Some(tool) = kit.signs_in() {
+                    tools::sign_in(store, project, &tool.id, &kit.look().name, cx);
+                }
+            }
+            Act::StopSignIn => {
+                if let Some(tool) = kit.signs_in() {
+                    tools::stop_sign_in(store, project, &tool.id, cx);
+                }
+            }
+            Act::Check if self.checking.insert(kit.id().to_owned()) => {
+                let (this, id) = (cx.weak_entity(), kit.id().to_owned());
+                let is_over = move |cx: &mut App| {
                     _ = this.update(cx, |this, cx| {
                         this.checking.remove(&id);
                         cx.notify();
                     });
-                });
+                };
+                match kit {
+                    Kit::Plugin(plugin, its) => {
+                        plugins::check(store, project, plugin, its, None, cx, is_over);
+                    }
+                    Kit::Tool(tool) => tools::check(store, project, tool, cx, is_over),
+                }
                 cx.notify();
             }
             Act::Check | Act::SignOut | Act::Turn(_) | Act::Remove => {}
@@ -261,7 +281,7 @@ pub(crate) struct GivenView {
     said: Option<(Part, SharedString)>,
     /// The one removed last, while it can be had back.
     removed: Option<Removed>,
-    _subs: [Subscription; 3],
+    _subs: [Subscription; 4],
 }
 
 impl GivenView {
@@ -273,7 +293,9 @@ impl GivenView {
     ) -> Self {
         let given = cx.new(|cx| Given::new(store.clone(), project.clone(), cx));
         let text = cx.new(|cx| TextareaState::new(window, cx).placeholder(EXAMPLE));
+        let pictures = plugin_pictures::of(&store, cx);
         let subs = [
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.observe(&given, |this, _, cx| this.hears(cx)),
             cx.subscribe(&text, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -511,42 +533,29 @@ impl GivenView {
     fn act(
         &mut self,
         act: Act,
-        (ix, tool): (usize, &ProjectTool),
+        (ix, kit): (usize, &Kit),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = tool.id.clone();
-        match act {
-            Act::Turn(is_on) => {
-                let change = ContextChange::TurnTool { id, is_on };
-                self.change(Part::Tools, change, cx, |_, _, _| {});
+        match (kit.change(act), act) {
+            (Some(change), Act::Remove) => {
+                let name = kit.look().name.into();
+                self.remove(change, kit.back(), (Part::Tools, ix, name), cx);
             }
-            Act::SignOut => {
-                let change = ContextChange::SignOutOfTool { id };
-                self.change(Part::Tools, change, cx, |_, _, _| {});
+            (Some(change), _) => self.change(Part::Tools, change, cx, |_, _, _| {}),
+            (None, act) => {
+                (self.given.clone()).update(cx, |given, cx| given.act(act, kit, window, cx));
             }
-            Act::Remove => {
-                let change = ContextChange::RemoveTool { id: id.clone() };
-                let back = ContextChange::RestoreTool { id };
-                let name = tools::Look::of(tool).name.into();
-                self.remove(change, back, (Part::Tools, ix, name), cx);
-            }
-            act => (self.given.clone()).update(cx, |given, cx| given.act(act, tool, window, cx)),
         }
     }
 
-    pub fn add(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
-        if part == Part::Tools {
-            tools::open_card(&self.store, &self.project, None, window, cx);
-            return;
-        }
+    pub fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         pick_folder(&self.store, None, window, cx, move |path, cx| {
-            let change = match part {
-                Part::Skills => Change::from(ContextChange::AddSkill { path }),
-                _ => FolderChange::Add { path }.into(),
-            };
-            _ = view.update(cx, |this, cx| this.change(part, change, cx, |_, _, _| {}));
+            let change = FolderChange::Add { path };
+            _ = view.update(cx, |this, cx| {
+                this.change(Part::Folders, change, cx, |_, _, _| {})
+            });
         });
     }
 }
@@ -764,25 +773,21 @@ impl GivenView {
         rows
     }
 
-    fn tool(
-        &self,
-        ix: usize,
-        tool: &ProjectTool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let look = tools::Look::of(tool);
-        let is_checking = self.given.read(cx).checking.contains(&tool.id);
-        let is_elsewhere = self.store.read(cx).is_elsewhere();
+    /// A plugin, or a tool of the person's own.
+    fn kit(&self, ix: usize, kit: &Rc<Kit>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let look = kit.look();
+        let is_checking = self.given.read(cx).checking.contains(kit.id());
+        let picture = kit.picture((&self.store, &self.project), 32., p, cx);
+        let at = At::of(&self.project, self.store.read(cx));
         let line_of_it = match is_checking {
             true => "Checking…".into(),
             false => look.line,
         };
         let is_bad = look.is_bad && !is_checking;
         let acts = |act: Act| {
-            let tool = tool.clone();
+            let kit = kit.clone();
             cx.listener(move |this, _: &gpui_kit::ClickEvent, window, cx| {
-                this.act(act, (ix, &tool), window, cx);
+                this.act(act, (ix, &kit), window, cx);
             })
         };
         let button = |id: &'static str, words: &'static str, act: Act| {
@@ -795,16 +800,16 @@ impl GivenView {
         // (Its page answers to the computer the engine is on.)
         let sign_in = match look.sign_in {
             tools::SignIn::Waiting => Some(button("stop-sign-in", "Cancel", Act::StopSignIn)),
-            state if state.is_wanted() && !is_elsewhere => {
+            state if state.is_wanted() && !at.is_elsewhere => {
                 Some(button("sign-in", "Sign In", Act::SignIn))
             }
             _ => None,
         };
-        let switched = tool.clone();
+        let switched = kit.clone();
         let switch = Switch::new(("tool", ix))
             .cursor_pointer()
             .small()
-            .checked(tool.is_on)
+            .checked(kit.is_on())
             .on_click(cx.listener(move |this, is_on: &bool, window, cx| {
                 this.act(Act::Turn(*is_on), (ix, &switched), window, cx);
             }));
@@ -820,26 +825,26 @@ impl GivenView {
                 sign_in.map(|button| button.debug_selector(move || signs)),
             )
         };
-        let (view, of) = (cx.weak_entity(), tool.clone());
+        let (view, of) = (cx.weak_entity(), kit.clone());
         let more = more
             .cursor_pointer()
-            .icon(IconName::Ellipsis)
+            .icon(IconName::ChevronDown)
             .ghost()
             .xsmall()
             .tooltip("Options")
             .dropdown_menu(move |menu, _, _| {
-                let (view, tool) = (view.clone(), of.clone());
-                tools::menu(menu, &of, (is_elsewhere, false), move |act, window, cx| {
-                    _ = view.update(cx, |this, cx| this.act(act, (ix, &tool), window, cx));
+                let (view, kit) = (view.clone(), of.clone());
+                of.menu(menu, at, move |act, window, cx| {
+                    _ = view.update(cx, |this, cx| this.act(act, (ix, &kit), window, cx));
                 })
             });
         line()
-            .child(tools::plug(32., p))
+            .child(picture)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(look.name))
+                    .child(called(look.name))
                     .child(
                         div()
                             .text_sm()
@@ -854,9 +859,8 @@ impl GivenView {
                             .child(look.detail),
                     ),
             )
-            .when(!self.is_away(cx), |d| {
-                d.children(sign_in).child(more).child(switch)
-            })
+            .when(!at.is_away, |d| d.children(sign_in).child(switch))
+            .child(more)
             .into_any_element()
     }
 
@@ -877,9 +881,8 @@ impl GivenView {
                 crate::command_text::words_on_a_line(&skill.description, WORDS_CHARACTERS),
             ),
         };
-        let (id, turns) = (skill.id.clone(), skill.id.clone());
-        let path = PathBuf::from(&skill.path);
-        let is_here = !self.store.read(cx).is_elsewhere();
+        let at = At::of(&self.project, self.store.read(cx));
+        let turns = skill.id.clone();
         let switch = Switch::new(("skill", ix))
             .cursor_pointer()
             .small()
@@ -892,52 +895,44 @@ impl GivenView {
                 this.change(Part::Skills, change, cx, |_, _, _| {});
             }));
         let switch = div().child(switch);
-        let remove = Button::new(("remove-skill", ix));
+        let more = Button::new(("skill-options", ix));
         #[cfg(all(test, feature = "test-support"))]
-        let (switch, remove) = {
-            let (turn, gone) = (format!("turn {name}"), format!("remove {name}"));
+        let (switch, more) = {
+            let (turn, options) = (format!("turn {name}"), format!("options {name}"));
             (
                 switch.debug_selector(move || turn),
-                remove.debug_selector(move || gone),
+                more.debug_selector(move || options),
             )
         };
-        let said = name.clone();
+        let (view, of, said) = (cx.weak_entity(), skill.clone(), name.clone());
         line()
-            .child(letter(&name, 32., p))
+            .child(drawing(IconName::BookOpen, 32., p))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(name))
+                    .child(called(name))
                     .child(under.text_sm()),
             )
-            .when(is_here, |d| {
-                d.child(
-                    Button::new(("show-skill", ix))
-                        .cursor_pointer()
-                        .icon(IconName::FolderOpen)
-                        .ghost()
-                        .xsmall()
-                        .tooltip("Show its files")
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                )
-            })
-            .when(!self.is_away(cx), |d| {
-                d.child(
-                    remove
-                        .cursor_pointer()
-                        .icon(IconName::Trash)
-                        .ghost()
-                        .xsmall()
-                        .tooltip("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let change = ContextChange::RemoveSkill { id: id.clone() };
-                            let back = ContextChange::RestoreSkill { id: id.clone() };
-                            this.remove(change, back, (Part::Skills, ix, said.clone()), cx);
-                        })),
-                )
-                .child(switch)
-            })
+            .when(!at.is_away, |d| d.child(switch))
+            .child(
+                more.cursor_pointer()
+                    .icon(IconName::ChevronDown)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Options")
+                    .dropdown_menu(move |menu, _, _| {
+                        let (view, said) = (view.clone(), said.clone());
+                        skill_menu(menu, &of, at, move |change, back, cx| {
+                            _ = view.update(cx, |this, cx| match back {
+                                Some(back) => {
+                                    this.remove(change, back, (Part::Skills, ix, said.clone()), cx);
+                                }
+                                None => this.change(Part::Skills, change, cx, |_, _, _| {}),
+                            });
+                        })
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1123,8 +1118,64 @@ fn parent_of(path: &str) -> String {
     crate::command_text::words_on_a_line(&parent, WORDS_CHARACTERS)
 }
 
+/// The text of a skill, in the program the person has for such files.
+pub(crate) fn open_skill(skill: &ProjectSkill, cx: &mut App) {
+    cx.open_with_system(&PathBuf::from(&skill.path).join("SKILL.md"));
+}
+
+/// The menu of a skill, in a list or on its picture. `changes`: with what brings it back, when it takes the skill out.
+pub(crate) fn skill_menu(
+    menu: PopupMenu,
+    skill: &ProjectSkill,
+    at: At,
+    changes: impl Fn(ContextChange, Option<ContextChange>, &mut App) + 'static,
+) -> PopupMenu {
+    let changes = Rc::new(changes);
+    let id = || skill.id.clone();
+    let item = |words: &'static str, icon, change: ContextChange, back: Option<ContextChange>| {
+        let changes = changes.clone();
+        let item = PopupMenuItem::new(words).icon(icon);
+        item.on_click(move |_, _, cx| changes(change.clone(), back.clone(), cx))
+    };
+    let menu = match at.is_elsewhere {
+        true => menu,
+        false => {
+            let (opens, path) = (skill.clone(), PathBuf::from(&skill.path));
+            let open = PopupMenuItem::new("Open").icon(IconName::FileText);
+            let show =
+                PopupMenuItem::new(crate::workspace::projects::SHOW_IN).icon(IconName::FolderOpen);
+            menu.item(open.on_click(move |_, _, cx| open_skill(&opens, cx)))
+                .item(show.on_click(move |_, _, cx| cx.reveal_path(&path)))
+        }
+    };
+    let turn = ContextChange::TurnSkill {
+        id: id(),
+        is_on: !skill.is_on,
+    };
+    let words = if skill.is_on { "Turn Off" } else { "Turn On" };
+    let (gone, back) = (
+        ContextChange::RemoveSkill { id: id() },
+        ContextChange::RestoreSkill { id: id() },
+    );
+    let menu = match at.is_away {
+        true => menu,
+        false => menu.item(item(words, IconName::Power, turn, None)),
+    };
+    menu.separator().item(item(
+        "Remove from Project",
+        IconName::Trash,
+        gone,
+        Some(back),
+    ))
+}
+
 fn said_on_a_line(problem: &str) -> String {
     crate::command_text::words_on_a_line(problem, WORDS_CHARACTERS)
+}
+
+/// What something in a list is called.
+fn called(name: impl IntoElement) -> gpui_kit::Div {
+    div().truncate().font_weight(FontWeight::MEDIUM).child(name)
 }
 
 fn line() -> gpui_kit::Div {
@@ -1147,16 +1198,17 @@ fn grouped(count: usize) -> String {
     digits.collect()
 }
 
-/// What stands for something that has no picture. White on a dark window too, as the pictures' tiles are.
-pub(crate) fn letter(name: &str, side: f32, p: &Palette) -> gpui_kit::Div {
-    let first = name.chars().find(|c| c.is_alphanumeric());
-    let first: String = first
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default();
-    tile(side, p).child(crate::ink::title(side * 0.44).child(first))
+/// What stands for something that has no picture of its own: a tool, a skill.
+pub(crate) fn drawing(icon: IconName, side: f32, p: &Palette) -> gpui_kit::Div {
+    let icon = Icon::new(icon).size(px(side * 0.5));
+    tile(side, p)
+        .border_color(gpui_kit::transparent_black())
+        .bg(p.muted)
+        .text_color(p.foreground)
+        .child(icon)
 }
 
-/// What such a picture is on.
+/// What a picture is on. White on a dark window too: many are black.
 pub(crate) fn tile(side: f32, p: &Palette) -> gpui_kit::Div {
     div()
         .flex_none()
@@ -1190,7 +1242,7 @@ impl Render for GivenView {
         self.fill(window, cx);
         let place = v_flex().key_context(super::KEY_CONTEXT);
         let given = self.given.read(cx);
-        let context = given.context.clone();
+        let (context, kit) = (given.context.clone(), given.kit.clone());
         let place = place.gap(px(12.)).children(given.said().map(|said| {
             let said = div().text_size(px(12.5)).text_color(p.danger).child(said);
             said.debug_selector(|| "what is wrong with it".into())
@@ -1209,8 +1261,8 @@ impl Render for GivenView {
         place.child(match self.part {
             Part::Instructions => self.instructions(&p, cx),
             Part::Tools | Part::Skills | Part::Folders => {
-                let tools = context.tools.iter().enumerate();
-                let tools = tools.map(|(ix, tool)| self.tool(ix, tool, &p, cx));
+                let tools = kit.iter().enumerate();
+                let tools = tools.map(|(ix, kit)| self.kit(ix, kit, &p, cx));
                 let tools = tools.collect();
                 let skills = context.skills.iter().enumerate();
                 let skills = skills.map(|(ix, skill)| self.skill(ix, skill, &p, cx));

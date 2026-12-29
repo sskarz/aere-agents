@@ -24,6 +24,8 @@ use std::time::Duration;
 mod always;
 mod artifacts;
 mod given;
+#[cfg(unix)]
+mod market;
 mod models;
 mod notes;
 mod plans;

@@ -8,6 +8,7 @@ use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::allowed::AllowedView;
 use crate::project::given::{GivenView, Part};
+use crate::project::market;
 use crate::settings::project_memory::MemoryPage;
 use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
@@ -27,16 +28,16 @@ use loft_protocol::{Doomed, NewIcon, Project, ProjectId, Request, Response, Stam
 use std::time::Duration;
 use web_time::Instant;
 
-const WIDTH: f32 = 940.;
+pub(crate) const WIDTH: f32 = 940.;
 const HEIGHT: f32 = 700.;
 /// Narrower than this, the column gives the page some of its room.
-const ROOMY: f32 = 760.;
+pub(crate) const ROOMY: f32 = 760.;
 /// Narrower than this (a phone), the pages stand over the page.
-const SLIM: f32 = 520.;
-const SIDE: f32 = 232.;
-const SIDE_CLOSE: f32 = 184.;
+pub(crate) const SLIM: f32 = 520.;
+pub(crate) const SIDE: f32 = 232.;
+pub(crate) const SIDE_CLOSE: f32 = 184.;
 /// The outline is drawn on the card's edge, over what is under it.
-const EDGE: f32 = 1.5;
+pub(crate) const EDGE: f32 = 1.5;
 const COMES_IN: Duration = Duration::from_millis(180);
 const NOT_SAVED: &str = "Not saved yet. Once more throws it away.";
 
@@ -104,7 +105,8 @@ impl Page {
     }
 }
 
-const KEY_CONTEXT: &str = "ProjectCard";
+/// The marketplace's, too, which looks the same.
+pub(crate) const KEY_CONTEXT: &str = "ProjectCard";
 
 /// Return presses what has the keys. (A dialog's Return says yes to all of it, and this one has nothing to say yes to.)
 pub(crate) fn key_bindings() -> Vec<KeyBinding> {
@@ -188,7 +190,7 @@ pub(crate) fn show_named(store: Entity<AppStore>, words: &str, window: &mut Wind
 }
 
 /// As high as it is meant to be, or as there is room for.
-fn height(window: &Window) -> Pixels {
+pub(crate) fn height(window: &Window) -> Pixels {
     (window.viewport_size().height - px(32.)).min(px(HEIGHT))
 }
 
@@ -675,16 +677,10 @@ impl ProjectCard {
     }
 
     /// What is done on the page, beside its title.
-    fn beside_title(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let add = |id, label, part: Part| {
-            button(id, label).on_click(cx.listener(move |this, _, window, cx| {
-                this.given
-                    .update(cx, |given, cx| given.add(part, window, cx));
-            }))
-        };
+    fn beside_title(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // One that was put away can be read.
         if known(&self.store, &self.project, cx).is_some_and(|project| project.is_archived) {
-            return Vec::new();
+            return None;
         }
         let button = match self.page {
             Page::Memory if !self.memory.read(cx).is_open(cx) => button("new-note", "New Note")
@@ -693,14 +689,24 @@ impl ProjectCard {
                         .update(cx, |memory, cx| memory.open(None, window, cx));
                 })),
             Page::Tools => {
-                let tool = add("add-tool", "Add Tool…", Part::Tools);
-                let skill = add("add-skill", "Add Skill…", Part::Skills);
-                return vec![tool.into_any_element(), skill.into_any_element()];
+                button("marketplace", "Marketplace").on_click(cx.listener(|this, _, window, cx| {
+                    // (In its place, not over it: like every other way out.)
+                    if this.stays(window, cx) {
+                        return;
+                    }
+                    window.close_dialog(cx);
+                    market::open(&this.store, &this.project, window, cx);
+                }))
             }
-            Page::Folders => add("add-folder", "Add…", Part::Folders),
-            _ => return Vec::new(),
+            Page::Folders => {
+                button("add-folder", "Add…").on_click(cx.listener(|this, _, window, cx| {
+                    this.given
+                        .update(cx, |given, cx| given.add_folder(window, cx));
+                }))
+            }
+            _ => return None,
         };
-        vec![button.into_any_element()]
+        Some(button.into_any_element())
     }
 
     fn title(&self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {

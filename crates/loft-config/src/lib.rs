@@ -205,6 +205,11 @@ impl Paths {
         self.home.join("skills")
     }
 
+    /// What the programs of projects' plugins keep between their starts.
+    pub fn plugin_data_dir(&self) -> PathBuf {
+        self.home.join("plugin-data")
+    }
+
     /// What agents made for the person, with their comments (private;
     /// `crates/aere-artifacts`).
     pub fn artifacts_file(&self) -> PathBuf {

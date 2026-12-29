@@ -1,7 +1,9 @@
-//! The copies agents are given: a set of skills laid out where the agent looks for them, or the instructions as a file.
+//! The copies agents are given: a set of skills laid out where the agent looks for them, a whole plugin, or the instructions as a file.
 
-use crate::Refusal;
+use crate::plugins::{Plugin, told};
 use crate::take::{As, Entry, Kind, open, take};
+use crate::{Kit, Kits, Refusal};
+use aere_servers::recipe::Places;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -22,6 +24,17 @@ pub enum Layout {
     Claude,
     /// `.agents/skills`, which the others read.
     Agents,
+    /// A whole plugin, right in the copy: Claude Code loads it as one, and its servers start from it.
+    Plugin,
+}
+
+/// Where a skill is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// The project's own.
+    Own(PathBuf),
+    /// One of a plugin, in the copy of that one.
+    Plugin { folder: PathBuf, places: Places },
 }
 
 impl Layout {
@@ -29,19 +42,22 @@ impl Layout {
         match self {
             Self::Claude => "claude",
             Self::Agents => "agents",
+            Self::Plugin => "plugin",
         }
     }
 
-    fn folders(self) -> [&'static str; 2] {
+    fn folders(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => [".claude", "skills"],
-            Self::Agents => [".agents", "skills"],
+            Self::Claude => &[".claude", "skills"],
+            Self::Agents => &[".agents", "skills"],
+            Self::Plugin => &[],
         }
     }
 
     fn skills(self, root: &Path) -> PathBuf {
-        let [first, second] = self.folders();
-        root.join(first).join(second)
+        self.folders()
+            .iter()
+            .fold(root.into(), |path, name| path.join(name))
     }
 }
 
@@ -80,6 +96,8 @@ type OfOne = Arc<Mutex<HashMap<PathBuf, Weak<()>>>>;
 #[derive(Debug, Clone)]
 pub struct Copies {
     folder: PathBuf,
+    /// Where the programs of plugins keep their own, a folder for each project and in it one for each plugin.
+    data: PathBuf,
     /// Chats of a project that start together would take each other's copy away while they make it.
     projects: Arc<Mutex<HashMap<Uuid, OfOne>>>,
 }
@@ -89,9 +107,10 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Copies {
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn new(folder: PathBuf, data: PathBuf) -> Self {
         Self {
             folder,
+            data,
             projects: Arc::default(),
         }
     }
@@ -107,11 +126,11 @@ impl Copies {
         Ok(home)
     }
 
-    /// The copy of the `skills` (a name and a folder each) for one layout, as it was made when it is there and nobody changed it.
+    /// The copy of the `skills` (a name and where it is) for one layout, as it was made when it is there and nobody changed it.
     pub fn skills(
         &self,
         project: Uuid,
-        skills: &[(String, PathBuf)],
+        skills: &[(String, Place)],
         layout: Layout,
     ) -> Result<Made, Refusal> {
         // First of all: chats that start together don't all have it in memory.
@@ -119,15 +138,97 @@ impl Copies {
         let mut chats = lock(&of);
         let mut made = Made::default();
         let mut good = Set::new();
-        for (name, folder) in skills {
-            match read(folder, As::Skill) {
+        for (name, place) in skills {
+            let entries = match place {
+                Place::Own(folder) => read(folder, As::Skill),
+                Place::Plugin { folder, places } => read(folder, As::Plugin).map(|mut entries| {
+                    told(&mut entries, places);
+                    entries
+                }),
+            };
+            match entries {
                 Ok(entries) => good.push((name.clone(), entries)),
                 Err(why) => made.left_out.push((name.clone(), why.0)),
             }
         }
-        if good.is_empty() {
-            return Ok(made);
+        if !good.is_empty() {
+            made.copy = Some(self.made(project, &mut chats, good, layout)?);
         }
+        Ok(made)
+    }
+
+    /// A plugin of the project's as agents and its own servers have it: read-only, in a folder with its name. Its own folder for what its
+    /// programs save is made with it.
+    pub fn plugin(
+        &self,
+        project: Uuid,
+        kit: &Kit,
+        plugin: &Plugin,
+    ) -> Result<(Places, Held), Refusal> {
+        let of = self.of(project);
+        let mut chats = lock(&of);
+        let entries = match read(&kit.plugin_files(&plugin.id), As::Plugin) {
+            Err(_) if !kit.plugin_files(&plugin.id).exists() => {
+                return crate::no("Its files are gone. Add it again.");
+            }
+            entries => entries?,
+        };
+        let one = vec![(plugin.id.clone(), entries)];
+        let copy = self.made(project, &mut chats, one, Layout::Plugin)?;
+        // (Under the lock: it could be removed meanwhile, and nothing is made for one that is.)
+        kit.plugin(&plugin.id)?;
+        let data = self.data.join(project.to_string());
+        for folder in [&self.data, &data, &data.join(&plugin.id)] {
+            loft_config::private_dir(folder)?;
+        }
+        let places = Places {
+            root: copy.root.join(&plugin.id),
+            data: data.join(&plugin.id),
+        };
+        Ok((places, copy.held))
+    }
+
+    /// What the programs of plugins saved that nobody has any more.
+    pub fn tidy_data(&self, kits: &Kits) -> io::Result<()> {
+        let mut ended = Ok(());
+        for home in inside(&self.data)? {
+            let project = home.file_name().and_then(|name| name.to_str());
+            let Some(project) = project.and_then(|name| Uuid::parse_str(name).ok()) else {
+                continue;
+            };
+            ended = ended.and(self.drop_data(project, &kits.of(project)));
+        }
+        ended
+    }
+
+    /// The same of one project.
+    pub fn drop_data(&self, project: Uuid, kit: &Kit) -> io::Result<()> {
+        let of = self.of(project);
+        let _alone = lock(&of);
+        // (Listed before the plugins are, so that one added meanwhile isn't taken for one that is gone. A list that can't be read says
+        // nothing.)
+        let saved = inside(&self.data.join(project.to_string()))?;
+        let Ok(there) = kit.plugin_ids() else {
+            return Ok(());
+        };
+        let mut ended = Ok(());
+        for folder in saved {
+            let name = folder.file_name().and_then(|name| name.to_str());
+            if !there.iter().any(|id| Some(id.as_str()) == name) {
+                ended = ended.and(erase(&folder));
+            }
+        }
+        ended
+    }
+
+    /// The copy of what was read.
+    fn made(
+        &self,
+        project: Uuid,
+        chats: &mut HashMap<PathBuf, Weak<()>>,
+        mut good: Set,
+        layout: Layout,
+    ) -> Result<Copy, Refusal> {
         let home = self.home(project)?;
         let root = home.join(format!("{}-{}", fingerprint(&mut good), layout.name()));
         if !is_whole(&root, layout) {
@@ -145,12 +246,11 @@ impl Copies {
             copied?;
         }
         protect(&root, true)?;
-        made.copy = Some(Copy {
+        Ok(Copy {
             skills: layout.skills(&root),
-            held: hold(&mut chats, &root)?,
+            held: hold(chats, &root)?,
             root,
-        });
-        Ok(made)
+        })
     }
 
     /// `text` in a read-only file, for an agent that reads the project's instructions from one.
@@ -178,6 +278,7 @@ impl Copies {
         let of = self.of(project);
         let mut chats = lock(&of);
         chats.clear();
+        erase(&self.data.join(project.to_string()))?;
         erase(&self.folder.join(project.to_string()))
     }
 
@@ -347,7 +448,7 @@ fn held(folder: &Path) -> Option<Vec<String>> {
 fn is_whole(root: &Path, layout: Layout) -> bool {
     let mut folder = root.to_owned();
     for name in layout.folders() {
-        if held(&folder).is_none_or(|held| held != [name]) {
+        if held(&folder).is_none_or(|held| held != [*name]) {
             return false;
         }
         folder.push(name);

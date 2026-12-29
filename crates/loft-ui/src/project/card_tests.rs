@@ -666,7 +666,7 @@ fn a_project_is_put_away_and_brought_back(cx: &mut TestAppContext) {
         // Put away it can be read, and nothing is added to it.
         for (page, adds) in [
             ("page Folders", "add-folder"),
-            ("page Tools and skills", "add-skill"),
+            ("page Tools and skills", "marketplace"),
             ("page Tools and skills", "turn Letters"),
             ("page Memory", "new-note"),
             ("page General", "project icon"),

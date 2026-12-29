@@ -91,7 +91,7 @@ mod leaving;
 pub(crate) mod machines;
 mod message_box;
 mod new_chat;
-mod projects;
+pub(crate) mod projects;
 pub(crate) use projects::SHOW_IN;
 pub(crate) use projects::folders_of;
 mod side_lists;
@@ -795,6 +795,7 @@ impl WorkspaceView {
             // (The project's own tabs hear of these.)
             StoreEvent::ArtifactsChanged { .. }
             | StoreEvent::ProjectContextChanged { .. }
+            | StoreEvent::MarketplacesChanged
             | StoreEvent::NotesChanged { .. }
             | StoreEvent::AllowedChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
@@ -1071,6 +1072,10 @@ impl WorkspaceView {
                     let store = self.store.clone();
                     cx.defer(move |cx| store.update(cx, |s, cx| s.open_project(id, cx)));
                 }
+            }
+            // `marketplace:<name>`: that project's marketplace.
+            Some(("marketplace", name)) => {
+                crate::project::market::show_named(&self.store.clone(), name, window, cx);
             }
             // `projectsettings:<name>|<page>`: that project's settings.
             Some(("projectsettings", words)) => {

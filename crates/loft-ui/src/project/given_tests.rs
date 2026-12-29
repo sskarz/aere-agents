@@ -34,6 +34,7 @@ pub(super) fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Ke
             instructions: instructions.into(),
             skills: skills.iter().map(|name| skill(name)).collect(),
             tools: Vec::new(),
+            plugins: Vec::new(),
             problem: None,
         },
         folders: folders.iter().map(|path| folder(path)).collect(),
@@ -130,6 +131,10 @@ impl Kept {
             | ContextChange::RemoveTool { .. }
             | ContextChange::RestoreTool { .. }
             | ContextChange::SignOutOfTool { .. } => self.changes_tools(change),
+            ContextChange::TurnPlugin { .. }
+            | ContextChange::RemovePlugin { .. }
+            | ContextChange::RestorePlugin { .. }
+            | ContextChange::SavePluginKeys { .. } => self.changes_plugins(change),
         }
         Ok(())
     }
@@ -335,15 +340,12 @@ fn what_couldnt_be_had_back_can_be_tried_for_as_long_again(cx: &mut TestAppConte
     let engine = app.has_made(given("", &["/w/House"], &["Letters"]));
     for (page, name) in [
         (Page::Folders, "options House"),
-        (Page::Tools, "remove Letters"),
+        (Page::Tools, "options Letters"),
     ] {
         app.sets_up(page);
         app.clicks(name);
-        if page == Page::Folders {
-            // (Its menu ends with that.)
-            app.cx.simulate_keystrokes("up enter");
-            app.draws();
-        }
+        app.cx.simulate_keystrokes("up enter");
+        app.draws();
         app.waits(6_000);
         engine.borrow_mut().is_away = true;
         app.clicks("undo removal");
@@ -563,9 +565,15 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
     app.sets_up(Page::Tools);
     app.clicks("turn Letters");
     assert!(!engine.borrow().context.skills[0].is_on);
-    app.clicks("remove Letters");
+    app.clicks("options Letters");
+    app.cx.simulate_keystrokes("up up enter");
+    app.draws();
+    assert!(engine.borrow().context.skills[0].is_on);
+    app.clicks("options Letters");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
     assert_eq!(engine.borrow().context.skills.len(), 1);
-    assert!(app.top_of("undo removal") < app.top_of("remove Maths"));
+    assert!(app.top_of("undo removal") < app.top_of("options Maths"));
     app.clicks("undo removal");
     let has = |name: &str| {
         engine
@@ -575,7 +583,7 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
             .iter()
             .any(|s| s.name == name)
     };
-    assert!(has("Letters") && app.sees("remove Letters") && !app.sees("undo removal"));
+    assert!(has("Letters") && app.sees("options Letters") && !app.sees("undo removal"));
     app.clicks("page Folders");
     app.plays(1_000);
     app.clicks("options House");
@@ -586,11 +594,40 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
     assert_eq!(engine.borrow().folders.len(), 1);
 }
 
+/// By a right-click in the Context tab, as on the Mac.
+#[gpui::test]
+fn instructions_and_a_skill_are_taken_out_there_and_had_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("Be kind", &[], &["Letters"]));
+    app.clicks("tab Context");
+    let does = |app: &mut Shown, what: &'static str, keys: &str| {
+        app.clicks_right(what);
+        app.cx.simulate_keystrokes(keys);
+        app.draws();
+    };
+    does(&mut app, "instructions", "up enter");
+    assert_eq!(engine.borrow().context.instructions, "");
+    app.clicks("undo folder");
+    assert_eq!(engine.borrow().context.instructions, "Be kind");
+    does(&mut app, "skill Letters", "up up enter");
+    assert!(!engine.borrow().context.skills[0].is_on);
+    does(&mut app, "skill Letters", "up enter");
+    assert!(engine.borrow().context.skills.is_empty());
+    app.clicks("undo folder");
+    assert!(app.sees("skill Letters"));
+    // With nothing to delete, the menu's only line leads to the settings.
+    engine.borrow_mut().context.instructions = String::new();
+    app.is_given();
+    does(&mut app, "instructions", "up enter");
+    app.plays(1_000);
+    assert!(app.is_set_up());
+}
+
 /// The card goes by the window's own engine: another computer's project is set up as one from here is.
 #[gpui::test]
 fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    let engine = app.has_made(given("One", &[], &["Letters"]));
+    let engine = app.has_made(given("One", &["/w/House"], &["Letters"]));
     app.store
         .update(app.cx, |store, _| store.remote = Some("box".into()));
     app.clicks("tab Context");
@@ -606,6 +643,19 @@ fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     app.plays(1_000);
     app.clicks("turn Letters");
     assert!(!engine.borrow().context.skills[0].is_on);
+    // Nothing there opens or shows what is on that one's disk: the menus begin with what else can be done.
+    let first = |app: &mut Shown| {
+        app.cx.simulate_keystrokes("down enter");
+        app.draws();
+    };
+    app.clicks("options Letters");
+    first(&mut app);
+    assert!(engine.borrow().context.skills[0].is_on);
+    app.clicks("page Folders");
+    app.plays(1_000);
+    app.clicks("options House");
+    first(&mut app);
+    assert!(engine.borrow().folders.is_empty());
 }
 
 /// The window with the settings was closed, say.

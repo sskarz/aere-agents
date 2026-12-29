@@ -48,6 +48,7 @@ impl Harness for Taker {
 pub(super) const ALL: Takes = Takes {
     instructions: Some(Words::File),
     skills: Some(SkillsIn::Agents),
+    plugins: false,
     folders: true,
 };
 
@@ -61,9 +62,10 @@ pub(super) struct Place {
 /// The copies for agents can't be written, and so not taken away either.
 impl Drop for Place {
     fn drop(&mut self) {
-        let skills = loft_config::Paths::new(self.dir.path().join("aere")).skills_dir();
+        let paths = loft_config::Paths::new(self.dir.path().join("aere"));
+        let (skills, data) = (paths.skills_dir(), paths.plugin_data_dir());
         let project = uuid::Uuid::parse_str(self.project.as_str()).unwrap();
-        _ = aere_kit::Copies::new(skills).forget(project);
+        _ = aere_kit::Copies::new(skills, data).forget(project);
     }
 }
 
@@ -85,6 +87,7 @@ impl Place {
         let (tx, sessions) = mpsc::unbounded_channel();
         let mut options = CoreOptions {
             paths: Some(loft_config::Paths::new(dir.path().join("aere"))),
+            artifacts_file: Some(dir.path().join("artifacts/list.sqlite")),
             chats_dir: dir.path().join("chats"),
             attachments_dir: dir.path().join("attachments"),
             secrets_dir: dir.path().join("secrets"),
@@ -110,7 +113,7 @@ impl Place {
         }
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         let path = self.dir.path().join(name);
         let path = loft_config::canonicalize(&path).unwrap_or(path);
         path.to_string_lossy().into_owned()
@@ -146,7 +149,7 @@ impl Place {
         self.gives(ContextChange::TurnSkill { id, is_on }).await;
     }
 
-    async fn send(&self, thread: &ThreadId) {
+    pub(super) async fn send(&self, thread: &ThreadId) {
         let send = Request::SendMessage {
             thread_id: thread.clone(),
             text: "go".into(),
@@ -156,7 +159,11 @@ impl Place {
     }
 
     /// Answers what is asked before the agent starts. The files it is about.
-    async fn answers(&mut self, thread: &ThreadId, decision: DecisionKind) -> Vec<String> {
+    pub(super) async fn answers(
+        &mut self,
+        thread: &ThreadId,
+        decision: DecisionKind,
+    ) -> Vec<String> {
         let waits = |t: &Thread, _: &[_]| t.status == ThreadStatus::WaitingApproval;
         wait_for(&self.core, thread, waits).await;
         assert!(self.sessions.try_recv().is_err(), "it didn't wait");
@@ -182,7 +189,7 @@ impl Place {
         self.started().await
     }
 
-    async fn started(&mut self) -> (SessionConfig, SessionEnds) {
+    pub(super) async fn started(&mut self) -> (SessionConfig, SessionEnds) {
         let started = tokio::time::timeout(HUNG, self.sessions.recv()).await;
         started.unwrap().unwrap()
     }
@@ -236,7 +243,7 @@ impl Place {
     }
 }
 
-fn skills_in(cfg: &SessionConfig) -> Vec<String> {
+pub(super) fn skills_in(cfg: &SessionConfig) -> Vec<String> {
     let Some(skills) = &cfg.given.skills else {
         return Vec::new();
     };
@@ -678,6 +685,95 @@ async fn artifacts_come_from_all_the_projects_folders() {
     assert!(makes(new_chat(lead.core()).await).await.is_error);
     has(&[&work]).await;
     assert!(makes(lead.mate()).await.is_error);
+}
+
+/// Not from one with files the person was to say yes to, and didn't.
+#[tokio::test]
+async fn artifacts_come_from_no_folder_whose_files_werent_agreed_to() {
+    let mut place = Place::new(ALL).await;
+    for name in ["more", "plain", "late", "work"] {
+        std::fs::create_dir_all(place.dir.path().join(name)).unwrap();
+        let page = place.dir.path().join(name).join("index.html");
+        std::fs::write(page, "<h1>Hello</h1>").unwrap();
+    }
+    let hook = |place: &Place, name: &str, text: &str| {
+        std::fs::write(place.dir.path().join(name).join("a.hook"), text).unwrap();
+    };
+    hook(&place, "more", "one");
+    let two = [("work", false), ("more", false), ("plain", false)];
+    let three = [two[0], two[1], two[2], ("late", false)];
+    let makes = async |place: &Place, chat: &ThreadId, folder: &str| {
+        let path = PathBuf::from(place.path(folder)).join("index.html");
+        let make = json!({ "title": "Site", "kind": "page", "path": path });
+        let mate = super::notes::Mate::of(&place.core, chat);
+        let made = call(&mate.core, &mate.agent, "create_artifact", make).await;
+        assert!(
+            !made.is_error || made.text.contains("folder"),
+            "{}",
+            made.text
+        );
+        !made.is_error
+    };
+
+    // A no: from the others only.
+    put_folders(&place, &two).await;
+    let first = place.early_thread().await;
+    place.send(&first).await;
+    assert_eq!(place.answers(&first, DecisionKind::Deny).await.len(), 1);
+    let (_, ends) = place.started().await;
+    assert!(makes(&place, &first, "work").await);
+    assert!(makes(&place, &first, "plain").await);
+    assert!(!makes(&place, &first, "more").await);
+
+    // One that comes while the agent works, once nothing is left to ask.
+    put_folders(&place, &three).await;
+    assert!(makes(&place, &first, "late").await);
+    hook(&place, "late", "one");
+    assert!(!makes(&place, &first, "late").await);
+
+    // A yes in another chat is one for what came since, not for what was
+    // refused here.
+    let second = place.early_thread().await;
+    place.send(&second).await;
+    let asked = place.answers(&second, DecisionKind::AllowOnce).await;
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let (_, _second) = place.started().await;
+    for name in ["work", "more", "plain", "late"] {
+        assert!(makes(&place, &second, name).await, "{name}");
+    }
+    assert!(makes(&place, &first, "late").await);
+    assert!(!makes(&place, &first, "more").await);
+
+    // What the agent was started with stays its own until it starts again.
+    hook(&place, "more", "two");
+    assert!(makes(&place, &second, "more").await);
+    place.ends(&first, &ends).await;
+    assert!(!makes(&place, &first, "more").await);
+}
+
+/// With full access nothing is asked, so nothing is missing.
+#[tokio::test]
+async fn full_access_makes_artifacts_from_every_folder() {
+    let place = Place::new(ALL).await;
+    let more = place.dir.path().join("more");
+    std::fs::write(more.join("a.hook"), "one").unwrap();
+    std::fs::write(more.join("index.html"), "<h1>Hello</h1>").unwrap();
+    let chat = place.early_thread().await;
+    put_folders(&place, &[("work", false), ("more", false)]).await;
+    let path = PathBuf::from(place.path("more")).join("index.html");
+    let make = json!({ "title": "Site", "kind": "page", "path": path });
+    let mate = super::notes::Mate::of(&place.core, &chat);
+    let made = call(&mate.core, &mate.agent, "create_artifact", make.clone()).await;
+    assert!(made.is_error);
+    let mode = Request::SetPermissionMode {
+        thread_id: chat.clone(),
+        mode: Some(loft_protocol::PermissionMode::FullAccess),
+        id: None,
+        agent: None,
+    };
+    place.core.handle(mode).await.unwrap();
+    let made = call(&mate.core, &mate.agent, "create_artifact", make).await;
+    assert!(!made.is_error, "{}", made.text);
 }
 
 async fn put_folders(place: &Place, folders: &[(&str, bool)]) {
