@@ -12,8 +12,8 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 45 | 0 |
-| Differs | 41 | 28 |
+| Has it | 44 | 0 |
+| Differs | 42 | 28 |
 | Missing | 29 | 16 |
 | In work | 3 | 3 |
 | **All** | **118** | **47** |
