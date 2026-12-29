@@ -437,12 +437,11 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
     }
 }
 
-/// Without the messages that still wait for the person: they aren't told by the
-/// way.
+/// Without the messages that still wait in line: they aren't told by the way.
 pub(crate) fn without_held(turns: &[Turn], mut items: Vec<Item>) -> Vec<Item> {
     let held: HashSet<&TurnId> = turns
         .iter()
-        .filter(|turn| crate::projects::was_held(turn))
+        .filter(|turn| crate::projects::is_back_in_line(turn))
         .map(|turn| &turn.id)
         .collect();
     items.retain(|item| item.turn_id.as_ref().is_none_or(|id| !held.contains(id)));

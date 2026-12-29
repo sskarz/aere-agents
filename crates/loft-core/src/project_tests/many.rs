@@ -5,7 +5,7 @@
 use super::*;
 use crate::TurnRules;
 use crate::thread::WAITS_FOR_MEMORY;
-use loft_protocol::Turn;
+use loft_protocol::{RequestStatus, Turn};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Works while the test holds it, then says that it is done.
@@ -412,6 +412,169 @@ async fn what_waits_in_a_project_that_is_put_away_doesnt_begin() {
     let turn = lead.last_turn(&second.id).unwrap();
     assert_eq!(turn.status, TurnStatus::Interrupted);
     assert_eq!(lead.hears(), 1);
+    // Nobody stopped it: it goes on with the project.
+    let core = &lead.daemon.core;
+    assert!(!core.is_stopped(&second.id));
+    let back = Request::ArchiveProject {
+        project_id: lead.project.clone(),
+        archived: false,
+    };
+    core.handle(back).await.unwrap();
+    until("it is done", || {
+        let last = lead.last_turn(&second.id).unwrap();
+        last.status == TurnStatus::Completed
+    })
+    .await;
+    assert_eq!(lead.turns(&second.id).len(), 2);
+    assert!(lead.waiting(&second.id).is_empty());
+}
+
+/// What an agent asks by itself while its next message waits is over with it:
+/// a yes on that card is none to whatever asks next by the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_from_before_the_message_that_waits_is_closed() {
+    fn asks(me: &Working, title: &str) {
+        me.events.send(HarnessEvent::RequestOpened {
+            native_id: "0".to_owned(),
+            kind: loft_protocol::RequestKind::ToolApproval,
+            title: title.to_owned(),
+            detail: json!({ "tool": "Shell", "input": { "command": title } }),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            related_item: None,
+        });
+    }
+    fn hand(me: &Working, message: String) -> Doing<'_> {
+        let title = me.core.load_thread(me.pass.thread()).unwrap().title;
+        if title == "Works" {
+            return stays(me, message);
+        }
+        if message.contains("Again") {
+            return Box::pin(async {
+                asks(me, "second");
+                while !crate::lock(&me.log).decided.contains_key("0") {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                "Done.".to_owned()
+            });
+        }
+        let me = me.clone();
+        tokio::spawn(async move {
+            let is_held = || me.core.turns.is_held(me.pass.thread());
+            until("the next message waits", is_held).await;
+            me.events.send(HarnessEvent::TurnStarted);
+            asks(&me, "first");
+            let requests = || thread_snapshot(&me.core, me.pass.thread()).3;
+            until("it is asked", || requests().len() == 1).await;
+            if title == "Ends" {
+                me.events.send(HarnessEvent::Exited {
+                    code: Some(9),
+                    stderr_tail: String::new(),
+                });
+            } else {
+                me.ends(TurnStatus::Completed);
+            }
+        });
+        Box::pin(async { "Done.".to_owned() })
+    }
+    for how in ["Ends", "Goes on"] {
+        let (mut machine, is_short) = with_memory(hand);
+        machine.turns.just_free = 10 * HUNG;
+        let lead = Lead::on(machine).await;
+        let core = &lead.daemon.core;
+        assert!(!lead.start(how).await.is_error);
+        let thread = lead.threads().remove(0);
+        until("it is done", || is_free(core, &thread.id)).await;
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        assert!(!lead.start("Works").await.is_error);
+        assert!(!lead.message(&thread, "Again.").await.is_error);
+        let requests = || thread_snapshot(core, &thread.id).3;
+        let is_open = |nth: usize| {
+            let asked = requests();
+            asked
+                .get(nth)
+                .is_some_and(|r| r.status == RequestStatus::Open)
+        };
+        until("it was asked and is over", || {
+            !requests().is_empty() && !is_open(0)
+        })
+        .await;
+        let status = core.load_thread(&thread.id).unwrap().status;
+        assert_eq!(status, ThreadStatus::Running, "{how}");
+        lead.holds(false);
+        until("it asks again", || is_open(1)).await;
+        let answer = |nth: usize| Request::RespondRequest {
+            thread_id: thread.id.clone(),
+            request_id: requests()[nth].id.clone(),
+            decision: DecisionKind::AllowOnce,
+            reply: None,
+        };
+        assert!(core.handle(answer(0)).await.is_err(), "{how}");
+        assert!(is_open(1), "{how}");
+        core.handle(answer(1)).await.unwrap();
+        until("it is done", || is_free(core, &thread.id)).await;
+    }
+}
+
+/// Stop ends what the agent does by itself too, and the turn is over once
+/// that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_reaches_an_agent_that_works_by_itself_while_its_message_waits() {
+    fn hand(me: &Working, message: String) -> Doing<'_> {
+        let title = me.core.load_thread(me.pass.thread()).unwrap().title;
+        if title == "Wakes" && !message.contains("Now") {
+            let me = me.clone();
+            tokio::spawn(async move {
+                let is_held = || me.core.turns.is_held(me.pass.thread());
+                until("the next message waits", is_held).await;
+                me.events.send(HarnessEvent::TurnStarted);
+                me.events.send(HarnessEvent::Notice {
+                    level: loft_protocol::NoticeLevel::Info,
+                    text: "By itself.".to_owned(),
+                });
+                until("it is told to stop", || crate::lock(&me.log).stops > 0).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                me.ends(TurnStatus::Interrupted);
+            });
+            return Box::pin(async { "Done.".to_owned() });
+        }
+        stays(me, message)
+    }
+    let (mut machine, is_short) = with_memory(hand);
+    machine.turns.just_free = 10 * HUNG;
+    let lead = Lead::on(machine).await;
+    let core = &lead.daemon.core;
+    assert!(!lead.start("Wakes").await.is_error);
+    let thread = lead.threads().remove(0);
+    until("it is done", || is_free(core, &thread.id)).await;
+    lead.holds(true);
+    is_short.store(true, Ordering::SeqCst);
+    assert!(!lead.start("Works").await.is_error);
+    assert!(!lead.message(&thread, "Again.").await.is_error);
+    until("it goes on by itself", || {
+        let said = lead.notices(&thread.id);
+        said.iter().any(|(said, _)| said == "By itself.")
+    })
+    .await;
+    let stop = Request::Interrupt {
+        thread_id: thread.id.clone(),
+    };
+    core.handle(stop).await.unwrap();
+    // (It hasn't ended yet.)
+    assert_eq!(
+        lead.last_turn(&thread.id).unwrap().status,
+        TurnStatus::Running
+    );
+    until("it is stopped", || is_free(core, &thread.id)).await;
+    assert_eq!(crate::lock(&lead.machine.log).stops, 1);
+    lead.holds(false);
+    lead.person(&thread.id, "Now.").await;
+    until("it is done", || is_free(core, &thread.id)).await;
+    let ends: Vec<_> = lead.turns(&thread.id).iter().map(|t| t.status).collect();
+    let (done, stopped) = (TurnStatus::Completed, TurnStatus::Interrupted);
+    assert_eq!(ends, [done, stopped, done]);
+    let heard = crate::lock(&lead.machine.log).heard.clone();
+    assert!(!heard.iter().any(|m| m.contains("Again.")), "{heard:?}");
 }
 
 /// A turn that an agent begins by itself is at work like the others.

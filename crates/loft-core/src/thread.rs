@@ -440,6 +440,7 @@ pub(crate) enum ThreadCmd {
 
 /// In the chat, and in the project's list of threads.
 pub(crate) const WAITS_FOR_MEMORY: &str = "Waiting for memory to free up";
+const STOPPED_IN_LINE: &str = "Stopped before memory was freed up";
 /// Where a message that isn't the person's may go.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Room {
@@ -2126,6 +2127,15 @@ impl ThreadActor {
 
     fn interrupt(&mut self) -> CoreResult<Response> {
         self.take_back_yes()?;
+        // The agent works by itself while its next message waits in line: the
+        // message goes, and what ends the turn is the agent's end.
+        if self.turn_started
+            && self.session.is_some()
+            && let Some(said) = self.held.take()
+        {
+            self.pending_start = None;
+            self.waited(said, STOPPED_IN_LINE);
+        }
         if self.pending_start.is_some() {
             // The prompt never reached the agent; just end the turn.
             self.pending_start = None;
@@ -2856,8 +2866,8 @@ impl ThreadActor {
             .filter(|t| {
                 t.ordinal > since_ordinal
                     && t.status.is_terminal()
-                    // What waits for the person isn't told by the way.
-                    && !projects::was_held(t)
+                    // What waits in line isn't told by the way.
+                    && !projects::is_back_in_line(t)
                     && !clear_turn_ids.contains(&t.id)
             })
             .collect();
@@ -2937,7 +2947,7 @@ impl ThreadActor {
                 .filter(|t| {
                     t.ordinal > clear_boundary
                         && t.status.is_terminal()
-                        && !projects::was_held(t)
+                        && !projects::is_back_in_line(t)
                         && !clear_turn_ids.contains(&t.id)
                 })
                 .collect();
@@ -3319,6 +3329,26 @@ impl ThreadActor {
                 tracing::error!(thread = %self.thread.id, err = %err.message, "begin a turn that waited");
             }
         }
+    }
+
+    /// What the agent did by itself while its next message waits in line has
+    /// ended, or its process has. What was asked in it isn't answered any
+    /// more: another turn's or process' question may have the same name.
+    fn own_turn_is_over(&mut self) {
+        self.turn_started = false;
+        let events = self.expire_requests().and_then(|mut events| {
+            if self.handovers == 0 && self.thread.status == ThreadStatus::WaitingApproval {
+                self.thread.status = ThreadStatus::Running;
+                self.thread.updated_at_ms = now_ms();
+                let thread = self.thread.clone();
+                events.push(Event::ThreadUpdated { thread });
+            }
+            self.core.commit(events).map(|_| ())
+        });
+        if let Err(err) = events {
+            tracing::error!(thread = %self.thread.id, err = %err.message, "expire what was asked");
+        }
+        self.goes_now();
     }
 
     /// Says once that the turn waits for memory, if it does. (Else it goes in
@@ -5309,10 +5339,7 @@ impl ThreadActor {
                 self.resolve_request(&native_id, None)?;
             }
             // One the agent began by itself while the next one waits in line.
-            HarnessEvent::TurnCompleted { .. } if self.held.is_some() => {
-                self.turn_started = false;
-                self.goes_now();
-            }
+            HarnessEvent::TurnCompleted { .. } if self.held.is_some() => self.own_turn_is_over(),
             HarnessEvent::TurnCompleted { usage, .. } if self.is_stopped => {
                 self.finish_turn(TurnStatus::Interrupted, usage, None)?;
             }
@@ -5460,8 +5487,7 @@ impl ThreadActor {
         }
         if self.held.is_some() {
             // Its turn hasn't begun: it gets a new process.
-            self.turn_started = false;
-            self.goes_now();
+            self.own_turn_is_over();
         } else if self.turn.is_some() {
             let mut msg = match code {
                 Some(c) => format!("The agent process exited unexpectedly (code {c})."),
@@ -5591,7 +5617,7 @@ impl ThreadActor {
         // The next in line may go. (The thread's own next turn is behind it.)
         self.place = None;
         if let Some(said) = self.held.take() {
-            self.waited(said, "Stopped before memory was freed up");
+            self.waited(said, STOPPED_IN_LINE);
         }
         // Nothing is set up for a turn that is over.
         self.stop_setup();
@@ -5844,7 +5870,7 @@ impl ThreadActor {
         crate::cleanup::turn_ended(&self.core, &self.thread);
         let finished_id = finished.as_ref().map(|t| t.id.clone());
         // Its message is back in line: the others needn't wait for it.
-        let is_held = finished.as_ref().is_some_and(projects::was_held);
+        let is_held = finished.as_ref().is_some_and(projects::is_back_in_line);
         if let Some(turn) = finished.filter(|t| t.checkpoint_before.is_some()) {
             self.capture_checkpoint(&turn, false);
         }

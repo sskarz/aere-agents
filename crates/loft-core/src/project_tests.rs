@@ -143,6 +143,8 @@ struct Log {
     ran_on: Vec<(&'static str, Option<String>)>,
     /// How many of them ended.
     ended: usize,
+    /// How often one that does nothing it was told was told to stop.
+    stops: usize,
 }
 
 type Doing<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -334,6 +336,7 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
         let SessionCommand::StartTurn(input) = command else {
             match command {
                 SessionCommand::Shutdown => break,
+                SessionCommand::Interrupt => crate::lock(&working.log).stops += 1,
                 SessionCommand::SetModel(model) => {
                     crate::lock(&working.log).ran_on.push((id, model));
                 }

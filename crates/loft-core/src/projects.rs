@@ -17,6 +17,7 @@
 //! holds either.
 
 use crate::agent_limits;
+use crate::named_projects::ARCHIVED;
 use crate::project_tools::address;
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
@@ -282,7 +283,7 @@ impl Rest {
             TurnStatus::Failed => Some(Self::Failed),
             // One that the end of the daemon cut off goes on.
             TurnStatus::Interrupted => match turn.error.as_deref() {
-                Some(RESTARTED | HELD) => None,
+                Some(RESTARTED | HELD | ARCHIVED) => None,
                 _ => Some(Self::Stopped),
             },
             _ => None,
@@ -290,9 +291,19 @@ impl Rest {
     }
 }
 
-/// Whether `turn` was never begun, and its message is back in line.
-pub(crate) fn was_held(turn: &Turn) -> bool {
+/// Whether `turn` was never begun, and its message is back in line for the
+/// person.
+fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
+}
+
+/// The same when the project was put away: it goes on when that is back.
+pub(crate) fn was_put_away(turn: &Turn) -> bool {
+    turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(ARCHIVED)
+}
+
+pub(crate) fn is_back_in_line(turn: &Turn) -> bool {
+    was_held(turn) || was_put_away(turn)
 }
 
 /// The chat of the coordinator of `project` that is there. (One that was
