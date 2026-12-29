@@ -11,8 +11,8 @@
 
 use anyhow::{Context as _, Result};
 use loft_protocol::{
-    Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemId, Project, ProjectId,
-    RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn,
+    Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId, Project,
+    ProjectId, RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn, TurnStatus,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -173,7 +173,25 @@ const MIGRATIONS: &[&str] = &[
             OR json_extract(data, '$.starts_again')
             OR json_extract(data, '$.handover') IS NOT NULL;
     "#,
-    // 9: several projects may work in the same folder, and one's folder can
+    // 9: when each thread was last used, and whether its agent finished
+    // something that nobody has looked at. Not kept in the threads alone:
+    // whoever changes one writes it whole, with what it knew of these.
+    r#"
+    CREATE TABLE IF NOT EXISTS marks (
+        thread_id  TEXT PRIMARY KEY,
+        used_at_ms INTEGER NOT NULL DEFAULT 0,
+        is_unread  INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO marks(thread_id, used_at_ms)
+        SELECT thread_id, MAX(COALESCE(json_extract(data, '$.ended_at_ms'),
+                                       json_extract(data, '$.started_at_ms'), 0))
+        FROM turns WHERE json_valid(data) GROUP BY thread_id;
+    UPDATE threads
+        SET data = json_set(data, '$.used_at_ms',
+            (SELECT used_at_ms FROM marks WHERE thread_id = threads.id))
+        WHERE json_valid(data) AND id IN (SELECT thread_id FROM marks);
+    "#,
+    // 10: several projects may work in the same folder, and one's folder can
     // change. (SQLite can't take a UNIQUE away: the table is made anew.)
     r#"
     CREATE TABLE projects_new (
@@ -470,7 +488,7 @@ impl Store {
             )?;
         }
         let mut out = Vec::with_capacity(events.len());
-        let mut deleted = false;
+        let (mut deleted, mut finished) = (false, Vec::new());
         for event in events {
             let has_thread = match (&event, event.thread_id()) {
                 (Event::ThreadCreated { .. } | Event::ThreadDeleted { .. }, _) | (_, None) => true,
@@ -486,10 +504,11 @@ impl Store {
                     | Event::ProjectRemoved { .. }
                     | Event::AutomationDeleted { .. }
             );
+            finished.extend(note_use(&tx, &event)?);
             apply(&tx, &event)?;
             out.push(numbered(&tx, event)?);
         }
-        say_who_waits(&tx, &mut out)?;
+        say_how_they_stand(&tx, &mut out, &finished)?;
         tx.commit()?;
         #[cfg(feature = "test-support")]
         self.life.wrote();
@@ -497,6 +516,31 @@ impl Store {
             self.drop_copy();
             self.empty_log();
         }
+        Ok(out)
+    }
+
+    /// The person looked at these threads. Answers what is to be told of it.
+    pub fn mark_seen(&mut self, threads: &[ThreadId]) -> Result<Vec<EventEnvelope>> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        let tx = self.conn.transaction()?;
+        let mut out = Vec::new();
+        for id in threads {
+            let sql = "UPDATE marks SET is_unread = 0 WHERE thread_id = ?1 AND is_unread";
+            if tx.prepare_cached(sql)?.execute([id.as_str()])? == 0 {
+                continue;
+            }
+            let Some(mut thread) = stored_thread(&tx, id)? else {
+                continue;
+            };
+            thread.is_unread = false;
+            let event = Event::ThreadUpdated { thread };
+            apply(&tx, &event)?;
+            out.push(numbered(&tx, event)?);
+        }
+        tx.commit()?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
         Ok(out)
     }
 
@@ -1036,17 +1080,69 @@ fn numbered(conn: &Connection, event: Event) -> Result<EventEnvelope> {
     })
 }
 
-/// Put right what the threads of these events say about waiting for the
-/// person ([`Thread::waits_for_person`]), with an event more for one that has
-/// none of its own here.
-fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<()> {
+/// Write down when the event's thread was used, before the event is applied.
+/// Answers the thread if this ends a turn of its that nobody stopped.
+fn note_use(conn: &Connection, event: &Event) -> Result<Option<ThreadId>> {
+    let (thread, at) = match event {
+        Event::TurnStarted { turn } | Event::TurnUpdated { turn } => (
+            &turn.thread_id,
+            turn.ended_at_ms.unwrap_or(turn.started_at_ms),
+        ),
+        Event::ItemUpserted { item } => match &item.body {
+            ItemBody::UserMessage { from: None, .. } => (&item.thread_id, item.updated_at_ms),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    conn.prepare_cached(
+        "INSERT INTO marks(thread_id, used_at_ms) VALUES (?1, ?2)
+         ON CONFLICT(thread_id) DO UPDATE SET used_at_ms = MAX(used_at_ms, excluded.used_at_ms)",
+    )?
+    .execute(params![thread.as_str(), at])?;
+    match event {
+        Event::TurnStarted { .. } => {
+            conn.prepare_cached("UPDATE marks SET is_unread = 0 WHERE thread_id = ?1")?
+                .execute([thread.as_str()])?;
+            Ok(None)
+        }
+        Event::TurnUpdated { turn }
+            if matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed) =>
+        {
+            // One that ended long ago may still be written again.
+            let sql = "SELECT 1 FROM turns
+                       WHERE id = ?1 AND json_extract(data, '$.status') = 'running'";
+            let was_running = conn.prepare_cached(sql)?.exists([turn.id.as_str()])?;
+            Ok(was_running.then(|| thread.clone()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Put right what the threads of these events say that isn't theirs to know:
+/// whether they wait for the person ([`Thread::waits_for_person`]), when they
+/// were used and whether anybody has looked since a turn `finished`. With an
+/// event more for one that has none of its own here.
+fn say_how_they_stand(
+    conn: &Connection,
+    events: &mut Vec<EventEnvelope>,
+    finished: &[ThreadId],
+) -> Result<()> {
     let mut threads: Vec<ThreadId> = Vec::new();
     for envelope in events.iter() {
-        if let Event::ThreadCreated { .. }
-        | Event::ThreadUpdated { .. }
-        | Event::RequestOpened { .. }
-        | Event::RequestUpdated { .. }
-        | Event::QueueUpdated { .. } = &envelope.event
+        let counts = match &envelope.event {
+            Event::ThreadCreated { .. }
+            | Event::ThreadUpdated { .. }
+            | Event::TurnStarted { .. }
+            | Event::TurnUpdated { .. }
+            | Event::RequestOpened { .. }
+            | Event::RequestUpdated { .. }
+            | Event::QueueUpdated { .. } => true,
+            Event::ItemUpserted { item } => {
+                matches!(item.body, ItemBody::UserMessage { from: None, .. })
+            }
+            _ => false,
+        };
+        if counts
             && let Some(thread) = envelope.event.thread_id()
             && !threads.contains(thread)
         {
@@ -1066,25 +1162,31 @@ fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<(
             .collect();
         let stored = match own.last() {
             Some(thread) => Some((**thread).clone()),
-            None => conn
-                .prepare_cached("SELECT data FROM threads WHERE id = ?1")?
-                .query_row([id.as_str()], |r| Ok(read(r.get_ref(0)?)))
-                .optional()?
-                .flatten(),
+            None => stored_thread(conn, &id)?,
         };
         // (Or deleted in the same stroke.)
         let Some(mut thread) = stored.filter(|_| thread_exists(conn, &id).unwrap_or(false)) else {
             continue;
         };
         let waits = waits_for_person(conn, &thread)?;
-        for thread in &mut own {
+        let (used, unread) = marks(conn, &thread, finished.contains(&id))?;
+        let is_right = |thread: &Thread| {
+            (thread.waits_for_person, thread.used_at_ms, thread.is_unread) == (waits, used, unread)
+        };
+        let put_right = |thread: &mut Thread| {
             thread.waits_for_person = waits;
+            thread.used_at_ms = used;
+            thread.is_unread = unread;
+        };
+        let was_right = is_right(&thread);
+        for thread in &mut own {
+            put_right(thread);
         }
-        if thread.waits_for_person == waits {
+        if was_right {
             continue;
         }
         let is_said = !own.is_empty();
-        thread.waits_for_person = waits;
+        put_right(&mut thread);
         let event = Event::ThreadUpdated { thread };
         apply(conn, &event)?;
         if !is_said {
@@ -1092,6 +1194,44 @@ fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<(
         }
     }
     Ok(())
+}
+
+fn stored_thread(conn: &Connection, id: &ThreadId) -> Result<Option<Thread>> {
+    Ok(conn
+        .prepare_cached("SELECT data FROM threads WHERE id = ?1")?
+        .query_row([id.as_str()], |r| Ok(read(r.get_ref(0)?)))
+        .optional()?
+        .flatten())
+}
+
+/// When the thread was last used, and whether its agent finished something
+/// that nobody has looked at: `has_finished` says that a turn ended now.
+fn marks(conn: &Connection, thread: &Thread, has_finished: bool) -> Result<(Option<i64>, bool)> {
+    let kept = conn
+        .prepare_cached("SELECT used_at_ms, is_unread FROM marks WHERE thread_id = ?1")?
+        .query_row([thread.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((used, was_unread)): Option<(i64, bool)> = kept else {
+        return Ok((None, false));
+    };
+    // A project's own chat says by its threads how it goes. What is done or
+    // put away tells nobody anything any more.
+    let can_be = !thread.is_coordinator()
+        && !thread.is_resolved()
+        && thread.status != ThreadStatus::Archived;
+    // One that a limit stopped, or that waits for what it started in the
+    // background, isn't at its end.
+    let is_at_end = match thread.status {
+        ThreadStatus::Idle => thread.limit.is_none() && !thread.is_waiting(),
+        ThreadStatus::Error => true,
+        _ => false,
+    };
+    let is_unread = can_be && (was_unread || has_finished && is_at_end);
+    if is_unread != was_unread {
+        conn.prepare_cached("UPDATE marks SET is_unread = ?2 WHERE thread_id = ?1")?
+            .execute(params![thread.id.as_str(), is_unread])?;
+    }
+    Ok((Some(used), is_unread))
 }
 
 fn waits_for_person(conn: &Connection, thread: &Thread) -> Result<bool> {
@@ -1194,6 +1334,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM view_state WHERE thread_id = ?1",
                 "DELETE FROM queues WHERE thread_id = ?1",
                 "DELETE FROM setups WHERE thread_id = ?1",
+                "DELETE FROM marks WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
                 conn.execute(sql, params![id])?;
@@ -1468,6 +1609,8 @@ mod tests {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -1762,6 +1905,217 @@ mod tests {
                 store.thread(&t.id).unwrap().unwrap().waits_for_person,
                 waits
             );
+        }
+    }
+
+    fn turn(thread: &Thread, ordinal: u32) -> Turn {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("turn-{ordinal}"), "thread_id": thread.id, "ordinal": ordinal,
+            "status": "running", "started_at_ms": i64::from(ordinal) * 100,
+            "ended_at_ms": null, "usage": null, "error": null,
+        }))
+        .unwrap()
+    }
+
+    fn ended(mut turn: Turn, status: TurnStatus) -> Event {
+        turn.status = status;
+        turn.ended_at_ms = Some(turn.started_at_ms + 50);
+        Event::TurnUpdated { turn }
+    }
+
+    /// What was finished with nobody looking stays marked until somebody
+    /// does, whatever else is written of the thread, and over a restart.
+    #[test]
+    fn a_thread_says_when_it_was_used_and_what_nobody_saw() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        let p = project();
+        // (With what the core believes of it, which is never right.)
+        let mut t = thread(&p);
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated { thread: t.clone() },
+            ])
+            .unwrap();
+        let says = |store: &Store| {
+            let thread = store.thread(&t.id).unwrap().unwrap();
+            (thread.used_at_ms, thread.is_unread)
+        };
+        assert_eq!(says(&store), (None, false));
+        let first = turn(&t, 1);
+        let started = Event::TurnStarted {
+            turn: first.clone(),
+        };
+        // Told with an event more, as it has none of its own.
+        let made = store.commit(vec![started]).unwrap();
+        assert!(
+            matches!(&made[1].event, Event::ThreadUpdated { thread } if thread.used_at_ms == Some(100))
+        );
+        store
+            .commit(vec![ended(first.clone(), TurnStatus::Completed)])
+            .unwrap();
+        assert_eq!(says(&store), (Some(150), true));
+        // Renamed, by somebody who knows nothing of it.
+        t.title = "Another".into();
+        let made = store
+            .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+            .unwrap();
+        assert!(
+            matches!(&made[..], [EventEnvelope { event: Event::ThreadUpdated { thread }, .. }] if thread.is_unread)
+        );
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(says(&store), (Some(150), true));
+        let made = store.mark_seen(std::slice::from_ref(&t.id)).unwrap();
+        assert!(
+            matches!(&made[..], [EventEnvelope { event: Event::ThreadUpdated { thread }, .. }] if !thread.is_unread && thread.title == "Another")
+        );
+        // Looking at it is no use of it, and is told only once.
+        assert_eq!(says(&store), (Some(150), false));
+        assert!(
+            store
+                .mark_seen(&[t.id.clone(), ThreadId::new()])
+                .unwrap()
+                .is_empty()
+        );
+        // What is added later to a turn that has ended is no news.
+        store
+            .commit(vec![ended(first, TurnStatus::Completed)])
+            .unwrap();
+        assert_eq!(says(&store), (Some(150), false));
+
+        // The next one: begun, it takes the mark away.
+        let second = turn(&t, 2);
+        store
+            .commit(vec![ended(turn(&t, 3), TurnStatus::Failed)])
+            .unwrap();
+        assert_eq!(says(&store), (Some(350), false), "never seen running");
+        store
+            .commit(vec![Event::TurnStarted {
+                turn: second.clone(),
+            }])
+            .unwrap();
+        // The person writes while it runs.
+        let mut said = item(&t, 1, "");
+        said.updated_at_ms = 400;
+        for (body, used) in [
+            (
+                r#"{"kind":"user_message","text":"x","from":{"who":"coordinator"}}"#,
+                350,
+            ),
+            (r#"{"kind":"user_message","text":"x"}"#, 400),
+        ] {
+            said.body = serde_json::from_str(body).unwrap();
+            store
+                .commit(vec![Event::ItemUpserted { item: said.clone() }])
+                .unwrap();
+            assert_eq!(says(&store).0, Some(used));
+        }
+        store
+            .commit(vec![ended(second, TurnStatus::Failed)])
+            .unwrap();
+        assert!(says(&store).1);
+        // Put away, it tells nobody anything any more; brought back neither.
+        for status in [ThreadStatus::Archived, ThreadStatus::Idle] {
+            t.status = status;
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+            assert!(!says(&store).1);
+        }
+        store
+            .commit(vec![Event::ThreadDeleted {
+                thread_id: t.id.clone(),
+            }])
+            .unwrap();
+        let left: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM marks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Which ends are news: not one the person made, one that goes on by
+    /// itself, or one in a project's own chat.
+    #[test]
+    fn only_an_end_is_news() {
+        use loft_protocol::{LimitStop, StartedBy, ThreadRole};
+        type Set = fn(&mut Thread);
+        let resolved: Set = |t| {
+            t.role = Some(ThreadRole::Thread {
+                number: 1,
+                started_by: StartedBy::Person,
+                resolved: true,
+            })
+        };
+        let cases: [(&str, TurnStatus, Set, bool); 9] = [
+            ("done", TurnStatus::Completed, |_| (), true),
+            (
+                "failed",
+                TurnStatus::Failed,
+                |t| t.status = ThreadStatus::Error,
+                true,
+            ),
+            ("stopped", TurnStatus::Interrupted, |_| (), false),
+            (
+                "next one runs",
+                TurnStatus::Completed,
+                |t| t.status = ThreadStatus::Running,
+                false,
+            ),
+            (
+                "asks",
+                TurnStatus::Completed,
+                |t| t.status = ThreadStatus::WaitingApproval,
+                false,
+            ),
+            (
+                "limit",
+                TurnStatus::Failed,
+                |t| t.limit = Some(LimitStop::default()),
+                false,
+            ),
+            (
+                "background",
+                TurnStatus::Completed,
+                |t| t.waiting_on = vec!["tests".into()],
+                false,
+            ),
+            (
+                "coordinator",
+                TurnStatus::Completed,
+                |t| t.role = Some(ThreadRole::Coordinator),
+                false,
+            ),
+            ("resolved", TurnStatus::Completed, resolved, false),
+        ];
+        for (what, status, set, is_news) in cases {
+            let mut store = Store::open_in_memory().unwrap();
+            let p = project();
+            let mut t = thread(&p);
+            let first = turn(&t, 1);
+            store
+                .commit(vec![
+                    Event::ProjectAdded { project: p },
+                    Event::ThreadCreated { thread: t.clone() },
+                    Event::TurnStarted {
+                        turn: first.clone(),
+                    },
+                ])
+                .unwrap();
+            set(&mut t);
+            // As the core writes it: the turn, and the thread with it.
+            store
+                .commit(vec![
+                    ended(first, status),
+                    Event::ThreadUpdated { thread: t.clone() },
+                ])
+                .unwrap();
+            let stored = store.thread(&t.id).unwrap().unwrap();
+            assert_eq!(stored.is_unread, is_news, "{what}");
         }
     }
 
