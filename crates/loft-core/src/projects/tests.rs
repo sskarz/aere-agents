@@ -158,3 +158,30 @@ fn a_message_that_was_cut_off_waits_longer_each_time() {
     }
     assert_eq!(waits, [0, 0, 0, 60, 300, 1800]);
 }
+
+/// Words of the person's from before they stopped a thread wait for them,
+/// and all that is in line with them.
+#[test]
+fn what_is_the_persons_in_a_line() {
+    use MessageFrom::{Allowed, Answer, Coordinator};
+    let said = |from, queued_at_ms| QueuedMessage {
+        id: 1,
+        text: "Oak".into(),
+        attachments: vec![],
+        queued_at_ms,
+        from,
+        most: None,
+        is_held: false,
+    };
+    for (from, before, since, running) in [
+        (None, true, true, true),
+        (Some(Answer), true, false, false),
+        (Some(Allowed), true, false, false),
+        (Some(Coordinator), false, false, false),
+    ] {
+        let line = |at| [said(Some(Coordinator), 1), said(from.clone(), at)];
+        assert_eq!(has_persons(Some(5), &line(5)), before, "{from:?}");
+        assert_eq!(has_persons(Some(5), &line(6)), since, "{from:?}");
+        assert_eq!(has_persons(None, &line(5)), running, "{from:?}");
+    }
+}
