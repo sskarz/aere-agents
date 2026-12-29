@@ -188,6 +188,36 @@ async fn a_question_of_a_thread_that_rests_is_there_from_the_start() {
     assert_eq!(ask.expect("a question").holds_turn, None);
 }
 
+/// The project's own chat shows its threads' questions too: then a message there is one.
+#[tokio::test]
+async fn a_message_to_the_coordinator_answers_only_its_own_question() {
+    let mut room = with_coordinator();
+    let mut others = question();
+    others.detail["questions"][0]["allow_other"] = json!(true);
+    let mut own = others.clone();
+    (own.id.0, own.thread_id.0) = ("own".into(), COORDINATOR.into());
+    room.engine.state().requests = vec![own, others.clone()];
+    let conn = room.phone().await;
+    let says = async |room: &mut Room, id: &str| {
+        room.engine.told();
+        let send = json!({ "id": id, "project": PROJECT, "text": "Neither" });
+        let send = asked(json!({ "send": send }));
+        assert_eq!(room.press(conn, &send).await, None);
+        let told = room.engine.told().into_iter().find_map(|told| match told {
+            Request::Enqueue { answers, .. } => Some(answers),
+            _ => None,
+        });
+        told.expect("a message")
+    };
+    assert_eq!(says(&mut room, "s1").await, None);
+    others.status = loft_protocol::RequestStatus::Resolved;
+    room.engine
+        .happen(EngineEvent::RequestUpdated { request: others });
+    room.settle().await;
+    let answered = says(&mut room, "s2").await;
+    assert_eq!(answered.expect("its question").as_str(), "own");
+}
+
 /// It comes while everything is being looked up.
 #[tokio::test]
 async fn a_question_that_comes_and_goes_meanwhile_is_gone() {

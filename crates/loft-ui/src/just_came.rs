@@ -18,6 +18,8 @@ use web_time::Instant;
 const ALL: Duration = Duration::from_millis(700);
 /// So long it doesn't take the second press of a double-click.
 const DOUBLE: Duration = Duration::from_secs(3);
+/// So long it takes to read a question.
+const READ: Duration = Duration::from_secs(2);
 /// So long after a key somebody may still be typing.
 const TYPING: Duration = Duration::from_secs(1);
 /// So long after a turn of the wheel what moves may be moved by it.
@@ -115,6 +117,12 @@ impl JustCame {
             }
         }
         ignores
+    }
+
+    /// Whether somebody can have read this one: what they wrote before was about something else.
+    pub(crate) fn was_there_to_read(&self, id: &RequestId, now: Instant) -> bool {
+        let mut cards = self.now.iter().filter(|card| card.id == *id);
+        cards.any(|card| now.duration_since(card.since) >= READ)
     }
 
     /// Whether a key, or the `clicks`th press in a row, comes too soon for this one. A request may be on the screen twice, in its chat and

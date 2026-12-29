@@ -1514,7 +1514,7 @@ impl Core {
             ));
         }
         let news = self.subscribe();
-        self.person_wrote(&chat.id).await;
+        self.person_typed(&chat.id, "", None).await;
         let message = Outgoing::typed(text.clone(), Vec::new());
         let mut gone_out = self.send_in(&chat.id, message.clone(), Way::Send).await;
         if matches!(&gone_out, Err(err) if err.code == ErrorCode::Conflict) {

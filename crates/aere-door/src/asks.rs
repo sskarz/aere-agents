@@ -7,7 +7,7 @@ use aere_wire::{
     Ask, AskOption, Choice, FileChange, ONLY_ON_THE_HOST, Question, SKIP, Tool, phone_may_answer,
 };
 use loft_protocol::{
-    DecisionKind, HarnessId, ItemId, QuestionAnswer, Request, RequestKind, RequestReply,
+    DecisionKind, HarnessId, ItemId, QuestionAnswer, Request, RequestId, RequestKind, RequestReply,
     RequestStatus, RuntimeRequest, SecretString, ThreadId,
 };
 use serde_json::Value;
@@ -138,6 +138,14 @@ impl Asks {
     }
 }
 
+/// Where a message goes that answers something.
+pub(crate) enum Answered {
+    /// One question: the engine takes the message for the answer, if that still waits.
+    Request(RequestId),
+    /// The question that is shown of several. The agent gets nothing before the last, and what was said is gone with the form.
+    Form((ThreadId, String)),
+}
+
 pub(crate) enum Answer<'a> {
     Option(&'a str),
     Words(&'a [String]),
@@ -166,15 +174,23 @@ impl Waiting {
         }
     }
 
-    /// Its id, when a message to `harness` is the answer to the question shown now. Only with several of them: with one, the engine
-    /// itself takes the message for the answer.
-    pub fn form_for_a_message(&self, harness: &HarnessId) -> Option<String> {
-        let takes_it = self.questions.len() > 1 && self.request.takes_a_message(harness);
-        takes_it.then(|| self.id())
+    /// What a message to `harness` is the answer to, when this is all that is asked there.
+    pub fn for_a_message(&self, harness: &HarnessId, now: Now) -> Option<Answered> {
+        if self.just_came(now) || !self.request.takes_a_message(harness) {
+            return None;
+        }
+        Some(match self.questions.len() {
+            1 => Answered::Request(self.request.id.clone()),
+            _ => Answered::Form((self.request.thread_id.clone(), self.id())),
+        })
+    }
+
+    pub fn is_question(&self) -> bool {
+        self.request.kind == RequestKind::Question
     }
 
     /// Nobody can have read it on a device yet: a message sent just before it came was about something else.
-    pub fn just_came(&self, now: Now) -> bool {
+    fn just_came(&self, now: Now) -> bool {
         const READ_MS: i64 = 2_000;
         let now_ms = now.unix.saturating_mul(1_000);
         now_ms.saturating_sub(self.request.opened_at_ms) < READ_MS

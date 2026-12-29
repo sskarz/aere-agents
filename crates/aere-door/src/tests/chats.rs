@@ -484,7 +484,7 @@ async fn a_message_answers_the_question_that_is_shown() {
     assert_eq!(room.press(conn, &send("s0", "Early")).await, None);
     let told = room.engine.told();
     assert!(
-        matches!(&told[..], [Request::Enqueue { typed: false, .. }]),
+        matches!(&told[..], [Request::Enqueue { answers: None, .. }]),
         "{told:?}"
     );
     room.engine.state().requests = vec![asks.clone()];

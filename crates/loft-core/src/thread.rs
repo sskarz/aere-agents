@@ -55,9 +55,9 @@ pub(crate) struct Outgoing {
     /// The agent that wrote it: it starts nothing in a thread that may do
     /// more.
     pub most: Option<Writer>,
-    /// The person typed it in the message box, for when the agent is done or
-    /// as the answer to what it asks ([`ThreadActor::question_for`]).
-    pub may_answer: bool,
+    /// The question it is the answer to, if that still waits
+    /// ([`ThreadActor::question_for`]).
+    pub answers: Option<RequestId>,
 }
 
 impl Outgoing {
@@ -87,7 +87,7 @@ impl From<QueuedMessage> for Outgoing {
             attachments: message.attachments,
             from: message.from,
             most: message.most,
-            may_answer: false,
+            answers: None,
         }
     }
 }
@@ -1470,29 +1470,21 @@ impl ThreadActor {
     }
 
     /// The question the agent waits with, when `message` is the answer to it:
-    /// what the person writes then isn't one more thing for later. Only with
-    /// nothing else open, and one question: a form with several has places
-    /// for them. (What a project's chats ask is the project's:
-    /// `Core::person_typed`.)
+    /// what the person writes then isn't one more thing for later. (What a
+    /// project's chats ask is the project's: `Core::person_typed`.)
     fn question_for(&self, message: &Outgoing) -> CoreResult<Option<RuntimeRequest>> {
-        let is_none = !message.may_answer
-            || self.thread.role.is_some()
-            || self.requests.is_empty()
-            || !loft_protocol::can_be_answer(&message.text);
-        if is_none {
+        let Some(answers) = &message.answers else {
+            return Ok(None);
+        };
+        if self.thread.role.is_some() || !self.requests.contains_key(answers) {
             return Ok(None);
         }
         let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
         let mut open = requests
             .into_iter()
             .filter(|r| r.status == RequestStatus::Open);
-        let (Some(asked), None) = (open.next(), open.next()) else {
-            return Ok(None);
-        };
-        let is_it = asked.questions().len() == 1
-            && self.requests.contains_key(&asked.id)
-            && asked.takes_a_message(&self.thread.harness);
-        Ok(is_it.then_some(asked))
+        let only = open.next().filter(|_| open.next().is_none());
+        Ok(only.filter(|only| only.id == *answers))
     }
 
     fn answer_with(&mut self, asked: RuntimeRequest, message: Outgoing) -> CoreResult<Response> {
@@ -2069,7 +2061,7 @@ impl ThreadActor {
             attachments: Vec::new(),
             from: Some(MessageFrom::Answer),
             most: None,
-            may_answer: false,
+            answers: None,
         };
         // What other agents wrote waits behind it.
         if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {

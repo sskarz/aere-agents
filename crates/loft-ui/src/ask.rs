@@ -248,7 +248,11 @@ impl AskForm {
     /// engine takes the message for the answer.)
     pub(crate) fn takes_a_message(&self, cx: &App) -> bool {
         let is_begun = (0..self.questions.len()).any(|ix| self.answered(ix, cx));
-        !self.sent && self.on_card_of.is_none() && (is_begun || self.questions.len() > 1)
+        is_begun || self.questions.len() > 1
+    }
+
+    pub(crate) fn is_sent(&self) -> bool {
+        self.sent
     }
 
     /// They answered the question that is shown in the message box.
@@ -410,8 +414,28 @@ impl AskForm {
                 })
             });
         } else {
+            let form = cx.weak_entity();
+            let (chat, said) = (thread_id.clone(), self.said.clone());
             self.store.update(cx, |s, cx| {
-                s.respond_with(thread_id, request_id, decision, reply, cx)
+                s.respond_with(
+                    thread_id,
+                    request_id,
+                    decision,
+                    reply,
+                    cx,
+                    move |store, cx| {
+                        // It wasn't taken: it can be answered again.
+                        let is_there = form.update(cx, |form, cx| {
+                            form.sent = false;
+                            cx.notify();
+                        });
+                        // Unless the question is gone.
+                        if is_there.is_err() && !said.is_empty() {
+                            let words = crate::store::Outgoing::new(said.join("\n\n"), Vec::new());
+                            store.give_back(chat, words, cx);
+                        }
+                    },
+                )
             });
         }
         cx.notify();

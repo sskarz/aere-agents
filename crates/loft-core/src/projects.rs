@@ -1501,6 +1501,7 @@ impl State {
 }
 
 /// How a chat of a project hears what the person typed.
+#[derive(PartialEq, Eq)]
 pub(crate) enum Heard {
     /// It is a message: send it.
     Message,
@@ -1632,21 +1633,27 @@ impl Core {
 
     // MARK: The person
 
-    /// The person typed `text` in the box of thread `id`.
-    pub(crate) async fn person_typed(self: &Arc<Self>, id: &ThreadId, text: &str) -> Heard {
+    /// The person wrote `text` to thread `id`, before them the question
+    /// `answers`: it is the answer if that waits alone in the chat's box.
+    pub(crate) async fn person_typed(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        text: &str,
+        answers: Option<&RequestId>,
+    ) -> Heard {
+        let asked = answers.and_then(|asked| wire(asked.as_str()));
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(id)?;
             let (project, chat) = (known.project.clone(), known.chat());
             let home = state.homes.get_mut(&project)?;
-            let typed = if !loft_protocol::can_be_answer(text) {
-                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
-                Typed::Message
+            if asked.is_some() && home.inbox.asks_in_the_box(chat) == asked {
+                let typed = home.inbox.typed(now, chat, None, text);
+                if typed != Typed::Message {
+                    return Some((project, Heard::Answer));
+                }
             } else {
-                home.inbox.typed(now, chat, None, text)
-            };
-            if typed != Typed::Message {
-                return Some((project, Heard::Answer));
+                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
             }
             if let Some(project) = wire(project.as_str()) {
                 state.talk.person_wrote(project);
@@ -1660,25 +1667,6 @@ impl Core {
         // Older cards stand above the message, and an answer is a step.
         self.do_steps(&project).await;
         heard
-    }
-
-    /// The person wrote to thread `id` without its box: whatever it asks isn't
-    /// answered by that.
-    pub(crate) async fn person_wrote(self: &Arc<Self>, id: &ThreadId) {
-        let project = self.with_projects(|state| {
-            let now = state.clock.now();
-            let known = state.chats.get(id)?;
-            let (project, chat) = (known.project.clone(), known.chat());
-            let home = state.homes.get_mut(&project)?;
-            home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
-            if let Some(project) = wire(project.as_str()) {
-                state.talk.person_wrote(project);
-            }
-            Some(project)
-        });
-        if let Some(project) = project {
-            self.do_steps(&project).await;
-        }
     }
 
     /// What the person typed didn't get to the chat after all.
