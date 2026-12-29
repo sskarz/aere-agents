@@ -846,13 +846,18 @@ impl Store {
     /// The project whose (first) folder this is: the oldest, if there are
     /// several.
     pub fn project_by_path(&self, root_path: &str) -> Result<Option<Project>> {
-        let project = self.project_by_path_even_aside(root_path)?;
-        Ok(project.filter(|project| !self.aside.projects.contains(&project.id)))
+        let mut there = self.projects_by_path(root_path)?;
+        there.retain(|project| !self.aside.projects.contains(&project.id));
+        Ok(there.into_iter().next())
     }
 
     pub fn project_by_path_even_aside(&self, root_path: &str) -> Result<Option<Project>> {
-        self.query_one(
-            "SELECT data FROM projects WHERE root_path = ?1 ORDER BY created_at_ms, rowid LIMIT 1",
+        Ok(self.projects_by_path(root_path)?.into_iter().next())
+    }
+
+    fn projects_by_path(&self, root_path: &str) -> Result<Vec<Project>> {
+        self.query_data(
+            "SELECT data FROM projects WHERE root_path = ?1 ORDER BY created_at_ms, rowid",
             [root_path],
         )
     }
@@ -2502,6 +2507,15 @@ mod tests {
         assert_eq!(s.projects().unwrap(), vec![other.clone()]);
         assert_eq!(s.project(&p.id).unwrap(), None);
         assert_eq!(s.project_by_path(&p.root_path).unwrap(), None);
+        // A newer one in that folder is found meanwhile.
+        let mut beside = p.clone();
+        beside.id = ProjectId::new();
+        beside.created_at_ms += 1;
+        let (project, project_id) = (beside.clone(), beside.id.clone());
+        s.commit(vec![Event::ProjectAdded { project }]).unwrap();
+        assert_eq!(s.project_by_path(&p.root_path).unwrap(), Some(beside));
+        s.commit(vec![Event::ProjectRemoved { project_id }])
+            .unwrap();
         assert_eq!(seen(&s), 0);
         assert!(s.commit(vec![updated(&u)]).unwrap().is_empty());
         let back = |thread: Thread| Event::ThreadBack { thread };

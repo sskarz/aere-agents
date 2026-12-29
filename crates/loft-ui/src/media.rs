@@ -7,7 +7,7 @@
 mod tests;
 mod text;
 
-pub(crate) use text::{fence_of, set_apart, to_copy};
+pub(crate) use text::{Growing, fence_of, is_too_much, set_apart, to_copy};
 
 use crate::image_preview::Pic;
 use crate::store::{AppStore, ThreadState, request_in};
@@ -24,7 +24,7 @@ use gpui_kit::{
     IntoElement as _, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Window, div, img, px,
 };
-use loft_protocol::{ItemBody, MediaFound, MediaKind, Request, Response, ThreadId};
+use loft_protocol::{ItemBody, ItemId, MediaFound, MediaKind, Request, Response, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -153,6 +153,8 @@ pub(crate) struct Shelf {
     typed: HashSet<String>,
     /// Those that came into it another way: an agent can have written them.
     offered: HashSet<String>,
+    /// The answers that are being written.
+    pub growing: HashMap<ItemId, Growing>,
 }
 
 /// The addresses in what a person writes.
@@ -356,7 +358,7 @@ fn tiles(
                 let looks = &thread.read(cx).media.looks;
                 looks.get(&one.key).cloned().unwrap_or_default()
             }
-            // Nobody to ask.
+            // Nobody to ask, as in another machine's chat, which isn't among the store's.
             None => Look {
                 found: Some(match web_address(&one.target) {
                     Some(url) => MediaFound::Link {

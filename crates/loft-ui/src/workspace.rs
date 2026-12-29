@@ -792,7 +792,7 @@ impl WorkspaceView {
                 if *error {
                     // (The chat for it couldn't be made.)
                     self.runs_when_open = None;
-                    self.opens_nothing_more(cx);
+                    self.opens_nothing_more();
                 }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
@@ -2914,7 +2914,6 @@ impl WorkspaceView {
     ) {
         // (What was typed before its project was put away stays.)
         if self.store.read(cx).is_put_away(thread_id)
-            || self.waits_for_its_folder(thread_id, way, cx)
             || self.submit_while_dictating(thread_id, window, cx, way)
         {
             return;
@@ -3430,6 +3429,7 @@ impl WorkspaceView {
         };
         crate::media::offered(&self.store, thread_id, text, cx);
         let composer = self.composer_for(&thread, window, cx);
+        let has_keys = self.may_have_keys(thread_id, window, cx);
         composer.update(cx, |c, cx| {
             let current = c.value().to_string();
             let text = if current.trim().is_empty() {
@@ -3440,7 +3440,9 @@ impl WorkspaceView {
             let end = text.len();
             c.set_value(text, window, cx);
             c.set_selected_range(end..end, cx);
-            c.focus(window, cx);
+            if has_keys {
+                c.focus(window, cx);
+            }
         });
     }
 
@@ -4071,6 +4073,9 @@ impl WorkspaceView {
         from: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
+        if project.is_none() && self.begins_there(cx) {
+            return;
+        }
         let store = self.store.read(cx);
         let project = project
             .or_else(|| {
@@ -4429,7 +4434,9 @@ impl WorkspaceView {
 
     /// A new thread in a pane of its own (⌘T).
     pub(crate) fn new_pane(&mut self, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, _| s.expect_new_pane());
+        if self.store.read(cx).other_machines.open().is_none() {
+            self.store.update(cx, |s, _| s.expect_new_pane());
+        }
         self.new_thread(None, None, cx);
     }
 
@@ -5021,11 +5028,11 @@ impl WorkspaceView {
             let ask = thread.read(cx).model.as_ref().and_then(|m| {
                 (m.thread.harness.as_str() != loft_protocol::HarnessId::FAKE
                     && m.thread.command_info.is_empty())
-                .then(|| (m.thread.harness.as_str().to_owned(), m.thread.cwd.clone()))
+                .then(|| m.thread.clone())
             });
-            if let Some((harness, cwd)) = ask {
+            if let Some(thread) = ask {
                 self.store
-                    .update(cx, |s, cx| s.ensure_commands(&harness, &cwd, cx));
+                    .update(cx, |s, cx| s.ensure_commands(&thread, cx));
             }
         }
         let quote_button = {
@@ -5789,25 +5796,9 @@ impl WorkspaceView {
                                     )
                                     .children(self.dictation_preview(&thread_id, p))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    // In a narrow column the
-                                                    // model's name gives way,
-                                                    // never the send button.
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .relative()
-                                                    .child(self.sees_the_box(false))
-                                                    .child(self.add_button(&thread_id, p, cx))
-                                                    .child(choices),
-                                            )
-                                            .child(
+                                        div().relative().child(self.sees_the_box(false)).child(
+                                            choices.bar(
+                                                self.add_button(&thread_id, p, cx),
                                                 h_flex()
                                                     .flex_none()
                                                     .gap_2()
@@ -5825,8 +5816,10 @@ impl WorkspaceView {
                                                     .children(
                                                         self.dictation_controls(&thread_id, p, cx),
                                                     )
-                                                    .child(action),
+                                                    .child(action)
+                                                    .into_any_element(),
                                             ),
+                                        ),
                                     )
                                     // Nothing goes on in a project that was put away. (What still
                                     // runs there can be stopped: its button is in the corner.)
@@ -7112,8 +7105,10 @@ fn round_button(
     p: &Palette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
+    let button = div().id(id);
+    #[cfg(all(test, feature = "test-support"))]
+    let button = button.debug_selector(|| id.into());
+    button
         .flex_none()
         .size(px(34.))
         .rounded_full()
@@ -7730,13 +7725,16 @@ pub(crate) fn thread_menu_items(
                             s2.update(cx, |s, cx| s.create_pull_request(t, cx));
                         }),
                 )
-                .item(
-                    PopupMenuItem::new("Reveal worktree in Finder")
-                        .icon(IconName::FolderOpen)
-                        .on_click(move |_, _, cx| {
-                            cx.reveal_path(std::path::Path::new(&path));
-                        }),
-                )
+                // (That computer's folders aren't here to be shown.)
+                .when(!store.read(cx).is_elsewhere(), |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Reveal worktree in Finder")
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, _, cx| {
+                                cx.reveal_path(std::path::Path::new(&path));
+                            }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new("Copy branch name")
                         .icon(IconName::Copy)

@@ -5,10 +5,14 @@ use crate::tests::{git, thread_snapshot, verify_asks, wait_for};
 use loft_harness::brought::Finder;
 use loft_harness::fake::FakeHarness;
 use loft_harness::{Brought, Capabilities, ProjectFiles, SessionConfig, SessionHandle, ToolImage};
-use loft_protocol::{DecisionKind, Event, FsRoot, Request};
+use loft_protocol::{DecisionKind, Doomed, Event, FsRoot, Request};
 use loft_store::Store;
 use serde_json::json;
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// No test waits until this Undo is over.
+const FOR_EVER: Duration = Duration::from_secs(3_600);
 
 /// What a session goes on with, and where.
 /// And whether it is told that its mode is nobody's pick.
@@ -29,6 +33,11 @@ struct Keeper {
     meet: Option<Arc<std::sync::Barrier>>,
     /// Listing fails, and why.
     fails: Arc<Mutex<Option<Fails>>>,
+    /// It can delete its own copy of a chat, and those that it was asked to.
+    deletes: bool,
+    deleted: Arc<Mutex<Vec<String>>>,
+    /// How long there is Undo, if not as long as usual.
+    undo_wait: Option<Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +84,11 @@ impl Harness for Keeper {
         let from: usize = after.map_or(0, |after| after.parse().unwrap());
         let next = (from + 3 < chats.len()).then(|| (from + 3).to_string());
         let chats = chats.into_iter().skip(from).take(3).collect();
-        Ok(EarlierPage { chats, next })
+        Ok(EarlierPage {
+            chats,
+            next,
+            ..Default::default()
+        })
     }
 
     fn earlier_chat(
@@ -101,6 +114,20 @@ impl Harness for Keeper {
 
     fn goes_on_elsewhere(&self) -> bool {
         !self.stays
+    }
+
+    fn keeps_chats(&self) -> bool {
+        !self.deletes
+    }
+
+    fn delete_chats(
+        &self,
+        _: &HashMap<String, String>,
+        _: Option<PathBuf>,
+        ids: &[String],
+    ) -> anyhow::Result<Option<Vec<anyhow::Result<()>>>> {
+        self.deleted.lock().unwrap().extend_from_slice(ids);
+        Ok(self.deletes.then(|| ids.iter().map(|_| Ok(())).collect()))
     }
 
     fn reads_earlier_chats_in_their_folder(&self) -> bool {
@@ -138,6 +165,7 @@ impl Bench {
         let paths = loft_config::Paths::new(dir.join("home"));
         std::fs::create_dir_all(paths.private_dir()).unwrap();
         let home = dir.to_string_lossy().into_owned();
+        let usual = CoreOptions::default().undo_wait;
         Core::new(
             Store::open(&dir.join("db.sqlite")).unwrap(),
             vec![Arc::new(agent.clone())],
@@ -146,6 +174,7 @@ impl Bench {
                 paths: Some(paths),
                 chats_dir: dir.join("chats"),
                 attachments_dir: dir.join("attachments"),
+                undo_wait: agent.undo_wait.unwrap_or(usual),
                 ..Default::default()
             },
         )
@@ -211,12 +240,36 @@ impl Bench {
     }
 
     async fn hide(&self, id: &str, hidden: bool) {
+        self.hides(id, hidden).await.unwrap();
+    }
+
+    async fn hides(&self, id: &str, hidden: bool) -> CoreResult<Response> {
         let hide = Request::HideEarlierChat {
             harness: self.agent.id(),
             id: id.into(),
             hidden,
+            at_agent: true,
         };
-        self.core.handle(hide).await.unwrap();
+        self.core.handle(hide).await
+    }
+
+    /// What the agent was asked to delete, once that is so many.
+    async fn deleted(&self, many: usize) -> Vec<String> {
+        for _ in 0..1_000 {
+            let deleted = self.agent.deleted.lock().unwrap().clone();
+            if deleted.len() >= many {
+                return deleted;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it wasn't asked to");
+    }
+
+    /// The folders that were made for chats.
+    fn made(&self) -> Vec<String> {
+        let made = std::fs::read_dir(self.dir.join("chats")).into_iter();
+        let made = made.flatten().map(|made| made.unwrap().file_name());
+        made.map(|name| name.into_string().unwrap()).collect()
     }
 
     async fn send(&self, thread: &Thread) {
@@ -387,6 +440,7 @@ async fn only_a_chat_on_the_agents_list_is_opened_named_or_hidden() {
             harness,
             id: "--x".into(),
             hidden: true,
+            at_agent: true,
         },
     ] {
         let refused = bench.core.handle(request).await.unwrap_err();
@@ -433,7 +487,6 @@ async fn a_hidden_chat_comes_back_with_undo_only() {
     bench.keeps("b", "Two", "site");
     bench.page(None).await;
     bench.hide("a", true).await;
-    bench.again();
     assert_eq!(bench.titles().await, ["Two"]);
     bench.hide("a", false).await;
     assert_eq!(bench.titles().await, ["One", "Two"]);
@@ -444,8 +497,227 @@ async fn a_hidden_chat_comes_back_with_undo_only() {
         thread_id: thread.id,
     };
     bench.core.handle(delete).await.unwrap();
+    bench.again();
     assert_eq!(bench.titles().await, ["Two"]);
     assert!(folder.is_dir(), "the person's folder is never deleted");
+}
+
+/// As in today's app: what the person deletes goes for good, at the agent too.
+#[tokio::test]
+async fn a_deleted_chat_goes_at_its_agent_too_once_undo_is_over() {
+    let bench = Bench::new(Keeper {
+        deletes: true,
+        undo_wait: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    for id in ["a", "b", "c"] {
+        bench.keeps(id, id, "site");
+    }
+    assert!(bench.page(None).await.deletes_copies);
+    // Straight from the list.
+    bench.hide("a", true).await;
+    assert_eq!(bench.open("a").await.unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(bench.deleted(1).await, ["a"]);
+    let late = bench.hides("a", false).await.unwrap_err();
+    assert_eq!(late.code, ErrorCode::NotFound, "it is too late for Undo");
+    assert_eq!(bench.titles().await, ["b", "c"]);
+    // And one that was opened here.
+    let thread_id = bench.open("b").await.unwrap().id;
+    let delete = Request::Delete {
+        what: Doomed::Thread { thread_id },
+        told: Default::default(),
+        keep_copies: true,
+    };
+    bench.core.handle(delete).await.unwrap();
+    assert_eq!(bench.deleted(2).await, ["a", "b"]);
+    assert_eq!(bench.titles().await, ["c"]);
+    assert!(bench.dir.join("site").is_dir());
+}
+
+#[tokio::test]
+async fn an_agent_is_asked_nothing_while_there_is_undo() {
+    let bench = Bench::new(Keeper {
+        deletes: true,
+        undo_wait: Some(FOR_EVER),
+        ..Default::default()
+    });
+    bench.keeps("a", "One", "site");
+    bench.keeps("b", "Two", "site");
+    bench.page(None).await;
+    let over = |id: &str, deletion| {
+        let key = (bench.agent.id(), id.to_owned());
+        let core = bench.core.clone();
+        async move { core.undo_is_over(key, deletion).await }
+    };
+    let asked = || bench.agent.deleted.lock().unwrap().clone();
+    bench.hide("a", true).await;
+    bench.hide("a", false).await;
+    over("a", 1).await;
+    assert_eq!((asked(), bench.titles().await.len()), (vec![], 2));
+    // Deleted once more, the first time doesn't end the second one's Undo.
+    bench.hide("a", true).await;
+    over("a", 1).await;
+    assert_eq!((asked(), bench.titles().await.len()), (vec![], 1));
+    bench.hide("a", false).await;
+    bench.hide("b", true).await;
+    over("b", 3).await;
+    assert_eq!(asked(), ["b"]);
+    assert_eq!(bench.titles().await, ["One"]);
+}
+
+/// It tells the person that the agent keeps its own copy.
+#[tokio::test]
+async fn an_older_window_only_takes_one_off_the_list() {
+    let mut bench = Bench::new(Keeper {
+        deletes: true,
+        ..Default::default()
+    });
+    bench.keeps("a", "One", "site");
+    bench.page(None).await;
+    let says = json!({
+        "op": "hide_earlier_chat", "harness": HarnessId::FAKE, "id": "a", "hidden": true,
+    });
+    let hide: Request = serde_json::from_value(says).unwrap();
+    bench.core.handle(hide).await.unwrap();
+    assert!(bench.core.chats_that_go().is_empty());
+    bench.again();
+    assert_eq!(bench.titles().await, [""; 0]);
+    bench.hide("a", false).await;
+    assert_eq!(bench.titles().await, ["One"]);
+}
+
+#[tokio::test]
+async fn one_that_was_opened_meanwhile_isnt_deleted_from_the_list() {
+    let bench = Bench::new(Keeper::default());
+    bench.keeps("a", "One", "site");
+    bench.page(None).await;
+    bench.open("a").await.unwrap();
+    let refused = bench.hides("a", true).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert_eq!(bench.titles().await, ["One"]);
+}
+
+#[tokio::test]
+async fn a_chat_that_is_a_thread_set_aside_is_neither_listed_nor_opened() {
+    let bench = Bench::new(Keeper {
+        undo_wait: Some(FOR_EVER),
+        ..Default::default()
+    });
+    bench.keeps("a", "One", "site");
+    assert!(!bench.page(None).await.deletes_copies);
+    let thread = bench.open("a").await.unwrap();
+    let delete = Request::Delete {
+        what: Doomed::Thread {
+            thread_id: thread.id.clone(),
+        },
+        told: Default::default(),
+        keep_copies: true,
+    };
+    let Response::Deletion { deletion } = bench.core.handle(delete).await.unwrap() else {
+        panic!("it asks nothing");
+    };
+    assert_eq!(bench.titles().await, [""; 0]);
+    assert_eq!(bench.open("a").await.unwrap_err().code, ErrorCode::NotFound);
+    let undo = Request::UndoDelete { id: deletion.id };
+    bench.core.handle(undo).await.unwrap();
+    assert_eq!(bench.titles().await, ["One"]);
+    assert_eq!(bench.open("a").await.unwrap().id, thread.id);
+}
+
+#[tokio::test]
+async fn an_engine_that_stops_leaves_the_deletion_to_the_next_one() {
+    let mut bench = Bench::new(Keeper {
+        deletes: true,
+        undo_wait: Some(FOR_EVER),
+        ..Default::default()
+    });
+    bench.keeps("a", "One", "site");
+    bench.keeps("b", "Two", "site");
+    bench.page(None).await;
+    bench.hide("a", true).await;
+    // Killed, it has deleted nothing.
+    bench.again();
+    bench.core.spawn_deletions().await.unwrap();
+    assert!(bench.agent.deleted.lock().unwrap().is_empty());
+    assert_eq!(bench.titles().await, ["One", "Two"]);
+    bench.hide("b", true).await;
+    bench.core.shutdown().await;
+    bench.again();
+    let late = bench.hides("b", false).await.unwrap_err();
+    assert_eq!(late.code, ErrorCode::NotFound);
+    bench.core.spawn_deletions().await.unwrap();
+    assert_eq!(*bench.agent.deleted.lock().unwrap(), ["b"]);
+    assert_eq!(bench.titles().await, ["One"]);
+}
+
+#[tokio::test]
+async fn an_archived_projects_thread_stays_in_the_archive() {
+    let bench = Bench::new(Keeper::default());
+    let site = bench.keeps("a", "Login page", "site");
+    let mut thread = crate::tests::new_thread(&bench.core, &site).await;
+    thread.native_session_id = Some("a".into());
+    let event = Event::ThreadUpdated {
+        thread: thread.clone(),
+    };
+    bench.core.commit(vec![event]).unwrap();
+    let archive = Request::ArchiveThread {
+        thread_id: thread.id.clone(),
+        force: true,
+    };
+    bench.core.handle(archive).await.unwrap();
+    let put = |archived| Request::ArchiveProject {
+        project_id: thread.project_id.clone(),
+        archived,
+    };
+    bench.core.handle(put(true)).await.unwrap();
+    bench.page(None).await;
+    let refused = bench.open("a").await.unwrap_err();
+    assert_eq!(refused.message, crate::named_projects::ARCHIVED);
+    let status = || bench.core.load_thread(&thread.id).unwrap().status;
+    assert_eq!(status(), ThreadStatus::Archived);
+    bench.core.handle(put(false)).await.unwrap();
+    assert_eq!(bench.open("a").await.unwrap().id, thread.id);
+    assert_eq!(status(), ThreadStatus::Idle);
+}
+
+#[tokio::test]
+async fn a_folder_is_made_only_for_a_chat_that_has_none() {
+    let bench = Bench::new(Keeper::default());
+    bench.keeps("a", "One", "site");
+    bench.keeps("gone", "Two", "site");
+    bench.page(None).await;
+    bench.open("a").await.unwrap();
+    assert_eq!(bench.made(), [""; 0]);
+    let new = bench.open("gone").await.unwrap();
+    assert_eq!(bench.made(), [new.id.as_str()]);
+}
+
+/// What a project of the person's may start in a folder, a chat there may not.
+#[tokio::test]
+async fn a_projects_yes_is_none_for_a_chat_in_the_same_folder() {
+    let bench = Bench::new(Keeper {
+        runs_there: true,
+        ..Default::default()
+    });
+    let site = bench.keeps("a", "One", "site");
+    let settings = json!({ "servers": { "x": "run me" } }).to_string();
+    std::fs::write(site.join("agent.json"), &settings).unwrap();
+    bench.says([person("Hello")]);
+    let thread = crate::tests::new_thread(&bench.core, &site).await;
+    let full = Request::SetPermissionMode {
+        thread_id: thread.id.clone(),
+        mode: Some(loft_protocol::PermissionMode::FullAccess),
+        id: None,
+        agent: None,
+    };
+    bench.core.handle(full).await.unwrap();
+    bench.page(None).await;
+    let chat = bench.open("a").await.unwrap();
+    let words = text(&bench.items(&chat)[0]).to_owned();
+    assert!(
+        words.starts_with("What was said before isn't shown"),
+        "{words}"
+    );
 }
 
 #[tokio::test]

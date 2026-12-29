@@ -72,7 +72,7 @@ A card in the coordinator's chat is allowed only if it shows all that is asked f
 
 **Always allow in this project** is the person's yes, on such a card, to what a thread asks for now and all that is like it (`crates/loft-core/src/allowed_here.rs`). Aere keeps it, in `<home>/private/allowed-in-projects.json`, and answers for them from then on; the agent hears a yes for once each time, so taking it back works at once. It is only for
 
-- reading, searching or changing files in the project's folder or the thread's own, links followed. Never the home folder, one that it is in, or Aere's private folder. Changes never to names that begin with a dot, nor to files that tell an agent how to work (`AGENTS.md`, `CLAUDE.md` and the like): those are asked about each time.
+- reading, searching or changing files in the project's folder, the further ones an agent works right in, or the thread's own, links followed. Never the home folder, one that it is in, or Aere's private folder. Changes never to names that begin with a dot, nor to files that tell an agent how to work (`AGENTS.md`, `CLAUDE.md` and the like): those are asked about each time.
 - one exact command in one folder, with nothing beside it that changes how it runs. An agent that doesn't say where it runs one (Claude Code) is taken to be in the thread's folder until a command of its own could have moved its shell (`cd`, `eval`, …): then it is asked about again, and so is what a helper of it runs.
 - the project's memory.
 
@@ -260,7 +260,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `earlier_chats` | no | no | An agent's own chats, also from its terminal: they are from anywhere on this computer |
 | `open_earlier_chat` | no | no | Only one that was listed, in the folder the agent says it ran in |
 | `rename_earlier_chat` | no | no | |
-| `hide_earlier_chat` | no | no | The agent keeps it |
+| `hide_earlier_chat` | no | no | Once Undo is over, the agent is asked to delete its own copy |
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
 | `press_card` | no | yes | The person's answer on a card in the coordinator's chat. Elsewhere: "Always allow in this project" only where a terminal is allowed |
@@ -316,7 +316,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `service_keys` | no | no | Which of the person's own keys there are, without the keys |
 | `change_keys` | no | no | Keeping a key, checking it, deleting it. No answer holds one |
 | `list_models` | yes | yes | An agent: without what the person pays with |
-| `list_commands` | no | limits | In a project's or a thread's folder |
+| `list_commands` | no | limits | In a project's or a thread's folder. What was allowed to the thread it names counts, and to no other project |
 | `list_automations` | yes | yes | An agent: its project's, and those it made |
 | `save_automation` | project, asks | yes | An agent: with no more than its own mode |
 | `set_automation_enabled` | no | yes | |

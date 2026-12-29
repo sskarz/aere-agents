@@ -76,7 +76,9 @@ One that can't open a conversation again in a new process isn't ended (`HarnessE
 
 ## An agent's earlier chats
 
-The clock over a chat lists what the agent itself keeps, also from its terminal, and `/resume` opens the same list. Aere reads it when the person opens the list, and changes, renames and deletes nothing of it: a new name and a deletion are Aere's own (`<home>/private/earlier-chats.json`).
+The clock over a chat lists what the agent itself keeps, also from its terminal, and `/resume` opens the same list. Aere reads it when the person opens the list. The agent's files are never changed, and a new name is Aere's own (`<home>/private/earlier-chats.json`).
+
+Delete deletes, as in today's app: straight from this list and for a chat that was opened from it, also when it began in a terminal. Once Undo is over, the agent itself is asked to delete its own copy (`Harness::delete_chats`: Codex `thread/delete`, ACP `session/delete`); one that can't keeps it, and the person is told so. Until then nothing was asked of it, and an engine that is killed has deleted nothing. A session that another thread still has isn't deleted.
 
 | | Lists and reads by | Goes on in another folder if its own is gone |
 | --- | --- | --- |
@@ -103,7 +105,7 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 | Antigravity | The tier its session says | |
 | Copilot, Kiro | – | They don't say |
 
-It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh.
+It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh. If it doesn't answer within 20 seconds there is no tag, rather than the one of last time.
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
 

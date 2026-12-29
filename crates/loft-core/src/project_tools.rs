@@ -753,7 +753,14 @@ impl Core {
             step: None,
             reply,
         });
-        Ok(matches!(sent.await?, Response::Json { value } if value["waits"] == true))
+        let sent = sent.await.map_err(|err| {
+            // Neither is a project that was put away a line that is full.
+            match self.check_thread_goes_on(to) {
+                Err(why) => internal(why.message),
+                Ok(()) => err,
+            }
+        })?;
+        Ok(matches!(sent, Response::Json { value } if value["waits"] == true))
     }
 
     async fn write_to_thread(

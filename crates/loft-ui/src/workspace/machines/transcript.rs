@@ -361,6 +361,8 @@ impl ThereView {
                 p,
                 cx.listener(move |this, _, _, cx| this.stop(&chat, cx)),
             );
+            #[cfg(all(test, feature = "test-support"))]
+            let stop = stop.debug_selector(|| "stop there".into());
             stop.tooltip(|window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new("Stop").build(window, cx)
             })
@@ -449,9 +451,8 @@ impl ThereView {
 
     fn stop(&mut self, chat: &Chat, cx: &mut Context<Self>) {
         let Some(id) = chat.id.clone() else { return };
-        let act = MachineAct::Stop { chat: id };
-        self.store
-            .update(cx, |s, cx| s.do_there(&chat.machine, act, cx));
+        let id = ThreadId::there(&chat.machine, &id);
+        self.store.update(cx, |s, cx| s.interrupt(id, cx));
     }
 
     pub(super) fn send(&mut self, chat: &Chat, window: &mut Window, cx: &mut Context<Self>) {

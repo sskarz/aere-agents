@@ -595,7 +595,8 @@ impl Core {
 
     /// Every repository that remembers something of `thread`.
     fn repos_of(&self, thread: &Thread) -> CoreResult<Vec<PathBuf>> {
-        let project = self.with_store(|s| s.project(&thread.project_id))?;
+        // (Its project may be set aside already.)
+        let project = self.with_store(|s| s.project_even_aside(&thread.project_id))?;
         let mut repos: Vec<PathBuf> = (project.iter())
             .filter_map(|project| self.repo_of(thread, project))
             .collect();
@@ -667,51 +668,58 @@ impl Core {
         let thread = there(self)?;
         self.commit(self.end_what_ran(id)?)?;
         let project = self.with_store(|s| s.project_even_aside(&thread.project_id))?;
+        let _last = self.deleting.last.lock().await;
         let is_free = !self.shares_folder(&thread)?;
-        if let ThreadWorkspace::Worktree { path, .. } = &thread.workspace
-            && let Some(project) = &project
-            && is_free
-        {
-            let (repo, dir) = (PathBuf::from(&project.root_path), PathBuf::from(path));
-            copies.settle(repo, dir).await;
-        }
-        // Its worktree is gone: its branch goes too if its work is in the
-        // base (and nobody else is on it).
-        let cfg = self.config().worktrees.clone();
-        let landed_branch = match &thread.workspace {
-            ThreadWorkspace::Worktree { path, branch, base }
-                if is_free && cfg.cleans_up() && cfg.delete_branch && !Path::new(path).exists() =>
-            {
-                let head = thread
-                    .pull_request
-                    .as_ref()
-                    .filter(|pr| pr.state == loft_protocol::PullRequestState::Merged)
-                    .and_then(|pr| pr.head.clone());
-                Some((branch.clone(), base.clone(), head))
+        let others: Vec<Thread> = (self.with_store(|s| s.threads_and_aside())?.into_iter())
+            .filter(|other| other.id != *id)
+            .collect();
+        let mut own = self.own_copies(&thread, project.as_ref());
+        if is_free {
+            for copy in &own {
+                copies.settle(copy.clone()).await;
             }
-            _ => None,
-        };
-        let others_on_it = landed_branch.as_ref().is_some_and(|(branch, ..)| {
-            self.with_store(|s| s.threads_and_aside())
-                .is_ok_and(|threads| {
-                    threads
-                        .iter()
-                        .any(|t| t.id != *id && t.workspace.branch() == Some(branch.as_str()))
-                })
-        });
+            if let ThreadWorkspace::Workbench { path, parts } = &thread.workspace {
+                copies.settle_bench(path.into(), parts.clone()).await;
+            }
+        }
         for repo in self.repos_of(&thread)? {
             let prefix = format!("{}/{}", loft_git::REF_PREFIX, id.as_str());
-            let landed_branch = landed_branch.clone().filter(|_| !others_on_it);
             let _ = blocking(move || {
                 if loft_git::repo_root(&repo).is_some() {
                     loft_git::delete_refs(&repo, &prefix)?;
-                    // (Not one that a kept copy is on: git refuses that.)
-                    if let Some((branch, base, head)) = landed_branch
-                        && wt::has_branch(&repo, &branch)
-                        && wt::branch_landed(&repo, &branch, &base, head.as_deref(), None)?
-                    {
-                        wt::delete_branch(&repo, &branch)?;
-                    }
+                }
+                Ok(())
+            })
+            .await;
+        }
+        // Its copy is gone: the branch goes too if its work is in the base
+        // (and nobody else is on it).
+        let cfg = self.config().worktrees.clone();
+        let is_done = is_free && cfg.cleans_up() && cfg.delete_branch;
+        own.retain(|copy| {
+            let is_on_it = |other: &Thread| match &other.workspace {
+                ThreadWorkspace::Workbench { parts, .. } => {
+                    let mut copies = parts.iter().filter_map(|part| part.copy.as_ref());
+                    copies.any(|its| its.branch == copy.branch)
+                }
+                workspace => workspace.branch() == Some(copy.branch.as_str()),
+            };
+            is_done && !copy.dir.exists() && !others.iter().any(is_on_it)
+        });
+        let merged = (thread.pull_request.as_ref())
+            .filter(|pr| pr.state == loft_protocol::PullRequestState::Merged)
+            .and_then(|pr| pr.head.clone());
+        for copy in own {
+            // (Which of several copies a pull request is of isn't known.)
+            let head = merged.clone().filter(|_| copy.part.is_none());
+            let _ = blocking(move || {
+                let (repo, branch) = (&copy.repo, &copy.branch);
+                // (Not one that a kept copy is on: git refuses that.)
+                if loft_git::repo_root(repo).is_some()
+                    && wt::has_branch(repo, branch)
+                    && wt::branch_landed(repo, branch, &copy.base, head.as_deref(), None)?
+                {
+                    wt::delete_branch(repo, branch)?;
                 }
                 Ok(())
             })
@@ -730,14 +738,17 @@ impl Core {
         })
         .await;
         // Its uploaded images, what its tabs' tools saved, and a chat's own
-        // folder.
+        // folder: with the last who worked in it. (Nothing makes it anew for
+        // one that is archived.)
         let attachments = self.opts().attachments_dir.join(id.as_str());
         let chats = self.opts().chats_dir.clone();
         let cwd = PathBuf::from(&thread.cwd);
-        let own_chat_dir = cwd.file_name().is_some_and(|n| n == id.as_str())
-            && cwd.parent().is_some_and(|parent| same_dir(parent, &chats));
+        let is_own = !others.iter().any(|other| other.cwd == thread.cwd)
+            // (A fork is in the one of the chat it is from.)
+            && (thread.parent.is_some() || cwd.file_name().is_some_and(|n| n == id.as_str()));
+        let own_chat_dir = is_own && cwd.parent().is_some_and(|parent| same_dir(parent, &chats));
         let scratch = self.opts().scratch_dir.clone();
-        let own_made_dir = cwd.file_name().is_some_and(|n| n == id.as_str())
+        let own_made_dir = is_own
             && (cwd.parent().and_then(Path::parent)).is_some_and(|above| same_dir(above, &scratch));
         let of_thread = id.clone();
         let _ = blocking(move || {

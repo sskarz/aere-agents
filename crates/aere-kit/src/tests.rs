@@ -1,7 +1,9 @@
 use super::*;
 use crate::copies::{self, KEPT_FOR};
 use crate::skills::read_front;
-use crate::take::{As, stays};
+use crate::take::As;
+#[cfg(unix)]
+use crate::take::stays;
 use std::fs;
 use std::time::SystemTime;
 

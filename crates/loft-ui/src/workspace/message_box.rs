@@ -800,6 +800,7 @@ impl WorkspaceView {
             }
         }
         let composer = self.composer_for(&thread, window, cx);
+        let has_keys = self.may_have_keys(thread_id, window, cx);
         composer.update(cx, |c, cx| {
             let typed = c.value().to_string();
             let texts = texts.iter().map(|t| &**t).filter(|t| !t.is_empty());
@@ -807,7 +808,9 @@ impl WorkspaceView {
             let end = text.len();
             c.set_value(text, window, cx);
             c.set_selected_range(end..end, cx);
-            c.focus(window, cx);
+            if has_keys {
+                c.focus(window, cx);
+            }
         });
         // Listed, and kept, also when nobody is in that chat.
         self.typed.insert(thread_id.clone());
@@ -815,6 +818,17 @@ impl WorkspaceView {
         let files = messages.into_iter().flat_map(|m| m.attachments).collect();
         self.files_back(thread_id, files, cx);
         cx.notify();
+    }
+
+    /// Whether the box of this chat may take the keyboard by itself: what comes back to it later must not take it from another chat.
+    pub(super) fn may_have_keys(
+        &self,
+        id: &ThreadId,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        self.store.read(cx).active_thread() == Some(id) && !window.has_active_dialog(cx)
     }
 
     /// Files the engine has by now, read back for the box. (On this computer all but pictures stay where they are.)

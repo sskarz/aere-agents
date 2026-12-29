@@ -331,12 +331,16 @@ pub enum Request {
         id: String,
         title: String,
     },
-    /// Leave a chat out of Aere's lists, or (`hidden: false`) take that back.
-    /// The agent keeps its copy.
+    /// Take a listed chat off Aere's lists, or (`hidden: false`) put it back.
     HideEarlierChat {
         harness: HarnessId,
         id: String,
         hidden: bool,
+        /// Delete it: once Undo is over, which `hidden: false` is, the agent
+        /// is asked to delete its own copy too. (An older window doesn't say
+        /// this, and tells the person that the agent keeps it.)
+        #[serde(default, skip_serializing_if = "is_false")]
+        at_agent: bool,
     },
     CreateThread {
         project_id: ProjectId,
@@ -691,6 +695,10 @@ pub enum Request {
     ListCommands {
         harness: HarnessId,
         cwd: String,
+        /// The thread they are for, which works there. Without one, what the
+        /// folder's own files bring stays out unless it is harmless.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
     },
     /// Ask the daemon to exit (graceful shutdown or upgrade).
     Shutdown {

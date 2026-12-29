@@ -72,6 +72,42 @@ pub(crate) fn make_own_folder(folder: &Path) -> CoreResult<()> {
     make.create(folder).map_err(internal)
 }
 
+/// A folder of the project that a thread works in beside the one it starts in.
+pub(crate) struct Further {
+    pub path: PathBuf,
+    /// There is a link to it where the thread starts.
+    pub is_linked: bool,
+}
+
+/// Those of `thread`, as the person picked them. Not the ones it has a copy of: it works in the copy. Blocking.
+pub(crate) fn further_folders(thread: &Thread, project: &Project) -> Vec<Further> {
+    let (folders, is_linked): (Vec<&String>, bool) = match &thread.workspace {
+        ThreadWorkspace::Workbench { parts, .. } => {
+            let linked = parts.iter().filter(|part| part.copy.is_none());
+            (linked.map(|part| &part.folder).collect(), true)
+        }
+        // It starts in the first.
+        _ if thread.is_coordinator() => {
+            let all = project.folders.iter().map(|folder| &folder.path);
+            (all.filter(|path| **path != thread.cwd).collect(), false)
+        }
+        // It began when the project had one folder, or others.
+        _ => {
+            let is_its = |folder: &&WorkFolder| {
+                folder.path == thread.cwd || thread.folder.as_ref() == Some(&folder.path)
+            };
+            let all = (project.folders.iter()).filter(|folder| !folder.own_copy && !is_its(folder));
+            (all.map(|folder| &folder.path).collect(), false)
+        }
+    };
+    let there = folders.into_iter().filter(|folder| is_there(folder));
+    let further = there.map(|folder| Further {
+        path: PathBuf::from(folder),
+        is_linked,
+    });
+    further.collect()
+}
+
 impl Core {
     // MARK: Where things work
 
@@ -649,6 +685,50 @@ impl Core {
             events.push(Event::ProjectUpdated { project });
             self.commit(events)?;
         }
+        Ok(())
+    }
+
+    /// The folders that a project was given beside its own, before it could have several, are its own from now on: agents work right in them,
+    /// as before. What there is no room for stays where it was.
+    pub(crate) fn take_kits_folders(&self) -> CoreResult<()> {
+        for project in self.with_store(|s| s.projects())? {
+            let given = self.kits_folders(&project.id);
+            if given.is_empty() || self.is_chats(&project) {
+                continue;
+            }
+            // They are still given if this fails, and it is tried again at the next start.
+            if let Err(err) = self.take_folders(&project, given) {
+                tracing::warn!(project = %project.id, err = %err.message, "its given folders stay");
+            }
+        }
+        Ok(())
+    }
+
+    fn take_folders(&self, project: &Project, given: Vec<PathBuf>) -> CoreResult<()> {
+        let mut folders = project.folders.clone();
+        let mut taken = Vec::new();
+        for folder in given {
+            let path = folder.to_string_lossy().into_owned();
+            if !folders.iter().any(|f| f.path == path) {
+                if folders.len() >= MAX_PROJECT_FOLDERS || folder.parent().is_none() {
+                    continue;
+                }
+                let is_git = is_git(&path);
+                folders.push(WorkFolder {
+                    path,
+                    own_copy: false,
+                    is_git,
+                });
+            }
+            taken.push(folder);
+        }
+        if folders == project.folders {
+            // The last start may have ended before its new threads were told.
+            self.place_unstarted(project)?;
+        } else {
+            self.edit_project(&project.id, None, Some(folders), None)?;
+        }
+        self.forget_kits_folders(&project.id, &taken);
         Ok(())
     }
 
