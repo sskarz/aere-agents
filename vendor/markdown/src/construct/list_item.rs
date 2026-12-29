@@ -478,7 +478,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 /// Added for Aere Agents: where the item that begins at `index` ends.
 fn item_end(events: &[Event], mut index: usize) -> usize {
     let mut balance = 0;
-    loop {
+    while index < events.len() {
         if events[index].name == Name::ListItem {
             if events[index].kind == Kind::Enter {
                 balance += 1;
@@ -491,4 +491,6 @@ fn item_end(events: &[Event], mut index: usize) -> usize {
         }
         index += 1;
     }
+    // Never seen: an item without an end goes on to the last event.
+    events.len() - 1
 }
