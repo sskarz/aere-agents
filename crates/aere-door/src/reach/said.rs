@@ -15,7 +15,7 @@ const MAX_ROWS: usize = 3_000;
 const MAX_AGENTS: usize = 32;
 const MAX_NAME: usize = 200;
 /// One is a small picture at most.
-const MAX_ICON_BYTES: usize = 64 * 1024;
+const MAX_ICON_BYTES: usize = 96 * 1024;
 const MAX_ICONS_BYTES: usize = 2 * 1024 * 1024;
 /// More than any system takes.
 const MAX_PATH: usize = 4_096;

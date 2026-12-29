@@ -132,6 +132,7 @@ async fn lab_in(dir: tempfile::TempDir, way: Arc<Way>, browser: BrowserParts) ->
             paths: Some(paths),
             secrets_dir: dir.path().join("secrets"),
             chats_dir: dir.path().join("chats"),
+            scratch_dir: dir.path().join("scratch"),
             browser: browser.clone(),
             ..Default::default()
         },

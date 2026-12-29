@@ -812,15 +812,16 @@ impl Core {
         let opts = self.opts();
         let mut roots = Vec::new();
         // Its own copy, or a chat's own folder: Aere made them, in its own.
-        let own = [&opts.worktrees_dir, &opts.chats_dir];
+        let own = [&opts.worktrees_dir, &opts.chats_dir, &opts.scratch_dir];
         let own = own.into_iter().find_map(|of| without_links(&base, of));
         if let Some(own) = own {
             roots.push((base.clone(), own));
         }
-        if !self.is_chats(project) {
-            // Without links since the person chose it.
-            let root = PathBuf::from(&project.root_path);
-            roots.push((root.clone(), root));
+        // Without links since the person chose them.
+        for given in self.given_to(me, Some(project)) {
+            if roots.iter().all(|(_, root)| *root != given) {
+                roots.push((given.clone(), given));
+            }
         }
         Folders {
             base,

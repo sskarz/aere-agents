@@ -448,6 +448,7 @@ impl Machine {
                 home: self.path("home"),
             }),
             chats_dir: self.path("chats"),
+            scratch_dir: self.path("scratch"),
             projects_dir: self.path("projects"),
             attachments_dir: self.path("attachments"),
             secrets_dir: self.path("secrets"),

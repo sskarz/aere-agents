@@ -4,11 +4,13 @@
 //! removal).
 
 use super::{Field, SettingsView};
+use crate::project::icon_picker::{self, Pick};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -102,7 +104,7 @@ impl SettingsView {
                                     .text_xs()
                                     .truncate()
                                     .text_color(p.muted_foreground)
-                                    .child(crate::workspace::tilde_path_str(&project.root_path)),
+                                    .child(crate::workspace::folders_of(project)),
                             ),
                     )
                     .child(
@@ -284,19 +286,6 @@ impl SettingsView {
                 .into_any_element()
         };
         let pin_id = id.clone();
-        let icon_hint = if project.icon.is_some() {
-            "A chosen image.".to_owned()
-        } else {
-            match crate::project_icon::favicon(std::path::Path::new(&project.root_path)) {
-                Some(f) => format!(
-                    "Automatic: {}",
-                    f.strip_prefix(&project.root_path)
-                        .map(|r| r.display().to_string())
-                        .unwrap_or_default()
-                ),
-                None => "Automatic: no favicon found, so its initials.".into(),
-            }
-        };
         v_flex()
             // Back to the list.
             .child(
@@ -328,7 +317,8 @@ impl SettingsView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(project.name.clone()),
                     )
-                    .child(
+                    .children(project.folders.first().map(|first| {
+                        let path = std::path::PathBuf::from(&first.path);
                         h_flex()
                             .id("project-reveal")
                             .min_w_0()
@@ -346,14 +336,11 @@ impl SettingsView {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .child(crate::workspace::tilde_path_str(&project.root_path)),
+                                    .child(crate::workspace::folders_of(&project)),
                             )
                             .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
-                            .on_click({
-                                let path = std::path::PathBuf::from(&project.root_path);
-                                move |_, _, cx| cx.reveal_path(&path)
-                            }),
-                    ),
+                            .on_click(move |_, _, cx| cx.reveal_path(&path))
+                    })),
             )
             .child(card(
                 "Project",
@@ -372,12 +359,7 @@ impl SettingsView {
                             p,
                         ),
                     )
-                    .child(self.setting_row(
-                        "Project icon",
-                        &icon_hint,
-                        self.icon_controls(&project, p, cx),
-                        p,
-                    ))
+                    .child(self.setting_row("Project icon", "", self.icon_controls(&project, p), p))
                     .child(
                         self.toggle_row(
                             "Pin",
@@ -422,57 +404,25 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The icon, "Choose file…", and "Reset" once one was chosen.
-    fn icon_controls(
-        &self,
-        project: &loft_protocol::Project,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (pick_id, reset_id) = (project.id.clone(), project.id.clone());
-        h_flex()
-            .gap_2()
-            .items_center()
-            .child(crate::project_icon::badge(project, 26., p))
-            // Picking a file needs this computer's file dialog.
-            .when(!crate::host::IS_WEB, |d| {
-                d.child(
-                    Button::new("project-icon-file")
-                        .small()
-                        .outline()
-                        .label("Choose file…")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-                                files: true,
-                                directories: false,
-                                multiple: false,
-                                prompt: Some("Use as icon".into()),
-                            });
-                            let (store, id) = (this.store.clone(), pick_id.clone());
-                            cx.spawn(async move |_, cx| {
-                                if let Ok(Ok(Some(paths))) = rx.await
-                                    && let Some(path) = paths.into_iter().next()
-                                {
-                                    store
-                                        .update(cx, |s, cx| s.set_project_icon(id, Some(path), cx));
-                                }
-                            })
-                            .detach();
-                        })),
-                )
-            })
-            .when(project.icon.is_some(), |d| {
-                d.child(
-                    Button::new("project-icon-reset")
-                        .small()
-                        .ghost()
-                        .label("Reset")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = reset_id.clone();
-                            this.store
-                                .update(cx, |s, cx| s.set_project_icon(id, None, cx));
-                        })),
-                )
+    /// The icon: a click picks another.
+    fn icon_controls(&self, project: &loft_protocol::Project, p: &Palette) -> AnyElement {
+        let (store, id) = (self.store.clone(), project.id.clone());
+        let pick: Pick = std::rc::Rc::new(move |icon, _, cx| {
+            store.update(cx, |s, cx| s.change_project_icon(id.clone(), icon, cx));
+        });
+        let (stamp, has_picture) = (project.stamp, project.icon.is_some());
+        let icon = crate::workspace::Opens::new(
+            div()
+                .id("project-icon")
+                .cursor_pointer()
+                .child(crate::project_icon::badge(project, 26., p)),
+        );
+        Popover::new("project-icon-popover")
+            .anchor(gpui_kit::Anchor::TopRight)
+            .p_0()
+            .trigger(icon)
+            .content(move |_, _, cx| {
+                icon_picker::picker(stamp, has_picture, pick.clone(), &Palette::of(cx))
             })
             .into_any_element()
     }

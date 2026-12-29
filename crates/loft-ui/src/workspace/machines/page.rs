@@ -8,7 +8,7 @@ use super::*;
 use crate::ask::AskForm;
 use crate::pictures::SafeImage;
 use gpui_kit::Div;
-use gpui_kit::{Focusable as _, StyledImage as _};
+use gpui_kit::Focusable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -95,19 +95,18 @@ pub(in super::super) struct ThereView {
     _subs: Vec<Subscription>,
 }
 
-/// A project's picture. What came from there is only shown if it is one.
+/// What a picture begins with, where an icon travels.
+pub(super) const PICTURE_MARK: &str = "picture\n";
+
+/// A project's icon: its stamp, or its picture if what came from there is one.
 pub(super) fn project_picture(project: &MachineProject, size: f32, p: &Palette) -> AnyElement {
-    let picture = (project.icon.as_deref())
-        .and_then(|icon| icon.strip_prefix("picture\n"))
-        .and_then(picture_of);
-    match picture {
-        Some(picture) => gpui_kit::img(picture)
-            .flex_none()
-            .size(px(size))
-            .rounded(px(size * 0.25))
-            .object_fit(gpui_kit::ObjectFit::Cover)
-            .into_any_element(),
-        None => crate::project_icon::initials_badge(&project.name, size, p),
+    let icon = project.icon.as_deref().unwrap_or_default();
+    match icon.strip_prefix(PICTURE_MARK).and_then(picture_of) {
+        Some(picture) => crate::project_icon::picture(picture.into(), size, p),
+        None => {
+            let stamp = loft_protocol::Stamp::named(icon).unwrap_or_default();
+            crate::project_icon::stamp(stamp, size, p)
+        }
     }
 }
 

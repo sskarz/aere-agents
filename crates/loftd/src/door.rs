@@ -5,7 +5,8 @@
 use crate::conn::Hub;
 use crate::outbox::Outbox;
 use aere_door::{
-    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, ServedFile, Told,
+    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewProject,
+    ServedFile, Told,
 };
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -243,19 +244,14 @@ impl Engine for OnCore {
         &self,
         new: NewChat,
     ) -> BoxFuture<'_, Result<Made<loft_protocol::Thread>, ErrorBody>> {
-        let made = self
-            .core
-            .device_thread(new.id, new.project.as_ref(), new.agent);
+        let folder = new.folder.map(|folder| (folder, new.is_own_copy));
+        let made = (self.core).device_thread(new.id, new.project.as_ref(), new.agent, folder);
         std::future::ready(made.map(as_made)).boxed()
     }
 
-    fn new_project(
-        &self,
-        id: ProjectId,
-        path: String,
-        name: Option<String>,
-    ) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
-        std::future::ready(self.core.device_project(id, path, name).map(as_made)).boxed()
+    fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
+        let made = (self.core).device_project(new.id, &new.name, new.folder, new.icon);
+        std::future::ready(made.map(as_made)).boxed()
     }
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {

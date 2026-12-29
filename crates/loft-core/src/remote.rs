@@ -293,14 +293,36 @@ impl Core {
         self.opts().paths.as_ref().map(|p| p.home.clone())
     }
 
+    /// Whether a browser session may give these folders to a project or a
+    /// chat.
+    fn check_remote_folders<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a str>,
+    ) -> CoreResult<()> {
+        let mut allowed = self.project_parents();
+        allowed.extend(self.work_roots()?);
+        for folder in folders {
+            if confine(&expand_tilde(folder.trim()), &allowed).is_none() {
+                return Err(forbidden("A folder from elsewhere"));
+            }
+        }
+        Ok(())
+    }
+
     /// Folders Agentloft works in: every project and every thread's folder
     /// (worktrees included).
     fn work_roots(&self) -> CoreResult<Vec<PathBuf>> {
         let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
         let mut roots: Vec<PathBuf> = projects
-            .into_iter()
-            .map(|p| PathBuf::from(p.root_path))
+            .iter()
+            .flat_map(|p| std::iter::once(&p.root_path).chain(p.folders.iter().map(|f| &f.path)))
+            .map(PathBuf::from)
             .collect();
+        roots.extend(
+            (threads.iter())
+                .filter(|t| t.status != loft_protocol::ThreadStatus::Archived)
+                .filter_map(|t| t.folder.as_ref().map(PathBuf::from)),
+        );
         roots.extend(
             threads
                 .into_iter()
@@ -590,7 +612,6 @@ impl Core {
         match req {
             // Thread and conversation work: the product itself.
             Request::Ping
-            | Request::CreateChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
             | Request::StartPlanned { .. }
@@ -647,6 +668,7 @@ impl Core {
             | Request::RunAutomation { .. }
             // Projects that already exist.
             | Request::RenameProject { .. }
+            | Request::ArchiveProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
             | Request::ListNotes { .. }
@@ -765,6 +787,25 @@ impl Core {
             Request::CloneProject { parent, .. } => {
                 inside(parent, &self.project_parents(), "Cloning elsewhere")
             }
+            // A project works where projects are kept, or in a folder that is
+            // one's already. Its picture comes with the request.
+            Request::NewProject { folders, .. } => {
+                self.check_remote_folders(folders.iter().map(|f| f.path.as_str()))
+            }
+            Request::EditProject { project_id, folders, .. } => {
+                // (What it has stays, also when its disk isn't there now.)
+                let had = self.project(project_id)?.folders;
+                let picked = folders.iter().flatten().map(|f| f.path.as_str());
+                self.check_remote_folders(picked.filter(|path| had.iter().all(|f| f.path != *path)))
+            }
+            Request::CreateChat { folder, .. } | Request::SetChatFolder { folder, .. } => {
+                self.check_remote_folders(folder.as_deref())
+            }
+            Request::LookAtFolder { path } => {
+                self.check_remote_folders([path.as_str()])
+            }
+            // Browsing folders is the desktop app's (ADR-0016).
+            Request::FindFolders { .. } => Err(forbidden("Looking through folders")),
             // An icon is copied into Agentloft's home and then readable:
             // only from the project's own folder.
             Request::SetProjectIcon { project_id, icon } => match icon.as_deref().map(str::trim) {

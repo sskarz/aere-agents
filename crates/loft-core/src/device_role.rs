@@ -15,8 +15,8 @@ use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     Attachment, CardPress,
     DecisionKind::{AllowOnce, AllowSession},
-    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, NoteDraft, Project, ProjectId, Request, Response,
-    RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
+    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, NewIcon, NoteDraft, PickedFolder, Project,
+    ProjectId, Request, Response, RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -147,13 +147,15 @@ impl Core {
     }
 
     /// A thread with the id that the device made for it, so that one asked
-    /// for twice is there once. `project: None`: a chat without one. The
-    /// flag: it is new.
+    /// for twice is there once. `project: None`: a chat without one, which
+    /// works in `folder` (or in a copy of it, where the flag beside it says
+    /// so). The other flag: it is new.
     pub fn device_thread(
         &self,
         id: ThreadId,
         project: Option<&ProjectId>,
         harness: HarnessId,
+        folder: Option<(String, bool)>,
     ) -> CoreResult<(Thread, bool)> {
         check_id(id.as_str())?;
         if let Some(thread) = self.with_store(|s| s.thread(&id))? {
@@ -166,7 +168,12 @@ impl Core {
             ));
         }
         let thread = match project {
-            None => self.new_chat(id, self.chats_project()?, harness)?,
+            None => {
+                let (folder, own_copy) = folder.unzip();
+                let own_copy = own_copy.unwrap_or_default();
+                let chats = self.chats_project()?;
+                self.new_chat(id, chats, harness, folder.as_deref(), own_copy)?
+            }
             Some(project) => {
                 let project = self
                     .with_store(|s| s.project(project))?
@@ -177,18 +184,24 @@ impl Core {
         Ok((thread, true))
     }
 
-    /// The same for a project. A folder that is one already stays as it is.
+    /// The same for a project.
     pub fn device_project(
         &self,
         id: ProjectId,
-        path: String,
-        name: Option<String>,
+        name: &str,
+        folder: Option<String>,
+        icon: Option<NewIcon>,
     ) -> CoreResult<(Project, bool)> {
         check_id(id.as_str())?;
         if let Some(project) = self.with_store(|s| s.project(&id))? {
             return Ok((project, false));
         }
-        self.project_at(id, path, name)
+        let folder = folder.map(|path| PickedFolder {
+            path,
+            own_copy: None,
+        });
+        let folders = folder.into_iter().collect();
+        Ok((self.new_project_as(id, name, folders, icon)?, true))
     }
 
     /// The agents this engine can start, installed or not, but for those the
@@ -230,6 +243,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::SetThreadResolved { .. }
         | Request::RenameProject { .. }
         | Request::RemoveProject { .. }
+        | Request::ArchiveProject { .. }
         | Request::ProbeHarness { .. }
         | Request::ListModels { .. }
         | Request::ListCommands { .. }
@@ -308,7 +322,7 @@ mod tests {
     use super::*;
     use crate::CoreOptions;
     use loft_harness::fake::FakeHarness;
-    use loft_protocol::TerminalId;
+    use loft_protocol::{Stamp, TerminalId};
     use loft_store::Store;
 
     struct Fixture {
@@ -324,6 +338,7 @@ mod tests {
             }
             let options = CoreOptions {
                 chats_dir: dir.path().join("chats"),
+                scratch_dir: dir.path().join("scratch"),
                 attachments_dir: dir.path().join("attachments"),
                 ..CoreOptions::default()
             };
@@ -340,7 +355,7 @@ mod tests {
         fn chat(&self) -> Thread {
             let fake = HarnessId(HarnessId::FAKE.into());
             let id = ThreadId(uuid::Uuid::now_v7().to_string());
-            self.core.device_thread(id, None, fake).unwrap().0
+            self.core.device_thread(id, None, fake, None).unwrap().0
         }
 
         fn file(&self, path: &str, bytes: &[u8]) -> String {
@@ -367,7 +382,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 32, "{named:?}");
+        assert_eq!(named.len(), 33, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {
@@ -404,21 +419,40 @@ mod tests {
         let f = Fixture::new();
         let fake = || HarnessId(HarnessId::FAKE.into());
         let id = ThreadId(uuid::Uuid::now_v7().to_string());
-        let (first, is_new) = f.core.device_thread(id.clone(), None, fake()).unwrap();
+        let (first, is_new) = f
+            .core
+            .device_thread(id.clone(), None, fake(), None)
+            .unwrap();
         assert!(is_new && first.id == id);
-        let (again, is_new) = f.core.device_thread(id, None, fake()).unwrap();
+        let (again, is_new) = f.core.device_thread(id, None, fake(), None).unwrap();
         assert!(!is_new);
         assert_eq!(again, first);
 
-        let path = f.dir.path().join("project").to_string_lossy().into_owned();
+        let path = f.dir.path().join("project");
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.to_string_lossy().into_owned();
         let id = || ProjectId(uuid::Uuid::now_v7().to_string());
-        let (project, is_new) = f.core.device_project(id(), path.clone(), None).unwrap();
+        let first = id();
+        let make = |id, folder, icon| f.core.device_project(id, "Shed", folder, icon).unwrap();
+        let (project, is_new) = make(first.clone(), Some(path.clone()), None);
+        assert!(is_new && project.id == first);
+        let (again, is_new) = make(first, None, None);
+        assert!(!is_new && again == project, "it stays as it was made");
+        // It needs no folder.
+        let stamp = Stamp::named("stamp:moon:moss").unwrap();
+        let (bare, is_new) = make(id(), None, Some(NewIcon::Stamp { stamp }));
         assert!(is_new);
-        // The folder is a project already.
-        let (again, is_new) = f.core.device_project(id(), path, None).unwrap();
-        assert!(!is_new && again.id == project.id);
+        assert_eq!((bare.folders.len(), bare.stamp), (0, stamp));
+        // Nor does a chat without a project.
+        let chat = ThreadId(uuid::Uuid::now_v7().to_string());
+        let there = Some((path, false));
+        let (chat, _) = f.core.device_thread(chat, None, fake(), there).unwrap();
+        assert_eq!(chat.folder.as_ref(), Some(&chat.cwd));
+        assert_eq!(chat.cwd, project.root_path);
         let thread = ThreadId(uuid::Uuid::now_v7().to_string());
-        let in_project = f.core.device_thread(thread, Some(&project.id), fake());
+        let in_project = f
+            .core
+            .device_thread(thread, Some(&project.id), fake(), None);
         assert_eq!(in_project.unwrap().0.project_id, project.id);
     }
 
@@ -428,6 +462,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut options = CoreOptions {
             chats_dir: dir.path().join("chats"),
+            scratch_dir: dir.path().join("scratch"),
             ..CoreOptions::default()
         };
         options.config.harness.claude.enabled = false;
@@ -435,7 +470,7 @@ mod tests {
         let core = Core::new(store, vec![Arc::new(FakeHarness)], options);
         let id = ThreadId(uuid::Uuid::now_v7().to_string());
         let claude = HarnessId(HarnessId::CLAUDE.into());
-        let off = core.device_thread(id.clone(), None, claude);
+        let off = core.device_thread(id.clone(), None, claude, None);
         assert_eq!(off.unwrap_err().message, "this agent is turned off");
         assert!(core.with_store(|s| s.thread(&id)).unwrap().is_none());
     }
@@ -452,10 +487,12 @@ mod tests {
             "0198f0a0000070008000000000000001",
         ] {
             let fake = HarnessId(HarnessId::FAKE.into());
-            let thread = f.core.device_thread(ThreadId(id.into()), None, fake);
+            let thread = f.core.device_thread(ThreadId(id.into()), None, fake, None);
             assert_eq!(code(thread), ErrorCode::BadRequest, "{id}");
             let path = f.dir.path().to_string_lossy().into_owned();
-            let project = f.core.device_project(ProjectId(id.into()), path, None);
+            let project = f
+                .core
+                .device_project(ProjectId(id.into()), "x", Some(path), None);
             assert_eq!(code(project), ErrorCode::BadRequest, "{id}");
         }
     }

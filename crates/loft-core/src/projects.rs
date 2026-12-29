@@ -1811,16 +1811,17 @@ impl Core {
             ));
         }
         let harness = self.projects_harness(&project, harness);
-        let mut thread = self.new_thread(
+        // It works right in the project's folder: it does next to nothing
+        // there itself.
+        self.check_not_archived(&project)?;
+        let mut thread = self.new_thread_at(
+            self.coordinators_place(&project)?,
             ThreadId::new(),
             &project,
             harness,
             Some("Coordinator".to_owned()),
         )?;
         thread.role = Some(ThreadRole::Coordinator);
-        // It works right in the project's folder: it does next to nothing
-        // there itself.
-        thread.workspace = loft_protocol::ThreadWorkspace::Local;
         let created = Event::ThreadCreated {
             thread: thread.clone(),
         };

@@ -2,12 +2,13 @@
 //! A new project on another machine: where it lives, and which folder there it is about.
 
 use super::super::*;
+use super::page::PICTURE_MARK;
 use super::said;
 use super::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, WindowExt as _};
-use gpui_kit::{Div, WeakEntity};
-use loft_protocol::{MachineFolder, MachineFolders};
+use gpui_kit::{Div, EventEmitter};
+use loft_protocol::{MachineFolder, MachineFolders, NewIcon};
 
 /// Of the folders used there last.
 const RECENT: usize = 4;
@@ -685,20 +686,23 @@ pub(crate) fn where_tiles(
     )
 }
 
-struct NewProject {
+/// A project that is to be made on another machine: where in it, and the making. The sheet around it has the name and the icon.
+pub(crate) struct Elsewhere {
     store: Entity<AppStore>,
-    view: WeakEntity<WorkspaceView>,
-    name: Entity<InputState>,
     looker: Looker,
     folder: Option<MachineFolder>,
     /// One that was found by looking through all folders, in front.
     added: Option<MachineFolder>,
     is_making: bool,
-    problem: Option<String>,
-    _subs: Vec<Subscription>,
+    _sub: Subscription,
 }
 
-impl Looks for NewProject {
+/// The person picked another folder there, or none. With what a project would be called after it.
+pub(crate) struct PickedThere(pub Option<String>);
+
+impl EventEmitter<PickedThere> for Elsewhere {}
+
+impl Looks for Elsewhere {
     fn looker(&mut self) -> &mut Looker {
         &mut self.looker
     }
@@ -708,157 +712,117 @@ impl Looks for NewProject {
     }
 }
 
-/// "New project" on another machine.
-pub(crate) fn open(
-    store: &Entity<AppStore>,
-    machine: String,
-    view: WeakEntity<WorkspaceView>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
-    name.update(cx, |name, cx| name.focus(window, cx));
-    let sheet = cx.new(|cx| {
-        let enter = |this: &mut NewProject,
-                     _: &Entity<InputState>,
-                     event: &InputEvent,
-                     window: &mut Window,
-                     cx: &mut Context<NewProject>| {
-            match event {
-                InputEvent::PressEnter { .. } => this.make(window, cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            }
-        };
-        let subs = vec![
-            cx.subscribe_in(&name, window, enter),
-            cx.observe(store, |this: &mut NewProject, _, cx| {
-                this.look_again(cx);
-                cx.notify();
-            }),
-        ];
-        let mut sheet = NewProject {
+impl Elsewhere {
+    pub fn new(store: &Entity<AppStore>, machine: String, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(store, |this: &mut Self, _, cx| {
+            this.look_again(cx);
+            cx.notify();
+        });
+        let mut this = Self {
             store: store.clone(),
-            view,
-            name,
-            looker: Looker::new(String::new()),
+            looker: Looker::new(machine.clone()),
             folder: None,
             added: None,
             is_making: false,
-            problem: None,
-            _subs: subs,
+            _sub: sub,
         };
-        sheet.go_to(machine, cx);
-        sheet
-    });
-    window.open_dialog(cx, move |dialog, _, _| {
-        let entered = sheet.clone();
-        dialog
-            .centered()
-            .w(px(480.))
-            .title("New project")
-            .child(sheet.clone())
-            // (Return creates it, wherever it is pressed. It closes once it is made.)
-            .on_ok(move |_, window, cx| {
-                let entered = entered.clone();
-                window.defer(cx, move |window, cx| {
-                    entered.update(cx, |sheet, cx| sheet.make(window, cx));
-                });
-                false
-            })
-    });
-}
-
-impl NewProject {
-    fn go_to(&mut self, machine: String, cx: &mut Context<Self>) {
-        if machine == self.looker.machine || self.is_making {
-            return;
-        }
-        // (A folder of one machine means nothing on another.)
-        self.looker = Looker::new(machine.clone());
-        (self.folder, self.added, self.problem) = (None, None, None);
-        self.look(None, cx);
-        self.store
-            .update(cx, |s, cx| s.look_for_agents(&machine, cx));
+        this.look(None, cx);
+        store.update(cx, |s, cx| s.look_for_agents(&machine, cx));
+        this
     }
 
-    /// What it would be called.
-    fn called(&self, cx: &App) -> String {
-        let name = self.name.read(cx).value().trim().to_owned();
-        match &self.folder {
-            Some(folder) if name.is_empty() => crate::command_text::line(&folder.name, 200),
-            _ => name,
+    pub fn machine(&self) -> &str {
+        &self.looker.machine
+    }
+
+    fn there<'a>(&self, cx: &'a App) -> Option<&'a Machine> {
+        self.store.read(cx).other_machines.get(self.machine())
+    }
+
+    /// It was taken off the list meanwhile.
+    pub fn is_gone(&self, cx: &App) -> bool {
+        self.there(cx).is_none()
+    }
+
+    /// "FOLDER ON MAC MINI (OPTIONAL)".
+    pub fn heading(&self, cx: &App) -> String {
+        let there = self.there(cx);
+        let name = there.map_or_else(String::new, |m| m.name.to_uppercase());
+        match there.is_some_and(|m| m.needs_folder) {
+            true => format!("FOLDER ON {name}"),
+            false => format!("FOLDER ON {name} (OPTIONAL)"),
         }
     }
 
-    fn may_make(&self, cx: &App) -> bool {
-        let store = self.store.read(cx);
-        let Some(machine) = store.other_machines.get(&self.looker.machine) else {
-            return false;
-        };
+    /// Why nothing can be made there now.
+    pub fn problem(&self, cx: &App) -> Option<String> {
+        self.there(cx).and_then(|m| said::as_a_place(m, now_ms()).1)
+    }
+
+    pub fn may_make(&self, cx: &App) -> bool {
+        let there = self.there(cx);
         !self.is_making
-            && said::as_a_place(machine, now_ms()).1.is_none()
-            && self.called(cx).chars().any(char::is_alphabetic)
-            && (!machine.needs_folder || self.folder.is_some())
+            && self.problem(cx).is_none()
+            && there.is_some_and(|m| !m.needs_folder || self.folder.is_some())
     }
 
-    fn make(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.called(cx);
+    /// `then` hears whether that machine made it. It is opened as soon as it is in the list, if the person did nothing else meanwhile.
+    pub fn make(
+        &mut self,
+        name: String,
+        icon: &NewIcon,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+    ) {
         let store = self.store.read(cx);
-        let Some(machine) = store.other_machines.get(&self.looker.machine) else {
-            self.problem = Some("That machine isn\u{2019}t in your list any more.".into());
-            return cx.notify();
-        };
-        if !self.may_make(cx) {
+        let Some(machine) = self.there(cx).filter(|_| self.may_make(cx)) else {
             return;
-        }
-        let agents = machine.agents.iter().flatten();
+        };
         let usual = &store.default_harness;
-        let agent =
-            (agents.clone().find(|agent| agent.kind == *usual)).map(|agent| agent.kind.clone());
-        let (id, key) = (
-            uuid::Uuid::new_v4().to_string().to_uppercase(),
-            machine.id.clone(),
-        );
+        let mut agents = machine.agents.iter().flatten();
+        let agent = agents
+            .find(|agent| agent.kind == *usual)
+            .map(|agent| agent.kind.clone());
+        let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let key = machine.id.clone();
+        let folder = self.folder.as_ref().map(|f| f.path.clone());
         let act = MachineAct::AddProject {
-            folder: self
-                .folder
-                .as_ref()
-                .map(|f| f.path.clone())
-                .unwrap_or_default(),
+            folder: folder.unwrap_or_default(),
             name,
             agent,
-            icon: None,
+            icon: Some(match icon {
+                NewIcon::Stamp { stamp } => stamp.name(),
+                NewIcon::Picture { data } => format!("{PICTURE_MARK}{data}"),
+            }),
             id: id.clone(),
         };
         self.is_making = true;
-        self.problem = None;
-        let (sheet, handle, view) = (cx.weak_entity(), window.window_handle(), self.view.clone());
+        let this = cx.weak_entity();
         self.store.update(cx, |s, cx| {
             let revision = s.selection_revision;
             s.act_there(&key.clone(), act, cx, move |s, result, cx| {
                 // Not once the person went on to something else: what they type there mustn't go to that machine.
-                if result.is_ok() && sheet.upgrade().is_some() && s.selection_revision == revision
-                {
+                let waits = this.upgrade().is_some() && s.selection_revision == revision;
+                if result.is_ok() && waits {
                     let what = What::Project { id, thread: None };
                     s.open_when_there(Place { machine: key, what }, COMES_WITHIN, cx);
                 }
                 cx.defer(move |cx| {
-                    _ = handle.update(cx, |_, window, cx| {
-                        _ = sheet.update(cx, |sheet, cx| {
-                            sheet.is_making = false;
-                            match result {
-                                // (Nothing else can stand over it: while it is made it opens nothing.)
-                                Ok(_) => window.close_dialog(cx),
-                                Err(why) => sheet.problem = Some(why),
-                            }
-                            cx.notify();
-                        });
-                        _ = view.update(cx, |view, cx| view.uncover(cx));
+                    _ = this.update(cx, |this, cx| {
+                        this.is_making = false;
+                        cx.notify();
                     });
+                    then(result.map(|_| ()), cx);
                 });
             });
         });
+        cx.notify();
+    }
+
+    fn take(&mut self, folder: Option<MachineFolder>, cx: &mut Context<Self>) {
+        let name = (folder.as_ref()).map(|f| crate::command_text::line(&f.name, 200));
+        self.folder = folder;
+        cx.emit(PickedThere(name));
         cx.notify();
     }
 
@@ -883,8 +847,7 @@ impl NewProject {
                     }
                     // (A second press takes it back: a folder isn't needed.)
                     let is_it = this.folder.as_ref() == Some(&picked);
-                    this.folder = (!is_it).then(|| picked.clone());
-                    cx.notify();
+                    this.take((!is_it).then(|| picked.clone()), cx);
                 }))
                 .into_any_element()
         });
@@ -922,8 +885,7 @@ impl NewProject {
                 let then = move |folder: MachineFolder, _: &mut Window, cx: &mut App| {
                     _ = sheet.update(cx, |sheet, cx| {
                         sheet.added = Some(folder.clone());
-                        sheet.folder = Some(folder);
-                        cx.notify();
+                        sheet.take(Some(folder), cx);
                     });
                 };
                 choose_folder(&this.store, &machine, at, home, window, cx, then);
@@ -935,96 +897,10 @@ impl NewProject {
     }
 }
 
-fn small_heading(words: String, p: &Palette) -> Div {
-    div()
-        .text_size(side_rows::words(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.muted_foreground)
-        .child(words)
-}
-
-impl Render for NewProject {
+impl Render for Elsewhere {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let sheet = cx.weak_entity();
-        let tiles = where_tiles(
-            &self.store,
-            Some(&self.looker.machine),
-            &p,
-            cx,
-            move |machine, window, cx| {
-                _ = sheet.update(cx, |sheet, cx| match machine {
-                    Some(machine) => sheet.go_to(machine, cx),
-                    None => {
-                        window.close_dialog(cx);
-                        let (view, store) = (sheet.view.clone(), sheet.store.clone());
-                        window.defer(cx, move |window, cx| {
-                            if let Some(view) = view.upgrade() {
-                                crate::new_in::open_sources(view, &store, window, cx);
-                            }
-                        });
-                    }
-                });
-            },
-        );
-        let machine = self.store.read(cx).other_machines.get(&self.looker.machine);
-        let name = machine.map_or_else(String::new, |m| m.name.to_uppercase());
-        let problem = machine.and_then(|m| said::as_a_place(m, now_ms()).1);
-        let (may_be_there, needs_folder) = (
-            machine.is_some() && problem.is_none(),
-            machine.is_some_and(|m| m.needs_folder),
-        );
-        let about = match needs_folder {
-            true => format!("FOLDER ON {name}"),
-            false => format!("FOLDER ON {name} (OPTIONAL)"),
-        };
-        let may_make = self.may_make(cx);
-        let create = Button::new("create")
-            .cursor_pointer()
-            .primary()
-            .label(if self.is_making {
-                "Creating\u{2026}"
-            } else {
-                "Create"
-            })
-            .disabled(!may_make)
-            .on_click(cx.listener(|this, _, window, cx| this.make(window, cx)));
-        #[cfg(all(test, feature = "test-support"))]
-        let create = create.debug_selector(|| "create there".into());
-        let folders = may_be_there.then(|| self.folders(&p, cx));
-        v_flex()
-            .gap(px(22.))
-            .child(Input::new(&self.name))
-            .children(tiles.map(|tiles| {
-                v_flex()
-                    .gap(px(8.))
-                    .child(small_heading("WHERE IT LIVES".into(), &p))
-                    .child(tiles)
-            }))
-            .children(folders.map(|folders| {
-                v_flex()
-                    .gap(px(4.))
-                    .child(small_heading(about, &p).pb(px(4.)))
-                    .children(folders)
-            }))
-            .children(self.problem.clone().or(problem).map(|why| {
-                div()
-                    .text_size(side_rows::words(12.5))
-                    .text_color(p.red)
-                    .child(why)
-            }))
-            .child(
-                h_flex()
-                    .gap(px(10.))
-                    .justify_end()
-                    .child(
-                        Button::new("cancel")
-                            .cursor_pointer()
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(create),
-            )
+        v_flex().gap(px(4.)).children(self.folders(&p, cx))
     }
 }
 

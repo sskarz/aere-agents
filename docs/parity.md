@@ -27,7 +27,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Agents are one side of the browser's sidebar, "Tabs \| Agents", ⌘J (`agents-redesign.md`) | **Differs** by nature: a window of its own with only the agents' side; ⌘J opens the side panel (`ui/workspace/sidebar.rs`) | small | no |
 | "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Has it** (`ui/workspace/sidebar.rs`). ⌥⌘N, which today's app has no use for, starts a thread in the project that shows | – | no |
 | Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Has it** (`ui/workspace/side_lists.rs`, `side_menus.rs`): what the menu still lacks belongs to other rows (coordinator, archive). Pinning is under "More" | – | no |
-| "Archived · N" projects under the list, archive and bring back | **Missing**: projects can only be removed | small | yes |
+| "Archived · N" projects under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
 | Chats list: agent's logo, title, how long ago, last used first, all of them | **Has it** (`ui/workspace/side_lists.rs`). A chat with something new isn't marked in the list, as today | – | no |
 | Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Has it** (`ui/workspace/machines/rows.rs`; the page of a project or chat there, with its question cards, is `page.rs`, `transcript.rs` and `ask.rs` beside it) | – | no |
 | Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Has it** (`ui/workspace/side_menus.rs`): agentloft's own entries are under "More". "Show Files" outside a Mac | – | no |
@@ -46,7 +46,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | "Recent": the last five chats with their state, under the box | **Missing** | small | yes |
 | Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Differs**: one button (logo, model, effort) that opens one window with agents as tabs, models, an effort ladder and the mode (`ui/model_picker.rs`) | medium | yes |
 | Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Differs**: "Read-only (plan)", "Ask before acting", "Auto-accept edits", "Auto", "Full access", "The agent's own default" (`mode_label` in `ui/workspace.rs`) | small | yes |
-| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Differs**: a button picks "No folder" or a project, plus a worktree and base branch picker; a chat outside projects can't get just any folder (`ui/new_in.rs`, `ui/branch_picker.rs`) | medium | yes |
+| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Has it** (`ui/workspace/projects.rs`, `ui/folder_search.rs`, `loft-core/src/named_projects.rs`) | – | no |
 | Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Differs**: "project › title" with the underline, place, pull request, project actions; usage is a button in the message box; no history, + or × | medium | yes |
 | A name being found shows a pen, then writes itself in | **Missing** | small | no |
 | Double-click the name in the header to rename | **Missing** there (the title is text to select); the sidebar can | small | yes |
@@ -109,9 +109,9 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Differs**: a project **is** one folder. "New" makes a git repository; or a local folder, a git address, GitHub (`ui/folder_picker.rs`, `loft-protocol` `Project.root_path`) | large | yes |
-| Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Missing**: favicon, initials or a picture (`ui/project_icon.rs`) | medium | yes |
-| Several folders in one project (`project-spaces.md`) | **In work**: extra folders on the Context tab; the first one is still a must | medium | yes |
+| New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Has it** (`ui/project/sheet.rs`, `loft-protocol/src/project_shape.rs`). A new repository, a git address and GitHub are still there, under "New thread in…" | – | no |
+| Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
+| Several folders in one project (`project-spaces.md`) | **Has it** (`loft-core/src/workbenches.rs`): each thread gets a copy of every folder, or works right in it | – | no |
 | Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Missing**: badge and name only | small | yes |
 | Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Differs**: Threads, Artifacts and Context are tabs in one strip with Files, Changes, Terminal, Browser, Device (`ui/panel/mod.rs`) | medium | yes |
 | Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Differs**: a tab of its own | small | yes |

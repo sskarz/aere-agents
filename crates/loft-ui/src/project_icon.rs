@@ -1,150 +1,236 @@
 // Changed for Aere Agents.
-//! A project's icon: the image chosen for it, else its favicon (found in
-//! the usual places), else its initials on a colour of its own.
+//! A project's icon: one of twelve small drawings on a card in one of six
+//! inks, stuck on a little crooked, or a picture the person chose, cut to
+//! the same card.
 
 use crate::theme::Palette;
 use gpui_kit::{
-    AnyElement, Hsla, IntoElement as _, ObjectFit, ParentElement as _, Styled as _,
-    StyledImage as _, div, img, px,
+    AnyElement, App, Bounds, Hsla, ImageSource, IntoElement, ParentElement as _, Pixels,
+    RenderImage, SharedString, Styled as _, StyledImage as _, TransformationMatrix, Window, canvas,
+    div, img, px, rgb,
 };
+use loft_protocol::{Stamp, StampInk};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use web_time::Instant;
+use std::sync::Arc;
 
-/// How long a lookup is trusted before the folder is checked again.
-const FRESH: Duration = Duration::from_secs(30);
+/// How much of an archived project's icon is left.
+const FADED: f32 = 0.55;
+/// The most drawings and cut pictures kept, before those kept are made anew.
+const MOST_KEPT: usize = 256;
+
+type Drawing = Option<Arc<str>>;
 
 thread_local! {
-    static FOUND: RefCell<HashMap<PathBuf, (Instant, Option<PathBuf>)>> = RefCell::new(HashMap::new());
-    /// Chosen icons, and whether each can be drawn.
-    static CHOSEN: RefCell<HashMap<PathBuf, (Instant, bool)>> = RefCell::new(HashMap::new());
+    static DRAWINGS: RefCell<HashMap<(SharedString, u32), Drawing>> = RefCell::new(HashMap::new());
+    /// By the picture's number in GPUI, and how many pixels wide it is cut.
+    static CUT: RefCell<HashMap<(usize, u32), Arc<RenderImage>>> = RefCell::new(HashMap::new());
 }
 
-/// Whether a chosen icon can be drawn. Asked for every project row on every
-/// paint, and the answer is on the disk: it is trusted as long as a favicon
-/// lookup is.
-fn chosen_drawable(path: &Path) -> bool {
-    let cached = CHOSEN.with(|c| {
-        c.borrow()
-            .get(path)
-            .filter(|(at, _)| at.elapsed() < FRESH)
-            .map(|(_, drawable)| *drawable)
-    });
-    if let Some(drawable) = cached {
-        return drawable;
-    }
-    let drawable = loft_config::icons::drawable(path);
-    CHOSEN.with(|c| {
-        c.borrow_mut()
-            .insert(path.to_path_buf(), (Instant::now(), drawable))
-    });
-    drawable
+pub(crate) fn ink(ink: StampInk, p: &Palette) -> Hsla {
+    let (light, dark) = match ink {
+        StampInk::Red => (0xc22626, 0xff6b6b),
+        StampInk::Blue => (0x23439b, 0x7c9bea),
+        StampInk::Moss => (0x2c5c3b, 0x7fbf8e),
+        StampInk::Ochre => (0xb7791f, 0xf0b657),
+        StampInk::Plum => (0x7a2e6b, 0xd38bc6),
+        StampInk::Ink => return p.foreground,
+    };
+    rgb(if p.dark { dark } else { light }).into()
 }
 
-/// The favicon in a project folder, if it has one.
-pub fn favicon(root: &Path) -> Option<PathBuf> {
-    let cached = FOUND.with(|f| {
-        f.borrow()
-            .get(root)
-            .filter(|(at, _)| at.elapsed() < FRESH)
-            .map(|(_, found)| found.clone())
-    });
-    if let Some(found) = cached {
-        return found;
-    }
-    let found = loft_config::icons::find(root);
-    FOUND.with(|f| {
-        f.borrow_mut()
-            .insert(root.to_path_buf(), (Instant::now(), found.clone()))
-    });
-    found
-}
-
-/// The project's image: chosen, else its favicon. (The desktop app looks on
-/// its own disk; in the browser the daemon looks, see `host::project_icon`.)
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub fn image(project: &loft_protocol::Project) -> Option<PathBuf> {
-    project
-        .icon
-        .as_ref()
-        .map(PathBuf::from)
-        .filter(|p| chosen_drawable(p))
-        .or_else(|| favicon(Path::new(&project.root_path)))
-}
-
-/// "Matter & Why" → "MW"; "agentloft" → "AT" (first and last letter).
-pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let first = |w: &str| w.chars().next().map(|c| c.to_ascii_uppercase());
-    match words.as_slice() {
-        [] => "?".into(),
-        [one] => {
-            let chars: Vec<char> = one.chars().collect();
-            let mut s = String::new();
-            s.extend(chars.first().map(|c| c.to_ascii_uppercase()));
-            if chars.len() > 1 {
-                s.extend(chars.last().map(|c| c.to_ascii_uppercase()));
+/// A drawing made once for each size, in one colour, over the whole of the
+/// (`relative`) element it is in.
+fn drawn(
+    name: impl Into<SharedString>,
+    size: f32,
+    color: Hsla,
+    draw: impl Fn(f32) -> Option<String> + 'static,
+) -> AnyElement {
+    let name = name.into();
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window, cx| {
+            let known = DRAWINGS.with(|all| {
+                let mut all = all.borrow_mut();
+                if all.len() > MOST_KEPT {
+                    all.clear();
+                }
+                let key = (name.clone(), size.to_bits());
+                let new = || draw(size).map(Arc::from);
+                all.entry(key).or_insert_with(new).clone()
+            });
+            let Some(svg) = known else { return };
+            let drawn = window.paint_svg(
+                bounds,
+                name.clone(),
+                Some(svg.as_bytes()),
+                TransformationMatrix::unit(),
+                color,
+                cx,
+            );
+            if let Err(err) = drawn {
+                tracing::warn!("{name}: {err:#}");
             }
-            s
-        }
-        [a, b, ..] => first(a).into_iter().chain(first(b)).collect(),
-    }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
 }
 
-/// A steady colour per project name.
-pub fn color(name: &str) -> Hsla {
-    const HUES: [f32; 8] = [205., 150., 0., 85., 38., 270., 175., 325.];
-    let hash = name
-        .bytes()
-        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    gpui_kit::hsla(HUES[hash as usize % HUES.len()] / 360., 0.75, 0.62, 1.)
+fn square(size: f32) -> gpui_kit::Div {
+    div().relative().flex_none().size(px(size))
+}
+
+pub(crate) fn stamp(stamp: Stamp, size: f32, p: &Palette) -> AnyElement {
+    let color = ink(stamp.ink, p);
+    let id = stamp.shape.id();
+    let fill = color.opacity(if p.dark { 0.24 } else { 0.14 });
+    let lines = move |size| aere_ink::stamp_lines(Some(id), size);
+    square(size)
+        .child(drawn("stamp/card", size, fill, aere_ink::stamp_card))
+        .child(drawn(format!("stamp/{id}"), size, color, lines))
+        .into_any_element()
+}
+
+/// A picture, cut to a stamp's card.
+pub(crate) fn picture(source: ImageSource, size: f32, p: &Palette) -> AnyElement {
+    let cut = ImageSource::Custom(Arc::new(move |window, cx| {
+        let whole = match &source {
+            ImageSource::Render(image) => Ok(image.clone()),
+            ImageSource::Custom(load) => load(window, cx)?,
+            _ => return None,
+        };
+        Some(whole.map(|image| cut(&image, size, window, cx)))
+    }));
+    let edge = |size| aere_ink::stamp_lines(None, size);
+    square(size)
+        .child(
+            img(cut)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(gpui_kit::ObjectFit::Fill),
+        )
+        .child(drawn("stamp/edge", size, p.foreground, edge))
+        .into_any_element()
+}
+
+/// The picture as large as it is drawn, with what lies outside of the card
+/// left out.
+fn cut(image: &Arc<RenderImage>, size: f32, window: &mut Window, cx: &mut App) -> Arc<RenderImage> {
+    let side = (size * window.scale_factor()).round().max(1.) as u32;
+    let key = (image.id.0, side);
+    if let Some(known) = CUT.with(|all| all.borrow().get(&key).cloned()) {
+        return known;
+    }
+    let old = CUT.with(|all| {
+        let mut all = all.borrow_mut();
+        let is_full = all.len() > MOST_KEPT;
+        is_full.then(|| std::mem::take(&mut *all))
+    });
+    for (_, image) in old.into_iter().flatten() {
+        cx.drop_image(image, Some(window));
+    }
+    let (w, h) = (image.size(0).width.0 as u32, image.size(0).height.0 as u32);
+    let pixels = image.as_bytes(0).unwrap_or_default();
+    // (GPUI's pixels have blue first, and so has what comes out.)
+    let new = image::Frame::new(cut_pixels(pixels, w, h, side));
+    let new = Arc::new(RenderImage::new(vec![new]));
+    CUT.with(|all| all.borrow_mut().insert(key, new.clone()));
+    new
+}
+
+fn cut_pixels(pixels: &[u8], w: u32, h: u32, side: u32) -> image::RgbaImage {
+    /// So many looks into the picture for each pixel, each way.
+    const LOOKS: u32 = 4;
+    let is_whole = w > 0 && h > 0 && pixels.len() as u64 == u64::from(w) * u64::from(h) * 4;
+    let card = side as f32;
+    // The picture fills the card: of the longer way its middle shows.
+    let shown = w.min(h) as f32;
+    let (left, top) = ((w as f32 - shown) / 2., (h as f32 - shown) / 2.);
+    let look = |x: f32, y: f32| {
+        let (u, v) = aere_ink::stamp_place(card, x, y);
+        let on = |from: f32, at: f32, most: u32| {
+            ((from + at.clamp(0., 1.) * shown) as u32).min(most - 1) as usize
+        };
+        let at = (on(top, v, h) * w as usize + on(left, u, w)) * 4;
+        &pixels[at..at + 4]
+    };
+    image::RgbaImage::from_fn(side, side, |x, y| {
+        let cover = aere_ink::stamp_cover(card, x as f32 + 0.5, y as f32 + 0.5);
+        if cover <= 0. || !is_whole {
+            return image::Rgba([0; 4]);
+        }
+        let mut sum = [0u32; 4];
+        for n in 0..LOOKS * LOOKS {
+            let part = |n: u32| (n as f32 + 0.5) / LOOKS as f32;
+            let seen = look(x as f32 + part(n % LOOKS), y as f32 + part(n / LOOKS));
+            let alpha = u32::from(seen[3]);
+            for (sum, seen) in sum.iter_mut().zip(seen) {
+                *sum += u32::from(*seen) * alpha;
+            }
+            // (The alpha itself isn't weighed.)
+            sum[3] = sum[3] + alpha - alpha * alpha;
+        }
+        let of = |part: u32| part.checked_div(sum[3]).unwrap_or(0).min(255) as u8;
+        let alpha = sum[3] as f32 / (LOOKS * LOOKS) as f32 * cover;
+        image::Rgba([of(sum[0]), of(sum[1]), of(sum[2]), alpha.round() as u8])
+    })
 }
 
 /// The project's icon, `size` points square.
 pub fn badge(project: &loft_protocol::Project, size: f32, p: &Palette) -> AnyElement {
-    match crate::host::project_icon(project) {
-        Some(source) => div()
-            .size(px(size))
-            .flex_none()
-            .rounded(px(size * 0.24))
-            .overflow_hidden()
-            .child(img(source).size_full().object_fit(ObjectFit::Contain))
-            .into_any_element(),
-        None => initials_badge(&project.name, size, p),
+    let chosen = project.icon.as_ref();
+    let icon = match chosen.and_then(|_| crate::host::project_icon(project)) {
+        Some(source) => picture(source, size, p),
+        None => stamp(project.stamp, size, p),
+    };
+    match project.is_archived {
+        true => square(size).opacity(FADED).child(icon).into_any_element(),
+        false => icon,
     }
 }
 
-/// Initials on the project's colour.
-pub fn initials_badge(name: &str, size: f32, p: &Palette) -> AnyElement {
-    let c = color(name);
-    // Dark letters on light paper, light ones on dark.
-    let mut ink = c;
-    ink.l = if p.background.l > 0.5 { 0.3 } else { 0.78 };
+/// The loop drawn round the one that is picked, over the whole of the
+/// (`relative`) element it is in, `size` points square.
+pub(crate) fn picked(size: f32, p: &Palette) -> AnyElement {
+    let round = |size| aere_ink::picked_loop(size, size, 1.6, 10);
+    drawn("stamp/picked", size, p.red, round)
+}
+
+/// One of the six inks, to pick.
+pub(crate) fn dot(of: StampInk, size: f32, p: &Palette) -> AnyElement {
     div()
         .size(px(size))
-        .flex_none()
-        .rounded(px(size * 0.24))
-        .bg(c.opacity(0.18))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(size * 0.45))
-        .font_weight(gpui_kit::FontWeight::BOLD)
-        .text_color(ink)
-        .child(initials(name))
+        .rounded_full()
+        .bg(ink(of, p))
         .into_any_element()
 }
 
-/// Forget cached lookups (after an icon changes).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub fn forget() {
-    FOUND.with(|f| f.borrow_mut().clear());
-    CHOSEN.with(|c| c.borrow_mut().clear());
+/// The largest side of a picture made for an icon, in pixels.
+#[cfg(not(target_arch = "wasm32"))]
+const SIDE: u32 = 128;
+/// The largest file a picture is taken from.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+
+/// The picture in a file, made small for an icon. It reads and decodes: not
+/// for the main thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn from_file(path: std::path::PathBuf) -> anyhow::Result<loft_protocol::NewIcon> {
+    use base64::Engine as _;
+    anyhow::ensure!(
+        std::fs::metadata(&path)?.len() <= MAX_FILE,
+        "the picture's file is too large"
+    );
+    let png = crate::pictures::small_png(&path, SIDE).await?;
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    Ok(loft_protocol::NewIcon::Picture { data })
 }
 
 #[cfg(test)]
@@ -152,9 +238,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initials_read_like_names() {
-        assert_eq!(initials("Matter & Why"), "MW");
-        assert_eq!(initials("agentloft"), "AT");
-        assert_eq!(initials("stickfigure-studio"), "SS");
+    fn a_picture_is_cut_to_the_card_and_fills_it() {
+        // Twice as wide as high: green at both ends, red in the middle.
+        let (w, h) = (80, 40);
+        let wide = image::RgbaImage::from_fn(w, h, |x, _| match x {
+            20..60 => image::Rgba([200, 0, 0, 255]),
+            _ => image::Rgba([0, 200, 0, 255]),
+        });
+        let cut = cut_pixels(wide.as_raw(), w, h, 44);
+        assert_eq!(cut.dimensions(), (44, 44));
+        assert_eq!(cut.get_pixel(0, 0).0[3], 0);
+        assert_eq!(cut.get_pixel(43, 43).0[3], 0);
+        assert_eq!(cut.get_pixel(22, 22).0, [200, 0, 0, 255]);
+        // What is cut off is the ends.
+        assert!(cut.pixels().all(|p| p.0[3] < 250 || p.0[1] == 0));
+    }
+
+    #[test]
+    fn half_clear_pixels_keep_their_colour() {
+        let clear = image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 128]));
+        let cut = cut_pixels(clear.as_raw(), 8, 8, 20);
+        assert_eq!(cut.get_pixel(10, 10).0, [10, 20, 30, 128]);
+    }
+
+    #[test]
+    fn what_is_no_picture_is_nothing() {
+        for (pixels, w, h) in [(&[][..], 0, 0), (&[1, 2, 3][..], 4, 4), (&[][..], 5, 0)] {
+            let cut = cut_pixels(pixels, w, h, 16);
+            assert!(cut.pixels().all(|p| p.0 == [0; 4]));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_chosen_picture_is_made_small() {
+        use base64::Engine as _;
+        use futures::executor::block_on;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.png");
+        image::RgbaImage::from_pixel(900, 300, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+        let loft_protocol::NewIcon::Picture { data } = block_on(from_file(path)).unwrap() else {
+            panic!("no picture");
+        };
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let small = image::load_from_memory(&png).unwrap();
+        assert_eq!((small.width(), small.height()), (128, 43));
+
+        let words = dir.path().join("words.png");
+        std::fs::write(&words, "not a picture").unwrap();
+        assert!(block_on(from_file(words)).is_err());
+        assert!(block_on(from_file(dir.path().join("gone.png"))).is_err());
     }
 }

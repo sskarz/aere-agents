@@ -513,11 +513,7 @@ fn a_project_is_made_there_in_a_folder_of_its(cx: &mut TestAppContext) {
         }),
         _ => Ok(Response::Ok),
     });
-    let (view, store) = (app.view.downgrade(), app.store.clone());
-    app.cx.update(|window, cx| {
-        crate::workspace::machines::new_project_there(&store, MINI.into(), view, window, cx)
-    });
-    app.settles();
+    new_project(&mut app);
     assert!(app.sees("where Mac mini"));
     app.clicks("other folder");
     app.settles();
@@ -526,7 +522,7 @@ fn a_project_is_made_there_in_a_folder_of_its(cx: &mut TestAppContext) {
     app.settles();
     app.acts();
     // The folder's name does while there is no other.
-    app.clicks("create there");
+    app.clicks("project create");
     let acts = app.acts();
     let [
         MachineAct::AddProject {
@@ -619,9 +615,9 @@ fn nothing_goes_on_where_nobody_hears_of_it(cx: &mut TestAppContext) {
 }
 
 fn new_project(app: &mut Shown) {
-    let (view, store) = (app.view.downgrade(), app.store.clone());
+    let store = app.store.clone();
     app.cx.update(|window, cx| {
-        crate::workspace::machines::new_project_there(&store, MINI.into(), view, window, cx)
+        crate::project::sheet::new_project_on(&store, Some(MINI.into()), window, cx)
     });
     app.settles();
     app.acts();
@@ -651,12 +647,12 @@ fn return_makes_a_project_only_when_it_can_be_made(cx: &mut TestAppContext) {
     app.writes_in("Shed");
     app.keys("enter");
     assert_eq!(app.acts(), [], "it needs a folder");
-    assert!(app.sees("create there"), "and stays open");
+    assert!(app.sees("project create"), "and stays open");
     app.clicks("folder code");
     app.keys("enter");
     assert_eq!(app.acts().len(), 1);
     app.settles();
-    assert!(app.sees("create there"), "it says why it wasn't made");
+    assert!(app.sees("project create"), "it says why it wasn't made");
 }
 
 /// A machine may take its time. What the person does meanwhile isn't interrupted.
@@ -667,14 +663,14 @@ fn a_project_that_comes_late_doesnt_open_by_itself(cx: &mut TestAppContext) {
     new_project(&mut app);
     app.writes_in("Shed");
     built::is_on_its_way();
-    app.clicks("create there");
+    app.clicks("project create");
     let acts = app.acts();
     let [MachineAct::AddProject { id, .. }] = &acts[..] else {
         panic!("{acts:?}")
     };
     app.keys("escape");
     app.settles();
-    assert!(!app.sees("create there"));
+    assert!(!app.sees("project create"));
     built::arrives();
     let mut made = notes();
     made["id"] = json!(id);
@@ -714,10 +710,68 @@ fn return_uses_the_folder_that_was_picked(cx: &mut TestAppContext) {
     app.keys("enter");
     app.settles();
     assert!(!app.sees("use folder"));
-    app.clicks("create there");
+    app.clicks("project create");
     let acts = app.acts();
     assert!(
         matches!(&acts[..], [MachineAct::AddProject { folder, .. }] if folder == "/Users/a/code"),
         "{acts:?}"
+    );
+}
+
+#[gpui::test]
+fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let opens = |app: &mut Shown| {
+        app.view.clone().update_in(app.cx, |view, window, cx| {
+            view.new_project(vec![], None, window, cx)
+        });
+        app.settles();
+    };
+    let answers = app.has_machines(vec![]);
+    opens(&mut app);
+    assert!(app.sees("project sheet") && !app.sees("where Mac mini"));
+    app.keys("escape");
+    app.settles();
+    app.hears_machines(vec![machine(json!({}))]);
+    opens(&mut app);
+    assert!(app.sees("where Mac mini") && !app.sees("other folder"));
+    let folder = |name: &str| json!({"path": format!("/Users/a/{name}"), "name": name, "is_git": false});
+    let folders = json!({"path": "/Users/a", "recent": [folder("code"), folder("music")], "folders": [], "is_cut": false});
+    let folders: MachineFolders = serde_json::from_value(folders).unwrap();
+    *answers.borrow_mut() = Box::new(move |act| match act {
+        MachineAct::Folders { .. } => Ok(Response::MachineFolders {
+            folders: folders.clone(),
+        }),
+        _ => Err(ErrorBody::new(
+            loft_protocol::ErrorCode::Conflict,
+            "Its disk is full.",
+        )),
+    });
+    app.clicks("where Mac mini");
+    app.settles();
+    app.acts();
+    // Another folder brings its own name, but not over one that was typed.
+    app.clicks("folder code");
+    app.clicks("folder music");
+    app.clicks("project create");
+    let acts = app.acts();
+    let [MachineAct::AddProject { name, icon, .. }] = &acts[..] else {
+        panic!("{acts:?}")
+    };
+    assert_eq!(name, "music");
+    assert!(icon.as_ref().is_some_and(|icon| icon.starts_with("stamp:")));
+    app.settles();
+    assert!(app.sees("project sheet"), "it says why it couldn't be made");
+    // The machine is taken off the list: it is a project here again.
+    app.hears_machines(vec![]);
+    app.settles();
+    assert!(app.sees("project sheet") && !app.sees("other folder"));
+    built::sent();
+    app.clicks("project create");
+    app.settles();
+    let sent = built::sent();
+    assert!(
+        sent.iter().any(|it| matches!(it, Request::NewProject { name, .. } if name == "music")),
+        "{sent:?}"
     );
 }

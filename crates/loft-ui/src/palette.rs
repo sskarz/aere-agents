@@ -662,6 +662,9 @@ fn build(
                 crate::windows::open(None, crate::windows::Placement::Window, cx);
             },
         ),
+        entry("New project…", IconName::Plus, None, |v, window, cx| {
+            v.new_project(vec![], None, window, cx)
+        }),
         entry(
             "Add project…",
             IconName::FolderPlus,
@@ -759,7 +762,7 @@ fn build(
         .workspace
         .projects
         .iter()
-        .filter(|p| !store.is_chats(p))
+        .filter(|p| !store.is_chats(p) && !p.is_archived)
         .map(|p| {
             let id = p.id.clone();
             let mut e = entry(
@@ -768,7 +771,9 @@ fn build(
                 None,
                 move |v, _, cx| v.new_thread(Some(id.clone()), None, cx),
             );
-            e.item = e.item.keywords(["project".to_owned(), p.root_path.clone()]);
+            e.item = e
+                .item
+                .keywords(["project".to_owned(), crate::workspace::folders_of(p)]);
             e
         })
         .collect();

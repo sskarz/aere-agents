@@ -22,7 +22,8 @@ use crate::text::one_line;
 const MAX_LOOKS: usize = 64;
 const MAX_NAME: usize = 80;
 const MAX_FOLDER: usize = 4_096;
-const MAX_ICON: usize = 64 * 1024;
+// (A picture is at most 128 points wide.)
+const MAX_ICON: usize = 96 * 1024;
 const NOT_THAT: &str = "That can\u{2019}t be done there.";
 
 /// What came of it: folders where some were asked for, or why it wasn't done.

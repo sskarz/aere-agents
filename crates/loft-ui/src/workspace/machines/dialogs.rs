@@ -70,19 +70,15 @@ pub(super) fn new_menu(
                 })
         };
         let project = {
-            let (store, machine, view) = (store.clone(), machine.clone(), view.clone());
+            let (store, machine) = (store.clone(), machine.clone());
             PopupMenuItem::new("New Project\u{2026}")
                 .disabled(!is_on)
                 .on_click(move |_, window, cx| {
-                    let (store, machine, view) = (store.clone(), machine.clone(), view.clone());
+                    let (store, machine) = (store.clone(), machine.clone());
                     // (Once the menu is gone, so that the field has the keys.)
                     window.defer(cx, move |window, cx| {
-                        if machine != HERE {
-                            return make::open(&store, machine, view, window, cx);
-                        }
-                        if let Some(view) = view.upgrade() {
-                            crate::new_in::open_sources(view, &store, window, cx);
-                        }
+                        let there = Some(machine).filter(|machine| machine != HERE);
+                        crate::project::sheet::new_project_on(&store, there, window, cx);
                     });
                 })
         };

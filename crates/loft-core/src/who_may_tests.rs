@@ -133,6 +133,7 @@ impl Fixture {
                 paths: Some(loft_config::Paths::new(path("home"))),
                 projects_dir: path("projects"),
                 chats_dir: path("chats"),
+                scratch_dir: path("scratch"),
                 attachments_dir: path("attachments"),
                 secrets_dir: path("secrets"),
                 worktrees_dir: path("worktrees"),
@@ -493,6 +494,8 @@ async fn a_chats_agent_cannot_read_other_chats() {
             .core
             .handle(Request::CreateChat {
                 harness: HarnessId(HarnessId::FAKE.into()),
+                folder: None,
+                own_copy: false,
             })
             .await
             .unwrap()
@@ -1108,6 +1111,8 @@ async fn a_chats_pages_open_only_its_own_files() {
     let f = Fixture::new().await;
     let chat = Request::CreateChat {
         harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
     };
     let chat = thread_in(f.core.handle(chat).await);
     let roots = |t: &Thread| f.core.drive_options(Some(t)).file_roots;

@@ -84,9 +84,12 @@ mod find;
 mod handoff;
 mod leaving;
 pub(crate) mod machines;
+mod projects;
+pub(crate) use projects::{Opens, folders_of};
 mod side_lists;
 mod side_menus;
 mod side_rows;
+pub(crate) use side_rows::spaced;
 pub(crate) mod sidebar;
 mod sides;
 pub use compose::QuoteSelection;
@@ -261,6 +264,7 @@ pub struct WorkspaceView {
     /// Open the folder browser on the next render (asked for without a
     /// window at hand).
     pending_add_project: bool,
+    projects: projects::Projects,
     /// The floating mini browser, shown when an agent drives the browser
     /// while the panel isn't showing it.
     browser_preview: bool,
@@ -562,6 +566,7 @@ impl WorkspaceView {
             completion_seq: 0,
             composing: Default::default(),
             pending_add_project: false,
+            projects: Default::default(),
             browser_preview: false,
             browser_preview_page: None,
             handoffs: Default::default(),
@@ -963,6 +968,23 @@ impl WorkspaceView {
                 if let Some(id) = found.map(|p| p.id.clone()) {
                     self.store.update(cx, |s, cx| s.open_project(id, cx));
                 }
+            }
+            // `newproject[:<folder>]`: the New project sheet.
+            Some(("newproject", folder)) => {
+                self.new_project(vec![folder.to_owned()], None, window, cx);
+            }
+            None if dev == "newproject" => self.new_project(vec![], None, window, cx),
+            // `projecticon:<name>`: its page, with what its icon is picked from.
+            Some(("projecticon", name)) => {
+                let store = self.store.read(cx);
+                let found = store.workspace.projects.iter().find(|p| p.name == name);
+                if let Some(id) = found.map(|p| p.id.clone()) {
+                    self.change_icon(id, cx);
+                }
+            }
+            // `newchat`: a chat outside projects.
+            None if dev == "newchat" => {
+                (self.store).update(cx, |store, cx| store.new_chat(None, cx));
             }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
             // (`right_option`…), through AppKit like the keyboard's.
@@ -2776,7 +2798,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
         steer: bool,
     ) {
-        if self.submit_while_dictating(thread_id, window, cx, steer) {
+        // (What was typed before its project was put away stays.)
+        if self.store.read(cx).is_put_away(thread_id)
+            || self.submit_while_dictating(thread_id, window, cx, steer)
+        {
             return;
         }
         let typed = composer.read(cx).value().trim().to_owned();
@@ -3735,18 +3760,11 @@ impl WorkspaceView {
         let store = self.store.clone();
         let picker = cx.new(|cx| FolderPicker::new(store, window, cx));
         let sub = cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
-            if let FolderPickerEvent::Pick(path) = event {
-                let path = path.to_string_lossy().into_owned();
-                let from = from.clone();
-                this.store.update(cx, |s, cx| match from {
-                    None => s.add_project(path, cx),
-                    from => {
-                        let request = loft_protocol::Request::AddProject { path, name: None };
-                        s.make_project(request, from, cx)
-                    }
-                });
-            }
             window.close_dialog(cx);
+            if let FolderPickerEvent::Pick(path) = event {
+                let folders = vec![path.to_string_lossy().into_owned()];
+                this.new_project(folders, from.clone(), window, cx);
+            }
         });
         self._subs.push(sub);
         let focus = picker.read(cx).focus_handle(cx);
@@ -4929,7 +4947,8 @@ impl WorkspaceView {
                 title.filter(|(_, t)| t.is_started() || t.parent.is_some() || t.is_coordinator()),
                 |d, (project, thread)| {
                     if thread.is_coordinator() {
-                        return d.child(project_name(&project, p));
+                        let icon = self.page_icon(&project, 26., p, cx);
+                        return d.child(project_name(&project, icon, p));
                     }
                     let project = Some(project)
                         .filter(|project| !narrow && !self.store.read(cx).is_chats(project));
@@ -5269,6 +5288,7 @@ impl WorkspaceView {
                 && !window.has_active_dialog(cx)
                 // (Nor from a name that is being typed.)
                 && self.renaming.is_none()
+                && !self.store.read(cx).is_put_away(&thread.read(cx).id)
             {
                 composer.update(cx, |c, cx| c.focus(window, cx));
             }
@@ -5278,6 +5298,8 @@ impl WorkspaceView {
         let pending = thread.read(cx).model.as_ref().and_then(|m| {
             (m.items.is_empty()
                 && m.thread.parent.is_none()
+                // (A chat outside projects says where it works on a line of its own.)
+                && m.thread.folder.is_none()
                 && m.thread.workspace.is_new_worktree())
             .then(|| {
                 (
@@ -5303,6 +5325,17 @@ impl WorkspaceView {
             }
             None => None,
         };
+        let chat = (thread.read(cx).model.as_ref()).map(|m| {
+            (
+                m.thread.clone(),
+                !m.items.is_empty() || m.thread.parent.is_some(),
+            )
+        });
+        let folder_line = chat
+            .as_ref()
+            .and_then(|(chat, has_begun)| self.folder_line(chat, *has_begun, p, window, cx));
+        let archived = chat.and_then(|(chat, _)| self.archived_strip(&chat.id, p, cx));
+        let is_put_away = archived.is_some();
         let fork_parent = thread
             .read(cx)
             .model
@@ -5649,7 +5682,7 @@ impl WorkspaceView {
         // Under the message box of a chat that hasn't begun: where it works.
         // (A coordinator is always in its project's.)
         let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();
-        let place = (empty && has_place).then(|| {
+        let place = (empty && has_place && folder_line.is_none()).then(|| {
             let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
             let folder = project.clone().unwrap_or_else(|| "No folder".into());
             h_flex()
@@ -5700,6 +5733,7 @@ impl WorkspaceView {
             ))
             // Its edges and corners resize the floating device.
             .on_drag_move(cx.listener(Self::resize_device_card))
+            .children(archived)
             .child(
                 div()
                     .flex_1()
@@ -5807,6 +5841,7 @@ impl WorkspaceView {
                                     .p(px(10.))
                                     .gap_2()
                                     .child(ink::sheet(p.foreground, p))
+                                    .when(is_put_away, |d| d.opacity(0.55))
                                     // While completions show, ↑/↓/⏎/⇥/esc drive them
                                     // instead of the textarea.
                                     // With nothing typed (or a recalled prompt
@@ -5946,6 +5981,7 @@ impl WorkspaceView {
                                             })
                                             .child(
                                                 Textarea::new(&composer)
+                                                    .readonly(is_put_away)
                                                     .appearance(false)
                                                     .text_base(),
                                             )
@@ -6042,8 +6078,13 @@ impl WorkspaceView {
                                                     )
                                                     .child(action),
                                             ),
-                                    ),
+                                    )
+                                    // Nothing goes on in a project that was put away.
+                                    .when(is_put_away, |d| {
+                                        d.child(div().absolute().inset_0().occlude())
+                                    }),
                             )
+                            .children(folder_line)
                             .children(place),
                     ),
             )
@@ -6678,15 +6719,24 @@ pub(crate) fn place_of(
         }
         // Cleaned up; the next message makes a new one.
         ThreadWorkspace::Released { base, .. } => (IconName::GitMerge, Some(format!("In {base}"))),
-        // A chat's own folder has a name only the daemon reads.
+        ThreadWorkspace::NewWorkbench { parts } => {
+            (IconName::Folder, Some(format!("{} folders", parts.len())))
+        }
+        ThreadWorkspace::Workbench { parts, .. } => {
+            (IconName::Folder, Some(format!("{} folders", parts.len())))
+        }
+        // A folder that Aere made has a name only the daemon reads.
         ThreadWorkspace::Local => {
             let mut projects = store.workspace.projects.iter();
-            let in_project = projects.any(|p| p.id == thread.project_id && !store.is_chats(p));
-            let name = std::path::Path::new(&thread.cwd).file_name();
-            let name = name.filter(|_| in_project);
+            let project = projects.find(|p| p.id == thread.project_id);
+            let its_first = project.and_then(|p| p.folders.first());
+            let its_first = its_first
+                .map(|f| &f.path)
+                .filter(|path| **path == thread.cwd);
+            let folder = thread.folder.as_ref().or(its_first);
             (
                 IconName::Folder,
-                name.map(|name| name.to_string_lossy().into_owned()),
+                folder.map(|path| loft_protocol::folder_name(path).to_owned()),
             )
         }
     }
@@ -6707,13 +6757,13 @@ pub(crate) fn mark_of(
 }
 
 /// What a project's page is headed by.
-fn project_name(project: &loft_protocol::Project, p: &Palette) -> AnyElement {
+fn project_name(project: &loft_protocol::Project, icon: AnyElement, p: &Palette) -> AnyElement {
     h_flex()
         .flex_initial()
         .min_w_0()
         .gap(px(9.))
         .items_center()
-        .child(crate::project_icon::badge(project, 26., p))
+        .child(icon)
         .child(
             ink::title(20.)
                 .min_w_0()

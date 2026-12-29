@@ -717,6 +717,7 @@ mod tests {
             title: format!("Thread {id}"),
             harness: HarnessId::claude(),
             cwd: "/tmp".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,

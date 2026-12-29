@@ -3,7 +3,7 @@
 //! `agentloft/<slug>` branch, removed on archive, squash-merged back.
 
 use super::{git, git_no_hooks, run};
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use std::path::Path;
 
 /// Refuses a branch, remote or commit name that git would take for
@@ -354,17 +354,7 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
             path.display()
         );
     }
-    let aside = path.parent().zip(path.file_name()).map(|(parent, name)| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        parent.join(format!(
-            ".{}{ASIDE}{}-{nanos}",
-            name.to_string_lossy(),
-            std::process::id()
-        ))
-    });
-    match aside {
+    match aside_of(path) {
         Some(aside) if std::fs::rename(path, &aside).is_ok() => {
             prune(repo)?;
             delete_in_background(aside);
@@ -380,6 +370,30 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn aside_of(path: &Path) -> Option<std::path::PathBuf> {
+    path.parent().zip(path.file_name()).map(|(parent, name)| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        parent.join(format!(
+            ".{}{ASIDE}{}-{nanos}",
+            name.to_string_lossy(),
+            std::process::id()
+        ))
+    })
+}
+
+/// A folder that holds worktrees goes, as [`remove`] takes one away. The
+/// caller prunes their repositories afterwards.
+pub fn set_aside(path: &Path) -> Result<()> {
+    match aside_of(path) {
+        Some(aside) if std::fs::rename(path, &aside).is_ok() => delete_in_background(aside),
+        _ => std::fs::remove_dir_all(path)
+            .with_context(|| format!("couldn't remove {}", path.display()))?,
+    }
+    Ok(())
 }
 
 /// Marks a worktree folder set aside by [`remove`], waiting to be deleted.

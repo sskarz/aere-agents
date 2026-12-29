@@ -12,15 +12,15 @@ use aere_wire::{
     Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP, START_ALL,
 };
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo, Pay,
-    PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread,
-    ThreadId, ThreadStatus, Topic, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo, NewIcon,
+    Pay, PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Stamp,
+    Thread, ThreadId, ThreadStatus, Topic, TurnStatus, folder_name,
 };
 
 use crate::agents::{self, Agent, MODE, OWN};
 use crate::asks::NOT_WAITING;
 use crate::chat::{self, engine_id};
-use crate::engine::{Engine, Made, NewChat};
+use crate::engine::{Engine, Made, NewChat, NewProject};
 use crate::files::{self, Files, NOT_THERE};
 use crate::folders;
 use crate::text::one_line;
@@ -455,25 +455,23 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.is_phone) {
         return Some(problem);
     }
-    let project = match start.place {
-        Place::Nowhere => None,
-        Place::Project(id) => Some(id),
+    let (project, folder) = match start.place {
+        Place::Nowhere => (None, None),
+        Place::Project(id) => (Some(id), None),
         Place::Folder(typed) => match typed.find().await {
             Err(problem) => return Some(problem),
-            Ok((_, Some((id, _)))) => Some(id),
-            Ok((path, None)) => {
-                let id = ProjectId::new();
-                match engine.new_project(id, path, None).await {
-                    Ok(made) => Some(made.into_inner().id),
-                    Err(error) => return Some(why(&error, CANT_DO)),
-                }
-            }
+            // (A project has it too: this chat is outside all of them anyway.)
+            Ok((path, _)) => (None, Some(path)),
         },
     };
+    // (Outside projects that is settled once it is made.)
+    let own_copy = start.own_copy.filter(|_| project.is_some());
     let new = NewChat {
         id: start.id,
         project,
         agent: start.agent,
+        folder,
+        is_own_copy: start.own_copy.unwrap_or(true),
     };
     let thread = match engine.new_chat(new).await {
         Ok(Made::New(thread)) => thread,
@@ -481,7 +479,7 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
         Err(error) => return Some(why(&error, CANT_START)),
     };
     let mut requests = Vec::new();
-    if let Some(worktree) = start.own_copy {
+    if let Some(worktree) = own_copy {
         requests.push(Request::SetThreadWorkspace {
             thread_id: thread.id.clone(),
             worktree,
@@ -541,32 +539,52 @@ async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Pro
     send(engine, thread, message, None).await
 }
 
+/// As it travels: the name of a stamp, or "picture", a line end and the picture. One that isn't known is as if none was picked.
+fn new_icon(icon: &str) -> Option<NewIcon> {
+    match icon.split_once('\n') {
+        Some(("picture", data)) => Some(NewIcon::Picture {
+            data: data.to_owned(),
+        }),
+        _ => Some(NewIcon::Stamp {
+            stamp: Stamp::named(icon)?,
+        }),
+    }
+}
+
 pub(crate) async fn add_project(
     engine: Arc<dyn Engine>,
     id: ProjectId,
     typed: Typed,
     name: Option<String>,
+    icon: Option<String>,
 ) -> Problem {
     let name = name
         .map(|name| one_line(&name, 80))
         .filter(|name| !name.is_empty());
-    if typed.path.trim().is_empty() {
-        return Some(match name {
-            None => "A project needs a name.".into(),
-            // The engine's projects are folders.
-            Some(_) => "Pick a folder for it.".into(),
-        });
-    }
-    let path = match typed.find().await {
-        // Asked for twice.
-        Ok((_, Some((known, _)))) if known == id => return None,
-        Ok((_, Some((_, name)))) => {
-            return Some(format!("That folder is a project already: {name}."));
+    let folder = if typed.path.trim().is_empty() {
+        None
+    } else {
+        match typed.find().await {
+            // Asked for twice.
+            Ok((_, Some((known, _)))) if known == id => return None,
+            Ok((_, Some((_, name)))) => {
+                return Some(format!("That folder is a project already: {name}."));
+            }
+            Ok((path, None)) => Some(path),
+            Err(problem) => return Some(problem),
         }
-        Ok((path, None)) => path,
-        Err(problem) => return Some(problem),
     };
-    let made = engine.new_project(id, path, name).await;
+    let name = name.or_else(|| folder.as_deref().map(|it| folder_name(it).to_owned()));
+    let Some(name) = name else {
+        return Some("A project needs a name.".into());
+    };
+    let new = NewProject {
+        id,
+        name,
+        folder,
+        icon: icon.as_deref().and_then(new_icon),
+    };
+    let made = engine.new_project(new).await;
     made.err().map(|error| why(&error, CANT_DO))
 }
 

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Pictures from agents, repositories, documents and other computers, looked
 //! over and bounded ([`loft_docs::pictures`]) before and while they are
 //! decoded; SVGs are drawn by [`aere_reader`]. Everything that shows such a
@@ -242,6 +243,32 @@ impl Asset for DecodedFile {
             )
         }
     }
+}
+
+/// The first frame of the picture in this file as a PNG, at most `side` pixels
+/// a side. It reads and decodes: not for the main thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn small_png(path: &std::path::Path, side: u32) -> anyhow::Result<Vec<u8>> {
+    let bytes = loft_docs::pictures::read(path)?;
+    let kind = crate::host::image_format(path, &bytes).and_then(kind);
+    let kind = kind.ok_or_else(|| anyhow::anyhow!("not a picture"))?;
+    loft_docs::pictures::check(kind, &bytes, MAX_PIXELS)?;
+    let pixels = if kind == PictureKind::Svg {
+        let drawing = aere_reader::draw(bytes).await?;
+        image::RgbaImage::from_raw(drawing.width, drawing.height, drawing.rgba)
+    } else {
+        let frames = loft_docs::pictures::decode(kind, &bytes, MAX_PIXELS)?;
+        frames.into_iter().next().map(image::Frame::into_buffer)
+    };
+    let pixels = pixels.ok_or_else(|| anyhow::anyhow!("the picture is empty"))?;
+    let small = if pixels.width().max(pixels.height()) > side {
+        image::DynamicImage::from(pixels).thumbnail(side, side)
+    } else {
+        pixels.into()
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    small.write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
 }
 
 /// The pictures that are decoded, by GPUI's number for them.

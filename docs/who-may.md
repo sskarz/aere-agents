@@ -90,6 +90,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `set_thread_resolved` | |
 | `rename_project` | |
 | `remove_project` | Its files stay |
+| `archive_project` | |
 | `probe_harness` | |
 | `list_models` | |
 | `list_commands` | |
@@ -160,6 +161,11 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_project` | no | limits | The same |
 | `clone_project` | no | limits | The same |
 | `rename_project` | no | yes | |
+| `new_project` | no | limits | Folders only where new projects go in, or that are worked in already |
+| `edit_project` | no | limits | The same, and those it has |
+| `archive_project` | no | yes | |
+| `look_at_folder` | no | limits | As for `new_project` |
+| `find_folders` | no | no | Looking through this computer's folders |
 | `remove_project` | no | yes | |
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
@@ -205,7 +211,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `create_chat` | no | yes | |
+| `create_chat` | no | limits | Its folder as for `new_project` |
+| `set_chat_folder` | no | limits | The same |
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
 | `press_card` | no | yes | The person's answer on a card in the coordinator's chat |

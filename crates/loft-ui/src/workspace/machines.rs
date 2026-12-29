@@ -23,10 +23,7 @@ mod rows;
 mod said;
 mod transcript;
 
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) use make::open as new_project_there;
-#[expect(unused_imports, reason = "for the sheet of a new project")]
-pub(crate) use make::where_tiles;
+pub(crate) use make::{Elsewhere, PickedThere, where_tiles};
 pub(super) use page::ThereView;
 pub(crate) use transcript::artifact_there;
 

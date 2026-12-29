@@ -115,13 +115,34 @@ impl Core {
                     thread.workspace,
                     loft_protocol::ThreadWorkspace::Released { .. }
                 ) && !Path::new(&thread.cwd).exists();
-                if released {
-                    return self.root_dir(&FsRoot::Project(thread.project_id));
+                match (released, thread.folder) {
+                    (true, Some(folder)) if Path::new(&folder).is_dir() => folder,
+                    (true, _) => return self.root_dir(&FsRoot::Project(thread.project_id)),
+                    _ => thread.cwd,
                 }
-                thread.cwd
             }
         };
         Ok(PathBuf::from(path))
+    }
+
+    /// Whether `path`, without links, is in `base` or in a folder that the
+    /// thread's workbench links to: the person gave its project that one.
+    fn is_inside(&self, root: &FsRoot, base: &Path, path: &Path) -> bool {
+        if path.starts_with(base) {
+            return true;
+        }
+        let FsRoot::Thread(id) = root else {
+            return false;
+        };
+        let Ok(Some(thread)) = self.with_store(|s| s.thread(id)) else {
+            return false;
+        };
+        let loft_protocol::ThreadWorkspace::Workbench { parts, .. } = &thread.workspace else {
+            return false;
+        };
+        let links = parts.iter().filter(|part| part.copy.is_none());
+        let mut links = links.filter_map(|part| Path::new(&part.folder).canonicalize().ok());
+        links.any(|folder| path.starts_with(folder))
     }
 
     /// Resolve `rel` under `root`, refusing anything that escapes it.
@@ -139,7 +160,7 @@ impl Core {
         let full = base.join(rel);
         // Symlinks may point outside; canonicalize and re-check.
         if let (Ok(c_full), Ok(c_base)) = (full.canonicalize(), base.canonicalize())
-            && !c_full.starts_with(&c_base)
+            && !self.is_inside(root, &c_base, &c_full)
         {
             return Err(bad("path resolves outside the project"));
         }
@@ -159,7 +180,13 @@ impl Core {
         let mut entries = Vec::new();
         for entry in walker.flatten().skip(1).take(MAX_DIR_ENTRIES) {
             let path = entry.path();
-            let meta = entry.metadata().ok();
+            // (A link in a workbench is one of the project's folders.)
+            let meta = match entry.path_is_symlink() {
+                true => (path.canonicalize().ok())
+                    .filter(|real| self.is_inside(root, &base, real))
+                    .and_then(|real| real.metadata().ok()),
+                false => entry.metadata().ok(),
+            };
             let rel_path = path
                 .strip_prefix(&base)
                 .unwrap_or(path)
@@ -205,7 +232,7 @@ impl Core {
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).map_err(|e| bad(format!("{trimmed}: {e}")))?;
             if let (Ok(c_base), Ok(c_parent)) = (base.canonicalize(), parent.canonicalize())
-                && !c_parent.starts_with(&c_base)
+                && !self.is_inside(root, &c_base, &c_parent)
             {
                 return Err(bad("path resolves outside the project"));
             }
@@ -213,7 +240,7 @@ impl Core {
         if let Ok(meta) = std::fs::symlink_metadata(&full)
             && meta.file_type().is_symlink()
             && let (Ok(c_base), Ok(c_full)) = (base.canonicalize(), full.canonicalize())
-            && !c_full.starts_with(&c_base)
+            && !self.is_inside(root, &c_base, &c_full)
         {
             return Err(bad("symlink resolves outside the project"));
         }
