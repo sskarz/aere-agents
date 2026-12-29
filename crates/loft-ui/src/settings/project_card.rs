@@ -254,6 +254,9 @@ impl ProjectCard {
             cx.on_focus_lost(window, |this, window, cx| {
                 if window.has_active_dialog(cx) && !this.is_over {
                     this.tab(this.page).clone().focus(window, cx);
+                    if this.page == Page::Memory {
+                        (this.memory).update(cx, |memory, cx| memory.write(window, cx));
+                    }
                 }
             }),
             cx.observe_in(&store, window, |this, _, window, cx| {
@@ -388,7 +391,8 @@ impl ProjectCard {
             self.rename(window, cx);
         }
         // Escape goes back to the list first.
-        let is_in_note = self.page == Page::Memory && self.memory.read(cx).is_open(cx);
+        let memory = self.memory.read(cx);
+        let is_in_note = self.page == Page::Memory && memory.is_open(cx) && !memory.was_told(cx);
         if is_in_note && window.last_input_was_keyboard() {
             self.memory.update(cx, |memory, cx| memory.leave(cx));
             return true;

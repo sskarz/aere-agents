@@ -286,6 +286,19 @@ fn each_unsaved_note_is_told(cx: &mut TestAppContext) {
     app.clicks("close project settings");
     app.settles();
     assert!(!app.is_set_up(), "both were told");
+
+    // Escape goes to the list, tells it, and does as it said.
+    app.sets_up(Page::Memory);
+    app.clicks("memory Soil");
+    app.settles();
+    app.clicks("what a note says");
+    app.types("Wet. ");
+    app.keys("escape");
+    assert!(app.sees("memory Soil"));
+    app.keys("escape");
+    assert!(app.sees("what a note says"));
+    app.keys("escape");
+    assert!(!app.is_set_up());
 }
 
 #[gpui::test]
@@ -309,9 +322,21 @@ fn a_note_is_written_and_opened_with_the_keys(cx: &mut TestAppContext) {
     assert!(!app.is_set_up());
     app.sets_up(Page::Memory);
     app.keys(TO_THE_FIRST_NOTE);
-    app.keys("down enter");
+    // Its words come a while after its row went, and have the keys then.
+    app.keys("down");
+    built::is_on_its_way();
+    app.keys("enter");
+    built::but_no_more();
+    assert!(!app.sees("memory Soil") && !app.sees("what a note says"));
+    built::arrives();
+    app.settles();
     assert!(app.sees("what a note says"));
+    app.types("Dry. ");
+    app.keys("secondary-enter");
+    let is_written = (engine.borrow().notes.iter()).any(|(_, text)| text.contains("Dry. "));
+    assert!(is_written && !app.sees("what a note says"));
     app.keys("escape");
+    app.sets_up(Page::Memory);
     app.keys(TO_THE_FIRST_NOTE);
     app.keys("backspace");
     assert!(!has("Soil") && has("Water"));

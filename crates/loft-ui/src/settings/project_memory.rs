@@ -74,6 +74,13 @@ impl MemoryPage {
         self.asks_forget = None;
     }
 
+    /// The keys go into the note that is open, once its words are there.
+    pub fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.notebook.read(cx).form().cloned() {
+            form.update(cx, |form, cx| form.focus(window, cx));
+        }
+    }
+
     /// The list is back. What was written waits.
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         if let Some(form) = self.notebook.read(cx).form().cloned() {
@@ -85,6 +92,14 @@ impl MemoryPage {
         self.asks_nothing();
         self.notebook
             .update(cx, |notebook, cx| notebook.open(note, window, cx));
+    }
+
+    /// The person knows that what is written in the open note isn't saved.
+    pub fn was_told(&self, cx: &App) -> bool {
+        let form = self.notebook.read(cx).form();
+        form.is_some_and(|form| {
+            self.told.get(&form.entity_id()) == Some(&form.read(cx).written(cx))
+        })
     }
 
     /// A note has words that aren't saved, and the person is told now. Not again for the same words.
@@ -143,6 +158,8 @@ impl MemoryPage {
             .items_center()
             .cursor_pointer()
             .claims_press()
+            // (As the sheet it is on, whose corners cut nothing off.)
+            .rounded(px(11.))
             .hover(|d| d.bg(p.hover))
             .tab_index(0)
             .focus_visible(|d| d.bg(p.hover))
