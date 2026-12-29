@@ -1,14 +1,17 @@
+// Changed for Aere Agents.
 //! Setting up an agent that isn't installed, and signing in to one, without
 //! a terminal.
 //!
 //! The person presses a button in the app on this computer; nothing here
-//! starts by itself. An agent's own program comes from npm into
-//! `<home>/agents/<agent>` (`aere-programs`). Its folder goes at the end of
+//! starts by itself. An agent's own program comes from npm, or from Google,
+//! into `<home>/agents/<agent>` (`aere-programs`). Its folder goes at the end of
 //! the `PATH` that agents and terminals get ([`Setups::with_own`]), so that
 //! it is found wherever an installed one would be, and an installed one
-//! comes before it. Signing in is the agent's own (`sign_in.rs`).
+//! comes before it. Signing in and out is the agent's own (`sign_in.rs`,
+//! `opencode_accounts.rs`).
 
 use crate::browser_app::Stop;
+use crate::opencode_accounts::Service;
 use crate::sign_in::{self, Way};
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, agent_env, harness_config, lock};
@@ -16,17 +19,18 @@ use aere_programs::{Computer, Copies, Error, Job, Program, Source, Step};
 use loft_protocol::{
     AgentAction, AgentSetup, AgentStep, ErrorBody, ErrorCode, HarnessId, Response, SecretString,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-/// The agents npm has a program of.
-const KNOWN: [&str; 4] = [
+/// The agents whose own program can be downloaded.
+const KNOWN: [&str; 5] = [
     HarnessId::CLAUDE,
     HarnessId::CODEX,
+    HarnessId::ANTIGRAVITY,
     HarnessId::OPENCODE,
     HarnessId::COPILOT,
 ];
@@ -35,11 +39,13 @@ const KNOWN: [&str; 4] = [
 const FIRST_START: Duration = Duration::from_secs(120);
 /// No code that a page gives is longer.
 const LONGEST_CODE: usize = 4096;
+/// How long an agent gets to forget an account.
+const SIGN_OUT_WITHIN: Duration = Duration::from_secs(45);
 
 /// What setting up agents needs of this computer.
 #[derive(Clone)]
 pub struct AgentParts {
-    /// The way to npm. `None`: nothing is downloaded (tests).
+    /// The way to them. `None`: nothing is downloaded (tests).
     pub source: Option<Arc<dyn Source>>,
     pub computer: Computer,
     /// How long the person has to sign in.
@@ -63,6 +69,8 @@ pub(crate) struct Setups {
     /// What goes on, by agent: one thing for each.
     runs: Mutex<HashMap<HarnessId, Run>>,
     stands: watch::Sender<Vec<AgentSetup>>,
+    /// The ways to sign in to OpenCode's services that led nowhere.
+    failed_ways: Mutex<HashSet<String>>,
     /// The sign-ins whose agents still run, also those that were stopped.
     signing_in: Mutex<tokio::task::JoinSet<()>>,
     /// The login shell's environment, without what [`Self::with_own`] adds.
@@ -73,8 +81,16 @@ type Env = Arc<HashMap<String, String>>;
 
 struct Run {
     stop: Arc<Stop>,
-    /// Takes the code that the page gave the person.
+    takes: Takes,
+}
+
+/// What the person can say to it.
+#[derive(Default)]
+struct Takes {
+    /// The code that the page gave them.
     code: Option<mpsc::Sender<SecretString>>,
+    /// The way to sign in that they picked.
+    pick: Option<mpsc::Sender<String>>,
 }
 
 impl Setups {
@@ -99,6 +115,7 @@ impl Setups {
             dir,
             runs: Mutex::default(),
             stands: watch::channel(Vec::new()).0,
+            failed_ways: Mutex::default(),
             signing_in: Mutex::default(),
             login: Mutex::new(login),
         }
@@ -156,16 +173,11 @@ impl Setups {
     }
 
     /// Something new goes on with `agent`. What went on before ends.
-    fn begin(
-        &self,
-        agent: &HarnessId,
-        step: AgentStep,
-        code: Option<mpsc::Sender<SecretString>>,
-    ) -> Arc<Stop> {
+    fn begin(&self, agent: &HarnessId, step: AgentStep, takes: Takes) -> Arc<Stop> {
         let stop = Arc::new(Stop::default());
         let run = Run {
             stop: stop.clone(),
-            code,
+            takes,
         };
         let mut runs = lock(&self.runs);
         if let Some(before) = runs.insert(agent.clone(), run) {
@@ -301,10 +313,17 @@ impl Core {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "That isn't a code."));
                 }
                 let runs = lock(&self.setups.runs);
-                let to = runs.get(agent).and_then(|run| run.code.as_ref());
+                let to = runs.get(agent).and_then(|run| run.takes.code.as_ref());
                 to.and_then(|to| to.try_send(SecretString::new(typed)).ok())
                     .ok_or_else(|| refused("Nobody is signing in any more."))?;
             }
+            AgentAction::Pick { way } => {
+                let runs = lock(&self.setups.runs);
+                let to = runs.get(agent).and_then(|run| run.takes.pick.as_ref());
+                to.and_then(|to| to.try_send(way).ok())
+                    .ok_or_else(|| refused("Nobody is signing in any more."))?;
+            }
+            AgentAction::SignOut { account } => self.sign_out_agent(agent, account).await?,
             AgentAction::Cancel => self.setups.cancel(agent),
         }
         Ok(Response::Ok)
@@ -370,7 +389,11 @@ impl Core {
         if let Some(on) = is_on.then(on).flatten() {
             return Ok(on);
         }
-        let stop = setups.begin(agent, AgentStep::Downloading { done: 0, total: 0 }, None);
+        let stop = setups.begin(
+            agent,
+            AgentStep::Downloading { done: 0, total: 0 },
+            Takes::default(),
+        );
         let (core, runtime) = (self.clone(), tokio::runtime::Handle::current());
         let (of, stopped) = (agent.clone(), stop.clone());
         // A thread of its own: the daemon doesn't wait for it to end.
@@ -443,45 +466,158 @@ impl Core {
         agent: &HarnessId,
         from_elsewhere: bool,
     ) -> CoreResult<()> {
-        let way = Way::of(agent, from_elsewhere).ok_or_else(|| {
-            ErrorBody::new(ErrorCode::Unsupported, "It is signed in to in a terminal.")
-        })?;
-        let env = self.env_async().await;
-        let program = self.harness_bin(agent).map_err(|name| {
-            ErrorBody::new(ErrorCode::Harness, format!("`{name}` isn't installed"))
-        })?;
-        let env = agent_env(&env, &harness_config(&self.config(), agent));
+        let is_opencode = agent.as_str() == HarnessId::OPENCODE;
+        let way = Way::of(agent, from_elsewhere);
+        if way.is_none() && !is_opencode {
+            let why = "It is signed in to in a terminal.";
+            return Err(ErrorBody::new(ErrorCode::Unsupported, why));
+        }
+        let takes_code = way.is_some_and(|way| way.takes_code);
+        let (program, env) = self.program_and_env(agent).await?;
         let (to, codes) = mpsc::channel(1);
+        let (to_pick, picks) = mpsc::channel(1);
+        let takes = Takes {
+            code: (takes_code || is_opencode).then_some(to),
+            pick: is_opencode.then_some(to_pick),
+        };
         let step = move |page, code| AgentStep::SigningIn {
             page,
             code,
-            takes_code: way.takes_code,
+            takes_code,
         };
-        let stop = self
-            .setups
-            .begin(agent, step(None, None), way.takes_code.then_some(to));
+        let stop = self.setups.begin(agent, step(None, None), takes);
         let within = self.opts.agents.sign_in_within;
-        let (core, agent) = (self.clone(), agent.clone());
-        let mut signing_in = lock(&self.setups.signing_in);
-        while signing_in.try_join_next().is_some() {}
-        signing_in.spawn(async move {
-            let done = {
-                let said = |page, code| core.setups.say(&agent, &stop, step(page, code));
-                let over = async {
-                    let told = tokio::time::timeout(within, stop.told()).await;
-                    told.map_err(|_| "It took too long.".to_owned())
-                };
-                sign_in::run(&program, &way, &env, codes, said, over).await
+        let (core, of) = (self.clone(), agent.clone());
+        self.while_the_engine_runs(async move {
+            let over = async {
+                let told = tokio::time::timeout(within, stop.told()).await;
+                told.map_err(|_| "It took too long.".to_owned())
+            };
+            let done = match way {
+                Some(way) => {
+                    let said = |page, code| core.setups.say(&of, &stop, step(page, code));
+                    sign_in::run(&program, &way, &env, codes, said, over).await
+                }
+                None => {
+                    let signs_in = async {
+                        let web = core.opts.web.clone();
+                        let service = Service::start(&program, &env, web).await?;
+                        let say = |step| core.setups.say(&of, &stop, step);
+                        let failed = &core.setups.failed_ways;
+                        service.sign_in(picks, codes, failed, say).await
+                    };
+                    // Its service ends with it, and so what it began.
+                    tokio::select! {
+                        done = signs_in => done,
+                        over = over => over,
+                    }
+                }
             };
             let failed = done.err().map(|reason| AgentStep::Failed {
                 reason,
                 signing_in: true,
             });
             // Who is signed in, and what that account may use.
-            core.forget_agent(&agent);
-            core.setups.ended(&agent, &stop, failed);
+            core.forget_agent(&of);
+            core.setups.ended(&of, &stop, failed);
         });
         Ok(())
+    }
+
+    async fn program_and_env(
+        &self,
+        agent: &HarnessId,
+    ) -> CoreResult<(PathBuf, HashMap<String, String>)> {
+        let env = self.env_async().await;
+        let program = self.harness_bin(agent).map_err(|name| {
+            ErrorBody::new(ErrorCode::Harness, format!("`{name}` isn't installed"))
+        })?;
+        let env = agent_env(&env, &harness_config(&self.config(), agent));
+        Ok((program, env))
+    }
+
+    fn while_the_engine_runs(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let mut on = lock(&self.setups.signing_in);
+        while on.try_join_next().is_some() {}
+        on.spawn(work);
+    }
+
+    /// Have `agent` forget the account it is signed in to, or the one of
+    /// them that `account` names.
+    async fn sign_out_agent(
+        self: &Arc<Self>,
+        agent: &HarnessId,
+        account: Option<String>,
+    ) -> CoreResult<()> {
+        let unsupported = |why: &str| ErrorBody::new(ErrorCode::Unsupported, why);
+        let way = Way::out(agent);
+        match (agent.as_str(), &account) {
+            (HarnessId::OPENCODE, None) => return Err(unsupported("Say which account.")),
+            (HarnessId::OPENCODE | HarnessId::COPILOT, _) => {}
+            _ if way.is_some() => {}
+            _ => return Err(unsupported("It is signed out of in a terminal.")),
+        }
+        let (program, env) = self.program_and_env(agent).await?;
+        let stop = self
+            .setups
+            .begin(agent, AgentStep::SigningOut, Takes::default());
+        let (core, of) = (self.clone(), agent.clone());
+        self.while_the_engine_runs(async move {
+            let over = async {
+                let told = tokio::time::timeout(SIGN_OUT_WITHIN, stop.told()).await;
+                told.map_err(|_| "It took too long.".to_owned())
+            };
+            let done = match (way, account) {
+                (Some(way), _) => {
+                    let (_, codes) = mpsc::channel(1);
+                    sign_in::run(&program, &way, &env, codes, |_, _| {}, over).await
+                }
+                (None, account) => {
+                    let signs_out = async {
+                        let Some(account) = account else {
+                            let args = ["--acp", "--stdio"];
+                            return sign_in::out_while_talking(&program, &args, &env).await;
+                        };
+                        let web = core.opts.web.clone();
+                        let service = Service::start(&program, &env, web).await?;
+                        service.sign_out(&account).await
+                    };
+                    tokio::select! {
+                        done = signs_out => done,
+                        over = over => over,
+                    }
+                }
+            };
+            core.forget_agent(&of);
+            // What has nothing to do still knows the account.
+            core.rest_all(&of).await;
+            let failed = done.err().map(|reason| AgentStep::Failed {
+                reason,
+                signing_in: false,
+            });
+            core.setups.ended(&of, &stop, failed);
+        });
+        Ok(())
+    }
+
+    /// `Request::AgentAccounts`: of those that say it.
+    pub(crate) async fn agent_accounts(&self, agent: &HarnessId) -> CoreResult<Response> {
+        let failed = |why: String| ErrorBody::new(ErrorCode::Harness, why);
+        let (program, env) = self.program_and_env(agent).await?;
+        let accounts = if agent.as_str() == HarnessId::OPENCODE {
+            let service = Service::start(&program, &env, self.opts.web.clone()).await;
+            service.map_err(failed)?.accounts().await.map_err(failed)?
+        } else {
+            let harness = self.harness(agent);
+            let harness = harness.ok_or_else(|| failed("There is no such agent.".into()))?;
+            let asks = move || harness.accounts(&env, Some(program));
+            let asked = tokio::task::spawn_blocking(asks).await;
+            let accounts = asked.map_err(crate::internal)?;
+            accounts
+                .map_err(|err| failed(format!("{err:#}")))?
+                .unwrap_or_default()
+        };
+        Ok(Response::AgentAccounts { accounts })
     }
 
     /// Once `agent` is no longer being set up: why that failed, or whether

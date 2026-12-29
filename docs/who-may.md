@@ -117,7 +117,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 
 ## The private folder
 
-`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the notes, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
+`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the notes, the settings with agents' variables, the person's own keys for services (`keys.json`), who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
 
 | Agent | How it is told | What it holds back |
 |---|---|---|
@@ -130,6 +130,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 - The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
 - The agents' browser uploads nothing from it, and opens nothing in it below full access.
 - A chat that goes on with another agent (`threads.when_low`, or by hand) keeps out of the folder only as far as that agent can be told: what holds for Claude Code no longer does once Codex has the chat.
+- The person's own keys are for OpenCode, which gets them in its environment, as it documents. So the commands that it runs can read them there, like a key in the person's shell profile. No other agent gets them, and no window, answer, argument or log has one.
 - A question asked on the side (a title, a suggestion) runs without this.
 - A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.
 - What the real programs make of it is tried by `crates/loftd/tests/real_agents.rs`, on each system, with the versions in `tools/real-agents`.
@@ -254,7 +255,10 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `ask_once` | no | yes | |
 | `probe_harness` | yes | yes | An agent: without the person's account and where the program is |
 | `update_harness` | no | no | |
-| `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it |
+| `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it and out |
+| `agent_accounts` | no | no | Which accounts Codex and OpenCode are signed in to |
+| `service_keys` | no | no | Which of the person's own keys there are, without the keys |
+| `change_keys` | no | no | Keeping a key, checking it, deleting it. No answer holds one |
 | `list_models` | yes | yes | |
 | `list_commands` | no | limits | In a project's or a thread's folder |
 | `list_automations` | yes | yes | An agent: its project's, and those it made |

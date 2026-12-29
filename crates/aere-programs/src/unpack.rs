@@ -72,6 +72,51 @@ pub fn unpack(file: File, folder: &Path, limits: &Limits, stop: &AtomicBool) -> 
     Ok(())
 }
 
+/// Unpack `file`, which holds the program `name` and nothing else, to `to`.
+pub fn one(
+    file: File,
+    name: &str,
+    to: &Path,
+    mut room: u64,
+    stop: &AtomicBool,
+) -> Result<(), Error> {
+    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+    let mut entries = archive.entries().map_err(damaged)?.raw(true);
+    let first = entries.next().ok_or_else(|| not_alone(name))?;
+    let mut entry = first.map_err(damaged)?;
+    let path = entry.path_bytes();
+    let is_it = path.strip_prefix(b"./").unwrap_or(&path) == name.as_bytes();
+    if !is_it || !entry.header().entry_type().is_file() {
+        return Err(not_alone(name));
+    }
+    program(&mut entry, to, &mut room, stop)?;
+    match entries.next() {
+        None => Ok(()),
+        Some(_) => Err(not_alone(name)),
+    }
+}
+
+/// `file` is the program.
+pub fn bare(mut file: File, to: &Path, mut room: u64, stop: &AtomicBool) -> Result<(), Error> {
+    program(&mut file, to, &mut room, stop)
+}
+
+fn program(
+    from: &mut impl std::io::Read,
+    to: &Path,
+    room: &mut u64,
+    stop: &AtomicBool,
+) -> Result<(), Error> {
+    let mut out = new_file(to, Some(0o755))?;
+    copy(from, &mut out, room, stop)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+fn not_alone(name: &str) -> Error {
+    Error::Damaged(format!("there is something else in it than {name}"))
+}
+
 fn damaged(_: std::io::Error) -> Error {
     Error::Damaged("it can't be unpacked".into())
 }
@@ -133,6 +178,47 @@ mod tests {
                 matches!(refused, Err(Error::Damaged(_))),
                 "{which}: {refused:?}"
             );
+        }
+    }
+
+    /// A program that is packed alone, as Google has Antigravity.
+    #[test]
+    fn one_program_is_unpacked_and_nothing_beside_it() {
+        let unpacked = |entries: &[(&str, tar::EntryType)], room| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.tar.gz");
+            let gz = GzEncoder::new(File::create(&path).unwrap(), Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (name, kind) in entries {
+                let mut header = tar::Header::new_ustar();
+                header.set_size(5);
+                header.set_mode(0o644);
+                header.set_entry_type(*kind);
+                tar.append_data(&mut header, name, &b"12345"[..]).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+            let to = dir.path().join("agy");
+            let file = File::open(path).unwrap();
+            one(file, "antigravity", &to, room, &AtomicBool::new(false))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&to).unwrap().permissions().mode();
+                assert_eq!(mode & 0o111, 0o111, "it can be started");
+            }
+            Ok::<_, Error>(fs::read(to).unwrap())
+        };
+        let file = tar::EntryType::Regular;
+        assert_eq!(unpacked(&[("antigravity", file)], 5).unwrap(), b"12345");
+        for (entries, room) in [
+            (&[][..], 5),
+            (&[("antigravity", file)], 4),
+            (&[("another", file)], 5),
+            (&[("antigravity", tar::EntryType::Symlink)], 5),
+            (&[("antigravity", file), ("more", file)], 50),
+        ] {
+            let refused = unpacked(entries, room);
+            assert!(matches!(refused, Err(Error::Damaged(_))), "{refused:?}");
         }
     }
 }

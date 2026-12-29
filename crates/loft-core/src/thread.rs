@@ -73,11 +73,6 @@ impl Outgoing {
     pub(crate) fn beside_an_answer(files: Vec<AttachmentRef>) -> Self {
         Self::typed("This goes with my answer.".into(), files)
     }
-
-    /// As its agent gets it: who wrote it, if that wasn't the person.
-    fn prompt(&self) -> String {
-        projects::delivered(self.from.as_ref(), &self.text)
-    }
 }
 
 impl From<QueuedMessage> for Outgoing {
@@ -2651,7 +2646,8 @@ impl ThreadActor {
 
     /// Begin a turn with `message`.
     fn send(&mut self, message: Outgoing, with: With) -> CoreResult<Response> {
-        let text = message.prompt();
+        // Who wrote it, if that wasn't the person.
+        let text = self.core.delivered(message.from.as_ref(), &message.text);
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
@@ -3008,7 +3004,8 @@ impl ThreadActor {
                 "this agent can't take a message mid-turn; it will be sent when the turn ends",
             ));
         }
-        let (text, attachments) = (message.prompt(), message.attachments.clone());
+        let text = self.core.delivered(message.from.as_ref(), &message.text);
+        let attachments = message.attachments.clone();
         let item = self.new_item(
             Some(turn.id.clone()),
             ItemBody::UserMessage {
@@ -4055,7 +4052,11 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| self.core.seat(&self.thread).note_for_codex(false))
+            .then(|| {
+                self.core
+                    .seat(&self.thread)
+                    .note_for_codex(self.core.config().projects.answer_others)
+            })
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
@@ -4063,6 +4064,14 @@ impl ThreadActor {
             let env = crate::agent_env(&base_env, &hcfg);
             self.core.give_skills(&self.thread, &env);
         }
+        let mut env = crate::session_env(
+            &base_env,
+            &hcfg,
+            opts.mcp_bridge.as_ref(),
+            &self.thread.id,
+            key.as_ref(),
+        );
+        self.core.add_keys(&self.thread.harness, &mut env);
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -4082,13 +4091,7 @@ impl ThreadActor {
             new_session_id: new_session_id.clone(),
             fork_from,
             fork_at,
-            env: std::sync::Arc::new(crate::session_env(
-                &base_env,
-                &hcfg,
-                opts.mcp_bridge.as_ref(),
-                &self.thread.id,
-                key.as_ref(),
-            )),
+            env: std::sync::Arc::new(env),
             binary: (hcfg.path != "auto").then(|| hcfg.path.clone().into()),
             extra_args: hcfg.extra_args.clone(),
             mcp_servers: opts

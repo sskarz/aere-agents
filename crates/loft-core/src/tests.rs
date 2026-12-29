@@ -2356,7 +2356,7 @@ fn agent_defaults_for_new_threads() {
     let mut config = loft_config::Config::default();
     config.harness.claude.default_model = "opus".into();
     config.harness.claude.default_effort = "high".into();
-    config.harness.claude.default_permission_mode = "accept-edits".into();
+    config.harness.claude.default_permission_mode = Some("accept-edits".into());
     config
         .harness
         .claude
@@ -2368,6 +2368,14 @@ fn agent_defaults_for_new_threads() {
     assert_eq!(mode, Some(loft_protocol::PermissionMode::AcceptEdits));
     let (_, _, effort) = crate::thread_defaults(&config, &HarnessId(HarnessId::CODEX.into()));
     assert_eq!(effort, None, "auto");
+    // One mode for all of them, but for the one that has its own.
+    config.threads.start_in = "read-only".into();
+    let mode = |agent: HarnessId| crate::thread_defaults(&config, &agent).1;
+    let read_only = Some(loft_protocol::PermissionMode::ReadOnly);
+    assert_eq!(mode(HarnessId(HarnessId::CODEX.into())), read_only);
+    assert_eq!(mode(HarnessId("custom".into())), read_only);
+    let own = Some(loft_protocol::PermissionMode::AcceptEdits);
+    assert_eq!(mode(HarnessId::claude()), own);
     let base = std::collections::HashMap::from([("PATH".to_owned(), "/bin".to_owned())]);
     let env = crate::agent_env(&base, &config.harness.claude);
     assert_eq!(env["ANTHROPIC_BASE_URL"], "http://proxy");
@@ -8268,7 +8276,7 @@ async fn a_fork_to_another_agent_may_do_no_more_than_its_thread() {
             &mut opts.config.harness.claude,
             &mut opts.config.harness.codex,
         ] {
-            agent.default_permission_mode = "full-access".into();
+            agent.default_permission_mode = Some("full-access".into());
         }
     };
     let mut p = Played::new(NEVER, full).await;

@@ -1,8 +1,8 @@
 // Changed for Aere Agents: new here.
 //! The way to programs that are downloaded when the person asks: Google's
 //! Chrome, for a computer without a browser (`aere-chrome`), and agents,
-//! from npm (`aere-programs`). Nothing but the encrypted connection vouches for what
-//! comes: it goes to the address that was asked for and is sent on to no
+//! from npm and from Google (`aere-programs`). Nothing but the encrypted
+//! connection vouches for what comes: it goes to the address that was asked for and is sent on to no
 //! other, and only the daemon's own environment can name a proxy.
 
 use aere_fetch::{Body, Source};
@@ -99,6 +99,38 @@ fn plainly(whose: &str, err: &ureq::Error) -> String {
         #[cfg(any(target_os = "macos", windows))]
         ureq::Error::NativeTls(_) => not_safe(),
         _ => format!("{whose}'s answer made no sense"),
+    }
+}
+
+/// The way to agents' programs, wherever each is.
+pub(crate) struct Programs {
+    npm: Downloads,
+    google: Downloads,
+}
+
+impl Programs {
+    pub fn new() -> Self {
+        Self {
+            npm: Downloads::of_npm(),
+            google: Downloads::of_google(),
+        }
+    }
+
+    fn of(&self, address: &str) -> &Downloads {
+        match address.starts_with("https://storage.googleapis.com/") {
+            true => &self.google,
+            false => &self.npm,
+        }
+    }
+}
+
+impl Source for Programs {
+    fn text(&self, address: &str) -> Result<String, String> {
+        self.of(address).text(address)
+    }
+
+    fn file(&self, address: &str, from: u64) -> Result<Body, String> {
+        self.of(address).file(address, from)
     }
 }
 

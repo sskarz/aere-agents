@@ -332,7 +332,7 @@ async fn desk_at(
         &mut config.harness.opencode,
     ] {
         agent.path.clone_from(&path);
-        agent.default_permission_mode = "harness-default".into();
+        agent.default_permission_mode = Some("harness-default".into());
     }
     config.harness.acp = vec![loft_config::CustomAcpConfig {
         id: OWN.into(),
@@ -834,8 +834,8 @@ async fn a_turn_a_limit_ended_goes_on_with_the_new_agent_and_is_not_sent_again()
 async fn the_new_agent_gets_the_old_ones_mode_never_its_own() {
     let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
     let d = desk("most_left", &agents, |c| {
-        c.harness.codex.default_permission_mode = "full-access".into();
-        c.harness.claude.default_permission_mode = "read-only".into();
+        c.harness.codex.default_permission_mode = Some("full-access".into());
+        c.harness.claude.default_permission_mode = Some("read-only".into());
         c.harness.codex.default_model = "the-persons-model".into();
     })
     .await;
@@ -858,7 +858,7 @@ async fn an_agent_is_not_left_to_itself_where_the_old_one_was() {
             &mut c.harness.codex,
             &mut c.harness.opencode,
         ] {
-            agent.default_permission_mode = "auto".into();
+            agent.default_permission_mode = Some("auto".into());
         }
     };
     let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
@@ -1215,7 +1215,7 @@ async fn an_agent_picked_by_hand_goes_on_where_the_old_one_was_cut_off() {
     for (text, at_limit) in [("limit", true), ("a mistake", false), ("stopped", false)] {
         let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
         let d = desk("ask", &agents, |c| {
-            c.harness.codex.default_permission_mode = "full-access".into();
+            c.harness.codex.default_permission_mode = Some("full-access".into());
         })
         .await;
         d.send(text).await;
@@ -1332,7 +1332,7 @@ async fn going_back_twice_leads_to_what_it_was_last() {
 #[tokio::test]
 async fn a_fork_keeps_its_mode_with_another_agent() {
     let mut d = desk("ask", &[(CLAUDE, Some(1.0)), (CODEX, Some(1.0))], |c| {
-        c.harness.codex.default_permission_mode = "full-access".into();
+        c.harness.codex.default_permission_mode = Some("full-access".into());
     })
     .await;
     d.mode(PermissionMode::ReadOnly).await;

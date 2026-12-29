@@ -496,6 +496,15 @@ pub trait Harness: Send + Sync + 'static {
     ) -> anyhow::Result<Option<serde_json::Value>> {
         Ok(None)
     }
+    /// The accounts it is signed in to, as its program says it. Blocking, as
+    /// `plan_limits`. `Ok(None)` when it has no such list.
+    fn accounts(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+    ) -> anyhow::Result<Option<Vec<loft_protocol::AgentAccount>>> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

@@ -3,11 +3,13 @@
 //! happens before they say so.
 
 use super::*;
+use crate::asks::{Answer, Ask, NoAnswer, Web};
 use crate::tests::{handed, new_thread, thread_snapshot, wait_for};
 use aere_programs::{Body, Computer, Source};
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{AgentAction, AgentSetup, AgentStep, HarnessStatus, SecretString};
 use sha2::{Digest as _, Sha512};
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -778,5 +780,336 @@ async fn an_agent_without_a_way_says_so() {
         let ask = Request::SetUpAgent { harness, action };
         let refused = lab.core.handle(ask).await.unwrap_err();
         assert_eq!(refused.code, ErrorCode::Unsupported);
+    }
+}
+
+const OPENCODE: &str = HarnessId::OPENCODE;
+
+fn agent(id: &str) -> HarnessId {
+    HarnessId(id.into())
+}
+
+fn sign_out(account: Option<&str>) -> AgentAction {
+    AgentAction::SignOut {
+        account: account.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn signing_out_is_the_agents_own_command() {
+    let lab = lab();
+    for (id, program, says) in [
+        (HarnessId::CLAUDE, "claude", "auth logout"),
+        (HarnessId::CODEX, "codex", "logout"),
+        (HarnessId::ANTIGRAVITY, "agy", "logout"),
+    ] {
+        let script = "#!/bin/sh\necho \"$*\" > \"$HOME/said\"\n";
+        loft_config::write_program(&lab.dir.path().join("bin").join(program), script).unwrap();
+        lab.ask_of(agent(id), sign_out(None)).await.unwrap();
+        assert_eq!(lab.over().await, None);
+        let said = std::fs::read_to_string(lab.dir.path().join("user/said")).unwrap();
+        assert_eq!(said.trim(), says);
+    }
+    lab.installed("#!/bin/sh\necho 'It is locked' >&2\nexit 1\n");
+    lab.ask(sign_out(None)).await.unwrap();
+    assert_eq!(lab.over().await, failed("It is locked", false));
+}
+
+/// Copilot takes it only over the line that chats use.
+#[tokio::test]
+async fn copilot_is_asked_to_sign_out() {
+    let lab = lab();
+    let program = lab.dir.path().join("bin/copilot");
+    let script = |answer: &str| {
+        format!(
+            "#!/bin/sh\n[ \"$*\" = '--acp --stdio' ] || exit 1\nread -r hello\n\
+             echo 'a word before'\necho '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}'\n\
+             read -r ask\ncase \"$ask\" in *'\"logout\"'*) ;; *) exit 1 ;; esac\n\
+             echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"theirs\"}}'\n\
+             echo '{{\"jsonrpc\":\"2.0\",\"id\":2,{answer}}}'\nread -r nothing\n"
+        )
+    };
+    let copilot = || agent(HarnessId::COPILOT);
+    loft_config::write_program(&program, script("\"result\":{}")).unwrap();
+    lab.ask_of(copilot(), sign_out(None)).await.unwrap();
+    assert_eq!(lab.over().await, None);
+    loft_config::write_program(&program, script("\"error\":{\"message\":\"No way\"}")).unwrap();
+    lab.ask_of(copilot(), sign_out(None)).await.unwrap();
+    assert_eq!(lab.over().await, failed("No way", false));
+    loft_config::write_program(&program, "#!/bin/sh\n").unwrap();
+    lab.ask_of(copilot(), sign_out(None)).await.unwrap();
+    assert_eq!(lab.over().await, failed("It didn't answer.", false));
+}
+
+/// OpenCode's service, as the test has it: what it has been asked, and how it
+/// answers.
+#[derive(Default)]
+struct Serves {
+    asked: Mutex<Vec<String>>,
+    signed_in: AtomicBool,
+    /// How often it says that the person isn't done.
+    waits: std::sync::atomic::AtomicUsize,
+    fails: AtomicBool,
+    is_old: AtomicBool,
+    pass: Mutex<HashSet<String>>,
+}
+
+impl Web for Serves {
+    fn ask(&self, ask: &Ask) -> Result<Answer, NoAnswer> {
+        let path = ask.address.strip_prefix("http://127.0.0.1:4096/api/");
+        let path = path.expect("it is asked on this computer alone");
+        assert!(ask.is_here());
+        let body = ask.body.as_ref().map(|body| body.expose().to_owned());
+        lock(&self.asked).push(format!(
+            "{} {path} {}",
+            ask.method,
+            body.unwrap_or_default()
+        ));
+        for (name, value) in &ask.headers {
+            assert_eq!(*name, "authorization");
+            lock(&self.pass).insert(value.expose().to_owned());
+        }
+        let on = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+        if on(&self.is_old) {
+            let body = b"<html>".to_vec();
+            return Ok(Answer { status: 200, body });
+        }
+        let connections = match on(&self.signed_in) {
+            true => serde_json::json!([{"id": "cred_1", "type": "credential", "method": "oauth",
+                "label": "ada@example.com"}]),
+            false => serde_json::json!([]),
+        };
+        let data = match (ask.method, path) {
+            ("GET", "integration") => serde_json::json!([
+                {"id": "openai", "name": "OpenAI", "connections": connections, "methods": [
+                    {"id": "browser", "type": "oauth", "label": "ChatGPT"},
+                    {"id": "device", "type": "oauth", "label": "ChatGPT, with a code"},
+                ]}
+            ]),
+            ("POST", "integration/openai/connect/oauth") => serde_json::json!({
+                "attemptID": "att_1", "url": "https://auth.example/start", "mode": "code",
+                "instructions": "Enter code: ABCD-1234",
+            }),
+            ("GET", "integration/openai/connect/oauth/att_1") => {
+                let left = &self.waits;
+                let less = |left: usize| left.checked_sub(1);
+                if left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, less)
+                    .is_ok()
+                {
+                    serde_json::json!({"status": "pending"})
+                } else if on(&self.fails) {
+                    serde_json::json!({"status": "failed", "message": "Not\u{7} today."})
+                } else {
+                    self.signed_in.store(true, Ordering::SeqCst);
+                    serde_json::json!({"status": "complete"})
+                }
+            }
+            ("POST", "integration/openai/connect/oauth/att_1/complete") => {
+                self.waits.store(0, Ordering::SeqCst);
+                serde_json::Value::Null
+            }
+            ("DELETE", "credential/cred_1") => {
+                self.signed_in.store(false, Ordering::SeqCst);
+                let body = Vec::new();
+                return Ok(Answer { status: 204, body });
+            }
+            other => panic!("{other:?}"),
+        };
+        let body = serde_json::json!({ "data": data }).to_string().into();
+        Ok(Answer { status: 200, body })
+    }
+}
+
+/// It says where it listens and that it runs, and stays until it is ended.
+const SERVES_SCRIPT: &str = "#!/bin/sh\n\
+    [ \"$*\" = 'serve --hostname 127.0.0.1 --port 0' ] || exit 1\n\
+    [ ${#OPENCODE_SERVER_PASSWORD} -ge 40 ] || exit 1\n\
+    echo $$ > \"$HOME/pid.new\"; mv \"$HOME/pid.new\" \"$HOME/pid\"\n\
+    echo 'opencode server listening on http://127.0.0.1:4096'\n\
+    exec sleep 600\n";
+
+fn opencode_lab(serves: &Arc<Serves>) -> Lab {
+    let lab = lab_with(|opts| opts.web = Some(serves.clone()));
+    let program = lab.dir.path().join("bin/opencode");
+    loft_config::write_program(&program, SERVES_SCRIPT).unwrap();
+    lab
+}
+
+impl Lab {
+    async fn accounts(&self) -> CoreResult<Vec<loft_protocol::AgentAccount>> {
+        let harness = agent(OPENCODE);
+        let ask = self.core.handle(Request::AgentAccounts { harness });
+        match tokio::time::timeout(EVER, ask).await.unwrap()? {
+            Response::AgentAccounts { accounts } => Ok(accounts),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The service that was started last is gone.
+    async fn has_ended(&self) {
+        let file = self.dir.path().join("user/pid");
+        let pid = std::fs::read_to_string(&file).unwrap();
+        until(|| (!runs(pid.trim())).then_some(())).await;
+    }
+}
+
+#[tokio::test]
+async fn opencode_is_signed_in_to_with_what_the_person_picks() {
+    let serves = Arc::new(Serves::default());
+    serves.waits.store(usize::MAX, Ordering::SeqCst);
+    let lab = opencode_lab(&serves);
+    assert!(lab.accounts().await.unwrap().is_empty());
+    lab.has_ended().await;
+    lab.ask_of(agent(OPENCODE), SIGN_IN).await.unwrap();
+    let chooses = |step: Option<&AgentStep>| matches!(step, Some(AgentStep::Choosing { .. }));
+    let Some(AgentStep::Choosing { ways }) = lab.until(chooses).await else {
+        unreachable!()
+    };
+    let ways: Vec<_> = ways.into_iter().map(|way| (way.id, way.label)).collect();
+    assert_eq!(ways, [("openai/browser".into(), "OpenAI · ChatGPT".into())]);
+    // What nobody offered leads nowhere.
+    for way in ["openai/../credential", "openai/browser"] {
+        let way = way.to_owned();
+        let pick = || AgentAction::Pick { way: way.clone() };
+        // (Until the one before was heard.)
+        while lab.ask_of(agent(OPENCODE), pick()).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    }
+    let shows =
+        |step: Option<&AgentStep>| matches!(step, Some(AgentStep::SigningIn { page: Some(_), .. }));
+    let shown = AgentStep::SigningIn {
+        page: Some("https://auth.example/start".into()),
+        code: Some("ABCD-1234".into()),
+        takes_code: true,
+    };
+    assert_eq!(lab.until(shows).await, Some(shown));
+    lab.ask_of(agent(OPENCODE), code("from the page"))
+        .await
+        .unwrap();
+    assert_eq!(lab.over().await, None);
+    lab.has_ended().await;
+
+    let accounts = lab.accounts().await.unwrap();
+    assert_eq!(accounts[0].label.as_deref(), Some("ada@example.com"));
+    let account = accounts[0].id.clone();
+    lab.ask_of(agent(OPENCODE), sign_out(Some(&account)))
+        .await
+        .unwrap();
+    assert_eq!(lab.over().await, None);
+    assert!(lab.accounts().await.unwrap().is_empty());
+    lab.has_ended().await;
+
+    let asked = lock(&serves.asked).clone();
+    let begins = r#"POST integration/openai/connect/oauth {"methodID":"browser"}"#;
+    assert!(asked.iter().any(|ask| ask == begins), "{asked:?}");
+    let code = r#"complete {"code":"from the page"}"#;
+    assert!(asked.iter().any(|ask| ask.ends_with(code)), "{asked:?}");
+    assert!(!asked.iter().any(|ask| ask.starts_with("GET credential")));
+    // Each time another password: three looks, a sign-in and a sign-out.
+    assert_eq!(lock(&serves.pass).len(), 5);
+}
+
+#[tokio::test]
+async fn a_way_that_led_nowhere_makes_room_for_the_next() {
+    let serves = Arc::new(Serves::default());
+    serves.fails.store(true, Ordering::SeqCst);
+    let lab = opencode_lab(&serves);
+    for way in ["openai/browser", "openai/device", "openai/browser"] {
+        lab.ask_of(agent(OPENCODE), SIGN_IN).await.unwrap();
+        let offers = |step: Option<&AgentStep>| match step {
+            Some(AgentStep::Choosing { ways }) => ways[0].id == way,
+            _ => false,
+        };
+        lab.until(offers).await;
+        let way = way.to_owned();
+        lab.ask_of(agent(OPENCODE), AgentAction::Pick { way })
+            .await
+            .unwrap();
+        assert_eq!(lab.over().await, failed("Not today.", true));
+    }
+}
+
+#[tokio::test]
+async fn an_opencode_without_such_a_service_is_too_old() {
+    let serves = Arc::new(Serves::default());
+    serves.is_old.store(true, Ordering::SeqCst);
+    let lab = opencode_lab(&serves);
+    lab.ask_of(agent(OPENCODE), SIGN_IN).await.unwrap();
+    let old = "This OpenCode is too old to sign in from Aere. Update OpenCode, then try again.";
+    assert_eq!(lab.over().await, failed(old, true));
+    lab.has_ended().await;
+    let program = lab.dir.path().join("bin/opencode");
+    loft_config::write_program(&program, "#!/bin/sh\necho no such command\n").unwrap();
+    let why = lab.accounts().await.unwrap_err();
+    assert!(why.message.contains("didn't start"), "{why:?}");
+}
+
+#[tokio::test]
+async fn cancelled_opencodes_service_ends() {
+    let serves = Arc::new(Serves::default());
+    let lab = opencode_lab(&serves);
+    lab.ask_of(agent(OPENCODE), SIGN_IN).await.unwrap();
+    let chooses = |step: Option<&AgentStep>| matches!(step, Some(AgentStep::Choosing { .. }));
+    lab.until(chooses).await;
+    lab.ask_of(agent(OPENCODE), AgentAction::Cancel)
+        .await
+        .unwrap();
+    assert_eq!(lab.over().await, None);
+    lab.has_ended().await;
+    let way = "openai/browser".to_owned();
+    let late = lab.ask_of(agent(OPENCODE), AgentAction::Pick { way }).await;
+    assert_eq!(late.unwrap_err().code, ErrorCode::Conflict);
+}
+
+/// Nothing is signed out that nobody named.
+#[tokio::test]
+async fn what_cannot_be_signed_out_of_is_said() {
+    let serves = Arc::new(Serves::default());
+    let lab = opencode_lab(&serves);
+    let no = lab
+        .ask_of(agent(OPENCODE), sign_out(None))
+        .await
+        .unwrap_err();
+    assert_eq!(no.code, ErrorCode::Unsupported);
+    lab.ask_of(agent(OPENCODE), sign_out(Some("../integration")))
+        .await
+        .unwrap();
+    assert_eq!(
+        lab.over().await,
+        failed("OpenCode's answer made no sense.", false)
+    );
+    assert!(lock(&serves.asked).is_empty());
+}
+
+/// Its folder is there as soon as it ran once: that says nothing.
+#[tokio::test]
+async fn antigravity_says_itself_whether_somebody_is_signed_in() {
+    let lab = lab();
+    let program = lab.dir.path().join("bin/agy");
+    std::fs::create_dir_all(lab.dir.path().join("user/.gemini/antigravity-cli")).unwrap();
+    for (says, is) in [
+        ("echo 'not signed in' >&2; exit 1", Some((false, None))),
+        (
+            "echo 'Signed in as ada@example.com.'",
+            Some((true, Some("ada@example.com"))),
+        ),
+        ("echo 'Signed in.'", Some((true, None))),
+        ("echo 'unknown command' >&2; exit 2", None),
+    ] {
+        let script = format!("#!/bin/sh\ncase \"$*\" in 'login --status') {says} ;; esac\n");
+        loft_config::write_program(&program, script).unwrap();
+        lab.core.forget_agent(&agent(HarnessId::ANTIGRAVITY));
+        let probe = lab.core.probe_harness(&agent(HarnessId::ANTIGRAVITY)).await;
+        let Ok(Response::HarnessStatus { status }) = probe else {
+            panic!("{probe:?}")
+        };
+        let auth = status.auth;
+        assert!(auth.as_ref().is_none_or(|auth| auth.in_app));
+        let auth = auth
+            .as_ref()
+            .map(|auth| (auth.signed_in, auth.account.as_deref()));
+        assert_eq!(auth, is, "{says}");
     }
 }

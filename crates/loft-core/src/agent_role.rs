@@ -342,6 +342,9 @@ impl Core {
             | Request::PutUiState { .. }
             | Request::UpdateHarness { .. }
             | Request::SetUpAgent { .. }
+            | Request::AgentAccounts { .. }
+            | Request::ServiceKeys
+            | Request::ChangeKeys { .. }
             | Request::SetAutomationEnabled { .. }
             | Request::SavePrompt { .. }
             | Request::DeletePrompt { .. } => return Err(not_an_agents("Changing or reading settings")),
