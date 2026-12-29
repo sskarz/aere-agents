@@ -357,6 +357,8 @@ struct LifeState {
     /// The one write that is refused.
     fails: Option<usize>,
     refused: usize,
+    /// The next look at whether a shell left can't be had.
+    is_look_refused: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -395,6 +397,17 @@ impl Life {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next [`Store::has_shell_left`] fails.
+    pub fn refuses_a_look(&self) {
+        self.lock().is_look_refused = true;
+    }
+
+    fn look(&self) -> Result<()> {
+        let is_refused = std::mem::take(&mut self.lock().is_look_refused);
+        anyhow::ensure!(!is_refused, "the disk can't be read");
+        Ok(())
     }
 
     fn check(&self) -> Result<()> {
@@ -1129,6 +1142,8 @@ impl Store {
 
     /// Whether [`Store::shell_left`] was said of the thread.
     pub fn has_shell_left(&self, thread: &ThreadId) -> Result<bool> {
+        #[cfg(feature = "test-support")]
+        self.life.look()?;
         let sql = "SELECT EXISTS (SELECT 1 FROM shells_left WHERE thread_id = ?1)";
         let mut stmt = self.conn.prepare_cached(sql)?;
         Ok(stmt.query_row([thread.as_str()], |r| r.get(0))?)
