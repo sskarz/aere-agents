@@ -559,9 +559,11 @@ impl Core {
 impl Core {
     /// What thread `id` was doing ended with its actor: neither the next
     /// start of the daemon nor its coordinator has to take it for cut off.
-    fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
-        let (turns, items, requests) =
-            self.with_store(|s| Ok((s.running_turns()?, s.in_progress_items()?, s.requests(id)?)))?;
+    pub(crate) fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
+        let (turns, items, requests, line) = self.with_store(|s| {
+            let ran = (s.running_turns()?, s.in_progress_items()?);
+            Ok((ran.0, ran.1, s.requests(id)?, s.queue(id)?))
+        })?;
         let items = items.into_iter().filter(|item| item.thread_id == *id);
         let mut events: Vec<Event> = items
             .map(|mut item| {
@@ -570,9 +572,11 @@ impl Core {
                 Event::ItemUpserted { item }
             })
             .collect();
-        let requests = requests.into_iter();
-        let open = requests.filter(|r| r.status == RequestStatus::Open);
-        events.extend(open.map(|mut request| {
+        let (open, answered): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .partition(|r| r.status == RequestStatus::Open);
+        events.extend(crate::thread::held::put_away(id, answered, &line));
+        events.extend(open.into_iter().map(|mut request| {
             request.status = RequestStatus::Expired;
             Event::RequestUpdated { request }
         }));

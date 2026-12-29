@@ -266,6 +266,8 @@ pub struct WorkspaceView {
         ),
     >,
     picker_open: bool,
+    /// The menu of what the agent may do.
+    mode_menu_open: bool,
     pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
@@ -523,6 +525,7 @@ impl WorkspaceView {
             preview_room: Default::default(),
             model_pickers: HashMap::new(),
             picker_open: false,
+            mode_menu_open: false,
             usage_card,
             branch_picker: None,
             branch_picker_open: false,
@@ -1754,6 +1757,10 @@ impl WorkspaceView {
                     picker.update(cx, |p, cx| p.reset(window, cx));
                     self.picker_open = true;
                 }
+                "modes" => {
+                    self.sides.open = false;
+                    self.mode_menu_open = true;
+                }
                 "changes" => self
                     .panel
                     .update(cx, |p, cx| p.show(Tab::Changes, window, cx)),
@@ -2757,6 +2764,10 @@ impl WorkspaceView {
                     let picker = self.model_picker_for(thread_id, window, cx);
                     picker.update(cx, |p, cx| p.reset(window, cx));
                     self.picker_open = true;
+                    true
+                }
+                "/permissions" => {
+                    self.mode_menu_open = true;
                     true
                 }
                 "/diff" => {
@@ -5290,7 +5301,7 @@ impl WorkspaceView {
                     }))
                     .child(crate::items::approval_card(
                         req,
-                        model.only_open_request().is_some(),
+                        model.is_only_request(&req.id),
                         &self.store,
                         p,
                         &model.thread.cwd,
@@ -5360,9 +5371,18 @@ impl WorkspaceView {
             use loft_protocol::mode_of;
             let modes = self.store.read(cx).modes_of(&model.thread);
             let (level, id) = mode_of(&model.thread, modes);
+            let mode = loft_protocol::picked_mode(modes, level, id);
             // One of unknown reach is shown by its name alone.
             let known = level.filter(|_| !model.thread.mode_unsure);
-            level.map(|_| (known, mode_name(modes, level, id)))
+            let name = match level {
+                Some(_) => mode_name(modes, level, id),
+                None => "Default".into(),
+            };
+            let icon = match mode {
+                None => crate::model_picker::mode_icon(known),
+                mode => crate::mode_menu::icon(mode),
+            };
+            (icon, known, name)
         };
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();
@@ -5884,17 +5904,31 @@ impl WorkspaceView {
                                                             }),
                                                         )
                                                     })
-                                                    .child(self.model_picker_button(
-                                                        &thread_id,
-                                                        &harness,
-                                                        (model_name, full_name, pay),
-                                                        effort_name,
-                                                        current_mode,
-                                                        roomy,
-                                                        p,
-                                                        window,
-                                                        cx,
-                                                    ))
+                                                    .children({
+                                                        let model = self.model_picker_button(
+                                                            &thread_id,
+                                                            &harness,
+                                                            (model_name, full_name, pay),
+                                                            effort_name,
+                                                            roomy,
+                                                            p,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        let mode = self.mode_button(
+                                                            &thread_id,
+                                                            current_mode,
+                                                            roomy,
+                                                            p,
+                                                            cx,
+                                                        );
+                                                        // What gives way is the last.
+                                                        if roomy {
+                                                            [model, mode]
+                                                        } else {
+                                                            [mode, model]
+                                                        }
+                                                    })
                                                     .children(
                                                         self.usage_button(
                                                             &thread_id, &harness, p, cx,
@@ -6290,8 +6324,7 @@ impl WorkspaceView {
         picker
     }
 
-    /// The agent, its model, mode and effort under the message; opens the
-    /// picker.
+    /// The agent, its model and effort under the message; opens the picker.
     #[allow(clippy::too_many_arguments)]
     fn model_picker_button(
         &mut self,
@@ -6299,7 +6332,6 @@ impl WorkspaceView {
         harness: &HarnessId,
         (model_name, full_name, pay): (String, String, Option<loft_protocol::Pay>),
         effort_name: Option<String>,
-        mode: Option<(Option<loft_protocol::PermissionMode>, SharedString)>,
         roomy: bool,
         p: &Palette,
         window: &mut Window,
@@ -6339,15 +6371,7 @@ impl WorkspaceView {
         } else {
             (model, None)
         };
-        let words = [
-            // The permission mode, when one is chosen.
-            mode.map(|(level, name)| {
-                let full = level == Some(loft_protocol::PermissionMode::FullAccess);
-                let color = if full { p.warning } else { p.foreground };
-                (name.to_string(), color)
-            }),
-            effort_name.map(|effort| (effort, p.foreground)),
-        ];
+        let words = [effort_name.map(|effort| (effort, p.foreground))];
         let trigger = Button::new("model-picker")
             .cursor_pointer()
             .ghost()
@@ -6416,6 +6440,54 @@ impl WorkspaceView {
             .trigger_style(gpui_kit::StyleRefinement::default().flex().min_w_0())
             .trigger(trigger)
             .content(move |_, _, _| picker.clone())
+            .into_any_element()
+    }
+
+    /// What the agent may do without asking; opens the menu of its modes.
+    fn mode_button(
+        &self,
+        thread_id: &ThreadId,
+        (icon, level, name): (
+            IconName,
+            Option<loft_protocol::PermissionMode>,
+            SharedString,
+        ),
+        roomy: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::popover::Popover;
+        let open = self.mode_menu_open && self.rendering_focused;
+        let color = crate::mode_menu::color(level, p);
+        let trigger = Button::new("mode-menu")
+            .cursor_pointer()
+            .ghost()
+            .small()
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(Icon::new(icon).small())
+                    .when(roomy, |d| {
+                        d.child(div().max_w(px(180.)).truncate().child(name))
+                    }),
+            );
+        let (store, id) = (self.store.clone(), thread_id.clone());
+        Popover::new("mode-menu-popover")
+            .anchor(gpui_kit::Anchor::BottomLeft)
+            .offset(px(8.))
+            .p_0()
+            .open(open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.mode_menu_open = *open;
+                cx.notify();
+            }))
+            .trigger(trigger)
+            .content(move |_, window, cx| crate::mode_menu::menu(&store, &id, window, cx))
             .into_any_element()
     }
 

@@ -756,7 +756,10 @@ impl Core {
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<Outgoing> {
-        let items = self.with_store(|s| s.items(thread_id))?;
+        let (items, requests) =
+            self.with_store(|s| Ok((s.items(thread_id)?, s.requests(thread_id)?)))?;
+        let is_untold = thread::held::is_untold(&requests, turn_id);
+        let mut left_out = false;
         let mut by: Option<Option<loft_protocol::MessageFrom>> = None;
         let mut texts = Vec::new();
         let mut images = Vec::new();
@@ -770,6 +773,10 @@ impl Core {
                 from,
             } = item.body
             {
+                if is_untold && from == Some(loft_protocol::MessageFrom::Allowed) {
+                    left_out = true;
+                    continue;
+                }
                 // All of it counts as the first one's. That is no more than
                 // it is, but for what an agent wrote into the person's.
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
@@ -785,6 +792,12 @@ impl Core {
                         .filter(|a| std::path::Path::new(&a.path).is_file()),
                 );
             }
+        }
+        if texts.is_empty() && images.is_empty() && left_out {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "the agent didn't hear what you allowed",
+            ));
         }
         if texts.is_empty() && images.is_empty() {
             return Err(ErrorBody::new(
@@ -809,7 +822,9 @@ impl Core {
             return Ok(false);
         }
         let (thread, requests) = self.with_store(|s| Ok((s.thread(id)?, s.requests(id)?)))?;
-        let is_open = |it: &&loft_protocol::RuntimeRequest| it.status == RequestStatus::Open;
+        // What a reviewer held back is only ever pressed.
+        let is_open =
+            |it: &&loft_protocol::RuntimeRequest| it.status == RequestStatus::Open && !it.is_held();
         let mut open = requests.iter().filter(is_open);
         let (Some(thread), Some(only), None) = (thread, open.next(), open.next()) else {
             return Ok(false);
@@ -1714,7 +1729,7 @@ impl Core {
         }
         for mut request in requests {
             // It waits for the person, not for a program that is gone.
-            if projects::is_ask_person(&request) {
+            if request.holds_no_turn() {
                 continue;
             }
             request.status = RequestStatus::Expired;
@@ -1723,6 +1738,17 @@ impl Core {
         let recovered_turns = turns.len();
         let resumed = self.resume_projects(&turns)?;
         for mut turn in turns {
+            let id = &turn.thread_id;
+            let line = resumed.iter().find_map(|event| match event {
+                Event::QueueUpdated { thread_id, queue } if thread_id == id => Some(queue.clone()),
+                _ => None,
+            });
+            let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
+            events.extend(thread::held::cut_off(
+                &turn.id,
+                requests,
+                &line.unwrap_or(before),
+            ));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
             turn.error = Some(projects::RESTARTED.into());

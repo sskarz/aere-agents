@@ -22,7 +22,9 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 ## Modes
 
-Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The picker shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`).
+Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The menu under the message (`loft-ui/src/mode_menu.rs`) shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`). The same menu makes the mode that is on the one new chats with that agent start in (`default_permission_mode`), if it is known how much it allows.
+
+Codex's profiles have no names for people, so the three it brings along are called as in its own `/permissions`: Read only, Auto (Codex: "Approve for me") and Full access. Its fourth, "Ask for approval", is the profile of Auto with the person in the place of Codex's reviewer, so it has an id of ours (`:workspace/ask`) that never reaches Codex.
 
 What Aere does know is how much the modes with a usual name allow (`ModeInfo::level`, `loft-harness/src/modes.rs`). The limits on what an agent may give to others go by that, and so does what is set for all agents: a new thread's default, an automation's mode, a mode an agent names for a thread it starts. For an agent that asks, a mode nobody knows counts as the least there is; for a thread it wants to have something done in, as the most (`Thread::mode_unsure`, kept with the thread). Of an agent the person added (`[[harness.acp]]`) a name says only the least its mode allows. None of Kiro's modes is known, and of OpenCode's only that `build` asks at least before some things: their modes are agents, also the person's own, and what those may do is in their settings.
 
@@ -47,6 +49,18 @@ Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes 
 Claude Code names a conversation only when its app asks (`generate_session_title`, what its own apps send). Aere asks once, with the first message.
 
 A model or mode picked before a Codex goal or review goes to Codex first (`thread/settings/update`): those start turns that carry neither. Codex keeps the last mode it was given, so when the person takes a picked one back, Aere asks Codex for its own (`thread/start` with `ephemeral`, a thread nobody uses) and gives it that.
+
+## What Codex's reviewer refuses
+
+In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`approvalsReviewer: auto_review`). There is no such reviewer without the sandbox: Codex asks only for what the sandbox would stop. What the reviewer refuses (`item/autoApprovalReview/completed`, `denied`) Codex goes on without, a subagent's too. Aere shows it over the message box: "Codex held this back", what it was, the reviewer's reason, and Allow once (`HarnessEvent::HeldBack`, `loft-core/src/thread/held.rs`).
+
+- The card holds no turn. It outlives the turn and a restart. A message the person writes after it came ends it (words that answer a question don't, a file with them does), and so does another agent for the chat. Five at most; the very same step refused again stays one card.
+- A yes is what `/approve` in Codex's terminal is: the review goes back to Codex (`thread/approveGuardianDeniedAction`) ahead of a message that says to go on, since the first starts no turn. It goes with that message and no other, is said once, and only in the conversation it is about. While a turn runs the message waits in line, one for all that was allowed meanwhile. Taken out of the line, or with Stop or another agent, the yes is taken back. It travels in that message (`TurnInput::allowed`) and is said only right before Codex gets it, so whatever keeps the message back keeps the yes back too. If that turn fails before Codex has the yes (`HarnessEvent::ToldAllowed` says when), or Aere ends before the yes was given to Codex, the card is back or the message waits in line with its yes. If Aere ends just after, the yes may be lost: it is never given twice. A chat that is archived takes it back. Going on by itself after a usage limit is no message of the person's: the cards stay.
+- To Codex a yes is a note in the conversation, no lock: its reviewer looks at the step when it is tried again, and knows of the yes. The note names the command, the address or the permissions, but of a change only the files and of a tool only its name. The card says so there.
+- A no is only kept: Codex already goes on without.
+- What can't be shown whole (a change or a tool's input nobody saw, a change cut because it is long, more than 6,000 characters: `MAX_HELD_CHARS`, all of which the card shows) is said in the chat, and can't be allowed there.
+
+Tried with Codex 0.180.0.
 
 ## When an agent is ended
 

@@ -506,7 +506,7 @@ pub(crate) fn news(
     let failed = last.is_some_and(|turn| turn.status == TurnStatus::Failed);
     let job = if !there {
         Job::Away
-    } else if model.open_requests().next().is_some() {
+    } else if (model.open_requests()).any(|r| !running || !r.is_held()) {
         Job::Ask
     } else if running {
         let (doing, many) = doing(&model.items);

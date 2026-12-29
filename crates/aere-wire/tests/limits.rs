@@ -43,6 +43,7 @@ fn permission(tool: Tool) -> Ask {
         question: None,
         form: None,
         holds_turn: None,
+        is_held: None,
     }
 }
 

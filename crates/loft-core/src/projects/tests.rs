@@ -56,6 +56,12 @@ fn a_card_says_all_or_that_there_is_more() {
     ] {
         assert_eq!(shows(detail.clone()), "Run: ls\n(more)", "{detail}");
     }
+    // What its reviewer refused is allowed where it says why.
+    for held in [json!({ "threadId": "T" }), json!(true)] {
+        let detail = json!({ "tool": "Shell", "input": { "command": "ls" },
+                             "decision_reason": "Too risky.", loft_protocol::HELD: held });
+        assert_eq!(shows(detail), "Held back: ls\n(more)");
+    }
     assert_eq!(
         shows(json!({ "tool": "look", "input": {} })),
         format!("look: {title}")

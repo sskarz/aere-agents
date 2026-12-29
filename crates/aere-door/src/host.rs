@@ -2380,7 +2380,9 @@ impl Host {
                         && asks.of(&one.id).iter().any(Waiting::is_question)
                 })
         };
-        let [only] = asks.of(&chat.id) else {
+        // What a reviewer held back is only ever pressed.
+        let mut waited_for = asks.of(&chat.id).iter().filter(|ask| !ask.is_held());
+        let (Some(only), None) = (waited_for.next(), waited_for.next()) else {
             return None;
         };
         let answered = only.for_a_message(&chat.harness, read)?;

@@ -816,6 +816,7 @@ mod tests {
             let input = loft_harness::TurnInput {
                 text: "[A note.]\n\nfix the login".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: name_for.map(str::to_owned),
             };

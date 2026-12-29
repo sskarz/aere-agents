@@ -137,6 +137,10 @@ pub struct HandoffContext {
 pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
+    /// What the person allowed of what the agent's reviewer had refused
+    /// ([`HarnessEvent::HeldBack`]'s `approval`). It is said with this
+    /// message or, when that never goes out, not at all.
+    pub allowed: Vec<serde_json::Value>,
     pub handoff: Option<HandoffContext>,
     /// The conversation has no name yet, and this is what the person wrote:
     /// an agent that names one only when its app asks (Claude Code) is
@@ -338,6 +342,23 @@ pub enum HarnessEvent {
     RequestResolved {
         native_id: String,
     },
+    /// A step the agent's own reviewer refused, and the agent goes on
+    /// without: nothing waits for an answer, but the person may allow it
+    /// once. `detail` says what as a request's does; `approval` is what the
+    /// agent then takes ([`TurnInput::allowed`]).
+    HeldBack {
+        kind: RequestKind,
+        title: String,
+        detail: serde_json::Value,
+        approval: serde_json::Value,
+    },
+    /// These of [`TurnInput::allowed`] have gone to the agent: just before
+    /// their message, or for good without it, when it can't take them. Until
+    /// then they are asked for again if the session ends. After an
+    /// interrupt nothing more is said of them.
+    ToldAllowed(Vec<serde_json::Value>),
+    /// These never will: the turn that is about to end failed before.
+    NotToldAllowed(Vec<serde_json::Value>),
     /// How full the agent's context is after its latest step.
     ContextUsed(loft_protocol::ContextUse),
     /// The agent's marker for the turn so far (see `Turn::native_turn`).

@@ -1178,6 +1178,9 @@ pub struct AppStore {
     branches_loading: std::collections::HashSet<ProjectId>,
     /// Agents switched off in Settings (hidden from pickers).
     pub disabled_agents: std::collections::HashSet<String>,
+    /// What new threads of each of our own agents are set to start in
+    /// (`default_permission_mode`); `None`: what the agent does by itself.
+    pub usual_modes: HashMap<String, Option<loft_protocol::PermissionMode>>,
     /// User-defined `[[harness.acp]]` agents from `config.toml`.
     pub custom_acp: Vec<loft_config::CustomAcpConfig>,
     /// Cached Prompt Library templates per project (for inline `/` completion).
@@ -1348,6 +1351,7 @@ impl AppStore {
             branches: HashMap::new(),
             branches_loading: Default::default(),
             disabled_agents: Default::default(),
+            usual_modes: HashMap::new(),
             custom_acp: Vec::new(),
             prompts: HashMap::new(),
             prompts_loading: Default::default(),
@@ -1755,6 +1759,8 @@ impl AppStore {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
             }
+            let mode = usual_mode(&h.default_permission_mode);
+            self.usual_modes.insert(id.to_owned(), mode);
             if !h.hidden_models.is_empty() {
                 self.hidden_models
                     .insert(id.to_owned(), h.hidden_models.clone());
@@ -2463,7 +2469,11 @@ impl AppStore {
                 .threads
                 .get(id)
                 .and_then(|t| t.read(cx).model.as_ref())
-                .and_then(|m| m.open_requests().map(|r| r.kind).next());
+                .and_then(|m| {
+                    // (`false` comes first: one that it waits for.)
+                    let first = m.open_requests().min_by_key(|r| r.is_held());
+                    first.map(|r| r.kind)
+                });
             // A browser tab it handed over (ADR-0017 §9): what for.
             let handover = thread.and_then(|t| t.handover.clone());
             let headline = if needs_you {
@@ -4236,6 +4246,25 @@ impl AppStore {
             return;
         }
         self.threads_config.compact_when_idle = on;
+        self.request(Request::ReloadConfig, cx, |_, _, _| {});
+        cx.notify();
+    }
+
+    /// New threads of `agent`, one of our own, start in `mode` (`None`: as it
+    /// works by itself).
+    pub fn set_usual_mode(
+        &mut self,
+        agent: &HarnessId,
+        mode: Option<loft_protocol::PermissionMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ["harness", agent.as_str(), "default_permission_mode"];
+        let value = usual_mode_setting(mode);
+        if let Err(err) = crate::host::write_setting(&self.paths, &key, value) {
+            self.fail(format!("Couldn't save: {err:#}"), cx);
+            return;
+        }
+        self.usual_modes.insert(agent.as_str().to_owned(), mode);
         self.request(Request::ReloadConfig, cx, |_, _, _| {});
         cx.notify();
     }
@@ -6360,10 +6389,25 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 /// The agent waits for an answer; a helper of its own doing so leaves it
 /// at work.
 fn waits_itself(model: &ThreadModel) -> bool {
-    model.open_requests().any(|r| {
+    let mut asked = model.open_requests().filter(|r| !r.is_held());
+    asked.any(|r| {
         let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
         item.is_none_or(|i| i.parent_id.is_none())
     })
+}
+
+/// The mode a `default_permission_mode` says, `None` for the agent's own.
+fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
+    serde_json::from_value(serde_json::json!(setting)).ok()
+}
+
+/// `mode` as `default_permission_mode` has it.
+pub(crate) fn usual_mode_setting(
+    mode: Option<loft_protocol::PermissionMode>,
+) -> loft_config::SettingValue {
+    let said = mode.and_then(|mode| serde_json::to_value(mode).ok());
+    let said = said.as_ref().and_then(|mode| mode.as_str());
+    loft_config::SettingValue::Str(said.unwrap_or("harness-default").to_owned())
 }
 
 fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
@@ -6566,3 +6610,21 @@ type StandIn = std::rc::Rc<dyn Fn(&Request) -> Result<Response, ErrorBody>>;
 #[cfg(all(test, feature = "test-support"))]
 #[path = "window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+mod usual_mode_tests {
+    use super::{usual_mode, usual_mode_setting};
+    use loft_config::SettingValue;
+
+    #[test]
+    fn the_usual_mode_is_read_as_it_was_written() {
+        let modes = crate::model_picker::MODES;
+        assert!(modes.contains(&None) && modes.len() > 4);
+        for mode in modes {
+            let SettingValue::Str(setting) = usual_mode_setting(mode) else {
+                panic!("{mode:?} isn't words");
+            };
+            assert_eq!(usual_mode(&setting), mode, "{setting}");
+        }
+    }
+}

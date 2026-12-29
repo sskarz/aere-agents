@@ -355,6 +355,8 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates) => Sender::Update,
         Some(MessageFrom::Answer) => Sender::Picked,
+        // Their yes, in words.
+        Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
         Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
         Some(MessageFrom::OtherProject { name }) => Sender::OtherProject(name.clone()),
@@ -435,6 +437,9 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     let command = command.filter(|_| is_shell);
     let (title, is_call) = (&request.title, request.kind == RequestKind::ToolApproval);
     let mut tool = match (command, name.map(|n| n.strip_prefix("mcp__").unwrap_or(n))) {
+        // Why its reviewer refused it stands in the thread, so that is where
+        // it can be allowed.
+        (Some(command), _) if request.is_held() => format!("Held back: {command}"),
         (Some(command), _) => format!("Run: {command}"),
         // The title can be a description that anyone wrote.
         (None, Some(name)) if is_call && !is_name(title, name) => format!("{name}: {title}"),
@@ -657,7 +662,7 @@ impl Home {
             chat,
             request: id,
             wants,
-            holds_turn: !is_ask_person(request),
+            holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
     }
@@ -2396,7 +2401,10 @@ impl Core {
         // the thread's folder may have been put away since.
         let requests = self.with_store(|s| s.requests(thread))?;
         let mut open = requests.iter().filter(|r| r.status == RequestStatus::Open);
-        if open.any(|r| r.id == request_id && is_ask_person(r))
+        let begins = |r: &RuntimeRequest| {
+            r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
+        };
+        if open.any(|r| r.id == request_id && begins(r))
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.
@@ -2436,7 +2444,7 @@ impl Core {
                 chat,
                 request: id,
                 wants: Wants::Question(question),
-                holds_turn: !is_ask_person(&form.request),
+                holds_turn: !form.request.holds_no_turn(),
             };
             home.forms.insert(id, form);
             home.inbox.hear(now, asked);
@@ -2451,9 +2459,12 @@ impl Core {
         let mut events = Vec::new();
         for turn in cut_off {
             let id = &turn.thread_id;
-            let (thread, items, queue) =
-                self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
+            let (thread, items, queue, requests) = self.with_store(|s| {
+                let (thread, items) = (s.thread(id)?, s.items(id)?);
+                Ok((thread, items, s.queue(id)?, s.requests(id)?))
+            })?;
             let Some(thread) = thread else { continue };
+            let is_untold = crate::thread::held::is_untold(&requests, &turn.id);
             let Some(role) = &thread.role else { continue };
             // What the person put into the turn themselves is theirs.
             let most = |from: &Option<MessageFrom>| turn.most.clone().filter(|_| from.is_some());
@@ -2482,7 +2493,9 @@ impl Core {
                                 text,
                                 attachments,
                                 from,
-                            } => Some(queued(text, attachments, from)),
+                            } if !(is_untold && from == Some(MessageFrom::Allowed)) => {
+                                Some(queued(text, attachments, from))
+                            }
                             _ => None,
                         })
                         .collect(),
