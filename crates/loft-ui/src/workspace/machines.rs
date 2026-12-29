@@ -16,6 +16,7 @@
 
 mod ask;
 mod dialogs;
+pub(super) use dialogs::new_chat;
 mod make;
 mod page;
 mod picture;

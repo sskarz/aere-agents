@@ -791,7 +791,7 @@ impl WorkspaceView {
                 if *error {
                     // (The chat for it couldn't be made.)
                     self.runs_when_open = None;
-                    self.opens_nothing_more(cx);
+                    self.opens_nothing_more();
                 }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
@@ -2909,7 +2909,6 @@ impl WorkspaceView {
     ) {
         // (What was typed before its project was put away stays.)
         if self.store.read(cx).is_put_away(thread_id)
-            || self.waits_for_its_folder(thread_id, way, cx)
             || self.submit_while_dictating(thread_id, window, cx, way)
         {
             return;
@@ -4066,6 +4065,9 @@ impl WorkspaceView {
         from: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
+        if project.is_none() && self.begins_there(cx) {
+            return;
+        }
         let store = self.store.read(cx);
         let project = project
             .or_else(|| {
@@ -4424,7 +4426,9 @@ impl WorkspaceView {
 
     /// A new thread in a pane of its own (⌘T).
     pub(crate) fn new_pane(&mut self, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, _| s.expect_new_pane());
+        if self.store.read(cx).other_machines.open().is_none() {
+            self.store.update(cx, |s, _| s.expect_new_pane());
+        }
         self.new_thread(None, None, cx);
     }
 
@@ -7725,13 +7729,16 @@ pub(crate) fn thread_menu_items(
                             s2.update(cx, |s, cx| s.create_pull_request(t, cx));
                         }),
                 )
-                .item(
-                    PopupMenuItem::new("Reveal worktree in Finder")
-                        .icon(IconName::FolderOpen)
-                        .on_click(move |_, _, cx| {
-                            cx.reveal_path(std::path::Path::new(&path));
-                        }),
-                )
+                // (That computer's folders aren't here to be shown.)
+                .when(!store.read(cx).is_elsewhere(), |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Reveal worktree in Finder")
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, _, cx| {
+                                cx.reveal_path(std::path::Path::new(&path));
+                            }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new("Copy branch name")
                         .icon(IconName::Copy)

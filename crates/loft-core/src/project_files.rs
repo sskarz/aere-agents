@@ -168,11 +168,10 @@ impl Core {
                 None => PathBuf::from(&part.folder),
             };
             for mut one in harness.project_files(&at, &env) {
-                // What is above it, or in the repository it is a copy of, is
-                // found from where the agent starts, or by nobody.
-                let is_in = !one.file.starts_with("../") && !Path::new(&one.file).is_absolute();
-                if is_in {
-                    one.file = format!("{}/{}", part.name, one.file);
+                let is_in = is_in_it(&one);
+                one.file = format!("{}/{}", part.name, one.file);
+                // (Some look through all that lies where the agent starts.)
+                if is_in && !brought.contains(&one) {
                     brought.push(one);
                 }
             }
@@ -233,6 +232,12 @@ impl Core {
     }
 }
 
+/// Whether it lies in the folder of a workbench that was looked at. What is above that, or in the repository it is a copy of, is found from
+/// where the agent starts, or by nobody.
+pub(crate) fn is_in_it(one: &Brought) -> bool {
+    !one.file.starts_with("../") && !Path::new(&one.file).is_absolute()
+}
+
 /// The card that asks about it.
 pub(crate) fn request(
     thread: &ThreadId,
@@ -280,7 +285,13 @@ pub(crate) fn request(
         format!("{agent} can't start without them.")
     };
     let holds = if brings.all().all(|b| b.whole.is_some()) {
-        "in this project without asking until they change"
+        // (A yes is kept for those: `Core::works_on`.)
+        match workspace {
+            ThreadWorkspace::Workbench { .. } | ThreadWorkspace::NewWorkbench { .. } => {
+                "in this project and these folders without asking until they change"
+            }
+            _ => "in this project and folder without asking until they change",
+        }
     } else {
         "this time: not all of it could be looked at, so you are asked again"
     };
@@ -1055,7 +1066,7 @@ mod tests {
         assert_eq!(card.options, [yes, no, stop]);
         assert_eq!(
             card.detail["decision_reason"],
-            "Fake starts or allows these by itself. Allowed, it does so in this project without \
+            "Fake starts or allows these by itself. Allowed, it does so in this project and folder without \
              asking until they change. Denied, Fake starts without this project's settings, and \
              may not see its instructions."
         );

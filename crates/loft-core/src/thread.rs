@@ -4356,13 +4356,12 @@ impl ThreadActor {
         };
         self.core.know_models_for(&self.thread).await;
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
-        let project = self.thread.project_id.clone();
         let works_on = core.works_on(&self.thread);
         let answers = self.files_answered.clone();
-        let workspace = self.thread.workspace.clone();
+        let thread = self.thread.clone();
         let find = move || {
-            let brought = core.project_files(&*harness, Path::new(&cwd), &workspace);
-            let gives = core.given(&*harness, &project, &works_on, &answers);
+            let brought = core.project_files(&*harness, Path::new(&cwd), &thread.workspace);
+            let gives = core.given(&*harness, &thread, &works_on, &answers);
             (harness.id(), cwd, brought, gives)
         };
         self.files_found = tokio::task::spawn_blocking(find).await.ok();
@@ -4388,8 +4387,8 @@ impl ThreadActor {
         let found = found.filter(|(agent, cwd, ..)| agent == id && *cwd == self.thread.cwd);
         let works_on = self.core.works_on(&self.thread);
         let give = || {
-            let (project, answers) = (&self.thread.project_id, &self.files_answered);
-            self.core.given(&*harness, project, &works_on, answers)
+            let answers = &self.files_answered;
+            self.core.given(&*harness, &self.thread, &works_on, answers)
         };
         let (own, mut gives) = match found {
             Some((_, _, brought, gives)) => (brought, gives),

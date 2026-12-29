@@ -37,8 +37,6 @@ pub(super) struct Projects {
     is_git: HashMap<String, bool>,
     /// The folders it was asked about.
     asked: HashSet<String>,
-    /// Sent while the engine still moved the chat to its folder: it goes once it is there. (`true`: into the running turn.)
-    sends_when_placed: Option<(ThreadId, Way)>,
     /// What is dragged over the sidebar.
     dragged: Option<Dragged>,
 }
@@ -94,6 +92,18 @@ fn is_package(path: &Path) -> bool {
         .extension()
         .map(|it| it.to_string_lossy().to_lowercase());
     cfg!(target_os = "macos") && ending.is_some_and(|it| PACKAGES.contains(&it.as_str()))
+}
+
+/// The one folder of this computer that these are, if they are that. (It asks the disk.)
+pub(crate) fn one_folder(paths: &[PathBuf]) -> Option<String> {
+    let [path] = paths else {
+        return None;
+    };
+    if !path.is_dir() || is_package(path) {
+        return None;
+    }
+    let path = loft_config::canonicalize(path).unwrap_or_else(|_| path.clone());
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// Something of ours that a menu opens from.
@@ -179,21 +189,34 @@ impl WorkspaceView {
         });
     }
 
-    /// What dropping this on the sidebar does: nothing, if it isn't one folder of this computer.
-    pub(crate) fn folder_drop(&self, paths: &[PathBuf], cx: &App) -> Option<FolderDrop> {
-        let store = self.store.read(cx);
-        let [path] = paths else {
-            return None;
+    /// "New Thread" while something of another machine is open: it isn't one in a project of this machine. `false`: nothing is.
+    pub(super) fn begins_there(&mut self, cx: &mut Context<Self>) -> bool {
+        use machines::What;
+        let Some(place) = self.store.read(cx).other_machines.open().cloned() else {
+            return false;
         };
-        if store.is_elsewhere() || !path.is_dir() || is_package(path) {
-            return None;
+        match place.what {
+            What::Chat { .. } => {
+                machines::new_chat(&self.store, &place.machine, cx);
+                self.uncover(cx);
+            }
+            What::Project { .. } => self.store.update(cx, |s, cx| {
+                s.fail(
+                    "Its coordinator starts the threads there. Ask it in its chat.",
+                    cx,
+                )
+            }),
         }
-        let path = loft_config::canonicalize(path).unwrap_or_else(|_| path.clone());
-        let path = path.to_string_lossy().into_owned();
+        true
+    }
+
+    /// What dropping this folder on the sidebar does.
+    fn folder_drop(&self, path: String, cx: &App) -> FolderDrop {
+        let store = self.store.read(cx);
         let works_in = |p: &&Project| p.folders.iter().any(|folder| folder.path == path);
         let mut open = store.workspace.projects.iter().filter(|p| !p.is_archived);
         let known = open.find(works_in).map(|p| (p.id.clone(), p.name.clone()));
-        Some(FolderDrop { path, known })
+        FolderDrop { path, known }
     }
 
     /// A folder dropped on the sidebar: if it has its project that opens, else the sheet for a new one with it.
@@ -205,15 +228,26 @@ impl WorkspaceView {
     ) {
         self.projects.dragged = None;
         cx.notify();
-        let Some(drop) = self.folder_drop(paths.paths(), cx) else {
+        if self.store.read(cx).is_elsewhere() {
             return;
-        };
-        match drop.known {
-            Some((id, _)) => self
-                .store
-                .update(cx, |store, cx| store.open_project(id, cx)),
-            None => self.new_project(vec![drop.path], None, window, cx),
         }
+        let paths = paths.paths().to_vec();
+        let look = cx.background_spawn(async move { one_folder(&paths) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = look.await else {
+                return;
+            };
+            _ = this.update_in(cx, |this, window, cx| {
+                let drop = this.folder_drop(path, cx);
+                match drop.known {
+                    Some((id, _)) => {
+                        (this.store).update(cx, |store, cx| store.open_project(id, cx))
+                    }
+                    None => this.new_project(vec![drop.path], None, window, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Something is dragged from another program, over the sidebar or beside it.
@@ -233,11 +267,31 @@ impl WorkspaceView {
         if (self.projects.dragged.as_ref()).is_some_and(|dragged| dragged.paths == paths) {
             return;
         }
-        // (Looked up once per drag: it asks the disk.)
+        // (Looked up once per drag: it asks the disk, which can take its time.)
         let paths = paths.to_vec();
-        let drop = self.folder_drop(&paths, cx);
-        self.projects.dragged = Some(Dragged { paths, drop });
+        self.projects.dragged = Some(Dragged {
+            paths: paths.clone(),
+            drop: None,
+        });
         cx.notify();
+        if self.store.read(cx).is_elsewhere() {
+            return;
+        }
+        let look = cx.background_spawn(async move { (one_folder(&paths), paths) });
+        cx.spawn(async move |this, cx| {
+            let (Some(path), paths) = look.await else {
+                return;
+            };
+            _ = this.update(cx, |this, cx| {
+                let drop = this.folder_drop(path, cx);
+                let dragged = this.projects.dragged.as_mut();
+                if let Some(dragged) = dragged.filter(|dragged| dragged.paths == paths) {
+                    dragged.drop = Some(drop);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Over the end of the sidebar's list while a folder is dragged there: what it would become.
@@ -466,7 +520,6 @@ impl WorkspaceView {
                     .into_any_element(),
             );
         }
-        self.sends_once_placed(thread, window, cx);
         let folder = thread.folder.clone();
         let mode = folder.as_ref().and_then(|folder| {
             let has_versions = thread.workspace.is_apart() || self.has_versions(folder, cx)?;
@@ -483,7 +536,6 @@ impl WorkspaceView {
         }
         let open = &mut self.projects;
         open.folder_menu.take_if(|of| *of != thread.id || has_begun);
-        open.sends_when_placed.take_if(|(of, _)| *of != thread.id);
         (open.opens_folder_menu).take_if(|from| *from != thread.id && has_begun);
         if open.has_shown_icons.get() {
             (open.picks_icon_of).take_if(|project| *project != thread.project_id);
@@ -491,39 +543,12 @@ impl WorkspaceView {
     }
 
     /// What was asked for didn't work: nothing opens later because of it.
-    pub(super) fn opens_nothing_more(&mut self, cx: &App) {
+    pub(super) fn opens_nothing_more(&mut self) {
         self.projects.opens_folder_menu = None;
         self.projects.stamp_picked = None;
-        // (It still waits if something else went wrong.)
-        let store = self.store.read(cx);
-        (self.projects.sends_when_placed).take_if(|(of, _)| !store.is_placing(of));
         if !self.projects.has_shown_icons.get() {
             self.projects.picks_icon_of = None;
         }
-    }
-
-    /// Whether what is typed has to wait: the chat's folder was picked a moment ago, and its agent would start in the one before.
-    pub(super) fn waits_for_its_folder(&mut self, thread: &ThreadId, way: Way, cx: &App) -> bool {
-        let is_placing = self.store.read(cx).is_placing(thread);
-        if is_placing {
-            self.projects.sends_when_placed = Some((thread.clone(), way));
-        }
-        is_placing
-    }
-
-    fn sends_once_placed(&mut self, thread: &Thread, window: &Window, cx: &mut Context<Self>) {
-        let waits = &mut self.projects.sends_when_placed;
-        if self.store.read(cx).is_placing(&thread.id) {
-            return;
-        }
-        let Some((id, way)) = waits.take_if(|(of, _)| *of == thread.id) else {
-            return;
-        };
-        cx.defer_in(window, move |this, window, cx| {
-            if let Some(composer) = this.composers.get(&id).cloned() {
-                this.submit(&id, &composer, window, cx, way);
-            }
-        });
     }
 
     /// Whether the folder can be worked on in a copy, as far as it is known. It is asked once, and again after the connection was lost or when the

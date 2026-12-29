@@ -1,7 +1,7 @@
 // Changed for Aere Agents: new here.
 //! What the person changes about a project, putting projects away, and the folder of a chat outside projects.
 
-use super::{AppStore, StoreEvent, load_list};
+use super::{AppStore, Outgoing, StoreEvent, load_list};
 use gpui_kit::Context;
 use loft_protocol::{NewIcon, Project, ProjectId, Request, Response, Thread, ThreadId};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,8 @@ pub(super) struct ChatFolders {
     recent: Vec<String>,
     /// Chats whose folder the engine was asked to change and hasn't yet, with what was picked since.
     placing: HashMap<ThreadId, Option<Place>>,
+    /// Sent meanwhile: it goes once the chat is there, for its agent would start in the folder before.
+    waits: HashMap<ThreadId, Outgoing>,
 }
 
 /// A folder, or none, and whether it is worked on in a copy.
@@ -40,6 +42,7 @@ impl ChatFolders {
             copies_own: !said.iter().any(|mode| mode == YOUR_FILES),
             recent,
             placing: HashMap::new(),
+            waits: HashMap::new(),
         }
     }
 
@@ -189,6 +192,33 @@ impl AppStore {
         self.chat_folders.placing.contains_key(thread)
     }
 
+    /// Keeps `message` until the chat is where it is to work, if that isn't settled yet. Else it comes back.
+    pub(super) fn once_placed(&mut self, thread: &ThreadId, message: Outgoing) -> Option<Outgoing> {
+        if !self.is_placing(thread) {
+            return Some(message);
+        }
+        match self.chat_folders.waits.get_mut(thread) {
+            // Only one can begin a chat.
+            Some(first) => {
+                let texts = [&first.text, &message.text].into_iter();
+                let texts: Vec<&str> = (texts.map(|text| text.as_str()))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                first.text = texts.join("\n\n");
+                first.images.extend(message.images);
+            }
+            None => {
+                self.chat_folders.waits.insert(thread.clone(), message);
+            }
+        }
+        None
+    }
+
+    /// Something was sent in it, which hasn't gone yet: it is nobody's empty chat.
+    pub(super) fn begins_once_placed(&self, thread: &ThreadId) -> bool {
+        self.chat_folders.waits.contains_key(thread)
+    }
+
     /// Where a chat that hasn't begun works. `own_copy` is what the person picked, which new chats keep to.
     pub(crate) fn set_chat_folder(
         &mut self,
@@ -227,6 +257,8 @@ impl AppStore {
             if let Some(Some(next)) = store.chat_folders.placing.remove(&thread_id) {
                 return store.places_chat(thread_id, next, cx);
             }
+            let waited = store.chat_folders.waits.remove(&thread_id);
+            let is_there = answer.is_ok();
             match answer {
                 Ok(Response::Thread { thread }) => {
                     if let Some(folder) = &thread.folder {
@@ -235,6 +267,11 @@ impl AppStore {
                 }
                 Ok(_) => {}
                 Err(err) => store.fail(err.message, cx),
+            }
+            match waited {
+                Some(message) if is_there => store.send_outgoing(thread_id, message, cx),
+                Some(message) => store.give_back(thread_id, message, cx),
+                None => {}
             }
             cx.notify();
         });

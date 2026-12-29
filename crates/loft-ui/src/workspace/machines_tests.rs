@@ -491,6 +491,32 @@ fn a_new_chat_there_begins_with_its_first_message(cx: &mut TestAppContext) {
     );
 }
 
+/// "New Thread" is never one in a project of this machine then.
+#[gpui::test]
+fn a_new_thread_while_something_there_is_open_isnt_made_here(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_machines(vec![machine(
+        json!({"projects": [notes()], "chats": [row("alone", json!({}))]}),
+    )]);
+    let is_here =
+        |r: &Request| matches!(r, Request::CreateThread { .. } | Request::CreateChat { .. });
+    for (chat, opens_another) in [("alone", true), ("own", false)] {
+        app.store
+            .update(app.cx, |store, cx| store.open_there(&there(chat), cx));
+        app.draws();
+        let before = app.place();
+        assert!(before.is_some());
+        built::sent();
+        app.view.update(app.cx, |view, cx| view.new_pane(cx));
+        app.draws();
+        assert!(!built::sent().iter().any(is_here), "{chat}");
+        let next_in_new_pane = |s: &AppStore, _: &App| s.next_in_new_pane;
+        assert!(!app.store.read_with(app.cx, next_in_new_pane), "{chat}");
+        assert!(app.place().is_some());
+        assert_eq!(app.place() != before, opens_another, "{chat}");
+    }
+}
+
 #[gpui::test]
 fn a_project_is_made_there_in_a_folder_of_its(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);

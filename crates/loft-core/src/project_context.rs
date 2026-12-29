@@ -5,6 +5,7 @@
 //!
 //! An agent is given it as it starts. One that runs goes on with what it had.
 
+use crate::named_projects::{Further, further_folders};
 use crate::project_files::Answers;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal};
 use aere_kit::{Copies, Held, Kit, Kits, Layout, Refusal, Removed};
@@ -105,6 +106,22 @@ impl For<'_> {
         brought
     }
 
+    /// The same of a folder that is the thread's own to work in. What the
+    /// agent comes upon in one that is linked into where it starts was asked
+    /// about already (`Core::project_files`).
+    fn of_further(&self, folder: &Further) -> Vec<Brought> {
+        let mut brought = self.of_folder(&folder.path);
+        if folder.is_linked && !brought.is_empty() {
+            let known = self.harness.project_files(&folder.path, self.env);
+            for known in known.into_iter().filter(crate::project_files::is_in_it) {
+                let file = folder.path.join(&known.file).to_string_lossy().into_owned();
+                let known = Brought { file, ..known };
+                brought.retain(|b| *b != known);
+            }
+        }
+        brought
+    }
+
     /// The same of a copy of skills, by the skill it is in. One without a
     /// name is about all of them.
     fn of_skills(&self, skills: &Skills) -> Vec<(String, Vec<Brought>)> {
@@ -129,6 +146,26 @@ impl For<'_> {
             }
         }
         by_skill
+    }
+}
+
+impl Gives {
+    /// `is_fine`: what the person agreed to already.
+    fn add_folder(
+        &mut self,
+        path: PathBuf,
+        brought: Vec<Brought>,
+        is_fine: &dyn Fn(&[Brought]) -> bool,
+    ) {
+        if self.given.folders.contains(&path) {
+            return;
+        }
+        if is_fine(&brought) {
+            self.without.folders.push(path.clone());
+        } else {
+            self.brings.push(brought);
+        }
+        self.given.folders.push(path);
     }
 }
 
@@ -182,14 +219,8 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
         without.push("folders");
     }
     for folder in folders.into_iter().filter(|_| takes.folders) {
-        let path = folder.path;
-        let brought = to.of_folder(&path);
-        if is_fine(&brought) {
-            gives.without.folders.push(path.clone());
-        } else {
-            gives.brings.push(brought);
-        }
-        gives.given.folders.push(path);
+        let brought = to.of_folder(&folder.path);
+        gives.add_folder(folder.path, brought, is_fine);
     }
 
     let skills = kit.skills().unwrap_or_else(|why| {
@@ -258,25 +289,25 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
 }
 
 impl Core {
-    /// What an agent that starts in `project` is given, after what the person
-    /// said in its chat, or for good for what it `works_on`. Blocking.
+    /// What an agent that starts in `thread` is given of its project, after
+    /// what the person said in its chat, or for good for what it `works_on`.
+    /// Blocking.
     pub(crate) fn given(
         &self,
         harness: &dyn Harness,
-        project: &ProjectId,
+        thread: &Thread,
         works_on: &str,
         answers: &Answers,
     ) -> Gives {
-        let has_none = |project: &Project| self.is_chats(project);
-        let Some(places) = &self.places else {
+        let Ok(project) = self.project(&thread.project_id) else {
             return Gives::default();
         };
-        if self.project(project).as_ref().map_or(true, has_none) {
+        let Ok(id) = of(&project.id) else {
+            return Gives::default();
+        };
+        if self.is_chats(&project) {
             return Gives::default();
         }
-        let Ok(id) = of(project) else {
-            return Gives::default();
-        };
         let hcfg = crate::harness_config(&self.config(), &harness.id());
         let to = For {
             harness,
@@ -289,7 +320,17 @@ impl Core {
             let said = || self.files_answer(works_on, &harness.id(), answers, brought);
             brought.is_empty() || said() == Some(true)
         };
-        gives(&places.kits.of(id), &places.copies, &to, &is_fine)
+        let mut gives = match &self.places {
+            Some(places) => gives(&places.kits.of(id), &places.copies, &to, &is_fine),
+            None => Gives::default(),
+        };
+        if harness.takes().folders {
+            for folder in further_folders(thread, &project) {
+                let brought = to.of_further(&folder);
+                gives.add_folder(folder.path, brought, &is_fine);
+            }
+        }
+        gives
     }
 
     /// The thread's agent started with `folders`.
@@ -329,6 +370,23 @@ impl Core {
         let folders = folders.into_iter();
         let there = folders.filter(|folder| folder.is_there(self.closed_home()) == Ok(true));
         there.map(|folder| folder.path).collect()
+    }
+
+    /// The same, wherever they are now.
+    pub(crate) fn kits_folders(&self, project: &ProjectId) -> Vec<PathBuf> {
+        let kit = (self.places.as_ref()).and_then(|places| Some(places.kits.of(of(project).ok()?)));
+        let folders = kit.and_then(|kit| kit.folders().ok()).unwrap_or_default();
+        folders.into_iter().map(|folder| folder.path).collect()
+    }
+
+    /// They are the project's own now.
+    pub(crate) fn forget_kits_folders(&self, project: &ProjectId, folders: &[PathBuf]) {
+        let kit = (self.places.as_ref()).and_then(|places| Some(places.kits.of(of(project).ok()?)));
+        for folder in folders {
+            if let Some(Err(why)) = kit.as_ref().map(|kit| kit.remove_folder(folder)) {
+                tracing::warn!(why = %why.0, "a folder that is the project's own stays given");
+            }
+        }
     }
 
     /// What the person gave the project.
