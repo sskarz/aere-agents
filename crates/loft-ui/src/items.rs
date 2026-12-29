@@ -4535,7 +4535,10 @@ pub fn summarize(items: &[&Item]) -> String {
 /// Short display name for a tool (`mcp__server__tool` → `server·tool`).
 fn tool_label(tool: &str) -> String {
     match tool.strip_prefix("mcp__") {
-        Some(rest) => rest.replacen("__", "·", 1),
+        Some(rest) => match rest.split_once("__") {
+            Some((server, tool)) => format!("{}·{tool}", aere_steps::server(server)),
+            None => rest.to_owned(),
+        },
         None => tool.to_owned(),
     }
 }

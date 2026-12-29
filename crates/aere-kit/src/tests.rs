@@ -886,9 +886,9 @@ mod tools {
 
     #[test]
     fn a_servers_name_is_safe_and_stays() {
-        let id = Uuid::parse_str("3f9a0000-0000-4000-8000-000000000000").unwrap();
+        let id = Uuid::parse_str("00000000-0000-4000-8000-000000003f9a").unwrap();
         let name = |name: &str| {
-            let tool = r#"{"id":"3f9a0000-0000-4000-8000-000000000000","name":"","target":"x"}"#;
+            let tool = r#"{"id":"00000000-0000-4000-8000-000000003f9a","name":"","target":"x"}"#;
             let tool: Tool = serde_json::from_str(tool).unwrap();
             assert_eq!((tool.id, tool.is_on), (id, true));
             Tool {

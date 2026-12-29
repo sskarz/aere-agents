@@ -78,7 +78,8 @@ impl Tool {
     /// that name, are never taken for each other, and it stays the same when only the case or the marks of the name change.
     pub fn server_name(&self) -> String {
         let id = self.id.simple().to_string();
-        format!("{}_{}", slug(&self.name), &id[..4])
+        // (Its end: the ones made in the same weeks begin alike.)
+        format!("{}_{}", slug(&self.name), &id[id.len() - 4..])
     }
 
     /// What to start, with its keys filled in. `path`: where programs are.

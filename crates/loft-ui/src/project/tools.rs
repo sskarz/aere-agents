@@ -382,7 +382,7 @@ impl ToolCard {
         let mut this = Self {
             store,
             project,
-            id: tool.map_or_else(|| uuid::Uuid::now_v7().to_string(), |tool| tool.id.clone()),
+            id: tool.map_or_else(|| uuid::Uuid::new_v4().to_string(), |tool| tool.id.clone()),
             is_new: tool.is_none(),
             name,
             target,

@@ -52,7 +52,8 @@ pub(crate) fn tool(item: &Item) -> Option<Tool> {
                 .and_then(|name| name.split_once("__"))
             {
                 let words = |text: &str| one_line(&text.replace(['_', '-'], " "), 100);
-                tool.words = Some(format!("{}: {}", words(server), words(call)));
+                let server = aere_steps::server(server);
+                tool.words = Some(format!("{}: {}", words(&server), words(call)));
             }
             tool.detail = json(input);
         }

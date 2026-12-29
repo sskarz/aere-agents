@@ -115,6 +115,21 @@ fn a_step_of_every_kind_and_agent() {
             none(),
             "Using linear: list issues",
         ),
+        (
+            Kind::Mcp,
+            "mcp__my-maps_3f9a__find_place",
+            "mcp__my-maps_3f9a__find_place",
+            none(),
+            "Using My maps: find place",
+        ),
+        // (That isn't how Aere marks one.)
+        (
+            Kind::Mcp,
+            "mcp__my_maps_3f9a__find_place",
+            "mcp__my_maps_3f9a__find_place",
+            none(),
+            "Using my_maps_3f9a: find place",
+        ),
         // Codex.
         (
             Kind::Change,

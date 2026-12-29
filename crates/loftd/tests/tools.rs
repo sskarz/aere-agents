@@ -77,7 +77,7 @@ impl Env {
         loft_config::write_program(&server, SERVER).unwrap();
         let over = dir.path().join("over");
         let draft = ToolDraft {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
             name: "Discord".into(),
             target: format!("'{}' '{}'", server.display(), over.display()),
             keys: vec![ToolKey {
