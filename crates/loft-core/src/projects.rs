@@ -637,6 +637,7 @@ fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question
         multi_select: question.multi_select,
         allows_other: question.allow_other || question.options.is_empty(),
         is_secret: question.secret,
+        is_stored: None,
         source: None,
         earlier_answer: None,
         answered_before: None,
