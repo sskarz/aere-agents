@@ -222,7 +222,7 @@ fn said_in(text: &str) -> Vec<(Range<usize>, Said)> {
 
 /// Whether it may name anything: most answers don't, and are left alone.
 fn may_name(text: &str) -> bool {
-    is_soon_read(text) && names_something(text)
+    is_soon_read(text) && !crate::media::is_too_much(text) && names_something(text)
 }
 
 /// An answer this long, or with quotes in quotes this deep, would keep the window waiting while its Markdown is read once more.
@@ -259,6 +259,11 @@ struct Linked {
     pulls: Vec<Pull>,
     /// It has numbers that need the chat's repository.
     wants_repo: bool,
+}
+
+/// `None`: it is left alone, and not read even once.
+fn in_answer(text: &str, here: &Here) -> Option<Linked> {
+    may_name(text).then(|| linked(&crate::media::set_apart(text), here))
 }
 
 fn linked(text: &str, here: &Here) -> Linked {
@@ -570,28 +575,24 @@ pub(crate) fn see(
     let numbers = numbers(there, &model.thread.project_id);
     let of = (text.len(), there.pulls.revision, numbers.len());
     if made.is_none_or(|made| made.of != of) {
-        let new = if may_name(text) {
-            let new = linked(
-                &crate::media::set_apart(text),
-                &Here {
-                    has_thread: &|number| numbers.contains(&number),
-                    repo: there.pulls.repos.get(&chat).and_then(Option::as_deref),
-                    is_pull: &|pull| there.pulls.seen(pull).map(|seen| seen.state.is_some()),
-                },
-            );
-            Made {
+        let here = Here {
+            has_thread: &|number| numbers.contains(&number),
+            repo: there.pulls.repos.get(&chat).and_then(Option::as_deref),
+            is_pull: &|pull| there.pulls.seen(pull).map(|seen| seen.state.is_some()),
+        };
+        let new = match in_answer(text, &here) {
+            Some(new) => Made {
                 of,
                 text: Some(new.text),
                 pulls: new.pulls,
                 wants_repo: new.wants_repo,
-            }
-        } else {
-            Made {
+            },
+            None => Made {
                 of,
                 text: None,
                 pulls: Vec::new(),
                 wants_repo: false,
-            }
+            },
         };
         thread.update(cx, |state, _| state.named.insert(id.clone(), new));
     }

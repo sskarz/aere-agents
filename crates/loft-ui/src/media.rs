@@ -7,7 +7,7 @@
 mod tests;
 mod text;
 
-pub(crate) use text::{Growing, fence_of, set_apart, to_copy};
+pub(crate) use text::{Growing, fence_of, is_too_much, set_apart, to_copy};
 
 use crate::image_preview::Pic;
 use crate::store::{AppStore, ThreadState, request_in};
