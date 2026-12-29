@@ -987,3 +987,6 @@ mod usage;
 
 #[path = "earlier_chats_tests.rs"]
 mod earlier_chats;
+
+#[path = "pay_tests.rs"]
+mod pay;
