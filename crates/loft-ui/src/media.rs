@@ -196,11 +196,17 @@ pub(crate) fn typed(store: &AppStore, thread: &ThreadId, words: &str, cx: &mut A
         let proposed: HashSet<_> = addresses(&proposed.unwrap_or_default()).collect();
         let offered = &thread.media.offered;
         let own = addresses(words).filter(|a| !proposed.contains(a) && !offered.contains(a));
-        // (Or copied from an answer.)
+        // (Or copied from what an agent wrote, here or in another chat.)
         let items = thread.model.as_ref().map_or(&[][..], |m| &m.items);
         let is_said = |address: &String| {
             items.iter().any(|item| match &item.body {
-                ItemBody::AssistantMessage { text } => text.contains(address.as_str()),
+                ItemBody::AssistantMessage { text }
+                | ItemBody::UserMessage {
+                    text,
+                    from: Some(_),
+                    ..
+                }
+                | ItemBody::Card { words: text, .. } => text.contains(address.as_str()),
                 _ => false,
             })
         };

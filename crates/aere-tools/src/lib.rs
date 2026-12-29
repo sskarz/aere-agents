@@ -32,8 +32,8 @@ mod tool;
 
 pub use answer::{Answer, Nonce};
 pub use call::{
-    ArtifactId, Call, Command, Content, Edit, Forward, MemoryFile, PersonQuestion, Planned, Start,
-    ThreadId, To, Workplace, read,
+    ArtifactId, Call, ChatAddress, Command, Content, Edit, Forward, MemoryFile, PersonQuestion,
+    Planned, Start, ThreadId, To, Workplace, read,
 };
 pub use seat::{Place, Role, Seat, Sharer};
 pub use text::{Words, hides_text};
@@ -160,6 +160,10 @@ pub mod limits {
     /// Messages one agent sends to the same other one in a minute.
     pub const MESSAGES_A_MINUTE: usize = 3;
     pub const REPORTS_A_MINUTE: usize = 3;
+    /// The same between two projects, or a project and a chat outside projects, both ways together.
+    pub const ACROSS: usize = 20;
+    /// And between one of those and all others.
+    pub const ACROSS_IN_ALL: usize = 60;
     /// Messages of one sender that wait for one chat.
     pub const QUEUED: usize = 5;
     /// Threads in one plan: the person reads through it.

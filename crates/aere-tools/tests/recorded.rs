@@ -13,6 +13,7 @@ const COORDINATOR: Seat = Seat {
     asks_by_itself: true,
     remembers: false,
     carries_on: false,
+    reaches_projects: false,
 };
 const THREAD: Seat = Seat {
     role: Role::Thread,
@@ -22,6 +23,11 @@ const CHAT: Seat = Seat {
     role: Role::Chat,
     remembers: true,
     ..COORDINATOR
+};
+/// There is a project it can write to.
+const REACHES: Seat = Seat {
+    reaches_projects: true,
+    ..CHAT
 };
 
 fn recorded(name: &str) -> String {
@@ -172,6 +178,14 @@ fn each_chat_has_its_tools_in_their_order() {
         ..all
     };
     assert_eq!(names(forgets), artifacts);
+    let reaches = Seat {
+        reaches_projects: true,
+        ..all
+    };
+    assert_eq!(
+        names(reaches),
+        format!("message_thread memory {artifacts} earlier_chat")
+    );
     // A project always has its memory.
     assert!(names(COORDINATOR).contains(" memory "));
 }
@@ -185,6 +199,7 @@ fn a_list_is_the_same_bytes_every_time() {
                 asks_by_itself: bits & 1 == 0,
                 remembers: bits & 2 == 0,
                 carries_on: bits & 4 == 0,
+                reaches_projects: bits & 1 == 0,
             };
             assert_eq!(json(&seat.tools()), json(&seat.tools()));
         }
@@ -238,6 +253,7 @@ fn the_lists_stay_within_their_budgets() {
     assert!(tokens(&tool(asks, Name::EarlierChat)) <= 200);
     assert!(tokens(&tool(THREAD, Name::Memory)) <= 300);
     assert!(tokens(&tool(CHAT, Name::Memory)) <= 300);
+    assert!(tokens(&tool(REACHES, Name::MessageThread)) <= 150);
     let mut artifacts = THREAD.tools();
     artifacts.retain(|tool| !is_ours(tool));
     assert_eq!(artifacts.len(), 6);
@@ -250,7 +266,7 @@ fn the_rules_on_messages_are_said_once() {
     assert_eq!(coordinator.matches("Route by who it's for").count(), 1);
     assert_eq!(thread.matches("Route by who it's for").count(), 1);
     assert_eq!(coordinator.matches("Or `project` (another").count(), 1);
-    assert_eq!(thread.matches("Or `project` (another").count(), 0);
+    assert_eq!(thread.matches("Or `project` (another").count(), 1);
 }
 
 #[test]
@@ -320,6 +336,15 @@ fn the_instructions_say_what_the_chat_has() {
     let parts: Vec<_> = said.split("\n\n").collect();
     assert!(parts[0].contains("view /memories") && parts[1] == shows);
     assert!(parts[2].contains("earlier_chat") && parts[3] == "The browser.");
+    let goes_on = Seat {
+        reaches_projects: true,
+        ..goes_on
+    };
+    let said = goes_on.instructions("The browser.", None, true);
+    let parts: Vec<_> = said.split("\n\n").collect();
+    assert!(parts[2].contains("earlier_chat") && parts[4] == "The browser.");
+    assert!(parts[3].contains("message_thread with project"));
+    assert!(tokens(parts[3]) <= 65, "{}", tokens(parts[3]));
 
     let role = |seat: Seat| seat.instructions("", None, false);
     let role = |seat: Seat| tokens(role(seat).strip_suffix(&shows).unwrap().trim_end());

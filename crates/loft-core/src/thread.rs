@@ -202,6 +202,16 @@ pub(crate) enum ThreadCmd {
         card: aere_wire::ArtifactCard,
         reply: Reply,
     },
+    /// An agent begins this chat with a message: [`Core::hold_first`], if nobody else began it or picked a mode meanwhile.
+    HoldFirst {
+        by: Box<Thread>,
+        reply: Reply,
+    },
+    /// Something the agent did, on a card of its own.
+    NewCard {
+        kind: aere_wire::CardKind,
+        reply: Reply,
+    },
     /// The agent proposes threads: a card with them.
     PlanCard {
         plan: projects::Plan,
@@ -448,7 +458,21 @@ fn is_same_sender(one: &Option<MessageFrom>, other: &Option<MessageFrom>) -> boo
             Some(MessageFrom::Coordinator | MessageFrom::Forwarded { .. })
         )
     };
-    one == other || (is_coordinators(one) && is_coordinators(other))
+    // Whatever its project is called by now, and whether it answers or asks.
+    let from_outside = |from: &Option<MessageFrom>| match from {
+        Some(
+            MessageFrom::OtherProject {
+                thread: Some(thread),
+                ..
+            }
+            | MessageFrom::OtherThread { thread, .. }
+            | MessageFrom::OtherChat { thread, .. },
+        ) => Some(thread.clone()),
+        _ => None,
+    };
+    one == other
+        || (is_coordinators(one) && is_coordinators(other))
+        || from_outside(one).is_some_and(|chat| from_outside(other) == Some(chat))
 }
 
 impl ThreadCmd {
@@ -485,6 +509,13 @@ impl ThreadCmd {
             _ => {}
         }
     }
+}
+
+const LINE_FULL: &str = "too many messages wait for this thread";
+
+/// Whether a message didn't go because too many wait there already.
+pub(crate) fn is_line_full(err: &ErrorBody) -> bool {
+    err.code == ErrorCode::Conflict && err.message == LINE_FULL
 }
 
 /// What `thread` is while no turn runs: failed, if its latest turn did and
@@ -1200,6 +1231,27 @@ impl ThreadActor {
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
             }
+            ThreadCmd::HoldFirst { by, reply } => {
+                let mut held = self.thread.clone();
+                if held.is_started() || !self.core.hold_first(&mut held, &by) {
+                    let _ = reply.send(Ok(Response::Ok));
+                    return;
+                }
+                let picked = Picked {
+                    level: held.permission_mode,
+                    id: held.mode_id,
+                    ..Default::default()
+                };
+                let agent = None;
+                self.on_command(ThreadCmd::SetPermissionMode {
+                    picked,
+                    agent,
+                    reply,
+                });
+            }
+            ThreadCmd::NewCard { kind, reply } => {
+                let _ = reply.send(self.new_card(|id| projects::body_with(id, kind)));
+            }
             ThreadCmd::PlanCard { plan, reply } => {
                 let _ = reply.send(self.plan_card(&plan));
             }
@@ -1778,10 +1830,7 @@ impl ThreadActor {
             its.count() < most
         };
         if !matches!(room, Room::Queue(most) if has_room(most)) {
-            return Err(ErrorBody::new(
-                ErrorCode::Conflict,
-                "too many messages wait for this thread",
-            ));
+            return Err(ErrorBody::new(ErrorCode::Conflict, LINE_FULL));
         }
         let message = self.queued(message);
         self.queue.push(message);
@@ -2252,13 +2301,21 @@ impl ThreadActor {
         if waiting >= projects::MAX_PLANS {
             return Err(ErrorBody::new(ErrorCode::Conflict, "enough plans wait"));
         }
+        self.new_card(|id| projects::plan_body(id, plan))
+    }
+
+    /// The item's id is the card's.
+    fn new_card(
+        &mut self,
+        body: impl FnOnce(&ItemId) -> CoreResult<ItemBody>,
+    ) -> CoreResult<Response> {
         let turn = self.turn.as_ref().map(|turn| turn.id.clone());
         let nothing = ItemBody::Card {
             card: serde_json::Value::Null,
             words: String::new(),
         };
         let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
-        item.body = projects::plan_body(&item.id, plan)?;
+        item.body = body(&item.id)?;
         self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
     }
@@ -2930,7 +2987,8 @@ impl ThreadActor {
     }
 
     /// Begin a turn with `message`.
-    fn send(&mut self, message: Outgoing, with: With) -> CoreResult<Response> {
+    fn send(&mut self, mut message: Outgoing, with: With) -> CoreResult<Response> {
+        self.core.mark_whether_it_may_answer(message.from.as_mut());
         // Who wrote it, if that wasn't the person.
         let text = self.core.delivered(message.from.as_ref(), &message.text);
         let attachments = message.attachments.clone();
@@ -3390,7 +3448,7 @@ impl ThreadActor {
     /// the turn now, and the agent takes it in at its next step. With no
     /// turn running it's an ordinary message.
     /// `left_queue`: it was in the queue, and isn't any more.
-    fn steer(&mut self, message: Outgoing, left_queue: bool) -> CoreResult<Response> {
+    fn steer(&mut self, mut message: Outgoing, left_queue: bool) -> CoreResult<Response> {
         let Some(turn) = self.turn.clone() else {
             let with = With {
                 left_queue,
@@ -3426,6 +3484,7 @@ impl ThreadActor {
                 "this agent can't take a message mid-turn; it will be sent when the turn ends",
             ));
         }
+        self.core.mark_whether_it_may_answer(message.from.as_mut());
         let (text, attachments) = (
             self.core.delivered(message.from.as_ref(), &message.text),
             message.attachments.clone(),

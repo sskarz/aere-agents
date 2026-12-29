@@ -310,6 +310,22 @@ pub(crate) fn render(
                 .child(news_name(who, item, store, p).min_w_0())
                 .into_any_element()
         }
+        // To somebody outside the project.
+        Ok(CardKind::Asked {
+            thread: id,
+            name,
+            text,
+        }) => {
+            let id = thread_in(&item.thread_id, id);
+            let name = one_line(&name, TITLE_CHARACTERS);
+            let there = Who {
+                name: format!("Wrote to {name}:").into(),
+                opens: there.known(&id).map(|_| id),
+                // The words are of this chat's agent, and so are the files it names.
+                cwd: None,
+            };
+            line(there, &text)
+        }
         Ok(CardKind::Report {
             thread: Some(id),
             from,

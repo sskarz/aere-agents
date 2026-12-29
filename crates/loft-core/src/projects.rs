@@ -17,6 +17,7 @@
 //! holds either.
 
 use crate::agent_limits;
+use crate::project_tools::address;
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
 use aere_inbox::{
@@ -404,15 +405,53 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
         Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
-        Some(MessageFrom::OtherProject { name }) => Sender::OtherProject(name.clone()),
+        Some(MessageFrom::OtherProject { name, .. }) => Sender::OtherProject(name.clone()),
+        Some(MessageFrom::OtherThread {
+            number,
+            project,
+            thread,
+            ..
+        }) => Sender::OtherThread {
+            thread: aere_tools::ThreadId(*number),
+            project: project.clone(),
+            answers_go_to: address(thread),
+        },
+        Some(MessageFrom::OtherChat { title, thread }) => Sender::OtherChat {
+            title: title.clone(),
+            answers_go_to: address(thread),
+        },
         Some(MessageFrom::Automation) => Sender::Automation,
     }
 }
 
 impl Core {
+    /// Before a message goes to its agent: whether the person lets that one answer it is what they want now, not when it came. It stays
+    /// with the message, so that they can see what the agent was told.
+    pub(crate) fn mark_whether_it_may_answer(&self, from: Option<&mut MessageFrom>) {
+        if let Some(
+            MessageFrom::OtherProject { may_answer, .. }
+            | MessageFrom::OtherThread { may_answer, .. },
+        ) = from
+        {
+            *may_answer = self.config().projects.answer_others;
+        }
+    }
+
     /// A message as its agent gets it now.
     pub(crate) fn delivered(&self, from: Option<&MessageFrom>, text: &str) -> String {
-        sender(from).deliver(text, self.config().projects.answer_others)
+        let is_marked = matches!(
+            from,
+            Some(
+                MessageFrom::OtherProject {
+                    may_answer: true,
+                    ..
+                } | MessageFrom::OtherThread {
+                    may_answer: true,
+                    ..
+                }
+            )
+        );
+        sender(from).deliver(text, is_marked && self.config().projects.answer_others)
     }
 }
 
@@ -1258,7 +1297,11 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
                     Some(MessageFrom::Thread { .. }) => {
                         home.inbox.hear(now, aere_inbox::Event::ThreadWrote);
                     }
-                    Some(MessageFrom::OtherProject { .. }) => {
+                    Some(
+                        MessageFrom::OtherProject { .. }
+                        | MessageFrom::OtherThread { .. }
+                        | MessageFrom::OtherChat { .. },
+                    ) => {
                         home.inbox.hear(now, aere_inbox::Event::OtherProjectWrote);
                     }
                     Some(_) => {}
@@ -1523,6 +1566,7 @@ fn words_of(card: &Shown) -> String {
             let agent = harness_display(&HarnessId(agent.clone()));
             format!("{label} started with {agent}: {title}")
         }
+        CardKind::Asked { name, text, .. } => format!("Wrote to {name}: {text}"),
         CardKind::Report { from, text, .. } => format!("{from} reported: {text}"),
         CardKind::Ended {
             from, text, how, ..
@@ -1580,7 +1624,7 @@ pub(crate) fn artifact_body(id: &ItemId, artifact: ArtifactCard) -> CoreResult<I
     body_with(id, CardKind::Artifact { artifact })
 }
 
-fn body_with(id: &ItemId, kind: CardKind) -> CoreResult<ItemBody> {
+pub(crate) fn body_with(id: &ItemId, kind: CardKind) -> CoreResult<ItemBody> {
     let id = wire(id.as_str()).ok_or_else(|| internal("a card without an id"))?;
     card_body(&Shown::Card(aere_wire::Card { id, kind }))
 }
@@ -1998,7 +2042,10 @@ impl Core {
             Some((project, Heard::Message))
         });
         let Some((project, heard)) = heard else {
-            // A chat outside projects.
+            // A chat outside projects, which may write to some.
+            if let Some(chat) = wire(id.as_str()) {
+                self.talk(|talk, _| talk.person_wrote(chat));
+            }
             return Heard::Message;
         };
         // Older cards stand above the message, and an answer is a step.
@@ -2101,13 +2148,27 @@ impl Core {
         {
             return Ok(Response::Thread { thread });
         }
-        if self.projects.state().unread.contains(&project_id) {
+        let thread = self.first_coordinator(&project_id, harness)?;
+        let created = Event::ThreadCreated {
+            thread: thread.clone(),
+        };
+        self.commit(vec![created])?;
+        Ok(Response::Thread { thread })
+    }
+
+    /// The chat of a coordinator for a project without one, not written down yet. (`opening` is held.)
+    pub(crate) fn first_coordinator(
+        &self,
+        project_id: &ProjectId,
+        harness: HarnessId,
+    ) -> CoreResult<Thread> {
+        if self.projects.state().unread.contains(project_id) {
             return Err(ErrorBody::new(
                 ErrorCode::Internal,
                 "the project couldn't be read: start Aere again",
             ));
         }
-        let project = self.project(&project_id)?;
+        let project = self.project(project_id)?;
         if self.is_chats(&project) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
@@ -2115,12 +2176,7 @@ impl Core {
             ));
         }
         self.check_not_archived(&project)?;
-        let thread = self.new_coordinator(&project, harness)?;
-        let created = Event::ThreadCreated {
-            thread: thread.clone(),
-        };
-        self.commit(vec![created])?;
-        Ok(Response::Thread { thread })
+        self.new_coordinator(&project, harness)
     }
 
     /// The person answered on a card in the coordinator's chat.

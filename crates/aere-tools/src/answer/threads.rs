@@ -62,17 +62,84 @@ pub enum OtherProject {
     Own,
     OwnIsArchived,
     Archived(String),
-    /// Nobody has written in it yet.
-    NoCoordinator(String),
-    /// So many messages went between the two, or with all others together (`other`: `None`).
-    TooManyExchanges {
-        count: usize,
-        own: String,
-        other: Option<String>,
+    /// Its coordinator would be started for the message, but the agent the person has for it isn't there.
+    AgentNotReady {
+        project: String,
+        agent: Agent,
     },
-    CantWake(String),
-    Stopped(String),
-    QueueFull(String),
+    CantStart(String),
+    /// The person deleted its coordinator's chat a moment ago, and can still take that back.
+    IsReplaced(String),
+    /// `own`: the sender's project; None: it is a chat outside projects.
+    TooManyExchanges {
+        own: Option<String>,
+        other: Peer,
+    },
+    /// With all the others together.
+    TooManyInAll {
+        own: Option<String>,
+    },
+    CantWake(Peer),
+    QueueFull(Peer),
+    /// Nobody wrote to this chat from the address it answers.
+    NeverWrote,
+    ThreadGone {
+        thread: ThreadId,
+        project: String,
+    },
+    ChatGone,
+}
+
+/// Who gets a message outside the sender's project.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Peer {
+    /// The coordinator of the project with this name.
+    Coordinator(String),
+    Thread {
+        thread: ThreadId,
+        project: String,
+    },
+    /// A chat outside projects, by its title.
+    Chat(String),
+}
+
+impl Peer {
+    fn name(&self) -> String {
+        match self {
+            Self::Coordinator(project) => format!("the coordinator of {}", named(project)),
+            Self::Thread { thread, project } => format!("thread {thread} of {}", named(project)),
+            Self::Chat(title) => format!("the chat {}", named(title)),
+        }
+    }
+
+    /// The same at the start of a sentence.
+    fn start(&self) -> String {
+        match self {
+            Self::Coordinator(project) => format!("The coordinator of {}", named(project)),
+            Self::Thread { thread, project } => format!("Thread {thread} of {}", named(project)),
+            Self::Chat(title) => format!("The chat {}", named(title)),
+        }
+    }
+
+    /// What the messages to and fro are counted for.
+    fn side(&self) -> String {
+        match self {
+            Self::Coordinator(project) | Self::Thread { project, .. } => named(project),
+            Self::Chat(_) => self.name(),
+        }
+    }
+
+    /// What the person can do when it can't be reached.
+    fn way_in(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "If the person needs the answer, say it here.",
+            _ => "Ask the person to open that project.",
+        }
+    }
+}
+
+fn own_side(own: Option<&String>) -> String {
+    own.map_or_else(|| "this chat".to_owned(), |own| named(own))
 }
 
 impl From<Problem> for Refusal {
@@ -194,11 +261,15 @@ impl OtherProject {
                     0 => String::new(),
                     more => format!(" and {more} more"),
                 };
-                format!(
-                    "No other project is called “{}”. The others: {}{more}.",
-                    plain(name, limits::ECHO),
-                    shown.join(", ")
-                )
+                let what = if name.is_empty() {
+                    "message_thread needs project, the name of one.".to_owned()
+                } else {
+                    format!(
+                        "No other project is called “{}”.",
+                        plain(name, limits::ECHO)
+                    )
+                };
+                format!("{what} The others: {}{more}.", shown.join(", "))
             }
             Self::SeveralCalled { name, count } => format!(
                 "{count} projects are called {}. Ask the person which one, and to rename it.",
@@ -213,33 +284,52 @@ impl OtherProject {
                 "{} is archived. The person can unarchive it; then you can write to it.",
                 named(name)
             ),
-            Self::NoCoordinator(name) => format!(
-                "{} has no coordinator chat yet: the person hasn't written there. Ask them to write to it once.",
+            Self::AgentNotReady { project, agent } => format!(
+                "{} has no coordinator chat yet, and it can't start: its agent ({}) isn't ready on this computer. Tell the \
+                 person.",
+                named(project),
+                agent.title()
+            ),
+            Self::CantStart(name) => format!(
+                "The coordinator of {} couldn't be started. Ask the person to write to it once.",
                 named(name)
             ),
-            Self::TooManyExchanges { count, own, other } => {
-                let (other, either) = match other {
-                    Some(other) => (named(other), "in either"),
-                    None => ("others".to_owned(), "in it"),
-                };
-                format!(
-                    "{count} messages have gone between {} and {other} since the person last wrote {either}, so no more \
-                     until they do. Tell the person where things stand.",
-                    named(own)
-                )
+            Self::IsReplaced(name) => format!(
+                "The person is just starting a new coordinator chat in {}. Try again in a minute.",
+                named(name)
+            ),
+            Self::TooManyExchanges { own, other } => format!(
+                "{} messages have gone between {} and {} since the person last wrote in either, so no more until they do. \
+                 Tell the person where things stand.",
+                limits::ACROSS,
+                own_side(own.as_ref()),
+                other.side()
+            ),
+            Self::TooManyInAll { own } => format!(
+                "{} messages have gone between {} and others since the person last wrote in it, so no more until they do. \
+                 Tell the person where things stand.",
+                limits::ACROSS_IN_ALL,
+                own_side(own.as_ref())
+            ),
+            Self::CantWake(peer) => {
+                format!("{} can't be reached now. {}", peer.start(), peer.way_in())
             }
-            Self::CantWake(name) => format!(
-                "The coordinator of {} is asleep and couldn't be reopened. Ask the person to open that project.",
-                named(name)
+            Self::QueueFull(peer) => format!(
+                "{} has too many messages waiting. Try again later.",
+                peer.start()
             ),
-            Self::Stopped(name) => format!(
-                "The coordinator of {} has stopped; it can't take messages. Tell the person.",
-                named(name)
+            Self::NeverWrote => {
+                "No chat with that id wrote to you. Only the one that did can be answered."
+                    .to_owned()
+            }
+            Self::ThreadGone { thread, project } => format!(
+                "Thread {thread} of {} isn't there any more. You can write to that project's coordinator instead.",
+                named(project)
             ),
-            Self::QueueFull(name) => format!(
-                "The coordinator of {} has too many messages waiting. Try again later.",
-                named(name)
-            ),
+            Self::ChatGone => {
+                "That chat isn't open any more. If the person needs the answer, say it here."
+                    .to_owned()
+            }
         }
     }
 }
@@ -571,24 +661,25 @@ pub fn already_sent(thread: ThreadId) -> Answer {
     Answer::said(format!("Dropped: you just sent {thread} the same message."))
 }
 
-/// How another project's coordinator got a message.
+/// How one outside the project got a message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reached {
     Now,
     Busy,
-    Asleep,
+    /// It is the first one its coordinator gets, and starts it.
+    First,
 }
 
-pub fn sent_to_project(name: &str, reached: Reached) -> Answer {
-    let name = named(name);
+pub fn sent_across(to: &Peer, reached: Reached) -> Answer {
     let sent = match reached {
-        Reached::Now => format!("Sent to the coordinator of {name}."),
+        Reached::Now => format!("Sent to {}.", to.name()),
         Reached::Busy => format!(
-            "The coordinator of {name} is busy; your message waits and goes when its turn ends."
+            "{} is busy; your message waits and goes when its turn ends.",
+            to.start()
         ),
-        Reached::Asleep => format!(
-            "Sent to the coordinator of {name}, which was asleep and is starting. If nothing comes back, ask the person to \
-             open that project."
+        Reached::First => format!(
+            "Sent to {}, which is starting for the first time. If nothing comes back, ask the person to open that project.",
+            to.name()
         ),
     };
     Answer::said(
@@ -596,10 +687,10 @@ pub fn sent_to_project(name: &str, reached: Reached) -> Answer {
     )
 }
 
-pub fn already_sent_to_project(name: &str) -> Answer {
+pub fn already_sent_across(to: &Peer) -> Answer {
     Answer::said(format!(
-        "Dropped: you just sent the coordinator of {} the same message.",
-        named(name)
+        "Dropped: you just sent {} the same message.",
+        to.name()
     ))
 }
 

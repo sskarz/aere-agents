@@ -11,6 +11,7 @@ use loft_protocol::{
     ThreadWorkspace,
 };
 
+mod across;
 mod deleted;
 
 /// Does what the line `do: …` of a message says.
@@ -617,56 +618,6 @@ async fn the_persons_message_waits_behind_an_agents() {
     let passed = passed.unwrap().id;
     until("it is told", || !lead.told(&passed).is_empty()).await;
     assert_eq!(lead.told(&passed)[0].0, "Paint it red.\ndo: pass");
-}
-
-/// Another project's coordinator hears whose message it is, and none goes to
-/// one that may do more.
-#[tokio::test]
-async fn another_project_is_written_to_by_name() {
-    let lead = Lead::new(rest).await;
-    let to = |name: &str, text: &str| {
-        lead.call("message_thread", json!({ "project": name, "text": text }))
-    };
-    let other = other_project(&lead, "Site").await;
-    let nobody = to("Site", "Hi").await;
-    assert!(nobody.is_error, "{}", nobody.text);
-    let theirs = coordinator_of(lead.core(), &other, LEAD).await.id;
-    lead.person(&theirs, "Begin.").await;
-    lead.rests(&theirs).await;
-    let unknown = to("Sight", "Hi").await;
-    assert!(
-        unknown.is_error && unknown.text.contains("Site"),
-        "{}",
-        unknown.text
-    );
-    assert!(to("work", "Hi").await.is_error);
-
-    lead.mode(&theirs, PermissionMode::FullAccess).await;
-    assert!(to("Site", "Hi").await.is_error);
-    assert_eq!(lead.told(&theirs).len(), 1);
-    lead.mode(&theirs, PermissionMode::ReadOnly).await;
-    let sent = to("site", "Hi there").await;
-    assert!(!sent.is_error, "{}", sent.text);
-    until("it is read", || lead.told(&theirs).len() == 2).await;
-    let from = MessageFrom::OtherProject {
-        name: "work".into(),
-    };
-    assert_eq!(lead.told(&theirs)[1], ("Hi there".to_owned(), Some(from)));
-
-    // Whether it may answer by itself is the person's setting.
-    let heard = |text: &str| {
-        let log = crate::lock(&lead.machine.log);
-        let mut all = log.heard.iter().filter(|heard| heard.contains(text));
-        all.next().cloned().unwrap_or_default()
-    };
-    let allowed = "the person themselves turned on";
-    assert!(!heard("Hi there").to_lowercase().contains(allowed));
-    lead.rests(&theirs).await;
-    lead.core().config.write().unwrap().projects.answer_others = true;
-    let sent = to("site", "And now").await;
-    assert!(!sent.is_error, "{}", sent.text);
-    until("it is read", || !heard("And now").is_empty()).await;
-    assert!(heard("And now").to_lowercase().contains(allowed));
 }
 
 /// "t1" is this project's, also when another one has a t1.

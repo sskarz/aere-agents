@@ -717,6 +717,31 @@ fn the_list_says_what_a_threads_cards_say(cx: &mut TestAppContext) {
     assert!(app.sees("status It works."));
 }
 
+/// What the agent wrote to somebody outside the project: a line that opens where it went, for as long as that is there.
+#[gpui::test]
+fn a_line_about_another_project_opens_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let theirs = helper(json!({"project_id": "other", "role": {"kind": "coordinator"}}));
+    app.has_project(3, vec![theirs]);
+    app.gets(HELPER, 3);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    let wrote = |thread: &str| {
+        card(json!({"asked": {
+            "thread": thread.to_uppercase(), "name": "Site", "text": "Which red?",
+        }}))
+    };
+    app.gets_card(wrote("0193a5c0-0000-7000-8000-00001a2b3c4d"));
+    app.draws();
+    assert!(app.sees("news"));
+    app.clicks("news from");
+    assert_eq!(app.selected(), Some(id(COORDINATOR)), "it is gone");
+    app.gets_card(wrote(HELPER));
+    app.draws();
+    app.clicks("news from");
+    assert_eq!(app.selected(), Some(id(HELPER)));
+}
+
 #[gpui::test]
 fn the_form_of_a_question_goes_with_its_card(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
