@@ -16,12 +16,26 @@ use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyBinding, NoAction, ObjectFit,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, WeakEntity, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{FileContent, FsRoot, Request, Response};
 use std::sync::Arc;
+
+/// A file while it is changed here.
+const EDITOR: &str = "FileEditor";
+
+/// ⌘S saves the file being changed: this keeps the app's own use of it from coming first, so that it reaches `on_key_down`.
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
+    let save = if crate::host::is_mac() {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    vec![KeyBinding::new(save, NoAction, Some(EDITOR))]
+}
 
 enum Content {
     Loading,
@@ -944,6 +958,7 @@ impl Render for FileViewer {
             && let Some(editor) = &self.edit_state
         {
             v_flex()
+                .key_context(EDITOR)
                 .flex_1()
                 .min_h_0()
                 .on_key_down(

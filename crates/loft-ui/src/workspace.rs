@@ -109,6 +109,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     // Every shortcut, with the user's own keys (Settings → Shortcuts).
     crate::keymap::apply(cx);
     cx.bind_keys(crate::browser_paste::key_bindings());
+    cx.bind_keys(crate::panel::viewer::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
@@ -246,6 +247,8 @@ pub struct WorkspaceView {
     anchor: Option<ThreadId>,
     /// What is being renamed in its row in the sidebar, and its field.
     renaming: Option<(Named, Entity<InputState>, Subscription)>,
+    /// When ⌘W was pressed last (`workspace/leaving.rs`).
+    closed_at: Option<web_time::Instant>,
     /// Threads whose messages match the sidebar search, and the search
     /// those answer.
     search_hits: HashMap<ThreadId, loft_protocol::SearchHit>,
@@ -468,7 +471,13 @@ impl WorkspaceView {
                         .update(cx, |s, cx| s.send_message(tid, text, Vec::new(), cx));
                 }
             }),
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&store, |_, store, cx| {
+                // A page stood over it, and is gone.
+                if !store.read(cx).unread_in_sight().is_empty() {
+                    store.update(cx, |s, cx| s.see_shown(cx));
+                }
+                cx.notify();
+            }),
             // The window title is the native tab label; hidden tabs don't
             // render, so keep it current from store changes.
             cx.observe_in(&store, window, |this, _, window, cx| {
@@ -546,6 +555,7 @@ impl WorkspaceView {
             multi: Vec::new(),
             anchor: None,
             renaming: None,
+            closed_at: None,
             search_hits: HashMap::new(),
             search_seq: 0,
             completion: None,
@@ -5056,11 +5066,13 @@ impl WorkspaceView {
     /// Click it for the first of them.
     fn others_waiting(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
+        let plain = store.chats_projects();
         let mut waiting = store
             .workspace
             .threads
             .iter()
-            .filter(|t| t.needs_person() && Some(&t.id) != store.selected.as_ref());
+            .filter(|t| Some(&t.id) != store.selected.as_ref())
+            .filter(|t| side_lists::needs_the_person(t, plain.contains(&t.project_id)));
         let first = waiting.next()?.id.clone();
         let count = 1 + waiting.count();
         Some(
@@ -5255,6 +5267,8 @@ impl WorkspaceView {
                 && blank != self.ready_to_type
                 && !window.last_input_was_touch()
                 && !window.has_active_dialog(cx)
+                // (Nor from a name that is being typed.)
+                && self.renaming.is_none()
             {
                 composer.update(cx, |c, cx| c.focus(window, cx));
             }
@@ -7038,11 +7052,15 @@ impl Render for WorkspaceView {
                 if !this.multi.is_empty() {
                     this.multi.clear();
                     cx.notify();
-                } else if this.go_back(cx) {
+                } else if this.escape(cx) {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &CloseInnermost, _, cx| this.close_innermost(cx)))
+            .on_action(
+                cx.listener(|this, _: &CloseInnermost, window, cx| {
+                    this.close_innermost(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ReopenChat, _, cx| {
                 this.store.update(cx, |s, cx| s.reopen_chat(cx))
             }))

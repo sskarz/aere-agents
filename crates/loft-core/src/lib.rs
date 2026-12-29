@@ -138,6 +138,9 @@ pub enum BusMsg {
     },
 }
 
+/// The longest name of a project or title of a chat, in characters.
+const NAME: usize = 200;
+
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
 const UNWATCHED_VIEW_WIDTH: u32 = 760;
@@ -2282,7 +2285,7 @@ impl Core {
                 Ok(Response::Text { text: login })
             }
             Request::RenameProject { project_id, name } => {
-                let name = name.trim().to_owned();
+                let name = agent_limits::one_line(&name, NAME);
                 if name.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty name"));
                 }
@@ -3074,7 +3077,7 @@ impl Core {
                     .await
             }
             Request::RenameThread { thread_id, title } => {
-                let title = title.trim().to_owned();
+                let title = agent_limits::one_line(&title, NAME);
                 if title.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
                 }

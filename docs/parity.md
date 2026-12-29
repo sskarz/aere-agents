@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 32 | 0 |
-| Differs | 50 | 37 |
-| Missing | 32 | 21 |
+| Has it | 40 | 0 |
+| Differs | 43 | 30 |
+| Missing | 31 | 20 |
 | In work | 4 | 4 |
-| **All** | **118** | **62** |
+| **All** | **118** | **54** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -25,17 +25,17 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Agents are one side of the browser's sidebar, "Tabs \| Agents", ⌘J (`agents-redesign.md`) | **Differs** by nature: a window of its own with only the agents' side; ⌘J opens the side panel (`ui/workspace/sidebar.rs`) | small | no |
-| "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Differs**: ⌘N starts a new thread and asks where, ⌥⌘N is the new chat (`ui/keymap.rs`, `ui/new_in.rs`) | small | yes |
-| Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Differs**: badge from favicon, initials or picture; no count on the row, instead a "Needs you" list on top of the sidebar; menu has only Pin, Project Settings…, Remove Project… (`ui/workspace/sidebar.rs`) | medium | yes |
+| "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Has it** (`ui/workspace/sidebar.rs`). ⌥⌘N, which today's app has no use for, starts a thread in the project that shows | – | no |
+| Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Has it** (`ui/workspace/side_lists.rs`, `side_menus.rs`): what the menu still lacks belongs to other rows (coordinator, archive). Pinning is under "More" | – | no |
 | "Archived · N" projects under the list, archive and bring back | **Missing**: projects can only be removed | small | yes |
-| Chats list: agent's logo, title, how long ago, last used first, all of them | **Differs**: chats older than 12 hours are behind "N more", archived ones under "Archived (N)" (`ui/workspace/sidebar.rs`) | small | yes |
+| Chats list: agent's logo, title, how long ago, last used first, all of them | **Has it** (`ui/workspace/side_lists.rs`). A chat with something new isn't marked in the list, as today | – | no |
 | Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Has it** (`ui/workspace/machines/rows.rs`; the page of a project or chat there, with its question cards, is `page.rs`, `transcript.rs` and `ask.rs` beside it) | – | no |
-| Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Differs**: Rename, Pin, Open in New Pane, Copy Thread ID, worktree items, Fork, Archive or Resolve, Delete…; no Close, no Show Files in Finder outside worktrees | small | yes |
+| Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Has it** (`ui/workspace/side_menus.rs`): agentloft's own entries are under "More". "Show Files" outside a Mac | – | no |
 | Double-click a row to rename it | **Has it** (`start_rename`) | – | no |
-| Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Missing**: Cue is only over the chat and on the first start (`ui/cue.rs`) | medium | yes |
+| Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Has it** (`ui/workspace/cue_button.rs`, `aere-cue/src/peek.rs`), at the foot of the sidebar. His hello when a pane opens is left out: here it is always open | – | no |
 | Search Threads ⌥⌘F in a project: title, report, task, agent, PR, branch, artifacts (`Projects/ProjectThreadsPanel.swift`) | **Differs**: one search over all titles and messages in the sidebar, ⇧⌘F; none in the panel; no artifacts, branch or PR | medium | yes |
 | Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘K palette with threads, messages, commands and settings; no artifacts, no "@agent …" (`ui/palette.rs`) | small | no |
-| Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Differs**: another set (`ui/keymap.rs`). Two defaults are given twice in the same place: ⇧⌘G (GitHub issue, Show changes) and ⇧⌘B (Board, Browser) | small | yes |
+| Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Has it** (`ui/keymap.rs`, `ui/workspace/leaving.rs`). No keys are given twice | – | no |
 | Shortcuts can be changed in settings | **Has it** (`ui/settings/shortcuts.rs`) | – | no |
 
 ## 2. New chat and the chat's header
@@ -52,7 +52,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Double-click the name in the header to rename | **Missing** there (the title is text to select); the sidebar can | small | yes |
 | Names: person's first, then the agent's, then the Mac's own model, then the first words | **Differs**: no on-device model; an agent can be asked for a title (`loft-core/src/titles.rs`) | small | no |
 | Unsent words are kept per chat | **Has it**, also after a restart | – | no |
-| Close a chat (⌘W): gone from sight, not deleted | **Differs**: Archive and Restore take its place | small | yes |
+| Close a chat (⌘W): gone from sight, not deleted | **Has it** (`ui/store/closing.rs`), and ⇧⌘T opens the last closed one again | – | no |
 | "It just goes on": switch a chat to another agent (`earlier-chat-and-memory.md`) | **Has it** (`ui/picks_up.rs`) | – | no |
 | "Hand to ▸": a new chat with another agent that carries on | **Differs**: Fork ▸ with a handoff is the nearest (`ui/workspace/handoff.rs`) | small | no |
 
@@ -178,7 +178,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Differs**: on the Mac and in a browser tab only; on Linux and Windows nothing happens (`ui/attention.rs`). No code was found that opens the chat on a press | medium | yes |
-| Unread marks stay after a restart | **Differs**: kept in the window's memory only (`ui/store.rs`) | small | yes |
+| Unread marks stay after a restart | **Has it**: the engine keeps them (`loft-store`, table `marks`), the same for every window. A window that is put away still counts as seen | – | no |
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`) | – | no |
@@ -213,7 +213,6 @@ These came with agentloft unless it says otherwise. For exactly the same app the
 ## Not sure
 
 - **Look and movement:** nothing was run. Sizes, colours, spacing and motion need the two apps side by side.
-- **Double shortcuts:** ⇧⌘G and ⇧⌘B are each given to two commands in the same place in `ui/keymap.rs`. Which one wins wasn't tried.
 - **Queue:** whether today's rule "one per turn" or "all together" after a turn matches wasn't followed to the end.
 - **Codex's questions** reach the Rust app (`loft-harness-codex/src/translate.rs`); whether those that come later, while it goes on working, behave as today wasn't checked.
 - **Deleting a chat:** whether the agent's own copy goes too, as today, wasn't found in the Rust code.

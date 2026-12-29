@@ -816,10 +816,8 @@ impl super::WorkspaceView {
         if !self.back_in_place(cx) {
             self.store.update(cx, |s, cx| {
                 s.leave_place(cx);
-                if s.selected.is_none()
-                    && let Some(chat) = s.last_chat(None)
-                {
-                    s.select_thread(chat, cx);
+                if s.selected.is_none() {
+                    s.new_chat(None, cx);
                 }
             });
         }

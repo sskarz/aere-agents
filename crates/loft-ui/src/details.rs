@@ -1298,6 +1298,7 @@ impl Render for DetailsCard {
                     .track_focus(&self.focus)
                     .on_key_down(|event, _, cx| {
                         if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
                             close_overlay(cx);
                         }
                     })

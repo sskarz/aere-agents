@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// Two presses closer together than this are a key that is held.
+const HELD: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// What ⌘W closes.
 #[derive(Debug, PartialEq)]
 enum Innermost {
@@ -49,23 +52,27 @@ impl WorkspaceView {
     }
 
     /// ⌘W.
-    pub(super) fn close_innermost(&mut self, cx: &mut Context<Self>) {
-        if self.store.read(cx).place_shown().is_some() {
-            return self.close_place(cx);
+    pub(super) fn close_innermost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Held down, it is one press.
+        let now = cx.background_executor().now();
+        let last = self.closed_at.replace(now);
+        if last.is_some_and(|last| now.duration_since(last) < HELD) {
+            return;
+        }
+        if self.dock_open && self.panel.read(cx).docked_focused(window, cx) {
+            return self.hide_dock(window, cx);
         }
         let innermost = self.innermost(cx);
-        // (Also over something of another machine's, where no chat of this one is open.)
-        if innermost == Innermost::Page {
-            return self.store.update(cx, |s, cx| {
+        if innermost != Innermost::Page && self.store.read(cx).place_shown().is_some() {
+            return self.close_place(cx);
+        }
+        let shown = self.store.read(cx).selected.clone();
+        match innermost {
+            Innermost::Nothing => {}
+            Innermost::Page => self.store.update(cx, |s, cx| {
                 (s.automations_open, s.inbox_open, s.board_open) = (false, false, false);
                 cx.notify();
-            });
-        }
-        let Some(shown) = self.store.read(cx).selected.clone() else {
-            return;
-        };
-        match innermost {
-            Innermost::Nothing | Innermost::Page => {}
+            }),
             Innermost::Artifact => {
                 self.panel.update(cx, |panel, cx| panel.close_shown(cx));
             }
@@ -73,14 +80,17 @@ impl WorkspaceView {
                 self.store.update(cx, |s, cx| s.open_project(project, cx));
             }
             Innermost::Project => self.leave_project(cx),
-            Innermost::Chat => self
-                .store
-                .update(cx, |s, cx| s.close_chat(shown, false, cx)),
-            Innermost::Pane => self.store.update(cx, |s, cx| s.close_pane(&shown, cx)),
+            Innermost::Chat | Innermost::Pane => {
+                let Some(shown) = shown else { return };
+                self.store.update(cx, |s, cx| match innermost {
+                    Innermost::Pane => s.close_pane(&shown, cx),
+                    _ => s.close_chat(shown, false, cx),
+                });
+            }
         }
     }
 
-    /// The project whose page shows, or one of whose threads does, makes room for a chat.
+    /// The project whose page shows, or one of whose threads does, makes room for a new chat.
     pub(super) fn leave_project(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
             if s.panes().len() > 1
@@ -89,19 +99,32 @@ impl WorkspaceView {
                 s.close_pane(&shown, cx);
                 return;
             }
-            match s.last_chat(None) {
-                Some(chat) => s.select_thread(chat, cx),
-                None => s.new_chat(None, cx),
-            }
+            s.new_chat(None, cx);
         });
     }
 
-    /// ⌘[ and Esc in a project's thread: its project's page. Whether there was anywhere to go back to.
+    /// Esc: an artifact closes first, then it goes back.
+    pub(super) fn escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.innermost(cx) == Innermost::Artifact {
+            return self.panel.update(cx, |panel, cx| panel.close_shown(cx));
+        }
+        self.go_back(cx)
+    }
+
+    /// ⌘[ in a project's thread: its project's page. Whether there was anywhere to go back to.
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.store.read(cx).place_shown().is_some() {
+        let store = self.store.read(cx);
+        let shown = store.selected.as_ref();
+        let thread = shown.and_then(|id| store.workspace.thread(id));
+        let is_covered = store.automations_open || store.inbox_open || store.board_open;
+        if !is_covered && store.place_shown().is_some() {
             return self.back_in_place(cx);
         }
-        let Innermost::Thread(project) = self.innermost(cx) else {
+        let Some(project) = thread
+            .filter(|t| !is_covered && !t.is_coordinator())
+            .map(|t| t.project_id.clone())
+            .filter(|project| !store.chats_projects().contains(project))
+        else {
             return false;
         };
         self.store.update(cx, |s, cx| s.open_project(project, cx));
@@ -122,6 +145,7 @@ impl WorkspaceView {
         if self.store.read(cx).project_shown().is_none() {
             return cx.propagate();
         }
-        self.show_tab(Tab::Threads, window, cx);
+        // (Not `show_tab`, which puts away what shows already.)
+        self.open_tab(Tab::Threads, window, cx);
     }
 }

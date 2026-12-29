@@ -16,10 +16,24 @@ fn files_of(thread: &loft_protocol::Thread, store: &AppStore) -> Option<PathBuf>
     if store.is_elsewhere() || !is_its_own {
         return None;
     }
+    if !is_a_folder(folder) {
+        return None;
+    }
     let is_seen = |entry: std::fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
-    let mut files = std::fs::read_dir(folder).ok()?.flatten();
-    files.any(is_seen).then(|| folder.to_owned())
+    let files = std::fs::read_dir(folder).ok()?.flatten();
+    files
+        .take(LOOKED_AT)
+        .any(is_seen)
+        .then(|| folder.to_owned())
 }
+
+/// A folder itself, not something an agent put in its place that leads elsewhere.
+fn is_a_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|it| it.is_dir())
+}
+
+/// So many things in a folder are looked at before the menu comes.
+const LOOKED_AT: usize = 1_000;
 
 const SHOW_FILES: &str = if cfg!(target_os = "macos") {
     "Show Files in Finder"
@@ -59,7 +73,11 @@ pub(super) fn chat_menu(
             .separator();
         if let Some(folder) = files {
             let show = PopupMenuItem::new(SHOW_FILES);
-            menu = menu.item(show.on_click(move |_, _, cx| cx.open_with_system(&folder)));
+            menu = menu.item(show.on_click(move |_, _, cx| {
+                if is_a_folder(&folder) {
+                    cx.open_with_system(&folder);
+                }
+            }));
         }
         if !is_closed {
             let (view, id) = (view.clone(), id.clone());
