@@ -50,6 +50,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod shell_place;
 mod sign_in;
 mod sites;
 mod suggestions;
@@ -445,6 +446,8 @@ pub struct Core {
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
+    /// Of the threads whose agent asked for a command. Comes after the store.
+    shell_places: Mutex<HashMap<ThreadId, shell_place::ShellPlace>>,
     earlier_chats: Mutex<earlier_chats::EarlierChats>,
     /// Held while a chat of an agent's becomes a thread.
     opening_chats: Mutex<()>,
@@ -712,6 +715,7 @@ impl Core {
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             allowed_here: Default::default(),
+            shell_places: Default::default(),
             earlier_chats: Default::default(),
             opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
@@ -928,6 +932,7 @@ impl Core {
             from: by.flatten(),
             most: None,
             answers: None,
+            is_typed: false,
         })
     }
 
@@ -981,7 +986,7 @@ impl Core {
             };
         }
         let mut message = Outgoing::typed(text, attachments);
-        message.answers = answers;
+        (message.answers, message.is_typed) = (answers, true);
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -2755,6 +2760,8 @@ impl Core {
                     .await
             }
             Request::SendQueued { thread_id, id } => {
+                let _ = self.env_async().await;
+                self.ensure_workspace(&thread_id, "").await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendQueued { id, reply })
                     .await
             }
@@ -2779,6 +2786,8 @@ impl Core {
                     .await
             }
             Request::SendQueueNow { thread_id, first } => {
+                let _ = self.env_async().await;
+                self.ensure_workspace(&thread_id, "").await?;
                 let (stops, mut stopped) = oneshot::channel();
                 let sent = self
                     .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow {

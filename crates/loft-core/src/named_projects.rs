@@ -411,6 +411,7 @@ impl Core {
             | Request::Enqueue { thread_id, .. }
             | Request::Steer { thread_id, .. }
             | Request::SendQueued { thread_id, .. }
+            | Request::SendQueueNow { thread_id, .. }
             | Request::RetryTurn { thread_id, .. }
             | Request::UnarchiveThread { thread_id }
             | Request::ResumeAtReset {

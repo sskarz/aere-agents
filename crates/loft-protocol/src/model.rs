@@ -870,6 +870,27 @@ pub struct ThreadParent {
     /// (still linked: who started it can follow it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// What a native fork goes on from, until its own first turn is done: the
+    /// parent may be deleted before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Box<ForkSource>>,
+}
+
+/// An agent's session as it was when a thread was forked from it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkSource {
+    pub harness: HarnessId,
+    pub native_session_id: String,
+    /// The agent's marker of the last turn that belongs to the fork
+    /// (`None` = all of them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_turn: Option<String>,
+    /// A mode is, or was, picked for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_mode: bool,
+    /// As in [`HarnessSessionState::instructions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1809,6 +1830,10 @@ impl Allowed {
         }
     }
 }
+
+/// In a step's input: the agent didn't say what it runs, and `command` holds
+/// what it calls the step.
+pub const COMMAND_IS_TITLE: &str = "_command_is_title";
 
 /// In the `detail` of a thread's request, from the daemon alone: the
 /// [`Allowed`] that "Always allow in this project" would add for it.
