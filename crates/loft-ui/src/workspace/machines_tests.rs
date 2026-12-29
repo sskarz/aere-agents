@@ -790,3 +790,29 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
         "{sent:?}"
     );
 }
+
+/// In a window on another computer, where folders are looked for by name.
+#[gpui::test]
+fn return_in_the_search_for_a_folder_makes_no_project(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_machines(vec![]);
+    app.store
+        .update(app.cx, |store, _| store.remote = Some("shed".into()));
+    app.view.clone().update_in(app.cx, |view, window, cx| {
+        view.new_project(vec![], None, window, cx)
+    });
+    app.settles();
+    app.writes_in("Shed");
+    let is_made = |it: &Request| matches!(it, Request::NewProject { name, .. } if name == "Shed");
+    // (From the name on to the search.)
+    app.keys("tab");
+    app.writes_in("co");
+    app.keys("enter");
+    app.settles();
+    let sent = built::sent();
+    assert!(!sent.iter().any(is_made), "{sent:?}");
+    app.keys("shift-tab enter");
+    app.settles();
+    let sent = built::sent();
+    assert!(sent.iter().any(is_made), "{sent:?}");
+}

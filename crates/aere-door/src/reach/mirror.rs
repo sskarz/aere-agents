@@ -173,7 +173,16 @@ impl Mirror {
         (0..count as u64).map(|n| first + n * ROOM).collect()
     }
 
-    fn tell_change(&mut self, mut old: Shown, chat: &Chat, now_ms: i64, told: &mut Vec<Told>) {
+    fn tell_change(&mut self, mut old: Shown, whole: &Chat, now_ms: i64, told: &mut Vec<Told>) {
+        // Of a chat that is told from its middle on, what comes later belongs to that part.
+        let first = old.chat.entries.first().map(|entry| entry.id);
+        let at = whole.entries.iter().position(|it| Some(it.id) == first);
+        let part = at.filter(|at| *at > 0).map(|at| {
+            let mut part = whole.clone();
+            part.entries.drain(..at);
+            part
+        });
+        let chat = part.as_ref().unwrap_or(whole);
         let Some(change) = old.chat.change(chat) else {
             self.shown = Some(old);
             return;
@@ -191,9 +200,9 @@ impl Mirror {
                 .iter()
                 .zip(&chat.entries)
                 .any(|(a, b)| a.id != b.id || a.kind != b.kind)
-            || told_at_once(chat) < chat.entries.len();
+            || items_in(chat) > 2 * MAX_ITEMS;
         if is_told_whole {
-            return self.tell_all(chat, now_ms, told);
+            return self.tell_all(whole, now_ms, told);
         }
         old.places.drain(..dropped);
         old.chat.entries.drain(..dropped);
@@ -258,7 +267,7 @@ impl Mirror {
             };
             if was.iter().any(went) {
                 told.clear();
-                return self.tell_all(chat, now_ms, told);
+                return self.tell_all(whole, now_ms, told);
             }
             items.extend(now.into_iter().filter(|item| {
                 let is_as_before = |one: &Item| one.id == item.id && one == item;
@@ -364,6 +373,11 @@ impl Mirror {
         let is_streaming = entry.is_streaming == Some(true);
         vec![item(0, is_streaming, 0, body(entry))]
     }
+}
+
+fn items_in(chat: &Chat) -> usize {
+    let count = |entry: &Entry| 1 + entry.activity.as_ref().map_or(0, |it| it.tools.len());
+    chat.entries.iter().map(count).sum()
 }
 
 /// So many of its newest entries.

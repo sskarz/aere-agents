@@ -467,6 +467,27 @@ fn no_chat_is_too_long_to_be_told() {
     );
 }
 
+/// What is told from its middle on isn't told anew with each step.
+#[test]
+fn a_huge_chat_goes_on_with_what_is_new() {
+    let tools = || vec![tool("read", "completed"); aere_wire::MAX_TOOLS];
+    let mut now = chat((0..300).map(|n| steps(n, tools(), false)).collect());
+    let mut mirror = Mirror::new("a key", "Mac mini", now.id);
+    let mut app = App::default();
+    app.hear(mirror.tell(Some(&now), 5_000));
+    for id in 300..303 {
+        now.entries.push(Entry::new(id, "agent", "Good"));
+        let told = mirror.tell(Some(&now), 5_000);
+        assert!(matches!(&told[..], [Told::Event(_)]), "{told:?}");
+        app.hear(told);
+    }
+    // Not for ever: at some point the oldest go.
+    now.entries
+        .extend((303..500).map(|n| steps(n, tools(), false)));
+    app.hear(mirror.tell(Some(&now), 5_000));
+    assert!(app.items.len() <= 10_001, "{}", app.items.len());
+}
+
 /// Numbers and counts that no machine of ours would send.
 #[test]
 fn wild_numbers_do_no_harm() {

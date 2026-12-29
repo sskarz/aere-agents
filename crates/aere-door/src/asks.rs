@@ -394,7 +394,13 @@ impl Waiting {
             tool.kind = "switch_mode".into();
             let plan = visible(plan);
             tool.plan = Some(plan.clone());
-            tool.detail = Some(serde_json::json!({ "plan": plan }).to_string());
+            // With what the agent sends beside it: that is asked for too.
+            let mut whole = input
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            whole.insert("plan".to_owned(), plan.into());
+            tool.detail = Some(visible(&Value::Object(whole).to_string()));
             // A device shows the plan. A yes to it mustn't be one to something else as well.
             let is_all = self.command().is_none()
                 && tool.changes.as_ref().is_none_or(Vec::is_empty)

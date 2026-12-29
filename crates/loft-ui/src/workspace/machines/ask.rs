@@ -38,6 +38,7 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         question.position_count = question.position_count.clamp(0, 99);
         question.position_index = question.position_index.clamp(0, 99);
     }
+    take_plan(&mut ask.tool);
     let mut parts = parts(&ask.tool);
     let long = |text: &str| text.chars().count();
     if parts.iter().map(|part| long(part)).sum::<usize>() > MOST_SHOWN {
@@ -116,6 +117,30 @@ fn only_a_command(said: &str) -> Option<String> {
     command.as_str().map(str::to_owned)
 }
 
+const PLAN: &str = "switch_mode";
+
+/// As today's apps do with what arrives: the plan in `plan`, and what was sent with it in `detail`. What can't be read as a whole isn't one.
+fn take_plan(tool: &mut Tool) {
+    let Some(whole) = (tool.input.as_ref().or(tool.detail.as_ref())).filter(|_| tool.kind == PLAN)
+    else {
+        return;
+    };
+    type Fields = serde_json::Map<String, serde_json::Value>;
+    let fields = serde_json::from_str::<Fields>(whole);
+    let is_broken = fields.is_err() && whole.starts_with('{');
+    if let Ok(mut fields) = fields
+        && let Some(serde_json::Value::String(inside)) = fields.get("plan").cloned()
+        && (tool.plan.is_some() || !inside.trim().is_empty())
+    {
+        fields.remove("plan");
+        tool.plan.get_or_insert(inside);
+        tool.detail = (!fields.is_empty()).then(|| serde_json::Value::Object(fields).to_string());
+        tool.input = None;
+    } else if is_broken {
+        tool.is_cut = Some(true);
+    }
+}
+
 /// All of what it would do, part for part.
 fn parts(tool: &Tool) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
@@ -126,10 +151,10 @@ fn parts(tool: &Tool) -> Vec<String> {
         }
     };
     // (A plan stands for itself. What comes with it is shown too.)
-    if tool.plan.is_none() {
+    if tool.plan.is_none() || tool.kind != PLAN {
         say(&tool.title);
-        tool.detail.iter().for_each(|detail| say(detail));
     }
+    tool.detail.iter().for_each(|detail| say(detail));
     let changes = || tool.changes.iter().flatten();
     for path in tool.paths.iter().flatten() {
         if !changes().any(|change| change.path == *path) {
@@ -152,9 +177,7 @@ fn parts(tool: &Tool) -> Vec<String> {
         }
         say(&text);
     }
-    if tool.plan.is_none() || tool.kind != "switch_mode" {
-        tool.input.iter().for_each(|input| say(input));
-    }
+    tool.input.iter().for_each(|input| say(input));
     // An input that is nothing but the command that is shown says nothing more.
     if parts.len() > 1
         && let Some(command) = tool.input.as_deref().and_then(only_a_command)
@@ -163,14 +186,15 @@ fn parts(tool: &Tool) -> Vec<String> {
     {
         parts.pop();
     }
-    // A command's name is only its first line once more.
+    // A command's name is only the command once more.
     if tool.kind == "execute" && parts.len() > 1 {
-        let first = |text: &str| {
-            text.split(['\n', '\u{23CE}'])
-                .next()
-                .map(|line| line.trim().to_owned())
+        let flat = |text: &str| {
+            let text = text.replace('\u{23CE}', " ");
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
         };
-        if first(&parts[0]) == first(&parts[1]) {
+        let name = flat(&parts[0]);
+        // (A long one's name is cut.)
+        if flat(&parts[1]).starts_with(name.trim_end_matches('\u{2026}')) {
             parts.remove(0);
         }
     }
@@ -600,6 +624,11 @@ mod words {
             parts(&ask(tool).tool)
         };
         assert_eq!(of(r#"{"command":"ls"}"#), ["ls"]);
+        // A name with more lines than the command isn't only the command.
+        let two = json!({ "kind": "execute", "title": "ls \u{23CE} rm -r /", "detail": "ls" });
+        assert_eq!(parts(&ask(two).tool).len(), 2);
+        let same = json!({ "kind": "execute", "title": "ls \u{23CE} cd a\u{2026}", "detail": "ls\ncd ab" });
+        assert_eq!(parts(&ask(same).tool), ["ls\ncd ab"]);
         assert_eq!(of(r#"{"command":"ls -a"}"#).len(), 2);
         assert_eq!(of(r#"{"command":"ls","cwd":"/"}"#).len(), 2);
         assert_eq!(of(r#"{"command":"rm","command":"ls"}"#).len(), 2);
@@ -617,7 +646,23 @@ mod words {
         assert_eq!(parts(&plan.tool), ["a.txt"]);
         let more =
             ask(json!({ "kind": "execute", "title": "Plan", "plan": "# Do it", "input": "rm" }));
-        assert_eq!(parts(&more.tool), ["rm"]);
+        assert_eq!(parts(&more.tool), ["Plan", "rm"]);
+        // As a Mac sends it: the plan and what goes with it in one.
+        let came = |detail: &str| {
+            let tool = json!({ "kind": "switch_mode", "title": "Plan", "plan": "# Do it", "detail": detail });
+            let state = MachineChatState {
+                ask: Some(serde_json::to_value(ask(tool)).unwrap()),
+                ..Default::default()
+            };
+            read(&ThreadId::there("mini", "c"), &state).unwrap()
+        };
+        assert!(came(r##"{"plan":"# Do it"}"##).parts.is_empty());
+        let with = came(r##"{"allowedPrompts":["run tests"],"plan":"# Do it"}"##);
+        assert_eq!(with.parts, [r#"{"allowedPrompts":["run tests"]}"#]);
+        let other = came(r##"{"allowedPrompts":["push"],"plan":"# Do it"}"##);
+        assert_ne!(with.name, other.name);
+        let cut = came(r##"{"allowedPrompts":["run te"##);
+        assert_eq!(cut.ask.tool.is_cut, Some(true));
     }
 
     #[test]

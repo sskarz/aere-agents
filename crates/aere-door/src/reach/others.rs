@@ -338,15 +338,6 @@ impl Others {
         }
     }
 
-    /// What somebody looks at there, on a new link.
-    fn show_again(&mut self, id: &str, now: Now) {
-        for chat in self.pages.chats_of(id) {
-            self.one(id, |link| {
-                link.watch(chat, now.steady);
-            });
-        }
-    }
-
     /// Nothing of Aere's answers there.
     pub fn refused(&mut self, conn: u64, gate: &mut Gate, now: Now) {
         self.with(conn, gate, now, |link| link.is_closed(now.steady));

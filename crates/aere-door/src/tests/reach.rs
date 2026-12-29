@@ -388,10 +388,15 @@ async fn a_press_isnt_open_for_ever() {
     let mut pair = Pair::allowed().await;
     let now = pair.room.now.steady;
     let asked = pair.send("never answered");
+    pair.room.is_slow = true;
     pair.link.press(asked, now);
-    pair.link.take_out();
-    pair.link.tick(now + Duration::from_secs(120));
-    let over = pair.link.take_out();
+    pair.wait(Duration::from_secs(15)).await;
+    for _ in 0..7 {
+        assert_eq!(pair.done(), []);
+        pair.wait(Duration::from_secs(15)).await;
+    }
+    assert_eq!(*pair.link.state(), State::On);
+    let over = std::mem::take(&mut pair.told);
     let is_over = |act: &Act| matches!(act, Act::Done { press, problem: Some(_) } if press == "never answered");
     assert!(over.iter().any(is_over), "{over:?}");
 }

@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aere_secure::Allowed;
+use aere_secure::{Allowed, Now};
 use aere_wire::{Ending, Id, ProjectChange, Refusal, Request, Route};
 use loft_protocol::{Machine, MachineAct, MachineFolders, MachineState, MachineTrouble};
 use tokio::sync::{Notify, oneshot};
@@ -74,12 +74,6 @@ impl Pages {
             _ => {}
         }
     }
-
-    /// The chats of this machine that somebody looks at, once for each.
-    pub(super) fn chats_of(&self, machine: &str) -> Vec<Id> {
-        let its = self.readers.values().filter(|one| one.machine == machine);
-        its.map(|one| one.chat).collect()
-    }
 }
 
 impl Others {
@@ -120,12 +114,29 @@ impl Others {
         }
     }
 
+    #[cfg(test)]
+    pub fn watched(&self, machine: &str) -> usize {
+        self.known.get(machine).map_or(0, |one| one.link.watched())
+    }
+
     pub fn leave(&mut self, reader: u64) {
-        if let Some(one) = self.pages.readers.remove(&reader) {
-            if one.is_watched {
-                self.one(&one.machine, |link| link.unwatch(one.chat));
-            }
+        if let Some(one) = self.pages.readers.remove(&reader)
+            && one.is_watched
+        {
+            self.one(&one.machine, |link| link.unwatch(one.chat));
         }
+    }
+
+    /// What somebody looks at there, on a new link: each of them will leave it by itself.
+    pub(super) fn show_again(&mut self, id: &str, now: Now) {
+        let mut readers = std::mem::take(&mut self.pages.readers);
+        for one in readers.values_mut().filter(|one| one.machine == id) {
+            one.is_watched = false;
+            self.one(id, |link| {
+                one.is_watched = link.watch(one.chat, now.steady);
+            });
+        }
+        self.pages.readers = readers;
     }
 
     // What the person does

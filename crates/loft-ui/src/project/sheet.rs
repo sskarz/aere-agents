@@ -18,9 +18,9 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
-    ExternalPaths, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    ExternalPaths, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     MAX_PROJECT_FOLDERS, NewIcon, PickedFolder, Project, Request, Response, Stamp, ThreadId,
@@ -129,8 +129,14 @@ fn open(
             // Return makes it wherever it is pressed, if there is enough to make it.
             .on_ok(move |_, window, cx| {
                 let entered = entered.clone();
-                window.defer(cx, move |_, cx| {
-                    entered.update(cx, |sheet, cx| sheet.create(cx))
+                window.defer(cx, move |window, cx| {
+                    entered.update(cx, |sheet, cx| {
+                        // (In the search for a folder it picks the folder.)
+                        let search = sheet.search.as_ref().map(|it| it.focus_handle(cx));
+                        if !search.is_some_and(|it| it.contains_focused(window, cx)) {
+                            sheet.create(cx);
+                        }
+                    });
                 });
                 false
             })

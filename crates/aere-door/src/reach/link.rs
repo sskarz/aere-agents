@@ -563,7 +563,7 @@ impl Link {
                     let id = chat.id;
                     watched.is_gone = false;
                     // (A machine keeps to the limits before it sends. One that doesn't is held to them here.)
-                    watched.chat = Some(chat.fitted());
+                    watched.chat = Some(chat.received());
                     self.out.push(Act::Chat(id));
                 }
             }
@@ -630,6 +630,11 @@ impl Link {
             self.watch_anew(chat, now);
         }
         true
+    }
+
+    #[cfg(test)]
+    pub fn watched(&self) -> usize {
+        self.watched.len()
     }
 
     pub fn unwatch(&mut self, chat: Id) {

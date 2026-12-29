@@ -779,6 +779,29 @@ async fn one_that_forgot_this_machine_can_be_connected_again() {
     two.are_connected();
 }
 
+/// The app comes back to an engine that has just started: it asks for the chat on its screen before there are lines.
+#[tokio::test]
+async fn a_chat_that_was_asked_for_before_the_line_is_left_again() {
+    let mut two = Two::connected().await;
+    let machine = two.id(1);
+    let chat = two.seen(0, &[HERE]).projects[0].threads[0].id.clone();
+    let chat: Id = chat.parse().expect("an id");
+    two.break_lines();
+    let one = &mut two.all[0];
+    let (next, places) = (Arc::new(AtomicU64::new(100)), one.others.places().to_vec());
+    let identity = one.room.identity.clone();
+    one.others = Others::new(identity, "Workshop", "linux", next, places);
+    let now = one.room.now.steady;
+    let named = (machine.clone(), "Mac mini");
+    (one.others).read(1, named, chat, Arc::new(Notify::new()), now);
+    two.look(0, true);
+    two.settle().await;
+    assert!(!two.all[0].others.tell(1, 5_000).is_empty());
+    assert_eq!(two.all[0].others.watched(&machine), 1);
+    two.all[0].others.leave(1);
+    assert_eq!(two.all[0].others.watched(&machine), 0);
+}
+
 /// Any program can write into the file with the list.
 #[tokio::test]
 async fn one_that_nobody_allowed_here_is_never_opened() {
