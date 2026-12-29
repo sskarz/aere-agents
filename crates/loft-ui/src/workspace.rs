@@ -94,6 +94,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     // Every shortcut, with the user's own keys (Settings → Shortcuts).
     crate::keymap::apply(cx);
     cx.bind_keys(crate::browser_paste::key_bindings());
+    cx.bind_keys(crate::project::threads::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
@@ -327,7 +328,12 @@ pub struct WorkspaceView {
     pane_room: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     /// While drawing a pane: whether it is the focused one (popovers and
     /// the mini browser show only there).
-    rendering_focused: bool,
+    pub(crate) rendering_focused: bool,
+    /// The chat being drawn is the one in the panel beside a project's page.
+    rendering_beside: bool,
+    /// That one's bar, and the header of a project's page.
+    pub(crate) beside: crate::project::thread_panel::ThreadPanel,
+    pub(crate) page: crate::project::header::Header,
     /// The turn-map tick being hovered (its peek card shows).
     peek: Option<(ThreadId, usize)>,
     /// The details card is docked open (shown while the window is wide).
@@ -384,6 +390,8 @@ impl WorkspaceView {
                     cx.notify();
                 }
                 crate::panel::PanelEvent::HideDock => this.hide_dock(window, cx),
+                crate::panel::PanelEvent::LeaveThread => this.leave_beside(window, cx),
+                crate::panel::PanelEvent::ToChat => this.focus_chat(window, cx),
                 crate::panel::PanelEvent::ToggleDock => {
                     if this.dock_open {
                         this.hide_dock(window, cx);
@@ -547,6 +555,9 @@ impl WorkspaceView {
             last_column: 0.,
             pane_room: Default::default(),
             rendering_focused: true,
+            rendering_beside: false,
+            beside: Default::default(),
+            page: Default::default(),
             sidebar_slide: Slide::default(),
             sidebar_amount: 1.,
             panel_slide: Slide::default(),
@@ -601,6 +612,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.sync_sides(cx);
+        // The panel beside a project's page has the project's tabs: files and agents of a thread that shows there come up on the thread's own page.
+        if let StoreEvent::OpenFile { thread_id, .. }
+        | StoreEvent::OpenTurnDiff { thread_id, .. }
+        | StoreEvent::OpenAgent { thread_id, .. } = event
+            && self.store.read(cx).thread_beside() == Some(thread_id)
+        {
+            let id = thread_id.clone();
+            self.store.update(cx, |s, cx| s.select_thread(id, cx));
+            self.sync_sides(cx);
+        }
         match event {
             StoreEvent::OpenFile {
                 thread_id,
@@ -729,12 +750,11 @@ impl WorkspaceView {
                 }
             }
             StoreEvent::FocusComposer { thread_id } => {
-                let thread = self
-                    .store
-                    .read(cx)
-                    .selected_thread()
-                    .filter(|t| &t.read(cx).id == thread_id);
-                if let Some(thread) = thread {
+                let store = self.store.read(cx);
+                let is_shown = store.selected.as_ref() == Some(thread_id)
+                    || store.thread_beside() == Some(thread_id);
+                let thread = store.threads.get(thread_id).filter(|_| is_shown);
+                if let Some(thread) = thread.cloned() {
                     let composer = self.composer_for(&thread, window, cx);
                     composer.update(cx, |c, cx| c.focus(window, cx));
                 }
@@ -781,8 +801,9 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            StoreEvent::OpenedBeside => self.show_beside(window, cx),
             StoreEvent::CommandsUpdated => {
-                if let Some(tid) = self.store.read(cx).selected.clone()
+                if let Some(tid) = self.store.read(cx).active_thread().cloned()
                     && let Some(composer) = self.composers.get(&tid).cloned()
                     && gpui_kit::Focusable::focus_handle(composer.read(cx), cx).is_focused(window)
                 {
@@ -2553,7 +2574,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn composer_for(
+    pub(crate) fn composer_of(&self, thread: &ThreadId) -> Option<&Entity<TextareaState>> {
+        self.composers.get(thread)
+    }
+
+    pub(crate) fn composer_for(
         &mut self,
         thread: &Entity<ThreadState>,
         window: &mut Window,
@@ -2564,13 +2589,16 @@ impl WorkspaceView {
             // (An agent may write in a chat that isn't on the screen any more. The inbox shows something of every chat.)
             let sub = cx.observe(thread, |this, thread, cx| {
                 let store = this.store.read(cx);
-                if store.inbox_open || store.panes().contains(&thread.read(cx).id) {
+                let id = &thread.read(cx).id;
+                if store.inbox_open || store.panes().contains(id) || store.is_seen(id) {
                     cx.notify();
                 }
             });
             self.observed.insert(id.clone(), sub);
         }
-        let placeholder_now = thread.read(cx).model.as_ref().map(composer_placeholder);
+        let is_beside = self.store.read(cx).thread_beside() == Some(&id);
+        let model = thread.read(cx).model.as_ref();
+        let placeholder_now = model.map(|model| composer_placeholder(model, is_beside));
         if let Some(c) = self.composers.get(&id).cloned() {
             // Keep the placeholder in sync: a suggestion came or went, or
             // the agent changed.
@@ -3515,7 +3543,7 @@ impl WorkspaceView {
         cx: &'a gpui_kit::App,
     ) -> Option<&'a loft_client::model::ThreadModel> {
         let store = self.store.read(cx);
-        let thread = store.threads.get(store.selected.as_ref()?)?;
+        let thread = store.threads.get(store.active_thread()?)?;
         thread.read(cx).model.as_ref()
     }
 
@@ -4271,7 +4299,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.read(cx).id.clone();
-        self.rendering_focused = is_focused;
+        // (The keys and what hangs on them may be for the thread beside.)
+        let store = self.store.read(cx);
+        self.rendering_focused = is_focused && store.active_thread() == store.selected.as_ref();
         let body = self.render_thread(thread.clone(), p, window, cx);
         self.rendering_focused = true;
         let header = multi.then(|| self.pane_header(thread, at.0 * 10 + at.1, is_focused, p, cx));
@@ -4286,6 +4316,7 @@ impl WorkspaceView {
             .capture_any_mouse_down(move |_, _, cx| {
                 let id = focus_id.clone();
                 store.update(cx, |s, cx| {
+                    s.set_beside_active(false, cx);
                     if s.selected.as_ref() != Some(&id) {
                         s.select_thread(id, cx);
                     }
@@ -4450,7 +4481,7 @@ impl WorkspaceView {
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let Some(id) = store.selected.clone() else {
+        let Some(id) = store.active_thread().cloned() else {
             return;
         };
         let starts_again = (store.threads.get(&id))
@@ -4728,7 +4759,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let project_id = self.active_project(cx).map(|(id, _)| id);
-        let thread_id = self.store.read(cx).selected.clone();
+        let thread_id = self.store.read(cx).active_thread().cloned();
         let draft = if save_current_draft {
             thread_id
                 .as_ref()
@@ -4745,7 +4776,7 @@ impl WorkspaceView {
             draft,
             move |body, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    if let Some(tid) = this.store.read(cx).selected.clone()
+                    if let Some(tid) = this.store.read(cx).active_thread().cloned()
                         && let Some(thread) = this.store.read(cx).threads.get(&tid).cloned()
                     {
                         let composer = this.composer_for(&thread, window, cx);
@@ -4769,7 +4800,7 @@ impl WorkspaceView {
     }
 
     pub fn open_pr_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.read(cx).selected.clone() else {
+        let Some(tid) = self.store.read(cx).active_thread().cloned() else {
             return;
         };
         let pr = self
@@ -4791,10 +4822,20 @@ impl WorkspaceView {
         title: Option<(loft_protocol::Project, loft_protocol::Thread)>,
         beside: bool,
         p: &Palette,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let narrow = theme::is_narrow(window);
+        // On a project's page.
+        let project = (title.as_ref()).filter(|(_, thread)| thread.is_coordinator());
+        let project = project.map(|(project, _)| project.clone());
+        let is_project = project.is_some();
+        let project = project.map(|project| {
+            let name = self.project_name(&project, p, cx);
+            (name, self.needs_you_pill(p, window, cx))
+        });
+        let (name, needs_you) = project.unzip();
+        let mut name = name;
         let actions = title
             .as_ref()
             .and_then(|(_, thread)| self.actions_control(thread, p, cx));
@@ -4835,7 +4876,7 @@ impl WorkspaceView {
                 title.filter(|(_, t)| t.is_started() || t.parent.is_some() || t.is_coordinator()),
                 |d, (project, thread)| {
                     if thread.is_coordinator() {
-                        return d.child(project_name(&project, p));
+                        return d.children(name.take());
                     }
                     let project = Some(project)
                         .filter(|project| !narrow && !self.store.read(cx).is_chats(project));
@@ -4897,7 +4938,8 @@ impl WorkspaceView {
                 },
             )
             .child(div().flex_1())
-            .when(!self.sidebar_open, |d| {
+            .children(needs_you.flatten())
+            .when(!self.sidebar_open && !is_project, |d| {
                 d.children(self.others_waiting(p, cx))
             })
             .children(actions)
@@ -5105,6 +5147,24 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The same chat in the panel beside a project's page, as wide as that is.
+    pub(crate) fn render_thread_beside(
+        &mut self,
+        thread: Entity<ThreadState>,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_active = self.store.read(cx).active_thread() == Some(&thread.read(cx).id);
+        let main = (self.details_inset, self.last_column);
+        (self.details_inset, self.last_column) = (0., self.sides.width.get());
+        (self.rendering_beside, self.rendering_focused) = (true, is_active);
+        let chat = self.render_thread(thread, p, window, cx);
+        (self.rendering_beside, self.rendering_focused) = (false, true);
+        (self.details_inset, self.last_column) = main;
+        chat
+    }
+
     fn render_thread(
         &mut self,
         thread: Entity<ThreadState>,
@@ -5135,7 +5195,11 @@ impl WorkspaceView {
             .entry(thread.read(cx).id.clone())
             .or_default()
             .clone();
-        let preview: Vec<AnyElement> = if self.rendering_focused {
+        // (What an agent shows of its browser and devices belongs to the page's own chat.)
+        let store = self.store.read(cx);
+        let is_elsewhere = store.active_thread() != store.selected.as_ref();
+        let is_main = !self.rendering_beside && (self.rendering_focused || is_elsewhere);
+        let preview: Vec<AnyElement> = if is_main {
             let browser = self.browser_preview_card(p, window, cx);
             let device = self.device_preview_card(p, browser.is_some(), window, cx);
             browser.into_iter().chain(device).collect()
@@ -5162,7 +5226,7 @@ impl WorkspaceView {
         }
         // An empty chat comes up to be typed in. (A tap doesn't ask for the
         // keyboard.)
-        if self.rendering_focused {
+        if is_main {
             use gpui_kit::component::WindowExt as _;
             let blank = (thread.read(cx).model.as_ref())
                 .filter(|m| m.items.is_empty())
@@ -5376,7 +5440,7 @@ impl WorkspaceView {
         } else {
             column >= 620.
         };
-        let cue = self.rendering_focused.then(|| {
+        let cue = is_main.then(|| {
             let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
             let typed = composer.read(cx).value().chars().count();
             let now = chrono::Utc::now().timestamp_millis();
@@ -6267,20 +6331,18 @@ impl WorkspaceView {
                 crate::model_picker::PickerEvent::Close => {
                     this.picker_open = false;
                     let id = picker.read(cx).thread_id().clone();
-                    this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
-                    if let Some(id) = this.store.read(cx).selected.clone()
-                        && let Some(composer) = this.composers.get(&id)
-                    {
+                    if let Some(composer) = this.composers.get(&id) {
                         composer.update(cx, |c, cx| c.focus(window, cx));
                     }
+                    this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
                     cx.notify();
                 }
             },
         );
         // Only threads still shown keep theirs.
-        let layout = &self.store.read(cx).layout;
+        let store = self.store.read(cx);
         self.model_pickers
-            .retain(|id, _| layout.iter().flatten().any(|shown| shown == id));
+            .retain(|id, _| store.pane_at(id).is_some() || store.thread_beside() == Some(id));
         self.model_pickers
             .insert(thread_id.clone(), (picker.clone(), sub));
         picker
@@ -6511,28 +6573,6 @@ pub(crate) fn mark_of(
     }
 }
 
-/// What a project's page is headed by.
-fn project_name(project: &loft_protocol::Project, p: &Palette) -> AnyElement {
-    h_flex()
-        .flex_initial()
-        .min_w_0()
-        .gap(px(9.))
-        .items_center()
-        .child(crate::project_icon::badge(project, 26., p))
-        .child(
-            ink::title(20.)
-                .min_w_0()
-                .relative()
-                .child(
-                    div()
-                        .truncate()
-                        .child(crate::settings::selectable(project.name.clone())),
-                )
-                .child(ink::underline(p)),
-        )
-        .into_any_element()
-}
-
 /// The words over an empty chat.
 fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement {
     div()
@@ -6733,8 +6773,28 @@ impl Render for WorkspaceView {
             panel.corner = beside.then(corner_width);
             panel.dock_open = dock_open;
         });
+        // A project's thread that is open there stands over the list.
+        let over = self.beside(cx).filter(|_| show_panel);
+        self.store.read(cx).beside.is_drawn.set(over.is_some());
+        let over = over.map(|thread| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .top(px(crate::panel::strip_height(beside)))
+                .child(self.render_beside(thread, &p, window, cx))
+        });
         let (body, panel) = {
-            let panel = self.panel.clone().into_any_element();
+            let panel = match over {
+                Some(over) => div()
+                    .size_full()
+                    .relative()
+                    .child(self.panel.clone())
+                    .child(over)
+                    .into_any_element(),
+                None => self.panel.clone().into_any_element(),
+            };
             if show_panel {
                 let panel = self.with_terminal_dock(panel, show_dock, &p, window, cx);
                 (body, panel)
@@ -6840,10 +6900,12 @@ impl Render for WorkspaceView {
             // press under it, which would keep text from being selected.
             .child(div().absolute().size_0().track_focus(&self.focus))
             // Esc lets go of threads picked together in the sidebar.
-            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" && !this.multi.is_empty() {
                     this.multi.clear();
                     cx.notify();
+                } else if e.keystroke.key == "escape" && this.escapes_on_project(window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(None, None, cx)))
@@ -6937,6 +6999,16 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &ShowBrowser, w, cx| this.show_tab(Tab::Browser, w, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowDevice, w, cx| this.show_tab(Tab::Device, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::project::SearchProject, w, cx| {
+                    this.search_project(w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::project::BackToThreads, w, cx| {
+                    this.back_to_threads(w, cx)
+                }),
+            )
             .map(|d| match on_screen(window) {
                 // A phone's keyboard covers the page's lower part (the
                 // browser shrinks only what is visible): keep the window
@@ -7437,7 +7509,7 @@ fn question_in(model: &loft_client::model::ThreadModel) -> Option<&loft_protocol
 
 /// The agent's suggested next message while the thread is idle (Tab takes
 /// it), else the invitation to ask the agent something.
-fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
+fn composer_placeholder(model: &loft_client::model::ThreadModel, is_beside: bool) -> String {
     let thread = &model.thread;
     match suggestion(thread) {
         _ if question_in(model).is_some() => format!("Answer {}…", harness_name(&thread.harness)),
@@ -7446,6 +7518,7 @@ fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
         None if !thread.is_started() && thread.parent.is_none() => {
             "Ask anything, or describe a job".into()
         }
+        None if is_beside => "Reply in thread…".into(),
         None => placeholder_for(&thread.harness),
     }
 }
@@ -8303,7 +8376,7 @@ fn first_agent(
         .map(|(id, _)| HarnessId(id.clone()))
 }
 
-fn confirm_remove_project(
+pub(crate) fn confirm_remove_project(
     store: Entity<AppStore>,
     project_id: ProjectId,
     name: String,

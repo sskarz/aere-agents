@@ -362,7 +362,7 @@ impl WorkspaceView {
     }
 
     fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.store.read(cx).selected.clone() else {
+        let Some(thread_id) = self.store.read(cx).active_thread().cloned() else {
             return;
         };
         let Some(composer) = self.composers.get(&thread_id).cloned() else {
@@ -811,7 +811,7 @@ impl WorkspaceView {
             self.submit(&d.thread_id, &composer, window, cx, steer);
             return;
         }
-        if self.store.read(cx).selected.as_ref() == Some(&d.thread_id) {
+        if self.store.read(cx).active_thread() == Some(&d.thread_id) {
             let focus = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
             window.focus(&focus, cx);
         }

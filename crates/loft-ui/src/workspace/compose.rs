@@ -379,7 +379,7 @@ impl WorkspaceView {
     /// `text` (selected in the conversation) as a quote in the selected
     /// thread's composer.
     pub(crate) fn quote_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.store.read(cx).selected.clone() else {
+        let Some(thread_id) = self.store.read(cx).active_thread().cloned() else {
             return;
         };
         if let Some(quote) = crate::quote::markdown_quote(text) {

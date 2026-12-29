@@ -858,6 +858,8 @@ pub enum StoreEvent {
     Unsent { thread_id: ThreadId },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
+    /// A thread opened in the panel beside its project's coordinator.
+    OpenedBeside,
     /// Open a terminal and run a command (e.g. 1-click agent CLI login).
     RunCommand(String),
     /// A computer of the person's own wants to come in, and no page for that
@@ -1145,6 +1147,8 @@ pub struct AppStore {
     forking: bool,
     /// Threads that finished a turn while not selected (sidebar dot).
     pub unread: std::collections::HashSet<ThreadId>,
+    /// The threads open beside their project's coordinator.
+    pub(crate) beside: crate::project::thread_panel::Beside,
     /// Inbox items explicitly marked read: thread id -> attention stamp at the
     /// time it was marked read. If the thread updates later, it reappears.
     pub inbox_read: HashMap<ThreadId, i64>,
@@ -1325,6 +1329,7 @@ impl AppStore {
             unsent: HashMap::new(),
             forking: false,
             unread: Default::default(),
+            beside: Default::default(),
             inbox_read,
             models: HashMap::new(),
             modes: HashMap::new(),
@@ -2353,7 +2358,7 @@ impl AppStore {
         let finished = has_finished(before, (after, has_limit));
         let before = before.map(|(status, _)| status);
         let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
-        if finished && self.selected.as_ref() != Some(id) {
+        if finished && !self.is_seen(id) {
             self.unread.insert(id.clone());
         }
         if finished || needs_you {

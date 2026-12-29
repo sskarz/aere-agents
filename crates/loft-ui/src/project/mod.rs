@@ -7,12 +7,32 @@ pub(crate) mod artifacts;
 pub(crate) mod cards;
 mod comments;
 pub(crate) mod context;
+pub(crate) mod header;
+pub(crate) mod list;
+mod naming;
+pub(crate) mod new_thread;
 mod notes;
+pub(crate) mod search;
+mod shelf;
+pub(crate) mod thread_panel;
+mod thread_row;
 pub(crate) mod threads;
+
+pub(crate) use thread_row::tip;
 
 use crate::store::AppStore;
 use gpui_kit::{App, Entity};
 use loft_protocol::ErrorBody;
+
+gpui_kit::actions!(
+    agentloft,
+    [
+        /// Look for something in the project whose page shows.
+        SearchProject,
+        /// From the thread open beside its coordinator to the list.
+        BackToThreads
+    ]
+);
 
 /// Where a note or a comment is written: a shortcut pressed there answers no request.
 pub(crate) const KEY_CONTEXT: &str = "Made";

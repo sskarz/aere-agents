@@ -134,6 +134,24 @@ pub(crate) fn mark(piece: &'static Piece, color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
+/// The same, looking the other way.
+pub(crate) fn turned(piece: &'static Piece, color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let placed = Placed {
+                flip_x: true,
+                ..whole(piece, 0.)
+            };
+            place(bounds.origin, &placed, color, window, cx);
+        },
+    )
+    .flex_none()
+    .w(px(piece.width))
+    .h(px(piece.height))
+    .into_any_element()
+}
+
 fn whole(piece: &'static Piece, x: f32) -> Placed {
     Placed {
         piece,

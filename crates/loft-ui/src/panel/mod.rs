@@ -19,9 +19,12 @@ pub mod viewer;
 
 use crate::press::ClaimsPress as _;
 use crate::project::artifact::ArtifactView;
-use crate::project::artifacts::{self, ArtifactsView};
+use crate::project::artifacts;
+#[cfg(all(test, feature = "test-support"))]
+use crate::project::artifacts::ArtifactsView;
 use crate::project::context::ContextView;
-use crate::project::threads::ThreadsView;
+use crate::project::new_thread::{CardEvent, NewThreadCard};
+use crate::project::threads::{ListEvent, ThreadsView};
 use crate::spinner::Spinner;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
@@ -48,7 +51,7 @@ use viewer::FileViewer;
 pub enum Tab {
     /// A project's threads, beside its coordinator.
     Threads,
-    /// What the project's agents made, and one of those things.
+    /// What the project's agents made (all of it, in the list's place), and one of those things.
     Artifacts,
     Artifact(ArtifactId),
     /// What the project's agents know.
@@ -67,8 +70,10 @@ pub enum Tab {
 
 /// An open tab.
 enum Open {
-    Threads(Entity<ThreadsView>),
-    Artifacts(Entity<ArtifactsView>),
+    Threads {
+        view: Entity<ThreadsView>,
+        _sub: Subscription,
+    },
     Artifact {
         id: ArtifactId,
         view: Entity<ArtifactView>,
@@ -104,8 +109,7 @@ enum Open {
 impl Open {
     fn kind(&self) -> Tab {
         match self {
-            Open::Threads(_) => Tab::Threads,
-            Open::Artifacts(_) => Tab::Artifacts,
+            Open::Threads { .. } => Tab::Threads,
             Open::Artifact { id, .. } => Tab::Artifact(id.clone()),
             Open::Context(_) => Tab::Context,
             Open::Files => Tab::Files,
@@ -123,6 +127,8 @@ impl Open {
 struct ThreadPanel {
     /// The project whose page this is part of.
     project: Option<ProjectId>,
+    /// The card that starts a thread there.
+    new_thread: Option<(Entity<NewThreadCard>, Subscription)>,
     files: Entity<FileTree>,
     changes: Entity<ChangesView>,
     btw: Entity<crate::btw::BtwView>,
@@ -196,6 +202,10 @@ pub enum PanelEvent {
     ShowDock,
     /// Hide the dock (its last shell closed or moved away, or asked to).
     HideDock,
+    /// The thread open beside a project's coordinator gives way to the list.
+    LeaveThread,
+    /// The keyboard goes back to the chat.
+    ToChat,
     /// Show or hide the dock.
     ToggleDock,
     /// `thread`'s browser left annotation mode.
@@ -268,10 +278,19 @@ impl WorkbenchPanel {
     }
 
     /// The list of artifacts of a project's page.
-    pub(crate) fn artifacts_list(&self) -> Option<Entity<ArtifactsView>> {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn shown_list(&self) -> Option<&Entity<ThreadsView>> {
         let mut tabs = self.threads.values().flat_map(|panel| &panel.tabs);
         tabs.find_map(|tab| match tab {
-            Open::Artifacts(view) => Some(view.clone()),
+            Open::Threads { view, .. } => Some(view),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn artifacts_list(&self, cx: &gpui_kit::App) -> Option<Entity<ArtifactsView>> {
+        let mut tabs = self.threads.values().flat_map(|panel| &panel.tabs);
+        tabs.find_map(|tab| match tab {
+            Open::Threads { view, .. } => Some(view.read(cx).artifacts()),
             _ => None,
         })
     }
@@ -474,6 +493,7 @@ impl WorkbenchPanel {
                 thread_id.clone(),
                 ThreadPanel {
                     project,
+                    new_thread: None,
                     files,
                     changes,
                     btw,
@@ -1066,10 +1086,108 @@ impl WorkbenchPanel {
             return;
         };
         let panel = self.ensure(&id, &thread, window, cx);
+        // (All the artifacts are a way to look at the list.)
+        let is_grid = kind == Tab::Artifacts;
+        let kind = if is_grid { Tab::Threads } else { kind };
         match panel.find(&kind) {
             Some(ix) => self.activate(&id, ix, window, cx),
             None => self.add(&id, kind, window, cx),
         }
+        if is_grid && let Some(list) = self.threads_list(window, cx) {
+            list.update(cx, |list, cx| list.show_grid(true, cx));
+        }
+    }
+
+    /// The list of the project whose page shows.
+    pub(crate) fn threads_list(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ThreadsView>> {
+        let (id, thread) = self.selected(cx)?;
+        thread.read(cx).model.as_ref()?;
+        let panel = self.ensure(&id, &thread, window, cx);
+        let project = panel.project.clone()?;
+        let there = panel.tabs.iter().find_map(|tab| match tab {
+            Open::Threads { view, .. } => Some(view.clone()),
+            _ => None,
+        });
+        if there.is_some() {
+            return there;
+        }
+        let store = self.store.clone();
+        let view = cx.new(|cx| ThreadsView::new(store, project, window, cx));
+        let watch = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            ListEvent::Leave => cx.emit(PanelEvent::ToChat),
+            ListEvent::AskForThread => this.open_new_thread(window, cx),
+        });
+        let panel = self.threads.get_mut(&id)?;
+        panel.tabs.push(Open::Threads {
+            view: view.clone(),
+            _sub: watch,
+        });
+        Some(view)
+    }
+
+    fn new_thread_card(&self, cx: &gpui_kit::App) -> Option<Entity<NewThreadCard>> {
+        let id = self.store.read(cx).selected.as_ref()?;
+        let (card, _) = self.threads.get(id)?.new_thread.as_ref()?;
+        Some(card.clone())
+    }
+
+    /// The card for another thread, over the project's list.
+    pub(crate) fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Tab::Threads, window, cx);
+        let Some(id) = self.store.read(cx).selected.clone() else {
+            return;
+        };
+        let Some(panel) = self.threads.get(&id) else {
+            return;
+        };
+        let Some(project) = panel.project.clone() else {
+            return;
+        };
+        if panel.new_thread.is_none() {
+            let store = self.store.clone();
+            let card = cx.new(|cx| NewThreadCard::new(store, project, window, cx));
+            let watch = cx.subscribe(&card, |_, _, event, cx| match event {
+                CardEvent::Left => cx.emit(PanelEvent::ToChat),
+            });
+            let panel = self.threads.get_mut(&id).expect("it is there");
+            panel.new_thread = Some((card, watch));
+        }
+        if let Some(card) = self.new_thread_card(cx) {
+            card.update(cx, |card, cx| card.open(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether it was open.
+    pub(crate) fn close_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let card = self.new_thread_card(cx);
+        let Some(card) = card.filter(|card| card.read(cx).is_open()) else {
+            return false;
+        };
+        card.update(cx, |card, cx| card.close(window, cx));
+        cx.notify();
+        true
+    }
+
+    /// The artifact that shows is put away, and the list is there again.
+    pub(crate) fn close_artifact(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.store.read(cx).selected.clone() else {
+            return false;
+        };
+        let Some(panel) = self.threads.get(&id) else {
+            return false;
+        };
+        let at = panel.active;
+        if panel.project.is_none() || !matches!(panel.active_tab(), Some(Open::Artifact { .. })) {
+            return false;
+        }
+        self.close(&id, at, cx);
+        self.show(Tab::Threads, window, cx);
+        true
     }
 
     /// Open a new tab of `kind` for the selected thread, as its + menu does.
@@ -1092,7 +1210,14 @@ impl WorkbenchPanel {
         };
         match kind {
             // (Only a project's page has them.)
-            Tab::Threads | Tab::Artifacts | Tab::Context => {
+            Tab::Threads | Tab::Artifacts => {
+                self.threads_list(window, cx);
+                let panel = self.threads.get(thread_id);
+                if let Some(ix) = panel.and_then(|p| p.find(&Tab::Threads)) {
+                    self.activate(thread_id, ix, window, cx);
+                }
+            }
+            Tab::Context => {
                 let Some(project) = panel.project.clone() else {
                     return;
                 };
@@ -1100,15 +1225,7 @@ impl WorkbenchPanel {
                     Some(ix) => self.activate(thread_id, ix, window, cx),
                     None => {
                         let store = self.store.clone();
-                        let tab = match kind {
-                            Tab::Artifacts => {
-                                Open::Artifacts(cx.new(|cx| ArtifactsView::new(store, project, cx)))
-                            }
-                            Tab::Context => {
-                                Open::Context(cx.new(|cx| ContextView::new(store, project, cx)))
-                            }
-                            _ => Open::Threads(cx.new(|cx| ThreadsView::new(store, project, cx))),
-                        };
+                        let tab = Open::Context(cx.new(|cx| ContextView::new(store, project, cx)));
                         let panel = self.threads.get_mut(thread_id).expect("ensured above");
                         panel.tabs.push(tab);
                         panel.active = panel.tabs.len() - 1;
@@ -1179,8 +1296,13 @@ impl WorkbenchPanel {
             return;
         };
         panel.active = ix;
+        let is_list = matches!(panel.tabs[ix], Open::Threads { .. });
         if let Open::Terminal { pane, .. } = &panel.tabs[ix] {
             focus_terminal(pane, window, cx);
+        }
+        // (It hangs over the list.)
+        if !is_list {
+            self.close_new_thread(window, cx);
         }
         cx.notify();
     }
@@ -1541,7 +1663,11 @@ impl WorkbenchPanel {
                 .when(active, |d| d.child(crate::ink::underline(p))),
         };
         let (tid, cid, mid) = (thread_id.clone(), thread_id.clone(), thread_id.clone());
-        let shape = tab_shape(SharedString::from(format!("panel-tab-{ix}")), active, p);
+        let on_project = panel.project.is_some();
+        let shape = if on_project { project_tab } else { tab_shape };
+        let shape = shape(SharedString::from(format!("panel-tab-{ix}")), active, p);
+        // Pressed again it puts the thread that stands over the list away.
+        let is_list = kind == Tab::Threads;
         #[cfg(all(test, feature = "test-support"))]
         let shape = shape.debug_selector(|| format!("tab {}", tab_face(tab, p, cx).1));
         let x = div().id(SharedString::from(format!("panel-tab-x-{ix}")));
@@ -1571,6 +1697,10 @@ impl WorkbenchPanel {
             })
             .on_click(
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
+                    if is_list && active && this.store.read(cx).thread_beside().is_some() {
+                        cx.emit(PanelEvent::LeaveThread);
+                        return;
+                    }
                     // A Device tab is renamed with a double-click.
                     if is_device && e.click_count() == 2 {
                         this.start_rename(&tid, ix, window, cx);
@@ -1632,7 +1762,7 @@ impl WorkbenchPanel {
 /// The tabs that are there beside a chat, whether they were opened or not.
 const BESIDE_A_CHAT: &[Tab] = &[Tab::Changes, Tab::Files, Tab::Browser];
 /// And beside a project's coordinator.
-const BESIDE_A_PROJECT: &[Tab] = &[Tab::Threads, Tab::Artifacts, Tab::Context];
+const BESIDE_A_PROJECT: &[Tab] = &[Tab::Threads, Tab::Context];
 
 /// The tabs as the strip has them: those of `always` first, there
 /// even while nothing of the kind is open (`Err`), then the others.
@@ -1668,6 +1798,34 @@ fn right_of(open: &[Tab], always: &[Tab], ix: usize) -> Vec<usize> {
         .skip_while(|i| *i != ix)
         .skip(1)
         .collect()
+}
+
+/// How high the strip is: beside the conversation it is part of the title bar.
+pub(crate) fn strip_height(is_in_title_bar: bool) -> f32 {
+    match is_in_title_bar {
+        true => crate::workspace::HEADER_HEIGHT,
+        false => 40.,
+    }
+}
+
+/// One tab of a project's page: larger words, a little apart.
+fn project_tab(id: SharedString, active: bool, p: &Palette) -> gpui_kit::Stateful<gpui_kit::Div> {
+    h_flex()
+        .id(id)
+        .group("panel-tab")
+        .flex_shrink(1.)
+        .max_w(px(190.))
+        .h(px(30.))
+        .gap(px(6.))
+        .items_center()
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .claims_press()
+        .when(!active, |d| {
+            d.text_color(p.muted_foreground)
+                .hover(|d| d.text_color(p.foreground))
+        })
 }
 
 /// One tab: words, and the red pen under those of the one shown.
@@ -1739,8 +1897,7 @@ fn terminal_title(title: &str) -> String {
 fn tab_face(tab: &Open, p: &Palette, cx: &gpui_kit::App) -> (AnyElement, String) {
     let icon = |name: IconName| Icon::new(name).xsmall().into_any_element();
     match tab {
-        Open::Threads(_) => (icon(IconName::MessagesSquare), "Threads".into()),
-        Open::Artifacts(_) => (icon(IconName::Layers), "Artifacts".into()),
+        Open::Threads { .. } => (icon(IconName::MessagesSquare), "Threads".into()),
         Open::Artifact { view, .. } => {
             let view = view.read(cx);
             let kind = view.kind().map_or(IconName::Layers, artifacts::kind_icon);
@@ -1833,6 +1990,7 @@ impl Render for WorkbenchPanel {
             .collect();
         let panel = &self.threads[&thread_id];
         let active = panel.active;
+        let on_project = panel.project.is_some();
 
         let tabs = h_flex()
             .id("panel-tabs")
@@ -1841,6 +1999,7 @@ impl Render for WorkbenchPanel {
             .h_full()
             .items_center()
             .overflow_x_scroll()
+            .when(on_project, |d| d.gap(px(18.)))
             .track_scroll(&tab_scroll);
         let strip = strip_order(&kinds(&panel.tabs), panel.always());
         let place = strip.iter().position(|at| *at == Ok(active));
@@ -1856,14 +2015,13 @@ impl Render for WorkbenchPanel {
                     let id = thread_id.clone();
                     let label = match kind {
                         Tab::Threads => "Threads",
-                        Tab::Artifacts => "Artifacts",
                         Tab::Context => "Context",
                         Tab::Changes => "Changes",
                         Tab::Files => "Files",
                         _ => "Browser",
                     };
-                    let tab =
-                        tab_shape(SharedString::from(format!("panel-tab-{label}")), false, &p);
+                    let shape = if on_project { project_tab } else { tab_shape };
+                    let tab = shape(SharedString::from(format!("panel-tab-{label}")), false, &p);
                     #[cfg(all(test, feature = "test-support"))]
                     let tab = tab.debug_selector(move || format!("tab {label}"));
                     tab.child(label)
@@ -1891,23 +2049,37 @@ impl Render for WorkbenchPanel {
         };
         self.shown = Some((thread_id.clone(), active, widths));
         let anchor = self.add_anchor.clone();
-        let add_id = thread_id.clone();
+        let (add_id, menu_id) = (thread_id.clone(), thread_id.clone());
+        let add = div().id("panel-tab-add");
+        #[cfg(all(test, feature = "test-support"))]
+        let add = add.debug_selector(|| "add to the panel".into());
         let add = div()
             .relative()
             .flex_none()
             .child(
-                div()
-                    .id("panel-tab-add")
-                    .p(px(6.))
+                add.p(px(6.))
                     .rounded(px(8.))
                     .cursor_pointer()
                     .text_color(p.foreground)
                     .hover(|d| d.bg(p.hover))
                     .claims_press()
                     .child(Icon::new(IconName::Plus).size(px(16.)))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.add_menu(&add_id, window, cx)),
-                    ),
+                    .when(on_project, |d| {
+                        d.tooltip(crate::project::tip("New thread")).on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.add_menu(&menu_id, window, cx)
+                            }),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !on_project {
+                            this.add_menu(&add_id, window, cx);
+                        } else if !this.close_new_thread(window, cx) {
+                            this.open_new_thread(window, cx);
+                        }
+                    })),
             )
             .child(
                 canvas(
@@ -1917,6 +2089,7 @@ impl Render for WorkbenchPanel {
                 .absolute()
                 .size_full(),
             );
+        let mut add = Some(add);
         let panel_ports: Vec<loft_protocol::ListeningPort> = self.thread_ports(&thread_id).to_vec();
         let mut port_pills = h_flex().gap_1().items_center().flex_none();
         for port in panel_ports.into_iter().take(3) {
@@ -1968,27 +2141,37 @@ impl Render for WorkbenchPanel {
         let strip = h_flex()
             .id("panel-strip")
             .flex_shrink_0()
-            .pl(px(10.))
-            .gap(px(2.))
+            .h(px(strip_height(self.corner.is_some())))
             .items_center()
+            .map(|d| match on_project {
+                true => d
+                    .pl(px(20.))
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(p.border),
+                false => d.pl(px(10.)).gap(px(2.)),
+            })
             .map(|d| match self.corner {
                 Some(corner) => d
-                    .h(px(crate::workspace::HEADER_HEIGHT))
                     .pr(px(corner))
                     .on_click(crate::workspace::titlebar_double_click)
                     .moves_window(),
-                None => d.h(px(40.)).pr_2(),
+                None => d.pr_2(),
             })
             .child(tabs)
-            .child(add)
+            .when(!on_project, |d| d.children(add.take()))
             .child(div().flex_1())
             .child(port_pills)
-            .child(
-                tool("panel-terminal")
-                    .when(self.dock_open, |d| d.bg(p.selected))
-                    .child(Icon::new(IconName::SquareTerminal).size(px(16.)))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::ToggleDock))),
-            )
+            .when(on_project, |d| d.children(add.take()))
+            // (There the keys and the + menu bring a terminal up.)
+            .when(!on_project || self.dock_open, |d| {
+                d.child(
+                    tool("panel-terminal")
+                        .when(self.dock_open, |d| d.bg(p.selected))
+                        .child(Icon::new(IconName::SquareTerminal).size(px(16.)))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::ToggleDock))),
+                )
+            })
             // With no room beside the conversation there is nothing to
             // fill or go back to: the panel is all there is.
             .when(!self.cramped, |strip| {
@@ -2003,10 +2186,11 @@ impl Render for WorkbenchPanel {
                             .size(px(16.)),
                         )
                         .tooltip({
-                            let label = if self.maximized {
-                                "Back beside the conversation"
-                            } else {
-                                "Fill the window"
+                            let label = match (on_project, self.maximized) {
+                                (true, false) => "Fill the page",
+                                (true, true) => "Put it back beside the chat",
+                                (false, false) => "Fill the window",
+                                (false, true) => "Back beside the conversation",
                             };
                             move |window, cx| {
                                 gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
@@ -2020,12 +2204,27 @@ impl Render for WorkbenchPanel {
             });
 
         let panel = self.threads.get(&thread_id).expect("ensured");
+        // Over whatever stands in the panel.
+        let card = self.new_thread_card(cx);
+        let card = card.filter(|card| card.read(cx).is_open()).map(|card| {
+            let (margin, column) = (px(16.), px(crate::project::threads::COLUMN - 32.));
+            let place = div()
+                .absolute()
+                .top(px(strip_height(self.corner.is_some()) + 4.))
+                .left_0()
+                .right_0()
+                .px(margin)
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(column).child(card));
+            gpui_kit::deferred(place).with_priority(1)
+        });
+        let hides_list = self.store.read(cx).thread_beside().is_some();
         let body: AnyElement = match panel.active_tab() {
             // Drawn again only when something in it changed.
-            Some(Open::Threads(view)) => gpui_kit::AnyView::from(view.clone())
-                .cached(gpui_kit::StyleRefinement::default().size_full())
-                .into_any_element(),
-            Some(Open::Artifacts(view)) => gpui_kit::AnyView::from(view.clone())
+            // (The thread that stands over it hides it.)
+            Some(Open::Threads { .. }) if hides_list => div().into_any_element(),
+            Some(Open::Threads { view, .. }) => gpui_kit::AnyView::from(view.clone())
                 .cached(gpui_kit::StyleRefinement::default().size_full())
                 .into_any_element(),
             Some(Open::Context(view)) => gpui_kit::AnyView::from(view.clone())
@@ -2048,8 +2247,10 @@ impl Render for WorkbenchPanel {
         v_flex()
             .size_full()
             .bg(p.background)
+            .relative()
             .child(strip)
             .child(div().flex_1().min_h_0().child(body))
+            .children(card)
             .into_any_element()
     }
 }
@@ -2094,14 +2295,11 @@ mod tests {
         assert_eq!(strip_order(&open), shown);
         // On a project's page only its threads are; the others when they are opened.
         let on_a_project = |open: &[Tab]| super::strip_order(open, BESIDE_A_PROJECT);
-        let (artifacts, context) = (Err(Tab::Artifacts), Err(Tab::Context));
-        assert_eq!(
-            on_a_project(&[]),
-            [Err(Tab::Threads), artifacts.clone(), context.clone()]
-        );
+        let context = Err(Tab::Context);
+        assert_eq!(on_a_project(&[]), [Err(Tab::Threads), context.clone()]);
         assert_eq!(
             on_a_project(&[Tab::Changes, Tab::Threads]),
-            [Ok(1), artifacts, context, Ok(0)]
+            [Ok(1), context, Ok(0)]
         );
     }
 

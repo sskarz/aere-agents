@@ -1,0 +1,350 @@
+// Changed for Aere Agents: new here.
+//! "New thread" on a project's page: a card under the panel's tabs asks what it should do and with which agent. The thread starts beside what the
+//! person is doing; one that didn't start gives its words back.
+
+use crate::press::ClaimsPress as _;
+use crate::store::{AppStore, StoreEvent, request_in};
+use crate::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Escape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use loft_protocol::{ErrorBody, HarnessId, ProjectId, Request, Response, Thread};
+
+pub(crate) const HEIGHT: f32 = 136.;
+const PADDING: f32 = 14.;
+const LINES: usize = 4;
+const PLACEHOLDER: &str = "What should this thread do?";
+
+pub(crate) enum CardEvent {
+    /// It is gone, and the keyboard was in it.
+    Left,
+}
+
+pub(crate) struct NewThreadCard {
+    store: Entity<AppStore>,
+    project: ProjectId,
+    task: Entity<TextareaState>,
+    /// The one the person picked here.
+    picked: Option<HarnessId>,
+    is_open: bool,
+    _watch: Subscription,
+}
+
+impl EventEmitter<CardEvent> for NewThreadCard {}
+
+/// The agents there are: what each is called.
+type Agents = Vec<(HarnessId, String)>;
+
+/// Which agent starts: the one picked, the one the project's threads have, the one used last; each only if it is there.
+fn agent(agents: &Agents, wanted: [Option<&HarnessId>; 3]) -> Option<HarnessId> {
+    let is_there = |id: &&HarnessId| agents.iter().any(|(there, _)| there == *id);
+    let wanted = wanted.into_iter().flatten().find(is_there);
+    wanted.or(agents.first().map(|(id, _)| id)).cloned()
+}
+
+impl NewThreadCard {
+    pub fn new(
+        store: Entity<AppStore>,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let task = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, LINES)
+                .submit_on_enter(true)
+                .placeholder(PLACEHOLDER)
+        });
+        let watch = cx.subscribe_in(&task, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => this.start(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        Self {
+            store,
+            project,
+            task,
+            picked: None,
+            is_open: false,
+            _watch: watch,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.is_open
+    }
+
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_open = true;
+        self.task.update(cx, |task, cx| task.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.is_open) {
+            return;
+        }
+        let had_keys = self.task.read(cx).focus_handle(cx).is_focused(window);
+        self.picked = None;
+        self.task
+            .update(cx, |task, cx| task.set_value("", window, cx));
+        if had_keys {
+            cx.emit(CardEvent::Left);
+        }
+        cx.notify();
+    }
+
+    fn agents(&self, cx: &gpui_kit::App) -> Agents {
+        let all = self.store.read(cx).available_harnesses_all();
+        all.into_iter()
+            .map(|(id, name)| (HarnessId(id), name))
+            .collect()
+    }
+
+    fn agent(&self, agents: &Agents, cx: &gpui_kit::App) -> Option<HarnessId> {
+        let store = self.store.read(cx);
+        let mut projects = store.workspace.projects.iter();
+        let project = projects.find(|p| p.id == self.project);
+        let threads = project.and_then(|p| p.defaults.agent.as_ref());
+        let last = Some(&store.default_harness);
+        agent(agents, [self.picked.as_ref(), threads, last])
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.task.read(cx).value().trim().to_owned();
+        let Some(harness) = self.agent(&self.agents(cx), cx) else {
+            return;
+        };
+        if typed.is_empty() || !self.is_open {
+            return;
+        }
+        self.close(window, cx);
+        let create = Request::CreateThread {
+            project_id: self.project.clone(),
+            harness: harness.clone(),
+            title: None,
+        };
+        let window = window.window_handle();
+        let store = self.store.clone();
+        request_in(&store, create, cx, move |this, answer, cx| {
+            let thread = match answer {
+                Ok(Response::Thread { thread }) => thread,
+                Ok(_) => return,
+                Err(err) => return this.give_back(typed, harness, err, window, cx),
+            };
+            let send = Request::SendMessage {
+                thread_id: thread.id.clone(),
+                text: typed.clone(),
+                attachments: Vec::new(),
+            };
+            let store = this.store.clone();
+            request_in(&store, send, cx, move |this, answer, cx| match answer {
+                Ok(_) => this.say(started(&thread), false, cx),
+                Err(err) => this.give_back(typed, harness, err, window, cx),
+            });
+        });
+    }
+
+    fn say(&self, message: String, error: bool, cx: &mut Context<Self>) {
+        self.store.update(cx, |_, cx| {
+            cx.emit(StoreEvent::Notify { message, error });
+        });
+    }
+
+    /// It didn't start: the card has its words again, unless the person writes another in it by now. The keyboard stays where it is.
+    fn give_back(
+        &mut self,
+        typed: String,
+        harness: HarnessId,
+        err: ErrorBody,
+        window: gpui_kit::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.say(err.message, true, cx);
+        if self.is_open && !self.task.read(cx).value().trim().is_empty() {
+            return;
+        }
+        self.is_open = true;
+        self.picked = Some(harness);
+        let task = self.task.clone();
+        // (An answer comes without a window.)
+        cx.defer(move |cx| {
+            _ = window.update(cx, |_, window, cx| {
+                task.update(cx, |task, cx| task.set_value(typed, window, cx));
+            });
+        });
+        cx.notify();
+    }
+}
+
+fn started(thread: &Thread) -> String {
+    let name = crate::workspace::harness_name(&thread.harness);
+    match thread.number() {
+        Some(number) => format!("Started t{number} with {name}."),
+        None => format!("Started a thread with {name}."),
+    }
+}
+
+impl Render for NewThreadCard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let agents = self.agents(cx);
+        let agent = self.agent(&agents, cx);
+        let is_blank = self.task.read(cx).value().trim().is_empty();
+        let name = agents.iter().find(|(id, _)| Some(id) == agent.as_ref());
+        let name = name.map_or("No agent set up".to_owned(), |(_, name)| name.clone());
+        let view = cx.weak_entity();
+        let chosen = agent.clone();
+        let chip = Button::new("new-thread-agent");
+        #[cfg(all(test, feature = "test-support"))]
+        let chip = chip.debug_selector(|| "new thread agent".into());
+        let chip = chip
+            .cursor_pointer()
+            .ghost()
+            .h(px(28.))
+            .px(px(8.))
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.foreground)
+                    .children(
+                        agent
+                            .as_ref()
+                            .map(|id| crate::brand::agent_logo(id.as_str(), px(14.), &p)),
+                    )
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(12.))
+                            .text_color(p.muted_foreground),
+                    ),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for (id, name) in &agents {
+                    let (view, id) = (view.clone(), id.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(chosen.as_ref() == Some(&id))
+                            .on_click(move |_, window, cx| {
+                                _ = view.update(cx, |view, cx| {
+                                    view.picked = Some(id.clone());
+                                    view.task.update(cx, |task, cx| task.focus(window, cx));
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let start = Button::new("start-thread");
+        #[cfg(all(test, feature = "test-support"))]
+        let start = start.debug_selector(|| "start thread".into());
+        let start = start
+            .primary()
+            .label("Start")
+            .h(px(28.))
+            .disabled(is_blank || agent.is_none())
+            .when(!is_blank && agent.is_some(), |b| b.cursor_pointer())
+            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)));
+        let card = div().id("new-thread-card");
+        #[cfg(all(test, feature = "test-support"))]
+        let card = card.debug_selector(|| "new thread card".into());
+        card.key_context(super::KEY_CONTEXT)
+            // A press on it ends here: the list lies under it.
+            .occlude()
+            .claims_press()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                this.close(window, cx);
+            }))
+            .relative()
+            .w_full()
+            .h(px(HEIGHT))
+            .child(crate::ink::sheet(p.foreground, &p))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .px(px(PADDING))
+                    .pt(px(12.))
+                    .pb(px(12.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(20.))
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.muted_foreground)
+                            .child("New thread"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            // (The field has its own margins.)
+                            .mx(px(-4.))
+                            .overflow_hidden()
+                            .child(
+                                Textarea::new(&self.task)
+                                    .appearance(false)
+                                    .text_size(px(13.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(28.))
+                            .ml(px(-2.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(chip)
+                            .child(start),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent;
+    use loft_protocol::HarnessId;
+
+    #[test]
+    fn a_new_thread_has_an_agent_that_is_there() {
+        let id = |id: &str| HarnessId(id.into());
+        let (claude, codex, gone) = (id("claude"), id("codex"), id("gone"));
+        let there = vec![(claude.clone(), "A".into()), (codex.clone(), "B".into())];
+        let agent = |wanted| agent(&there, wanted);
+        assert_eq!(
+            agent([Some(&codex), Some(&claude), None]),
+            Some(codex.clone())
+        );
+        // The project's threads have it, and it isn't set up any more: the one used last.
+        assert_eq!(
+            agent([None, Some(&gone), Some(&codex)]),
+            Some(codex.clone())
+        );
+        assert_eq!(agent([None, None, Some(&gone)]), Some(claude));
+        assert_eq!(super::agent(&vec![], [None, None, Some(&gone)]), None);
+    }
+}

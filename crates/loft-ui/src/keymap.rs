@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Every shortcut the app has, its default, and the user's own choice
 //! (`[ui.keys]` in config.toml: `new_thread = "cmd-shift-t"`, or `""` to
 //! turn one off). Applied at startup and again whenever the file changes.
@@ -249,9 +250,25 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "toggle_panel",
         "Toggle side panel",
         "View",
-        "secondary-j",
+        "alt-secondary-p",
         WORKSPACE,
         TogglePanel
+    ),
+    shortcut!(
+        "search_project",
+        "Search the project's threads",
+        "View",
+        "alt-secondary-f",
+        WORKSPACE,
+        crate::project::SearchProject
+    ),
+    shortcut!(
+        "back_to_threads",
+        "Back to the project's threads",
+        "View",
+        "secondary-[",
+        WORKSPACE,
+        crate::project::BackToThreads
     ),
     shortcut!(
         "toggle_terminal",
