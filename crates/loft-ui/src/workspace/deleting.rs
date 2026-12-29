@@ -11,7 +11,7 @@ use crate::store::deleting::{Going, Gone};
 use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use aere_ink::Corners;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
@@ -248,6 +248,10 @@ impl DeletingView {
         gap: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let red = ButtonCustomVariant::new(cx)
+            .color(p.red)
+            .foreground(p.background);
         let cancel = Button::new("delete-cancel");
         let sure = Button::new("delete-yes");
         #[cfg(all(test, feature = "test-support"))]
@@ -270,7 +274,9 @@ impl DeletingView {
             )
             .child(
                 sure.cursor_pointer()
-                    .danger()
+                    .custom(red)
+                    .bg(p.red)
+                    .text_color(p.background)
                     .h(px(height))
                     .min_w(px(widths.1))
                     .label(yes)
