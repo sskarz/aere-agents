@@ -50,6 +50,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod shell_place;
 mod sign_in;
 mod sites;
 mod suggestions;
@@ -445,6 +446,8 @@ pub struct Core {
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
+    /// Of the threads whose agent asked for a command. Comes after the store.
+    shell_places: Mutex<HashMap<ThreadId, shell_place::ShellPlace>>,
     earlier_chats: Mutex<earlier_chats::EarlierChats>,
     /// Held while a chat of an agent's becomes a thread.
     opening_chats: Mutex<()>,
@@ -712,6 +715,7 @@ impl Core {
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             allowed_here: Default::default(),
+            shell_places: Default::default(),
             earlier_chats: Default::default(),
             opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),

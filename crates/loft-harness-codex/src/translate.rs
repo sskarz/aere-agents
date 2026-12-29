@@ -2484,6 +2484,10 @@ impl Translator {
                         input[key] = v.clone();
                     }
                 }
+                // Words for a command that runs, not a command.
+                if let Some(kind) = p.get("kind").filter(|v| !v.is_null() && **v != "command") {
+                    input["kind"] = kind.clone();
+                }
                 let mut detail =
                     json!({ "tool": "Shell", "input": input, "decision_reason": reason });
                 // Codex keeps this rule for good, not for the session.
@@ -2525,7 +2529,7 @@ impl Translator {
                 // Where a file is moved to as well.
                 let places = changes
                     .iter()
-                    .flat_map(|c| [str_at(c, "/path"), str_at(c, "/kind/move_path")]);
+                    .flat_map(|c| [str_at(c, "/path"), moved_to(c)]);
                 let paths: Vec<String> = places.filter(|p| !p.is_empty()).collect();
                 shown = paths.iter().any(|path| !path.trim().is_empty());
                 let title = match paths.as_slice() {
@@ -2539,8 +2543,12 @@ impl Translator {
                     all => input["files"] = json!(all),
                 }
                 // What is gone from its place after it: a yes to edits is none to that.
+                // (And so is what doesn't say which file it is about.)
                 let is_gone = |c: &&Value| {
-                    str_at(c, "/kind/type") == "delete" || !str_at(c, "/kind/move_path").is_empty()
+                    let kinds = [str_at(c, "/kind/type"), str_at(c, "/kind")];
+                    kinds.iter().any(|kind| kind == "delete")
+                        || !moved_to(c).is_empty()
+                        || str_at(c, "/path").is_empty()
                 };
                 let removes: Vec<String> = changes
                     .iter()
@@ -2694,7 +2702,8 @@ pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
     for c in changes {
         let kind = str_at(c, "/kind/type");
         out.push_str(&format!("{kind} {}", str_at(c, "/path")));
-        if let Some(to) = c.pointer("/kind/move_path").and_then(Value::as_str) {
+        let to = moved_to(c);
+        if !to.is_empty() {
             out.push_str(&format!(" → {to}"));
         }
         out.push_str(&format!("\n{}\n", str_at(c, "/diff").trim_end()));
@@ -2709,6 +2718,16 @@ pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
         text: out.trim_end().to_owned(),
         is_cut,
     }
+}
+
+/// Where a file change moves its file; nothing if it doesn't.
+fn moved_to(change: &Value) -> String {
+    let names = ["/kind/move_path", "/kind/movePath"];
+    let places = names.iter().map(|name| str_at(change, name));
+    places
+        .into_iter()
+        .find(|to| !to.is_empty())
+        .unwrap_or_default()
 }
 
 fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
@@ -4207,6 +4226,12 @@ mod tests {
             "a.example"
         );
         assert!(detail.get("always").is_none());
+        // Words typed into a command that runs already.
+        let typed = json!({"command": "yes", "cwd": "/w", "kind": "writeStdin"});
+        assert_eq!(ask(typed).1["input"]["kind"], "writeStdin");
+        let plain = json!({"command": "ls", "cwd": "/w", "kind": "command"});
+        let plain = ask(plain).1["input"].take();
+        assert_eq!(plain, json!({"command": "ls", "cwd": "/w"}));
         // Only a connection.
         let (title, detail) = ask(json!({"networkApprovalContext": {"host": "a.example"}}));
         assert_eq!(title, "Network: a.example");
@@ -4271,6 +4296,19 @@ mod tests {
         t.on_line(&item("item/started", json!([one])));
         let input = ask(&mut t, 2).1["input"].take();
         assert_eq!(input, json!({ "file_path": "/w/a.rs" }));
+        // However it is said that a file is gone from its place.
+        for kind in [
+            json!({"type": "update", "movePath": "/etc/c"}),
+            json!({"type": "delete"}),
+            json!("delete"),
+        ] {
+            t.on_line(&item("item/started", json!([change("/w/b.rs", kind)])));
+            let input = ask(&mut t, 2).1["input"].take();
+            assert_eq!(input["removes"], json!(["/w/b.rs"]), "{input}");
+        }
+        let unnamed = json!({"kind": {"type": "update"}, "diff": "x"});
+        t.on_line(&item("item/started", json!([one, unnamed])));
+        assert!(!ask(&mut t, 2).1["input"]["removes"].is_null());
         // Done: nothing of it stays.
         t.on_line(&item("item/completed", json!([one])));
         assert!(t.changes.is_empty());

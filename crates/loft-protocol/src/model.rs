@@ -1810,6 +1810,10 @@ impl Allowed {
     }
 }
 
+/// In a step's input: the agent didn't say what it runs, and `command` holds
+/// what it calls the step.
+pub const COMMAND_IS_TITLE: &str = "_command_is_title";
+
 /// In the `detail` of a thread's request, from the daemon alone: the
 /// [`Allowed`] that "Always allow in this project" would add for it.
 pub const ALLOW_HERE: &str = "allow_here";
