@@ -149,6 +149,18 @@ impl std::fmt::Display for Site {
     }
 }
 
+/// How the person is asked for something [`Wanted`].
+pub(crate) struct Card {
+    pub title: String,
+    pub reason: String,
+    /// What a yes that lasts is for.
+    pub covers: String,
+    /// What the agent is told when it may not.
+    pub declined: String,
+    /// What a notification calls it, where [`waits`] has a name for it.
+    pub does: Option<&'static str>,
+}
+
 /// What an agent has to be allowed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wanted {
@@ -505,22 +517,35 @@ impl Core {
             "The user didn't allow {site} in the browser. Don't try another way to get \
              there; ask them what they want instead."
         );
-        self.ask_for(thread, Wanted::Site(site), title, reason, &name, declined)
-            .await
+        let card = Card {
+            title,
+            reason,
+            covers: name,
+            declined,
+            does: Some(if form {
+                waits::SENDS_FORM
+            } else {
+                waits::OPENS_SITE
+            }),
+        };
+        self.ask_for(thread, Wanted::Site(site), card).await
     }
 
     /// Ask the person whether `thread`'s agent may have what is `wanted`,
-    /// unless they said already. `covers` is what the card says a yes that
-    /// lasts is for, `declined` what the agent is told when it may not.
+    /// unless they said already.
     pub(crate) async fn ask_for(
         self: &Arc<Self>,
         thread: &ThreadId,
         wanted: Wanted,
-        title: String,
-        reason: String,
-        covers: &str,
-        declined: String,
+        card: Card,
     ) -> CoreResult<()> {
+        let Card {
+            title,
+            reason,
+            covers,
+            declined,
+            does,
+        } = card;
         if self.has_full_access(thread) {
             return Ok(());
         }
@@ -540,8 +565,8 @@ impl Core {
                 let (core, thread) = (self.clone(), thread.clone());
                 let covers = format!("{covers} in this chat, until Aere stops");
                 let mut detail = serde_json::json!({ "decision_reason": reason, "covers": covers });
-                if matches!(wanted, Wanted::Site(_)) {
-                    detail[waits::DOES] = waits::OPENS_SITE.into();
+                if let Some(does) = does {
+                    detail[waits::DOES] = does.into();
                 }
                 tokio::spawn(async move {
                     let note = {

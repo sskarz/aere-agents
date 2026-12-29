@@ -2,6 +2,7 @@
 use super::*;
 use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
+use loft_protocol::waits;
 use loft_protocol::{
     DecisionKind, ItemBody, MessageFrom, PermissionMode, QueuedMessage, RequestStatus, Snapshot,
     ThreadWorkspace,
@@ -4682,6 +4683,7 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
             open[0].detail["covers"],
             "bank.example in this chat, until Aere stops"
         );
+        assert_eq!(open[0].detail[waits::DOES], waits::OPENS_SITE);
         assert_eq!(
             open[0].options,
             [
@@ -4709,10 +4711,14 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
 
     // Also when the answer comes between two turns.
     let (late, ()) = tokio::join!(
-        gate.ask(bank.clone(), false),
+        gate.ask(bank.clone(), true),
         answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
     );
     late.unwrap();
+    // (A notification says that it sends something there.)
+    let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+    let sends = |r: &&loft_protocol::RuntimeRequest| r.detail[waits::DOES] == waits::SENDS_FORM;
+    assert_eq!(requests.iter().filter(sends).count(), 1);
     f.core
         .handle(Request::SendMessage {
             thread_id: thread.id.clone(),

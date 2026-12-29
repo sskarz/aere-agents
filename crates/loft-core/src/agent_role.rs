@@ -15,7 +15,7 @@
 
 use crate::agent_limits::{label as mode_label, one_line, quoted, shorten};
 use crate::devices::check_install_path;
-use crate::sites::Wanted;
+use crate::sites::{Card, Wanted};
 use crate::{Core, CoreResult};
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DeviceInfo, DevicePlatform,
@@ -639,15 +639,14 @@ impl Core {
         let declined = format!(
             "The user declined: {title}. Don't try another way to do it; ask them what they want instead."
         );
-        self.ask_for(
-            agent.thread(),
-            wanted,
+        let card = Card {
             title,
-            reason.into(),
-            covers,
+            reason: reason.into(),
+            covers: covers.into(),
             declined,
-        )
-        .await?;
+            does: None,
+        };
+        self.ask_for(agent.thread(), wanted, card).await?;
         // An answer that comes after its session ended allows it nothing.
         if agent.is_over() { Err(over()) } else { Ok(()) }
     }

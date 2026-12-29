@@ -6,7 +6,7 @@
 //! sends), and it may then try that very thing again. That starts no turn: a
 //! message has to follow.
 
-use crate::translate::{changes_text, str_at, whole_command};
+use crate::translate::{changes_text, removed_by, str_at, whole_command};
 use loft_harness::HarnessEvent;
 use loft_protocol::{MAX_HELD_CHARS, RequestKind};
 use serde_json::{Map, Value, json};
@@ -82,7 +82,7 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
             }
             diff = Some(text.text);
             covers = Some("any change to these files");
-            let (title, input) = match files?.as_slice() {
+            let (title, mut input) = match files?.as_slice() {
                 [] => return None,
                 [one] => ((*one).to_owned(), json!({ "file_path": one })),
                 all @ [first, rest @ ..] => (
@@ -90,6 +90,10 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
                     json!({ "files": all }),
                 ),
             };
+            let removes = removed_by(changes);
+            if !removes.is_empty() {
+                input["removes"] = json!(removes);
+            }
             (format!("Edit: {title}"), "Edit".to_owned(), input)
         }
         "networkAccess" => {
@@ -460,6 +464,26 @@ mod tests {
         assert!(is_offered(both.clone(), &[a.clone(), b]));
         assert!(!is_offered(both, std::slice::from_ref(&a)));
         assert!(!is_offered(json!([]), &[a]));
+        // As a patch that is asked about says it.
+        for (kind, removes) in [
+            (json!({ "type": "update" }), Value::Null),
+            (json!({ "type": "delete" }), json!(["/repo/a"])),
+            (
+                json!({ "type": "update", "move_path": "/repo/c" }),
+                json!(["/repo/a"]),
+            ),
+        ] {
+            let changes = [json!({ "path": "/repo/a", "kind": kind, "diff": "-x" })];
+            let step = Step {
+                changes: Some(&changes),
+                sent: None,
+            };
+            let p = refused(json!({ "type": "applyPatch", "files": ["/repo/a"] }));
+            let Some(HarnessEvent::HeldBack { detail, .. }) = held(&p, &step, "main") else {
+                panic!("not shown: {kind}");
+            };
+            assert_eq!(detail["input"]["removes"], removes, "{kind}");
+        }
         let long = change("/repo/a", &"+x\n".repeat(10_000));
         assert!(!is_offered(json!(["/repo/a"]), &[long]));
     }

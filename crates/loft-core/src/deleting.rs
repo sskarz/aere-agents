@@ -1759,8 +1759,7 @@ impl Core {
                     is_last: false,
                     is_new,
                 } => {
-                    let is_new =
-                        is_new && !matches!(asks, Asks::Again) && failed.said.insert(agent);
+                    let is_new = is_new && failed.said.insert(agent);
                     is_new.then(|| {
                         format!(
                             "{name} couldn't start to delete its own copy{which}. Aere asks it again \
