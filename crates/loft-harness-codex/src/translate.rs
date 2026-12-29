@@ -89,8 +89,14 @@ enum Pending {
     LetGo,
     /// The project's skills, before the conversation opens.
     GiveSkills,
-    /// The person's settings, for their own instructions.
-    OwnWords,
+    /// The person's settings (`config/read`), before the conversation opens.
+    OwnConfig,
+    /// Those once more, as Codex didn't take the profile in them: its name,
+    /// why not, and the request that waits.
+    OwnAgain(String, String, Option<Held>),
+    /// `close_first`, with the profile, ahead of the `Settings` with the next
+    /// id.
+    Closes(String),
     /// What the person allowed after its reviewer refused it.
     AllowHeld,
     /// The commands Codex left running; an older Codex can't say.
@@ -132,15 +138,56 @@ impl Message {
 
 const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
 
+/// Codex's settings have profiles, and don't say which one is the usual: none
+/// closes anything.
+const NO_USUAL_PROFILE: &str = "does not set `default_permissions`";
+
 /// A request that starts work and waits for something: its kind, method and
 /// params.
 type Held = Box<(Pending, &'static str, Value)>;
 
-#[derive(Debug)]
-enum OwnWords {
-    Read(Option<String>),
-    /// Then nothing is said in their place.
-    Unread,
+/// What the person's settings say of this folder, as far as something of ours
+/// would otherwise take its place.
+#[derive(Debug, Default)]
+struct OwnConfig {
+    /// If not, nothing is said in the place of their instructions.
+    is_read: bool,
+    /// `developer_instructions`.
+    words: Option<String>,
+    /// `default_permissions`, unless it is one of Codex's own modes.
+    profile: Option<String>,
+    /// `[sandbox_workspace_write]`, by the names a turn has for it.
+    folder: serde_json::Map<String, Value>,
+}
+
+impl OwnConfig {
+    fn of(config: &Value) -> OwnConfig {
+        let said = |key: &str| config[key].as_str().filter(|text| !text.trim().is_empty());
+        let names = said("default_permissions");
+        // Codex leaves the table out once a profile is named.
+        let table = config["sandbox_workspace_write"].as_object();
+        let table = table.filter(|_| names.is_none()).into_iter().flatten();
+        OwnConfig {
+            is_read: true,
+            words: said("developer_instructions").map(str::to_owned),
+            profile: names.filter(|id| !is_codexs(id)).map(str::to_owned),
+            folder: table
+                .filter(|(key, value)| !value.is_null() && *key != "type")
+                .map(|(key, value)| (camel(key), value.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// `network_access` → `networkAccess`.
+fn camel(key: &str) -> String {
+    let mut parts = key.split('_');
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |mut name, part| {
+        let mut letters = part.chars();
+        name.extend(letters.next().map(|c| c.to_ascii_uppercase()));
+        name + letters.as_str()
+    })
 }
 
 /// The model, effort and mode (and Codex's own id for it) as picked.
@@ -279,8 +326,17 @@ pub struct Translator {
     /// What the person gave the project.
     pub given: Given,
     gave_skills: bool,
-    /// `developer_instructions` of the user's config, once they are read.
-    own_words: Option<OwnWords>,
+    /// The person's settings, once they were asked for.
+    own: Option<OwnConfig>,
+    /// What the person's profile closes (`deny`) is closed in this
+    /// conversation: Codex keeps that under a sandbox or another profile, but
+    /// not when it is opened with one, nor over full access (0.180.0).
+    is_closed: bool,
+    /// The profile Codex didn't take: the person may have renamed theirs.
+    refused: Option<String>,
+    /// The turn on its way, for when their settings ask for more than their
+    /// organization allows.
+    on_its_way: Option<Value>,
     /// The server answered `initialize` (other requests may go out).
     ready: bool,
     /// Status queries: the parts each wants and those that came so far, and
@@ -822,11 +878,17 @@ impl Translator {
             let (approval, sandbox) = thread_policy(mode);
             params["approvalPolicy"] = json!(approval);
             params["approvalsReviewer"] = json!(reviewer(mode));
-            match self.mode_id.as_ref().filter(|_| !self.without_profile) {
-                Some(id) => {
-                    params["approvalPolicy"] = json!(profile_approval(mode));
-                    params["permissions"] = json!(profile(id));
-                }
+            let id = self.mode_id.as_deref().filter(|_| !self.without_profile);
+            if id.is_some() {
+                params["approvalPolicy"] = json!(profile_approval(mode));
+            }
+            // A new one opens in the person's own profile, for what that keeps
+            // closed. One that goes on may do so by itself, and that profile
+            // may allow more than the mode.
+            let is_less = mode != PermissionMode::FullAccess && !goes_on;
+            let own = self.own_profile().filter(|_| is_less);
+            match id.filter(|id| !is_codexs(id)).or(own) {
+                Some(profile) => params["permissions"] = json!(profile),
                 None => params["sandbox"] = json!(sandbox),
             }
         } else if let Some(own) = self.defaults.as_ref().filter(|_| self.left_mode) {
@@ -838,8 +900,159 @@ impl Translator {
             };
             params["approvalPolicy"] = own["approvalPolicy"].clone();
             params["approvalsReviewer"] = own_reviewer(own);
-            params["sandbox"] = json!(sandbox);
+            match active_profile(own) {
+                Some(profile) => params["permissions"] = json!(profile),
+                None => params["sandbox"] = json!(sandbox),
+            }
         }
+    }
+
+    fn own_profile(&self) -> Option<&str> {
+        self.own.as_ref()?.profile.as_deref()
+    }
+
+    /// Before Codex works in a mode of its own that is less than full access:
+    /// what puts back what the person's profile keeps closed. The mode is said
+    /// right after it, not once it is answered: a goal may start a turn in
+    /// between, and that profile may allow more.
+    fn close_first(&mut self, thread: &Value) -> Option<Out> {
+        let mode = self
+            .mode
+            .filter(|mode| *mode != PermissionMode::FullAccess)?;
+        if self.is_closed || self.mode_id.as_deref().is_some_and(|id| !is_codexs(id)) {
+            return None;
+        }
+        let profile = self.own_profile()?.to_owned();
+        let approval = match self.mode_id {
+            Some(_) => profile_approval(mode),
+            None => thread_policy(mode).0,
+        };
+        let mut settings = json!({ "threadId": thread, "permissions": profile,
+            "approvalPolicy": approval, "approvalsReviewer": reviewer(mode) });
+        // An organization may allow a reviewer only for some.
+        if let Some(model) = &self.model {
+            settings["model"] = json!(model);
+        }
+        let kind = Pending::Closes(profile.clone());
+        let request = self.request(kind, "thread/settings/update", settings);
+        let sent = request["id"].as_u64().unwrap_or_default();
+        self.codex_modes.push((sent, (self.mode, Some(profile))));
+        Some(Out::Send(request))
+    }
+
+    /// Codex's answer to that: whether `profile` holds.
+    fn closed(&mut self, id: u64, profile: String, error: Option<&Value>) -> Vec<Out> {
+        let Some(error) = error else {
+            let full = |(sent, (mode, _)): &(u64, Mode)| {
+                *sent > id && *mode == Some(PermissionMode::FullAccess)
+            };
+            self.is_closed = !self.codex_modes.iter().any(full);
+            return vec![];
+        };
+        let why = error["message"].as_str().unwrap_or("it didn't say why");
+        if why.contains("disallowed by requirements") {
+            // Nor would Codex by itself use it.
+            if self.own_profile() != Some(&profile) {
+                return vec![];
+            }
+            let out = self.not_used("Your organization doesn't allow your Codex profile");
+            return out.into_iter().collect();
+        }
+        let held = match self.pending.get_mut(&(id + 1)) {
+            Some(Pending::Settings(held)) => held.take(),
+            _ => None,
+        };
+        // They may have given it another name.
+        let again = Pending::OwnAgain(profile, why.to_owned(), held);
+        let params = json!({ "cwd": self.cwd });
+        vec![Out::Send(self.request(again, "config/read", params))]
+    }
+
+    /// The person's profile can't be used in this conversation: that is said.
+    fn not_used(&mut self, why: &str) -> Option<Out> {
+        let profile = self.own.as_mut()?.profile.take()?;
+        Some(warns(format!(
+            "{why} “{profile}”, so what it denies may not be blocked in this chat."
+        )))
+    }
+
+    /// The settings as they are now, after Codex refused `profile`.
+    fn read_again(
+        &mut self,
+        profile: &str,
+        why: String,
+        held: Option<Held>,
+        v: &Value,
+    ) -> Vec<Out> {
+        let why = match (v.pointer("/result/config"), str_at(v, "/error/message")) {
+            (Some(config), _) => {
+                self.own = Some(OwnConfig::of(config));
+                why
+            }
+            (None, error) if error.contains(NO_USUAL_PROFILE) => {
+                self.own = Some(OwnConfig::default());
+                why
+            }
+            (None, error) => error,
+        };
+        if self.own_profile() != Some(profile) {
+            self.told_goal = None;
+            self.told = None;
+            return match held {
+                Some(then) => self.begin(then.0, then.1, then.2),
+                None => self.tell_goal(),
+            };
+        }
+        match held {
+            Some(held) => self.not_started(&held, &format!("your profile “{profile}”"), &why),
+            // Codex is in the picked mode, only without what the profile denies.
+            None if self.goal_active => vec![warns(format!(
+                "Codex didn't take your profile “{profile}”, so what it denies isn't blocked while it works toward the goal: {why}"
+            ))],
+            None => vec![],
+        }
+    }
+
+    /// Codex isn't in the mode `held` was to run in.
+    fn not_started(&mut self, held: &Held, what: &str, why: &str) -> Vec<Out> {
+        let why = format!("Codex didn't take {what}, so nothing was started: {why}");
+        if self.own_turn_pending {
+            return self.not_begun(TurnStatus::Failed, Some(why));
+        }
+        // A turn of Codex's own runs meanwhile.
+        let mut out = vec![warns(why)];
+        out.extend(Self::held_back(held));
+        out
+    }
+
+    /// The next message tries again, with the settings as they are then.
+    fn cannot_open(&mut self, why: &str) -> Vec<Out> {
+        (self.not_opened, self.without_profile) = (true, false);
+        (self.told, self.own, self.defaults) = (None, None, None);
+        self.not_begun(TurnStatus::Failed, Some(format!("Codex: {why}")))
+    }
+
+    /// Codex said no to a mode for something in the person's settings, and
+    /// it can be tried again: without what their organization doesn't allow, or
+    /// with what Codex has by itself now that their profile has another name.
+    fn goes_with_less(&mut self, why: &str) -> bool {
+        if self.mode.is_none() && why.contains("default_permissions") {
+            let own = self.defaults.as_ref().filter(|_| self.left_mode);
+            let profile = own.and_then(active_profile).map(str::to_owned);
+            if profile == self.refused {
+                (self.refused, self.defaults) = (None, None);
+                return false;
+            }
+            (self.refused, self.defaults) = (profile, None);
+            return true;
+        }
+        // Not what closes more, which nobody forbids.
+        let own = self.own.as_mut().filter(|_| why.contains("sandboxPolicy"));
+        own.is_some_and(|own| {
+            let before = own.folder.len();
+            (own.folder).retain(|key, _| key != "networkAccess" && key != "writableRoots");
+            own.folder.len() < before
+        })
     }
 
     /// The folders it works in.
@@ -867,7 +1080,7 @@ impl Translator {
             let defaults = self.defaults.as_ref().filter(|_| left)?;
             defaults.get(key).filter(|v| !v.is_null()).cloned()
         };
-        let (mut approval, sandbox) = match self.mode.map(turn_policy) {
+        let (mut approval, mut sandbox) = match self.mode.map(turn_policy) {
             Some((approval, sandbox)) => (Some(approval), Some(sandbox)),
             None => (
                 own(self.left_mode, "approvalPolicy"),
@@ -882,12 +1095,27 @@ impl Translator {
                 .filter(|_| self.left_mode)
                 .map(own_reviewer),
         };
-        // Either a profile or a sandbox, never both.
-        let picked = self.mode.zip(self.mode_id.as_ref());
+        // Either a profile or a sandbox, never both. Codex's own modes go as a
+        // sandbox: by their name they leave out what the person's settings
+        // open or close beside.
+        let picked = self.mode.zip(self.mode_id.as_deref());
         if let Some((mode, _)) = picked {
             approval = Some(json!(profile_approval(mode)));
         }
-        let sandbox = sandbox.filter(|_| picked.is_none());
+        let profile = match self.mode {
+            Some(_) => picked.map(|(_, id)| id).filter(|id| !is_codexs(id)),
+            None => (self.defaults.as_ref())
+                .filter(|_| self.left_mode)
+                .and_then(active_profile),
+        };
+        if let Some(own) = &self.own
+            && self.mode.is_some()
+            && let Some(Value::Object(policy)) = &mut sandbox
+            && policy["type"] == "workspaceWrite"
+        {
+            policy.extend(own.folder.clone());
+        }
+        let sandbox = sandbox.filter(|_| profile.is_none());
         let model = self.model.as_ref().map(|m| json!(m));
         let effort = self.effort.as_ref().map(|e| json!(e));
         let mut any = false;
@@ -900,7 +1128,7 @@ impl Translator {
             ("approvalPolicy", approval),
             ("approvalsReviewer", reviewer),
             ("sandboxPolicy", sandbox),
-            ("permissions", picked.map(|(_, id)| json!(profile(id)))),
+            ("permissions", profile.map(|id| json!(id))),
         ] {
             if let Some(value) = value {
                 params[key] = value;
@@ -935,11 +1163,13 @@ impl Translator {
         if self.needs_defaults() {
             return self.ask_defaults(Some(Box::new((then, method, params))));
         }
+        let closes = self.close_first(&params["threadId"]);
         let picks = Some(self.picks());
-        if method == "turn/start" {
+        self.on_its_way = (method == "turn/start").then(|| params.clone());
+        if method == "turn/start" && closes.is_none() {
             self.choose_for_turns(&mut params);
             self.told = picks;
-        } else if self.told != picks {
+        } else if closes.is_some() || self.told != picks {
             let mut settings = json!({ "threadId": params["threadId"] });
             let any = self.choose_for_turns(&mut settings);
             self.told = picks;
@@ -947,7 +1177,7 @@ impl Translator {
                 let then = Pending::Settings(Some(Box::new((then, method, params))));
                 let request = self.request(then, "thread/settings/update", settings);
                 self.sends_mode(&request);
-                return vec![Out::Send(request)];
+                return closes.into_iter().chain([Out::Send(request)]).collect();
             }
         }
         // Only now: until here the person could take it back.
@@ -980,6 +1210,7 @@ impl Translator {
             }
             return self.ask_defaults(None);
         }
+        let closes = self.close_first(&json!(thread));
         let mut settings = json!({ "threadId": thread });
         let any = self.choose_for_turns(&mut settings);
         self.told.clone_from(&picks);
@@ -989,7 +1220,7 @@ impl Translator {
         }
         let request = self.request(Pending::Settings(None), "thread/settings/update", settings);
         self.sends_mode(&request);
-        vec![Out::Send(request)]
+        closes.into_iter().chain([Out::Send(request)]).collect()
     }
 
     /// What Codex is told before it opens the conversation: one request, and
@@ -1002,11 +1233,9 @@ impl Translator {
             let params = json!({ "extraRoots": [skills.folder] });
             return Some(self.request(Pending::GiveSkills, "skills/extraRoots/set", params));
         }
-        if self.own_words.is_none()
-            && (self.standing_note.is_some() || self.given.instructions.is_some())
-        {
+        if self.own.is_none() {
             let params = json!({ "cwd": self.cwd });
-            return Some(self.request(Pending::OwnWords, "config/read", params));
+            return Some(self.request(Pending::OwnConfig, "config/read", params));
         }
         None
     }
@@ -1015,11 +1244,12 @@ impl Translator {
     /// conversation that goes on has the ones it began with in its history,
     /// and gets these once Codex shortens that (0.180.0).
     fn instructions(&self) -> Option<String> {
-        let Some(OwnWords::Read(own)) = &self.own_words else {
-            return None;
-        };
+        let own = self.own.as_ref().filter(|own| own.is_read)?;
         let project = self.given.instructions.as_ref().map(|i| &i.text);
-        let all = [self.standing_note.as_ref(), project, own.as_ref()];
+        if self.standing_note.is_none() && project.is_none() {
+            return None;
+        }
+        let all = [self.standing_note.as_ref(), project, own.words.as_ref()];
         let all: Vec<&str> = all.into_iter().flatten().map(String::as_str).collect();
         Some(all.join("\n\n"))
     }
@@ -1079,6 +1309,10 @@ impl Translator {
             }
         };
         self.sends_mode(&request);
+        let said = &request["params"];
+        let is_new = request["method"] == "thread/start";
+        // Unless the answer says otherwise.
+        self.is_closed = is_new && said.get("sandbox").is_none();
         vec![Out::Send(request)]
     }
 
@@ -1312,7 +1546,10 @@ impl Translator {
     fn drop_held(&mut self) -> Vec<Held> {
         let mut held: Vec<(u64, Held)> = Vec::new();
         for (id, waits) in &mut self.pending {
-            if let Pending::Settings(then) | Pending::Defaults(then) = waits {
+            if let Pending::Settings(then)
+            | Pending::Defaults(then)
+            | Pending::OwnAgain(_, _, then) = waits
+            {
                 held.extend(then.take().map(|then| (*id, then)));
             }
         }
@@ -1547,6 +1784,7 @@ impl Translator {
 
     /// A request that puts Codex into the picked mode goes out.
     fn sends_mode(&mut self, request: &Value) {
+        self.is_closed &= self.mode != Some(PermissionMode::FullAccess);
         let id = self.mode_id.clone().filter(|_| !self.without_profile);
         let sent = request["id"].as_u64().unwrap_or_default();
         self.codex_modes.push((sent, (self.mode, id)));
@@ -1739,35 +1977,37 @@ impl Translator {
             return vec![];
         };
         let mode = self.mode_answered(id, v.get("error").is_none());
+        let kind = match (kind, v.get("error")) {
+            // Nor in what is only near to their own, with that left open.
+            (Pending::Defaults(then @ Some(_)), Some(_)) if self.own_profile().is_some() => {
+                Pending::Settings(then)
+            }
+            (kind, _) => kind,
+        };
         match kind {
             Pending::Settings(then) if v.get("error").is_some() => {
                 self.told = None;
                 let why = v.pointer("/error/message").and_then(Value::as_str);
                 let why = why.unwrap_or("it didn't say why");
-                if let Some(then) = then {
-                    let why = format!(
-                        "Codex didn't take this thread's model and mode, so nothing was started: {why}"
-                    );
-                    if self.own_turn_pending {
-                        return self.not_begun(TurnStatus::Failed, Some(why));
-                    }
-                    // A turn of Codex's own runs meanwhile.
-                    let mut out = vec![Out::Event(HarnessEvent::Notice {
-                        level: NoticeLevel::Warning,
-                        text: why,
-                    })];
-                    out.extend(Self::held_back(&then));
-                    return out;
+                if self.goes_with_less(why) {
+                    return match then {
+                        Some(then) => self.begin(then.0, then.1, then.2),
+                        None => {
+                            self.told_goal = None;
+                            self.tell_goal()
+                        }
+                    };
                 }
-                return vec![Out::Event(HarnessEvent::Notice {
-                    level: NoticeLevel::Warning,
-                    text: format!(
+                return match then {
+                    Some(then) => self.not_started(&then, "this thread's model and mode", why),
+                    None => vec![warns(format!(
                         "Codex didn't take the new model or mode for what it is doing: {why}"
-                    ),
-                })];
+                    ))],
+                };
             }
             // What was picked meanwhile goes first, too.
             Pending::Settings(then) => {
+                self.refused = None;
                 return match then {
                     Some(then) => self.begin(then.0, then.1, then.2),
                     None => self.tell_goal(),
@@ -1782,10 +2022,17 @@ impl Translator {
                     let (approval, sandbox) = turn_policy(PermissionMode::AskAll);
                     self.defaults = Some(json!({"approvalPolicy": approval,
                         "approvalsReviewer": "user", "sandbox": sandbox}));
-                    out.push(Out::Event(HarnessEvent::Notice {
-                        level: NoticeLevel::Warning,
-                        text: "Codex didn't say which mode it has by itself, so it asks before each step.".into(),
-                    }));
+                    let mut text = "Codex didn't say which mode it has by itself, so it asks before each step.".to_owned();
+                    if let Some(own) = self.own_profile().filter(|_| !self.is_closed) {
+                        text += &format!(" What your profile “{own}” denies isn't blocked.");
+                    }
+                    out.push(warns(text));
+                }
+                if let Some(own) = v.get("result")
+                    && active_profile(own).is_none()
+                    && !self.is_closed
+                {
+                    out.extend(self.not_used("Codex doesn't use your profile"));
                 }
                 if let Some(aside) = v.pointer("/result/thread/id").and_then(Value::as_str) {
                     self.asides.insert(aside.to_owned());
@@ -1801,6 +2048,10 @@ impl Translator {
                     None if self.thread_id.is_none() => self.open_thread(),
                     None => self.tell_goal(),
                 });
+                if v.get("error").is_some() && self.own_profile().is_some() {
+                    // Asked again with the next message.
+                    (self.defaults, self.told) = (None, None);
+                }
                 return out;
             }
             Pending::LetGo => return vec![],
@@ -1812,21 +2063,29 @@ impl Translator {
                 out.extend(self.open_thread());
                 return out;
             }
-            Pending::OwnWords => {
+            Pending::Closes(profile) => return self.closed(id, profile, v.get("error")),
+            Pending::OwnAgain(profile, why, held) => {
+                return self.read_again(&profile, why, held, v);
+            }
+            // Codex by itself wouldn't open one with such settings; in a mode of
+            // ours it does, and leaves open what they close. An older one
+            // doesn't know the question, and profiles of which none is named
+            // as the usual one close nothing.
+            Pending::OwnConfig
+                if let Some(error) = v.get("error")
+                    && !matches!(error["code"].as_i64(), Some(-32600 | -32601))
+                    && let why = str_at(error, "/message")
+                    && !why.contains(NO_USUAL_PROFILE) =>
+            {
+                return self.cannot_open(&format!("can't use your settings: {why}"));
+            }
+            Pending::OwnConfig => {
                 let mut out = Vec::new();
-                self.own_words = Some(match v.pointer("/result/config") {
-                    Some(config) => {
-                        let own = config["developer_instructions"].as_str();
-                        let own = own.filter(|own| !own.trim().is_empty());
-                        OwnWords::Read(own.map(str::to_owned))
-                    }
-                    None => {
-                        if self.given.instructions.is_some() {
-                            out.extend(self.goes_without("instructions"));
-                        }
-                        OwnWords::Unread
-                    }
-                });
+                let own = v.pointer("/result/config").map(OwnConfig::of);
+                if own.is_none() && self.given.instructions.is_some() {
+                    out.extend(self.goes_without("instructions"));
+                }
+                self.own = Some(own.unwrap_or_default());
                 out.extend(self.open_thread());
                 return out;
             }
@@ -1916,10 +2175,33 @@ impl Translator {
                 // Perhaps only for the profile: without it first, and the
                 // turn, which has it, says what is wrong with that.
                 Pending::ThreadResume | Pending::ThreadFork
-                    if let Some((_, profile @ Some(_))) = &mode =>
+                    if let Some((_, profile @ Some(id))) = &mode
+                        && !is_codexs(id) =>
                 {
                     self.without_profile = self.mode_id == *profile;
                     self.open_thread()
+                }
+                // The profile it was in is gone from the person's settings:
+                // it goes on in what Codex has by itself.
+                Pending::ThreadResume | Pending::ThreadFork
+                    if self.mode.is_none()
+                        && !self.left_mode
+                        && msg.contains("default_permissions") =>
+                {
+                    self.left_mode = true;
+                    let mut out = vec![warns(
+                        "The Codex profile this chat was in is no longer in your settings. It goes on in Codex's default, which may allow more."
+                            .into(),
+                    )];
+                    out.extend(self.open_thread());
+                    out
+                }
+                // Not the conversation, but the person's settings: it goes on
+                // once they are put right.
+                Pending::ThreadResume | Pending::ThreadFork
+                    if msg.starts_with("failed to load configuration") =>
+                {
+                    self.cannot_open(&msg)
                 }
                 // A lost/unknown thread: start fresh rather than failing forever.
                 Pending::ThreadResume => {
@@ -1977,13 +2259,20 @@ impl Translator {
                         self.not_begun(TurnStatus::Failed, Some(format!("Codex: {msg}")))
                     }
                 }
-                Pending::Initialize | Pending::ThreadStart | Pending::TurnStart => {
+                Pending::TurnStart
+                    if !self.stop_asked
+                        && self.on_its_way.is_some()
+                        && self.goes_with_less(&msg) =>
+                {
+                    let params = self.on_its_way.take().unwrap_or_default();
+                    self.begin(Pending::TurnStart, "turn/start", params)
+                }
+                Pending::Initialize | Pending::ThreadStart => self.cannot_open(&msg),
+                Pending::TurnStart => {
                     self.told = None;
-                    self.not_opened = kind != Pending::TurnStart;
                     // Codex says so of a profile it has no longer, one the
                     // turn was to have: "default_permissions refers to …".
-                    let for_mode = kind == Pending::TurnStart
-                        && mode.is_some_and(|(_, profile)| profile.is_some())
+                    let for_mode = mode.is_some_and(|(_, profile)| profile.is_some())
                         && msg.contains("default_permissions");
                     let mut out = Vec::new();
                     if for_mode {
@@ -2003,7 +2292,9 @@ impl Translator {
                 | Pending::Defaults(_)
                 | Pending::LetGo
                 | Pending::GiveSkills
-                | Pending::OwnWords
+                | Pending::OwnConfig
+                | Pending::OwnAgain(..)
+                | Pending::Closes(_)
                 | Pending::AllowHeld
                 | Pending::Terminals
                 | Pending::GoalShow
@@ -2035,6 +2326,10 @@ impl Translator {
                     .to_owned();
                 self.thread_id = Some(thread.clone());
                 self.is_new = kind == Pending::ThreadStart;
+                // Where their organization doesn't allow it, Codex takes
+                // something else in its place.
+                let is = result.pointer("/activePermissionProfile/id");
+                self.is_closed &= is.and_then(Value::as_str) == self.own_profile();
                 self.without_profile = false;
                 if std::mem::take(&mut self.plain_start) {
                     self.defaults = Some(result.clone());
@@ -2088,6 +2383,7 @@ impl Translator {
                 vec![Out::Event(HarnessEvent::Pays(pay))]
             }
             Pending::TurnStart => {
+                (self.refused, self.on_its_way) = (None, None);
                 if let Some(mode) = mode {
                     self.turn_modes = vec![mode];
                 }
@@ -2104,7 +2400,9 @@ impl Translator {
             | Pending::Defaults(_)
             | Pending::LetGo
             | Pending::GiveSkills
-            | Pending::OwnWords
+            | Pending::OwnConfig
+            | Pending::OwnAgain(..)
+            | Pending::Closes(_)
             | Pending::AllowHeld
             | Pending::Terminals
             | Pending::GoalShow
@@ -3302,13 +3600,26 @@ pub fn modes(result: &Value) -> Vec<loft_protocol::ModeInfo> {
 const WORKSPACE: &str = ":workspace";
 const ASK_FOR_APPROVAL: &str = ":workspace/ask";
 
-/// The profile of the mode `id`, as Codex knows it.
-fn profile(id: &str) -> &str {
-    if id == ASK_FOR_APPROVAL {
-        WORKSPACE
-    } else {
-        id
-    }
+/// Whether the mode `id` is one of Codex's own that a sandbox can say. One it
+/// brings along later goes by its id, as the person's do.
+fn is_codexs(id: &str) -> bool {
+    matches!(
+        id,
+        ":read-only" | WORKSPACE | ASK_FOR_APPROVAL | ":danger-full-access"
+    )
+}
+
+fn warns(text: String) -> Out {
+    Out::Event(HarnessEvent::Notice {
+        level: NoticeLevel::Warning,
+        text,
+    })
+}
+
+/// The profile Codex says it is in, unless a sandbox says as much.
+fn active_profile(answer: &Value) -> Option<&str> {
+    let id = answer.pointer("/activePermissionProfile/id")?.as_str()?;
+    Some(id).filter(|id| !is_codexs(id))
 }
 
 /// The modes of a Codex too old to list its profiles: what it is told with a
@@ -3626,6 +3937,7 @@ mod tests {
     #[test]
     fn fork_through_an_earlier_turn() {
         let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.fork_from = Some("parent-thread".into());
         t.fork_at = Some("turn-1".into());
         t.initialize();
@@ -3651,6 +3963,7 @@ mod tests {
     #[test]
     fn fork_opens_thread_fork_and_falls_back_on_error() {
         let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.fork_from = Some("parent-thread".into());
         t.initialize();
         let out = t.on_line(r#"{"id":1,"result":{}}"#);
@@ -3698,6 +4011,7 @@ mod tests {
             (Some("ollama"), &key, None),
         ] {
             let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+            t.own = Some(OwnConfig::default());
             t.initialize();
             // Before there is a session nothing is asked.
             let changed = r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#;
@@ -3758,12 +4072,10 @@ mod tests {
             t.fork_from = fork.map(str::to_owned);
             t.standing_note = note.map(str::to_owned);
             t.initialize();
-            let mut out = t.on_line(r#"{"id":1,"result":{}}"#);
-            if note.is_some() {
-                let Out::Send(asks) = &out[1] else { panic!() };
-                assert_eq!(asks["method"], "config/read");
-                out = t.on_line(r#"{"id":2,"result":{"config":{}}}"#);
-            }
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let Out::Send(asks) = &out[1] else { panic!() };
+            assert_eq!(asks["method"], "config/read");
+            let out = t.on_line(r#"{"id":2,"result":{"config":{}}}"#);
             let Some(Out::Send(start)) = out.last() else {
                 panic!()
             };
@@ -3882,15 +4194,18 @@ mod tests {
         // One that goes on keeps no folder that was taken away.
         let mut t = Translator::new("/w".into(), None, None, Some("T".into()));
         let (asked, _) = opens(&mut t, fine);
-        assert_eq!(asked[1]["params"]["runtimeWorkspaceRoots"], json!(["/w"]));
+        assert_eq!(asked[2]["params"]["runtimeWorkspaceRoots"], json!(["/w"]));
         let mut t = Translator::new("/w".into(), None, None, None);
         let (asked, _) = opens(&mut t, fine);
-        assert!(asked[1]["params"].get("runtimeWorkspaceRoots").is_none());
+        assert!(asked[2]["params"].get("runtimeWorkspaceRoots").is_none());
+        // Their own words stay Codex's to say.
+        assert!(asked[2]["params"].get("developerInstructions").is_none());
     }
 
     #[test]
     fn handshake_then_thread_then_queued_turn() {
         let mut t = Translator::new("/tmp/probe".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         let init = t.initialize();
         assert_eq!(init["method"], "initialize");
         // The prompt arrives before the thread exists → queued.
@@ -4026,6 +4341,7 @@ mod tests {
         };
         let open = |resume: Option<&str>| {
             let mut t = Translator::new("/tmp".into(), None, None, resume.map(str::to_owned));
+            t.own = Some(OwnConfig::default());
             t.initialize();
             t.on_line(r#"{"id":1,"result":{}}"#);
             t.on_line(r#"{"id":2,"result":{"thread":{"id":"T"}}}"#);
@@ -4925,6 +5241,7 @@ echo two"###,
                 mode,
                 resume.map(str::to_owned),
             );
+            t.own = Some(OwnConfig::default());
             t.fork_from = fork.map(str::to_owned);
             t.initialize();
             let out = t.on_line(r#"{"id":1,"result":{}}"#);
@@ -5022,6 +5339,7 @@ echo two"###,
     #[test]
     fn a_conversation_opened_again_hears_what_was_allowed_first() {
         let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
         let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
         let out = opened(&mut t);
         let asked = ["skills/list", "account/read", ALLOW, "turn/start"];
@@ -5045,6 +5363,7 @@ echo two"###,
     fn it_is_said_whether_codex_was_told_what_is_allowed() {
         let yes = || vec![yes_in("T1")];
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         let out = t.start_turn_with_handoff(go_ahead(yes()), None);
         assert!(allowed_events(&out).is_empty());
         // Another one, written into the turn that hasn't begun.
@@ -5060,6 +5379,7 @@ echo two"###,
 
         // Codex has it, and refuses the turn itself.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.thread_id = Some("T1".into());
         let out = t.start_turn_with_handoff(go_ahead(yes()), None);
         assert!(
@@ -5071,6 +5391,7 @@ echo two"###,
 
         // After a stop there is nothing to say.
         let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
         let _ = t.start_turn_with_handoff(go_ahead(yes()), None);
         assert!(allowed_events(&t.interrupt()).is_empty());
     }
@@ -5213,68 +5534,660 @@ echo two"###,
     }
 
     #[test]
-    fn a_profile_goes_by_its_id_and_never_with_a_sandbox() {
-        let sent = |out: Vec<Out>| -> Value {
-            let Some(Out::Send(v)) = out.last() else {
-                panic!("{out:?}")
-            };
-            v.clone()
-        };
-        for (level, id, profile, approval, who) in [
+    fn codexs_modes_go_as_a_sandbox_and_the_persons_own_by_id() {
+        use PermissionMode::*;
+        let ask = json!("on-request");
+        for (level, id, sandbox, policy, approval, who) in [
             (
-                PermissionMode::ReadOnly,
+                ReadOnly,
                 ":read-only",
-                ":read-only",
-                "on-request",
+                "read-only",
+                "readOnly",
+                &ask,
                 "user",
             ),
             (
-                PermissionMode::Auto,
+                Auto,
                 ":workspace",
-                ":workspace",
-                "on-request",
+                "workspace-write",
+                "workspaceWrite",
+                &ask,
                 "auto_review",
             ),
+            // The same, with the person in the reviewer's place.
             (
-                PermissionMode::FullAccess,
-                ":danger-full-access",
-                ":danger-full-access",
-                "never",
-                "user",
-            ),
-            // The same profile, with the person in the reviewer's place.
-            (
-                PermissionMode::AcceptEdits,
+                AcceptEdits,
                 ASK_FOR_APPROVAL,
-                ":workspace",
-                "on-request",
+                "workspace-write",
+                "workspaceWrite",
+                &ask,
                 "user",
             ),
-            // One nobody knows: the person is asked.
             (
-                PermissionMode::ReadOnly,
-                "mine",
-                "mine",
-                "on-request",
+                FullAccess,
+                ":danger-full-access",
+                "danger-full-access",
+                "dangerFullAccess",
+                &json!("never"),
                 "user",
             ),
+            // Those nobody knows: the person is asked.
+            (ReadOnly, "mine", "", "", &ask, "user"),
+            (ReadOnly, ":new-with-the-next-codex", "", "", &ask, "user"),
         ] {
             let mut t = Translator::new("/w".into(), None, None, None);
+            t.own = Some(OwnConfig::default());
             t.set_mode(Some(level), Some(id.into()));
-            let open = sent(t.open_thread());
-            assert_eq!(open["method"], "thread/start");
+            let open = sent_to(&t.open_thread(), "thread/start")[0]["params"].clone();
             t.thread_id = Some("T1".into());
-            let turn = sent(t.start_turn("go"));
-            assert_eq!(turn["method"], "turn/start");
-            for (params, sandbox) in [
-                (&open["params"], "sandbox"),
-                (&turn["params"], "sandboxPolicy"),
-            ] {
-                assert_eq!(params["permissions"], profile);
-                assert_eq!(params["approvalPolicy"], approval);
+            let turn = sent_to(&t.start_turn("go"), "turn/start")[0]["params"].clone();
+            for params in [&open, &turn] {
+                assert_eq!(&params["approvalPolicy"], approval);
                 assert_eq!(params["approvalsReviewer"], who);
-                assert!(params.get(sandbox).is_none(), "{params}");
+                // Never both.
+                let by_id = params.get("permissions").and_then(Value::as_str);
+                assert_eq!(by_id, sandbox.is_empty().then_some(id));
             }
+            if sandbox.is_empty() {
+                assert!(open.get("sandbox").is_none() && turn.get("sandboxPolicy").is_none());
+            } else {
+                assert_eq!(open["sandbox"], sandbox);
+                assert_eq!(turn["sandboxPolicy"], json!({ "type": policy }));
+            }
+        }
+    }
+
+    /// `turn` with what is sent ahead of it, each taken by Codex.
+    fn runs(t: &mut Translator, text: &str) -> Vec<Value> {
+        let mut asked = Vec::new();
+        let mut out = VecDeque::from(t.start_turn(text));
+        while let Some(next) = out.pop_front() {
+            let request = match next {
+                Out::Send(request) => request,
+                Out::Event(HarnessEvent::Notice { text, .. }) => panic!("{text}"),
+                _ => continue,
+            };
+            asked.push(request.clone());
+            if request["method"] == "turn/start" {
+                break;
+            }
+            out.extend(t.on_value(&json!({ "id": request["id"], "result": {} })));
+        }
+        let ended =
+            json!({ "method": "turn/completed", "params": { "turn": { "status": "completed" } } });
+        t.on_value(&ended);
+        asked
+    }
+
+    /// The network, the folders and all else the person's settings add to work
+    /// in a folder.
+    #[test]
+    fn work_in_the_folder_has_what_the_persons_settings_add() {
+        let table = json!({ "writable_roots": ["/more"], "network_access": true,
+            "exclude_slash_tmp": false, "new_with_the_next_codex": 1, "unset": null });
+        let full = json!({ "type": "workspaceWrite", "writableRoots": ["/more"],
+            "networkAccess": true, "excludeSlashTmp": false, "newWithTheNextCodex": 1 });
+        for (names, policy) in [
+            (Value::Null, &full),
+            // Then Codex itself leaves the table out.
+            (json!(":workspace"), &json!({ "type": "workspaceWrite" })),
+        ] {
+            let mut t = Translator::new("/w".into(), None, Some(PermissionMode::Auto), None);
+            t.mode_id = Some(WORKSPACE.into());
+            let config = json!({ "sandbox_workspace_write": table, "default_permissions": names });
+            let answer = json!({ "result": { "config": config } });
+            let (asked, _) = opens(&mut t, |_| answer.clone());
+            assert_eq!(asked[2]["params"]["sandbox"], "workspace-write");
+            t.thread_id = Some("T1".into());
+            assert_eq!(&runs(&mut t, "go")[0]["params"]["sandboxPolicy"], policy);
+            t.set_mode(Some(PermissionMode::ReadOnly), Some(":read-only".into()));
+            let read_only = json!({ "type": "readOnly" });
+            assert_eq!(runs(&mut t, "go")[0]["params"]["sandboxPolicy"], read_only);
+        }
+    }
+
+    /// What a profile of the person's own keeps closed stays closed in Codex's
+    /// modes, and is closed again after full access.
+    #[test]
+    fn what_the_persons_profile_closes_stays_closed() {
+        use PermissionMode::*;
+        const TELL: &str = "thread/settings/update";
+        let config = json!({ "result": { "config": { "default_permissions": "mine" } } });
+        let open = |mode: Option<(PermissionMode, &str)>, goes_on: bool| {
+            let resume = goes_on.then(|| "T1".to_owned());
+            let mut t = Translator::new("/w".into(), None, mode.map(|m| m.0), resume);
+            t.mode_id = mode.map(|m| m.1.to_owned());
+            let (asked, _) = opens(&mut t, |_| config.clone());
+            t.thread_id = Some("T1".into());
+            (t, asked[2]["params"].clone())
+        };
+        let methods = |asked: &[Value]| -> Vec<String> {
+            let all = asked
+                .iter()
+                .map(|a| a["method"].as_str().unwrap().to_owned());
+            all.collect()
+        };
+        let (auto, read_only) = ((Auto, WORKSPACE), (ReadOnly, ":read-only"));
+        for (mode, sandbox) in [(auto, "workspace-write"), (read_only, "read-only")] {
+            let (mut t, opened) = open(Some(mode), false);
+            assert_eq!(opened["permissions"], "mine");
+            assert!(opened.get("sandbox").is_none());
+            assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+            // A goal may go on before it is told more: not in the person's
+            // profile, which may allow more than was picked.
+            let (mut t, opened) = open(Some(mode), true);
+            assert_eq!(opened["sandbox"], sandbox);
+            assert!(opened.get("permissions").is_none());
+            let asked = runs(&mut t, "go");
+            assert_eq!(methods(&asked), [TELL, TELL, "turn/start"]);
+        }
+
+        let (mut t, opened) = open(None, false);
+        assert!(opened.get("permissions").is_none() && opened.get("sandbox").is_none());
+        t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+        assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        // Codex keeps it closed in another profile, and after it.
+        t.set_mode(Some(ReadOnly), Some("other".into()));
+        assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        t.set_mode(Some(AcceptEdits), Some(ASK_FOR_APPROVAL.into()));
+        assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        t.set_mode(Some(FullAccess), Some(":danger-full-access".into()));
+        assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        t.set_mode(Some(AcceptEdits), Some(ASK_FOR_APPROVAL.into()));
+        let asked = runs(&mut t, "go");
+        assert_eq!(methods(&asked), [TELL, TELL, "turn/start"]);
+        let closes = json!({ "threadId": "T1", "permissions": "mine",
+            "approvalPolicy": "on-request", "approvalsReviewer": "user" });
+        assert_eq!(asked[0]["params"], closes);
+        for told in &asked[1..] {
+            assert_eq!(told["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+        }
+        assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+
+        // Begun in a profile that doesn't close it, or in the one that does.
+        for (id, sent) in [("other", 3), ("mine", 1)] {
+            let (mut t, opened) = open(Some((ReadOnly, id)), false);
+            assert_eq!(opened["permissions"], id);
+            t.on_value(&json!({ "id": 3, "result": { "thread": { "id": "T1" },
+                "activePermissionProfile": { "id": id } } }));
+            t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+            assert_eq!(runs(&mut t, "go").len(), sent, "{id}");
+        }
+
+        // A goal under way, too.
+        t.on_value(&json!({ "method": "thread/goal/updated",
+            "params": { "threadId": "T1", "goal": { "status": "active" } } }));
+        t.set_mode(Some(FullAccess), Some(":danger-full-access".into()));
+        let out = t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+        let told: Vec<Value> = sent_to(&out, TELL).into_iter().cloned().collect();
+        // At once: a turn of the goal's could start in between.
+        assert_eq!(told[0]["params"]["permissions"], "mine");
+        assert_eq!(told[1]["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+        for told in told {
+            let out = t.on_value(&json!({ "id": told["id"], "result": {} }));
+            assert!(out.is_empty());
+        }
+        // The picked mode taken back: the profile itself, not a sandbox like it.
+        let ask = sent_to(&t.set_mode(None, None), "thread/start")[0]["id"].clone();
+        let own = json!({ "thread": { "id": "A" }, "approvalPolicy": "on-request",
+            "sandbox": { "type": "workspaceWrite" }, "activePermissionProfile": { "id": "mine" } });
+        let out = t.on_value(&json!({ "id": ask, "result": own }));
+        let told = &sent_to(&out, "thread/settings/update")[0]["params"];
+        assert_eq!(told["permissions"], "mine");
+        assert!(told.get("sandboxPolicy").is_none());
+    }
+
+    /// The person gave their profile another name while Codex runs, or it is
+    /// gone. A message waits for it to be closed again; a goal under way is out
+    /// of full access whatever Codex says to that.
+    #[test]
+    fn a_profile_renamed_meanwhile_is_read_again() {
+        use PermissionMode::*;
+        let config = |name: &str| json!({ "config": { "default_permissions": name } });
+        let ready = || {
+            let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
+            t.own = Some(OwnConfig::of(&config("mine")["config"]));
+            t.thread_id = Some("T1".into());
+            runs(&mut t, "go");
+            t
+        };
+        let no = |to: &Value| {
+            json!({ "id": to["id"], "error": { "message":
+            "default_permissions refers to undefined profile" } })
+        };
+        let yes = |to: &Value, result: Value| json!({ "id": to["id"], "result": result });
+        let one = |out: &[Out], method: &str| sent_to(out, method)[0].clone();
+        const TELL: &str = "thread/settings/update";
+        // `closes` refused; the mode that went with it is taken.
+        let refuse = |t: &mut Translator, both: &[Out]| {
+            let sent = sent_to(both, TELL);
+            let out = t.on_value(&no(sent[0]));
+            assert!(t.on_value(&yes(sent[1], json!({}))).is_empty());
+            out
+        };
+        for now in ["renamed", "mine"] {
+            let mut t = ready();
+            t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+            // Each time anew: it may be put right meanwhile.
+            for _ in 0..2 {
+                let both = t.start_turn("go");
+                let read = one(&refuse(&mut t, &both), "config/read");
+                let out = t.on_value(&yes(&read, config(now)));
+                if now == "mine" {
+                    assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed, error: Some(e), .. }]
+                        if e.contains("nothing was started")));
+                    assert!(!out.iter().any(|out| matches!(out, Out::Send(_))));
+                    continue;
+                }
+                assert_eq!(one(&out, TELL)["params"]["permissions"], now);
+                let read = one(&refuse(&mut t, &out), "config/read");
+                let out = t.on_value(&yes(&read, config("again")));
+                let both = sent_to(&out, TELL);
+                assert_eq!(both[0]["params"]["permissions"], "again");
+                assert!(t.on_value(&yes(both[0], json!({}))).is_empty());
+                let turn = one(&t.on_value(&yes(both[1], json!({}))), "turn/start");
+                assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+                break;
+            }
+
+            let mut t = ready();
+            let goal = json!({ "method": "thread/goal/updated",
+                "params": { "threadId": "T1", "goal": { "status": "active" } } });
+            t.on_value(&goal);
+            let both = t.set_mode(Some(ReadOnly), Some(":read-only".into()));
+            let mode = &sent_to(&both, TELL)[1]["params"]["sandboxPolicy"];
+            assert_eq!(mode["type"], "readOnly");
+            let read = one(&refuse(&mut t, &both), "config/read");
+            let out = t.on_value(&yes(&read, config(now)));
+            if now == "renamed" {
+                let both = sent_to(&out, TELL);
+                assert_eq!(both[0]["params"]["permissions"], now);
+                assert_eq!(both[1]["params"]["sandboxPolicy"]["type"], "readOnly");
+                t.on_value(&yes(both[0], json!({})));
+                t.on_value(&yes(both[1], json!({})));
+            } else {
+                // Not silently.
+                assert!(
+                    matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+                    if text.contains("“mine”") && text.contains("undefined profile"))
+                );
+                assert_eq!(out.len(), 1);
+            }
+            assert!(t.on_value(&goal).is_empty());
+        }
+        // The same with a pick that is taken back.
+        let own = |id: &str| {
+            json!({ "thread": { "id": "A" }, "approvalPolicy": "on-request",
+            "sandbox": { "type": "workspaceWrite" }, "activePermissionProfile": { "id": id } })
+        };
+        for (now, starts) in [("renamed", true), ("mine", false)] {
+            let mut t = ready();
+            t.set_mode(None, None);
+            let ask = one(&t.start_turn("go"), "thread/start");
+            let turn = one(&t.on_value(&yes(&ask, own("mine"))), "turn/start");
+            let ask = one(&t.on_value(&no(&turn)), "thread/start");
+            let turn = one(&t.on_value(&yes(&ask, own(now))), "turn/start");
+            assert_eq!(turn["params"]["permissions"], now);
+            assert_eq!(turn["params"]["input"][0]["text"], "go");
+            let answer = if starts {
+                yes(&turn, json!({}))
+            } else {
+                no(&turn)
+            };
+            assert!(sent_to(&t.on_value(&answer), "thread/start").is_empty());
+        }
+    }
+
+    /// What else comes while a goal is put into another mode.
+    #[test]
+    fn a_goal_s_new_mode_and_what_comes_meanwhile() {
+        use PermissionMode::*;
+        const TELL: &str = "thread/settings/update";
+        let goal = json!({ "method": "thread/goal/updated",
+            "params": { "threadId": "T1", "goal": { "status": "active" } } });
+        let ready = || {
+            let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
+            t.own = Some(OwnConfig::of(&json!({ "default_permissions": "mine" })));
+            t.thread_id = Some("T1".into());
+            runs(&mut t, "go");
+            t.on_value(&goal);
+            t
+        };
+        let yes = |to: &Value, result: Value| json!({ "id": to["id"], "result": result });
+        let no = |to: &Value, why: &str| json!({ "id": to["id"], "error": { "message": why } });
+        let renamed = json!({ "config": { "default_permissions": "renamed" } });
+        let reads = |t: &mut Translator| t.set_mode(Some(ReadOnly), Some(":read-only".into()));
+        let one = |out: &[Out], method: &str| sent_to(out, method)[0].clone();
+
+        // A turn it starts in between may run in the person's profile, so
+        // nothing is written into it.
+        let mut t = ready();
+        let both = reads(&mut t);
+        let both = sent_to(&both, TELL);
+        t.on_value(&yes(both[0], json!({})));
+        t.turn_runs("U1");
+        assert!(t.turn_allows_more());
+        // The mode refused: said once, and not tried for ever.
+        let out = t.on_value(&no(both[1], "not that"));
+        assert!(
+            matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+            if text.contains("not that"))
+        );
+        assert!(t.on_value(&goal).is_empty());
+        assert_eq!(t.codex_modes[0].1.1.as_deref(), Some("mine"));
+
+        // The settings can't be read, either: that is the reason said.
+        let mut t = ready();
+        let both = reads(&mut t);
+        let read = t.on_value(&no(sent_to(&both, TELL)[0], "undefined profile"));
+        let out = t.on_value(&no(&one(&read, "config/read"), "a slip"));
+        assert!(
+            matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+            if text.contains("a slip"))
+        );
+
+        // A message sent before Codex refused the old name goes out with the
+        // new one.
+        let mut t = ready();
+        let first = reads(&mut t);
+        let second = t.start_turn("/review");
+        let read = t.on_value(&no(sent_to(&first, TELL)[0], "undefined profile"));
+        t.on_value(&yes(&one(&read, "config/read"), renamed.clone()));
+        let read = t.on_value(&no(sent_to(&second, TELL)[0], "undefined profile"));
+        let out = t.on_value(&yes(&one(&read, "config/read"), renamed.clone()));
+        let both = sent_to(&out, TELL);
+        assert_eq!(both[0]["params"]["permissions"], "renamed");
+        t.on_value(&yes(both[0], json!({})));
+        one(&t.on_value(&yes(both[1], json!({}))), "review/start");
+
+        // Not allowed by their organization: said once, not for each.
+        let mut t = ready();
+        let first = reads(&mut t);
+        let second = t.start_turn("/review");
+        for (both, notices) in [(&first, 1), (&second, 0)] {
+            let why = "`permission_profile` is disallowed by requirements";
+            let out = t.on_value(&no(sent_to(both, TELL)[0], why));
+            assert_eq!((events(&out).len(), out.len()), (notices, notices));
+        }
+        let told = sent_to(&second, TELL)[1];
+        one(&t.on_value(&yes(told, json!({}))), "review/start");
+
+        // Their profile is gone, and there are others: nothing is closed by
+        // them, and the message isn't held up.
+        let mut t = ready();
+        t.set_model(Some("m".into()));
+        let first = reads(&mut t);
+        assert_eq!(sent_to(&first, TELL)[0]["params"]["model"], "m");
+        let both = t.start_turn("/review");
+        let read = t.on_value(&no(sent_to(&both, TELL)[0], "undefined profile"));
+        let none = format!("config defines profiles but {NO_USUAL_PROFILE}");
+        let out = t.on_value(&no(&one(&read, "config/read"), &none));
+        let told = one(&out, TELL);
+        assert_eq!(told["params"]["sandboxPolicy"]["type"], "readOnly");
+        one(&t.on_value(&yes(&told, json!({}))), "review/start");
+
+        // Stopped while the settings are read again: it isn't sent.
+        for answer in [
+            renamed,
+            json!({ "config": { "default_permissions": "mine" } }),
+        ] {
+            let mut t = ready();
+            t.goal_active = false;
+            reads(&mut t);
+            let both = t.start_turn("go");
+            let read = t.on_value(&no(sent_to(&both, TELL)[0], "undefined profile"));
+            t.interrupt();
+            assert!(
+                t.on_value(&yes(&one(&read, "config/read"), answer))
+                    .is_empty()
+            );
+        }
+
+        // The pick taken back, and Codex can't say what it has by itself.
+        let mut t = ready();
+        let ask = one(&t.set_mode(None, None), "thread/start");
+        let out = t.on_value(&no(&ask, "no"));
+        assert!(
+            matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+            if text.contains("“mine”"))
+        );
+        // Or it says that it isn't in their profile.
+        let mut t = ready();
+        let ask = one(&t.set_mode(None, None), "thread/start");
+        let own = json!({ "thread": { "id": "A" }, "approvalPolicy": "on-request",
+            "sandbox": { "type": "readOnly" }, "activePermissionProfile": null });
+        let out = t.on_value(&yes(&ask, own));
+        assert!(
+            matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+            if text.contains("“mine”"))
+        );
+        assert_eq!(t.own_profile(), None);
+    }
+
+    /// Nothing runs on the strength of a profile Codex hasn't taken yet, nor
+    /// in it where less was picked.
+    #[test]
+    fn a_profile_counts_once_codex_took_it() {
+        use PermissionMode::*;
+        const TELL: &str = "thread/settings/update";
+        let ready = || {
+            let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
+            t.own = Some(OwnConfig::of(&json!({ "default_permissions": "mine" })));
+            t.thread_id = Some("T1".into());
+            runs(&mut t, "go");
+            t
+        };
+        let yes = |to: &Value| json!({ "id": to["id"], "result": {} });
+        let no = |to: &Value| json!({ "id": to["id"], "error": { "message": "no" } });
+        let one = |out: &[Out], method: &str| sent_to(out, method)[0].clone();
+        let goal = json!({ "method": "thread/goal/updated",
+            "params": { "threadId": "T1", "goal": { "status": "active" } } });
+        let (auto, reads) = (Some(WORKSPACE.into()), Some(":read-only".to_owned()));
+
+        // Stopped while it waits for that: the next message waits, too.
+        let mut t = ready();
+        t.set_mode(Some(Auto), auto.clone());
+        let first = t.start_turn("go");
+        t.interrupt();
+        let again = t.start_turn("another");
+        assert_eq!(one(&again, TELL)["params"]["permissions"], "mine");
+        for told in sent_to(&first, TELL) {
+            assert!(t.on_value(&yes(told)).is_empty());
+        }
+        assert!(t.on_value(&yes(sent_to(&again, TELL)[0])).is_empty());
+        let turn = one(&t.on_value(&yes(sent_to(&again, TELL)[1])), "turn/start");
+        assert_eq!(turn["params"]["input"][0]["text"], "another");
+
+        // Full access again meanwhile: it isn't closed by an answer from before.
+        let mut t = ready();
+        t.on_value(&goal);
+        let both = t.set_mode(Some(Auto), auto.clone());
+        let full = Some(":danger-full-access".into());
+        let told = one(&t.set_mode(Some(FullAccess), full), TELL);
+        for told in sent_to(&both, TELL).into_iter().chain([&told]) {
+            t.on_value(&yes(told));
+        }
+        let closes = one(&t.set_mode(Some(Auto), auto), TELL);
+        assert_eq!(closes["params"]["permissions"], "mine");
+
+        // Refused for a goal, it is asked for again before a message.
+        let mut t = ready();
+        t.on_value(&goal);
+        let both = t.set_mode(Some(ReadOnly), reads);
+        let read = one(&t.on_value(&no(sent_to(&both, TELL)[0])), "config/read");
+        t.on_value(&yes(sent_to(&both, TELL)[1]));
+        t.on_value(&no(&read));
+        let both = t.start_turn("/review");
+        let [closes, told] = sent_to(&both, TELL)[..] else {
+            panic!("{both:?}")
+        };
+        assert_eq!(closes["params"]["permissions"], "mine");
+        assert_eq!(told["params"]["sandboxPolicy"]["type"], "readOnly");
+        t.on_value(&yes(closes));
+        one(&t.on_value(&yes(told)), "review/start");
+
+        // The pick taken back, and Codex can't say what it has by itself: what
+        // the profile closes would stay open.
+        let mut t = ready();
+        t.set_mode(None, None);
+        for _ in 0..2 {
+            let ask = one(&t.start_turn("go"), "thread/start");
+            let out = t.on_value(&no(&ask));
+            assert!(matches!(
+                events(&out)[..],
+                [HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                }]
+            ));
+            assert!(!out.iter().any(|out| matches!(out, Out::Send(_))));
+        }
+    }
+
+    /// An organization may not allow what the person's settings add: then the
+    /// mode goes without.
+    #[test]
+    fn a_folder_s_settings_that_are_not_allowed_are_left_out() {
+        let no = |to: &Value| {
+            json!({ "id": to["id"], "error": { "message":
+            "sandboxPolicy exceeds the built-in permissions." } })
+        };
+        let table = json!({ "sandbox_workspace_write": { "network_access": true,
+            "writable_roots": ["/more"], "exclude_slash_tmp": true, "type": "dangerFullAccess" } });
+        for (says, method) in [("go", "turn/start"), ("/goal x", "thread/settings/update")] {
+            let mut t = Translator::new("/w".into(), None, Some(PermissionMode::Auto), None);
+            t.own = Some(OwnConfig::of(&table));
+            t.thread_id = Some("T1".into());
+            let first = sent_to(&t.start_turn(says), method)[0].clone();
+            assert_eq!(first["params"]["sandboxPolicy"]["networkAccess"], true);
+            let again = sent_to(&t.on_value(&no(&first)), method)[0].clone();
+            // What closes more is allowed, and stays.
+            let less = json!({ "type": "workspaceWrite", "excludeSlashTmp": true });
+            assert_eq!(again["params"]["sandboxPolicy"], less);
+            assert_eq!(again["params"]["input"], first["params"]["input"]);
+            // Not for ever.
+            let out = t.on_value(&no(&again));
+            assert!(!out.iter().any(|out| matches!(out, Out::Send(_))));
+        }
+    }
+
+    /// Nor may it allow the person's profile. Codex by itself then uses another,
+    /// so a message isn't held up for it, but that is said, once.
+    #[test]
+    fn a_profile_their_organization_does_not_allow_stops_nothing() {
+        const TELL: &str = "thread/settings/update";
+        let no = "invalid thread settings override: Configured value for `permission_profile` is \
+            disallowed by requirements; falling back from `mine` to required value `:workspace`.";
+        for (resume, instead) in [
+            (None, json!({ "id": ":workspace" })),
+            // So it says where the profile's sandbox isn't allowed.
+            (None, Value::Null),
+            (Some("T1".to_owned()), Value::Null),
+        ] {
+            let mut t = Translator::new("/w".into(), None, Some(PermissionMode::Auto), resume);
+            t.mode_id = Some(WORKSPACE.into());
+            let config = json!({ "config": { "default_permissions": "mine" } });
+            let (asked, _) = opens(&mut t, |_| json!({ "result": config }));
+            t.on_value(
+                &json!({ "id": asked[2]["id"], "result": { "thread": { "id": "T1" },
+                "activePermissionProfile": instead } }),
+            );
+            let both = t.start_turn("go");
+            let [closes, told] = sent_to(&both, TELL)[..] else {
+                panic!("{both:?}")
+            };
+            let out = t.on_value(&json!({ "id": closes["id"], "error": { "message": no } }));
+            assert!(
+                matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+                if text.contains("“mine”"))
+            );
+            assert_eq!(out.len(), 1);
+            let out = t.on_value(&json!({ "id": told["id"], "result": {} }));
+            assert_eq!(sent_to(&out, "turn/start").len(), 1);
+            let ended = json!({ "method": "turn/completed",
+                "params": { "turn": { "status": "completed" } } });
+            t.on_value(&ended);
+            assert_eq!(runs(&mut t, "go").len(), 1);
+        }
+    }
+
+    /// With settings Codex can't read it opens nothing by itself; in a mode of
+    /// ours it would, with all open that they close. An older Codex doesn't
+    /// know the question, and goes on.
+    #[test]
+    fn settings_that_can_not_be_read_open_nothing() {
+        let missing = json!({ "code": -32603, "message":
+            "failed to resolve feature override precedence: default_permissions requires a table" });
+        let wrong = json!({ "code": -32603, "message":
+            "invalid configuration: unknown variant `x`, expected one of `read-only`" });
+        let older = json!({ "code": -32600, "message":
+            "Invalid request: unknown variant `config/read`, expected one of `initialize`" });
+        let oldest = json!({ "code": -32601, "message": "method not found" });
+        // Then nothing is closed that could be left open.
+        let none = json!({ "code": -32603, "message": "failed to resolve feature override \
+            precedence: config defines `[permissions]` profiles but does not set `default_permissions`" });
+        for (error, opens) in [
+            (missing, false),
+            (wrong, false),
+            (older, true),
+            (oldest, true),
+            (none, true),
+        ] {
+            for method in ["thread/start", "thread/resume"] {
+                let resume = (method == "thread/resume").then(|| "T1".to_owned());
+                let mut t = Translator::new("/w".into(), None, Some(PermissionMode::Auto), resume);
+                t.initialize();
+                t.start_turn_with("go", &[]);
+                let out = t.on_value(&json!({ "id": 1, "result": {} }));
+                let read = sent_to(&out, "config/read")[0]["id"].clone();
+                let out = t.on_value(&json!({ "id": read, "error": error }));
+                assert_eq!(sent_to(&out, method).len(), usize::from(opens), "{error}");
+                if opens {
+                    continue;
+                }
+                let why = error["message"].as_str().unwrap();
+                assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(why)));
+                // Put right since.
+                let read = sent_to(&t.start_turn_with("go", &[]), "config/read")[0]["id"].clone();
+                let out = t.on_value(&json!({ "id": read, "result": { "config": {} } }));
+                assert_eq!(sent_to(&out, method).len(), 1);
+            }
+        }
+    }
+
+    /// A conversation nobody picked a mode for isn't given up because the
+    /// profile it was in is gone from the person's settings.
+    #[test]
+    fn a_conversation_goes_on_without_the_profile_it_was_in() {
+        for method in ["thread/resume", "thread/fork"] {
+            let resume = (method == "thread/resume").then(|| "T1".to_owned());
+            let mut t = Translator::new("/w".into(), None, None, resume.clone());
+            t.fork_from = resume.is_none().then(|| "T1".to_owned());
+            t.own = Some(OwnConfig::default());
+            t.initialize();
+            let out = t.on_value(&json!({ "id": 1, "result": {} }));
+            let first = sent_to(&out, method)[0]["id"].clone();
+            let gone = "Could not load saved permission profile `mine`: \
+                default_permissions refers to undefined profile `mine`.";
+            let out = t.on_value(&json!({ "id": first, "error": { "message": gone } }));
+            let ask = sent_to(&out, "thread/start")[0].clone();
+            assert!(
+                matches!(events(&out)[..], [HarnessEvent::Notice { text, .. }]
+                if text.contains("may allow more"))
+            );
+            assert_eq!(ask["params"]["ephemeral"], true);
+            let own = json!({ "thread": { "id": "A" }, "approvalPolicy": "on-request",
+                "sandbox": { "type": "workspaceWrite" }, "activePermissionProfile": { "id": "new" } });
+            let out = t.on_value(&json!({ "id": ask["id"], "result": own }));
+            let again = sent_to(&out, method)[0];
+            assert_eq!(again["params"]["threadId"], "T1");
+            assert_eq!(again["params"]["permissions"], "new");
+            // Refused again, it isn't tried for ever.
+            let id = again["id"].clone();
+            let out = t.on_value(&json!({ "id": id, "error": { "message": gone } }));
+            assert!(sent_to(&out, method).is_empty());
         }
     }
 
@@ -5290,6 +6203,7 @@ echo two"###,
         ] {
             for (resume, fork) in [(None, None), (Some("T1"), None), (None, Some("T1"))] {
                 let mut t = Translator::new("/w".into(), None, level, resume.map(str::to_owned));
+                t.own = Some(OwnConfig::default());
                 t.fork_from = fork.map(str::to_owned);
                 t.mode_id = id.map(str::to_owned);
                 let out = t.open_thread();
@@ -5297,10 +6211,11 @@ echo two"###,
                     panic!("{out:?}")
                 };
                 assert_eq!(open["params"]["approvalsReviewer"], who, "{open}");
-                assert_eq!(open["params"]["permissions"].as_str(), id, "{open}");
+                let by_id = id.filter(|id| !is_codexs(id));
+                assert_eq!(open["params"]["permissions"].as_str(), by_id, "{open}");
                 assert_eq!(
                     open["params"].get("sandbox").is_some(),
-                    id.is_none(),
+                    by_id.is_none(),
                     "{open}"
                 );
             }
@@ -5473,6 +6388,7 @@ echo two"###,
         for resumed in [false, true] {
             let mode = (!resumed).then_some(PermissionMode::FullAccess);
             let mut t = Translator::new("/w".into(), Some("m".into()), mode, None);
+            t.own = Some(OwnConfig::default());
             t.thread_id = Some("T1".into());
             t.left_mode = resumed;
             if !resumed {
@@ -5519,6 +6435,7 @@ echo two"###,
         }
         // A thread that began with nothing picked has said it already.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.initialize();
         let open = sends(t.on_line(r#"{"id":1,"result":{}}"#)).remove(1);
         let mut answer = own.clone();
@@ -5532,6 +6449,7 @@ echo two"###,
         assert!(out[0]["params"].get("model").is_none());
         // Codex can't say: it asks first, as such a thread is taken to.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.thread_id = Some("T1".into());
         t.left_mode = true;
         let ask = sends(t.start_turn("go")).remove(0);
@@ -5554,6 +6472,7 @@ echo two"###,
         ] {
             let resume = (!fork).then(|| "T1".to_owned());
             let mut t = Translator::new("/w".into(), None, None, resume);
+            t.own = Some(OwnConfig::default());
             t.fork_from = fork.then(|| "T1".to_owned());
             t.left_mode = true;
             t.start_turn("go");
@@ -5795,6 +6714,7 @@ echo two"###,
         use PermissionMode::*;
         let ready = |mode| {
             let mut t = Translator::new("/w".into(), None, Some(mode), None);
+            t.own = Some(OwnConfig::default());
             t.initialize();
             let out = t.on_value(&json!({"id": 1, "result": {}}));
             let id = sent_to(&out, "thread/start")[0]["id"].clone();
@@ -5891,6 +6811,7 @@ echo two"###,
             let resume = (!fork).then(|| "T1".to_owned());
             let mode = Some(PermissionMode::ReadOnly);
             let mut t = Translator::new("/w".into(), None, mode, resume);
+            t.own = Some(OwnConfig::default());
             t.fork_from = fork.then(|| "T1".to_owned());
             t.mode_id = Some("gone".into());
             t.initialize();
@@ -5931,6 +6852,7 @@ echo two"###,
         for (id, method) in [(None, "sandbox"), (Some("new"), "permissions")] {
             let mode = Some(PermissionMode::ReadOnly);
             let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+            t.own = Some(OwnConfig::default());
             t.mode_id = Some("gone".into());
             t.initialize();
             let out = t.on_value(&json!({"id": 1, "result": {}}));
@@ -5943,6 +6865,7 @@ echo two"###,
         // Gone itself: a new one, in the picked mode again.
         let mode = Some(PermissionMode::ReadOnly);
         let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
         t.mode_id = Some("mine".into());
         t.initialize();
         let mut out = t.on_value(&json!({"id": 1, "result": {}}));
@@ -5959,6 +6882,7 @@ echo two"###,
     #[test]
     fn a_message_after_a_failed_start_starts_it_again() {
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.initialize();
         let mut out = t.on_value(&json!({"id": 1, "result": {}}));
         for n in 0..3 {
@@ -5974,22 +6898,51 @@ echo two"###,
                     ..
                 }]
             ));
-            out = t.start_turn_with("go", &[]);
+            // They may have put their settings right since.
+            let read = sent_to(&t.start_turn_with("go", &[]), "config/read")[0]["id"].clone();
+            out = t.on_value(
+                &json!({"id": read, "result": {"config": {"default_permissions": "mine"}}}),
+            );
             assert_eq!(sent_to(&out, "thread/start").len(), 1, "{n}");
         }
+        assert_eq!(t.own_profile(), Some("mine"));
         let start = sent_to(&out, "thread/start")[0]["id"].clone();
         let out = t.on_value(&json!({"id": start, "result": {"thread": {"id": "T"}}}));
         assert_eq!(sent_to(&out, "turn/start").len(), 1);
 
         // The same if Codex said no to our first word.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.initialize();
         t.start_turn_with("go", &[]);
         t.on_value(&json!({"id": 1, "error": {"message": "not now"}}));
         let out = t.start_turn_with("go", &[]);
         let id = sent_to(&out, "initialize")[0]["id"].clone();
         let out = t.on_value(&json!({"id": id, "result": {}}));
+        let id = sent_to(&out, "config/read")[0]["id"].clone();
+        let out = t.on_value(&json!({"id": id, "result": {"config": {}}}));
         assert_eq!(sent_to(&out, "thread/start").len(), 1);
+
+        // Nor is a conversation given up for a slip in their settings.
+        let mode = Some(PermissionMode::Auto);
+        let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
+        t.initialize();
+        t.start_turn_with("go", &[]);
+        let resume = sent_to(
+            &t.on_value(&json!({"id": 1, "result": {}})),
+            "thread/resume",
+        )[0]["id"]
+            .clone();
+        let slip = "failed to load configuration: invalid type";
+        let out = t.on_value(&json!({"id": resume, "error": {"message": slip}}));
+        assert!(!out.iter().any(|out| matches!(out, Out::Send(_))));
+        let read = sent_to(&t.start_turn_with("go", &[]), "config/read")[0]["id"].clone();
+        let out = t.on_value(&json!({"id": read, "result": {"config": {}}}));
+        assert_eq!(
+            sent_to(&out, "thread/resume")[0]["params"]["threadId"],
+            "T1"
+        );
     }
 
     #[test]
@@ -6039,6 +6992,7 @@ echo two"###,
     #[test]
     fn handoff_injects_items_before_turn_start_and_falls_back_on_method_not_found() {
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         let init = t.initialize();
         let init_id = init["id"].as_u64().unwrap();
         let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));
@@ -6169,6 +7123,7 @@ echo two"###,
     #[test]
     fn failed_thread_resume_upgrades_queued_delta_handoff_to_full() {
         let mut t = Translator::new("/w".into(), None, None, Some("old-thread".into()));
+        t.own = Some(OwnConfig::default());
         let init = t.initialize();
         let init_id = init["id"].as_u64().unwrap();
         let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));

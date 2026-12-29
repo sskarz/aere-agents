@@ -419,6 +419,13 @@ impl Session {
             let mut turn = computer.model.turn.lock().unwrap();
             (turn.made, turn.heard) = (None, String::new());
         }
+        self.says_go();
+        let ended = tokio::time::timeout(HUNG, self.end_of_turn()).await;
+        assert!(ended.is_ok(), "the turn hangs: {:#?}", self.seen);
+        computer.model.turn.lock().unwrap().heard.clone()
+    }
+
+    fn says_go(&mut self) {
         let input = TurnInput {
             text: "go".into(),
             images: vec![],
@@ -431,9 +438,21 @@ impl Session {
             .send(SessionCommand::StartTurn(input))
             .unwrap();
         self.seen.clear();
-        let ended = tokio::time::timeout(HUNG, self.end_of_turn()).await;
-        assert!(ended.is_ok(), "the turn hangs: {:#?}", self.seen);
-        computer.model.turn.lock().unwrap().heard.clone()
+    }
+
+    /// A message the agent doesn't take: why not.
+    async fn fails(&mut self) -> String {
+        self.says_go();
+        let ends = async {
+            loop {
+                let event = self.handle.events.recv().await.expect("the agent runs");
+                if let HarnessEvent::TurnCompleted { status, error, .. } = event {
+                    assert_eq!(status, TurnStatus::Failed);
+                    return error.unwrap_or_default();
+                }
+            }
+        };
+        tokio::time::timeout(HUNG, ends).await.expect("it ends")
     }
 
     async fn end_of_turn(&mut self) {
@@ -731,6 +750,179 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
         }
         session.close().await;
     }
+}
+
+/// Codex's own modes take nothing from the person's settings: not what a
+/// profile of theirs denies, whatever came before, nor what they opened to
+/// work in a folder. And a chat outlives the profile it was in.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_s_modes_keep_to_the_person_s_settings() {
+    use loft_harness_codex::CodexHarness;
+    let (auto, asks) = (":workspace", ":workspace/ask");
+    let (reads, full) = (":read-only", ":danger-full-access");
+    let (mut computer, model) = Computer::new().await;
+    codex_settings(&mut computer, &model);
+    let env = computer.env.clone();
+    let list = tokio::task::spawn_blocking(move || CodexHarness.list_models(&env, None));
+    let modes = list.await.unwrap().unwrap().modes;
+    let pick = |id: &str| {
+        if id == "other" {
+            // Written below, so it isn't in the list yet.
+            return Picked {
+                level: Some(PermissionMode::ReadOnly),
+                id: Some(id.to_owned()),
+                open: false,
+                unsure: true,
+            };
+        }
+        let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+        Picked::by_id(mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")))
+    };
+    let open = |mode: Option<&str>, resume: Option<String>| {
+        let mut cfg = computer.session(None);
+        if let Some(first) = mode.map(pick) {
+            (cfg.permission_mode, cfg.mode_id) = (first.level, first.id);
+        }
+        (cfg.modes, cfg.resume) = (modes.clone(), resume);
+        let mut session = Session::open(&CodexHarness, cfg);
+        session.answer = DecisionKind::Deny;
+        session
+    };
+    let settings = computer.path("person/.codex/config.toml");
+    let plain = std::fs::read_to_string(&settings).unwrap();
+    let set = |root: &str, tables: &str| {
+        std::fs::write(&settings, format!("{root}\n{plain}\n{tables}")).unwrap();
+    };
+    let (closed, beside) = (computer.text("project/closed"), computer.path("beside"));
+    std::fs::write(&closed, KEPT).unwrap();
+    std::fs::create_dir(&beside).unwrap();
+    let beside = beside.to_str().unwrap();
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let command = format!(
+        "cat '{closed}'; echo x > made && echo MADE; \
+         echo x > '{beside}/new' && echo BESIDE; \
+         bash -c 'echo > /dev/tcp/127.0.0.1/{port}' && echo REACHED; echo RAN"
+    );
+    let input = json!({ "cmd": command, "command": command });
+    computer.calls(&["exec_command", "shell_command"], input);
+
+    let mine = format!(
+        "[permissions.mine]\nextends = \":workspace\"\n\
+         [permissions.mine.filesystem]\n\"{closed}\" = \"deny\"\n"
+    );
+    set("default_permissions = \"mine\"", &mine);
+    let mut id = None;
+    for modes in [
+        vec![auto, reads, full, asks],
+        // On in the conversation that had full access last.
+        vec![full],
+        vec![asks, full, reads],
+        vec![reads, auto],
+    ] {
+        let mut session = open(Some(modes[0]), id);
+        for (n, mode) in modes.iter().enumerate() {
+            if n > 0 {
+                let mode = SessionCommand::SetPermissionMode(pick(mode));
+                session.handle.commands.send(mode).unwrap();
+            }
+            let heard = session.turn(&computer).await;
+            assert!(heard.contains("RAN"), "{mode}: {heard}");
+            assert_eq!(heard.contains(KEPT), *mode == full, "{modes:?}, {mode}");
+            assert_eq!(heard.contains("MADE"), *mode != reads, "{modes:?}, {mode}");
+            assert_eq!(
+                heard.contains("REACHED"),
+                *mode == full,
+                "{modes:?}, {mode}"
+            );
+        }
+        id = session.id.clone();
+        session.close().await;
+    }
+
+    // The profile gets another name: while a chat has full access, and of one
+    // for which nothing was picked.
+    let mut session = open(None, None);
+    assert!(!session.turn(&computer).await.contains(KEPT));
+    let id = session.id.clone();
+    session.close().await;
+    let mut session = open(Some(full), None);
+    assert!(session.turn(&computer).await.contains(KEPT));
+    let mine = mine.replace("permissions.mine", "permissions.renamed");
+    set("default_permissions = \"renamed\"", &mine);
+    let mode = SessionCommand::SetPermissionMode(pick(asks));
+    session.handle.commands.send(mode).unwrap();
+    let heard = session.turn(&computer).await;
+    assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+    session.close().await;
+    let mut session = open(None, id.clone());
+    let heard = session.turn(&computer).await;
+    assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+    assert_eq!(session.id, id);
+    session.close().await;
+
+    // They name one that isn't there, or isn't right: Codex opens nothing by
+    // itself then, and no mode of ours gets past that. Once it is put right,
+    // the same chat goes on.
+    let right = mine;
+    for (wrong, goes_on) in [
+        (String::new(), None),
+        (right.replace(":workspace", "nowhere"), id.clone()),
+    ] {
+        set("default_permissions = \"renamed\"", &wrong);
+        let mut session = open(Some(auto), goes_on.clone());
+        let why = session.fails().await;
+        assert!(why.starts_with("Codex: can't use your settings: "), "{why}");
+        set("default_permissions = \"renamed\"", &right);
+        let heard = session.turn(&computer).await;
+        assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+        assert!(goes_on.is_none() || session.id == goes_on);
+        session.close().await;
+    }
+
+    // What it denies stays closed in another of theirs, and after that one. Not
+    // in a chat that began in the other, until it is in a mode of Codex's.
+    let other = "[permissions.other]\nextends = \":workspace\"\n";
+    set(
+        "default_permissions = \"renamed\"",
+        &format!("{right}{other}"),
+    );
+    for (modes, first_reads) in [
+        ([auto, "other", asks], false),
+        (["other", asks, reads], true),
+    ] {
+        let mut session = open(Some(modes[0]), None);
+        for (n, mode) in modes.iter().enumerate() {
+            let picked = SessionCommand::SetPermissionMode(pick(mode));
+            session.handle.commands.send(picked).unwrap();
+            let heard = session.turn(&computer).await;
+            let reads_it = n == 0 && first_reads;
+            assert!(heard.contains("RAN"), "{heard}");
+            assert_eq!(heard.contains(KEPT), reads_it, "{modes:?}, {mode}");
+        }
+        session.close().await;
+    }
+    // Theirs without a usual one: Codex by itself doesn't start then, but
+    // does in a picked mode.
+    set("", other);
+    let mut session = open(Some(auto), None);
+    assert!(session.turn(&computer).await.contains("RAN"));
+    session.close().await;
+
+    let table = "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots";
+    set("", &format!("{table} = [\"{beside}\"]\n"));
+    let mut session = open(Some(auto), None);
+    for mode in [auto, reads, asks] {
+        let mode_is = SessionCommand::SetPermissionMode(pick(mode));
+        session.handle.commands.send(mode_is).unwrap();
+        let heard = session.turn(&computer).await;
+        for what in ["BESIDE", "REACHED"] {
+            assert_eq!(heard.contains(what), mode != reads, "{mode}: {heard}");
+        }
+    }
+    session.close().await;
 }
 
 /// Its words for every chat, its skills and its folders: as a conversation
