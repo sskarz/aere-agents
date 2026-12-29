@@ -6,6 +6,7 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 - The person's own environment, the way their login shell sets it up, and the folder of the thread.
 - Aere's tools, as one MCP server named `agentloft`. The notes that say when to use them come with the server, not with the prompt.
+- Aere's skills (`aere-projects`, `aere-artifacts`, `aere-memory`), as files in the agent's own folder for skills, if the app is the installed one. An agent finds them there like the person's own, in its terminal too, and reads one when it needs it.
 - The model and the effort the person picked. Nothing is sent for one they didn't pick.
 - The mode, see below.
 - What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. "Continue where you left off." it says in two cases: after a usage limit, if the person asked for that (`threads.resume_at_reset`), and to an agent that takes over from one that was cut off.
@@ -21,7 +22,9 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 ## Modes
 
-Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The picker shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`).
+Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The menu under the message (`loft-ui/src/mode_menu.rs`) shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`). The same menu makes the mode that is on the one new chats with that agent start in (`default_permission_mode`), if it is known how much it allows.
+
+Codex's profiles have no names for people, so the three it brings along are called as in its own `/permissions`: Read only, Auto (Codex: "Approve for me") and Full access. Its fourth, "Ask for approval", is the profile of Auto with the person in the place of Codex's reviewer, so it has an id of ours (`:workspace/ask`) that never reaches Codex.
 
 What Aere does know is how much the modes with a usual name allow (`ModeInfo::level`, `loft-harness/src/modes.rs`). The limits on what an agent may give to others go by that, and so does what is set for all agents: a new thread's default, an automation's mode, a mode an agent names for a thread it starts. For an agent that asks, a mode nobody knows counts as the least there is; for a thread it wants to have something done in, as the most (`Thread::mode_unsure`, kept with the thread). Of an agent the person added (`[[harness.acp]]`) a name says only the least its mode allows. None of Kiro's modes is known, and of OpenCode's only that `build` asks at least before some things: their modes are agents, also the person's own, and what those may do is in their settings.
 
@@ -47,6 +50,18 @@ Claude Code names a conversation only when its app asks (`generate_session_title
 
 A model or mode picked before a Codex goal or review goes to Codex first (`thread/settings/update`): those start turns that carry neither. Codex keeps the last mode it was given, so when the person takes a picked one back, Aere asks Codex for its own (`thread/start` with `ephemeral`, a thread nobody uses) and gives it that.
 
+## What Codex's reviewer refuses
+
+In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`approvalsReviewer: auto_review`). There is no such reviewer without the sandbox: Codex asks only for what the sandbox would stop. What the reviewer refuses (`item/autoApprovalReview/completed`, `denied`) Codex goes on without, a subagent's too. Aere shows it over the message box: "Codex held this back", what it was, the reviewer's reason, and Allow once (`HarnessEvent::HeldBack`, `loft-core/src/thread/held.rs`).
+
+- The card holds no turn. It outlives the turn and a restart. A message the person writes after it came ends it (words that answer a question don't, a file with them does), and so does another agent for the chat. Five at most; the very same step refused again stays one card.
+- A yes is what `/approve` in Codex's terminal is: the review goes back to Codex (`thread/approveGuardianDeniedAction`) ahead of a message that says to go on, since the first starts no turn. It goes with that message and no other, is said once, and only in the conversation it is about. While a turn runs the message waits in line, one for all that was allowed meanwhile. Taken out of the line, or with Stop or another agent, the yes is taken back. It travels in that message (`TurnInput::allowed`) and is said only right before Codex gets it, so whatever keeps the message back keeps the yes back too. If that turn fails before Codex has the yes (`HarnessEvent::ToldAllowed` says when), or Aere ends before the yes was given to Codex, the card is back or the message waits in line with its yes. If Aere ends just after, the yes may be lost: it is never given twice. A chat that is archived takes it back. Going on by itself after a usage limit is no message of the person's: the cards stay.
+- To Codex a yes is a note in the conversation, no lock: its reviewer looks at the step when it is tried again, and knows of the yes. The note names the command, the address or the permissions, but of a change only the files and of a tool only its name. The card says so there.
+- A no is only kept: Codex already goes on without.
+- What can't be shown whole (a change or a tool's input nobody saw, a change cut because it is long, more than 6,000 characters: `MAX_HELD_CHARS`, all of which the card shows) is said in the chat, and can't be allowed there.
+
+Tried with Codex 0.180.0.
+
 ## When an agent is ended
 
 An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (10; 0 is never) and comes back with the next message, in the same conversation. It has something to do while
@@ -58,6 +73,26 @@ An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (1
 Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again. Only what was allowed for its browser (a site) and for a phone or simulator stays allowed: that is kept with the thread, until the engine stops (ADR-0017 §11, ADR-0020) or another agent takes the thread over.
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
+
+## When an agent has a new version
+
+A chat whose agent has had nothing to do (the list above) for 8 seconds (30 after work in the background) moves to the version that is installed, if that is another one and was seen to start (`Harness::starts`): its agent is ended, and the next message starts the new one. How a new one is noticed is in `loft-core/src/agent_versions.rs`. While the new one doesn't start, or nobody knows yet, an agent with nothing to do isn't ended after `idle_timeout_minutes` either: the chat would come back on one that is broken. `starts` must also say yes when nobody is signed in; `each_starts_with_nobody_signed_in` in `crates/loftd/tests/real_agents.rs` asks the real programs.
+
+## What pays for a chat
+
+A small tag on the model says it: a plan, an API key, a balance, or nothing. It is only what the agent itself says, or what decides it for sure; else there is no tag. No part of a key is read: only which kind of account there is, and the name of a variable.
+
+| Agent | Asked | What decides |
+|---|---|---|
+| Claude Code | `initialize` answers with `account` | `apiKeySource` first, then the plan. A variable is only named if it came from the person's shell |
+| Codex | `account/read`, and a session's `modelProvider` | Its own sign-in: it leaves keys in the environment alone. With another provider's models, nothing is said |
+| OpenCode | 1.x: `opencode providers list`, `opencode models --verbose`. 2.x: `opencode serve --stdio` for a second or two, on this computer only and with a password of its own, without the settings of a project, asked with `opencode auth list` and `GET /api/model` | The company in the model's name, and the first of its connections. A model whose price is 0 is free, where the company doesn't say 0 for what a plan covers |
+| Antigravity | The tier its session says | |
+| Copilot, Kiro | – | They don't say |
+
+It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh.
+
+**Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
 
 ## Codex's commands
 

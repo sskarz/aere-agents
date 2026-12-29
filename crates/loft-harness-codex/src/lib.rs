@@ -3,6 +3,8 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod held;
+mod pay;
 mod project_files;
 pub mod translate;
 
@@ -16,7 +18,7 @@ use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
     SessionConfig, SessionEnds, SessionHandle,
 };
-use loft_protocol::{HarnessId, PermissionMode};
+use loft_protocol::{DayTokens, HarnessId, PermissionMode};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -55,6 +57,14 @@ impl Harness for CodexHarness {
                 .context("`codex` not found on PATH")?,
         };
         probe_models(&binary, env)
+    }
+
+    fn starts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> Result<()> {
+        app_server_calls(binary, env, &[]).map(|_| ())
     }
 
     fn list_commands(
@@ -244,22 +254,11 @@ async fn run(
             }
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
-                    Some(SessionCommand::StartTurn(input)) => {
-                        let images: Vec<String> = input
-                            .images
-                            .iter()
-                            .map(|i| i.path.to_string_lossy().into_owned())
-                            .collect();
-                        t.start_turn_with_handoff(&input.text, &images, input.handoff)
+                    Some(SessionCommand::StartTurn(mut input)) => {
+                        let handoff = input.handoff.take();
+                        t.start_turn_with_handoff(message(input), handoff)
                     }
-                    Some(SessionCommand::Steer(input)) => {
-                        let images: Vec<String> = input
-                            .images
-                            .iter()
-                            .map(|i| i.path.to_string_lossy().into_owned())
-                            .collect();
-                        t.steer_with(&input.text, &images)
-                    }
+                    Some(SessionCommand::Steer(input)) => t.steer(message(input)),
                     Some(SessionCommand::Interrupt) => t.interrupt(),
                     Some(SessionCommand::StopSubagent(_)) => vec![],
                     Some(SessionCommand::Query { reply, .. }) => {
@@ -285,6 +284,15 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+fn message(input: loft_harness::TurnInput) -> translate::Message {
+    let path = |image: loft_harness::ImageInput| image.path.to_string_lossy().into_owned();
+    translate::Message {
+        text: input.text,
+        images: input.images.into_iter().map(path).collect(),
+        allowed: input.allowed,
     }
 }
 
@@ -330,15 +338,22 @@ fn probe_models(
         &[
             ("model/list", serde_json::json!({})),
             ("permissionProfile/list", serde_json::json!({})),
+            ("account/read", serde_json::json!({})),
         ],
     )?
     .into_iter();
-    let models = translate::models(&answers.next().context("no answer")??);
+    let mut models = translate::models(&answers.next().context("no answer")??);
     // One too old to list them is told of the usual ones another way.
     let modes = match answers.next() {
         Some(Ok(list)) => translate::modes(&list),
         _ => translate::usual_modes(),
     };
+    if let Some(Ok(account)) = answers.next() {
+        let pay = pay::read(&account, None);
+        for model in &mut models {
+            model.pay.clone_from(&pay);
+        }
+    }
     Ok(Offered { models, modes })
 }
 
@@ -398,12 +413,20 @@ fn app_server_calls(
                 "capabilities": {"experimentalApi": true}
             }}),
         )?;
-        wait_for(1)?;
+        let hello = wait_for(1)?;
+        if let Some(err) = hello.get("error") {
+            anyhow::bail!("initialize: {err}");
+        }
         send(serde_json::json!({"method": "initialized"}))?;
         let mut answers = Vec::new();
         for (id, (method, params)) in (2..).zip(calls) {
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
-            let mut reply = wait_for(id)?;
+            let mut reply = match wait_for(id) {
+                Ok(reply) => reply,
+                // What it did say counts.
+                Err(_) if !answers.is_empty() => break,
+                Err(err) => return Err(err),
+            };
             answers.push(match reply.get("error") {
                 Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
                 None => Ok(reply["result"].take()),
@@ -415,8 +438,44 @@ fn app_server_calls(
     result
 }
 
-/// Ask a short-lived `codex app-server` for account and plan rate limits,
-/// without opening a thread session or reading lifetime usage history.
+/// So many days of an account are shown.
+const DAYS: usize = 14;
+/// How long the plan's limits wait for them.
+const DAYS_WAIT: Duration = Duration::from_secs(4);
+
+/// The last days in the answer to `account/usage/read`, the oldest first.
+/// Empty: it says none, or nothing was used on them.
+fn days(answer: &serde_json::Value) -> Vec<DayTokens> {
+    let buckets = answer["dailyUsageBuckets"].as_array();
+    let is_date = |text: &str| {
+        let shape = text
+            .bytes()
+            .map(|b| if b.is_ascii_digit() { b'0' } else { b });
+        shape.eq(*b"0000-00-00")
+    };
+    let mut days: Vec<_> = (buckets.into_iter().flatten())
+        .filter_map(|bucket| {
+            let date = bucket["startDate"].as_str().filter(|date| is_date(date))?;
+            Some(DayTokens {
+                date: date.to_owned(),
+                tokens: bucket["tokens"]
+                    .as_u64()
+                    .filter(|n| *n < loft_harness::counts::MOST)?,
+            })
+        })
+        .collect();
+    days.sort_by(|a, b| a.date.cmp(&b.date));
+    days.dedup_by(|a, b| a.date == b.date);
+    days.drain(..days.len().saturating_sub(DAYS));
+    if days.iter().all(|day| day.tokens == 0) {
+        days.clear();
+    }
+    days
+}
+
+/// Ask a short-lived `codex app-server` for account and plan rate limits, and
+/// what a ChatGPT account used on its last days, without opening a thread
+/// session.
 fn probe_plan_limits(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
@@ -436,11 +495,12 @@ fn probe_plan_limits(
     let stdout = child.stdout.take().context("stdout")?;
     let rx = answers(stdout);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let recv = || -> Result<serde_json::Value> {
+    let recv_until = |deadline: std::time::Instant| -> Result<serde_json::Value> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         rx.recv_timeout(left)
             .context("codex app-server didn't answer")
     };
+    let recv = || recv_until(deadline);
     let mut send = |v: serde_json::Value| -> Result<()> {
         writeln!(stdin, "{v}")?;
         Ok(stdin.flush()?)
@@ -466,23 +526,50 @@ fn probe_plan_limits(
         send(serde_json::json!({"id": 3, "method": "account/rateLimits/read", "params": {}}))?;
         let mut account = None;
         let mut rate_limits = None;
-        while account.is_none() || rate_limits.is_none() {
-            let v = recv()?;
+        let mut used = None;
+        let mut extra_until = None;
+        while account.is_none() || rate_limits.is_none() || used.is_none() {
+            let mut v = if account.is_some() && rate_limits.is_some() {
+                // The days are only an extra: nobody waits long for them.
+                let until = extra_until
+                    .get_or_insert_with(|| deadline.min(std::time::Instant::now() + DAYS_WAIT));
+                match recv_until(*until) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            } else {
+                recv()?
+            };
+            let answer = v.get_mut("result").map(serde_json::Value::take);
+            let answer = answer.unwrap_or_default();
             match v["id"].as_u64() {
                 Some(2) => {
-                    account = Some(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
+                    // Any other account has no such count.
+                    if answer["account"]["type"] == "chatgpt" {
+                        let ask = serde_json::json!({"id": 4, "method": "account/usage/read", "params": {}});
+                        if send(ask).is_err() {
+                            used = Some(Vec::new());
+                        }
+                    } else {
+                        used = Some(Vec::new());
+                    }
+                    account = Some(answer);
                 }
-                Some(3) => {
-                    rate_limits = Some(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
-                }
+                Some(3) => rate_limits = Some(answer),
+                // (An older Codex doesn't know the question.)
+                Some(4) => used = Some(days(&answer)),
                 _ => {}
             }
         }
         let rate_limits = rate_limits.filter(|limits| !limits.is_null());
-        Ok(serde_json::json!({
-            "account": account.unwrap_or(serde_json::Value::Null),
+        let mut report = serde_json::json!({
+            "account": account.unwrap_or_default(),
             "rateLimits": rate_limits.context("codex didn't say what is left of the plan")?,
-        }))
+        });
+        if let Some(used) = used.filter(|days| !days.is_empty()) {
+            report["days"] = serde_json::to_value(used)?;
+        }
+        Ok(report)
     })();
     drop(stdin);
     drop(child);
@@ -786,11 +873,24 @@ mod tests {
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go".into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         });
         session.commands.send(start).unwrap();
         was_told(&log, &[r#""permissions":"another""#]).await;
+        // What the person allowed goes ahead of the message that follows.
+        let yes = serde_json::json!({ "threadId": "T", "event": { "id": "R" } });
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go ahead".into(),
+            images: Vec::new(),
+            allowed: vec![yes],
+            handoff: None,
+            name_for: None,
+        });
+        session.commands.send(start).unwrap();
+        let order = [r#""thread/approveGuardianDeniedAction""#, r#""go ahead""#];
+        was_told(&log, &order).await;
         let _ = session.commands.send(SessionCommand::Shutdown);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -822,6 +922,7 @@ done
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go".into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         });
@@ -837,6 +938,28 @@ done
         let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
         assert_eq!(ended.unwrap(), "c");
         let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
+    /// A version that no longer takes our greeting would take every chat along.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_refuses_the_greeting_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let env = std::env::vars()
+            .filter(|(name, _)| name == "PATH")
+            .collect();
+        let starts = |answer: &str| {
+            let script = format!("#!/bin/sh\nread -r line\necho '{answer}'\nread -r line\n");
+            loft_config::write_program(&binary, script).unwrap();
+            CodexHarness
+                .starts(&env, &binary)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(starts(r#"{"id":1,"result":{}}"#), Ok(()));
+        let refused =
+            starts(r#"{"id":1,"error":{"code":-32600,"message":"no such field"}}"#).unwrap_err();
+        assert!(refused.contains("no such field"), "{refused}");
     }
 
     /// One too old to list its profiles still gives its models, and what
@@ -859,6 +982,10 @@ done
                     r#""permissionProfile/list""#,
                     r#"{"id":3,"error":{"code":-32600,"message":"unknown"}}"#,
                 ),
+                (
+                    r#""account/read""#,
+                    r#"{"id":4,"error":{"code":-32600,"message":"unknown"}}"#,
+                ),
             ],
             &dir.join("told"),
         );
@@ -868,6 +995,51 @@ done
         assert_eq!(offered.models[0].id, "m");
         assert_eq!(offered.modes, translate::usual_modes());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What pays stands on its models. One that ends before it says so still
+    /// gives them.
+    #[cfg(unix)]
+    #[test]
+    fn its_models_say_what_pays() {
+        use loft_protocol::Pay;
+        let account = |account: &str| {
+            format!(
+                r#"echo '{{"id":4,"result":{{"account":{account},"requiresOpenaiAuth":true}}}}'"#
+            )
+        };
+        for (answer, pay) in [
+            (
+                account(r#"{"type":"chatgpt","planType":"plus"}"#),
+                Pay::plan("plus"),
+            ),
+            (
+                account(r#"{"type":"apiKey"}"#),
+                Some(Pay::api_key().saved_in("Codex")),
+            ),
+            (account("null"), None),
+            ("exit 1".to_owned(), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("codex");
+            let script = format!(
+                r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+    *'"model/list"'*) echo '{{"id":2,"result":{{"data":[{{"id":"m"}},{{"id":"n"}}]}}}}' ;;
+    *'"permissionProfile/list"'*) echo '{{"id":3,"result":{{"data":[]}}}}' ;;
+    *'"account/read"'*) {answer} ;;
+  esac
+done
+"#
+            );
+            loft_config::write_program(&binary, script).unwrap();
+            let env = [("PATH".into(), "/usr/bin:/bin".into())].into();
+            let offered = CodexHarness.list_models(&env, Some(binary)).unwrap();
+            let pays: Vec<_> = offered.models.into_iter().map(|m| m.pay).collect();
+            assert_eq!(pays, [pay.clone(), pay]);
+        }
     }
 
     /// What it says, or that it couldn't: that is no plan with nothing used.
@@ -946,6 +1118,79 @@ echo '{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":35,"windowDuratio
             info["rateLimits"]["rateLimits"]["primary"]["usedPercent"],
             35
         );
+        // Not signed in with ChatGPT: the days aren't even asked for.
+        assert_eq!(info.get("days"), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatgpt_account_says_its_days() {
+        let dir = loft_config::private_temp_dir(&format!("aere-codex-days-{}", std::process::id()));
+        let dir = dir.unwrap();
+        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let used = r#""result":{"summary":{},"dailyUsageBuckets":[
+            {"startDate":"2026-12-26","tokens":20},{"startDate":"2026-12-25","tokens":10}]}"#;
+        let used = used.replace('\n', "");
+        let known = r#"[{"date":"2026-12-25","tokens":10},{"date":"2026-12-26","tokens":20}]"#;
+        let known: serde_json::Value = serde_json::from_str(known).unwrap();
+        let unknown = r#""error":{"code":-32600,"message":"unknown variant"}"#;
+        let new = format!(r#"echo '{{"id":4,{used}}}'"#);
+        let old = format!(r#"echo '{{"id":4,{unknown}}}'"#);
+        for (name, answer, days) in [
+            ("new", &*new, Some(&known)),
+            ("old", &old, None),
+            ("gone", "exit", None),
+        ] {
+            let fake = dir.join(name);
+            let script = format!(
+                r#"#!/bin/sh
+read -r init
+echo '{{"id":1,"result":{{}}}}'
+read -r initialized
+read -r account
+read -r limits
+printf '%s\n' 42 '[]' '"no answer"' '{{"id":7}}'
+echo '{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":35}}}}}}}}'
+echo '{{"id":2,"result":{{"account":{{"type":"chatgpt","planType":"plus"}}}}}}'
+read -r usage
+case "$usage" in *account/usage/read*) {answer};; esac
+"#
+            );
+            loft_config::write_program(&fake, &script).unwrap();
+            let info = CodexHarness.plan_limits(&env, Some(fake)).unwrap().unwrap();
+            assert_eq!(info.get("days"), days, "{name}");
+            let used = &info["rateLimits"]["rateLimits"]["primary"]["usedPercent"];
+            assert_eq!(used, 35, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_days_that_can_be_shown_are_kept() {
+        let bucket = |date: &str, tokens: serde_json::Value| serde_json::json!({ "startDate": date, "tokens": tokens });
+        let days = |buckets: Vec<serde_json::Value>| {
+            let days = days(&serde_json::json!({ "dailyUsageBuckets": buckets }));
+            days.into_iter()
+                .map(|day| (day.date, day.tokens))
+                .collect::<Vec<_>>()
+        };
+        let odd = vec![
+            bucket("2026-12-02", 20.into()),
+            bucket("2026-12-01", 10.into()),
+            bucket("2026-12-02", 7.into()),
+            bucket("soon", 5.into()),
+            bucket("2026-12-0é", 5.into()),
+            bucket("2026-12-03", "x".into()),
+            bucket("2026-12-04", (-1).into()),
+            bucket("2026-12-05", 0.into()),
+        ];
+        let kept = [("2026-12-01", 10), ("2026-12-02", 20), ("2026-12-05", 0)];
+        assert_eq!(days(odd), kept.map(|(date, n)| (date.to_owned(), n)));
+        let many = (10..=30).map(|n| bucket(&format!("2026-11-{n}"), n.into()));
+        let many = days(many.collect());
+        assert_eq!((many.len(), many[0].1, many[13].1), (14, 17, 30));
+        assert_eq!(days(vec![bucket("2026-12-01", 0.into())]), []);
+        assert_eq!(days(vec![]), []);
     }
 }

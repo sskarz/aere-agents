@@ -126,7 +126,8 @@ gpui_kit::assets::icon_assets!(
         Settings,
         ShieldAlert,
         ShieldCheck,
-        ShieldOff,
+        LockOpen,
+        CircleQuestionMark,
         WandSparkles,
         FilePen,
         Hand,
@@ -151,6 +152,11 @@ gpui_kit::assets::icon_assets!(
         Volume2,
         VolumeX,
         Music,
+        // What a project's agents made and know.
+        AppWindow,
+        BookOpen,
+        Image,
+        Workflow,
         // Project actions (`actions.rs`): the icons guessed for them, and
         // a few more a project may name.
         FlaskConical,
@@ -333,6 +339,7 @@ fn brand_svg(path: &str) -> Option<&'static [u8]> {
 fn own_svg(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         crate::spinner::SPOKES => include_bytes!("../assets/spinner/spokes.svg"),
+        crate::pay::KEY => include_bytes!("../assets/pay/key.svg"),
         _ => return None,
     })
 }
@@ -343,9 +350,11 @@ mod tests {
     use gpui_kit::assets::IconName;
 
     #[test]
-    fn the_spinner_is_bundled() {
-        let found = Assets.load(crate::spinner::SPOKES).ok().flatten();
-        assert!(found.is_some_and(|svg| svg.starts_with(b"<svg")));
+    fn our_own_drawings_are_bundled() {
+        for path in [crate::spinner::SPOKES, crate::pay::KEY] {
+            let found = Assets.load(path).ok().flatten();
+            assert!(found.is_some_and(|svg| svg.starts_with(b"<svg")), "{path}");
+        }
     }
 
     #[test]

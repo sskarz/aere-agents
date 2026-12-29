@@ -593,6 +593,7 @@ impl Core {
             | Request::CreateChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
+            | Request::StartPlanned { .. }
             | Request::SetThreadResolved { .. }
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
@@ -1349,6 +1350,7 @@ mod tests {
                 thread_id,
                 text: String::new(),
                 attachments: vec![att],
+                answers: None,
             },
         ] {
             assert!(is_forbidden(&remote(&f, req).await));

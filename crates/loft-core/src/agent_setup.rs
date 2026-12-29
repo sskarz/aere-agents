@@ -435,6 +435,7 @@ impl Core {
         // Before anyone hears that it is over, and looks.
         self.programs_changed(agent);
         self.setups.ended(agent, stop, failed);
+        self.look_for_versions(agent);
     }
 
     async fn sign_in_agent(

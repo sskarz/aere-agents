@@ -235,7 +235,7 @@ fn without_links(path: &Path, of: &Path) -> Option<PathBuf> {
 }
 
 /// The person's words for what went wrong.
-fn for_person(why: Problem) -> ErrorBody {
+pub(crate) fn for_person(why: Problem) -> ErrorBody {
     match why {
         Problem::Refused(words) | Problem::Slip(words) => {
             ErrorBody::new(ErrorCode::Conflict, words)
@@ -264,7 +264,7 @@ fn uuids(ids: &[ArtifactCommentId]) -> CoreResult<Vec<Uuid>> {
     ids.iter().map(|id| uuid(id.as_str())).collect()
 }
 
-fn kind_of(kind: Kind) -> ArtifactKind {
+pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
     match kind {
         Kind::Page => ArtifactKind::Page,
         Kind::Doc => ArtifactKind::Doc,
@@ -317,7 +317,7 @@ fn label(thread: &Thread) -> String {
     }
 }
 
-fn info(artifact: Artifact, project: ProjectId) -> ArtifactInfo {
+pub(crate) fn info(artifact: Artifact, project: ProjectId) -> ArtifactInfo {
     ArtifactInfo {
         id: ArtifactId(artifact.id.to_string()),
         project_id: project,
@@ -363,7 +363,13 @@ fn versions(all: &Artifacts, artifact: &Artifact) -> Result<Vec<ArtifactVersion>
     for one in all.versions(artifact.id)?.into_iter().rev() {
         let files = all.files(artifact.id, one.version)?.len();
         let formats = aere_artifacts::formats(artifact.kind, &one.entry, files);
+        let is_picture = formats.contains(&Format::Image);
         versions.push(ArtifactVersion {
+            picture: if is_picture {
+                Format::Image.extension(&one.entry)
+            } else {
+                String::new()
+            },
             version: one.version,
             agent: harness(&one.agent),
             by: one.made_by,
@@ -411,6 +417,26 @@ fn small(data: &[u8]) -> Result<Vec<u8>, Problem> {
     } else {
         picture
     })
+}
+
+/// A phone takes a picture of so many bytes at most.
+const LIGHT: usize = 200 * 1_024;
+
+/// A PNG that is more, for a phone, as the Mac app sends it.
+fn light(png: Vec<u8>) -> Result<Vec<u8>, Problem> {
+    let mut jpeg = Vec::new();
+    // (Where one is clear, a page is white.)
+    let picture = unpacked(&png)?.to_rgba8();
+    let (width, height) = picture.dimensions();
+    let on_white = image::RgbImage::from_fn(width, height, |x, y| {
+        let [colours @ .., clear] = picture.get_pixel(x, y).0;
+        let part = u32::from(clear);
+        image::Rgb(colours.map(|one| ((u32::from(one) * part + 255 * (255 - part)) / 255) as u8))
+    });
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&on_white)
+        .map_err(|_| unreadable())?;
+    Ok(jpeg)
 }
 
 /// A picture that isn't a PNG, as one.
@@ -742,6 +768,13 @@ impl Core {
         read.unwrap_or_else(|_| Err(Problem::Refused("Reading that takes too long.".into())))
     }
 
+    pub(crate) async fn light_picture(&self, png: Vec<u8>) -> Option<Vec<u8>> {
+        if png.len() <= LIGHT {
+            return Some(png);
+        }
+        self.on_picture(move || light(png)).await.ok()
+    }
+
     /// Works on a picture, which may take much memory: one at a time.
     async fn on_picture<T: Send + 'static>(
         &self,
@@ -755,7 +788,7 @@ impl Core {
         done.await.unwrap_or_else(|_| Err(unreadable()))
     }
 
-    fn place_of(&self, project: &Project) -> CoreResult<Place> {
+    pub(crate) fn place_of(&self, project: &Project) -> CoreResult<Place> {
         if self.is_chats(project) {
             return Ok(Place::Chats);
         }
@@ -764,7 +797,7 @@ impl Core {
             .map_err(internal)
     }
 
-    fn project_of_place(&self, place: Place) -> CoreResult<Project> {
+    pub(crate) fn project_of_place(&self, place: Place) -> CoreResult<Project> {
         match place {
             Place::Project(id) => self.project(&ProjectId(id.to_string())),
             Place::Chats => self.chats_project(),
@@ -1234,8 +1267,13 @@ impl Core {
             }
         };
         let picture = png.clone();
-        self.for_person(move |all| all.set_picture(id, version, &picture))
+        let kept = self
+            .for_person(move |all| all.set_picture(id, version, &picture))
             .await?;
+        // A phone shows it in its list.
+        if kept && let Ok(project) = self.project_of_place(artifact.place) {
+            self.artifact_changed(&project.id, id, None);
+        }
         Ok(Response::Picture { png: png.into() })
     }
 
@@ -1253,10 +1291,27 @@ impl Core {
         let (id, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let can = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
-        if !can.into_iter().any(|can| format_of(can) == format) {
+        let as_what = can.into_iter().find(|can| format_of(*can) == format);
+        let as_what = as_what
+            .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "It can't be saved as that."))?;
+        // The name may be an agent's, and by its end a program opens it.
+        let ending = as_what.extension(payload.entry());
+        let ends = to.extension().and_then(|end| end.to_str());
+        let same = |end: &str| match end.to_ascii_lowercase().as_str() {
+            "jpeg" => "jpg".to_owned(),
+            end => end.to_owned(),
+        };
+        // (On a Mac a folder with an ending is opened like a file.)
+        if ending.is_empty() && ends.is_some_and(|end| end.starts_with(char::is_alphabetic)) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
-                "It can't be saved as that.",
+                "A folder's name can't end like a file's.",
+            ));
+        }
+        if !ending.is_empty() && ends.map(same) != Some(same(&ending)) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("Its name has to end in “.{ending}”."),
             ));
         }
         let drawing = match format {
@@ -1459,7 +1514,7 @@ impl Core {
             ));
         }
         let news = self.subscribe();
-        self.person_wrote(&chat.id).await;
+        self.person_typed(&chat.id, "", None).await;
         let message = Outgoing::typed(text.clone(), Vec::new());
         let mut gone_out = self.send_in(&chat.id, message.clone(), Way::Send).await;
         if matches!(&gone_out, Err(err) if err.code == ErrorCode::Conflict) {

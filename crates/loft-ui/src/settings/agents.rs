@@ -60,6 +60,39 @@ pub(crate) fn short_version(v: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a program said of itself, to go on after.
+pub(crate) fn sentence(said: &str) -> String {
+    let said = said.trim();
+    match said.ends_with(['.', '!', '?']) {
+        true => said.to_owned(),
+        false => format!("{said}."),
+    }
+}
+
+/// What the person is told once `name` was updated, and whether that is an
+/// error. Open chats move to the new version by themselves.
+pub(crate) fn said_after_update(
+    name: &str,
+    status: &loft_protocol::HarnessStatus,
+    is_at_work: bool,
+) -> (String, bool) {
+    if let Some(why) = status.error.as_deref() {
+        let why = sentence(why);
+        let said = format!(
+            "The new version of {name} doesn't start: {why} Open chats stay on the one before."
+        );
+        return (said, true);
+    }
+    let version = status.version.as_deref();
+    let version = version.map(|v| short_version(v).unwrap_or(v.to_owned()));
+    let version = version.map_or(String::new(), |v| format!(" to v{v}"));
+    let rest = match is_at_work {
+        true => ". Chats at work move to it when they're done.",
+        false => "",
+    };
+    (format!("{name} updated{version}{rest}"), false)
+}
+
 /// Label and hint, with the control underneath (the pane is narrow).
 fn stacked(label: &str, hint: &str, control: AnyElement, p: &Palette) -> AnyElement {
     v_flex()
@@ -489,6 +522,9 @@ impl SettingsView {
         let name = AGENTS.iter().find(|(a, _)| *a == id).map_or("", |(_, n)| n);
         let h = agent_config(&self.config, id);
         let status = statuses.get(&HarnessId(id.into())).cloned();
+        let broken = (status.as_ref().filter(|s| s.installed))
+            .and_then(|s| s.error.as_deref())
+            .map(|why| format!("It doesn't start: {}", sentence(why)));
         let enabled = h.enabled;
         let update = updates.get(id).cloned();
         let is_updating = updating.contains(&HarnessId(id.into()));
@@ -554,7 +590,10 @@ impl SettingsView {
                                 }
                                 None => "Checking…".into(),
                             }),
-                    ),
+                    )
+                    .when_some(broken, |d, why| {
+                        d.child(div().text_xs().text_color(p.danger).child(why))
+                    }),
             )
             .when_some(update, |d, update| {
                 let runs = update.command.map(|command| format!("Runs `{command}`"));
@@ -685,65 +724,25 @@ impl SettingsView {
             seg.into_any_element()
         };
 
-        // Permissions: the same icon strip as the composer picker.
-        let current_mode: Option<PermissionMode> =
+        // Permissions: the modes as in the menu under a message.
+        let usual_mode: Option<PermissionMode> =
             serde_json::from_value(serde_json::json!(h.default_permission_mode)).ok();
-        let mut strip = h_flex().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(p.muted);
-        for mode in crate::model_picker::MODES {
-            let active = mode == current_mode;
-            strip = strip.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "default-mode-{}",
-                        crate::model_picker::mode_short(mode)
-                    )))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(30.))
-                    .h(px(24.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(p.background).text_color(p.accent).shadow_sm()
-                    })
-                    .when(!active, |d| {
-                        d.text_color(p.muted_foreground)
-                            .hover(|d| d.text_color(p.foreground))
-                    })
-                    .child(Icon::new(crate::model_picker::mode_icon(mode)).small())
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(crate::workspace::mode_label(
-                            mode,
-                        ))
-                        .build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let permissions = {
+            let view = cx.weak_entity();
+            crate::mode_menu::usual(
+                &self.store,
+                &HarnessId(id.into()),
+                usual_mode,
+                p,
+                move |mode, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
                         let key = this.agent_key("default_permission_mode");
-                        let v = match mode {
-                            None => SettingValue::Str("harness-default".into()),
-                            Some(m) => SettingValue::Str(
-                                serde_json::to_value(m)
-                                    .ok()
-                                    .and_then(|v| v.as_str().map(str::to_owned))
-                                    .unwrap_or_default(),
-                            ),
-                        };
-                        this.write(&key, v, true, cx);
-                    })),
-            );
-        }
-        let permissions = h_flex()
-            .gap_2()
-            .items_center()
-            .flex_wrap()
-            .child(strip)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(crate::workspace::mode_label(current_mode)),
-            );
+                        this.write(&key, crate::store::usual_mode_setting(mode), true, cx);
+                    });
+                },
+                cx,
+            )
+        };
 
         // Environment rows.
         let mut env = v_flex().gap_1p5();
@@ -960,12 +959,7 @@ impl SettingsView {
                         p,
                     ))
                     .child(stacked("Reasoning effort", "", effort_ctl, p))
-                    .child(stacked(
-                        "Permissions",
-                        "",
-                        permissions.into_any_element(),
-                        p,
-                    ))
+                    .child(stacked("New chats start in", "", permissions, p))
             })
             // Where the agent's binary lives, its arguments and environment
             // are the desktop app's to set: a browser session isn't allowed

@@ -769,6 +769,14 @@ impl Artifacts {
         })
     }
 
+    /// Those of `place` that have a small picture ([`Artifacts::picture`]).
+    pub fn pictured(&self, place: Place) -> Result<Vec<Uuid>, Problem> {
+        let sql = "SELECT id FROM artifacts WHERE place = ?1 AND picture IS NOT NULL";
+        let mut query = self.db.prepare_cached(sql)?;
+        let rows = query.query_map([place.key()], |row| uuid(row, 0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// (The person) A version of an artifact as a new one, "Pricing copy".
     pub fn duplicate(
         &mut self,

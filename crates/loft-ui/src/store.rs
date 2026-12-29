@@ -18,6 +18,7 @@ use loft_protocol::{
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
+use web_time::Instant;
 
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
@@ -217,162 +218,177 @@ mod steer_tests {
         it
     }
 
+    /// The rows of a running turn, and what is behind its line.
+    fn live(
+        items: &[Item],
+        open: Option<bool>,
+        expanded: &HashMap<ItemId, bool>,
+        asks: &[usize],
+    ) -> (Vec<Row>, Vec<usize>) {
+        let work: Vec<usize> = (0..items.len()).collect();
+        let units = build_work_units(items, &work);
+        let turn = items[0].turn_id.clone().unwrap();
+        let mut rows = Vec::new();
+        let behind = push_live_rows(&mut rows, items, &turn, units, open, expanded, |i| {
+            asks.contains(&i)
+        });
+        (rows, behind)
+    }
+
     #[test]
-    fn rolling_window_pairs_steps_and_folds_older_work() {
+    fn a_running_turns_steps_are_behind_its_line() {
         use loft_protocol::ToolKind;
         let turn = TurnId::new();
-        // 6 paired steps: 5 completed (thought + tool) + 1 active thought.
         let mut items = Vec::new();
         for i in 0..5 {
             items.push(thought(&turn, &format!("Step {i}"), ItemStatus::Completed));
             items.push(tool(&turn, ToolKind::FileRead, ItemStatus::Completed));
         }
         items.push(thought(&turn, "Step 5", ItemStatus::InProgress));
-        let work: Vec<usize> = (0..items.len()).collect();
+        let none = HashMap::new();
+        let all: Vec<usize> = (0..items.len()).collect();
+        assert_eq!(live(&items, Some(false), &none, &[]), (vec![], all.clone()));
 
-        let units = build_work_units(&items, &work);
-        assert_eq!(units.len(), 6);
-        let stats = work_stats(&items, &work, &units);
-        assert_eq!(stats.steps, 6);
-        assert_eq!(stats.reads, 5);
-        assert_eq!(stats.label().as_deref(), Some("Read 5 files"));
+        // Opened: all of them over the line, on one rail.
+        let (rows, behind) = live(&items, Some(true), &none, &[]);
+        assert!(behind.is_empty());
+        assert_eq!(rows.len(), 6);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(
+                matches!(row, Row::WorkStep { reasoning: Some(r), active, first, last, .. }
+                    if (*r, *active, *first, *last) == (i * 2, i == 5, i == 0, i == 5)),
+                "{row:?}"
+            );
+        }
 
-        let mut rows = Vec::new();
-        let mut expanded = HashMap::new();
-        push_work_rows(&mut rows, &items, &turn, units, true, &expanded, |_| false);
-        // 3 earlier steps folded into 1 WorkRollup + 3 recent WorkSteps.
-        assert_eq!(rows.len(), 4);
-        let rollup_key = match &rows[0] {
-            Row::WorkRollup {
-                key,
-                steps,
-                tools,
-                expanded: exp,
-            } => {
-                assert_eq!(*steps, 3);
-                assert_eq!(tools.len(), 3);
-                assert!(!exp);
-                key.clone()
-            }
-            other => panic!("expected WorkRollup, got {other:?}"),
-        };
-        assert!(matches!(
-            rows[1],
-            Row::WorkStep {
-                reasoning: Some(6),
-                active: false,
-                first: true,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rows[2],
-            Row::WorkStep {
-                reasoning: Some(8),
-                active: false,
-                first: false,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rows[3],
-            Row::WorkStep {
-                reasoning: Some(10),
-                active: true,
-                first: false,
-                last: true,
-                ..
-            }
-        ));
-
-        // Expanding the rollup puts all 6 steps on one continuous rail.
-        expanded.insert(rollup_key, true);
-        let mut open_rows = Vec::new();
-        let units = build_work_units(&items, &work);
-        push_work_rows(
-            &mut open_rows,
-            &items,
-            &turn,
-            units,
-            true,
-            &expanded,
-            |_| false,
+        // While it waits for an answer there is no line to be behind.
+        let (rows, behind) = live(&items, None, &none, &[]);
+        assert!(behind.is_empty());
+        assert!(
+            matches!(&rows[..], [Row::WorkRollup { steps, expanded: false, .. }] if *steps == all)
         );
-        assert_eq!(open_rows.len(), 7);
-        assert!(matches!(
-            open_rows[0],
-            Row::WorkRollup { expanded: true, .. }
-        ));
-        assert!(matches!(
-            open_rows[1],
-            Row::WorkStep {
-                first: true,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            open_rows[4],
-            Row::WorkStep {
-                first: false,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            open_rows[6],
-            Row::WorkStep {
-                active: true,
-                first: false,
-                last: true,
-                ..
-            }
-        ));
     }
 
     #[test]
-    fn rolling_window_never_hides_steers_or_open_approvals() {
+    fn what_is_said_between_steps_folds_those_above_it() {
         use loft_protocol::ToolKind;
         let turn = TurnId::new();
-        // [S0, S1, Steer, S2(approval), S3, S4, S5(live)]
+        let items = vec![
+            tool(&turn, ToolKind::FileRead, ItemStatus::Completed),
+            tool(&turn, ToolKind::Command, ItemStatus::InProgress),
+            note(&turn, "Now the other one."),
+            tool(&turn, ToolKind::FileRead, ItemStatus::Completed),
+            said(&turn, "check this too"),
+            thought(&turn, "s", ItemStatus::Completed),
+            tool(&turn, ToolKind::Command, ItemStatus::Completed),
+        ];
+        let (rows, behind) = live(&items, Some(false), &HashMap::new(), &[]);
+        assert_eq!(behind, [5, 6]);
+        let [
+            Row::WorkRollup { key, steps, .. },
+            Row::Item(2),
+            Row::WorkRollup { steps: one, .. },
+            Row::Item(4),
+        ] = &rows[..]
+        else {
+            panic!("{rows:?}")
+        };
+        assert_eq!((&steps[..], &one[..]), (&[0, 1][..], &[3][..]));
+
+        // Opened, they stand under their line, and those behind the last stay there.
+        let opened = HashMap::from([(key.clone(), true)]);
+        let (rows, behind) = live(&items, Some(false), &opened, &[]);
+        assert_eq!(behind, [5, 6]);
+        assert!(matches!(rows[0], Row::WorkRollup { expanded: true, .. }));
+        assert!(matches!(
+            rows[1],
+            Row::WorkStep {
+                active: true,
+                first: true,
+                last: true,
+                ..
+            }
+        ));
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn the_line_names_what_the_agent_does_itself_and_does_now() {
+        use loft_protocol::ToolKind::{Command, FileRead, Subagent};
+        let (old, turn) = (TurnId::new(), TurnId::new());
+        let mut helper = tool(&turn, Subagent, ItemStatus::InProgress);
+        let mut its = tool(&turn, Command, ItemStatus::InProgress);
+        its.parent_id = Some(helper.id.clone());
+        let mut loads = tool(&turn, FileRead, ItemStatus::InProgress);
+        if let ItemBody::ToolCall { tool, .. } = &mut loads.body {
+            *tool = "ToolSearch".into();
+        }
+        let server = tool(&turn, Command, ItemStatus::InProgress);
+        let mut reads = tool(&turn, FileRead, ItemStatus::InProgress);
+        (reads.started_at_ms, reads.updated_at_ms) = (Some(5), 9);
+        helper.updated_at_ms = 7;
+        let mut items = vec![
+            tool(&old, Command, ItemStatus::InProgress),
+            server.clone(),
+            helper.clone(),
+            its,
+            loads,
+            tool(&turn, Command, ItemStatus::Completed),
+            note(&turn, "It runs. Now the code."),
+        ];
+        let named = |items: &[Item]| -> Vec<(String, i64)> {
+            let thread = blank(HarnessId::claude(), None);
+            let model = ThreadModel::from_snapshot(Snapshot::Thread {
+                seq: 1,
+                thread,
+                turns: vec![],
+                items: items.to_vec(),
+                requests: vec![],
+                queue: vec![],
+                older: false,
+                outline: vec![],
+            });
+            let steps = running_steps(&model.unwrap(), &turn);
+            steps.into_iter().map(|s| (s.id, s.began)).collect()
+        };
+        let id = |item: &Item| item.id.0.clone();
+        // One from before its last words goes on, until something newer runs.
+        assert_eq!(named(&items), [(id(&server), 0)]);
+        items.push(reads.clone());
+        assert_eq!(named(&items), [(id(&reads), 5)]);
+        // Helpers are named while nothing else runs.
+        items.retain(|item| ![&server.id, &reads.id].contains(&&item.id));
+        assert_eq!(named(&items), [(id(&helper), 7)]);
+    }
+
+    #[test]
+    fn a_step_that_asks_is_never_folded() {
+        use loft_protocol::ToolKind;
+        let turn = TurnId::new();
         let items = vec![
             thought(&turn, "s0", ItemStatus::Completed),
             tool(&turn, ToolKind::Command, ItemStatus::Completed),
             thought(&turn, "s1", ItemStatus::Completed),
-            said(&turn, "check this too"),
-            thought(&turn, "s2", ItemStatus::Completed),
-            tool(&turn, ToolKind::Command, ItemStatus::Completed), // index 5: open approval
-            thought(&turn, "s3", ItemStatus::Completed),
-            thought(&turn, "s4", ItemStatus::Completed),
-            thought(&turn, "s5", ItemStatus::InProgress),
+            tool(&turn, ToolKind::Command, ItemStatus::InProgress),
+            thought(&turn, "s2", ItemStatus::InProgress),
         ];
-        let work: Vec<usize> = (0..items.len()).collect();
-        let units = build_work_units(&items, &work);
-        let mut rows = Vec::new();
-        push_work_rows(
-            &mut rows,
-            &items,
-            &turn,
-            units,
-            true,
-            &HashMap::new(),
-            |i| i == 5,
-        );
-        // S0+S1 roll up, Steer stays in place, S2 stays visible (open approval), then S3..S5.
-        assert!(matches!(rows[0], Row::WorkRollup { steps: 2, .. }));
-        assert!(matches!(rows[1], Row::Item(3)));
-        assert!(matches!(
-            rows[2],
-            Row::WorkStep {
-                reasoning: Some(4),
-                first: true,
-                last: false,
-                ..
+        for open in [Some(false), None] {
+            let (rows, behind) = live(&items, open, &HashMap::new(), &[3]);
+            assert!(
+                matches!(&rows[0], Row::WorkRollup { steps, .. } if steps[..] == [0, 1]),
+                "{rows:?}"
+            );
+            assert!(
+                matches!(&rows[1], Row::WorkStep { tools, .. } if tools[..] == [3]),
+                "{rows:?}"
+            );
+            match open {
+                Some(_) => assert_eq!((rows.len(), &behind[..]), (2, &[4][..])),
+                None => assert!(
+                    matches!(&rows[2..], [Row::WorkRollup { steps, .. }] if steps[..] == [4])
+                ),
             }
-        ));
-        assert_eq!(rows.len(), 6);
+        }
     }
 
     /// The names and new values of what a move sets.
@@ -602,31 +618,6 @@ mod steer_tests {
     }
 
     #[test]
-    fn finished_turn_does_not_add_rollup_when_opened() {
-        let turn = TurnId::new();
-        let items: Vec<Item> = (0..6)
-            .map(|i| thought(&turn, &format!("s{i}"), ItemStatus::Completed))
-            .collect();
-        let work: Vec<usize> = (0..items.len()).collect();
-        let units = build_work_units(&items, &work);
-        let mut rows = Vec::new();
-        push_work_rows(
-            &mut rows,
-            &items,
-            &turn,
-            units,
-            false,
-            &HashMap::new(),
-            |_| false,
-        );
-        assert_eq!(rows.len(), 6);
-        assert!(
-            rows.iter()
-                .all(|r| matches!(r, Row::WorkStep { active: false, .. }))
-        );
-    }
-
-    #[test]
     fn live_work_updates_append_instead_of_splicing_earlier_rows() {
         let old = vec![
             Row::Item(0),
@@ -638,6 +629,7 @@ mod steer_tests {
                     reads: 1,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkStep {
                 reasoning: Some(1),
@@ -658,6 +650,7 @@ mod steer_tests {
                     commands: 1,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkStep {
                 reasoning: Some(1),
@@ -681,7 +674,7 @@ mod steer_tests {
     }
 
     #[test]
-    fn rolling_window_shift_preserves_scrolled_up_step() {
+    fn a_fold_that_grows_preserves_the_scrolled_up_step() {
         let key = ItemId("rollup:t1:1".into());
         let old = vec![
             Row::Item(0),
@@ -692,11 +685,11 @@ mod steer_tests {
                     steps: 5,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkRollup {
                 key: key.clone(),
-                steps: 2,
-                tools: vec![],
+                steps: vec![1, 2],
                 expanded: false,
             },
             Row::WorkStep {
@@ -731,11 +724,11 @@ mod steer_tests {
                     steps: 6,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkRollup {
                 key,
-                steps: 3,
-                tools: vec![],
+                steps: vec![1, 2, 3],
                 expanded: false,
             },
             Row::WorkStep {
@@ -804,6 +797,19 @@ pub enum StoreEvent {
         turn_id: loft_protocol::TurnId,
         path: Option<String>,
     },
+    /// Show an artifact beside the chat.
+    OpenArtifact {
+        artifact_id: loft_protocol::ArtifactId,
+    },
+    /// A note of the project was saved or deleted.
+    NotesChanged { project_id: ProjectId },
+    /// An artifact of the project, or a comment on one, was made, changed or
+    /// deleted. `open_in`: its agent would like it open beside this chat.
+    ArtifactsChanged {
+        project_id: ProjectId,
+        artifact_id: loft_protocol::ArtifactId,
+        open_in: Option<ThreadId>,
+    },
     /// Show `url` in the side-panel browser.
     Browse { url: String },
     /// An agent is using one of `thread_id`'s browser tabs.
@@ -868,6 +874,20 @@ pub fn request_in<T: 'static>(
     cx: &mut Context<T>,
     then: impl FnOnce(&mut T, Result<Response, ErrorBody>, &mut Context<T>) + 'static,
 ) {
+    #[cfg(all(test, feature = "test-support"))]
+    {
+        crate::items::built::send(&body);
+        if let Some(engine) = store.read(cx).stand_in.clone() {
+            let result = engine(&body);
+            let held = crate::items::built::held();
+            cx.spawn(async move |this: WeakEntity<T>, cx: &mut AsyncApp| {
+                held.await;
+                let _ = this.update(cx, |this, cx| then(this, result, cx));
+            })
+            .detach();
+            return;
+        }
+    }
     let fut: std::pin::Pin<Box<dyn Future<Output = Result<Response, ErrorBody>>>> =
         match store.read(cx).client.clone() {
             Some(client) => Box::pin(client.request(body)),
@@ -1137,6 +1157,12 @@ pub struct AppStore {
     /// Harnesses with an in-flight `ListModels` request (value = generation).
     models_loading: HashMap<HarnessId, u64>,
     models_req_gen: u64,
+    /// The last time each agent's models were asked for.
+    models_asked: HashMap<HarnessId, u64>,
+    /// Agents whose models may be others by now: the engine was away.
+    models_old: std::collections::HashSet<HarnessId>,
+    /// Chats where something else pays than their agent's models say.
+    chat_pays: HashMap<HarnessId, std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>>,
     /// Installed CLIs (`ProbeHarness`).
     pub harness_status: HashMap<HarnessId, loft_protocol::HarnessStatus>,
     /// Answers in the engine's place.
@@ -1152,6 +1178,9 @@ pub struct AppStore {
     branches_loading: std::collections::HashSet<ProjectId>,
     /// Agents switched off in Settings (hidden from pickers).
     pub disabled_agents: std::collections::HashSet<String>,
+    /// What new threads of each of our own agents are set to start in
+    /// (`default_permission_mode`); `None`: what the agent does by itself.
+    pub usual_modes: HashMap<String, Option<loft_protocol::PermissionMode>>,
     /// User-defined `[[harness.acp]]` agents from `config.toml`.
     pub custom_acp: Vec<loft_config::CustomAcpConfig>,
     /// Cached Prompt Library templates per project (for inline `/` completion).
@@ -1167,10 +1196,6 @@ pub struct AppStore {
     pub worktrees_config: loft_config::WorktreeConfig,
     /// `[voice]` in the settings (dictation), kept current.
     pub voice: loft_config::VoiceConfig,
-    /// `[pricing]` in the settings: API prices over the built-in ones.
-    pub pricing: std::collections::BTreeMap<String, loft_config::ModelPrice>,
-    /// The model prices the daemon fetched (models.dev), as it last saved them.
-    pub price_catalog: Option<std::sync::Arc<loft_config::pricing::Catalog>>,
     /// Models left out of the pickers, per agent.
     pub hidden_models: HashMap<String, Vec<String>>,
     /// Terminal panes fed by `Topic::Terminal` subscriptions.
@@ -1315,6 +1340,9 @@ impl AppStore {
             model_errors: HashMap::new(),
             models_loading: HashMap::new(),
             models_req_gen: 0,
+            models_asked: HashMap::new(),
+            models_old: Default::default(),
+            chat_pays: HashMap::new(),
             harness_status: HashMap::new(),
             #[cfg(all(test, feature = "test-support"))]
             stand_in: None,
@@ -1323,6 +1351,7 @@ impl AppStore {
             branches: HashMap::new(),
             branches_loading: Default::default(),
             disabled_agents: Default::default(),
+            usual_modes: HashMap::new(),
             custom_acp: Vec::new(),
             prompts: HashMap::new(),
             prompts_loading: Default::default(),
@@ -1330,8 +1359,6 @@ impl AppStore {
             threads_config: Default::default(),
             worktrees_config: Default::default(),
             voice: Default::default(),
-            pricing: Default::default(),
-            price_catalog: None,
             hidden_models: HashMap::new(),
             terminals: HashMap::new(),
             terminal_subs: HashMap::new(),
@@ -1465,6 +1492,7 @@ impl AppStore {
         self.follow_agent_setups();
         self.follow_machines();
         self.models_loading.clear();
+        self.models_old = self.models.keys().cloned().collect();
         // Let the workspace and selected thread paint first before kicking off
         // CLI probes and model queries (each spawns agent subprocesses).
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1555,6 +1583,81 @@ impl AppStore {
     pub fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         if !self.models.get(&harness).is_some_and(|m| !m.is_empty()) {
             self.fetch_models(harness, cx);
+        } else if self.models_old.remove(&harness) {
+            self.models_changed(harness, cx);
+        }
+    }
+
+    /// The engine knows other models of `harness`, or that something else
+    /// pays for them. Nobody asked, so nothing says that they are loading.
+    fn models_changed(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        if !self.models.contains_key(&harness) && !self.models_loading.contains_key(&harness) {
+            // Nobody looked at them.
+            return;
+        }
+        self.models_req_gen += 1;
+        let seq = self.models_req_gen;
+        self.models_asked.insert(harness.clone(), seq);
+        let body = Request::ListModels {
+            harness: harness.clone(),
+            refresh: false,
+        };
+        self.request_result(body, cx, move |store, result, cx| {
+            if store.models_asked.get(&harness) == Some(&seq)
+                && let Ok(Response::Models {
+                    models,
+                    modes,
+                    chats,
+                }) = result
+            {
+                store.models_said(harness, models, modes, chats);
+                cx.notify();
+            }
+        });
+    }
+
+    fn models_said(
+        &mut self,
+        harness: HarnessId,
+        models: Vec<loft_protocol::ModelInfo>,
+        modes: Vec<loft_protocol::ModeInfo>,
+        chats: std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>,
+    ) {
+        self.modes.insert(harness.clone(), modes);
+        self.chat_pays.insert(harness.clone(), chats);
+        self.models.insert(harness, models);
+    }
+
+    /// What `thread`'s own session said pays for it, if that is something
+    /// else than its agent's models say. The inner `None`: it isn't known.
+    pub(crate) fn chat_pay(
+        &self,
+        thread: &ThreadId,
+        harness: &HarnessId,
+    ) -> Option<Option<&loft_protocol::Pay>> {
+        let chats = self.chat_pays.get(harness)?;
+        chats.get(thread).map(Option::as_ref)
+    }
+
+    /// What pays for `thread`, with the model it is on.
+    pub(crate) fn pay_of(&self, thread: &loft_protocol::Thread) -> Option<&loft_protocol::Pay> {
+        if let Some(own) = self.chat_pay(&thread.id, &thread.harness) {
+            return own;
+        }
+        let models = self.models.get(&thread.harness)?;
+        let used = models
+            .iter()
+            .find(|m| crate::model_picker::is_current(m, thread.model.as_deref()));
+        match used {
+            Some(model) => model.pay.as_ref(),
+            // One that isn't listed, where that makes no difference.
+            None => {
+                let first = models.first()?.pay.as_ref();
+                let is_one = models
+                    .iter()
+                    .all(|m| m.group.is_none() && m.pay.as_ref() == first);
+                first.filter(|_| is_one)
+            }
         }
     }
 
@@ -1575,6 +1678,7 @@ impl AppStore {
         self.models_req_gen += 1;
         let seq = self.models_req_gen;
         self.models_loading.insert(harness.clone(), seq);
+        self.models_asked.insert(harness.clone(), seq);
         cx.notify();
         let body = Request::ListModels {
             harness: harness.clone(),
@@ -1586,10 +1690,17 @@ impl AppStore {
             }
             store.models_loading.remove(&harness);
             match result {
-                Ok(Response::Models { models, modes }) => {
+                // (Something newer was asked for meanwhile.)
+                Ok(Response::Models { .. })
+                    if store.models_asked.get(&harness) != Some(&seq)
+                        && store.models.contains_key(&harness) => {}
+                Ok(Response::Models {
+                    models,
+                    modes,
+                    chats,
+                }) => {
                     store.model_errors.remove(&harness);
-                    store.modes.insert(harness.clone(), modes);
-                    store.models.insert(harness, models);
+                    store.models_said(harness, models, modes, chats);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -1634,18 +1745,6 @@ impl AppStore {
         self.threads_config = config.threads.clone();
         self.worktrees_config = config.worktrees.clone();
         self.voice = config.voice.clone();
-        self.pricing = config.pricing.clone();
-        let file = loft_config::pricing::catalog_file(&self.paths);
-        let fetched = self.price_catalog.as_ref().map(|c| c.fetched_at_ms);
-        if config.usage.price_catalog_url().is_none() {
-            self.price_catalog = None;
-        } else if let Some(catalog) = crate::host::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<loft_config::pricing::Catalog>(&text).ok())
-            .filter(|c| Some(c.fetched_at_ms) != fetched)
-        {
-            self.price_catalog = Some(std::sync::Arc::new(catalog));
-        }
         self.disabled_agents.clear();
         self.hidden_models.clear();
         self.custom_acp = config.harness.acp.clone();
@@ -1660,6 +1759,8 @@ impl AppStore {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
             }
+            let mode = usual_mode(&h.default_permission_mode);
+            self.usual_modes.insert(id.to_owned(), mode);
             if !h.hidden_models.is_empty() {
                 self.hidden_models
                     .insert(id.to_owned(), h.hidden_models.clone());
@@ -1866,6 +1967,15 @@ impl AppStore {
         });
     }
 
+    /// Whether a chat with `harness` has something under way.
+    fn is_at_work(&self, harness: &HarnessId) -> bool {
+        use loft_protocol::ThreadStatus::{Running, WaitingApproval};
+        self.workspace.threads.iter().any(|t| {
+            t.harness == *harness
+                && (matches!(t.status, Running | WaitingApproval) || t.is_waiting())
+        })
+    }
+
     /// Install the newer release of `harness`'s CLI (the daemon runs its
     /// package manager), with a progress toast until it's done.
     pub fn update_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
@@ -1886,19 +1996,14 @@ impl AppStore {
             cx.emit(StoreEvent::Progress { message: None });
             match result {
                 Ok(Response::HarnessStatus { status }) => {
-                    let message = match status.version.as_deref() {
-                        Some(v) => format!(
-                            "{name} updated to v{}",
-                            crate::settings::agents::short_version(v).unwrap_or(v.to_owned())
-                        ),
-                        None => format!("{name} updated"),
-                    };
+                    let (message, error) = crate::settings::agents::said_after_update(
+                        name,
+                        &status,
+                        store.is_at_work(&harness),
+                    );
                     store.harness_status.insert(harness.clone(), status);
                     store.refresh_models(harness, cx);
-                    cx.emit(StoreEvent::Notify {
-                        message,
-                        error: false,
-                    });
+                    cx.emit(StoreEvent::Notify { message, error });
                 }
                 Ok(_) => {}
                 Err(err) => store.fail(format!("Couldn't update {name}. {}", err.message), cx),
@@ -1934,6 +2039,24 @@ impl AppStore {
             self.page_subs.insert(sub, id.clone());
         }
         self.pages.insert(id, view);
+    }
+
+    /// Nobody waits for what is answered to this.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn tells_the_stand_in(&self, body: &Request) {
+        crate::items::built::send(body);
+        if let Some(engine) = &self.stand_in {
+            _ = engine(body);
+        }
+    }
+
+    /// Who looks at a page.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn page_shown(
+        &self,
+        id: &loft_protocol::PageId,
+    ) -> Option<Entity<crate::panel::page::PageView>> {
+        self.pages.get(id)?.upgrade()
     }
 
     pub fn forget_page(&mut self, id: &loft_protocol::PageId) {
@@ -2128,6 +2251,24 @@ impl AppStore {
             }
             ClientEvent::Event { sub_id, event } => {
                 if Some(sub_id) == self.ws_sub {
+                    match &event.event {
+                        Event::ModelsChanged { harness } => {
+                            self.models_changed(harness.clone(), cx);
+                        }
+                        Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
+                            project_id: project_id.clone(),
+                        }),
+                        Event::ArtifactsChanged {
+                            project_id,
+                            artifact_id,
+                            open_in,
+                        } => cx.emit(StoreEvent::ArtifactsChanged {
+                            project_id: project_id.clone(),
+                            artifact_id: artifact_id.clone(),
+                            open_in: open_in.clone(),
+                        }),
+                        _ => {}
+                    }
                     let before = match &event.event {
                         Event::ThreadUpdated { thread } => self
                             .workspace
@@ -2328,7 +2469,11 @@ impl AppStore {
                 .threads
                 .get(id)
                 .and_then(|t| t.read(cx).model.as_ref())
-                .and_then(|m| m.open_requests().map(|r| r.kind).next());
+                .and_then(|m| {
+                    // (`false` comes first: one that it waits for.)
+                    let first = m.open_requests().min_by_key(|r| r.is_held());
+                    first.map(|r| r.kind)
+                });
             // A browser tab it handed over (ADR-0017 §9): what for.
             let handover = thread.and_then(|t| t.handover.clone());
             let headline = if needs_you {
@@ -3167,6 +3312,11 @@ impl AppStore {
         }
     }
 
+    /// The engine isn't there. Whoever asked it something asks again when it is back.
+    pub(crate) fn is_away(&self) -> bool {
+        !matches!(self.conn, ConnState::Connected)
+    }
+
     /// The project's page. No agent starts: its coordinator does with the first message.
     pub fn open_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         if let Some(id) = self.coordinator(&project_id).map(|t| t.id.clone()) {
@@ -3201,7 +3351,8 @@ impl AppStore {
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
-        self.requests_just_came.borrow_mut().start_over();
+        let now = cx.background_executor().now();
+        self.requests_just_came.borrow_mut().start_over(now);
         let request = Request::PressCard {
             project_id,
             thread_id,
@@ -3478,7 +3629,9 @@ impl AppStore {
         #[cfg(all(test, feature = "test-support"))]
         if let Some(engine) = &self.stand_in {
             let result = engine(&body);
+            let held = crate::items::built::held();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                held.await;
                 let _ = this.update(cx, |store, cx| then(store, result, cx));
             })
             .detach();
@@ -3851,10 +4004,33 @@ impl AppStore {
     /// it then, whether or not this window is still open). If the daemon
     /// doesn't take it, it goes back to the composer.
     pub fn enqueue(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
+        self.queue(thread_id, message, None, cx);
+    }
+
+    /// What the person typed in the message box with the question `asked`
+    /// before them: the answer to that. If it no longer waits, a message.
+    pub fn answer(
+        &mut self,
+        thread_id: ThreadId,
+        asked: RequestId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(thread_id, message, Some(asked), cx);
+    }
+
+    fn queue(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        answers: Option<RequestId>,
+        cx: &mut Context<Self>,
+    ) {
         let body = Request::Enqueue {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
             attachments: message.attachments(),
+            answers,
         };
         self.hand_over(thread_id, message, body, cx, |_, _, _, _| false);
     }
@@ -3912,7 +4088,13 @@ impl AppStore {
         .detach();
     }
 
-    fn give_back(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
+    /// A message that reached nobody goes back to the message box.
+    pub(crate) fn give_back(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
         self.unsent
             .entry(thread_id.clone())
             .or_default()
@@ -4068,6 +4250,25 @@ impl AppStore {
         cx.notify();
     }
 
+    /// New threads of `agent`, one of our own, start in `mode` (`None`: as it
+    /// works by itself).
+    pub fn set_usual_mode(
+        &mut self,
+        agent: &HarnessId,
+        mode: Option<loft_protocol::PermissionMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ["harness", agent.as_str(), "default_permission_mode"];
+        let value = usual_mode_setting(mode);
+        if let Err(err) = crate::host::write_setting(&self.paths, &key, value) {
+            self.fail(format!("Couldn't save: {err:#}"), cx);
+            return;
+        }
+        self.usual_modes.insert(agent.as_str().to_owned(), mode);
+        self.request(Request::ReloadConfig, cx, |_, _, _| {});
+        cx.notify();
+    }
+
     pub fn set_model(
         &mut self,
         thread_id: ThreadId,
@@ -4125,7 +4326,7 @@ impl AppStore {
         decision: DecisionKind,
         cx: &mut Context<Self>,
     ) {
-        self.respond_with(thread_id, request_id, decision, None, cx);
+        self.respond_with(thread_id, request_id, decision, None, cx, |_, _| {});
     }
 
     /// Answer a request, with answers to its questions or feedback on its
@@ -4137,10 +4338,12 @@ impl AppStore {
         decision: DecisionKind,
         reply: Option<loft_protocol::RequestReply>,
         cx: &mut Context<Self>,
+        not_taken: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
-        self.requests_just_came.borrow_mut().start_over();
+        let now = cx.background_executor().now();
+        self.requests_just_came.borrow_mut().start_over(now);
         let sets_up_a_browser = decision == DecisionKind::AllowOnce
             && self.threads.get(&thread_id).is_some_and(|state| {
                 let model = state.read(cx).model.as_ref();
@@ -4153,25 +4356,27 @@ impl AppStore {
             decision,
             DecisionKind::AllowOnce | DecisionKind::AllowSession
         );
-        self.request(
-            Request::RespondRequest {
-                thread_id,
-                request_id,
-                decision,
-                reply,
-            },
-            cx,
-            move |store, _, cx| {
-                if sets_up_a_browser {
-                    store.browser_allowed(cx);
-                }
-                if allowed {
-                    // It may have been for the project's own commands: the
-                    // daemon is asked again, which keeps them.
-                    store.commands.retain(|_, listed| listed.is_none());
-                }
-            },
-        );
+        let request = Request::RespondRequest {
+            thread_id,
+            request_id,
+            decision,
+            reply,
+        };
+        self.request_result(request, cx, move |store, result, cx| {
+            if let Err(err) = result {
+                store.fail(err.message, cx);
+                not_taken(store, cx);
+                return;
+            }
+            if sets_up_a_browser {
+                store.browser_allowed(cx);
+            }
+            if allowed {
+                // It may have been for the project's own commands: the
+                // daemon is asked again, which keeps them.
+                store.commands.retain(|_, listed| listed.is_none());
+            }
+        });
     }
 
     /// Submit (or cancel) an out-of-band secret request. The value goes
@@ -4323,18 +4528,21 @@ pub enum Row {
     ToolGroup {
         members: Vec<usize>,
     },
-    /// A turn's work (thinking, tools, interim notes) under one header:
-    /// "Working for 12s" while it runs, "Worked for 1m 58s ›" after.
+    /// A turn's work (thinking, tools, interim notes) in one line: what the
+    /// agent does now while it runs, "Read 6 files · 1m 58s ›" after.
     Work {
         turn_ix: usize,
         open: bool,
         stats: WorkStats,
+        /// While it runs: the steps since the agent last said something
+        /// (item indices), folded behind this line.
+        behind: Vec<usize>,
     },
-    /// Older completed steps folded into one expandable bar during a running turn.
+    /// Steps of a running turn (item indices) that something else came
+    /// after, folded into one line.
     WorkRollup {
         key: ItemId,
-        steps: usize,
-        tools: Vec<usize>,
+        steps: Vec<usize>,
         expanded: bool,
     },
     /// One step of a turn's work on the timeline rail: an optional thought
@@ -4559,7 +4767,10 @@ pub struct ThreadState {
     pub(crate) card_changes: usize,
     /// Reports asked for in this window (`/context`, `/usage`); not saved.
     pub cards: Vec<InfoCard>,
-    /// Repaints while a turn runs (its elapsed time).
+    /// What a running turn's line says, and when to look at it again.
+    pub(crate) now_line: NowLine,
+    /// How far the clock of the computer the engine is on is ahead of ours.
+    engine_ahead_ms: Option<i64>,
     ticker: Option<gpui_kit::Task<()>>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
@@ -4615,6 +4826,8 @@ impl ThreadState {
             markdown: HashMap::new(),
             views: HashMap::new(),
             expanded: HashMap::new(),
+            now_line: NowLine::default(),
+            engine_ahead_ms: None,
             ticker: None,
             cards: Vec::new(),
             card_forms: HashMap::new(),
@@ -4922,9 +5135,12 @@ impl ThreadState {
             Row::WorkStep {
                 reasoning, tools, ..
             } => *reasoning == Some(ix) || tools.contains(&ix),
-            Row::WorkRollup { tools, .. } => tools.contains(&ix),
-            Row::Work { .. }
-            | Row::Waiting
+            // (Opened, each has a row of its own.)
+            Row::WorkRollup {
+                steps, expanded, ..
+            } => !expanded && steps.contains(&ix),
+            Row::Work { behind, .. } => behind.contains(&ix),
+            Row::Waiting
             | Row::TurnFooter { .. }
             | Row::Card(_)
             | Row::Limit
@@ -5024,32 +5240,35 @@ impl ThreadState {
                 } else {
                     ItemId(format!("work-live:{}", turn.id.0))
                 };
-                let open = self.expanded.get(&key).copied().unwrap_or(!done);
+                let open = self.expanded.get(&key).copied().unwrap_or(false);
                 let units = build_work_units(items, &work);
                 let stats = work_stats(items, &work, &units);
-                let line = Row::Work {
+                let line = |behind| Row::Work {
                     turn_ix,
                     open,
                     stats,
+                    behind,
                 };
                 // Over what was done; under what is being done, where the
                 // eye is, and not while it waits for an answer.
-                let mut live = None;
-                if done {
-                    rows.push(line);
-                } else if !waits_itself(model) {
-                    live = Some(line);
-                }
-                if open {
-                    push_work_rows(
+                if !done {
+                    let has_line = !waits_itself(model);
+                    let behind = push_live_rows(
                         &mut rows,
                         items,
                         &turn.id,
                         units,
-                        !done,
+                        has_line.then_some(open),
                         &self.expanded,
                         |i| has_open_approval(model, &items[i]),
                     );
+                    rows.extend(has_line.then(|| line(behind)));
+                    continue;
+                }
+                rows.push(line(Vec::new()));
+                if open {
+                    let steps = units.into_iter().map(|unit| unit.row(items, false));
+                    rows.extend(on_a_rail(steps.collect()));
                 } else {
                     let shown = shown_when_folded(items, &work, |i| {
                         (is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned))
@@ -5057,7 +5276,6 @@ impl ThreadState {
                     });
                     push_runs(&mut rows, items, &shown);
                 }
-                rows.extend(live);
             }
             if !done {
                 continue;
@@ -5095,9 +5313,10 @@ impl ThreadState {
                         .copied()
                         .min()
                         .is_some_and(|i| i >= card.after),
-                    Row::WorkRollup { tools, .. } => {
-                        tools.first().is_some_and(|i| *i >= card.after)
+                    Row::WorkRollup { steps, .. } => {
+                        steps.first().is_some_and(|i| *i >= card.after)
                     }
+                    Row::Work { behind, .. } => behind.last().is_some_and(|i| *i >= card.after),
                     _ => false,
                 })
                 .unwrap_or(rows.len());
@@ -5236,13 +5455,13 @@ impl ThreadState {
         } else {
             ItemId(format!("work-live:{}", turn.0))
         };
-        let open = self.expanded.get(&key).copied().unwrap_or(!done);
+        let open = self.expanded.get(&key).copied().unwrap_or(false);
         self.expanded.insert(key, !open);
         self.sync_rows(None, cx);
         cx.notify();
     }
 
-    /// Expand or collapse a rolling-window rollup of earlier steps.
+    /// Expand or collapse a running turn's earlier steps.
     pub fn toggle_rollup(&mut self, key: ItemId, cx: &mut Context<Self>) {
         let open = self.expanded.get(&key).copied().unwrap_or(false);
         self.expanded.insert(key, !open);
@@ -5250,32 +5469,43 @@ impl ThreadState {
         cx.notify();
     }
 
-    /// While a turn runs, repaint every second so "Working for 12s" ticks
-    /// (and "Thinking…" shows once a pause has lasted).
-    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
-        let running = self
-            .model
-            .as_ref()
-            .is_some_and(|m| m.running_turn().is_some());
-        if !running || self.ticker.is_some() {
+    /// The engine's time, for what began there.
+    pub(crate) fn engine_ms(&self, cx: &App) -> i64 {
+        clock_ms(cx) + self.engine_ahead_ms.unwrap_or(0)
+    }
+
+    /// While a turn runs: what its line says now, and a look at it again
+    /// when something on it may change, a second later at most.
+    fn look_at_line(&mut self, cx: &mut Context<Self>) {
+        self.ticker = None;
+        let now_ms = self.engine_ms(cx);
+        let running = self.model.as_ref().and_then(|model| {
+            let turn = model.running_turn()?;
+            Some((model, turn))
+        });
+        // After a wait for the person it starts anew.
+        let has_line = running.is_some_and(|(model, _)| !waits_itself(model));
+        if !has_line || self.now_line.turn.as_ref() != running.map(|(_, turn)| &turn.id) {
+            self.now_line = NowLine::default();
+        }
+        let Some((model, turn)) = running else {
+            return;
+        };
+        let mut wait = Duration::from_secs(1);
+        if has_line {
+            self.now_line.turn = Some(turn.id.clone());
+            let steps = running_steps(model, &turn.id);
+            wait = self.now_line.look(now_ms, &steps, turn, cx);
+        } else if !(model.items.iter()).any(|i| i.status == ItemStatus::InProgress && is_agent(i)) {
+            // (A helper's card counts its seconds.)
             return;
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |t, cx| {
-                    let running = t.model.as_ref().is_some_and(|m| m.running_turn().is_some());
-                    t.sync_rows(None, cx);
-                    cx.notify();
-                    if !running {
-                        t.ticker = None;
-                    }
-                    running
-                });
-                if !matches!(alive, Ok(true)) {
-                    break;
-                }
-            }
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |t, cx| {
+                t.look_at_line(cx);
+                cx.notify();
+            });
         }));
     }
 
@@ -5367,7 +5597,7 @@ impl ThreadState {
                 .or_else(|| tools.first().copied())
                 .and_then(item_id)
                 .unwrap_or(ScrollBookmark::Row(row_ix)),
-            Some(Row::WorkRollup { tools, .. }) => tools
+            Some(Row::WorkRollup { steps, .. }) => steps
                 .first()
                 .and_then(|i| item_id(*i))
                 .unwrap_or(ScrollBookmark::Row(row_ix)),
@@ -5424,7 +5654,7 @@ impl ThreadState {
         let was_following = self.scroller.read(cx).is_following_tail();
         let top_ix = self.scroller.read(cx).logical_scroll_top().item_ix;
         let old = self.rebuild_rows();
-        self.ensure_ticker(cx);
+        self.look_at_line(cx);
         self.fetch_turn_diffs(cx);
         let changed_row = changed_item.and_then(|id| self.row_of_item(id));
         let plan = plan_row_sync(&old, &self.rows, was_following, top_ix, changed_row, || {
@@ -5471,7 +5701,7 @@ impl ThreadState {
         self.model = Some(model);
         self.cards_changed(cx);
         let old = self.rebuild_rows();
-        self.ensure_ticker(cx);
+        self.look_at_line(cx);
         self.fetch_turn_diffs(cx);
         let count = self.rows.len();
         let wanted = self.reveal.take();
@@ -5533,6 +5763,10 @@ impl ThreadState {
         let Some(model) = self.model.as_mut() else {
             return;
         };
+        if self.elsewhere {
+            let ahead = env.at_ms - clock_ms(cx);
+            self.engine_ahead_ms = Some(ahead_by(self.engine_ahead_ms, ahead));
+        }
         let queued = model.queue.len();
         if !model.apply_event(env) {
             return;
@@ -5967,17 +6201,182 @@ pub(crate) fn is_noise(item: &loft_protocol::Item) -> bool {
     }
 }
 
-/// Recent steps kept visible in the rolling window while a turn runs.
-const ROLLING_WINDOW: usize = 3;
-/// Minimum older completed steps before folding them into a rollup bar.
-const MIN_ROLLUP_STEPS: usize = 2;
-
 enum WorkUnit {
     Step {
         reasoning: Option<usize>,
         tools: Vec<usize>,
     },
     Other(Row),
+}
+
+impl WorkUnit {
+    fn row(self, items: &[loft_protocol::Item], running: bool) -> Row {
+        let (reasoning, tools) = match self {
+            Self::Step { reasoning, tools } => (reasoning, tools),
+            Self::Other(row) => return row,
+        };
+        let active = running
+            && (reasoning.iter().chain(&tools)).any(|&i| items[i].status == ItemStatus::InProgress);
+        Row::WorkStep {
+            reasoning,
+            tools,
+            active,
+            first: false,
+            last: false,
+        }
+    }
+}
+
+/// What a running turn's line says (`aere-steps`), and since when its words
+/// stand there: new ones fade in.
+#[derive(Default)]
+pub(crate) struct NowLine {
+    turn: Option<loft_protocol::TurnId>,
+    line: aere_steps::Line,
+    /// By GPUI's clock.
+    verb_since: Option<Instant>,
+    rest_since: Option<Instant>,
+}
+
+impl NowLine {
+    /// Answers how long until the next look.
+    fn look(
+        &mut self,
+        now_ms: i64,
+        steps: &[aere_steps::Running],
+        turn: &loft_protocol::Turn,
+        cx: &App,
+    ) -> Duration {
+        let now = cx.background_executor().now();
+        let before = self.line.shown().cloned();
+        let again = self.line.look(now_ms, steps, turn.started_at_ms);
+        let (before, shown) = (before.as_ref(), self.line.shown());
+        if before.map(|s| &s.verb) != shown.map(|s| &s.verb) {
+            self.verb_since = Some(now);
+        }
+        let rest = |s: &aere_steps::Shown| (s.link, s.rest.clone(), s.more);
+        if before.map(rest) != shown.map(rest) {
+            self.rest_since = Some(now);
+        }
+        Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
+    }
+
+    pub(crate) fn shown(&self) -> Option<&aere_steps::Shown> {
+        self.line.shown()
+    }
+
+    /// How far its verb and what follows it have faded in, 0 to 1.
+    pub(crate) fn fades(&self, cx: &App) -> (f32, f32) {
+        const FADE: f32 = 0.18;
+        let now = cx.background_executor().now();
+        let fade = |since: Option<Instant>| {
+            since.map_or(1., |at| {
+                (now.duration_since(at).as_secs_f32() / FADE).min(1.)
+            })
+        };
+        (fade(self.verb_since), fade(self.rest_since))
+    }
+}
+
+/// What the agent does in its running turn, for its line. One that still
+/// runs from before its last words counts only while nothing newer runs.
+/// Helpers have cards of their own in the chat: they are named only while
+/// the agent does nothing else itself.
+fn running_steps(model: &ThreadModel, turn: &loft_protocol::TurnId) -> Vec<aere_steps::Running> {
+    /// So many at most: they are read at every event.
+    const NAMED: usize = 50;
+    let is_open = |item: &&loft_protocol::Item| item.status == ItemStatus::InProgress;
+    let (mut own, mut helpers) = (Vec::new(), Vec::new());
+    let items = (model.items.iter().rev())
+        .filter(|item| item.turn_id.as_ref() == Some(turn) && item.parent_id.is_none());
+    for item in items {
+        let is_words = matches!(
+            item.body,
+            ItemBody::AssistantMessage { .. } | ItemBody::UserMessage { .. }
+        );
+        if is_words && !own.is_empty() || own.len() == NAMED {
+            break;
+        }
+        if is_agent(item) {
+            helpers.extend(Some(item).filter(is_open));
+        } else if is_step_tool(item) && !is_noise(item) {
+            own.extend(Some(item).filter(is_open));
+        }
+    }
+    helpers.truncate(NAMED);
+    let named = if own.is_empty() { helpers } else { own };
+    named.into_iter().rev().filter_map(running_step).collect()
+}
+
+/// How far another computer's clock is ahead, now that an event says `now`. A late event only makes it look less, and one that was a moment
+/// on its way changes nothing: the line's clock is to go on evenly.
+fn ahead_by(before: Option<i64>, now: i64) -> i64 {
+    before.filter(|before| now <= before + 2000).unwrap_or(now)
+}
+
+#[test]
+fn a_late_event_doesnt_put_the_other_clock_back() {
+    let mut ahead = None;
+    for (now, expected) in [
+        (-60_000, -60_000), // the first one, a minute late
+        (5_000, 5_000),
+        (5_900, 5_000),
+        (-20_000, 5_000),
+        (9_000, 9_000),
+    ] {
+        ahead = Some(ahead_by(ahead, now));
+        assert_eq!(ahead, Some(expected));
+    }
+}
+
+/// This computer's time.
+fn clock_ms(cx: &App) -> i64 {
+    // A test puts it forward with GPUI's clock.
+    if cfg!(test) {
+        static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now = cx.background_executor().now();
+        let began = *BEGAN.get_or_init(|| now);
+        let (after, before) = (now.duration_since(began), began.duration_since(now));
+        return 1_700_000_000_000 + after.as_millis() as i64 - before.as_millis() as i64;
+    }
+    crate::items::now_ms()
+}
+
+fn running_step(item: &loft_protocol::Item) -> Option<aere_steps::Running> {
+    use aere_steps::Kind;
+    use loft_protocol::ToolKind;
+    let ItemBody::ToolCall {
+        tool,
+        tool_kind,
+        title,
+        input,
+        ..
+    } = &item.body
+    else {
+        return None;
+    };
+    let kind = match tool_kind {
+        ToolKind::Command => Kind::Command,
+        ToolKind::FileChange => Kind::Change,
+        ToolKind::FileRead => Kind::Read,
+        ToolKind::Search => Kind::Search,
+        ToolKind::WebFetch => Kind::Page,
+        ToolKind::Mcp => Kind::Mcp,
+        ToolKind::Subagent => Kind::Helper,
+        ToolKind::Todo => Kind::Todo,
+        ToolKind::Other => Kind::Other,
+    };
+    let words = aere_steps::words(aere_steps::Step {
+        kind,
+        tool,
+        title,
+        input,
+    });
+    Some(aere_steps::Running {
+        id: item.id.0.clone(),
+        words,
+        began: item.started_at_ms.unwrap_or(item.updated_at_ms),
+    })
 }
 
 fn is_step_tool(item: &loft_protocol::Item) -> bool {
@@ -5990,10 +6389,25 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 /// The agent waits for an answer; a helper of its own doing so leaves it
 /// at work.
 fn waits_itself(model: &ThreadModel) -> bool {
-    model.open_requests().any(|r| {
+    let mut asked = model.open_requests().filter(|r| !r.is_held());
+    asked.any(|r| {
         let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
         item.is_none_or(|i| i.parent_id.is_none())
     })
+}
+
+/// The mode a `default_permission_mode` says, `None` for the agent's own.
+fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
+    serde_json::from_value(serde_json::json!(setting)).ok()
+}
+
+/// `mode` as `default_permission_mode` has it.
+pub(crate) fn usual_mode_setting(
+    mode: Option<loft_protocol::PermissionMode>,
+) -> loft_config::SettingValue {
+    let said = mode.and_then(|mode| serde_json::to_value(mode).ok());
+    let said = said.as_ref().and_then(|mode| mode.as_str());
+    loft_config::SettingValue::Str(said.unwrap_or("harness-default").to_owned())
 }
 
 fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
@@ -6082,129 +6496,83 @@ fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit])
     stats
 }
 
-/// Emit rows for a turn's `work`: paired `WorkStep`s on a timeline rail, with
-/// older completed steps folded into a `WorkRollup` while the turn is running.
-#[allow(clippy::too_many_arguments)]
-fn push_work_rows(
+/// Emit rows for a running turn's work: what the agent said and its cards as
+/// they are, and the steps between them folded into one line each. Those
+/// since the last of them are answered instead: they are behind the line at
+/// the end, or on a rail over it when it is `open` (`None`: there is no such
+/// line now). A step that asks for permission is always there.
+fn push_live_rows(
     rows: &mut Vec<Row>,
     items: &[loft_protocol::Item],
     turn_id: &loft_protocol::TurnId,
     units: Vec<WorkUnit>,
-    running: bool,
+    open: Option<bool>,
     expanded: &HashMap<ItemId, bool>,
     open_approval: impl Fn(usize) -> bool,
-) {
-    let step_in_progress = |reasoning: Option<usize>, tools: &[usize]| -> bool {
-        reasoning.is_some_and(|i| items[i].status == ItemStatus::InProgress)
-            || tools
-                .iter()
-                .any(|&i| items[i].status == ItemStatus::InProgress)
-    };
-    let step_has_approval = |tools: &[usize]| -> bool { tools.iter().any(|&i| open_approval(i)) };
-
-    let total_steps = units
-        .iter()
-        .filter(|u| matches!(u, WorkUnit::Step { .. }))
-        .count();
-    let keep_from = if running && total_steps >= ROLLING_WINDOW + MIN_ROLLUP_STEPS {
-        let mut seen = 0usize;
-        let target = total_steps - ROLLING_WINDOW;
-        units
-            .iter()
-            .position(|u| {
-                if matches!(u, WorkUnit::Step { .. }) {
-                    if seen == target {
-                        return true;
-                    }
-                    seen += 1;
+) -> Vec<usize> {
+    let members = |run: &[WorkUnit]| -> Vec<usize> {
+        run.iter()
+            .flat_map(|unit| match unit {
+                WorkUnit::Step { reasoning, tools } => {
+                    reasoning.iter().chain(tools).copied().collect()
                 }
-                false
+                WorkUnit::Other(_) => Vec::new(),
             })
-            .unwrap_or(0)
-    } else {
-        0
+            .collect()
     };
-
-    let make_step = |reasoning: Option<usize>, tools: Vec<usize>| -> Row {
-        let active = running && step_in_progress(reasoning, &tools);
-        Row::WorkStep {
-            reasoning,
-            tools,
-            active,
-            first: false,
-            last: false,
-        }
-    };
-
-    let mut work_rows: Vec<Row> = Vec::with_capacity(units.len());
-    let mut folded_run: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
-
-    let flush_run = |run: &mut Vec<(Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
-        if run.is_empty() {
+    let steps = |run: Vec<WorkUnit>| run.into_iter().map(|unit| unit.row(items, true));
+    let fold = |run: &mut Vec<WorkUnit>, out: &mut Vec<Row>| {
+        let run = std::mem::take(run);
+        let folded = members(&run);
+        let Some(first) = folded.first() else {
             return;
-        }
-        if run.len() >= MIN_ROLLUP_STEPS {
-            let first_item = run[0]
-                .0
-                .or_else(|| run[0].1.first().copied())
-                .map(|i| items[i].id.0.as_str())
-                .unwrap_or("0");
-            let key = ItemId(format!("rollup:{}:{first_item}", turn_id.0));
-            let is_open = expanded.get(&key).copied().unwrap_or(false);
-            let rollup_tools: Vec<usize> = run
-                .iter()
-                .flat_map(|(_, tools)| tools.iter().copied())
-                .collect();
-            out.push(Row::WorkRollup {
-                key,
-                steps: run.len(),
-                tools: rollup_tools,
-                expanded: is_open,
-            });
-            if is_open {
-                for (reasoning, tools) in run.drain(..) {
-                    out.push(make_step(reasoning, tools));
-                }
-            } else {
-                run.clear();
-            }
-        } else {
-            for (reasoning, tools) in run.drain(..) {
-                out.push(make_step(reasoning, tools));
-            }
+        };
+        let key = ItemId(format!("rollup:{}:{}", turn_id.0, items[*first].id.0));
+        let is_open = expanded.get(&key).copied().unwrap_or(false);
+        out.push(Row::WorkRollup {
+            key,
+            steps: folded,
+            expanded: is_open,
+        });
+        if is_open {
+            out.extend(steps(run));
         }
     };
 
-    for (unit_ix, unit) in units.into_iter().enumerate() {
-        match unit {
-            WorkUnit::Step { reasoning, tools }
-                if unit_ix < keep_from
-                    && !step_in_progress(reasoning, &tools)
-                    && !step_has_approval(&tools) =>
-            {
-                folded_run.push((reasoning, tools));
-            }
-            WorkUnit::Step { reasoning, tools } => {
-                flush_run(&mut folded_run, &mut work_rows);
-                work_rows.push(make_step(reasoning, tools));
-            }
-            WorkUnit::Other(row) => {
-                flush_run(&mut folded_run, &mut work_rows);
-                work_rows.push(row);
-            }
+    let mut out: Vec<Row> = Vec::with_capacity(units.len());
+    let mut run: Vec<WorkUnit> = Vec::new();
+    for unit in units {
+        let folds = matches!(&unit, WorkUnit::Step { tools, .. }
+            if !tools.iter().any(|&i| open_approval(i)));
+        if folds {
+            run.push(unit);
+        } else {
+            fold(&mut run, &mut out);
+            out.push(unit.row(items, true));
         }
     }
-    flush_run(&mut folded_run, &mut work_rows);
+    let mut behind = Vec::new();
+    match open {
+        Some(true) => out.extend(steps(run)),
+        Some(false) => behind = members(&run),
+        None => fold(&mut run, &mut out),
+    }
+    rows.extend(on_a_rail(out));
+    behind
+}
 
-    for i in 0..work_rows.len() {
-        let prev_step = i > 0 && matches!(work_rows[i - 1], Row::WorkStep { .. });
-        let next_step = i + 1 < work_rows.len() && matches!(work_rows[i + 1], Row::WorkStep { .. });
-        if let Row::WorkStep { first, last, .. } = &mut work_rows[i] {
-            *first = !prev_step;
-            *last = !next_step;
+/// Steps next to each other share one rail.
+fn on_a_rail(mut rows: Vec<Row>) -> Vec<Row> {
+    let is_step: Vec<bool> = (rows.iter())
+        .map(|row| matches!(row, Row::WorkStep { .. }))
+        .collect();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if let Row::WorkStep { first, last, .. } = row {
+            *first = i == 0 || !is_step[i - 1];
+            *last = !is_step.get(i + 1).copied().unwrap_or(false);
         }
     }
-    rows.extend(work_rows);
+    rows
 }
 
 /// Rows for a list of top-level items: consecutive tool calls fold into
@@ -6242,3 +6610,21 @@ type StandIn = std::rc::Rc<dyn Fn(&Request) -> Result<Response, ErrorBody>>;
 #[cfg(all(test, feature = "test-support"))]
 #[path = "window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+mod usual_mode_tests {
+    use super::{usual_mode, usual_mode_setting};
+    use loft_config::SettingValue;
+
+    #[test]
+    fn the_usual_mode_is_read_as_it_was_written() {
+        let modes = crate::model_picker::MODES;
+        assert!(modes.contains(&None) && modes.len() > 4);
+        for mode in modes {
+            let SettingValue::Str(setting) = usual_mode_setting(mode) else {
+                panic!("{mode:?} isn't words");
+            };
+            assert_eq!(usual_mode(&setting), mode, "{setting}");
+        }
+    }
+}

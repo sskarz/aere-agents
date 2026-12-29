@@ -19,8 +19,8 @@ use crate::worktrees::blocking;
 use crate::{Core, CoreResult, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, ProjectId, PullRequestState, Response, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace, WorktreeLeftover,
+    ErrorBody, ErrorCode, Event, ProjectId, PullRequestState, Response, Thread, ThreadId,
+    ThreadStatus, ThreadWorkspace, WorktreeLeftover,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -320,7 +320,14 @@ impl Core {
             // Archiving stamps the time (for `delete_archived_after_days`).
             thread.updated_at_ms = loft_store::now_ms();
         }
-        self.save_thread(&thread)?;
+        let mut events = match thread.status {
+            ThreadStatus::Archived => self.end_what_ran(id)?,
+            _ => Vec::new(),
+        };
+        events.push(Event::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        self.commit(events)?;
         Ok(Response::Thread { thread })
     }
 

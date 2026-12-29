@@ -266,6 +266,9 @@ pub struct WorkspaceView {
         ),
     >,
     picker_open: bool,
+    /// The menu of what the agent may do.
+    mode_menu_open: bool,
+    pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
     /// The forms for open questions and plans (kept while open, so what
@@ -467,6 +470,10 @@ impl WorkspaceView {
                 just_came.borrow_mut().typed(now);
             }),
         ];
+        let usage_card = {
+            let store = store.clone();
+            cx.new(|_| crate::usage_card::UsageCard::new(store))
+        };
         Self {
             focus: cx.focus_handle(),
             store,
@@ -518,6 +525,8 @@ impl WorkspaceView {
             preview_room: Default::default(),
             model_pickers: HashMap::new(),
             picker_open: false,
+            mode_menu_open: false,
+            usage_card,
             branch_picker: None,
             branch_picker_open: false,
             draft_saves: HashMap::new(),
@@ -616,6 +625,22 @@ impl WorkspaceView {
                     panel.open_turn_diff(&t, u, path, window, cx)
                 });
             }
+            StoreEvent::OpenArtifact { artifact_id } => {
+                if let Some(thread_id) = self.store.read(cx).selected.clone() {
+                    self.open_panel();
+                    let id = artifact_id.clone();
+                    self.panel.update(cx, |panel, cx| {
+                        panel.open_artifact(&thread_id, id, window, cx)
+                    });
+                }
+            }
+            StoreEvent::ArtifactsChanged {
+                artifact_id,
+                open_in: Some(thread_id),
+                ..
+            } => self.show_artifact(thread_id, artifact_id, window, cx),
+            // (The project's own tabs hear of these.)
+            StoreEvent::ArtifactsChanged { .. } | StoreEvent::NotesChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
                 self.open_panel();
                 let (t, i) = (thread_id.clone(), item_id.clone());
@@ -1683,7 +1708,7 @@ impl WorkspaceView {
             _ => match dev {
                 "branches" => self.branch_picker_open = true,
                 "work" => {
-                    // Unfold every finished turn's work.
+                    // Unfold every turn's work.
                     self.sides.open = false;
                     let turns: Vec<_> = thread
                         .read(cx)
@@ -1731,6 +1756,10 @@ impl WorkspaceView {
                     let picker = self.model_picker_for(&thread_id, window, cx);
                     picker.update(cx, |p, cx| p.reset(window, cx));
                     self.picker_open = true;
+                }
+                "modes" => {
+                    self.sides.open = false;
+                    self.mode_menu_open = true;
                 }
                 "changes" => self
                     .panel
@@ -2493,7 +2522,7 @@ impl WorkspaceView {
         let already =
             self.sides.is_out() && self.panel.read(cx).active_tab(cx).as_ref() == Some(&tab);
         if already {
-            self.sides.open = false;
+            self.toggle_panel(cx);
         } else {
             self.open_panel();
             self.panel
@@ -2548,11 +2577,7 @@ impl WorkspaceView {
             });
             self.observed.insert(id.clone(), sub);
         }
-        let placeholder_now = thread
-            .read(cx)
-            .model
-            .as_ref()
-            .map(|m| composer_placeholder(&m.thread));
+        let placeholder_now = thread.read(cx).model.as_ref().map(composer_placeholder);
         if let Some(c) = self.composers.get(&id).cloned() {
             // Keep the placeholder in sync: a suggestion came or went, or
             // the agent changed.
@@ -2741,6 +2766,10 @@ impl WorkspaceView {
                     self.picker_open = true;
                     true
                 }
+                "/permissions" => {
+                    self.mode_menu_open = true;
+                    true
+                }
                 "/diff" => {
                     self.open_tab(Tab::Changes, window, cx);
                     true
@@ -2850,7 +2879,8 @@ impl WorkspaceView {
         let images = self.attachments.remove(thread_id).unwrap_or_default();
         // Pasted blocks follow what was typed.
         let mut parts = Vec::new();
-        if !typed.is_empty() {
+        let is_typed = !typed.is_empty();
+        if is_typed {
             parts.push(typed);
         }
         parts.extend(pasted.into_iter().map(|p| p.trim_end().to_owned()));
@@ -2869,20 +2899,67 @@ impl WorkspaceView {
         let message = crate::store::Outgoing::new(text, images);
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
-        if self.is_running(thread_id, cx) {
-            self.store.update(cx, |store, cx| {
+        // Into the running turn is still that, with a question open too.
+        let answers = (is_typed && !steer).then(|| self.answered_by(thread_id, &message.text, cx));
+        match answers.flatten() {
+            Some((_, Some(form))) => {
+                // An answer is words. Its files go before it.
+                if !message.images.is_empty() {
+                    let files = "This goes with my answer.".into();
+                    let files = crate::store::Outgoing::new(files, message.images);
+                    self.store
+                        .update(cx, |store, cx| store.steer(id, files, cx));
+                }
+                form.update(cx, |form, cx| form.say(message.text, window, cx));
+            }
+            Some((asked, None)) => {
+                self.store
+                    .update(cx, |store, cx| store.answer(id, asked, message, cx));
+            }
+            None if self.is_running(thread_id, cx) => self.store.update(cx, |store, cx| {
                 if steer {
                     store.steer(id, message, cx);
                 } else {
                     // The daemon sends it when the current turn completes.
                     store.enqueue(id, message, cx);
                 }
-            });
-        } else {
-            self.store.update(cx, |store, cx| {
-                store.send_outgoing(id, message, cx);
-            });
+            }),
+            None => {
+                self.store.update(cx, |store, cx| {
+                    store.send_outgoing(id, message, cx);
+                });
+            }
         }
+    }
+
+    /// The question that `message` answers, which the person had time to read; and
+    /// its form when that takes the answer. (Else the engine does: one
+    /// question, and nothing begun in its form.)
+    fn answered_by(
+        &self,
+        thread_id: &ThreadId,
+        message: &str,
+        cx: &App,
+    ) -> Option<(
+        loft_protocol::RequestId,
+        Option<Entity<crate::ask::AskForm>>,
+    )> {
+        if !loft_protocol::can_be_answer(message) {
+            return None;
+        }
+        let store = self.store.read(cx);
+        let asked = question_in(store.threads.get(thread_id)?.read(cx).model.as_ref()?)?;
+        let just_came = store.requests_just_came.borrow();
+        let now = cx.background_executor().now();
+        if !just_came.was_there_to_read(&asked.id, now) {
+            return None;
+        }
+        let form = self.ask_forms.get(&asked.id)?;
+        if form.read(cx).is_sent() {
+            return None;
+        }
+        let takes_it = form.read(cx).takes_a_message(cx);
+        Some((asked.id.clone(), takes_it.then(|| form.clone())))
     }
 
     /// The thread at a glance: a tick per message you sent, down the left
@@ -3475,14 +3552,31 @@ impl WorkspaceView {
         };
         // Drop forms whose request is no longer open anywhere.
         let store = self.store.read(cx);
+        let mut unsent = Vec::new();
         self.ask_forms.retain(|id, form| {
-            let thread_id = &form.read(cx).request.thread_id;
-            store
+            let form = form.read(cx);
+            let thread_id = &form.request.thread_id;
+            let is_open = store
                 .threads
                 .get(thread_id)
                 .and_then(|t| t.read(cx).model.as_ref())
-                .is_some_and(|m| m.open_requests().any(|r| &r.id == id))
+                .is_some_and(|m| m.open_requests().any(|r| &r.id == id));
+            if !is_open && let Some(words) = form.said_in_vain() {
+                unsent.push((thread_id.clone(), words));
+            }
+            is_open
         });
+        if !unsent.is_empty() {
+            let store = self.store.clone();
+            cx.defer(move |cx| {
+                store.update(cx, |store, cx| {
+                    for (thread_id, words) in unsent {
+                        let words = crate::store::Outgoing::new(words, Vec::new());
+                        store.give_back(thread_id, words, cx);
+                    }
+                });
+            });
+        }
         let mut forms = Vec::new();
         for req in open {
             let form = match self.ask_forms.get(&req.id) {
@@ -3522,6 +3616,19 @@ impl WorkspaceView {
         use gpui_kit::component::WindowExt as _;
         // The card is drawn, but behind something.
         if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        // What has the keys is somebody else's page, or a device: the key is
+        // for that, and may have been asked for there. Or it is a note or a
+        // comment that is being written.
+        let elsewhere = [
+            crate::panel::page::KEY_CONTEXT,
+            crate::panel::device::KEY_CONTEXT,
+            crate::project::KEY_CONTEXT,
+        ];
+        let within = window.context_stack();
+        if (within.iter()).any(|at| elsewhere.iter().any(|name| at.contains(name))) {
+            cx.propagate();
             return;
         }
         let on_screen = self.store.read(cx).requests_on_screen.clone();
@@ -4929,7 +5036,7 @@ impl WorkspaceView {
                     self.sides.is_out(),
                     p,
                     cx.listener(|this, _, _, cx| {
-                        this.toggle_panel();
+                        this.toggle_panel(cx);
                         cx.notify();
                     }),
                 )))
@@ -5194,7 +5301,7 @@ impl WorkspaceView {
                     }))
                     .child(crate::items::approval_card(
                         req,
-                        model.only_open_request().is_some(),
+                        model.is_only_request(&req.id),
                         &self.store,
                         p,
                         &model.thread.cwd,
@@ -5238,17 +5345,21 @@ impl WorkspaceView {
             .unwrap_or_default();
         // The model in use: the chosen one (by alias or resolved id), else
         // the agent's default.
-        let model_name = match model.thread.model.clone() {
-            Some(m) => known_models
-                .iter()
-                .find(|k| k.id == m || k.resolved_id.as_deref() == Some(m.as_str()))
-                .map(|k| k.display_name.clone())
-                .unwrap_or_else(|| pretty_model(&m)),
-            None => known_models
-                .iter()
-                .find(|k| k.is_default)
-                .map(|k| k.display_name.clone())
-                .unwrap_or_else(|| harness_name(&model.thread.harness).into()),
+        let used = known_models.iter().find(|k| {
+            let chosen = model.thread.model.as_deref();
+            crate::model_picker::is_current(k, chosen)
+        });
+        let full_name = match (used, &model.thread.model) {
+            (Some(used), _) => used.display_name.clone(),
+            (None, Some(chosen)) => pretty_model(chosen),
+            (None, None) => harness_name(&model.thread.harness).into(),
+        };
+        let pay = self.store.read(cx).pay_of(&model.thread).cloned();
+        // What pays says more than whom it comes from, which the tooltip
+        // and the list say.
+        let model_name = match used.filter(|_| pay.is_some()) {
+            Some(used) => used.short_name().to_owned(),
+            None => full_name.clone(),
         };
         let effort_name = model
             .thread
@@ -5260,9 +5371,18 @@ impl WorkspaceView {
             use loft_protocol::mode_of;
             let modes = self.store.read(cx).modes_of(&model.thread);
             let (level, id) = mode_of(&model.thread, modes);
+            let mode = loft_protocol::picked_mode(modes, level, id);
             // One of unknown reach is shown by its name alone.
             let known = level.filter(|_| !model.thread.mode_unsure);
-            level.map(|_| (known, mode_name(modes, level, id)))
+            let name = match level {
+                Some(_) => mode_name(modes, level, id),
+                None => "Default".into(),
+            };
+            let icon = match mode {
+                None => crate::model_picker::mode_icon(known),
+                mode => crate::mode_menu::icon(mode),
+            };
+            (icon, known, name)
         };
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();
@@ -5784,20 +5904,36 @@ impl WorkspaceView {
                                                             }),
                                                         )
                                                     })
-                                                    .child(self.model_picker_button(
-                                                        &thread_id,
-                                                        &harness,
-                                                        model_name,
-                                                        effort_name,
-                                                        current_mode,
-                                                        roomy,
-                                                        p,
-                                                        window,
-                                                        cx,
-                                                    ))
-                                                    .children(self.context_button(
-                                                        &thread_id, &harness, p, cx,
-                                                    )),
+                                                    .children({
+                                                        let model = self.model_picker_button(
+                                                            &thread_id,
+                                                            &harness,
+                                                            (model_name, full_name, pay),
+                                                            effort_name,
+                                                            roomy,
+                                                            p,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        let mode = self.mode_button(
+                                                            &thread_id,
+                                                            current_mode,
+                                                            roomy,
+                                                            p,
+                                                            cx,
+                                                        );
+                                                        // What gives way is the last.
+                                                        if roomy {
+                                                            [model, mode]
+                                                        } else {
+                                                            [mode, model]
+                                                        }
+                                                    })
+                                                    .children(
+                                                        self.usage_button(
+                                                            &thread_id, &harness, p, cx,
+                                                        ),
+                                                    ),
                                             )
                                             .child(
                                                 h_flex()
@@ -6188,16 +6324,14 @@ impl WorkspaceView {
         picker
     }
 
-    /// The agent, its model, mode and effort under the message; opens the
-    /// picker.
+    /// The agent, its model and effort under the message; opens the picker.
     #[allow(clippy::too_many_arguments)]
     fn model_picker_button(
         &mut self,
         thread_id: &ThreadId,
         harness: &HarnessId,
-        model_name: String,
+        (model_name, full_name, pay): (String, String, Option<loft_protocol::Pay>),
         effort_name: Option<String>,
-        mode: Option<(Option<loft_protocol::PermissionMode>, SharedString)>,
         roomy: bool,
         p: &Palette,
         window: &mut Window,
@@ -6209,47 +6343,68 @@ impl WorkspaceView {
         let focus = picker.read(cx).search_focus(cx);
         let open = self.picker_open && self.rendering_focused;
         let agent = harness_name(harness);
-        let words = [
-            (roomy || model_name == agent).then(|| (agent.to_owned(), p.foreground)),
-            (model_name != agent).then_some((model_name, p.foreground)),
-            // The permission mode, when one is chosen.
-            mode.map(|(level, name)| {
-                let full = level == Some(loft_protocol::PermissionMode::FullAccess);
-                let color = if full { p.warning } else { p.foreground };
-                (name.to_string(), color)
-            }),
-            effort_name.map(|effort| (effort, p.foreground)),
-        ];
+        let place = format!("chat {}", thread_id.as_str());
+        let tag = pay.as_ref().map(|pay| crate::pay::tag(&place, pay, p));
+        let tip = crate::pay::tip(&full_name, pay.as_ref());
+        // The model with what pays for it, which is always whole: the name
+        // gives way.
+        let least = px(5. * model_name.chars().count().min(8) as f32);
+        let model = h_flex()
+            .min_w_0()
+            .gap(px(7.))
+            .child(
+                div()
+                    .min_w(least)
+                    .truncate()
+                    .text_color(p.foreground)
+                    .child(if model_name == agent {
+                        agent.to_owned()
+                    } else {
+                        model_name.clone()
+                    }),
+            )
+            .children(tag)
+            .into_any_element();
+        let (first, then) = if roomy && model_name != agent {
+            let agent = div().flex_none().text_color(p.foreground).child(agent);
+            (agent.into_any_element(), Some(model))
+        } else {
+            (model, None)
+        };
+        let words = [effort_name.map(|effort| (effort, p.foreground))];
         let trigger = Button::new("model-picker")
             .cursor_pointer()
             .ghost()
             .small()
+            // (A button by itself never gives way.)
+            .flex_shrink_1()
+            .min_w_0()
+            .tooltip(tip)
             .child(
                 h_flex()
+                    .min_w_0()
                     .gap(px(14.))
                     .items_center()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(
                         h_flex()
+                            .min_w_0()
                             .gap(px(7.))
                             .items_center()
-                            .child(crate::brand::agent_logo(harness.as_str(), px(16.), p))
-                            .children(
-                                words
-                                    .iter()
-                                    .flatten()
-                                    .take(1)
-                                    .cloned()
-                                    .map(|(word, color)| div().text_color(color).child(word)),
-                            ),
+                            .child(div().flex_none().child(crate::brand::agent_logo(
+                                harness.as_str(),
+                                px(16.),
+                                p,
+                            )))
+                            .child(first),
                     )
+                    .children(then)
                     .children(
                         words
                             .into_iter()
                             .flatten()
-                            .skip(1)
-                            .map(|(word, color)| div().text_color(color).child(word)),
+                            .map(|(word, color)| div().flex_none().text_color(color).child(word)),
                     )
                     .child(
                         Icon::new(if open {
@@ -6261,6 +6416,8 @@ impl WorkspaceView {
                         .text_color(p.muted_foreground),
                     ),
             );
+        #[cfg(all(test, feature = "test-support"))]
+        let trigger = trigger.debug_selector(|| "model-picker".into());
         Popover::new("model-picker-popover")
             .anchor(gpui_kit::Anchor::BottomLeft)
             .offset(px(8.))
@@ -6280,245 +6437,105 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }))
+            .trigger_style(gpui_kit::StyleRefinement::default().flex().min_w_0())
             .trigger(trigger)
             .content(move |_, _, _| picker.clone())
             .into_any_element()
     }
 
-    /// How full the agent's context is, once that matters. It opens the
-    /// thread's numbers and the compact-when-idle switch.
-    fn context_button(
+    /// What the agent may do without asking; opens the menu of its modes.
+    fn mode_button(
+        &self,
+        thread_id: &ThreadId,
+        (icon, level, name): (
+            IconName,
+            Option<loft_protocol::PermissionMode>,
+            SharedString,
+        ),
+        roomy: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::popover::Popover;
+        let open = self.mode_menu_open && self.rendering_focused;
+        let color = crate::mode_menu::color(level, p);
+        let trigger = Button::new("mode-menu")
+            .cursor_pointer()
+            .ghost()
+            .small()
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(Icon::new(icon).small())
+                    .when(roomy, |d| {
+                        d.child(div().max_w(px(180.)).truncate().child(name))
+                    }),
+            );
+        let (store, id) = (self.store.clone(), thread_id.clone());
+        Popover::new("mode-menu-popover")
+            .anchor(gpui_kit::Anchor::BottomLeft)
+            .offset(px(8.))
+            .p_0()
+            .open(open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.mode_menu_open = *open;
+                cx.notify();
+            }))
+            .trigger(trigger)
+            .content(move |_, window, cx| crate::mode_menu::menu(&store, &id, window, cx))
+            .into_any_element()
+    }
+
+    /// Opens what the chat used, once its agent said something of it. How
+    /// full the context is stands here in words when that matters.
+    fn usage_button(
         &self,
         thread_id: &ThreadId,
         harness: &HarnessId,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        use gpui_kit::component::Disableable as _;
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::popover::Popover;
-        let store = self.store.clone();
-        let id = thread_id.clone();
-        let stats = thread_stats(&store, &id, cx)?;
-        let fraction = stats.fraction().filter(|f| *f >= CONTEXT_SHOWN)?;
-        let trigger = Button::new("context")
-            .cursor_pointer()
-            .ghost()
-            .small()
-            .child(
+        let full = crate::usage_card::glance(self.store.read(cx), thread_id, cx)?;
+        let trigger = Button::new("usage").cursor_pointer().ghost().small();
+        #[cfg(all(test, feature = "test-support"))]
+        let trigger = trigger.debug_selector(|| "usage".into());
+        let trigger = if full >= crate::usage_card::FULL {
+            trigger.child(
                 div()
                     .text_sm()
-                    .text_color(context_color(Some(fraction), p))
-                    .child(format!("Context {}%", (fraction * 100.).round() as i64)),
-            );
-        let agent = harness_name(harness);
-        let compacts = crate::model_picker::can_compact(harness);
+                    .text_color(crate::usage_card::full_color(full, p))
+                    .child(format!("Context {}%", (full * 100.).round() as i64)),
+            )
+        } else {
+            trigger.icon(Icon::new(IconName::Gauge).text_color(p.muted_foreground))
+        };
+        let card = self.usage_card.clone();
+        let (id, harness) = (thread_id.clone(), harness.clone());
         Some(
-            Popover::new("context-popover")
+            Popover::new("usage-popover")
                 .anchor(gpui_kit::Anchor::BottomLeft)
                 .offset(px(8.))
                 .p_0()
                 .trigger(trigger)
-                .content(move |_, window, cx| {
-                    let p = Palette::of(cx);
-                    let card_w = theme::popover_width(window, 340.);
-                    let stats = thread_stats(&store, &id, cx).unwrap_or_default();
-                    let fraction = stats.fraction();
-                    let color = context_color(fraction, &p);
-                    let numbers = match (stats.context, fraction) {
-                        (Some(c), Some(f)) => format!(
-                            "{}% · {} / {}",
-                            (f * 100.).round() as i64,
-                            short_tokens(c.tokens),
-                            short_tokens(c.window.unwrap_or_default())
-                        ),
-                        (Some(c), None) => format!("{} tokens", short_tokens(c.tokens)),
-                        (None, _) => "Not reported yet".into(),
-                    };
-                    let row = |label: &'static str, value: String, p: &Palette| {
-                        h_flex()
-                            .items_center()
-                            .text_xs()
-                            .child(div().flex_1().text_color(p.muted_foreground).child(label))
-                            .child(div().text_color(p.foreground).child(value))
-                    };
-                    let total = stats.total();
-                    let split = [
-                        (stats.input, "input"),
-                        (stats.cache_read, "cached"),
-                        (stats.cache_write, "cache write"),
-                        (stats.output, "output"),
-                    ]
-                    .iter()
-                    .filter(|(n, _)| *n > 0)
-                    .map(|(n, what)| format!("{} {what}", short_tokens(*n)))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                    v_flex()
-                        .w(card_w)
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .px_3()
-                                .py_2p5()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .text_sm()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child("Context window"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.muted_foreground)
-                                                .child(numbers),
-                                        ),
-                                )
-                                .when_some(fraction, |d, f| {
-                                    d.child(
-                                        div().h(px(6.)).w_full().rounded_full().bg(p.muted).child(
-                                            div()
-                                                .h_full()
-                                                .rounded_full()
-                                                .w(gpui_kit::relative(f.clamp(0., 1.)))
-                                                .bg(color),
-                                        ),
-                                    )
-                                })
-                                .when(compacts, |d| {
-                                    let busy = store
-                                        .read(cx)
-                                        .threads
-                                        .get(&id)
-                                        .and_then(|t| t.read(cx).model.as_ref())
-                                        .is_some_and(|m| {
-                                            use loft_protocol::ThreadStatus;
-                                            !matches!(m.thread.status, ThreadStatus::Idle | ThreadStatus::Error)
-                                        });
-                                    let (store, id) = (store.clone(), id.clone());
-                                    let popover = cx.entity().downgrade();
-                                    d.child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(
-                                                // Wraps, so the button
-                                                // beside it keeps its room.
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(p.muted_foreground)
-                                                    .child(format!(
-                                                        "{agent} also compacts by itself when the context fills up."
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("context-compact-now")
-                                                    .flex_none()
-                                                    .cursor_pointer()
-                                                    .outline()
-                                                    .xsmall()
-                                                    .icon(IconName::FoldVertical)
-                                                    .label("Compact now")
-                                                    .disabled(busy)
-                                                    .tooltip(if busy {
-                                                        "Waits for the running turn to end"
-                                                    } else {
-                                                        "Summarize the conversation so far (/compact)"
-                                                    })
-                                                    .on_click(move |_, window, cx| {
-                                                        let id = id.clone();
-                                                        store.update(cx, |s, cx| {
-                                                            s.send_message(
-                                                                id,
-                                                                "/compact".into(),
-                                                                Vec::new(),
-                                                                cx,
-                                                            )
-                                                        });
-                                                        // Done here: close the popover.
-                                                        let _ = popover.update(cx, |s, cx| {
-                                                            s.dismiss(window, cx)
-                                                        });
-                                                    }),
-                                            ),
-                                    )
-                                }),
-                        )
-                        // What the thread has cost so far.
-                        .when(total > 0 || stats.cost.is_some(), |d| {
-                            d.child(
-                                v_flex()
-                                    .gap_1()
-                                    .px_3()
-                                    .py_2()
-                                    .border_t_1()
-                                    .border_color(p.border)
-                                    .when(total > 0, |d| {
-                                        d.child(row(
-                                            "Tokens used in this thread",
-                                            short_tokens(total),
-                                            &p,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.faint_foreground)
-                                                .child(split),
-                                        )
-                                    })
-                                    .when_some(stats.cost, |d, cost| {
-                                        d.child(row(
-                                            if stats.estimated {
-                                                "Cost (API estimate)"
-                                            } else {
-                                                "Cost"
-                                            },
-                                            format_cost(cost),
-                                            &p,
-                                        ))
-                                    })
-                                    .child({
-                                        let store = store.clone();
-                                        let popover = cx.entity().downgrade();
-                                        h_flex()
-                                            .id("context-usage-link")
-                                            .gap_1()
-                                            .items_center()
-                                            .pt_1()
-                                            .text_xs()
-                                            .text_color(p.accent)
-                                            .cursor_pointer()
-                                            .hover(|d| d.underline())
-                                            .child("All threads, by day, and plan limits")
-                                            .child(Icon::new(IconName::ChevronRight).xsmall())
-                                            .on_click(move |_, window, cx| {
-                                                let _ = popover
-                                                    .update(cx, |s, cx| s.dismiss(window, cx));
-                                                crate::settings::open(
-                                                    store.clone(),
-                                                    Some(crate::settings::Section::Usage),
-                                                    cx,
-                                                );
-                                            })
-                                    }),
-                            )
-                        })
-                        .when(compacts, |d| {
-                            d.child(crate::model_picker::compaction_row(
-                                &store,
-                                "context-compact",
-                                &p,
-                                cx,
-                            ))
-                        })
+                .on_open_change({
+                    let card = card.clone();
+                    move |is_open, _, cx| {
+                        if *is_open {
+                            card.update(cx, |card, cx| card.opens(&id, &harness, cx));
+                        }
+                    }
+                })
+                .content(move |_, _, cx| {
+                    let popover = cx.entity().downgrade();
+                    card.update(cx, |card, _| card.is_in(popover));
+                    card.clone()
                 })
                 .into_any_element(),
         )
@@ -6636,9 +6653,6 @@ fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement 
 /// The narrowest window that has the sidebar beside the conversation unasked.
 const SIDEBAR_WINDOW: f32 = 780.;
 
-/// How full the agent's context is before the message box says so.
-const CONTEXT_SHOWN: f32 = 0.7;
-
 /// A browser on a phone-sized screen: too narrow for the sidebar beside the
 /// conversation.
 fn is_phone(width: f32) -> bool {
@@ -6667,7 +6681,8 @@ impl Render for WorkspaceView {
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
         store.requests_on_screen.borrow_mut().clear();
-        store.requests_just_came.borrow_mut().next_frame();
+        let now = cx.background_executor().now();
+        store.requests_just_came.borrow_mut().next_frame(now);
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {
@@ -7015,7 +7030,7 @@ impl Render for WorkspaceView {
                 this.answer(loft_protocol::DecisionKind::Deny, window, cx)
             }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.toggle_panel();
+                this.toggle_panel(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowFiles, w, cx| this.show_tab(Tab::Files, w, cx)))
@@ -7519,10 +7534,21 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
     }
 }
 
+/// What the agent asks, when a message to it is the answer.
+fn question_in(model: &loft_client::model::ThreadModel) -> Option<&loft_protocol::RuntimeRequest> {
+    let harness = &model.thread.harness;
+    let asked = model.only_open_request()?;
+    let is_it = asked.takes_a_message(harness)
+        && !(model.thread.is_coordinator() && crate::project::cards::has_a_threads_question(model));
+    is_it.then_some(asked)
+}
+
 /// The agent's suggested next message while the thread is idle (Tab takes
 /// it), else the invitation to ask the agent something.
-fn composer_placeholder(thread: &loft_protocol::Thread) -> String {
+fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
+    let thread = &model.thread;
     match suggestion(thread) {
+        _ if question_in(model).is_some() => format!("Answer {}…", harness_name(&thread.harness)),
         Some(text) => text.to_owned(),
         None if thread.is_coordinator() => "Message the coordinator".into(),
         None if !thread.is_started() && thread.parent.is_none() => {
@@ -7574,7 +7600,7 @@ const SLIDE: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// A sidebar's slide: 0 = shut, 1 = open, eased in between.
 #[derive(Default)]
-struct Slide {
+pub(crate) struct Slide {
     open: bool,
     seen: bool,
     started: Option<web_time::Instant>,
@@ -7582,12 +7608,12 @@ struct Slide {
 
 impl Slide {
     /// Follow `open`, returning how far open to draw it (asks for frames
-    /// while moving). The first call just takes the state, unanimated.
-    fn update(&mut self, open: bool, window: &mut Window, cx: &App) -> f32 {
+    /// while moving). The first call just takes the state, unanimated, and
+    /// so does every one where the system asks for less motion.
+    pub(crate) fn update(&mut self, open: bool, window: &mut Window, cx: &App) -> f32 {
         let time = cx.background_executor().now();
-        if !self.seen {
-            self.seen = true;
-            self.open = open;
+        if !self.seen || cx.reduce_motion() {
+            (self.seen, self.open, self.started) = (true, open, None);
         } else if open != self.open {
             // Reversing mid-way starts from where it is.
             let now = self.linear(time);
@@ -8629,110 +8655,6 @@ const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
 # default_permission_mode = "auto"
 "##;
 
-/// A thread's numbers over all its turns: how full the context is now,
-/// the tokens it has used, and what it has cost (when the agent says).
-#[derive(Default)]
-struct ThreadStats {
-    context: Option<loft_protocol::ContextUse>,
-    input: u64,
-    cache_read: u64,
-    cache_write: u64,
-    output: u64,
-    cost: Option<f64>,
-    /// Some of the cost is an estimate at API prices.
-    estimated: bool,
-}
-
-impl ThreadStats {
-    fn total(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write + self.output
-    }
-
-    fn fraction(&self) -> Option<f32> {
-        let c = self.context?;
-        Some(c.tokens as f32 / c.window?.max(1) as f32)
-    }
-}
-
-fn thread_stats(
-    store: &Entity<AppStore>,
-    id: &ThreadId,
-    cx: &gpui_kit::App,
-) -> Option<ThreadStats> {
-    let prices = &store.read(cx).pricing;
-    let catalog = store.read(cx).price_catalog.clone();
-    let thread = store.read(cx).threads.get(id)?.read(cx);
-    let model = thread.model.as_ref()?;
-    let turns = &model.turns;
-    let mut stats = ThreadStats {
-        context: turns
-            .iter()
-            .rev()
-            .filter(|t| {
-                t.harness.as_ref().unwrap_or(&model.thread.harness) == &model.thread.harness
-            })
-            .find_map(|t| t.context),
-        ..Default::default()
-    };
-    // A window said once (Claude says it at a turn's end) still holds.
-    if let Some(c) = stats.context.as_mut()
-        && c.window.is_none()
-    {
-        c.window = turns
-            .iter()
-            .rev()
-            .filter(|t| {
-                t.harness.as_ref().unwrap_or(&model.thread.harness) == &model.thread.harness
-            })
-            .find_map(|t| t.context?.window);
-    }
-    for turn in turns {
-        let Some(u) = &turn.usage else { continue };
-        stats.input += u.input_tokens;
-        stats.cache_read += u.cache_read_tokens;
-        stats.cache_write += u.cache_write_tokens;
-        stats.output += u.output_tokens;
-        // The agent's own figure, else the tokens at the model's API price.
-        let estimate = || {
-            let name = turn.model.as_deref().or(model.thread.model.as_deref())?;
-            let context = turn.context.map(|c| c.tokens);
-            let p = loft_config::pricing::price(name, context, prices, catalog.as_deref())?;
-            stats.estimated = true;
-            Some(
-                (u.input_tokens as f64 * p.input
-                    + u.cache_read_tokens as f64 * p.cache_read
-                    + u.cache_write_tokens as f64 * p.cache_write
-                    + u.output_tokens as f64 * p.output)
-                    / 1e6,
-            )
-        };
-        if let Some(c) = u.cost_usd.or_else(estimate) {
-            *stats.cost.get_or_insert(0.) += c;
-        }
-    }
-    (stats.context.is_some() || stats.total() > 0 || stats.cost.is_some()).then_some(stats)
-}
-
-/// "$0.42", "$12.30", "<$0.01".
-fn format_cost(usd: f64) -> String {
-    if usd > 0. && usd < 0.01 {
-        "<$0.01".into()
-    } else {
-        format!("${usd:.2}")
-    }
-}
-
-/// The accent, amber past 75%, red past 90% (as when the agent is about
-/// to compact by itself).
-fn context_color(fraction: Option<f32>, p: &Palette) -> gpui_kit::Hsla {
-    match fraction {
-        Some(f) if f >= 0.9 => p.danger,
-        Some(f) if f >= 0.75 => p.warning,
-        _ => p.accent,
-    }
-}
-
-/// "230K", "1.2M".
 /// What a turn-map tick's card says: the first line of the message at
 /// `message`, and the start of its turn's reply as plain text.
 /// A tick beside the timeline: a message you sent.
@@ -8799,15 +8721,6 @@ fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String
         })
         .unwrap_or_default();
     (title, reply)
-}
-
-fn short_tokens(n: u64) -> String {
-    match n {
-        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
-        n if n >= 10_000 => format!("{}K", n / 1_000),
-        n if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
-        n => n.to_string(),
-    }
 }
 
 /// Dev hook: one click at `x,y[,after_ms]` (logical pixels from the

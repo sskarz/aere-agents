@@ -29,7 +29,7 @@ mod ssh;
 mod threads;
 mod usage;
 mod voice;
-mod web;
+pub(crate) mod web;
 mod worktrees;
 
 struct SettingsWindow(AnyWindowHandle, gpui_kit::WeakEntity<SettingsView>);
@@ -894,10 +894,6 @@ impl SettingsView {
                     if this.section == Section::Browser {
                         // Another one may be named now.
                         this.browser.asked = false;
-                    }
-                    // Costs are added up again with the prices now chosen.
-                    if this.section == Section::Usage {
-                        this.refresh_usage_report(cx);
                     }
                     cx.notify();
                 });

@@ -32,6 +32,8 @@ pub(crate) struct Listing {
     others: Vec<String>,
 }
 
+const MAX_FILE_NAME_BYTES: usize = 1_024;
+
 impl Listing {
     pub fn of<'a>(files: impl Iterator<Item = &'a String>) -> Self {
         Self {
@@ -42,7 +44,12 @@ impl Listing {
 
     /// The file that `name` means, in its own spelling: some systems don't tell `A.md` from `a.md`.
     pub fn find(&self, name: &str) -> Option<&str> {
-        let same = |file: &&String| file.to_lowercase() == name.to_lowercase();
+        // Longer than any file's name.
+        if name.len() > MAX_FILE_NAME_BYTES {
+            return None;
+        }
+        let small = name.to_lowercase();
+        let same = |file: &&String| file.to_lowercase() == small;
         let exact = self.files.iter().find(|file| *file == name);
         exact
             .or_else(|| self.files.iter().find(same))
@@ -51,10 +58,9 @@ impl Listing {
 
     /// Whether `name` can't be used for a new file.
     pub fn is_taken(&self, name: &str) -> bool {
-        self.files
-            .iter()
-            .chain(&self.others)
-            .any(|file| file.to_lowercase() == name.to_lowercase())
+        let small = name.to_lowercase();
+        let mut all = self.files.iter().chain(&self.others);
+        all.any(|file| file.to_lowercase() == small)
     }
 
     pub fn notes(&self) -> impl Iterator<Item = &str> {

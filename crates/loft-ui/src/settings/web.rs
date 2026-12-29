@@ -78,7 +78,7 @@ fn banner(icon: IconName, text: String, danger: bool, p: &Palette) -> AnyElement
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 d ago".
-pub(super) fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

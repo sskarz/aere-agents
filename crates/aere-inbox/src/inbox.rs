@@ -17,10 +17,15 @@ use crate::{
     About, AwayLine, AwayPart, Chat, NotForwarded, Phrase, Press, Reply, Settled, Wants, time_away,
 };
 
-/// Notes that come this close together go as one message: each message is one more turn of the coordinator.
-pub const BATCH: Duration = Duration::from_secs(20);
-/// While other threads work, notes wait for them at most this long. Not those about a thread that failed or needs the person.
-pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(2 * 60);
+/// A note goes so soon after its thread is done: what comes together goes as one message, since each is one more turn of the coordinator.
+pub const GATHERS: Duration = Duration::from_secs(1);
+/// A note about a thread that failed or needs the person waits for no thread, only until no other of its kind came for so long: often
+/// several fail together. At most [`MAX_WAIT_FOR_ITS_OWN`] in all.
+pub const QUIET: Duration = Duration::from_secs(5);
+/// While the thread that a note is about works on, the note waits for it at most this long.
+pub const MAX_WAIT_FOR_ITS_OWN: Duration = Duration::from_secs(20);
+/// While other threads work, notes wait for them at most this long.
+pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(20);
 /// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever.
 pub const MAX_WITHOUT_PERSON: u32 = 6;
 /// Threads that a coordinator starts with nothing from the person between them: each costs them something.
@@ -854,6 +859,25 @@ impl Inbox {
         }
     }
 
+    /// The request that words in the box of the chat `at` would answer now.
+    pub fn asks_in_the_box(&self, at: Chat) -> Option<Id> {
+        self.asked_in_the_box(at)
+            .map(|index| self.kept.asks[index].request)
+    }
+
+    /// The only question that waits there, when the agent of that chat asked it.
+    fn asked_in_the_box(&self, at: Chat) -> Option<usize> {
+        let is_here = |chat: Chat| chat == at || at == Chat::Coordinator;
+        if self.kept.unshown.iter().any(|one| is_here(one.chat)) {
+            return None;
+        }
+        let asks = self.kept.asks.iter().enumerate();
+        let mut waiting = asks.filter(|(_, ask)| ask.question().is_some() && is_here(ask.chat));
+        let only = waiting.next().filter(|_| waiting.next().is_none());
+        only.filter(|(_, ask)| ask.chat == at && ask.takes_words(at) && !ask.hides_answer())
+            .map(|(index, _)| index)
+    }
+
     /// The person typed `words` in the box of the chat `at`, or `under` a question's card there (the chat that asked, and its name for
     /// the request).
     ///
@@ -869,30 +893,12 @@ impl Inbox {
     ) -> Typed {
         let is_an_answer = !words.trim().is_empty() && is_within(words, MAX_MESSAGE_CHARACTERS);
         let asks = &self.kept.asks;
-        let is_here = |chat: &Chat| *chat == at || at == Chat::Coordinator;
         let answered = match under {
             Some((chat, request)) => asks
                 .iter()
                 .position(|ask| ask.chat == chat && ask.request == request)
                 .filter(|index| asks[*index].takes_words(at)),
-            None => {
-                let mut waiting = asks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, ask)| ask.question().is_some() && is_here(&ask.chat));
-                let is_only = !self.kept.unshown.iter().any(|one| is_here(&one.chat));
-                match (waiting.next(), waiting.next()) {
-                    (Some((index, ask)), None)
-                        if is_only
-                            && ask.chat == at
-                            && ask.takes_words(at)
-                            && !ask.hides_answer() =>
-                    {
-                        Some(index)
-                    }
-                    _ => None,
-                }
-            }
+            None => self.asked_in_the_box(at),
         };
         let answered = answered.filter(|_| is_an_answer);
         if let Some(index) = answered {
@@ -1292,7 +1298,10 @@ impl Inbox {
     /// A thread has nothing more to do by itself. When it didn't report, and nobody saw it, that gets a card and a note: nothing a
     /// thread does goes unseen.
     fn thread_is_done(&mut self, now: Duration, id: Id, how: TurnEnd, left: Left, is_quiet: bool) {
-        let is_asking = self.is_asking(id);
+        // What its reviewer held back keeps no turn, and it goes on without: it can be done all the same.
+        let holds = |ask: &Ask| ask.holds_turn || matches!(ask.wants, Wants::Question(_));
+        let mut asks = self.kept.asks.iter();
+        let is_asking = asks.any(|ask| ask.chat == Chat::Thread(id) && holds(ask));
         let is_away = self.away.is_some();
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;
@@ -1584,14 +1593,26 @@ impl Inbox {
             // The first of those that are alike.
             let least = notes.iter().enumerate().min_by_key(place);
             let least = least.map_or(0, |(at, _)| at);
-            if let Some(gone) = self
-                .kept
-                .notes
-                .remove(least)
-                .filter(|gone| gone.artifact.is_none())
-            {
+            let gone = self.kept.notes.remove(least);
+            if let Some(gone) = gone.filter(|gone| gone.artifact.is_none()) {
                 self.kept.left_out.insert(gone.thread);
+                self.waits_since(&gone);
             }
+        }
+    }
+
+    /// The others waited as long as the one that was left out: else notes could put off the message for as long as they come.
+    fn waits_since(&mut self, gone: &Note) {
+        if self.is_hidden(gone.thread) {
+            return;
+        }
+        let Kept { notes, threads, .. } = &mut *self.kept;
+        let is_hidden = |note: &Note| threads.get(&note.thread).is_some_and(|it| it.is_hidden);
+        let others = notes.iter_mut();
+        let others = others.filter(|note| note.artifact.is_none() && !is_hidden(note));
+        // One about the same thread, if there is one.
+        if let Some(next) = others.min_by_key(|note| note.thread != gone.thread) {
+            next.at = next.at.min(gone.at);
         }
     }
 
@@ -1633,22 +1654,24 @@ impl Inbox {
         let Some(first) = first else {
             return Some(Duration::ZERO);
         };
-        // A note doesn't wait for its own thread: a report comes in the middle of a turn.
-        let waits_for_others = !notes().any(|note| note.is_urgent)
-            && self.kept.threads.iter().any(|(id, thread)| {
-                thread.is_at_work()
-                    && !thread.is_hidden
-                    && !self.is_asking(*id)
-                    && !notes().any(|note| note.thread == *id)
-            });
-        Some(
-            first
-                + if waits_for_others {
-                    MAX_WAIT_FOR_OTHERS
-                } else {
-                    BATCH
-                },
-        )
+        let urgent = notes().filter(|note| note.is_urgent);
+        let urgent = urgent.filter_map(|note| note.at);
+        if let (Some(first), Some(newest)) = (urgent.clone().min(), urgent.max()) {
+            return Some((newest + QUIET).min(first + MAX_WAIT_FOR_ITS_OWN));
+        }
+        let threads = self.kept.threads.iter();
+        let waits = threads.filter_map(|(id, thread)| {
+            if !thread.is_at_work() || thread.is_hidden {
+                return None;
+            }
+            // A report comes in the middle of a turn: what is said at its end may go with it.
+            let own = notes().filter(|note| note.thread == *id);
+            if let Some(own) = own.filter_map(|note| note.at).min() {
+                return Some(own + MAX_WAIT_FOR_ITS_OWN);
+            }
+            (!self.is_asking(*id)).then_some(first + MAX_WAIT_FOR_OTHERS)
+        });
+        Some(waits.fold(first + GATHERS, Duration::max))
     }
 
     fn tell(&mut self) {

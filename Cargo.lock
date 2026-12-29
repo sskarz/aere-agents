@@ -156,6 +156,7 @@ name = "aere-door"
 version = "0.0.0"
 dependencies = [
  "aere-inbox",
+ "aere-notes",
  "aere-secure",
  "aere-wire",
  "futures",
@@ -280,6 +281,14 @@ dependencies = [
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "aere-steps"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5571,10 +5580,12 @@ dependencies = [
  "loft-config",
  "loft-harness",
  "loft-protocol",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
  "workspace-hack",
 ]
 
@@ -5722,6 +5733,7 @@ dependencies = [
  "aere-inbox",
  "aere-ink",
  "aere-reader",
+ "aere-steps",
  "aere-wire",
  "anyhow",
  "base64 0.22.1",
@@ -5758,6 +5770,7 @@ dependencies = [
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "url",
  "usvg 0.46.0",
  "uuid",
  "wasm-bindgen",
@@ -5858,6 +5871,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]

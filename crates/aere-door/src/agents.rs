@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 
 use aere_wire::{
-    AgentCommand, AgentCommands, Id, Limits, Meter, ONLY_ON_THE_HOST, OptionChoice, Options,
-    PickOption, Usage, phone_may_pick,
+    AgentCommand, AgentCommands, DayTokens, Id, Limits, Meter, ModelPay, ModelTokens,
+    ONLY_ON_THE_HOST, OptionChoice, Options, PickOption, Tokens, Usage, phone_may_pick,
 };
 use loft_protocol::{
-    HarnessId, HarnessStatus, ModeInfo, ModelInfo, PermissionMode, Request, SlashCommandInfo,
-    Thread, automatic_mode, mode_of, picked_mode,
+    ChatUse, HarnessId, HarnessStatus, ModeInfo, ModelInfo, Pay, PayKind, PermissionMode, Request,
+    SlashCommandInfo, Thread, ThreadId, automatic_mode, dollars, mode_of, picked_mode,
 };
 use serde_json::Value;
 
@@ -24,17 +24,26 @@ const USUAL: &str = "default";
 const OURS: &str = "aere.";
 /// What the agent has by itself, by the person's settings for it.
 pub(crate) const OWN: &str = "aere.own";
+const MAX_MODELS: usize = 20;
+const MAX_DAYS: usize = 31;
 
 #[derive(Default)]
 pub(crate) struct Agent {
     pub is_installed: bool,
     pub is_signed_out: bool,
     pub models: Vec<ModelInfo>,
+    /// Chats that something else pays for than those models say.
+    pub pays: BTreeMap<ThreadId, Option<Pay>>,
+    /// Which question for its models was answered last: a late answer is
+    /// older than what is known.
+    pub answered: u64,
     /// Those it was last heard to offer. A chat may have others.
     pub modes: Vec<ModeInfo>,
     pub commands: Vec<SlashCommandInfo>,
     /// Plan name and allowances. `None`: it never said.
     pub limits: Option<(Option<String>, Vec<Limits>)>,
+    /// What its account used on the last days.
+    pub days: Vec<DayTokens>,
     /// It is being asked.
     pub is_coming: bool,
     pub limits_are_coming: bool,
@@ -57,13 +66,14 @@ impl Agent {
         let picked = thread.and_then(|thread| thread.model.as_deref());
         let model = self.model(picked);
         if !self.models.is_empty() {
-            let mut choices: Vec<_> = self
-                .models
-                .iter()
+            let mut choices: Vec<_> = ModelInfo::grouped(&self.models)
+                .into_iter()
                 .take(PickOption::MAX_CHOICES)
                 .map(|model| OptionChoice {
                     line: model.description.as_deref().and_then(short),
-                    ..choice(&model.id, &model.display_name)
+                    group: model.group.as_deref().map(|group| one_line(group, 100)),
+                    pay: model.pay.as_ref().and_then(model_pay),
+                    ..choice(&model.id, model.short_name())
                 })
                 .collect();
             let value = match (model, picked) {
@@ -71,6 +81,11 @@ impl Agent {
                 (None, picked) => picked.unwrap_or(USUAL).to_owned(),
             };
             keep_current(&mut choices, &value);
+            if let Some(pay) = thread.and_then(|thread| self.pays.get(&thread.id)) {
+                for choice in &mut choices {
+                    choice.pay = pay.as_ref().and_then(model_pay);
+                }
+            }
             options.push(pick(MODEL, "Model", value, choices));
         }
         if let Some(model) = model.filter(|model| !model.efforts.is_empty()) {
@@ -211,14 +226,76 @@ impl Agent {
         let (plan, limits) = self.limits.clone().unwrap_or_default();
         Some(Usage {
             agent: kind.to_string(),
-            chat: None,
-            full: None,
             plan,
             limits,
             is_coming: self.limits_are_coming.then_some(true),
             needs_sign_in: self.is_signed_out.then_some(true),
+            ..Usage::default()
         })
     }
+
+    /// How `full` a chat is and what it `used`, as far as its agent said it.
+    pub fn wire_use(
+        &self,
+        kind: &HarnessId,
+        chat: Id,
+        full: Option<f64>,
+        used: ChatUse<'_>,
+    ) -> Usage {
+        let price = used.cost_usd.map(dollars);
+        let (at_rates, spent) = match used.at_rates {
+            true => (price, None),
+            false => (None, price),
+        };
+        Usage {
+            agent: kind.to_string(),
+            chat: Some(chat),
+            // In hundredths: it needn't be said again for each word.
+            full: full.map(|full| (full * 100.0).round() / 100.0),
+            reply: used.reply.map(tokens),
+            whole: used.whole.map(tokens),
+            spent,
+            at_rates,
+            days: (!self.days.is_empty()).then(|| self.days.clone()),
+            ..Usage::default()
+        }
+    }
+}
+
+/// A phone reads no greater number.
+fn count(tokens: u64) -> i64 {
+    i64::try_from(tokens).unwrap_or(i64::MAX)
+}
+
+fn tokens(said: &loft_protocol::Tokens) -> Tokens {
+    let models = said
+        .models
+        .iter()
+        .take(MAX_MODELS)
+        .map(|model| ModelTokens {
+            name: one_line(&model.name, 100),
+            total: count(model.total),
+        });
+    Tokens {
+        total: count(said.total),
+        cache_read: said.cache_read.map(count),
+        cache_write: said.cache_write.map(count),
+        new_input: said.new_input.map(count),
+        input: said.input.map(count),
+        answer: said.answer.map(count),
+        thinking: said.thinking.map(count),
+        models: (!said.models.is_empty()).then(|| models.collect()),
+    }
+}
+
+/// What the account used on its last days, from the same report as [`limits`].
+pub(crate) fn days(info: &Value) -> Vec<DayTokens> {
+    let days = loft_protocol::DayTokens::in_report(info).into_iter();
+    let days = days.take(MAX_DAYS).map(|day| DayTokens {
+        date: one_line(&day.date, 10),
+        tokens: count(day.tokens),
+    });
+    days.collect()
 }
 
 /// One that nobody knows may never ask: a phone doesn't get a chat into it.
@@ -262,7 +339,24 @@ fn choice(value: &str, name: &str) -> OptionChoice {
         line: None,
         group: None,
         only_there: None,
+        pay: None,
     }
+}
+
+/// `None`: a kind this version has no word for.
+fn model_pay(pay: &Pay) -> Option<ModelPay> {
+    let kind = match pay.kind {
+        PayKind::Plan => "plan",
+        PayKind::Key => "key",
+        PayKind::Balance => "balance",
+        PayKind::Free => "free",
+        PayKind::Other => return None,
+    };
+    Some(ModelPay {
+        kind: kind.into(),
+        name: one_line(&pay.name, 100),
+        source: pay.source.as_deref().map(|source| one_line(source, 100)),
+    })
 }
 
 fn pick(id: &str, name: &str, value: String, choices: Vec<OptionChoice>) -> PickOption {

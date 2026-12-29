@@ -174,6 +174,8 @@ pub struct Pages {
     /// The daemon is going down: no browser starts any more.
     over: AtomicBool,
     programs: Programs,
+    /// When none started for a small picture, and why.
+    none_drew: Mutex<Option<(tokio::time::Instant, ErrorBody)>>,
 }
 
 /// Why a browser didn't start.
@@ -2123,7 +2125,9 @@ impl Browser {
                     {
                         // A page's frame of another site, over its own
                         // session: only captures follow those.
-                        self.observe_for_capture(&page, &event);
+                        if !event.is_cut() {
+                            self.observe_for_capture(&page, &event);
+                        }
                     }
                 }
                 None => self.on_browser_event(event).await,

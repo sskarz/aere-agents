@@ -56,6 +56,12 @@ fn a_card_says_all_or_that_there_is_more() {
     ] {
         assert_eq!(shows(detail.clone()), "Run: ls\n(more)", "{detail}");
     }
+    // What its reviewer refused is allowed where it says why.
+    for held in [json!({ "threadId": "T" }), json!(true)] {
+        let detail = json!({ "tool": "Shell", "input": { "command": "ls" },
+                             "decision_reason": "Too risky.", loft_protocol::HELD: held });
+        assert_eq!(shows(detail), "Held back: ls\n(more)");
+    }
     assert_eq!(
         shows(json!({ "tool": "look", "input": {} })),
         format!("look: {title}")
@@ -151,4 +157,63 @@ fn a_message_that_was_cut_off_waits_longer_each_time() {
         waits.push(cut_off_wait(&turns).as_secs());
     }
     assert_eq!(waits, [0, 0, 0, 60, 300, 1800]);
+}
+
+/// Words of the person's from before they stopped a thread wait for them,
+/// and all that is in line with them.
+#[test]
+fn what_is_the_persons_in_a_line() {
+    use MessageFrom::{Allowed, Answer, Coordinator};
+    let said = |from, queued_at_ms| QueuedMessage {
+        id: 1,
+        text: "Oak".into(),
+        attachments: vec![],
+        queued_at_ms,
+        from,
+        most: None,
+        is_held: false,
+    };
+    for (from, before, since, running) in [
+        (None, true, true, true),
+        (Some(Answer), true, false, false),
+        (Some(Allowed), true, false, false),
+        (Some(Coordinator), false, false, false),
+    ] {
+        let line = |at| [said(Some(Coordinator), 1), said(from.clone(), at)];
+        assert_eq!(has_persons(Some(5), &line(5)), before, "{from:?}");
+        assert_eq!(has_persons(Some(5), &line(6)), since, "{from:?}");
+        assert_eq!(has_persons(None, &line(5)), running, "{from:?}");
+    }
+}
+
+/// What waits since the person stopped the thread stays: all of it that is
+/// theirs, else all that agents wrote.
+#[test]
+fn what_waits_since_a_stop_stays() {
+    let line = |of: &[(Option<MessageFrom>, i64)]| -> Vec<QueuedMessage> {
+        let messages = of.iter().enumerate();
+        let messages = messages.map(|(id, (from, at))| QueuedMessage {
+            id: id as u64,
+            text: "More.".into(),
+            attachments: Vec::new(),
+            queued_at_ms: *at,
+            from: from.clone(),
+            most: None,
+            is_held: false,
+        });
+        messages.collect()
+    };
+    let (yes, news) = (Some(MessageFrom::Allowed), Some(MessageFrom::Updates));
+    for (of, stays) in [
+        (vec![], false),
+        (vec![(None, 5)], true),
+        (vec![(None, 6)], false),
+        (vec![(yes.clone(), 5), (news.clone(), 6)], true),
+        (vec![(yes.clone(), 5), (yes, 6)], false),
+        (vec![(news.clone(), 5)], true),
+        (vec![(news.clone(), 5), (news, 6)], false),
+    ] {
+        assert_eq!(stays_stopped(Some(5), &line(&of)), stays, "{of:?}");
+        assert!(!stays_stopped(None, &line(&of)), "{of:?}");
+    }
 }

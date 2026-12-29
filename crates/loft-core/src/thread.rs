@@ -3,13 +3,18 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+pub(crate) mod held;
 mod low_usage;
+mod new_version;
 mod starts_again;
 pub(crate) use low_usage::{starts, took_over};
+#[cfg(test)]
+mod held_tests;
 #[cfg(test)]
 mod low_usage_tests;
 
 use crate::agent_limits::{has_more, writer};
+use crate::agent_versions::Installed;
 use crate::forks::harness_display;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
@@ -53,6 +58,9 @@ pub(crate) struct Outgoing {
     /// The agent that wrote it: it starts nothing in a thread that may do
     /// more.
     pub most: Option<Writer>,
+    /// The question it is the answer to, if that still waits
+    /// ([`ThreadActor::question_for`]).
+    pub answers: Option<RequestId>,
 }
 
 impl Outgoing {
@@ -63,6 +71,10 @@ impl Outgoing {
             attachments,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn beside_an_answer(files: Vec<AttachmentRef>) -> Self {
+        Self::typed("This goes with my answer.".into(), files)
     }
 
     /// As its agent gets it: who wrote it, if that wasn't the person.
@@ -78,6 +90,7 @@ impl From<QueuedMessage> for Outgoing {
             attachments: message.attachments,
             from: message.from,
             most: message.most,
+            answers: None,
         }
     }
 }
@@ -103,6 +116,10 @@ struct With {
     step: Option<StepDone>,
     /// The message was in the queue, and isn't any more.
     left_queue: bool,
+    /// When it was written, if not now.
+    written_at_ms: Option<i64>,
+    /// The app goes on with a turn that was cut off: no word of the person's.
+    goes_on: bool,
     also: Vec<Event>,
 }
 
@@ -111,6 +128,10 @@ pub(crate) enum ThreadCmd {
     Rest {
         agent: HarnessId,
         done: oneshot::Sender<()>,
+    },
+    /// A new version of `agent` was tried.
+    NewVersion {
+        agent: HarnessId,
     },
     /// Try again to write down that a turn ended.
     WriteEnd,
@@ -143,6 +164,14 @@ pub(crate) enum ThreadCmd {
         step: Option<StepDone>,
         reply: Reply,
     },
+    /// The person's `words` that came too late for what they were about, and
+    /// the `message` that tells the agent of them.
+    PutInLine {
+        message: Outgoing,
+        words: String,
+        step: StepDone,
+        reply: Reply,
+    },
     /// Send what waits in the queue, if nothing runs.
     Kick {
         reply: Reply,
@@ -157,6 +186,17 @@ pub(crate) enum ThreadCmd {
     /// The agent made or changed an artifact: its card, one for a turn.
     ArtifactCard {
         card: aere_wire::ArtifactCard,
+        reply: Reply,
+    },
+    /// The agent proposes threads: a card with them.
+    PlanCard {
+        plan: projects::Plan,
+        reply: Reply,
+    },
+    /// The agent says what it is at (`Response::Json`: `null`, or in how many
+    /// seconds it may say so again).
+    SayDoing {
+        text: String,
         reply: Reply,
     },
     /// The agent is about to do something with a project's tool.
@@ -449,9 +489,12 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         self_tx: tx.downgrade(),
         pending_start: None,
         after_compact: None,
+        is_stopped: false,
         session_model: None,
         pending_note: None,
         unheard: None,
+        yes_on_its_way: Vec::new(),
+        yes_not_told: Vec::new(),
         core,
         thread,
         session: None,
@@ -488,9 +531,14 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         given_title: None,
         named: false,
         unprompted: false,
+        goes_ahead: false,
         holds: false,
         cannot_resume: false,
         rest_at: None,
+        program: None,
+        free_since: None,
+        was_waiting: false,
+        looked: false,
     };
     tokio::spawn(actor.run(rx));
     tx
@@ -531,6 +579,9 @@ struct ThreadActor {
     /// The user's message, held while the conversation is compacted first
     /// (it had sat idle): it goes out, in the same turn, once that's done.
     after_compact: Option<(String, Vec<AttachmentRef>)>,
+    /// The person pressed Stop meanwhile. The compaction may have ended just
+    /// before the agent heard of it.
+    is_stopped: bool,
     /// The model the running session said it uses (recorded on each turn).
     session_model: Option<String>,
     /// Said to the agent ahead of the next prompt (e.g. after a revert).
@@ -538,6 +589,11 @@ struct ThreadActor {
     /// The note in this turn's prompt, until the agent does something: said
     /// again with the next one if the turn ends without that.
     unheard: Option<String>,
+    /// What the person allowed that went to the session, as it was before,
+    /// until that says the agent was told.
+    yes_on_its_way: Vec<RuntimeRequest>,
+    /// Of these, what the agent won't be told, now that its turn failed.
+    yes_not_told: Vec<RuntimeRequest>,
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
@@ -633,6 +689,9 @@ struct ThreadActor {
     /// The session began a conversation and was never sent a message: the
     /// agent has nothing saved to resume it from.
     unprompted: bool,
+    /// The prompt on its way tells the agent that the person allowed what its
+    /// reviewer held back.
+    goes_ahead: bool,
     /// The session holds something that ending it would lose
     /// (`HarnessEvent::Holds`).
     holds: bool,
@@ -641,6 +700,14 @@ struct ThreadActor {
     /// When the agent's process is ended for having had nothing to do;
     /// `None` while it has, or is never to be.
     rest_at: Option<tokio::time::Instant>,
+    /// The program that runs, as it was before it started.
+    program: Option<crate::agent_versions::Program>,
+    /// Since when the agent has had nothing to do and said nothing.
+    free_since: Option<tokio::time::Instant>,
+    /// What it had to do before was in the background.
+    was_waiting: bool,
+    /// Whether it was looked since then if there is a new version of it.
+    looked: bool,
 }
 
 /// "use this" as a question of its own: "Use this?".
@@ -658,7 +725,7 @@ impl ThreadActor {
         // The first command may be what ends the wait.
         self.free_the_line();
         loop {
-            let word_by = self.word_by();
+            let (word_by, look_at) = (self.word_by(), self.look_for_version_at());
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
@@ -672,6 +739,9 @@ impl ThreadActor {
                         self.holds = false;
                         self.waits_for = None;
                         self.stop_session().await;
+                        if let Err(err) = self.unsay_not_told() {
+                            tracing::error!(?err, "keep what was allowed");
+                        }
                         // What was asked in a turn that nothing ends now.
                         if let Err(err) = self
                             .expire_requests()
@@ -692,6 +762,7 @@ impl ThreadActor {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
                             // It has been of use: count from now.
                             self.rest_at = None;
+                            self.free_since = None;
                         }
                         // How the last turn ended says who has the chat, and
                         // whether its agent starts again.
@@ -719,6 +790,13 @@ impl ThreadActor {
                                 continue;
                             }
                             self.stop_session().await;
+                        }
+                        if cmd.begins_a_turn()
+                            && self.is_free_for_version()
+                            && self.is_silent()
+                            && self.installed() == Installed::New
+                        {
+                            self.move_to_new_version().await;
                         }
                         // The agent has left full access while the prompt was
                         // on its way: another one gets it.
@@ -752,7 +830,10 @@ impl ThreadActor {
                     }
                 },
                 event = next_event(&mut self.session) => match event {
-                    Some(event) => self.on_harness_event(event),
+                    Some(event) => {
+                        self.on_harness_event(event);
+                        self.free_since = None;
+                    }
                     None => self.on_session_lost(None, String::new()),
                 },
                 // Only while there is live text to save: an idle thread's
@@ -760,11 +841,18 @@ impl ThreadActor {
                 // waking four times a second for as long as the daemon runs.
                 _ = flush.tick(), if !self.dirty.is_empty() => self.flush_dirty(),
                 () = reached(word_by) => {}
-                () = reached(self.rest_at) => {
+                () = reached(look_at) => {
                     // What came at the same moment goes first.
-                    let busy = !rx.is_empty()
-                        || self.session.as_ref().is_some_and(|s| !s.events.is_empty());
-                    if !busy {
+                    if rx.is_empty() && self.is_silent() && self.installed() == Installed::New {
+                        self.move_to_new_version().await;
+                    }
+                }
+                () = reached(self.rest_at) => {
+                    let busy = !rx.is_empty() || !self.is_silent();
+                    if !busy && self.installed() == Installed::Unsure {
+                        // It would come back as one that may not start.
+                        self.rest_at = None;
+                    } else if !busy {
                         tracing::info!(thread = %self.thread.id, "nothing to do: ending the agent until the next message");
                         self.stop_session().await;
                     }
@@ -802,6 +890,7 @@ impl ThreadActor {
             self.say_if_changing();
             self.say_if_starts_again();
             self.say_if_failed();
+            self.count_free_time();
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
@@ -836,6 +925,11 @@ impl ThreadActor {
             })
     }
 
+    /// Whether the agent has said nothing that wasn't read yet.
+    fn is_silent(&self) -> bool {
+        self.session.as_ref().is_none_or(|s| s.events.is_empty())
+    }
+
     /// How long the agent may have nothing to do
     /// (`[harness.*] idle_timeout_minutes`); `None`: for as long as it likes.
     fn rest_after(&self) -> Option<std::time::Duration> {
@@ -849,6 +943,7 @@ impl ThreadActor {
 
     fn on_command(&mut self, cmd: ThreadCmd) {
         match cmd {
+            ThreadCmd::NewVersion { agent } => self.look_again_for_version(&agent),
             ThreadCmd::AskAgent {
                 title,
                 detail,
@@ -896,10 +991,17 @@ impl ThreadActor {
                 let _ = reply.send(self.steer(message, false));
             }
             ThreadCmd::Enqueue { message, reply } => {
-                if message.from.is_none() {
-                    self.person_goes_on();
-                }
-                let _ = reply.send(self.enqueue(message));
+                let res = match self.question_for(&message) {
+                    Ok(Some(question)) => self.answer_with(question, message),
+                    Ok(None) => {
+                        if message.from.is_none() {
+                            self.person_goes_on();
+                        }
+                        self.enqueue(message)
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(res);
             }
             ThreadCmd::Deliver {
                 message,
@@ -909,10 +1011,20 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.deliver(message, room, step));
             }
+            ThreadCmd::PutInLine {
+                message,
+                words,
+                step,
+                reply,
+            } => {
+                let _ = reply.send(self.put_in_line(message, words, step));
+            }
             ThreadCmd::Kick { reply } => {
                 self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
-                let res = if is_busy {
+                // Put away while this was on its way: that is no failure of
+                // its agent's, what is in line waits for the person.
+                let res = if is_busy || projects::is_put_away(&self.thread) {
                     Ok(Response::Ok)
                 } else {
                     self.send_first_queued()
@@ -929,6 +1041,12 @@ impl ThreadActor {
             }
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
+            }
+            ThreadCmd::PlanCard { plan, reply } => {
+                let _ = reply.send(self.plan_card(&plan));
+            }
+            ThreadCmd::SayDoing { text, reply } => {
+                let _ = reply.send(self.say_doing(text));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -956,8 +1074,14 @@ impl ThreadActor {
                 let _ = reply.send(self.ask_person(question));
             }
             ThreadCmd::Dequeue { id, reply } => {
-                self.queue.retain(|m| m.id != id);
-                let _ = reply.send(self.save_queue().map(|_| Response::Ok));
+                let is_yes = |m: &QueuedMessage| m.id == id && m.from == Some(MessageFrom::Allowed);
+                let done = if self.queue.iter().any(is_yes) {
+                    self.take_yes_out_of_line()
+                } else {
+                    self.queue.retain(|m| m.id != id);
+                    self.save_queue()
+                };
+                let _ = reply.send(done.map(|_| Response::Ok));
             }
             ThreadCmd::MoveQueued { id, to, reply } => {
                 let res = if move_in_line(&mut self.queue, id, to) {
@@ -1394,6 +1518,57 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    /// The question the agent waits with, when `message` is the answer to it:
+    /// what the person writes then isn't one more thing for later. (What a
+    /// project's chats ask is the project's: `Core::person_typed`.)
+    fn question_for(&self, message: &Outgoing) -> CoreResult<Option<RuntimeRequest>> {
+        let Some(answers) = &message.answers else {
+            return Ok(None);
+        };
+        if self.thread.role.is_some() || !self.requests.contains_key(answers) {
+            return Ok(None);
+        }
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        // What a reviewer held back waits for a press, and holds nothing up.
+        let mut open = requests
+            .into_iter()
+            .filter(|r| r.status == RequestStatus::Open && !r.is_held());
+        let only = open.next().filter(|_| open.next().is_none());
+        Ok(only.filter(|only| only.id == *answers))
+    }
+
+    fn answer_with(&mut self, asked: RuntimeRequest, message: Outgoing) -> CoreResult<Response> {
+        let mut message = message;
+        // An answer is words. Its files go into the turn before it, or after
+        // the turn where the agent takes nothing meanwhile.
+        let files = std::mem::take(&mut message.attachments);
+        if !files.is_empty() {
+            let files = Outgoing::beside_an_answer(files);
+            if self.steer(files.clone(), false).is_err() {
+                self.enqueue(files)?;
+            }
+        }
+        let answers = asked.questions().into_iter();
+        let answers = answers.map(|question| loft_protocol::QuestionAnswer {
+            id: question.id,
+            answers: vec![message.text.trim().to_owned()],
+        });
+        let reply = loft_protocol::RequestReply {
+            answers: answers.collect(),
+            message: None,
+        };
+        let yes = DecisionKind::AllowOnce;
+        match self.respond(asked.id, yes, Some(reply), None, false) {
+            // The agent is gone: it is a message like any other.
+            Err(err) => {
+                tracing::debug!(?err, "a message didn't answer the question");
+                self.person_goes_on();
+                self.enqueue(message)
+            }
+            told => told,
+        }
+    }
+
     /// A message from the app or another agent. It never goes into a turn
     /// that runs, and never past what the person left waiting.
     fn deliver(
@@ -1443,11 +1618,50 @@ impl ThreadActor {
         }
         // What agents wrote waited for a turn that ended badly: this one
         // starts it again. (What the person wrote waits for the person.)
-        if self.turn.is_none() && !rests && self.queue.iter().all(|m| m.from.is_some()) {
+        let line = &self.queue;
+        if self.turn.is_none() && !rests && !core.has_persons(&self.thread.id, line)? {
             self.send_next_queued();
             return waits(!self.is_clear());
         }
         waits(true)
+    }
+
+    /// The person's words, too late for what they were about: in line in any
+    /// case, written down in one stroke with the `step`. Where they stopped or
+    /// put this away since, they are one more message of theirs, which waits
+    /// for them as those do.
+    fn put_in_line(
+        &mut self,
+        message: Outgoing,
+        words: String,
+        step: StepDone,
+    ) -> CoreResult<Response> {
+        // How the last turn ended says whether they stopped it.
+        self.write_end()?;
+        let waits = self.core.waits_for_person(&self.thread)?;
+        let message = if waits && loft_protocol::can_be_answer(&words) {
+            Outgoing::typed(words, Vec::new())
+        } else {
+            message
+        };
+        let mut message = self.queued(message);
+        if waits && let Some(at) = self.core.stopped_at(&self.thread.id)? {
+            // Like what they said before they stopped it.
+            message.queued_at_ms = message.queued_at_ms.min(at);
+        }
+        self.queue.push(message);
+        let line = vec![self.queue_now()];
+        if let Err(err) = self.core.commit_step(line, Some(step)) {
+            self.queue.pop();
+            return Err(err);
+        }
+        // Behind what else the person wrote it waits for them.
+        if waits {
+            self.core.line_stopped(&self.thread.id);
+        } else if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+            self.core.begin_soon(&self.thread.id);
+        }
+        Ok(Response::Ok)
     }
 
     /// Whether this thread may do more than who wrote.
@@ -1490,6 +1704,8 @@ impl ThreadActor {
         } else {
             let with = With {
                 left_queue: true,
+                written_at_ms: Some(message.queued_at_ms),
+                goes_on: message.most.is_some(),
                 ..With::default()
             };
             self.send(message.clone().into(), with)
@@ -1516,7 +1732,12 @@ impl ThreadActor {
             return Ok(Response::Ok);
         }
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
-        let is_persons = |m: &QueuedMessage| matches!(m.from, None | Some(MessageFrom::Answer));
+        let is_persons = |m: &QueuedMessage| {
+            matches!(
+                m.from,
+                None | Some(MessageFrom::Answer | MessageFrom::Allowed)
+            )
+        };
         let may_go = |m: &QueuedMessage| {
             !self.is_too_much(m.most.as_ref()) && (!is_stopped || is_persons(m))
         };
@@ -1635,6 +1856,11 @@ impl ThreadActor {
             self.resolves_after = true;
             self.interrupt()?;
         } else if resolved != self.thread.is_resolved() {
+            let mut events = Vec::new();
+            if resolved {
+                self.take_back_yes()?;
+                events = self.drop_held(None)?;
+            }
             let before = self.thread.clone();
             self.set_resolved(resolved);
             // Nor does it go on at the reset.
@@ -1643,12 +1869,10 @@ impl ThreadActor {
                 self.thread.status = self.at_rest();
             }
             self.thread.updated_at_ms = now_ms();
-            let saved = self.core.commit_step(
-                vec![Event::ThreadUpdated {
-                    thread: self.thread.clone(),
-                }],
-                step,
-            );
+            events.push(Event::ThreadUpdated {
+                thread: self.thread.clone(),
+            });
+            let saved = self.core.commit_step(events, step);
             if let Err(err) = saved {
                 self.thread = before;
                 return Err(err);
@@ -1672,6 +1896,7 @@ impl ThreadActor {
     }
 
     fn interrupt(&mut self) -> CoreResult<Response> {
+        self.take_back_yes()?;
         if self.pending_start.is_some() {
             // The prompt never reached the agent; just end the turn.
             self.pending_start = None;
@@ -1687,6 +1912,7 @@ impl ThreadActor {
                 .map(|_| Response::Ok);
         }
         if let (Some(s), Some(_)) = (&self.session, &self.turn) {
+            self.is_stopped = self.after_compact.is_some();
             let _ = s.commands.send(SessionCommand::Interrupt);
             return Ok(Response::Ok);
         }
@@ -1722,23 +1948,46 @@ impl ThreadActor {
         // What agents wrote waits for the person now, or for the next that
         // comes, also in a thread that is put away and opened again.
         self.line_waits = false;
-        if self.starts_again() {
+        let starts_again = self.starts_again();
+        if starts_again {
             self.look_is_moot();
             self.send_next = false;
         }
         let was_waiting = self.reset_waits;
-        if was_waiting {
-            let limit = self.thread.limit.take();
-            if let Err(err) = self.save_quietly() {
-                // It isn't stopped until that is written down.
-                self.thread.limit = limit;
-                return Err(err);
-            }
-            (self.reset_waits, self.reset_again) = (false, None);
-            self.core.limit_changed(&self.thread.id, None);
-        }
-        let was_to = was_changing || was_waiting || was_choosing;
+        let was_to = was_changing || was_waiting || was_choosing || starts_again;
         if was_to {
+            let before = (self.thread.limit, self.thread.stopped_at_ms);
+            if was_waiting {
+                self.thread.limit = None;
+            }
+            // Nor does it go on at a reset that is still to come. (An agent
+            // that has the chat back waits for its own, as before.)
+            let was_armed = starts_again
+                && !was_changing
+                && self.thread.limit.is_some_and(|limit| limit.resume);
+            if was_armed && let Some(limit) = &mut self.thread.limit {
+                limit.resume = false;
+            }
+            self.thread.stopped_at_ms = Some(now_ms());
+            match self.save_quietly() {
+                Ok(_) => {}
+                Err(err) if was_waiting || was_armed => {
+                    // It isn't stopped until that is written down.
+                    (self.thread.limit, self.thread.stopped_at_ms) = before;
+                    return Err(err);
+                }
+                Err(err) => {
+                    // It is written with the thread's next change.
+                    tracing::warn!(thread = %self.thread.id, err = %err.message, "save when it was stopped");
+                }
+            }
+            if was_waiting {
+                (self.reset_waits, self.reset_again) = (false, None);
+                self.core.limit_changed(&self.thread.id, None);
+            }
+            if was_armed {
+                self.core.limit_changed(&self.thread.id, self.thread.limit);
+            }
             self.core.line_stopped(&self.thread.id);
         }
         Ok(was_to)
@@ -1798,6 +2047,57 @@ impl ThreadActor {
         };
         self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
+    }
+
+    /// (`Conflict`: enough of them wait for the person's Start.)
+    fn plan_card(&mut self, plan: &projects::Plan) -> CoreResult<Response> {
+        let mut waiting = 0;
+        self.core.with_store(|s| {
+            s.find_item_newest_first(&self.thread.id, |item| match &item.body {
+                // The person wrote since.
+                ItemBody::UserMessage { from: None, .. } => Some(()),
+                body => {
+                    let waits =
+                        |plan: projects::Plan| plan.steps.iter().any(|s| s.started.is_none());
+                    waiting += usize::from(projects::plan_on(body).is_some_and(waits));
+                    (waiting >= projects::MAX_PLANS).then_some(())
+                }
+            })
+        })?;
+        if waiting >= projects::MAX_PLANS {
+            return Err(ErrorBody::new(ErrorCode::Conflict, "enough plans wait"));
+        }
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let nothing = ItemBody::Card {
+            card: serde_json::Value::Null,
+            words: String::new(),
+        };
+        let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+        item.body = projects::plan_body(&item.id, plan)?;
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
+        Ok(Response::Ok)
+    }
+
+    fn say_doing(&mut self, text: String) -> CoreResult<Response> {
+        let now = now_ms();
+        let last = self.thread.doing.as_ref().map(|last| last.since_ms);
+        let wait = last.and_then(|last| wait_to_say(last, now));
+        if wait.is_none() {
+            let mut thread = self.thread.clone();
+            thread.doing = Some(loft_protocol::Doing {
+                text,
+                since_ms: now,
+            });
+            // Not activity: keep `updated_at_ms` (sidebar order).
+            let changed = Event::ThreadUpdated {
+                thread: thread.clone(),
+            };
+            self.core.commit(vec![changed])?;
+            self.thread = thread;
+        }
+        Ok(Response::Json {
+            value: serde_json::json!(wait),
+        })
     }
 
     /// What a tool does may be there before the step that says so.
@@ -1874,24 +2174,35 @@ impl ThreadActor {
         answer: Option<loft_protocol::RequestReply>,
         step: Option<StepDone>,
     ) -> CoreResult<Response> {
-        self.person_goes_on();
         let text = projects::ask_person_answered(&request, decision, answer.as_ref());
         request.status = RequestStatus::Resolved;
         request.decision = Some(decision);
         request.reply = answer;
-        let answered = Event::RequestUpdated { request };
         let message = Outgoing {
             text,
             attachments: Vec::new(),
             from: Some(MessageFrom::Answer),
             most: None,
+            answers: None,
         };
+        self.answer_goes_out(request, message, step)
+    }
+
+    /// The answered `request`, and the message that tells the agent.
+    fn answer_goes_out(
+        &mut self,
+        request: RuntimeRequest,
+        message: Outgoing,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
+        self.person_goes_on();
+        let answered = Event::RequestUpdated { request };
         // What other agents wrote waits behind it.
         if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
             let with = With {
                 step: step.clone(),
-                left_queue: false,
                 also: vec![answered.clone()],
+                ..With::default()
             };
             match self.send(message.clone(), with) {
                 Err(_) if self.turn.is_none() => {}
@@ -2010,6 +2321,7 @@ impl ThreadActor {
         if !self.is_too_much(message.most.as_ref()) {
             let with = With {
                 left_queue: in_line.is_some(),
+                goes_on: true,
                 ..With::default()
             };
             return match self.send(message, with) {
@@ -2101,7 +2413,8 @@ impl ThreadActor {
         let started = !turns.is_empty();
         let before = self.thread.clone();
         let old_harness = self.thread.harness.clone();
-        let mut events = Vec::new();
+        self.take_back_yes()?;
+        let mut events = self.drop_held(None)?;
 
         if started {
             // Stamp legacy turns that predate `Turn::harness` so handoff
@@ -2448,6 +2761,17 @@ impl ThreadActor {
                 "Wait for background work to finish, or press Stop to end it: the agent has to be started again for its mode.",
             ));
         }
+        // They go on without what the agent's reviewer held back.
+        let mut dropped = Vec::new();
+        if is_persons && !with.goes_on {
+            let written_at_ms = with.written_at_ms.unwrap_or_else(now_ms);
+            dropped = self.drop_held(Some(written_at_ms))?;
+            // Its message went with a turn that never began.
+            if !self.yes_waits() {
+                dropped.extend(self.forget_yes(None)?);
+            }
+        }
+        self.goes_ahead = message.from == Some(MessageFrom::Allowed);
         self.turn_started = false;
         self.turn_deferred_handoff =
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
@@ -2599,6 +2923,7 @@ impl ThreadActor {
         }
         self.thread.status = ThreadStatus::Running;
         self.thread.updated_at_ms = now;
+        self.thread.stopped_at_ms = None;
         self.set_resolved(false);
         self.resolves_after = false;
         // The agent may change the worktree; looked at again when it ends.
@@ -2610,6 +2935,7 @@ impl ThreadActor {
         let left = self.thread.left.take();
         self.thread.left = left.filter(|left| carries_on || needs_mode(left));
         self.thread.ran_low = false;
+        self.thread.doing = None;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
         }
@@ -2623,13 +2949,20 @@ impl ThreadActor {
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
-        if with.left_queue {
+        let line = self.queue.clone();
+        if self.goes_ahead {
+            // This one speaks for whatever else was allowed by now.
+            self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
+        }
+        if with.left_queue || self.queue.len() < line.len() {
             events.push(self.queue_now());
         }
         events.extend(with.also);
+        events.extend(dropped);
         if let Err(err) = self.core.commit_step(events, with.step) {
             // None of it happened.
             self.thread = before;
+            self.queue = line;
             return Err(err);
         }
         if before.limit.is_some() {
@@ -2754,10 +3087,14 @@ impl ThreadActor {
                 "the agent has to start again for its mode before it takes a message",
             ));
         }
-        let can_steer = self
-            .core
-            .harness(&self.thread.harness)
-            .is_some_and(|h| h.capabilities().steer);
+        // Kiro takes no pictures into a turn.
+        let loses_files =
+            self.thread.harness.as_str() == HarnessId::KIRO && !message.attachments.is_empty();
+        let can_steer = !loses_files
+            && self
+                .core
+                .harness(&self.thread.harness)
+                .is_some_and(|h| h.capabilities().steer);
         // Not sent yet (the checkpoint is being taken, or the conversation
         // is being compacted first): it joins the prompt.
         let joins_prompt = self.pending_start.is_some() || self.after_compact.is_some();
@@ -2773,6 +3110,12 @@ impl ThreadActor {
             ));
         }
         let (text, attachments) = (message.prompt(), message.attachments.clone());
+        let is_yes = message.from == Some(MessageFrom::Allowed);
+        let dropped = if message.from.is_none() {
+            self.drop_held(Some(now_ms()))?
+        } else {
+            Vec::new()
+        };
         let item = self.new_item(
             Some(turn.id.clone()),
             ItemBody::UserMessage {
@@ -2792,31 +3135,42 @@ impl ThreadActor {
         if left_queue {
             events.push(self.queue_now());
         }
+        events.extend(dropped);
         self.core.commit(events)?;
         if let Some((prompt, images)) = self.after_compact.as_mut().or(self.pending_start.as_mut())
         {
             prompt.push_str("\n\n");
             prompt.push_str(&text);
             images.extend(attachments);
+            self.goes_ahead |= is_yes;
             return Ok(Response::Ok);
         }
+        let yes = if is_yes {
+            self.say_allowed()?
+        } else {
+            Vec::new()
+        };
         let (text, images) = crate::agent_input(text, attachments);
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::Steer(TurnInput {
                     text,
                     images,
+                    allowed: held::approvals(&yes),
                     handoff: None,
                     name_for: None,
                 }))
                 .is_ok()
         });
         if !sent {
+            // Its message is tried again from the line, and this goes with it.
+            self.unsay(yes)?;
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "the agent session closed; the message wasn't sent",
             ));
         }
+        self.yes_on_its_way.extend(yes);
         Ok(Response::Ok)
     }
 
@@ -2838,7 +3192,7 @@ impl ThreadActor {
         let by_agent = matches!(
             self.thread.role,
             Some(ThreadRole::Thread {
-                started_by: StartedBy::Coordinator | StartedBy::Automation,
+                started_by: StartedBy::Coordinator | StartedBy::Plan | StartedBy::Automation,
                 ..
             })
         );
@@ -3078,6 +3432,7 @@ impl ThreadActor {
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::DenyAndStop => {
+                self.take_back_yes()?;
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
@@ -3151,6 +3506,7 @@ impl ThreadActor {
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny | DecisionKind::DenyAndStop => {
+                self.take_back_yes()?;
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
@@ -3439,11 +3795,24 @@ impl ThreadActor {
             }
         };
         let (text, images) = crate::agent_input(text, attachments);
+        // Not ahead of a compaction, which would leave nothing of it.
+        let yes = if self.goes_ahead && self.after_compact.is_none() {
+            match self.say_allowed() {
+                Ok(yes) => yes,
+                Err(err) => {
+                    let _ = self.finish_turn(TurnStatus::Failed, None, Some(err.message));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::StartTurn(TurnInput {
                     text,
                     images,
+                    allowed: held::approvals(&yes),
                     handoff,
                     name_for,
                 }))
@@ -3451,11 +3820,16 @@ impl ThreadActor {
         });
         self.unprompted &= !sent;
         if !sent {
+            if let Err(err) = self.unsay(yes) {
+                tracing::error!(thread = %self.thread.id, err = %err.message, "keep what was allowed");
+            }
             let _ = self.finish_turn(
                 TurnStatus::Failed,
                 None,
                 Some("The agent session closed before the turn started.".into()),
             );
+        } else {
+            self.yes_on_its_way.extend(yes);
         }
     }
 
@@ -3537,8 +3911,16 @@ impl ThreadActor {
         let Some(turn) = turn.filter(|t| self.is_too_much(t.most.as_ref())) else {
             return false;
         };
-        let most = turn.most.clone();
-        let ended = match self.core.turn_prompt(&self.thread.id, &turn.id) {
+        let (id, most) = (turn.id.clone(), turn.most.clone());
+        // What they allowed goes only with its own message, not in this one.
+        let asked = std::mem::take(&mut self.goes_ahead).then(|| self.ask_again(Some(&id)));
+        let asked = asked.unwrap_or_else(|| Ok(Vec::new()));
+        let asked = asked.and_then(|again| match again.is_empty() {
+            true => Ok(()),
+            false => self.core.commit(again).map(|_| ()),
+        });
+        let prompt = asked.and_then(|()| self.core.turn_prompt(&self.thread.id, &id));
+        let ended = match prompt {
             Ok(message) => {
                 // An agent that was to go on for another one keeps the chat:
                 // once the person sends the message, it does.
@@ -3570,6 +3952,11 @@ impl ThreadActor {
             && let Some(asked) = self.asked_person(&request_id)?
         {
             return self.answer_person_asked(asked, decision, answer, step);
+        }
+        if !self.requests.contains_key(&request_id)
+            && let Some(held) = self.open_request(&request_id)?.filter(|r| r.is_held())
+        {
+            return self.answer_held(held, decision, step);
         }
         if let Some((id, cmd)) = &self.setup_asked
             && *id == request_id
@@ -3626,13 +4013,18 @@ impl ThreadActor {
         let plan = request.kind == RequestKind::Plan;
         // Written down first: an answer the agent has can't be given again.
         self.resolve_request_with(&native, Some(decision), answer.clone())?;
-        commands
-            .send(SessionCommand::Respond {
-                native_request_id: native.clone(),
-                decision,
-                reply: answer,
-            })
-            .map_err(|_| internal("harness session closed"))?;
+        let told = commands.send(SessionCommand::Respond {
+            native_request_id: native.clone(),
+            decision,
+            reply: answer,
+        });
+        if decision == DecisionKind::DenyAndStop {
+            self.take_back_yes()?;
+        }
+        if told.is_err() {
+            self.wasnt_told(&request_id);
+            return Err(internal("harness session closed"));
+        }
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
         if plan {
@@ -3821,6 +4213,10 @@ impl ThreadActor {
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
+        if key.is_some() {
+            let env = crate::agent_env(&base_env, &hcfg);
+            self.core.give_skills(&self.thread, &env);
+        }
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -3882,6 +4278,8 @@ impl ThreadActor {
                 loft_config::canonicalize(&dir).unwrap_or(dir)
             }),
         };
+        // Before the start: one that is replaced meanwhile is another one.
+        let program = self.core.program_of(&self.thread.harness);
         let session = harness
             .open_session(cfg)
             .map_err(|e| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;
@@ -3891,6 +4289,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.program = program;
         self.session_key = key;
         self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
@@ -3917,12 +4316,17 @@ impl ThreadActor {
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
+        self.core.session_pays_no_more(&self.thread.id);
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
             let mut events = session.events;
             let stopped = tokio::time::timeout(self.core.opts().stop_wait, async {
-                while events.recv().await.is_some() {}
+                while let Some(event) = events.recv().await {
+                    if let HarnessEvent::ToldAllowed(told) = event {
+                        self.yes_was_told(&told);
+                    }
+                }
             })
             .await;
             if stopped.is_err()
@@ -3931,6 +4335,10 @@ impl ThreadActor {
                 // Its adapter hangs too. Forgotten below, nothing else
                 // would end it.
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
+            }
+            self.yes_not_told.append(&mut self.yes_on_its_way);
+            if self.turn.is_none() {
+                self.say_not_told();
             }
             self.background_work_gone();
             self.forget_unprompted(harness);
@@ -4087,6 +4495,12 @@ impl ThreadActor {
                     self.save_thread()?;
                 }
             }
+            HarnessEvent::Pays(pay) => {
+                if self.session_matches_harness() {
+                    let agent = &self.thread.harness;
+                    self.core.session_pays(&self.thread.id, agent, pay);
+                }
+            }
             HarnessEvent::BackgroundTasks(tasks) => {
                 if self.thread.waiting_on != tasks {
                     self.thread.waiting_on = tasks;
@@ -4146,6 +4560,7 @@ impl ThreadActor {
                     harness: Some(self.thread.harness.clone()),
                 };
                 self.thread.status = ThreadStatus::Running;
+                self.thread.doing = None;
                 self.thread.updated_at_ms = now;
                 self.core.sites_turn_ended(&self.thread.id);
                 self.core.commit(vec![
@@ -4372,8 +4787,19 @@ impl ThreadActor {
                     return Err(err);
                 }
             }
+            HarnessEvent::HeldBack {
+                kind,
+                title,
+                detail,
+                approval,
+            } => self.hold_back(kind, title, detail, approval)?,
+            HarnessEvent::ToldAllowed(told) => self.yes_was_told(&told),
+            HarnessEvent::NotToldAllowed(untold) => self.yes_goes_nowhere(&untold),
             HarnessEvent::RequestResolved { native_id } => {
                 self.resolve_request(&native_id, None)?;
+            }
+            HarnessEvent::TurnCompleted { usage, .. } if self.is_stopped => {
+                self.finish_turn(TurnStatus::Interrupted, usage, None)?;
             }
             // The compaction ahead of a held message is done: on with it.
             HarnessEvent::TurnCompleted { status, error, .. }
@@ -4503,10 +4929,12 @@ impl ThreadActor {
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.say_what_ends("The agent's process ended.");
+        self.core.session_pays_no_more(&self.thread.id);
         self.session = None;
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
+        self.yes_not_told.append(&mut self.yes_on_its_way);
         self.background_work_gone();
         self.forget_unprompted(harness);
         if let Some(pid) = self.session_pid.take() {
@@ -4526,6 +4954,8 @@ impl ThreadActor {
                 tracing::error!(%err, "failed to record session loss");
             }
             self.left_open.clear();
+        } else {
+            self.say_not_told();
         }
     }
 
@@ -4716,8 +5146,13 @@ impl ThreadActor {
         }
         self.pending_start = None;
         self.after_compact = None;
+        self.is_stopped = false;
+        let goes_ahead = std::mem::take(&mut self.goes_ahead);
         self.pending_handoff_ctx = None;
         let was_turn_started = std::mem::take(&mut self.turn_started);
+        let ends = self.turn_id();
+        // It has the message that tells of a yes, and didn't tell.
+        let untold = ends.as_ref().filter(|_| goes_ahead);
         let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
@@ -4745,7 +5180,6 @@ impl ThreadActor {
         let mut finished = None;
         if let Some(mut turn) = self.turn.take() {
             turn.status = status;
-            turn.usage = usage;
             turn.error = error;
             turn.model = self
                 .session_model
@@ -4753,6 +5187,27 @@ impl ThreadActor {
                 .or_else(|| self.thread.model.clone());
             if turn.harness.is_none() {
                 turn.harness = Some(self.thread.harness.clone());
+            }
+            turn.usage = usage;
+            if let Some((usage, harness)) = turn.usage.as_mut().zip(turn.harness.as_ref()) {
+                let id = &self.thread.id;
+                let conversation = self.thread.native_session_id.as_deref();
+                let before = self.core.with_store(|s| {
+                    let last = s.last_whole_count(id)?;
+                    let after = last.as_ref().map(|turn| turn.ordinal);
+                    Ok(crate::usage::Before {
+                        had_another: s.had_another_agent(id, harness, after)?,
+                        whole: last.and_then(|turn| turn.usage?.whole),
+                    })
+                });
+                match before {
+                    Ok(before) => crate::usage::settle(usage, conversation, &before),
+                    // Whether the count is the whole chat's isn't known.
+                    Err(err) => {
+                        unread(&err);
+                        usage.whole = None;
+                    }
+                }
             }
             turn.ended_at_ms = Some(now_ms());
             if handoff_succeeded {
@@ -4786,7 +5241,9 @@ impl ThreadActor {
             .map(|hit| LimitStop {
                 resets_at_ms: hit.resets_at_ms,
                 resume: hit.resets_at_ms.is_some_and(|at| at > now_ms())
-                    && (resumed || self.core.config().threads.resume_at_reset),
+                    && (resumed || self.core.config().threads.resume_at_reset)
+                    // The agent may have begun this turn by itself.
+                    && !self.core.is_stopped(&self.thread.id),
             });
         // A newer limit has a reset of its own, and after a stop nothing goes
         // on by itself.
@@ -4803,6 +5260,22 @@ impl ThreadActor {
             self.stay_at_limit(true);
             self.core.limit_changed(&self.thread.id, None);
             self.restart_session = true;
+            events.extend(self.drop_held(None).unwrap_or_default());
+            // A yes that came while it was being stopped, too.
+            let dropped = self.drop_yes(untold);
+            events.extend(dropped.inspect_err(unread).unwrap_or_default());
+            events.extend(self.drop_sent_yes(ends.as_ref()));
+        } else {
+            events.extend(self.not_told(ends.as_ref()));
+            if !self.yes_waits() {
+                // Its message went with this turn, which may never have begun.
+                let unsaid = if status == TurnStatus::Failed {
+                    self.ask_again(ends.as_ref())
+                } else {
+                    self.forget_yes(untold)
+                };
+                events.extend(unsaid.inspect_err(unread).unwrap_or_default());
+            }
         }
         // Else it would be called failed until it is known who goes on.
         self.thread.status = match self.may_change(status) {
@@ -4851,8 +5324,15 @@ impl ThreadActor {
         let is_completed = status == TurnStatus::Completed;
         // One that was put away meanwhile stays so.
         let goes_on = (is_completed || is_held) && !self.thread.is_resolved();
-        self.send_next = goes_on && !self.queue.is_empty();
+        let line = &self.queue;
+        let is_stopped = goes_on
+            && !line.is_empty()
+            && (self.core.stays_stopped(&self.thread.id, line)).unwrap_or_default();
+        self.send_next = goes_on && !line.is_empty() && !is_stopped;
         self.turn_ended(status);
+        if is_stopped {
+            self.core.line_stopped(&self.thread.id);
+        }
         if is_completed
             && self.queue.is_empty()
             && let Some(turn_id) = finished_id
@@ -5159,6 +5639,25 @@ impl ThreadActor {
         Ok(())
     }
 
+    /// Its answer was written down, but the agent is gone: whoever looks for
+    /// it there mustn't take it for given.
+    fn wasnt_told(&self, id: &RequestId) {
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id));
+        let answered = requests.map(|all| all.into_iter().find(|it| it.id == *id));
+        let taken_back = answered.and_then(|request| {
+            let Some(mut request) = request else {
+                return Ok(());
+            };
+            (request.decision, request.reply) = (None, None);
+            self.core
+                .commit(vec![Event::RequestUpdated { request }])
+                .map(|_| ())
+        });
+        if let Err(err) = taken_back {
+            tracing::warn!(err = %err.message, "an answer that wasn't given stays written down");
+        }
+    }
+
     /// The agent handed the person a browser tab (`Some`), or the person
     /// finished with one (`None`, also when it was given up): the thread
     /// waits for them meanwhile, with the Dock badge and a notification as
@@ -5219,6 +5718,16 @@ impl ThreadActor {
         }])?;
         Ok(())
     }
+}
+
+/// In how many seconds an agent may say again what it is at, which it did at
+/// `last`.
+fn wait_to_say(last: i64, now: i64) -> Option<u64> {
+    let every = aere_tools::limits::STATUS_EVERY * 1_000;
+    // (A clock that was put back holds nobody up.)
+    let since = u64::try_from(now - last).unwrap_or(every);
+    let left = every.checked_sub(since).filter(|left| *left > 0)?;
+    Some(left.div_ceil(1_000))
 }
 
 /// How long this agent may have nothing to do before it is ended.
@@ -5396,6 +5905,22 @@ mod reply_tests {
         assert_eq!(minutes(10).map(|d| d.as_secs()), Some(600));
         let longest = minutes(u64::MAX).unwrap();
         assert!(tokio::time::Instant::now().checked_add(longest).is_some());
+    }
+
+    #[test]
+    fn a_thread_says_what_it_is_at_only_so_often() {
+        for (since, wait) in [
+            (0, Some(10)),
+            (1, Some(10)),
+            (9_000, Some(1)),
+            (9_999, Some(1)),
+            (10_000, None),
+            (99_000, None),
+            // The clock was put back.
+            (-1, None),
+        ] {
+            assert_eq!(wait_to_say(1_000_000, 1_000_000 + since), wait, "{since}");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 
+mod pay;
 mod project_files;
 pub mod translate;
 
@@ -89,6 +90,14 @@ impl Harness for ClaudeHarness {
         })
     }
 
+    fn starts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> Result<()> {
+        probe_initialize(binary, env, &loft_config::ask_dir()?, &[]).map(|_| ())
+    }
+
     fn list_commands(
         &self,
         env: &std::collections::HashMap<String, String>,
@@ -161,6 +170,7 @@ impl Harness for ClaudeHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let mut t = Translator::new();
+        t.given = pay::Given::of(&cfg.env);
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
@@ -461,7 +471,11 @@ fn probe_models(
 ) -> Result<Vec<loft_protocol::ModelInfo>> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux).
     let v = probe_initialize(binary, env, &loft_config::ask_dir()?, &[])?;
-    let models = translate::models(&v);
+    let mut models = translate::models(&v);
+    let pay = pay::read(&v, pay::Given::of(env)).flatten();
+    for model in &mut models {
+        model.pay.clone_from(&pay);
+    }
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
     Ok(models)
 }
@@ -654,6 +668,12 @@ fn probe_initialize(
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let v = rx.recv_timeout(left).context("claude didn't answer")?;
             if v["type"] == "control_response" {
+                let answer = &v["response"];
+                anyhow::ensure!(
+                    answer["subtype"] != "error",
+                    "initialize: {}",
+                    answer["error"]
+                );
                 return Ok(v);
             }
         }
@@ -690,7 +710,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn cfg() -> SessionConfig {
+    pub(crate) fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
@@ -715,6 +735,34 @@ mod tests {
             left_mode: false,
             private_dir: None,
         }
+    }
+
+    /// A version that no longer takes our greeting would take every chat along.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_refuses_the_greeting_does_not_start() {
+        use loft_harness::Harness as _;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let env = std::env::vars()
+            .filter(|(name, _)| name == "PATH")
+            .collect();
+        let starts = |answer: &str| {
+            let script = format!("#!/bin/sh\nread -r line\necho '{answer}'\nread -r line\n");
+            loft_config::write_program(&binary, script).unwrap();
+            ClaudeHarness
+                .starts(&env, &binary)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(
+            starts(r#"{"type":"control_response","response":{"subtype":"success"}}"#),
+            Ok(())
+        );
+        let refused = starts(
+            r#"{"type":"control_response","response":{"subtype":"error","error":"no such field"}}"#,
+        )
+        .unwrap_err();
+        assert!(refused.contains("no such field"), "{refused}");
     }
 
     #[cfg(unix)]
@@ -768,6 +816,7 @@ mod tests {
             let input = loft_harness::TurnInput {
                 text: "[A note.]\n\nfix the login".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: name_for.map(str::to_owned),
             };

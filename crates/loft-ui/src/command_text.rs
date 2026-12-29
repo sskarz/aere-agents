@@ -9,13 +9,13 @@ const MOST_BLANKS: usize = 16;
 /// `command` with invisible and direction-changing characters written as
 /// `\u{202e}`, and long runs of blanks as how many there are.
 pub(crate) fn shown(command: &str) -> String {
-    spelled_out(command, |c, _| hidden(c))
+    spelled_out(command, |c, _| is_hidden(c))
 }
 
 /// What somebody wrote to be read, not run: like [`shown`], but emoji stay
 /// what they are.
 pub(crate) fn words(text: &str) -> String {
-    spelled_out(text, |c, before| hidden(c) && !of_an_emoji(c, before))
+    spelled_out(text, |c, before| is_hidden(c) && !of_an_emoji(c, before))
 }
 
 fn spelled_out(text: &str, hides: impl Fn(char, Option<char>) -> bool) -> String {
@@ -71,7 +71,7 @@ fn blank(c: char) -> bool {
 
 /// Characters that draw as nothing, as a blank that isn't a space, or that
 /// change the order the others are drawn in.
-fn hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     (c.is_control() || c.is_whitespace())
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'

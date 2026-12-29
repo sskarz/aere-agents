@@ -4,9 +4,10 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::{
-    Delta, ErrorBody, EventEnvelope, HarnessId, PermissionMode, Project, ProjectId, Request,
-    Response, RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
+    ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId, PermissionMode,
+    Project, ProjectId, Request, Response, RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
+use uuid::Uuid;
 
 /// The engine as a device's door sees it. In Aere Agents that is the daemon's core, in the same process.
 ///
@@ -43,6 +44,65 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The project that holds the chats outside projects. It isn't shown as one.
     fn is_chats(&self, project: &Project) -> bool;
+
+    /// The same one, made if there is none yet.
+    fn chats(&self) -> BoxFuture<'_, Result<ProjectId, ErrorBody>>;
+
+    /// Whether chats outside projects remember across chats.
+    fn remembers(&self) -> bool;
+
+    fn set_remembers(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// What a project's agents made, the newest change first, and whether there is a small picture of it.
+    fn artifacts(
+        &self,
+        project: ProjectId,
+    ) -> BoxFuture<'_, Result<Vec<(ArtifactInfo, bool)>, ErrorBody>>;
+
+    /// One of them. `None`: the person deleted it, or there never was one.
+    fn artifact(&self, id: Uuid) -> BoxFuture<'_, Result<Option<MadeThing>, ErrorBody>>;
+
+    /// A file of one of its versions, made safe as for a view on this machine. `None`: there is none by that name.
+    fn artifact_file(
+        &self,
+        id: Uuid,
+        version: u32,
+        file: String,
+    ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>>;
+}
+
+/// Something an agent made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeThing {
+    pub project: ProjectId,
+    pub title: String,
+    pub kind: ArtifactKind,
+    /// Those that are kept, the newest first.
+    pub versions: Vec<MadeVersion>,
+    /// Its newest version is one file.
+    pub is_alone: bool,
+    /// A small one of the newest, once it was drawn.
+    pub picture: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeVersion {
+    pub version: u32,
+    /// "t3"
+    pub by: String,
+    /// What is new in it.
+    pub note: String,
+    pub at_ms: i64,
+    /// The agent's own file, and the one that shows it.
+    pub file: String,
+    pub view: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServedFile {
+    /// "text/html"
+    pub mime: String,
+    pub data: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +130,8 @@ impl<T> Made<T> {
 pub enum Change {
     Event(Arc<EventEnvelope>),
     Delta(Delta),
+    /// Something in the person's settings here.
+    Settings,
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

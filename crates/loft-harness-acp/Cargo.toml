@@ -15,9 +15,11 @@ loft-protocol.workspace = true
 loft-harness.workspace = true
 loft-config.workspace = true
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]

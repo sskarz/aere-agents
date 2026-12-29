@@ -69,6 +69,8 @@ pub struct AskForm {
     expanded: bool,
     /// Answered; waiting for the request to close.
     sent: bool,
+    /// What was written in the message box for it.
+    said: Vec<String>,
     /// Keys for the form itself: 1–9 pick, ↩ next/submit, ←/→ questions.
     focus: gpui_kit::FocusHandle,
     _subs: Vec<Subscription>,
@@ -83,7 +85,7 @@ impl AskForm {
         let store = self.store.read(cx);
         let thread = store.threads.get(&self.request.thread_id);
         let model = thread.and_then(|t| t.read(cx).model.as_ref());
-        if model.is_some_and(|m| m.only_open_request().is_some()) {
+        if model.is_some_and(|m| m.is_only_request(&self.request.id)) {
             format!("  {}", crate::keymap::display("secondary-enter"))
         } else {
             String::new()
@@ -211,6 +213,7 @@ impl AskForm {
             clear_secret_on_render: false,
             expanded: false,
             sent: false,
+            said: Vec::new(),
             _subs: subs,
         }
     }
@@ -238,6 +241,38 @@ impl AskForm {
         let has_keys = self.focus.contains_focused(window, cx)
             || field.is_some_and(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx));
         (typed, has_keys)
+    }
+
+    /// Whether what the person writes in the message box goes in here: it has
+    /// several questions, or an answer they began. (With one, untouched, the
+    /// engine takes the message for the answer.)
+    pub(crate) fn takes_a_message(&self, cx: &App) -> bool {
+        let is_begun = (0..self.questions.len()).any(|ix| self.answered(ix, cx));
+        is_begun || self.questions.len() > 1
+    }
+
+    pub(crate) fn is_sent(&self) -> bool {
+        self.sent
+    }
+
+    /// They answered the question that is shown in the message box.
+    pub(crate) fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.current;
+        self.said.push(text.clone());
+        // Beside what they had begun to write on the card.
+        let text = self.typed(at, cx).into_iter().chain([text]);
+        let text = text.collect::<Vec<_>>().join("\n");
+        self.other[at].update(cx, |field, cx| field.set_value(text, window, cx));
+        if !self.questions[at].multi_select {
+            self.picked[at].clear();
+        }
+        self.next_or_submit(window, cx);
+        cx.notify();
+    }
+
+    /// The question went away before the agent got that.
+    pub(crate) fn said_in_vain(&self) -> Option<String> {
+        (!self.sent && !self.said.is_empty()).then(|| self.said.join("\n\n"))
     }
 
     fn typed(&self, ix: usize, cx: &App) -> Option<String> {
@@ -379,8 +414,28 @@ impl AskForm {
                 })
             });
         } else {
+            let form = cx.weak_entity();
+            let (chat, said) = (thread_id.clone(), self.said.clone());
             self.store.update(cx, |s, cx| {
-                s.respond_with(thread_id, request_id, decision, reply, cx)
+                s.respond_with(
+                    thread_id,
+                    request_id,
+                    decision,
+                    reply,
+                    cx,
+                    move |store, cx| {
+                        // It wasn't taken: it can be answered again.
+                        let is_there = form.update(cx, |form, cx| {
+                            form.sent = false;
+                            cx.notify();
+                        });
+                        // Unless the question is gone.
+                        if is_there.is_err() && !said.is_empty() {
+                            let words = crate::store::Outgoing::new(said.join("\n\n"), Vec::new());
+                            store.give_back(chat, words, cx);
+                        }
+                    },
+                )
             });
         }
         cx.notify();

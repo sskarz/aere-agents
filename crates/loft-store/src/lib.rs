@@ -11,7 +11,7 @@
 
 use anyhow::{Context as _, Result};
 use loft_protocol::{
-    Automation, AutomationId, Event, EventEnvelope, Item, ItemId, Project, ProjectId,
+    Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemId, Project, ProjectId,
     RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn,
 };
 use rusqlite::types::ValueRef;
@@ -657,6 +657,31 @@ impl Store {
         )
     }
 
+    /// The thread's latest turn that says anything of the whole chat's use.
+    pub fn last_whole_count(&self, thread: &ThreadId) -> Result<Option<Turn>> {
+        self.query_one(
+            "SELECT data FROM turns WHERE thread_id = ?1 \
+             AND json_extract(data, '$.usage.whole') IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
+            [thread.as_str()],
+        )
+    }
+
+    /// Whether another agent than `harness` did a turn of the thread after the
+    /// turn `after`. (Turns from before that was kept say nothing.)
+    pub fn had_another_agent(
+        &self,
+        thread: &ThreadId,
+        harness: &HarnessId,
+        after: Option<u32>,
+    ) -> Result<bool> {
+        let after = after.map_or(-1, i64::from);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM turns WHERE thread_id = ?1 AND ordinal > ?2 \
+             AND json_extract(data, '$.harness') <> ?3 LIMIT 1",
+        )?;
+        Ok(stmt.exists(params![thread.as_str(), after, harness.as_str()])?)
+    }
+
     /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
         self.query_data("SELECT data FROM automations ORDER BY created_at_ms", [])
@@ -724,6 +749,21 @@ impl Store {
     pub fn top_level_items(&self, thread: &ThreadId) -> Result<Vec<Item>> {
         self.query_data(
             "SELECT data FROM items
+             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NULL
+             ORDER BY ordinal",
+            [thread.as_str()],
+        )
+    }
+
+    /// What was said in `thread` and which steps were taken, without what
+    /// went into those and came out: that can be very much.
+    pub fn told_items(&self, thread: &ThreadId) -> Result<Vec<Item>> {
+        self.query_data(
+            "SELECT CASE json_extract(data, '$.body.kind') WHEN 'tool_call'
+                    THEN json_set(json_remove(data, '$.body.images'),
+                                  '$.body.input', NULL, '$.body.output', NULL)
+                    ELSE data END
+             FROM items
              WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NULL
              ORDER BY ordinal",
             [thread.as_str()],
@@ -1171,7 +1211,9 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
             )?;
         }
         // They are files (`aere-notes`): windows are told, nothing else.
-        Event::NotesChanged { .. } | Event::ArtifactsChanged { .. } => {}
+        Event::NotesChanged { .. }
+        | Event::ModelsChanged { .. }
+        | Event::ArtifactsChanged { .. } => {}
     }
     Ok(())
 }
@@ -1204,6 +1246,52 @@ mod tests {
             defaults: Default::default(),
             icon: None,
         }
+    }
+
+    #[test]
+    fn steps_are_told_without_what_came_out_of_them() {
+        let mut store = Store::open_in_memory().unwrap();
+        let project = project();
+        let thread = thread(&project);
+        let id = ItemId::new();
+        let item = |ordinal: u64, id: &ItemId, parent: Option<&ItemId>, body: ItemBody| {
+            let item = serde_json::json!({
+                "id": id, "thread_id": thread.id, "turn_id": null, "ordinal": ordinal,
+                "status": "completed", "updated_at_ms": 1, "parent_id": parent, "body": body,
+            });
+            let item = serde_json::from_value(item).unwrap();
+            Event::ItemUpserted { item }
+        };
+        let step = |input: serde_json::Value, output: Option<&str>| ItemBody::ToolCall {
+            tool: "Bash".into(),
+            tool_kind: ToolKind::Command,
+            title: "ls".into(),
+            input,
+            output: output.map(str::to_owned),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let said = ItemBody::AssistantMessage { text: "Hi".into() };
+        let events = vec![
+            Event::ProjectAdded {
+                project: project.clone(),
+            },
+            Event::ThreadCreated {
+                thread: thread.clone(),
+            },
+            item(1, &ItemId::new(), None, said.clone()),
+            item(
+                2,
+                &id,
+                None,
+                step(serde_json::json!({ "a": 1 }), Some("much")),
+            ),
+            item(3, &ItemId::new(), Some(&id), said.clone()),
+        ];
+        store.commit(events).unwrap();
+        let told = store.told_items(&thread.id).unwrap();
+        let told: Vec<_> = told.into_iter().map(|item| item.body).collect();
+        assert_eq!(told, [said, step(serde_json::Value::Null, None)]);
     }
 
     #[test]
@@ -1341,6 +1429,7 @@ mod tests {
             started_at_ms: None,
             draft: None,
             waiting_on: Vec::new(),
+            stopped_at_ms: None,
             limit: None,
             low: None,
             ran_low: false,
@@ -1354,6 +1443,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         }
     }
 

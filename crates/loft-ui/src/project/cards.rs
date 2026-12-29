@@ -211,6 +211,19 @@ fn in_sight(text: &str) -> String {
     }
 }
 
+/// Whether a question of one of its threads waits in a coordinator's chat: then nobody knows which one a message there answers.
+pub(crate) fn has_a_threads_question(model: &ThreadModel) -> bool {
+    model.items.iter().any(|item| {
+        let ItemBody::Card { card, .. } = &item.body else {
+            return false;
+        };
+        Asks::read(card).is_some_and(|asks| {
+            let is_question = matches!(asks.wants, Wants::Question(_));
+            is_question && asks.answer.is_none() && asks.thread != model.thread.id
+        })
+    })
+}
+
 /// The form of a question that comes on the screen, made once and kept while the question is open: what was picked stays picked.
 pub(crate) fn ensure(
     thread: &Entity<ThreadState>,
@@ -299,6 +312,9 @@ pub(crate) fn render(
                 how => format!("{}. ", one_line(how, 80)),
             };
             line(who, &format!("{how}{}", text.trim()))
+        }
+        Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
+            super::artifact::chat_card(artifact, item, store, p)
         }
         _ => quiet(p)
             .child(crate::command_text::words(words))

@@ -1,8 +1,8 @@
 //! Names and words that other programs look for, and what is never printed.
 
 use aere_wire::{
-    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Greeting, Id,
-    MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
+    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Event, Greeting,
+    Id, MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
     Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION, files_only, read, start,
 };
 use serde_json::json;
@@ -184,6 +184,44 @@ fn what_acts_is_a_press() {
     }
 }
 
+/// As the app writes them since it lists what agents made. There is no recording of these: they follow `RemoteWire.swift`,
+/// `RemoteArtifact.swift` and `RemoteNotes.swift` of aere-browser at 1b8eca89.
+#[test]
+fn lists_of_artifacts_and_notes_are_read_and_written() {
+    let (id, press) = ("AB12CD34-0000-4000-8000-00000000000B", "p24");
+    let edits = [
+        json!({"rename": {"_0": "Prices"}}),
+        json!({"delete": {}}),
+        json!({"makeLatest": {"version": 2}}),
+        json!({"duplicate": {"as": id}}),
+    ];
+    for edit in edits {
+        let said =
+            json!({"artifactEdit": {"id": press, "project": id, "artifact": id, "_3": edit}});
+        let request: Request = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(request.press(), Some(press));
+        assert!(request.is_within_limits());
+        assert_eq!(serde_json::to_value(&request).unwrap(), said);
+    }
+    let long = json!({"artifactEdit": {"id": "p".repeat(101), "project": id, "artifact": id, "_3": {"delete": {}}}});
+    let long: Request = serde_json::from_value(long).unwrap();
+    assert!(!long.has_short_id() && !long.is_within_limits());
+
+    let events = [
+        json!({"artifacts": {"project": id, "_1": [{"id": id, "number": 4, "title": "Prices", "kind": "page", "version": 2, "by": "t3",
+            "chat": id, "changed": 1_798_300_800.25, "picture": 0}]}}),
+        json!({"artifact": {"id": press, "_1": {"state": "here", "title": "Prices", "versions": [
+            {"version": 2, "by": "you", "note": "", "made": 1_798_300_800.5, "view": ".aere-view.html", "file": "doc.md"}]}}}),
+        json!({"notes": {"_0": {"isOn": true, "groups": [], "projects": [{"id": id, "notes": [
+            {"file": "a.md", "name": "A", "line": "", "by": "Your rule", "isRule": true}]}]}}}),
+        json!({"projects": {"_0": {"projects": [], "showsArtifacts": true, "listsArtifacts": true, "keepsNotes": true}}}),
+    ];
+    for said in events {
+        let event: Event = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), said);
+    }
+}
+
 #[test]
 fn presses_are_kept_for_five_hundred() {
     let mut presses = Presses::default();
@@ -289,4 +327,17 @@ fn what_people_say_is_never_printed() {
     ] {
         assert!(!shown.contains(secret), "{shown}");
     }
+}
+
+/// As Swift writes and reads it.
+#[test]
+fn what_a_chat_used_has_the_names_the_phone_reads() {
+    let said = r#"{"agent":"codex","chat":"AB12CD34-0000-4000-8000-000000000001","limits":[],"reply":{"total":100,"cacheRead":60,"cacheWrite":1,"newInput":19,"answer":15,"thinking":5,"models":[{"name":"m","total":100}]},"whole":{"total":7,"input":3},"spent":"$0.06","atRates":"$0.07","days":[{"date":"2026-12-25","tokens":9}]}"#;
+    let usage: aere_wire::Usage = read(said.as_bytes()).unwrap();
+    let reply = usage.reply.as_ref().unwrap();
+    assert_eq!((reply.cache_read, reply.input), (Some(60), None));
+    assert_eq!(serde_json::to_string(&usage).unwrap(), said);
+    // A machine from before this.
+    let old: aere_wire::Usage = read(br#"{"agent":"codex","limits":[]}"#).unwrap();
+    assert_eq!((old.reply, old.days), (None, None));
 }

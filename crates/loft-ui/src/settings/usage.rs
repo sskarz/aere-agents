@@ -3,25 +3,24 @@
 //! tokens or cost (by day, agent, model, project and thread, from the
 //! daemon's `UsageReport`), and each installed agent's plan limits.
 
-use super::{SettingsView, row, web::heading};
+use super::{SettingsView, web::heading};
 use crate::plan_limits::{LIMIT_AGENTS, limit_agent_available};
 use crate::spinner::Spinner;
 use crate::theme::Palette;
+use crate::usage_card::count;
 use chrono::Datelike as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerEvent, DatePickerState, DateRangePreset, DateTime,
 };
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
-use loft_config::SettingValue;
-use loft_protocol::{HarnessId, Request, Response};
+use loft_protocol::{HarnessId, Request, Response, dollars};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -71,12 +70,7 @@ impl SettingsView {
                 this.usage.loading = false;
                 this.usage.failed = !matches!(result, Ok(Response::Json { .. }));
                 match result {
-                    Ok(Response::Json { value }) => {
-                        this.usage.report = Some(value);
-                        // It may have brought newer prices, which a chat's
-                        // cost uses too.
-                        this.store.update(cx, |s, cx| s.reload_agent_prefs(cx));
-                    }
+                    Ok(Response::Json { value }) => this.usage.report = Some(value),
                     Ok(_) => {}
                     Err(err) => this.error = Some(err.message),
                 }
@@ -171,8 +165,15 @@ impl SettingsView {
         if self.usage.report.is_none() && !self.usage.loading && !self.usage.failed {
             self.refresh_usage(false, cx);
         }
-        let metric = self.usage.metric;
-        let mut page = v_flex().gap_1().child(self.usage_toolbar(&picker, p, cx));
+        // Money only where an agent said something of it.
+        let has_cost = (self.usage.report.as_ref()).is_some_and(|r| cost(&r["range"]).is_some());
+        let metric = if has_cost {
+            self.usage.metric
+        } else {
+            Metric::Tokens
+        };
+        let toolbar = self.usage_toolbar(&picker, has_cost, p, cx);
+        let mut page = v_flex().gap_1().child(toolbar);
         match self.usage.report.clone() {
             None if self.usage.failed => {}
             None => {
@@ -194,22 +195,13 @@ impl SettingsView {
                     .child(day_chart(&r, metric, p))
                     .child(heading("Totals", "", p))
                     .child(totals(&r["range"], narrow, p))
-                    .child(heading(
-                        match metric {
-                            Metric::Tokens => "Tokens by type",
-                            Metric::Cost => "Cost by type",
-                        },
-                        match metric {
-                            Metric::Tokens => "",
-                            Metric::Cost => "At API prices for each turn's model.",
-                        },
-                        p,
-                    ))
-                    .child(by_type(&r["range"], metric, p))
+                    .when(metric == Metric::Tokens, |page| {
+                        page.child(heading("Tokens by type", "", p))
+                            .child(by_type(&r["range"], p))
+                    })
                     .child(self.breakdown(&r, metric, p, cx));
             }
         }
-        page = page.child(self.prices_row(p, cx));
         page = page.child(heading("Plan limits", "", p));
         for (agent, name) in LIMIT_AGENTS {
             let state = match self.usage.limits.get(agent) {
@@ -223,30 +215,10 @@ impl SettingsView {
         page.pb_8().into_any_element()
     }
 
-    /// Whether newer model prices are looked up on the internet.
-    fn prices_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        row(
-            "Look up current prices",
-            "",
-            Switch::new("usage-prices")
-                .checked(self.config.usage.price_catalog_url().is_some())
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    let value = if *on {
-                        SettingValue::Unset
-                    } else {
-                        SettingValue::Str(String::new())
-                    };
-                    this.write(&["usage", "price_catalog"], value, true, cx);
-                }))
-                .into_any_element(),
-            p,
-        )
-        .into_any_element()
-    }
-
     fn usage_toolbar(
         &self,
         picker: &Entity<DatePickerState>,
+        has_cost: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -268,23 +240,25 @@ impl SettingsView {
             DateRangePreset::date_time("All time", DateTime::Range(None, None)),
         ];
         let metric = self.usage.metric;
-        let metric_ctl = segmented(
-            "usage-metric",
-            &[
-                ("Tokens", metric == Metric::Tokens),
-                ("Cost", metric == Metric::Cost),
-            ],
-            p,
-            cx,
-            |this, ix, cx| {
-                this.usage.metric = if ix == 0 {
-                    Metric::Tokens
-                } else {
-                    Metric::Cost
-                };
-                cx.notify();
-            },
-        );
+        let metric_ctl = has_cost.then(|| {
+            segmented(
+                "usage-metric",
+                &[
+                    ("Tokens", metric == Metric::Tokens),
+                    ("Cost", metric == Metric::Cost),
+                ],
+                p,
+                cx,
+                |this, ix, cx| {
+                    this.usage.metric = if ix == 0 {
+                        Metric::Tokens
+                    } else {
+                        Metric::Cost
+                    };
+                    cx.notify();
+                },
+            )
+        });
         let date_picker = DatePicker::new(picker)
             .small()
             .placeholder("All time")
@@ -305,7 +279,7 @@ impl SettingsView {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(metric_ctl)
+                        .children(metric_ctl)
                         .child(div().flex_1())
                         .child(refresh),
                 )
@@ -316,7 +290,7 @@ impl SettingsView {
                 .gap_2()
                 .items_center()
                 .pb_2()
-                .child(metric_ctl)
+                .children(metric_ctl)
                 .child(div().flex_1())
                 .child(div().w(px(250.)).child(date_picker))
                 .child(refresh)
@@ -418,9 +392,22 @@ impl Metric {
         }
     }
 
+    /// The rows that say something of it.
+    fn said(self, rows: &Value) -> impl Iterator<Item = &Value> {
+        let rows = rows.as_array().into_iter().flatten();
+        rows.filter(move |row| self == Metric::Tokens || cost(row).is_some())
+    }
+
+    /// Those, biggest first.
+    fn ranked(self, rows: &Value) -> Vec<&Value> {
+        let mut rows: Vec<&Value> = self.said(rows).collect();
+        rows.sort_by(|a, b| self.of(b).total_cmp(&self.of(a)));
+        rows
+    }
+
     fn show(self, x: f64) -> String {
         match self {
-            Metric::Tokens => tokens(x as u64),
+            Metric::Tokens => count(x as u64),
             Metric::Cost => dollars(x),
         }
     }
@@ -479,32 +466,21 @@ fn cost(v: &Value) -> Option<f64> {
     v.get("cost").and_then(Value::as_f64)
 }
 
-/// "1.2M", "34K", "980".
-fn tokens(n: u64) -> String {
-    match n {
-        n if n >= 1_000_000_000 => format!("{:.1}B", n as f64 / 1e9),
-        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
-        n if n >= 10_000 => format!("{}K", n / 1_000),
-        n if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
-        n => n.to_string(),
-    }
+/// "$3.42", and that nobody was charged that, if so.
+fn cost_words(v: &Value) -> Option<String> {
+    let cost = dollars(cost(v)?);
+    Some(match v["at_rates"] == true {
+        true => format!("{cost} at API rates"),
+        false => cost,
+    })
 }
 
-/// "$1,234.56", "<$0.01".
-fn dollars(c: f64) -> String {
-    if c > 0. && c < 0.01 {
-        return "<$0.01".into();
+/// Over the costs of `v`.
+fn cost_heading(v: &Value) -> &'static str {
+    match v["at_rates"] == true {
+        true => "At API rates",
+        false => "Cost",
     }
-    let cents = (c * 100.).round() as i64;
-    let whole = (cents / 100).to_string();
-    let mut grouped = String::new();
-    for (i, ch) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
-    format!("${grouped}.{:02}", cents % 100)
 }
 
 fn percent(share: f64) -> String {
@@ -554,11 +530,6 @@ fn agent_color(id: &str, p: &Palette) -> Hsla {
 fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> AnyElement {
     let all = &r["range"];
     let total = metric.of(all);
-    let priced = cost(all).is_some();
-    let big = match (metric, priced) {
-        (Metric::Cost, false) => "—".to_owned(),
-        _ => metric.show(total),
-    };
     let mut note = format!(
         "{} · {} turns · {range}",
         match n(r, "threads") {
@@ -567,24 +538,16 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
         },
         n(all, "turns")
     );
-    let unpriced = n(all, "unpriced");
-    if metric == Metric::Cost && unpriced > 0 {
-        note.push_str(&format!(
-            " · {unpriced} {} without a known model left out",
-            if unpriced == 1 { "turn" } else { "turns" }
-        ));
+    if metric == Metric::Cost && all["at_rates"] == true {
+        note.push_str(" · at API rates");
     }
     let mut agents = v_flex().gap_3().pt_4();
-    for a in r["agents"].as_array().into_iter().flatten() {
+    for a in metric.ranked(&r["agents"]) {
         let id = a["key"].as_str().unwrap_or_default();
         let share = if total > 0. { metric.of(a) / total } else { 0. };
         let other = match metric {
-            Metric::Tokens => cost(a).map(dollars),
-            Metric::Cost => Some(format!("{} tokens", tokens(n(a, "tokens")))),
-        };
-        let value = match (metric, cost(a)) {
-            (Metric::Cost, None) => "—".to_owned(),
-            _ => metric.show(metric.of(a)),
+            Metric::Tokens => cost_words(a),
+            Metric::Cost => Some(format!("{} tokens", count(n(a, "tokens")))),
         };
         let what = match metric {
             Metric::Tokens => "tokens",
@@ -594,26 +557,13 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
             1 => "1 thread".to_owned(),
             k => format!("{k} threads"),
         };
-        let sub = match (metric, cost(a)) {
-            (Metric::Cost, None) => {
-                if narrow {
-                    format!("{threads_text} · No price known for its model")
-                } else {
-                    "No price known for its model".to_owned()
-                }
-            }
-            _ => {
-                let mut parts = Vec::new();
-                if narrow {
-                    parts.push(threads_text.clone());
-                }
-                parts.push(format!("{} of {what}", percent(share)));
-                if let Some(other) = other {
-                    parts.push(other);
-                }
-                parts.join(" · ")
-            }
-        };
+        let mut parts = Vec::new();
+        if narrow {
+            parts.push(threads_text.clone());
+        }
+        parts.push(format!("{} of {what}", percent(share)));
+        parts.extend(other);
+        let sub = parts.join(" · ");
         agents = agents.child(
             v_flex()
                 .w_full()
@@ -653,7 +603,7 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
                                 .flex_none()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(value),
+                                .child(metric.show(metric.of(a))),
                         ),
                 )
                 .child(
@@ -672,30 +622,9 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
             div()
                 .text_3xl()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(big),
+                .child(metric.show(total)),
         )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1()
-                .items_center()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(div().min_w_0().child(note))
-                .when(metric == Metric::Cost && priced, |d| {
-                    d.child("· API estimate").child(
-                        div()
-                            .id("usage-estimate-info")
-                            .child(Icon::new(IconName::Info).xsmall())
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(
-                                    "What the tokens would cost at API list prices. Claude Code works this out itself for each turn; for the other agents it is each turn's tokens times its model's price. A subscription bills differently.",
-                                )
-                                .build(window, cx)
-                            }),
-                    )
-                }),
-        )
+        .child(div().text_xs().text_color(p.muted_foreground).child(note))
         .child(agents)
         .into_any_element()
 }
@@ -742,14 +671,14 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
         } else {
             day_label(day, true)
         };
-        let mut tip = format!("{when}\n{} tokens", tokens(n(d, "tokens")));
-        if let Some(c) = cost(d) {
-            tip.push_str(&format!(" · {}", dollars(c)));
+        let mut tip = format!("{when}\n{} tokens", count(n(d, "tokens")));
+        if let Some(cost) = cost_words(d) {
+            tip.push_str(&format!(" · {cost}"));
         }
         tip.push_str(&format!(" · {} turns", n(d, "turns")));
         for id in &order {
             let a = &d["agents"][id];
-            if n(a, "turns") > 0 {
+            if metric.of(a) > 0. {
                 tip.push_str(&format!(
                     "\n{}: {}",
                     agent_name(id),
@@ -764,7 +693,7 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
                 stack = stack.child(
                     div()
                         .w_full()
-                        .h(px(((v / top) as f32 * height).max(1.)))
+                        .h(px(((v / top).min(1.) as f32 * height).max(1.)))
                         .bg(agent_color(id, p)),
                 );
             }
@@ -848,7 +777,7 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// Processed, cached, uncached, written to cache, output; and the cost.
+/// Processed, cached, uncached, output; and the cost that was said.
 fn totals(range: &Value, narrow: bool, p: &Palette) -> AnyElement {
     let cell = |label: &str, value: String| {
         v_flex()
@@ -868,58 +797,44 @@ fn totals(range: &Value, narrow: bool, p: &Palette) -> AnyElement {
         .gap_x_4()
         .gap_y_3()
         .pt_1()
-        .child(cell("Processed tokens", tokens(n(range, "tokens"))))
-        .child(cell("Cached input", tokens(n(range, "cache_read"))))
-        .child(cell("Uncached input", tokens(n(range, "input"))))
-        .child(cell("Output", tokens(n(range, "output"))))
-        .child(cell(
-            "Cost",
-            cost(range).map(dollars).unwrap_or_else(|| "—".into()),
-        ))
-        .child(cell(
-            "Cache savings",
-            range["savings"]
-                .as_f64()
-                .filter(|s| *s > 0.)
-                .map(dollars)
-                .unwrap_or_else(|| "—".into()),
-        ))
+        .child(cell("Processed tokens", count(n(range, "tokens"))))
+        .child(cell("Cached input", count(n(range, "cache_read"))))
+        .child(cell("Uncached input", count(n(range, "input"))))
+        .child(cell("Output", count(n(range, "output"))))
+        .children(cost(range).map(|c| cell(cost_heading(range), dollars(c))))
         .into_any_element()
 }
 
-/// One bar split by token type (2 px apart), with a legend: tokens, or
-/// their cost at API prices.
-fn by_type(range: &Value, metric: Metric, p: &Palette) -> AnyElement {
+/// One bar split by token type (2 px apart), with a legend.
+fn by_type(range: &Value, p: &Palette) -> AnyElement {
     let kinds = [
         ("Input", "input", p.accent.opacity(0.45)),
         ("Cache read", "cache_read", p.accent.opacity(0.75)),
         ("Cache write", "cache_write", p.info),
         ("Output", "output", p.foreground.opacity(0.85)),
     ];
-    let value = |key: &str| match metric {
-        Metric::Tokens => n(range, key) as f64,
-        Metric::Cost => range["cost_by_kind"][key].as_f64().unwrap_or(0.),
-    };
-    let all = kinds.iter().map(|(_, k, _)| value(k)).sum::<f64>();
-    if all <= 0. {
+    let counts = kinds.iter().map(|(_, k, _)| n(range, k));
+    let all = counts.fold(0, u64::saturating_add);
+    if all == 0 {
         return div()
             .py_2()
             .text_sm()
             .text_color(p.muted_foreground)
-            .child("No known prices in this range.")
+            .child("Nothing in this range.")
             .into_any_element();
     }
     let mut bar = h_flex().h(px(10.)).w_full().gap(px(2.));
     let mut legend = h_flex().flex_wrap().gap_x_4().gap_y_1().pt_2();
     for (label, key, color) in kinds {
-        let v = value(key);
-        if v > 0. {
+        let v = n(range, key);
+        let share = v as f64 / all as f64;
+        if v > 0 {
             bar = bar.child(
                 div()
                     .h_full()
                     .rounded(px(3.))
                     .flex_basis(px(0.))
-                    .flex_grow((v / all) as f32)
+                    .flex_grow(share as f32)
                     .min_w(px(3.))
                     .bg(color),
             );
@@ -931,8 +846,8 @@ fn by_type(range: &Value, metric: Metric, p: &Palette) -> AnyElement {
                 .text_xs()
                 .child(div().size(px(8.)).rounded(px(2.)).bg(color))
                 .child(div().text_color(p.muted_foreground).child(label))
-                .child(metric.show(v))
-                .child(div().text_color(p.faint_foreground).child(percent(v / all))),
+                .child(count(v))
+                .child(div().text_color(p.faint_foreground).child(percent(share))),
         );
     }
     v_flex().pt_1().child(bar).child(legend).into_any_element()
@@ -940,24 +855,22 @@ fn by_type(range: &Value, metric: Metric, p: &Palette) -> AnyElement {
 
 /// Rows of # · name (its share underneath) · cost · share · tokens.
 fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyElement {
-    let mut rows: Vec<Value> = match by {
-        By::Model => r["models"].as_array().cloned().unwrap_or_default(),
-        By::Agent => r["agents"].as_array().cloned().unwrap_or_default(),
-        By::Project => r["projects"].as_array().cloned().unwrap_or_default(),
-        By::Thread => r["top_threads"].as_array().cloned().unwrap_or_default(),
-        // Latest first, days that had any.
-        By::Day => r["days"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|d| n(d, "turns") > 0)
-            .rev()
-            .cloned()
-            .collect(),
+    let of = match by {
+        By::Model => "models",
+        By::Agent => "agents",
+        By::Project => "projects",
+        By::Thread => "top_threads",
+        By::Day => "days",
     };
-    if by != By::Day {
-        rows.sort_by(|a, b| metric.of(b).total_cmp(&metric.of(a)));
-    }
+    let rows: Vec<&Value> = if by == By::Day {
+        // Latest first, days that had any.
+        let days = metric.said(&r[of]).filter(|d| n(d, "turns") > 0);
+        let mut days: Vec<&Value> = days.collect();
+        days.reverse();
+        days
+    } else {
+        metric.ranked(&r[of])
+    };
     if rows.is_empty() {
         return div()
             .py_2()
@@ -966,6 +879,7 @@ fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyEle
             .child("Nothing in this range.")
             .into_any_element();
     }
+    let has_cost = cost(&r["range"]).is_some();
     let total = metric.of(&r["range"]).max(f64::EPSILON);
     let top = rows
         .iter()
@@ -993,7 +907,13 @@ fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyEle
                 .text_color(p.muted_foreground)
                 .child(div().w(px(20.)).child("#"))
                 .child(div().flex_1().child(by.label()))
-                .child(num(80., "Cost".into(), p.muted_foreground))
+                .when(has_cost, |d| {
+                    d.child(num(
+                        80.,
+                        cost_heading(&r["range"]).into(),
+                        p.muted_foreground,
+                    ))
+                })
                 .child(num(56., "Share".into(), p.muted_foreground))
                 .child(num(64., "Tokens".into(), p.muted_foreground)),
         );
@@ -1037,14 +957,18 @@ fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyEle
         };
         let value = metric.of(row);
         let color = agent.as_deref().map_or(p.accent, |a| agent_color(a, p));
-        let cost_str = cost(row).map(dollars).unwrap_or_else(|| "—".into());
+        let cost_str = cost(row).map(dollars);
         let share_str = percent(value / total);
-        let tok_str = tokens(n(row, "tokens"));
+        let tok_str = count(n(row, "tokens"));
         if narrow {
             let (primary, secondary) = match metric {
-                Metric::Tokens => (tok_str, format!("{cost_str} · {share_str}")),
-                Metric::Cost => (cost_str, format!("{tok_str} · {share_str}")),
+                Metric::Tokens => (tok_str, cost_str),
+                Metric::Cost => (cost_str.unwrap_or_default(), Some(tok_str)),
             };
+            let secondary = secondary.map_or_else(
+                || share_str.clone(),
+                |other| format!("{other} · {share_str}"),
+            );
             list = list.child(
                 v_flex()
                     .w_full()
@@ -1160,7 +1084,9 @@ fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyEle
                                 ),
                             ),
                     )
-                    .child(num(80., cost_str, p.foreground))
+                    .when(has_cost, |d| {
+                        d.child(num(80., cost_str.unwrap_or_default(), p.foreground))
+                    })
                     .child(num(56., share_str, p.muted_foreground))
                     .child(num(64., tok_str, p.foreground)),
             );

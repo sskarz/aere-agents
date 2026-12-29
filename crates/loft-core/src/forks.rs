@@ -218,6 +218,7 @@ impl Core {
             started_at_ms: None,
             draft: None,
             waiting_on: Vec::new(),
+            stopped_at_ms: None,
             limit: None,
             low: None,
             ran_low: false,
@@ -231,6 +232,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -413,6 +415,7 @@ impl Core {
             started_at_ms: Some(now),
             draft: None,
             waiting_on: Vec::new(),
+            stopped_at_ms: None,
             limit: None,
             low: None,
             ran_low: false,
@@ -426,6 +429,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: self.role_in(&self.project(&parent.project_id)?, StartedBy::Person)?,
+            doing: None,
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use aere_inbox::{AwayLine, AwayPart, Standing};
 use aere_wire::{
-    Card, CardKind, Chat, Choice, DeviceKind, Entry, Event, Id, ONLY_ON_THE_HOST,
+    Card, CardKind, Chat, Choice, DeviceKind, Entry, Event, Id, ONLY_ON_THE_HOST, PlanStep,
     Project as WireProject, Question,
 };
 use loft_protocol::{
@@ -20,6 +20,7 @@ use super::fake::{
 };
 use super::room::{Phone, Room};
 use crate::asks::NOT_WAITING;
+use crate::jobs::CANT_DO;
 
 const SECOND: Duration = Duration::from_secs(1);
 const CARD: &str = "AB12CD34-0000-4000-8000-00000000000A";
@@ -185,6 +186,56 @@ async fn a_question_of_a_thread_that_rests_is_there_from_the_start() {
     room.settle().await;
     let ask = seen(&mut room, conn, CHAT).await.state.ask;
     assert_eq!(ask.expect("a question").holds_turn, None);
+}
+
+/// The phone says who held it back, and that nothing waits for it.
+#[tokio::test]
+async fn what_the_agents_reviewer_held_back_can_be_allowed_from_a_phone() {
+    let mut room = with_coordinator();
+    let detail = json!({
+        "tool": "Shell", "input": { "command": "git push" },
+        "decision_reason": "It sends your work away.", "held": { "event": {} },
+    });
+    let request = request(ASK, RequestKind::ToolApproval, detail);
+    room.engine.state().requests.push(request);
+    let conn = room.phone().await;
+    let ask = seen(&mut room, conn, CHAT).await.state.ask;
+    let ask = ask.expect("what was held back");
+    assert_eq!((ask.is_held, ask.holds_turn), (Some(true), Some(false)));
+    assert_eq!(ask.tool.title, "git push");
+    let why = ask.tool.detail.expect("the reviewer's reason");
+    assert!(why.contains("It sends your work away."), "{why}");
+}
+
+/// The project's own chat shows its threads' questions too: then a message there is one.
+#[tokio::test]
+async fn a_message_to_the_coordinator_answers_only_its_own_question() {
+    let mut room = with_coordinator();
+    let mut others = question();
+    others.detail["questions"][0]["allow_other"] = json!(true);
+    let mut own = others.clone();
+    (own.id.0, own.thread_id.0) = ("own".into(), COORDINATOR.into());
+    room.engine.state().requests = vec![own, others.clone()];
+    let conn = room.phone().await;
+    room.wait(2 * SECOND).await;
+    let says = async |room: &mut Room, id: &str| {
+        room.engine.told();
+        let send = json!({ "id": id, "project": PROJECT, "text": "Neither" });
+        let send = asked(json!({ "send": send }));
+        assert_eq!(room.press(conn, &send).await, None);
+        let told = room.engine.told().into_iter().find_map(|told| match told {
+            Request::Enqueue { answers, .. } => Some(answers),
+            _ => None,
+        });
+        told.expect("a message")
+    };
+    assert_eq!(says(&mut room, "s1").await, None);
+    others.status = loft_protocol::RequestStatus::Resolved;
+    room.engine
+        .happen(EngineEvent::RequestUpdated { request: others });
+    room.settle().await;
+    let answered = says(&mut room, "s2").await;
+    assert_eq!(answered.expect("its question").as_str(), "own");
 }
 
 /// It comes while everything is being looked up.
@@ -712,6 +763,86 @@ async fn a_card_that_cant_be_pressed_does_nothing() {
     let look = press(4, COORDINATOR, button("deny"));
     assert_eq!(room.press(conn, &look).await, None);
     assert_eq!(room.engine.told(), []);
+}
+
+#[tokio::test]
+async fn a_plan_is_started_from_its_card() {
+    let mut room = with_coordinator();
+    let id = CARD.parse().expect("an id");
+    let step = |title: &str| PlanStep {
+        agent: "codex".into(),
+        title: title.into(),
+        task: "Look at it.".into(),
+        started: None,
+    };
+    let items = vec![step("One"), step("Two")];
+    let card = shown(&Card {
+        id,
+        kind: CardKind::Plan { items },
+    });
+    put(&room, COORDINATOR, 1, card.clone());
+    let conn = room.phone().await;
+    room.engine.told();
+    for (n, action, step) in [(1, "startAll", None), (2, "start.1", Some(1))] {
+        let start = press(n, COORDINATOR, button(action));
+        assert_eq!(room.press(conn, &start).await, None);
+        let expected = Request::StartPlanned {
+            project_id: loft_protocol::ProjectId(PROJECT.into()),
+            card: loft_protocol::ItemId(CARD.to_lowercase()),
+            step,
+        };
+        assert_eq!(room.engine.told(), [expected]);
+    }
+    for (n, how) in [
+        button("allowOnce"),
+        button("deny"),
+        button("choice.0"),
+        typed(&["start.0"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let problem = room.press(conn, &press(10 + n, COORDINATOR, how)).await;
+        assert_eq!(problem.as_deref(), Some(CANT_DO));
+    }
+    // Of a thread's own chat there is no plan.
+    put(&room, CHAT, 2, card);
+    let there = press(20, CHAT, button("startAll"));
+    assert_eq!(room.press(conn, &there).await.as_deref(), Some(CANT_DO));
+    assert_eq!(room.engine.told(), []);
+
+    for (n, code, words) in [
+        (30, ErrorCode::Conflict, "That is started already."),
+        (31, ErrorCode::Unsupported, "That is started already."),
+        (32, ErrorCode::Internal, CANT_DO),
+    ] {
+        let no = ErrorBody::new(code, "That is started already.");
+        room.engine.state().refuses = Some(("StartPlanned", no));
+        let start = press(n, COORDINATOR, button("start.0"));
+        assert_eq!(room.press(conn, &start).await.as_deref(), Some(words));
+    }
+}
+
+#[tokio::test]
+async fn a_thread_at_work_says_what_it_is_at() {
+    let mut room = with_coordinator();
+    let mut line = async |status, text: &str| {
+        let mut thread = numbered(thread(CHAT, PROJECT), false);
+        thread.status = status;
+        thread.doing = Some(loft_protocol::Doing {
+            text: text.into(),
+            since_ms: 1,
+        });
+        room.engine.happen(EngineEvent::ThreadUpdated { thread });
+        listed(&mut room).await.threads.remove(0).line
+    };
+    let words = line(ThreadStatus::Running, "Reading\nthe tests").await;
+    assert_eq!(words, "Reading the tests");
+    assert_eq!(line(ThreadStatus::Running, "").await, "Working\u{2026}");
+    let long = line(ThreadStatus::Running, &"a".repeat(500)).await;
+    assert!(long.chars().count() <= 161, "{long}");
+    // Once it rests that isn't so any more.
+    assert_ne!(line(ThreadStatus::Idle, "Reading").await, "Reading");
 }
 
 fn edit(id: &str, chat: &str, edit: &str) -> aere_wire::Request {

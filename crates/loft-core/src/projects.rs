@@ -22,14 +22,15 @@ use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
 use aere_inbox::{About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, TurnEnd, Typed};
 use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
-use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND};
+use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
 use loft_protocol::{
-    AttachmentRef, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId,
-    ItemBody, ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage,
-    RequestId, RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy,
-    Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
+    CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, ItemBody,
+    ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage, RequestId,
+    RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy, Thread,
+    ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::{InboxWrite, Store, now_ms};
+use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -287,27 +288,64 @@ pub(crate) fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
 }
 
-fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
-    let turns = store.turns(coordinator)?;
-    let last = turns.last().and_then(Rest::after);
-    if turns.iter().all(|t| Rest::after(t) != Some(Rest::Stopped)) {
-        return Ok(last);
+/// When the person stopped the thread, if they and no agent wrote to it since.
+/// Its own agent may have begun turns by itself.
+fn stopped_at(store: &Store, id: &ThreadId, turns: &[Turn]) -> anyhow::Result<Option<i64>> {
+    let line = store.thread(id)?.and_then(|thread| thread.stopped_at_ms);
+    let is_stopped = |turn: &&Turn| Rest::after(turn) == Some(Rest::Stopped);
+    if line.is_none() && !turns.iter().any(|turn| is_stopped(&turn)) {
+        return Ok(None);
     }
-    // Its agent may have begun turns by itself since.
-    let items = store.items(coordinator)?;
-    let has_message = |turn: &Turn| {
-        items.iter().any(|item| {
-            item.turn_id.as_ref() == Some(&turn.id)
-                && matches!(item.body, ItemBody::UserMessage { .. })
+    let items = store.items(id)?;
+    let was_asked_for = |turn: &Turn| {
+        let of_it = items
+            .iter()
+            .filter(|i| i.turn_id.as_ref() == Some(&turn.id));
+        of_it.into_iter().any(|item| match item.body {
+            ItemBody::UserMessage { .. } => true,
+            // Another agent went on with what was asked for.
+            ItemBody::Handoff { carries_on, .. } => carries_on,
+            _ => false,
         })
     };
-    let since = turns.iter().rev().take_while(|t| !has_message(t)).count();
-    let with_it = turns.iter().rev().take(since + 1);
-    let is_stopped = with_it.map(Rest::after).any(|r| r == Some(Rest::Stopped));
-    Ok(if is_stopped {
-        Some(Rest::Stopped)
-    } else {
-        last
+    let since = turns.iter().rposition(was_asked_for);
+    let stopped = turns[since.unwrap_or(0)..].iter().filter(is_stopped);
+    let turn = stopped.map(|t| t.ended_at_ms.unwrap_or(t.started_at_ms));
+    let began = since.map(|at| turns[at].started_at_ms);
+    Ok(turn.chain(line.filter(|at| Some(*at) >= began)).max())
+}
+
+/// Whether the person said this: typed, answered or allowed it.
+fn is_their_word(message: &QueuedMessage) -> bool {
+    use MessageFrom::{Allowed, Answer};
+    matches!(message.from, None | Some(Answer | Allowed))
+}
+
+/// Whether something in `line` waits for the person, and with it all of it:
+/// what they typed, and what else they said before they stopped the thread.
+fn has_persons(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
+    let is_held =
+        |m: &QueuedMessage| is_their_word(m) && stopped_at.is_some_and(|at| m.queued_at_ms <= at);
+    line.iter().any(|m| m.from.is_none() || is_held(m))
+}
+
+/// Whether all of `line` was there when the person stopped the thread, or
+/// what waits for them is: a turn that its agent began by itself doesn't
+/// bring that on, nor does an engine that is started again.
+fn stays_stopped(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
+    let is_before = |m: &QueuedMessage| stopped_at.is_some_and(|at| m.queued_at_ms <= at);
+    let mut theirs = line.iter().filter(|m| is_their_word(m)).peekable();
+    match theirs.peek() {
+        Some(_) => theirs.all(is_before),
+        None => !line.is_empty() && line.iter().all(is_before),
+    }
+}
+
+fn rest_of(store: &Store, id: &ThreadId) -> anyhow::Result<Option<Rest>> {
+    let turns = store.turns(id)?;
+    Ok(match stopped_at(store, id, &turns)? {
+        Some(_) => Some(Rest::Stopped),
+        None => turns.last().and_then(Rest::after),
     })
 }
 
@@ -341,6 +379,8 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates) => Sender::Update,
         Some(MessageFrom::Answer) => Sender::Picked,
+        // Their yes, in words.
+        Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
         Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
         Some(MessageFrom::OtherProject { name }) => Sender::OtherProject(name.clone()),
@@ -391,6 +431,16 @@ pub(crate) fn ask_person_answered(
     }
 }
 
+/// The same, for a question that the agent doesn't wait for any more.
+fn answered_late(question: Option<&Question>, words: &str) -> String {
+    let which = match question {
+        // The agent's words, in a message that is the person's.
+        Some(question) => agent_limits::quoted(&question.question, 160),
+        None => "your question".to_owned(),
+    };
+    format!("They answered {which} in their own words, after it was closed: {words}")
+}
+
 // MARK: What the inbox is told
 
 /// A permission in words. All of what is asked for has to be in them, or the
@@ -411,6 +461,9 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     let command = command.filter(|_| is_shell);
     let (title, is_call) = (&request.title, request.kind == RequestKind::ToolApproval);
     let mut tool = match (command, name.map(|n| n.strip_prefix("mcp__").unwrap_or(n))) {
+        // Why its reviewer refused it stands in the thread, so that is where
+        // it can be allowed.
+        (Some(command), _) if request.is_held() => format!("Held back: {command}"),
         (Some(command), _) => format!("Run: {command}"),
         // The title can be a description that anyone wrote.
         (None, Some(name)) if is_call && !is_name(title, name) => format!("{name}: {title}"),
@@ -569,7 +622,7 @@ fn in_line(queue: &[QueuedMessage]) -> usize {
     queue.iter().filter(|m| !m.is_held).count()
 }
 
-fn is_put_away(thread: &Thread) -> bool {
+pub(crate) fn is_put_away(thread: &Thread) -> bool {
     thread.is_resolved() || thread.status == ThreadStatus::Archived
 }
 
@@ -587,6 +640,7 @@ fn about(thread: &Thread) -> Option<About> {
         agent_name: harness_display(&thread.harness),
         origin: match started_by {
             StartedBy::Person => Origin::Person,
+            StartedBy::Plan => Origin::Plan,
             StartedBy::Coordinator => Origin::Coordinator,
             StartedBy::Automation => Origin::Automation,
         },
@@ -632,7 +686,7 @@ impl Home {
             chat,
             request: id,
             wants,
-            holds_turn: !is_ask_person(request),
+            holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
     }
@@ -1220,6 +1274,14 @@ fn words_of(card: &Shown) -> String {
                 what
             }
         }
+        CardKind::Plan { items } => {
+            let step = |step: &PlanStep| match &step.started {
+                Some(thread) => format!("{} (started as {thread})", step.title),
+                None => step.title.clone(),
+            };
+            let steps: Vec<_> = items.iter().map(step).collect();
+            format!("Proposed threads: {}", steps.join("; "))
+        }
         _ => String::new(),
     }
 }
@@ -1237,22 +1299,60 @@ fn card_body(card: &Shown) -> CoreResult<ItemBody> {
 
 /// The card, in the chat of its agent, about an artifact that it made.
 pub(crate) fn artifact_body(id: &ItemId, artifact: ArtifactCard) -> CoreResult<ItemBody> {
+    body_with(id, CardKind::Artifact { artifact })
+}
+
+fn body_with(id: &ItemId, kind: CardKind) -> CoreResult<ItemBody> {
     let id = wire(id.as_str()).ok_or_else(|| internal("a card without an id"))?;
-    let kind = CardKind::Artifact { artifact };
     card_body(&Shown::Card(aere_wire::Card { id, kind }))
 }
 
-pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
+fn kind_on(body: &ItemBody) -> Option<CardKind> {
     let ItemBody::Card { card, .. } = body else {
         return None;
     };
-    match serde_json::from_value::<aere_wire::Card>(card.clone())
-        .ok()?
-        .kind
-    {
+    let card = serde_json::from_value::<aere_wire::Card>(card.clone());
+    Some(card.ok()?.kind)
+}
+
+pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
+    match kind_on(body)? {
         CardKind::Artifact { artifact } => Some(artifact),
         _ => None,
     }
+}
+
+/// Plans in a chat that wait for the person's Start since they last wrote
+/// there.
+pub(crate) const MAX_PLANS: usize = 3;
+
+/// What a coordinator proposes to start.
+pub(crate) struct Plan {
+    pub steps: Vec<PlanStep>,
+    /// What the coordinator might do when it wrote that.
+    pub by: Writer,
+}
+
+/// Beside what a card shows.
+const PLANNED_BY: &str = "by";
+
+pub(crate) fn plan_body(id: &ItemId, plan: &Plan) -> CoreResult<ItemBody> {
+    let items = plan.steps.clone();
+    let mut body = body_with(id, CardKind::Plan { items })?;
+    if let ItemBody::Card { card, .. } = &mut body {
+        card[PLANNED_BY] = serde_json::to_value(&plan.by).map_err(internal)?;
+    }
+    Ok(body)
+}
+
+pub(crate) fn plan_on(body: &ItemBody) -> Option<Plan> {
+    let (ItemBody::Card { card, .. }, CardKind::Plan { items }) = (body, kind_on(body)?) else {
+        return None;
+    };
+    Some(Plan {
+        steps: items,
+        by: Writer::deserialize(&card[PLANNED_BY]).ok()?,
+    })
 }
 
 /// The thread a card is about.
@@ -1453,6 +1553,7 @@ impl State {
 }
 
 /// How a chat of a project hears what the person typed.
+#[derive(PartialEq, Eq)]
 pub(crate) enum Heard {
     /// It is a message: send it.
     Message,
@@ -1584,27 +1685,27 @@ impl Core {
 
     // MARK: The person
 
-    /// The person typed `text` in the box of thread `id`.
+    /// The person wrote `text` to thread `id`, before them the question
+    /// `answers`: it is the answer if that waits alone in the chat's box.
     pub(crate) async fn person_typed(
         self: &Arc<Self>,
         id: &ThreadId,
         text: &str,
-        attachments: &[AttachmentRef],
+        answers: Option<&RequestId>,
     ) -> Heard {
+        let asked = answers.and_then(|asked| wire(asked.as_str()));
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(id)?;
             let (project, chat) = (known.project.clone(), known.chat());
             let home = state.homes.get_mut(&project)?;
-            let is_command = text.starts_with('/');
-            let typed = if is_command || !attachments.is_empty() {
-                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
-                Typed::Message
+            if asked.is_some() && home.inbox.asks_in_the_box(chat) == asked {
+                let typed = home.inbox.typed(now, chat, None, text);
+                if typed != Typed::Message {
+                    return Some((project, Heard::Answer));
+                }
             } else {
-                home.inbox.typed(now, chat, None, text)
-            };
-            if typed != Typed::Message {
-                return Some((project, Heard::Answer));
+                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
             }
             if let Some(project) = wire(project.as_str()) {
                 state.talk.person_wrote(project);
@@ -1618,25 +1719,6 @@ impl Core {
         // Older cards stand above the message, and an answer is a step.
         self.do_steps(&project).await;
         heard
-    }
-
-    /// The person wrote to thread `id` without its box: whatever it asks isn't
-    /// answered by that.
-    pub(crate) async fn person_wrote(self: &Arc<Self>, id: &ThreadId) {
-        let project = self.with_projects(|state| {
-            let now = state.clock.now();
-            let known = state.chats.get(id)?;
-            let (project, chat) = (known.project.clone(), known.chat());
-            let home = state.homes.get_mut(&project)?;
-            home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
-            if let Some(project) = wire(project.as_str()) {
-                state.talk.person_wrote(project);
-            }
-            Some(project)
-        });
-        if let Some(project) = project {
-            self.do_steps(&project).await;
-        }
     }
 
     /// What the person typed didn't get to the chat after all.
@@ -1669,6 +1751,31 @@ impl Core {
         let state = self.projects.state();
         let known = state.chats.get(id);
         known.is_some_and(|k| k.is_coordinator && k.rests == Some(Rest::Stopped))
+    }
+
+    /// Whether what they wrote to it before waits until they write again: they
+    /// stopped it, or put it away.
+    pub(crate) fn waits_for_person(&self, thread: &Thread) -> CoreResult<bool> {
+        let rests = self.with_store(|s| rest_of(s, &thread.id))?;
+        Ok(is_put_away(thread)
+            || rests == Some(Rest::Stopped)
+            || self.is_stopped_coordinator(&thread.id))
+    }
+
+    /// Whether something of the person's is in `line`, the thread's queue: then
+    /// all of it waits for them, no turn being one that completed.
+    pub(crate) fn has_persons(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
+        Ok(has_persons(self.stopped_at(id)?, line))
+    }
+
+    /// Whether the person stopped the thread, and `line` waits since then.
+    pub(crate) fn stays_stopped(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
+        Ok(stays_stopped(self.stopped_at(id)?, line))
+    }
+
+    /// When the person stopped the thread, if nobody wrote to it since.
+    pub(crate) fn stopped_at(&self, id: &ThreadId) -> CoreResult<Option<i64>> {
+        self.with_store(|s| stopped_at(s, id, &s.turns(id)?))
     }
 
     /// The person stopped chat `id` while nothing ran in it: what is in line
@@ -2013,6 +2120,14 @@ impl Core {
                 project: project.clone(),
                 number: step.number,
             };
+            let words = match &step.what {
+                Do::Answer {
+                    chat,
+                    request,
+                    reply: Reply::Words(words),
+                } => Some((*chat, *request, words.clone())),
+                _ => None,
+            };
             if let Err(err) = self.do_step(&done, step.what).await {
                 // Something is wrong here: that may pass.
                 if err.code == ErrorCode::Internal && self.is_done_later(&done) {
@@ -2021,6 +2136,30 @@ impl Core {
                 }
                 // It can't be done, or was done without its number.
                 tracing::debug!(%project, step = step.number, err = %err.message, "step skipped");
+                let late = words.and_then(|(chat, request, words)| {
+                    let (thread, message) = self.came_too_late(project, chat, request, &words)?;
+                    Some((thread, message, words))
+                });
+                if let Some((thread, message, words)) = late {
+                    // With the step's number: neither is written down alone.
+                    let told = self.thread_call(&thread, |reply| ThreadCmd::PutInLine {
+                        message,
+                        words,
+                        step: done.clone(),
+                        reply,
+                    });
+                    match told.await {
+                        Ok(_) => continue,
+                        Err(err)
+                            if err.code == ErrorCode::Internal && self.is_done_later(&done) =>
+                        {
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%thread, err = %err.message, "the person's words had no place to go");
+                        }
+                    }
+                }
                 if let Err(err) = self.commit_step(Vec::new(), Some(done.clone())) {
                     tracing::error!(%project, err = %err.message, "couldn't write down a step");
                     self.is_done_later(&done);
@@ -2028,6 +2167,57 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Nothing the project does goes on while it is held.
+    #[cfg(test)]
+    pub(crate) async fn hold_steps(&self, project: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
+        let doing = self.projects.state().homes[project].doing.clone();
+        doing.lock_owned().await
+    }
+
+    /// Whether a question of chat `id` waits for words.
+    #[cfg(test)]
+    pub(crate) fn asks_for_words(&self, id: &ThreadId) -> bool {
+        let state = self.projects.state();
+        let known = &state.chats[id];
+        let inbox = &state.homes[&known.project].inbox;
+        inbox.asks_in_the_box(known.chat()).is_some()
+    }
+
+    /// The question was gone before the person's `words` got there: they go to
+    /// the chat, as what they are. `None`: its agent has them.
+    fn came_too_late(
+        &self,
+        project: &ProjectId,
+        chat: Chat,
+        ask: Id,
+        words: &str,
+    ) -> Option<(ThreadId, Outgoing)> {
+        let thread = match chat {
+            Chat::Coordinator => self.coordinator_of(project)?,
+            Chat::Thread(id) => ThreadId(plain(id)),
+        };
+        let asked = self.with_store(|s| s.requests(&thread)).unwrap_or_default();
+        let id = RequestId(plain(ask));
+        // A later question of several goes by an id of its own.
+        let last_form = || asked.iter().rev().find(|it| it.questions().len() > 1);
+        let request = asked.iter().find(|it| it.id == id);
+        let has_it = request.or_else(last_form).is_some_and(|it| {
+            let mut answers = it.reply.iter().flat_map(|reply| &reply.answers);
+            answers.any(|given| given.answers.iter().any(|one| one == words))
+        });
+        // Where only the step's number wasn't written.
+        if has_it {
+            return None;
+        }
+        let questions = request.map(RuntimeRequest::questions).unwrap_or_default();
+        let message = Outgoing {
+            text: answered_late(questions.first(), words),
+            from: Some(MessageFrom::Answer),
+            ..Outgoing::default()
+        };
+        Some((thread, message))
     }
 
     fn is_done_later(&self, step: &StepDone) -> bool {
@@ -2155,6 +2345,7 @@ impl Core {
         };
         let taken = form.clone();
         let request_id = RequestId(plain(ask));
+        let gone = || ErrorBody::new(ErrorCode::NotFound, "that question is closed");
         let form = match form {
             Some(form) => Some(form),
             // One from before the daemon restarted.
@@ -2162,6 +2353,12 @@ impl Core {
                 .with_store(|s| s.requests(thread))?
                 .into_iter()
                 .find(|r| r.id == request_id && r.kind == RequestKind::Question)
+                .map(|r| {
+                    (r.status == RequestStatus::Open)
+                        .then_some(r)
+                        .ok_or_else(gone)
+                })
+                .transpose()?
                 .map(|request| Form {
                     questions: request.questions(),
                     request,
@@ -2231,7 +2428,10 @@ impl Core {
         // the thread's folder may have been put away since.
         let requests = self.with_store(|s| s.requests(thread))?;
         let mut open = requests.iter().filter(|r| r.status == RequestStatus::Open);
-        if open.any(|r| r.id == request_id && is_ask_person(r))
+        let begins = |r: &RuntimeRequest| {
+            r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
+        };
+        if open.any(|r| r.id == request_id && begins(r))
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.
@@ -2271,7 +2471,7 @@ impl Core {
                 chat,
                 request: id,
                 wants: Wants::Question(question),
-                holds_turn: !is_ask_person(&form.request),
+                holds_turn: !form.request.holds_no_turn(),
             };
             home.forms.insert(id, form);
             home.inbox.hear(now, asked);
@@ -2286,9 +2486,12 @@ impl Core {
         let mut events = Vec::new();
         for turn in cut_off {
             let id = &turn.thread_id;
-            let (thread, items, queue) =
-                self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
+            let (thread, items, queue, requests) = self.with_store(|s| {
+                let (thread, items) = (s.thread(id)?, s.items(id)?);
+                Ok((thread, items, s.queue(id)?, s.requests(id)?))
+            })?;
             let Some(thread) = thread else { continue };
+            let is_untold = crate::thread::held::is_untold(&requests, &turn.id);
             let Some(role) = &thread.role else { continue };
             // What the person put into the turn themselves is theirs.
             let most = |from: &Option<MessageFrom>| turn.most.clone().filter(|_| from.is_some());
@@ -2317,7 +2520,9 @@ impl Core {
                                 text,
                                 attachments,
                                 from,
-                            } => Some(queued(text, attachments, from)),
+                            } if !(is_untold && from == Some(MessageFrom::Allowed)) => {
+                                Some(queued(text, attachments, from))
+                            }
                             _ => None,
                         })
                         .collect(),
@@ -2351,21 +2556,22 @@ impl Core {
                 let turns = s.turns(&id)?;
                 wait = cut_off_wait(&turns);
                 last = turns.last().map(|turn| turn.id.clone());
-                let last = turns.last();
-                let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
-                let is_persons = first.is_some_and(|m| m.from.is_none());
-                Ok(match last {
+                let (stopped, line) = (stopped_at(s, &id, &turns)?, s.queue(&id)?);
+                let is_persons = has_persons(stopped, &line);
+                let is_stopped = stays_stopped(stopped, &line);
+                Ok(match turns.last() {
                     None => false,
-                    Some(turn) if turn.status == TurnStatus::Completed => false,
+                    // Its agent may have begun this one by itself.
+                    Some(turn) if turn.status == TurnStatus::Completed => is_stopped,
                     // After a turn that failed or was stopped, what the
                     // person wrote waits for them, unless it is given again.
                     Some(turn) if turn.error.as_deref() == Some(RESTARTED) => {
                         let role = s.thread(&id)?.and_then(|thread| thread.role);
                         let after = role.map(|role| after_cut_off(s, &role, turn));
                         let goes_on = after.transpose()? == Some(AfterCutOff::Again);
-                        is_persons && !is_coordinator && !goes_on
+                        is_stopped || is_persons && !is_coordinator && !goes_on
                     }
-                    Some(_) => is_persons,
+                    Some(_) => is_persons || is_stopped,
                 })
             });
             if matches!(held, Ok(false)) {
@@ -2404,15 +2610,33 @@ impl Core {
                 .is_some_and(Known::waits)
     }
 
-    /// Its last turn, if any, neither failed nor was stopped.
+    /// Its last turn, if any, neither failed nor was stopped, nor does it rest
+    /// since the person stopped one before.
     pub(crate) fn ended_well(&self, id: &ThreadId) -> bool {
-        let last = self.with_store(|s| Ok(s.turns(id)?.pop()));
-        last.is_ok_and(|turn| turn.as_ref().and_then(Rest::after).is_none())
+        self.with_store(|s| rest_of(s, id))
+            .is_ok_and(|rests| rests.is_none())
+    }
+
+    /// The person stopped it, and nobody wrote to it since.
+    pub(crate) fn is_stopped(&self, id: &ThreadId) -> bool {
+        // (Not known: then nothing goes on by itself either.)
+        self.stopped_at(id).map_or(true, |at| at.is_some())
     }
 
     /// A little later, for what is tried again soon.
     pub(crate) fn soon(&self) -> Duration {
         STEP_TRIES[0] / self.projects.state().clock.speed
+    }
+
+    /// Send what waits for it, now or as soon as its program starts.
+    pub(crate) fn begin_soon(self: &Arc<Self>, id: &ThreadId) {
+        let (core, id) = (self.clone(), id.clone());
+        tokio::spawn(async move {
+            if let Err(err) = core.begin_waiting(&id).await {
+                tracing::debug!(thread = %id, err = %err.message, "its program doesn't start now");
+                core.start_later(&id);
+            }
+        });
     }
 
     /// Its program didn't start for a message, which waits now. Nothing else
