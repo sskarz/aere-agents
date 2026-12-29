@@ -1960,27 +1960,34 @@ impl ThreadActor {
         // What agents wrote waits for the person now, or for the next that
         // comes, also in a thread that is put away and opened again.
         self.line_waits = false;
-        if self.starts_again() {
+        let starts_again = self.starts_again();
+        if starts_again {
             self.look_is_moot();
             self.send_next = false;
         }
         let was_waiting = self.reset_waits;
-        if was_waiting {
-            let limit = self.thread.limit.take();
-            if let Err(err) = self.save_quietly() {
-                // It isn't stopped until that is written down.
-                self.thread.limit = limit;
-                return Err(err);
-            }
-            (self.reset_waits, self.reset_again) = (false, None);
-            self.core.limit_changed(&self.thread.id, None);
-        }
-        let was_to = was_changing || was_waiting || was_choosing;
+        let was_to = was_changing || was_waiting || was_choosing || starts_again;
         if was_to {
+            let before = (self.thread.limit, self.thread.stopped_at_ms);
+            if was_waiting {
+                self.thread.limit = None;
+            }
             self.thread.stopped_at_ms = Some(now_ms());
-            if let Err(err) = self.save_quietly() {
-                // It is written with the thread's next change.
-                tracing::warn!(thread = %self.thread.id, err = %err.message, "save when it was stopped");
+            match self.save_quietly() {
+                Ok(_) => {}
+                Err(err) if was_waiting => {
+                    // It isn't stopped until that is written down.
+                    (self.thread.limit, self.thread.stopped_at_ms) = before;
+                    return Err(err);
+                }
+                Err(err) => {
+                    // It is written with the thread's next change.
+                    tracing::warn!(thread = %self.thread.id, err = %err.message, "save when it was stopped");
+                }
+            }
+            if was_waiting {
+                (self.reset_waits, self.reset_again) = (false, None);
+                self.core.limit_changed(&self.thread.id, None);
             }
             self.core.line_stopped(&self.thread.id);
         }
@@ -2928,6 +2935,7 @@ impl ThreadActor {
         }
         self.thread.status = ThreadStatus::Running;
         self.thread.updated_at_ms = now;
+        self.thread.stopped_at_ms = None;
         self.set_resolved(false);
         self.resolves_after = false;
         // The agent may change the worktree; looked at again when it ends.
@@ -5369,7 +5377,9 @@ impl ThreadActor {
             .map(|hit| LimitStop {
                 resets_at_ms: hit.resets_at_ms,
                 resume: hit.resets_at_ms.is_some_and(|at| at > now_ms())
-                    && (resumed || self.core.config().threads.resume_at_reset),
+                    && (resumed || self.core.config().threads.resume_at_reset)
+                    // The agent may have begun this turn by itself.
+                    && !self.core.is_stopped(&self.thread.id),
             });
         // A newer limit has a reset of its own, and after a stop nothing goes
         // on by itself.
