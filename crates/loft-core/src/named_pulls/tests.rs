@@ -117,7 +117,8 @@ mod asked {
             }
             std::fs::write(dir.path().join("remote"), remote).unwrap();
             let git = format!(
-                "#!/bin/sh\n[ \"$3\" = remote ] && exec /bin/cat '{here}/remote'\nexit 1\n"
+                "#!/bin/sh\n[ \"$3\" = remote ] || exit 1\n[ -f \"$2/remote\" ] && exec /bin/cat \"$2/remote\"\n\
+                 exec /bin/cat '{here}/remote'\n"
             );
             // `api --hostname github.com repos/acme/site/pulls/7`: the answer is in the file `7`, and how it ends in `7.code`.
             let gh = format!(
@@ -282,5 +283,67 @@ mod asked {
         desk.says(1, OPEN, 0);
         assert_eq!(desk.looks_up(&[(None, 1)]).await, (None, vec![]));
         assert!(desk.asked().is_empty());
+    }
+
+    /// A browser elsewhere has the person's `gh` say no more than the chat is about.
+    #[tokio::test]
+    async fn from_afar_only_what_the_chat_names_is_asked() {
+        let desk = Desk::new("https://github.com/acme/site").await;
+        desk.says(1, OPEN, 0);
+        desk.says(12, OPEN, 0);
+        let answer = "See https://github.com/Other/one/pull/12, please.".to_owned();
+        let item = loft_protocol::Item {
+            id: loft_protocol::ItemId::new(),
+            thread_id: desk.chat.clone(),
+            turn_id: None,
+            ordinal: 0,
+            status: loft_protocol::ItemStatus::Completed,
+            body: ItemBody::AssistantMessage { text: answer },
+            parent_id: None,
+            updated_at_ms: 0,
+            started_at_ms: None,
+        };
+        let said = loft_protocol::Event::ItemUpserted { item };
+        desk.core.commit(vec![said]).unwrap();
+        let pull = |repo: Option<&str>, number| NamedPull {
+            repo: repo.map(str::to_owned),
+            number,
+        };
+        let look = Request::LookUpPulls {
+            thread_id: desk.chat.clone(),
+            pulls: vec![
+                pull(None, 1),
+                pull(Some("ACME/site"), 12),
+                pull(Some("other/one"), 12),
+                pull(Some("other/one"), 1),
+                pull(Some("secret/one"), 12),
+            ],
+        };
+        let policy = crate::RemotePolicy::default();
+        desk.core.handle_remote(look, &policy).await.unwrap();
+        assert_eq!(
+            desk.asked(),
+            [
+                "repos/ACME/site/pulls/12",
+                "repos/acme/site/pulls/1",
+                "repos/other/one/pulls/12",
+            ]
+        );
+    }
+
+    /// "PR 1" could be either's.
+    #[tokio::test]
+    async fn folders_of_two_repositories_have_none() {
+        let desk = Desk::new("https://github.com/acme/site").await;
+        let mut thread = desk.core.load_thread(&desk.chat).unwrap();
+        assert_eq!(
+            desk.core.repo_of(&thread).await.as_deref(),
+            Some("acme/site")
+        );
+        let other = desk.dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("remote"), "https://github.com/acme/other").unwrap();
+        thread.cwd = other.display().to_string();
+        assert_eq!(desk.core.repo_of(&thread).await, None);
     }
 }

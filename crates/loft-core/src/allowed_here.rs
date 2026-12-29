@@ -12,7 +12,7 @@
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     ALLOW_HERE, Allowed, DecisionKind, ErrorBody, ErrorCode, Event, ItemBody, MessageFrom,
-    NOT_HERE, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadRole, ToolKind,
+    NOT_HERE, PermissionMode, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadRole, ToolKind,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -72,7 +72,8 @@ impl Core {
         saved.get(project.as_str()).cloned().unwrap_or_default()
     }
 
-    /// `change` says whether there is something to write down.
+    /// `change` says whether there is something to write down. A yes that
+    /// can't be written down isn't one.
     fn change_allowed(
         &self,
         project: &ProjectId,
@@ -82,13 +83,20 @@ impl Core {
         let mut allowed = crate::lock(&self.allowed_here);
         let saved = allowed.saved(file.as_deref());
         let list = saved.entry(project.as_str().to_owned()).or_default();
+        let before = list.clone();
         let is_changed = change(list);
+        let is_more = list.len() > before.len();
         if list.is_empty() {
             saved.remove(project.as_str());
         }
         if is_changed && let Some(file) = file {
             let json = serde_json::to_vec_pretty(saved).map_err(internal)?;
-            loft_config::replace_private(&file, &json).map_err(internal)?;
+            if let Err(err) = loft_config::replace_private(&file, &json) {
+                if is_more {
+                    saved.insert(project.as_str().to_owned(), before);
+                }
+                return Err(internal(err));
+            }
         }
         Ok(is_changed)
     }
@@ -154,6 +162,12 @@ impl Core {
         let Some(what) = self.would_be(thread, request)? else {
             return Ok(Here::Ask);
         };
+        // Nothing said for other threads makes one do more than read that the
+        // person told to do no more.
+        let is_reading = matches!(what, Allowed::Read | Allowed::Search | Allowed::Memory);
+        if thread.permission_mode == Some(PermissionMode::ReadOnly) && !is_reading {
+            return Ok(Here::Ask);
+        }
         let is_allowed = self.allowed_in(&thread.project_id).contains(&what);
         // Aere's own tool, which reaches no file and no page.
         if what != Allowed::Memory {
@@ -178,6 +192,25 @@ impl Core {
         })
     }
 
+    /// Whether the agent's shell may be somewhere else than in the thread's
+    /// folder: what it ran last that changes folders decides.
+    fn has_moved(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<bool> {
+        let moved = self.with_store(|s| {
+            s.find_item_newest_first(&thread.id, |item| match &item.body {
+                ItemBody::ToolCall {
+                    tool_kind: ToolKind::Command,
+                    input,
+                    ..
+                } if request.item_id.as_ref() != Some(&item.id) => {
+                    let command = input.get("command").and_then(Value::as_str);
+                    moves(command.unwrap_or_default(), &thread.cwd)
+                }
+                _ => None,
+            })
+        })?;
+        Ok(moved.unwrap_or(false))
+    }
+
     /// What the person would allow with a yes to `request` that lasts;
     /// `None` when no such yes can be given.
     pub(crate) fn would_be(
@@ -197,6 +230,7 @@ impl Core {
             Some(id) => self.with_store(|s| s.item(&thread.id, id))?,
             None => None,
         };
+        let is_helpers = step.as_ref().is_some_and(|step| step.parent_id.is_some());
         let kind = step.and_then(|step| match step.body {
             ItemBody::ToolCall {
                 tool: its,
@@ -213,7 +247,13 @@ impl Core {
             Some(ToolKind::Command) => {
                 // It would reach where the agent's program holds it back.
                 let is_held = !request.detail["blocked_path"].is_null();
-                return Ok(command(input, &thread.cwd).filter(|c| !is_held && is_valid(c)));
+                let what = command(input, &thread.cwd).filter(|c| !is_held && is_valid(c));
+                // Without a word about its folder it runs where the agent's
+                // shell is by now, and a helper may have a folder of its own.
+                let is_unsure = what.is_some()
+                    && input["cwd"].is_null()
+                    && (is_helpers || self.has_moved(thread, request)?);
+                return Ok(what.filter(|_| !is_unsure));
             }
             Some(ToolKind::FileRead) => Allowed::Read,
             Some(ToolKind::Search) => Allowed::Search,
@@ -294,6 +334,45 @@ fn command(input: &Value, cwd: &str) -> Option<Allowed> {
     })
 }
 
+/// Whether a shell that ran `command` is in another folder than `cwd` after
+/// it. `None`: it is where it was. (A program can't move the shell it was
+/// started from, only what the shell does itself.)
+fn moves(command: &str, cwd: &str) -> Option<bool> {
+    use std::sync::LazyLock;
+    static MOVER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // Also words that hide one: `eval`, a file that is read in, a name in
+        // a variable.
+        let words = "cd|chdir|pushd|popd|eval|source|alias|builtin|function|trap|autoload|zoxide|z";
+        let begins = r"(?:^|[;&|(){}\n!]|\b(?:do|then|else|elif|if|while|until|time|command)\b)\s*";
+        regex::Regex::new(&format!(
+            r"(?:^|[^\w./-])(?:{words})(?:$|[^\w./-])|{begins}(?:\w+=\S*\s+)*(?:\$|\.\s)|\(\s*\)"
+        ))
+        .expect("a pattern")
+    });
+    let plain: String = command
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\' | '`'))
+        .collect();
+    let mut rest = plain.trim_start();
+    let mut is_back = false;
+    // "cd /the/threads/folder && ..." brings it back, whatever was before.
+    if let Some(after) = rest.strip_prefix("cd ").map(str::trim_start)
+        && let Some(after) = after.strip_prefix(cwd)
+    {
+        let after = after
+            .strip_prefix('/')
+            .unwrap_or(after)
+            .trim_start_matches(' ');
+        if after.is_empty() || after.starts_with("&&") || after.starts_with([';', '\n']) {
+            (is_back, rest) = (true, after);
+        }
+    }
+    if MOVER.is_match(rest) {
+        return Some(true);
+    }
+    is_back.then_some(false)
+}
+
 /// Every file and folder a request names. `None`: one of them can't be told.
 pub(crate) fn paths(detail: &Value) -> Option<Vec<String>> {
     const ONE: [&str; 10] = [
@@ -310,16 +389,49 @@ pub(crate) fn paths(detail: &Value) -> Option<Vec<String>> {
     ];
     const MANY: [&str; 3] = ["files", "paths", "locations"];
     let input = detail["input"].as_object()?;
-    // A yes to more than this step.
-    if input.contains_key("grantRoot") {
+    // A yes to more than this step, or to one that does something else too.
+    let does_more = ["grantRoot", "command", "cmd", "script"];
+    if does_more.iter().any(|key| input.contains_key(*key)) {
         return None;
     }
     let is_known = |key: &str| ONE.contains(&key) || MANY.contains(&key);
     let names_one = |key: &str| {
         let key = key.to_lowercase();
-        let ends = ["path", "paths", "file", "files", "dir", "destination"];
+        let ends = [
+            "path",
+            "paths",
+            "file",
+            "files",
+            "dir",
+            "directory",
+            "folder",
+            "destination",
+            "root",
+            "uri",
+            "url",
+        ];
         ends.iter().any(|end| key.ends_with(end))
     };
+    // What is said deeper inside isn't looked through. (Claude's MultiEdit
+    // and Codex have their changes there, for the files named beside them.)
+    let is_deep = |(key, what): (&String, &Value)| {
+        let has_names = |all: &serde_json::Map<String, Value>| {
+            all.iter()
+                .any(|(key, what)| names_one(key) || what.is_object() || what.is_array())
+        };
+        !is_known(key)
+            && match what {
+                Value::Object(all) => has_names(all),
+                Value::Array(all) => all.iter().any(|one| match one {
+                    Value::Object(all) => has_names(all),
+                    other => other.is_array(),
+                }),
+                _ => false,
+            }
+    };
+    if input.iter().any(is_deep) {
+        return None;
+    }
     if input.keys().any(|key| names_one(key) && !is_known(key)) {
         return None;
     }

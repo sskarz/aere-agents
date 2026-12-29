@@ -445,6 +445,11 @@ fn no_key_answers_an_approval(cx: &mut TestAppContext) {
         "secondary-shift-backspace",
         "1 enter",
         "secondary-a backspace",
+        "tab enter",
+        "tab space",
+        "tab tab enter",
+        "shift-tab enter",
+        "shift-tab space",
     ] {
         app.cx.simulate_keystrokes(keys);
         app.waits(1_000);
@@ -841,6 +846,15 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
         .update(app.cx, |state, cx| state.sync_rows(None, cx));
     assert!(is_playful(&app));
     assert_eq!(rows(&app), "line 2");
+
+    // One it asks in passing lets it go on, and so does one it was refused and may be allowed.
+    let mut passing = which();
+    passing[loft_protocol::ASKED_WITH] = json!(loft_protocol::ASK_PERSON);
+    app.asks_for("chat", "p", "question", passing);
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert!(is_playful(&app));
+    app.hears("chat", "p");
 
     // Words of the agent's fold what is above them, and it goes on under them.
     let words = json!({ "kind": "assistant_message", "text": "Now the other." });

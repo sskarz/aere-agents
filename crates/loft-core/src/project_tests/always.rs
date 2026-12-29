@@ -34,7 +34,8 @@ fn asker(me: &Working, message: String) -> Doing<'_> {
                 _ => RequestKind::ToolApproval,
             },
             title: format!("{tool}: a step"),
-            detail: json!({ "tool": tool, "input": step["input"] }),
+            detail: json!({ "tool": tool, "input": step["input"],
+                            "blocked_path": step["blocked_path"] }),
             options: vec![
                 DecisionKind::AllowOnce,
                 DecisionKind::AllowSession,
@@ -64,7 +65,11 @@ struct Room {
 
 impl Room {
     async fn new() -> Self {
-        let lead = Lead::new(asker).await;
+        Self::on(Machine::new(rest, asker)).await
+    }
+
+    async fn on(machine: Machine) -> Self {
+        let lead = Lead::on(machine).await;
         // Cards are written once there is a chat for them.
         lead.person_writes("Begin.").await;
         let started = lead.start("Look").await;
@@ -109,6 +114,39 @@ impl Room {
             request_id: request.id.clone(),
             press,
         }
+    }
+
+    /// The person has it do `step`, and is asked: what the card offers for
+    /// good. They say no.
+    async fn offers(&self, step: &Value) -> Option<Allowed> {
+        self.person(step).await;
+        let request = self.asked().await;
+        let deny = self.press(&request, CardPress::Deny);
+        self.core().handle(deny).await.unwrap();
+        self.rests().await;
+        let offered = request.detail.get(ALLOW_HERE)?;
+        Some(serde_json::from_value(offered.clone()).unwrap())
+    }
+
+    /// The same, and nobody is asked.
+    async fn goes_on(&self, step: &Value) -> bool {
+        let before = self.decisions().len();
+        self.person(step).await;
+        until("it was answered or asks", || {
+            self.asks().is_some() || self.decisions().len() > before
+        })
+        .await;
+        self.asks().is_none()
+    }
+
+    async fn allows(&self, allowed: Allowed) {
+        let (project_id, at) = (self.lead.project.clone(), 0);
+        let put = Request::PutBackAllowed {
+            project_id,
+            allowed,
+            at,
+        };
+        self.core().handle(put).await.unwrap();
     }
 
     async fn allowed(&self) -> Vec<Allowed> {
@@ -263,6 +301,155 @@ async fn changes_are_allowed_for_the_projects_files() {
         room.core().handle(deny).await.unwrap();
         room.rests().await;
     }
+}
+
+/// Files that are read or looked through, and notes. Never Aere's own folder.
+#[tokio::test]
+async fn reading_looking_and_the_memory_are_allowed_each_by_itself() {
+    let mut machine = Machine::new(rest, asker);
+    let paths = loft_config::Paths::new(machine.path("work/aere"));
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    machine.paths = Some(paths.clone());
+    let room = Room::on(machine).await;
+    let work = room.lead.machine.path("work");
+    let on = |tool: &str, kind: &str, file: &Path| json!({ "tool": tool, "kind": kind, "input": { "path": file } });
+    let read = on("Read", "file_read", &work.join("a.txt"));
+    let search = on("Grep", "search", &work);
+    let memory = json!({ "tool": "mcp__agentloft__memory", "kind": "mcp",
+                         "input": { "command": "view", "path": "/notes" } });
+    assert_eq!(room.offers(&read).await, Some(Allowed::Read));
+    assert_eq!(room.offers(&search).await, Some(Allowed::Search));
+    assert_eq!(room.offers(&memory).await, Some(Allowed::Memory));
+    let own = paths.private_dir().join("a.txt");
+    for step in [
+        on("Read", "file_read", &own),
+        on("Edit", "file_change", &own),
+        // Its own program holds it back there.
+        json!({ "tool": "Read", "kind": "file_read", "blocked_path": own,
+                "input": { "path": work.join("a.txt") } }),
+        json!({ "tool": "Bash", "kind": "command", "blocked_path": "/etc",
+                "input": { "command": "ls" } }),
+        json!({ "tool": "WebSearch", "kind": "search", "input": { "query": "x" } }),
+    ] {
+        assert_eq!(room.offers(&step).await, None, "{step}");
+    }
+    room.allows(Allowed::Read).await;
+    assert!(room.goes_on(&read).await);
+    room.rests().await;
+    assert_eq!(room.offers(&search).await, Some(Allowed::Search));
+    // The memory is Aere's own: whose words it works on makes no difference.
+    room.allows(Allowed::Memory).await;
+    let message = json!({ "thread": "t1", "text": memory.to_string() });
+    let before = room.decisions().len();
+    let sent = room.lead.call("message_thread", message).await;
+    assert!(!sent.is_error, "{}", sent.text);
+    until("it goes on", || room.decisions().len() > before).await;
+    assert!(room.asks().is_none());
+}
+
+/// A thread that may only read does no more because of what others may.
+#[tokio::test]
+async fn a_thread_that_only_reads_keeps_to_that() {
+    let room = Room::new().await;
+    let folder = room.core().load_thread(&room.hand).unwrap().cwd;
+    let file = Path::new(&folder).join("a.txt");
+    let edit = json!({ "tool": "Edit", "kind": "file_change", "input": { "path": file } });
+    let read = json!({ "tool": "Read", "kind": "file_read", "input": { "path": file } });
+    room.allows(Allowed::Edit).await;
+    room.allows(Allowed::Read).await;
+    let command = "ls".to_owned();
+    room.allows(Allowed::Command { command, folder }).await;
+    assert!(room.goes_on(&edit).await);
+    room.rests().await;
+    room.lead.mode(&room.hand, PermissionMode::ReadOnly).await;
+    assert_eq!(room.offers(&edit).await, None);
+    assert_eq!(room.offers(&ls()).await, None);
+    assert!(room.goes_on(&read).await);
+}
+
+/// The agent's shell stays where a command took it, and the next one runs
+/// there.
+#[tokio::test]
+async fn a_command_is_allowed_where_the_shell_still_is() {
+    let room = Room::new().await;
+    let folder = room.core().load_thread(&room.hand).unwrap().cwd;
+    let run = |command: &str| json!({ "tool": "Bash", "kind": "command", "input": { "command": command } });
+    let allowed = Allowed::Command {
+        command: "ls".into(),
+        folder: folder.clone(),
+    };
+    room.allows(allowed.clone()).await;
+    assert!(room.goes_on(&ls()).await);
+    room.rests().await;
+    room.offers(&run("cd vendor && make")).await;
+    assert_eq!(room.offers(&ls()).await, None);
+    let mut here = ls();
+    here["input"]["cwd"] = json!(folder);
+    assert!(room.goes_on(&here).await, "it says where it runs");
+    room.rests().await;
+    if cfg!(unix) {
+        room.offers(&run(&format!("cd '{folder}' && make"))).await;
+        assert!(room.goes_on(&ls()).await);
+    }
+}
+
+/// What one project's threads may, another's still ask for; and so does the
+/// coordinator, always.
+#[tokio::test]
+async fn it_holds_for_the_threads_of_that_project() {
+    let room = Room::on(Machine::new(asker, asker)).await;
+    let folder = room.core().load_thread(&room.hand).unwrap().cwd;
+    let command = "ls".to_owned();
+    room.allows(Allowed::Command { command, folder }).await;
+    room.lead.person_writes(&ls().to_string()).await;
+    let requests = || {
+        let (_, _, _, requests) = thread_snapshot(room.core(), &room.lead.chat);
+        let mut open = requests.into_iter();
+        open.find(|r| r.status == RequestStatus::Open)
+    };
+    until("the coordinator asks", || requests().is_some()).await;
+    let detail = requests().unwrap().detail;
+    assert!(detail.get(ALLOW_HERE).is_none() && detail.get(NOT_HERE).is_none());
+
+    let other = ProjectId("another".into());
+    assert_eq!(room.core().allowed_in(&room.lead.project).len(), 1);
+    assert!(room.core().allowed_in(&other).is_empty());
+}
+
+/// A yes is to what the card offered, not to what it has become since.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_changed_under_the_card_isnt_allowed() {
+    let room = Room::new().await;
+    let machine = &room.lead.machine;
+    let inside = machine.path("work/src");
+    std::fs::create_dir(&inside).unwrap();
+    let edit = json!({ "tool": "Edit", "kind": "file_change",
+                       "input": { "file_path": inside.join("a.txt") } });
+    room.person(&edit).await;
+    let request = room.asked().await;
+    assert!(request.detail.get(ALLOW_HERE).is_some());
+    std::fs::remove_dir(&inside).unwrap();
+    std::os::unix::fs::symlink(machine.path("home"), &inside).unwrap();
+    let press = room.press(&request, CardPress::AllowHere);
+    assert!(room.core().handle(press).await.is_err());
+    assert!(room.allowed().await.is_empty());
+}
+
+/// One that can't be written down isn't given, and the person is told.
+#[tokio::test]
+async fn a_yes_that_cant_be_kept_isnt_one() {
+    let mut machine = Machine::new(rest, asker);
+    let paths = loft_config::Paths::new(machine.path("aere"));
+    // A folder stands where the file goes.
+    let file = paths.private_dir().join("allowed-in-projects.json");
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    machine.paths = Some(paths);
+    let room = Room::on(machine).await;
+    let project = room.lead.project.clone();
+    let kept = room.core().allow_here(&project, Allowed::Read, None);
+    assert!(kept.is_err());
+    assert!(room.allowed().await.is_empty());
 }
 
 /// It is written down, and goes with its project.

@@ -15,6 +15,7 @@ mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
 mod outbox;
+mod pictures;
 mod reaper;
 pub mod web;
 
@@ -169,6 +170,10 @@ impl Daemon {
                 fetch: opts.check_agent_updates.then(|| {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
+                }),
+                pictures: opts.check_agent_updates.then(|| {
+                    std::sync::Arc::new(pictures::Pictures::new())
+                        as std::sync::Arc<dyn loft_core::PictureWeb>
                 }),
                 browser: if opts.check_agent_updates {
                     browser_parts()

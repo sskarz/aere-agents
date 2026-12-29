@@ -13,6 +13,7 @@ mod allowed_here;
 mod automations;
 mod browser;
 mod browser_app;
+mod chat_media;
 mod cleanup;
 mod context;
 mod device_role;
@@ -264,6 +265,9 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
+    /// The way to pictures on the web that agents name in their answers.
+    /// `None`: none is loaded.
+    pub pictures: Option<Arc<dyn PictureWeb>>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
@@ -290,6 +294,7 @@ pub struct CoreOptions {
 pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
+pub use chat_media::{NoAnswer, PictureWeb, WebAnswer};
 pub use pages::Installed;
 
 impl Default for CoreOptions {
@@ -314,6 +319,7 @@ impl Default for CoreOptions {
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
+            pictures: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             device_backends: Vec::new(),
@@ -358,6 +364,7 @@ pub struct Core {
     /// Which threads' pull requests are followed, and when each is due.
     pull_requests: pull_requests::PullRequests,
     named_pulls: named_pulls::NamedPulls,
+    media: chat_media::ChatMedia,
     /// Live config (starts as `opts.config`; replaced on reload).
     config: std::sync::RwLock<loft_config::Config>,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
@@ -621,6 +628,7 @@ impl Core {
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             named_pulls: Default::default(),
+            media: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
@@ -3225,8 +3233,15 @@ impl Core {
                 Ok(Response::Ok)
             }
             Request::LookUpPulls { thread_id, pulls } => {
-                self.look_up_pulls(&thread_id, pulls).await
+                self.look_up_pulls(&thread_id, pulls, false).await
             }
+            Request::FindMedia {
+                thread_id,
+                target,
+                pressed,
+            } => Ok(Response::Media {
+                found: self.find_media(&thread_id, &target, pressed).await?,
+            }),
             Request::PullRequestDetails { thread_id } => Ok(Response::PullRequestDetails {
                 details: self.pull_request_details(&thread_id).await?,
             }),

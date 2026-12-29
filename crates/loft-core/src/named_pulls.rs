@@ -4,7 +4,7 @@
 
 use crate::{Core, CoreResult, lock};
 use loft_protocol::{
-    MAX_NAMED_PULLS, NamedPull, PullRequestState, Response, SeenPull, Thread, ThreadId,
+    ItemBody, MAX_NAMED_PULLS, NamedPull, PullRequestState, Response, SeenPull, Thread, ThreadId,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,8 +14,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-/// So long an open one, or a draft, is taken to be that. A merged or closed one stays so.
-const OPEN_FOR: Duration = Duration::from_secs(2 * 60);
+/// So long an open one, or a draft, is taken to be that. A merged or closed one stays so. (The app asks again after two minutes, counted from
+/// when it asked, and this from the answer.)
+const OPEN_FOR: Duration = Duration::from_secs(90);
 /// So long there is no such pull request.
 const MISSING_FOR: Duration = Duration::from_secs(30 * 60);
 /// One that GitHub gave no answer about isn't asked about again for so long,
@@ -62,6 +63,10 @@ struct State {
 /// `owner/name` in small letters, and the number.
 type Key = (String, u32);
 
+fn key(repo: &str, number: u32) -> Key {
+    (repo.to_ascii_lowercase(), number)
+}
+
 struct Known {
     at: Instant,
     what: What,
@@ -89,7 +94,7 @@ impl Known {
 impl State {
     /// What is known of it, also when it may have changed since.
     fn seen(&self, repo: &str, number: u32) -> Option<SeenPull> {
-        let known = self.known.get(&(repo.to_lowercase(), number))?;
+        let known = self.known.get(&key(repo, number))?;
         let (state, title) = match &known.what {
             What::Pull(state, title) => (Some(*state), title.clone()),
             What::Missing => (None, String::new()),
@@ -270,15 +275,27 @@ impl Core {
         self: &Arc<Self>,
         thread: &ThreadId,
         mut pulls: Vec<NamedPull>,
+        from_afar: bool,
     ) -> CoreResult<Response> {
         let thread = self.load_thread(thread)?;
         let repo = self.repo_of(&thread).await;
         pulls.truncate(MAX_NAMED_PULLS);
+        // A browser elsewhere sees with the person's `gh` what the chat is about, and no other repository of theirs.
+        if from_afar {
+            let named = self.named_pulls_in(&thread, &pulls)?;
+            pulls.retain(|pull| match &pull.repo {
+                Some(other) => {
+                    let is_here = |repo: &String| repo.eq_ignore_ascii_case(other);
+                    repo.as_ref().is_some_and(is_here) || named.contains(&key(other, pull.number))
+                }
+                None => true,
+            });
+        }
         let mut named = HashSet::new();
         let pulls: Vec<(String, u32)> = pulls
             .into_iter()
             .filter_map(|pull| Some((pull.repo.or_else(|| repo.clone())?, pull.number)))
-            .filter(|(repo, number)| is_repo(repo) && named.insert((repo.to_lowercase(), *number)))
+            .filter(|(repo, number)| is_repo(repo) && named.insert(key(repo, *number)))
             .collect();
         let mut looks = tokio::task::JoinSet::new();
         for (repo, number) in pulls.clone() {
@@ -296,9 +313,31 @@ impl Core {
         })
     }
 
+    /// Which of `pulls` an answer in the chat has the address of.
+    fn named_pulls_in(&self, thread: &Thread, pulls: &[NamedPull]) -> CoreResult<HashSet<Key>> {
+        let items = self.with_store(|s| s.items(&thread.id))?;
+        let answers = items.iter().filter_map(|item| match &item.body {
+            ItemBody::AssistantMessage { text } => Some(text.to_ascii_lowercase()),
+            _ => None,
+        });
+        let answers: Vec<_> = answers.collect();
+        let is_named = |key: &Key| {
+            let address = format!("github.com/{}/pull/{}", key.0, key.1);
+            let goes_on = |after: &str| after.starts_with(|c: char| c.is_ascii_digit());
+            answers.iter().any(|text| {
+                let mut places = text.match_indices(&address);
+                places.any(|(at, _)| !goes_on(&text[at + address.len()..]))
+            })
+        };
+        let keys = pulls
+            .iter()
+            .filter_map(|pull| Some(key(pull.repo.as_ref()?, pull.number)));
+        Ok(keys.filter(is_named).collect())
+    }
+
     /// Asks GitHub about it, unless what is known still holds.
     async fn look_up_pull(&self, repo: &str, number: u32) {
-        let key = (repo.to_lowercase(), number);
+        let key = key(repo, number);
         let holds = |state: &State| {
             let known = state.known.get(&key);
             known.is_some_and(|known| known.holds(Instant::now()))

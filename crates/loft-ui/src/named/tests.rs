@@ -221,9 +221,36 @@ fn github_is_asked_when_it_may_say_something_new() {
     assert!(!pulls.learn(&chat, repo, said));
     assert_eq!(pulls.revision, revision);
     assert!(!pulls.wants_repo(&chat, begin + ASK_AGAIN));
+    // That another chat has none is asked again: `git` may have been slow.
+    let other = ThreadId("other".into());
+    assert!(pulls.wants_repo(&other, begin));
+    pulls.learn(&other, None, Vec::new());
+    assert!(!pulls.wants_repo(&other, begin + ASK_AGAIN - Duration::from_secs(1)));
+    assert!(pulls.wants_repo(&other, begin + ASK_AGAIN));
     assert_eq!(numbers(pulls.still_unknown(&all, begin + OPEN_FOR)), [1]);
     assert_eq!(
         numbers(pulls.still_unknown(&all, begin + ASK_AGAIN)),
         [1, 3]
     );
+}
+
+/// Nothing an agent writes keeps the window waiting.
+#[test]
+fn what_takes_long_to_read_is_left_as_it_is() {
+    assert!(may_name("> > see t3"));
+    assert!(!may_name(&format!("t3 {}", "a ".repeat(20_000))));
+    assert!(!may_name(&format!("t3\n{}x", "> ".repeat(100))));
+    // Lines that don't stand in the answer as they are read: the first after too many is left alone.
+    let lines = |odd: usize| format!("t3\n{}t3", "&amp;a b\n".repeat(odd));
+    let links = |text: &str| {
+        let here = Here {
+            has_thread: &|_| true,
+            repo: None,
+            is_pull: &|_| None,
+        };
+        linked(text, &here).text.matches("](thread:").count()
+    };
+    assert_eq!(links(&lines(2)), links("t3") * 2);
+    assert_eq!(links(&lines(MOST_MISSED + 1)), links("t3"));
+    assert!(links("t3") > 0);
 }

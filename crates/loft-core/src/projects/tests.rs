@@ -93,6 +93,52 @@ fn a_card_says_all_or_that_there_is_more() {
     }
 }
 
+/// A step about files says which ones, and when that isn't all of it.
+#[test]
+fn a_card_about_files_names_them() {
+    use serde_json::json;
+    let of = |tool: &str, input| {
+        let detail = json!({ "tool": tool, "input": input });
+        on_card(RequestKind::ToolApproval, "look at something", detail)
+    };
+    for (tool, input, words) in [
+        (
+            "Read",
+            json!({ "file_path": "/work/src/a.rs" }),
+            "Read files: src/a.rs",
+        ),
+        (
+            "Read",
+            json!({ "file_path": "/etc/hosts", "limit": 9 }),
+            "Read files: /etc/hosts",
+        ),
+        (
+            "Read",
+            json!({ "file_path": "/work/a", "pages": "1" }),
+            "Read files: a\n(more)",
+        ),
+        (
+            "Grep",
+            json!({ "pattern": "key", "path": "/work/src" }),
+            "Search files: key in src",
+        ),
+        (
+            "Grep",
+            json!({ "pattern": "key", "path": "/work", "glob": "*.rs" }),
+            "Search files: key in /work\n(more)",
+        ),
+    ] {
+        assert_eq!(of(tool, input.clone()), words, "{input}");
+    }
+    let edit = json!({ "tool": "Edit", "input": { "file_path": "/work/a", "new_string": "x" } });
+    let words = on_card(RequestKind::FileChangeApproval, "Edit", edit);
+    assert_eq!(words, "Edit files: a\n(more)");
+    let far =
+        json!({ "tool": "Read", "input": { "file_path": "/work/a" }, "blocked_path": "/etc" });
+    let words = on_card(RequestKind::ToolApproval, "Read", far);
+    assert_eq!(words, "Read files: a, /etc");
+}
+
 /// The card says which tool it is, and only the agent's own shell runs a
 /// command.
 #[test]

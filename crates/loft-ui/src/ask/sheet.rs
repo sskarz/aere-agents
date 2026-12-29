@@ -90,22 +90,54 @@ impl Paint {
     }
 }
 
-/// A question's words without the marks for code and bold: a card has neither.
+/// A question's words without the marks for code and bold: a card has neither. Marks that stand for themselves stay: `**` in code, or in
+/// a path.
 pub(super) fn without_marks(text: &str) -> String {
-    fn pairs(text: &str, mark: &str) -> String {
-        let mut parts: Vec<&str> = text.split(mark).collect();
-        // One that is alone stays.
-        let alone = (parts.len().is_multiple_of(2))
-            .then(|| parts.pop())
-            .flatten();
-        let mut out = parts.concat();
-        if let Some(last) = alone {
-            out.push_str(mark);
-            out.push_str(last);
+    let mut parts: Vec<&str> = text.split('`').collect();
+    // One that is alone stays.
+    let alone = (parts.len().is_multiple_of(2))
+        .then(|| parts.pop())
+        .flatten();
+    let mut out = String::with_capacity(text.len());
+    for (at, part) in parts.into_iter().enumerate() {
+        if at % 2 == 0 {
+            out.push_str(&without_bold(part));
+        } else {
+            out.push_str(part);
         }
-        out
     }
-    pairs(&pairs(text, "**"), "`")
+    if let Some(last) = alone {
+        out.push('`');
+        out.push_str(&without_bold(last));
+    }
+    out
+}
+
+fn without_bold(text: &str) -> String {
+    let is_beside =
+        |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && !"/*\\.".contains(c));
+    let is_word = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace() && !"/*\\".contains(c));
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("**") {
+        let (before, marked) = (&rest[..at], &rest[at + 2..]);
+        let begins = is_beside(before.chars().next_back().or(out.chars().next_back()))
+            && is_word(marked.chars().next());
+        let end = begins.then(|| marked.find("**")).flatten();
+        out.push_str(before);
+        match end {
+            Some(end) if is_word(marked[..end].chars().next_back()) => {
+                out.push_str(&marked[..end]);
+                rest = &marked[end + 2..];
+            }
+            _ => {
+                out.push_str("**");
+                rest = marked;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The soft shadow of a card that asks.
@@ -302,10 +334,9 @@ impl AskForm {
     }
 
     /// Whether this question takes the message box's place: decided when it comes, by whether something is in the box, and given up when
-    /// something is put in there. Answers whether it takes it only now.
-    pub(crate) fn meets_box(&mut self, is_empty: bool) -> bool {
+    /// something is put in there.
+    pub(crate) fn meets_box(&mut self, is_empty: bool) {
         let at = self.run.at();
-        let before = self.stands_for_box();
         match self.box_was_empty {
             Some((asked, was_empty)) if asked == at => {
                 self.box_was_empty = Some((at, was_empty && is_empty));
@@ -316,7 +347,6 @@ impl AskForm {
                 self.box_was_empty = Some((at, takes_it));
             }
         }
-        self.stands_for_box() && !before
     }
 
     /// The keys go to it: to the field when an answer can only be typed.
@@ -1014,6 +1044,11 @@ fn marks_for_code_and_bold_are_left_out() {
     for (text, plain) in [
         ("Use `serde` or **miniserde**?", "Use serde or miniserde?"),
         ("2 ** 3 and a ` alone", "2 ** 3 and a ` alone"),
+        ("**Delete** it?", "Delete it?"),
+        ("Delete build/`**`/x `**`?", "Delete build/**/x **?"),
+        ("Delete a/**/x and b/**/y?", "Delete a/**/x and b/**/y?"),
+        ("2 ** 3 ** 4", "2 ** 3 ** 4"),
+        ("(**both** `**x**`)", "(both **x**)"),
         ("", ""),
     ] {
         assert_eq!(without_marks(text), plain);

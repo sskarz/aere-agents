@@ -5642,7 +5642,8 @@ impl ThreadActor {
                 is_error: false,
                 images: Vec::new(),
             };
-            let item = self.new_item(request.turn_id.clone(), body, ItemStatus::Completed)?;
+            let item = self.new_item(request.turn_id.clone(), body, ItemStatus::Completed);
+            let item = item.inspect_err(|_| self.requests.clone_from(&before.0))?;
             request.item_id = Some(item.id.clone());
             events.push(Event::ItemUpserted { item });
         }

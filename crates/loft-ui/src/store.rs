@@ -6372,7 +6372,7 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 /// The agent waits for an answer; a helper of its own doing so leaves it
 /// at work.
 fn waits_itself(model: &ThreadModel) -> bool {
-    let mut asked = model.open_requests().filter(|r| !r.is_held());
+    let mut asked = model.open_requests().filter(|r| !r.holds_no_turn());
     asked.any(|r| {
         let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
         item.is_none_or(|i| i.parent_id.is_none())

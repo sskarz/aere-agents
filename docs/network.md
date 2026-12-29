@@ -14,6 +14,7 @@ Without a press of a button, once there is a reason:
 | `gh api user` (the account's name) | GitHub, as the person's own `gh` is signed in | The window for a new project is opened | Don't install `gh`, or sign it out |
 | `gh pr view` | GitHub, as the person's own `gh` is signed in | After a turn of a thread with a branch of its own. While its pull request is open also when the engine starts, then every 20 seconds to 5 minutes | Don't install `gh`, or sign it out |
 | `gh api repos/…/pulls/…` | GitHub, as the person's own `gh` is signed in | A chat is on the screen with an answer that names a pull request (its address, “PR 157”, “#157”): once for each, again after 2 minutes while it is open and shown. 60 in 10 minutes at most | Don't install `gh`, or sign it out |
+| A picture in an answer, at its address on the web ([below](#pictures-in-answers)) | That address, over HTTPS alone and only on the open internet: no cookies, no sign-in, no word of where the picture stands. Its answer may send on, by the same rules | The answer is on the screen, once; then the picture is kept with the chat. By itself only where asking tells nobody anything new, else when the person presses it | – |
 | A chat's title | The agent's maker, through the agent's own program | With a chat's first message: Claude Code names a chat only when asked, as its own apps do. With `[titles] generate = true` (off unless turned on) the agent picked there is asked in its place | Name the chat before the first message, or Settings ▸ Agents: turn the agent off |
 | The suggested next message (off unless turned on) | The agent's maker, through the agent's own program | After a turn | `[threads] suggest_next = false` |
 | A plan's limits, and of a ChatGPT account what it used by day | The agent's maker, through the agent's own program | Settings ▸ Usage is opened, or what a chat with Codex used; an iPhone is connected, once in 4 minutes at most. After a turn, that chat's agent; and the other agents too once it is nearly used up, to see who could go on. An agent is never asked with a message to its model | Settings ▸ Agents: turn the agent off |
@@ -31,6 +32,18 @@ Without a press of a button, once there is a reason:
 ## When asked
 
 A message to an agent; an agent's update and sign-in; an agent's own program, where it isn't installed and the person presses Set up (`registry.npmjs.org` says which version and has the file); cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that an artifact, or a view drawn by an agent, loads from one of the code sites in `aere-artifacts` and `loft-view`, while the app shows it or its small picture.
+
+## Pictures in answers
+
+An address says something to whoever stands behind it, and an agent can put anything into one, a chat's secrets too. So a picture an agent names loads by itself only when (`crates/loft-core/src/chat_media.rs`):
+
+- it is on a big public host whose owners of pictures don't see who asks (the list is `OPEN` in `chat_media/address.rs`); or
+- the agent got a page of that site with its own web tool, and this very address stood in the page; or
+- the person let the agent use that site, or wrote the address in a chat of their own (in a project other agents write too, so there it doesn't count).
+
+Any other waits for a press, which also shows those of the same host that waited beside it. An address with a key in it, or one that says “delete” or “unsubscribe”, always waits. By themselves at most 8 load from one site (4 from Wikimedia) and 32 from all sites together in a chat. This computer and its own network are never asked, whoever pressed and wherever an answer sends on: the names are looked up first, and the connection goes to the very addresses that were looked at. (Where the system's settings name a proxy, the proxy looks the name up once more.)
+
+Of a video or a sound nothing is loaded before it is played. Pictures are kept with the chat for 90 days, 1 GB of them at most, and go with it.
 
 ## Not ours to say
 

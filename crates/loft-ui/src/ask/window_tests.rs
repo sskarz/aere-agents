@@ -256,3 +256,75 @@ fn escape_stops_a_turn_that_asks_for_a_permission_or_a_plan(cx: &mut TestAppCont
         assert_eq!(app.told(), ["AllowOnce "], "{kind}");
     }
 }
+
+/// With the keys nowhere in particular, Esc is still for the chat that asks, and for no other.
+#[gpui::test]
+fn escape_stops_it_wherever_the_keys_were(cx: &mut TestAppContext) {
+    let mut app = Shown::with_box(cx);
+    app.told();
+    app.cx.update(|window, cx| window.blur(cx));
+    app.draws();
+    app.cx.simulate_keystrokes("escape");
+    assert_eq!(app.told(), [""; 0], "nothing waits");
+    app.asks_for("chat", "q", "tool_approval", json!({"command": "ls"}));
+    app.keys("escape");
+    assert_eq!(app.told(), ["stop"]);
+}
+
+/// Of two that are asked at once, each is answered for itself.
+#[gpui::test]
+fn an_answer_goes_to_what_was_asked(cx: &mut TestAppContext) {
+    let mut app = Shown::with_box(cx);
+    app.told();
+    for request in ["first", "second"] {
+        app.asks_for(
+            "chat",
+            request,
+            "tool_approval",
+            json!({"command": request}),
+        );
+    }
+    let answered = |app: &mut Shown| {
+        app.cx.run_until_parked();
+        let sent = built::sent()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::RespondRequest {
+                    thread_id,
+                    request_id,
+                    ..
+                } => Some(format!("{} {}", thread_id.as_str(), request_id.as_str())),
+                _ => None,
+            });
+        sent.collect::<Vec<_>>()
+    };
+    app.waits(5_000);
+    app.presses_on("AllowOnce");
+    assert_eq!(answered(&mut app), ["chat first"]);
+    app.hears("chat", "first");
+    app.waits(5_000);
+    app.presses_on("AllowOnce");
+    assert_eq!(answered(&mut app), ["chat second"]);
+}
+
+/// Whatever button comes under the pointer, a press just then isn't for it.
+#[gpui::test]
+fn no_button_is_pressed_as_it_comes(cx: &mut TestAppContext) {
+    let secret = || json!({"questions": [asked("key", &[], json!({"secret": true}))]});
+    for (kind, detail, button) in [
+        ("plan", json!({"plan": "1. Look"}), "AllowOnce"),
+        ("tool_approval", json!({"command": "ls"}), "Deny"),
+        ("question", three(), "skip"),
+        ("question", secret(), "skip"),
+    ] {
+        let mut app = Shown::with_box(cx);
+        app.told();
+        app.asks_for("chat", "q", kind, detail);
+        app.presses_on(button);
+        assert_eq!(app.told(), [""; 0], "{kind} {button}");
+        app.waits(5_000);
+        app.presses_on(button);
+        let is_first_of_three = button == "skip" && app.is_there("choice 1");
+        assert_eq!(app.told().is_empty(), is_first_of_three, "{kind} {button}");
+    }
+}

@@ -1086,6 +1086,15 @@ pub enum Request {
         #[serde(default)]
         pulls: Vec<NamedPull>,
     },
+    /// What the chat may show for a picture, video or sound that its agent
+    /// named as `target`: a file, or an address on the web, which this may
+    /// load from there (`Response::Media`). `pressed`: the person pressed it.
+    FindMedia {
+        thread_id: ThreadId,
+        target: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pressed: bool,
+    },
     /// Open GitHub issues for `project_id`'s repository (`Response::Issues`).
     ListIssues {
         project_id: ProjectId,
@@ -1752,6 +1761,9 @@ pub enum Response {
         repo: Option<String>,
         /// Those that GitHub said something about.
         pulls: Vec<SeenPull>,
+    },
+    Media {
+        found: MediaFound,
     },
     PullRequestDetails {
         details: PullRequestDetails,

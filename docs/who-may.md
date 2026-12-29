@@ -62,10 +62,10 @@ A card in the coordinator's chat is allowed only if it shows all that is asked f
 **Always allow in this project** is the person's yes, on such a card, to what a thread asks for now and all that is like it (`crates/loft-core/src/allowed_here.rs`). Aere keeps it, in `<home>/private/allowed-in-projects.json`, and answers for them from then on; the agent hears a yes for once each time, so taking it back works at once. It is only for
 
 - reading, searching or changing files in the project's folder or the thread's own, links followed. Never the home folder, one that it is in, or Aere's private folder. Changes never to names that begin with a dot, nor to files that tell an agent how to work (`AGENTS.md`, `CLAUDE.md` and the like): those are asked about each time.
-- one exact command in one folder, with nothing beside it that changes how it runs.
+- one exact command in one folder, with nothing beside it that changes how it runs. An agent that doesn't say where it runs one (Claude Code) is taken to be in the thread's folder until a command of its own could have moved its shell (`cd`, `eval`, …): then it is asked about again, and so is what a helper of it runs.
 - the project's memory.
 
-Never for the web, for what deletes or moves files, or for another server's tools. It holds while the thread's newest message is the person's own, not one that an agent wrote or added a note to (the memory always), and never for the coordinator. Each time, the thread says what was allowed. All changes to the project's files can be allowed on a card that doesn't show this one's words, since the yes isn't about them. The coordinator, a thread, a device and an agent can't make one.
+Never for the web, for what deletes or moves files, or for another server's tools. A thread that only reads gets no yes to a change or a command from it, whatever others may; one that asks before everything does, since this is what the person answered. It holds while the thread's newest message is the person's own, not one that an agent wrote or added a note to (the memory always), and never for the coordinator. Each time, the thread says what was allowed. All changes to the project's files can be allowed on a card that doesn't show this one's words, since the yes isn't about them. The coordinator, a thread, a device and an agent can't make one.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
@@ -296,7 +296,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_pull_request` | no | yes | |
 | `refresh_pull_request` | no | yes | |
 | `pull_request_details` | no | yes | |
-| `look_up_pulls` | no | yes | |
+| `look_up_pulls` | no | yes | Elsewhere: those of the chat's own repository, and those whose address stands in one of its answers |
+| `find_media` | no | yes | It may ask the web for one picture, by the rules of `docs/network.md`. Elsewhere: files as for `read_path` |
 | `list_issues` | no | yes | |
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |

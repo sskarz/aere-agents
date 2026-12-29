@@ -53,6 +53,49 @@ fn a_command_is_its_words_and_its_folder() {
 }
 
 #[test]
+fn where_a_shell_is_after_a_command() {
+    for stays in [
+        "ls",
+        "npm test -- --cd",
+        "git -C src log -z",
+        "echo $HOME; cat a.txt",
+        "ls ./cd/x",
+        "FOO=1 make",
+        "for f in *; do echo $f; done",
+        "",
+    ] {
+        assert_eq!(moves(stays, "/w/a b"), None, "{stays}");
+    }
+    for goes in [
+        "cd src",
+        "make && cd src && make",
+        "(cd src; make)",
+        "\"c\"d src",
+        "c\\d src",
+        "pushd src",
+        "eval x",
+        ". ./env.sh",
+        "source env.sh",
+        "X=cd; $X src",
+        "$X src",
+        "A=1 $X src",
+        "true && . ./env",
+        "if true; then $X src; fi",
+        "`echo cd` src",
+        "ls() { :; }",
+        "cd '/w/a b/src'",
+        "cd '/w/a b' || cd src",
+        "cd '/w/a b' && cd src",
+        "cd '/w/a b'x",
+    ] {
+        assert_eq!(moves(goes, "/w/a b"), Some(true), "{goes}");
+    }
+    for back in ["cd '/w/a b'", "cd \"/w/a b/\" && ls", "cd /w/a\\ b; ls"] {
+        assert_eq!(moves(back, "/w/a b"), Some(false), "{back}");
+    }
+}
+
+#[test]
 fn every_path_of_a_request_is_found() {
     let of = |tool: &str, input| paths(&json!({ "tool": tool, "input": input }));
     let some = |all: &[&str]| Some(all.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
@@ -103,6 +146,28 @@ fn every_path_of_a_request_is_found() {
             None,
         ),
         ("Edit", json!("/a"), None),
+        // One that does more than change files, or says so somewhere deeper.
+        ("Edit", json!({ "file_path": "/a", "command": "rm" }), None),
+        (
+            "Grep",
+            json!({ "path": "/a", "SearchDirectory": "/b" }),
+            None,
+        ),
+        (
+            "Edit",
+            json!({ "file_path": "/a", "operations": [{ "path": "/b" }] }),
+            None,
+        ),
+        (
+            "Edit",
+            json!({ "file_path": "/a", "more": { "at": { "path": "/b" } } }),
+            None,
+        ),
+        (
+            "MultiEdit",
+            json!({ "file_path": "/a", "edits": [{ "old_string": "a", "new_string": "/b" }] }),
+            some(&["/a"]),
+        ),
     ] {
         assert_eq!(of(tool, input.clone()), all, "{tool} {input}");
     }

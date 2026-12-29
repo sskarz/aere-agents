@@ -466,6 +466,17 @@ fn waits(
         Wants::Question(_) => (false, false, None, false),
     };
     let is_permission = matches!(asks.wants, Wants::Permission { .. });
+    // What a yes for good covers is more than this step.
+    let covers = match &asks.wants {
+        Wants::Permission { kind, .. } => match kind.as_str() {
+            "read" => "Read any file of the project",
+            "search" => "Search all files of the project",
+            "edit" => "Change any file of the project",
+            "memory" => "Use the project\u{2019}s memory",
+            _ => "Run exactly this command in this folder",
+        },
+        Wants::Question(_) => "",
+    };
     let press = |press: CardPress| {
         let (store, project) = (store.clone(), model.thread.project_id.clone());
         let (thread, request) = (asks.thread.clone(), asks.request.clone());
@@ -501,6 +512,7 @@ fn waits(
         })
         .when(always, |d| {
             let allow = button("Always allow in this project").secondary();
+            let allow = allow.tooltip(covers);
             d.child(allow.on_click(press(CardPress::AllowHere)))
         })
         .when(is_permission && !is_plan, |d| {

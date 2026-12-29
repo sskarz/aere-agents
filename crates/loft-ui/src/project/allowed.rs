@@ -11,8 +11,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use loft_protocol::{Allowed, ErrorBody, ProjectId, Request, Response};
 
@@ -117,6 +118,7 @@ impl AllowedView {
         let Some((allowed, at)) = self.taken_back.take() else {
             return;
         };
+        let gone = (allowed.clone(), at);
         let request = Request::PutBackAllowed {
             project_id: self.project.clone(),
             allowed,
@@ -126,6 +128,7 @@ impl AllowedView {
         request_in(&store, request, cx, |this, answer, cx| {
             if let Err(err) = answer {
                 this.problem = Some(err.message.into());
+                this.taken_back.get_or_insert(gone);
             }
             this.ask(cx);
             cx.notify();
@@ -150,7 +153,12 @@ impl AllowedView {
             .claims_press()
             .child(Icon::new(IconName::Close).xsmall())
             .tooltip(|window, cx| Tooltip::new("Ask again before doing this").build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.take_back(&pressed, cx)));
+            // (The second click of a double-click would fall on the row that comes up from below.)
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if e.click_count() < 2 {
+                    this.take_back(&pressed, cx);
+                }
+            }));
         #[cfg(all(test, feature = "test-support"))]
         let close = close.debug_selector(move || format!("take back {at}"));
         h_flex()

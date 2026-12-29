@@ -3616,12 +3616,23 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// A word of a command as a shell takes it for one: `rm "a b"` isn't
+/// `rm a b`, and whoever is asked about it has to see that.
+fn as_one_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        return word.into();
+    }
+    format!("'{}'", word.replace('\'', r"'\''")).into()
+}
+
 /// The command a call's input carries, by the names agents give it.
 fn command_of(input: &Value) -> Option<String> {
     let text = |key: &str| {
         let value = input.get(key)?;
         let words = || {
-            let words = value.as_array()?.iter().map(Value::as_str);
+            let words = value.as_array()?.iter();
+            let words = words.map(|word| Some(as_one_word(word.as_str()?)));
             Some(words.collect::<Option<Vec<_>>>()?.join(" "))
         };
         let text = value.as_str().map(str::to_owned).or_else(words)?;

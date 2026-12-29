@@ -1657,6 +1657,7 @@ impl Core {
                 return Err(internal(err));
             }
         };
+        self.media.hear(envs.iter().map(|env| &env.event));
         for env in &envs {
             let _ = self.bus.send(BusMsg::Event(Arc::new(env.clone())));
         }

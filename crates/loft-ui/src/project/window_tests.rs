@@ -369,8 +369,14 @@ fn what_is_allowed_for_good_is_taken_back(cx: &mut TestAppContext) {
     };
     let kept = Rc::new(RefCell::new(vec![command.clone(), Allowed::Edit]));
     let engine = kept.clone();
+    let refuses = Rc::new(std::cell::Cell::new(false));
+    let refused = refuses.clone();
     app.store.update(app.cx, |store, _| {
         store.stand_in = Some(Rc::new(move |body| {
+            if refused.get() && matches!(body, Request::PutBackAllowed { .. }) {
+                let code = loft_protocol::ErrorCode::Internal;
+                return Err(loft_protocol::ErrorBody::new(code, "not now"));
+            }
             let mut kept = engine.borrow_mut();
             match body {
                 Request::ListAllowed { .. } => {
@@ -398,9 +404,33 @@ fn what_is_allowed_for_good_is_taken_back(cx: &mut TestAppContext) {
     app.clicks("take back 0");
     assert_eq!(*kept.borrow(), [Allowed::Edit]);
     assert!(!app.sees("take back 1"));
+    refuses.set(true);
     app.clicks("undo take back");
-    assert_eq!(*kept.borrow(), [command, Allowed::Edit]);
+    assert_eq!(*kept.borrow(), [Allowed::Edit]);
+    assert!(app.sees("undo take back"), "it can be tried again");
+    refuses.set(false);
+    app.clicks("undo take back");
+    assert_eq!(*kept.borrow(), [command.clone(), Allowed::Edit]);
     assert!(app.sees("take back 1") && !app.sees("undo take back"));
+
+    // The second click of two is not for the row that came up.
+    let position = app.cx.debug_bounds("take back 0").unwrap().center();
+    let (button, modifiers) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    app.cx.simulate_event(gpui_kit::MouseDownEvent {
+        position,
+        modifiers,
+        button,
+        click_count: 2,
+        first_mouse: false,
+    });
+    app.cx.simulate_event(gpui_kit::MouseUpEvent {
+        position,
+        modifiers,
+        button,
+        click_count: 2,
+    });
+    app.draws();
+    assert_eq!(*kept.borrow(), [command, Allowed::Edit]);
 
     // One more, by a card.
     kept.borrow_mut().push(Allowed::Read);

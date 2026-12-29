@@ -469,6 +469,7 @@ impl Core {
             | Request::GitHubLogin
             | Request::PullRequestDetails { .. }
             | Request::LookUpPulls { .. }
+            | Request::FindMedia { .. }
             | Request::ListIssues { .. }
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }

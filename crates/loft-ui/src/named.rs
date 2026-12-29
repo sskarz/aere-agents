@@ -38,6 +38,8 @@ const MOST: usize = 40;
 const OPEN_FOR: Duration = Duration::from_secs(2 * 60);
 /// When to ask again about one that nothing was said of.
 const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// So many lines of a paragraph may not be found in the answer as they are read.
+const MOST_MISSED: usize = 50;
 
 // MARK: - What is named
 
@@ -220,6 +222,21 @@ fn said_in(text: &str) -> Vec<(Range<usize>, Said)> {
 
 /// Whether it may name anything: most answers don't, and are left alone.
 fn may_name(text: &str) -> bool {
+    is_soon_read(text) && names_something(text)
+}
+
+/// An answer this long, or with quotes in quotes this deep, would keep the window waiting while its Markdown is read once more.
+pub(crate) fn is_soon_read(text: &str) -> bool {
+    const LONGEST: usize = 32 * 1024;
+    const DEEPEST: usize = 40;
+    let is_deep = |line: &str| {
+        let marks = line.chars().take_while(|c| c.is_whitespace() || *c == '>');
+        marks.filter(|c| *c == '>').count() > DEEPEST
+    };
+    text.len() <= LONGEST && !text.lines().any(is_deep)
+}
+
+fn names_something(text: &str) -> bool {
     text.contains("github.com/")
         || text.contains("thread:")
         || text.contains("](#")
@@ -360,10 +377,15 @@ impl Linked {
     ) -> Vec<(Range<usize>, String)> {
         let mut edits = Vec::new();
         let mut from = span.start;
+        let mut missed = 0;
         // Line by line: a quote's marks stand between them in the answer.
         for line in value.lines() {
-            // One with an escape in it is left alone.
+            // One with an escape in it is left alone. (With many, each would be looked for in all that comes after it.)
             let Some(at) = text.get(from..span.end).and_then(|rest| rest.find(line)) else {
+                missed += 1;
+                if missed > MOST_MISSED {
+                    return edits;
+                }
                 continue;
             };
             let start = from + at;
@@ -481,7 +503,8 @@ impl Pulls {
     }
 
     fn wants_repo(&mut self, chat: &ThreadId, now: Instant) -> bool {
-        if self.repos.contains_key(chat) {
+        // (That there is none may only mean that `git` gave no answer in time.)
+        if self.repos.get(chat).is_some_and(Option::is_some) {
             return false;
         }
         let asked = self.asked_repo.get(chat);
@@ -598,7 +621,7 @@ fn ask(
     if pulls.is_empty() && !wants_repo {
         return;
     }
-    let now = Instant::now();
+    let now = cx.background_executor().now();
     let (pulls, wants_repo) = store.update(cx, |store, _| {
         let wants_repo = wants_repo && store.pulls.wants_repo(&chat, now);
         (store.pulls.still_unknown(pulls, now), wants_repo)

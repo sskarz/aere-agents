@@ -4408,12 +4408,25 @@ impl WorkspaceView {
         let Some(id) = store.selected.clone() else {
             return;
         };
-        let starts_again = (store.threads.get(&id))
+        self.interrupt_chat(&id, cx);
+    }
+
+    fn interrupt_chat(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let starts_again = (store.threads.get(id))
             .and_then(|t| t.read(cx).model.as_ref())
             .is_some_and(|m| m.thread.starts_again);
-        if starts_again || self.is_running(&id, cx) {
-            self.store.update(cx, |s, cx| s.interrupt(id, cx));
+        if starts_again || self.is_running(id, cx) {
+            self.store.update(cx, |s, cx| s.interrupt(id.clone(), cx));
         }
+    }
+
+    /// Whether the chat that is shown waits for the person, and does nothing before they answer.
+    fn is_asked(&self, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        let state = store.selected.as_ref().and_then(|id| store.threads.get(id));
+        let model = state.and_then(|state| state.read(cx).model.as_ref());
+        model.is_some_and(|model| model.open_requests().any(|r| !r.holds_no_turn()))
     }
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -5172,12 +5185,14 @@ impl WorkspaceView {
         // A question comes in the place of an empty message box.
         let is_empty = self.is_box_empty(&thread.read(cx).id, &composer, cx);
         let stands_for_box = ask_form.as_ref().is_some_and(|form| {
-            let takes_it = form.update(cx, |form, _| form.meets_box(is_empty));
+            form.update(cx, |form, _| form.meets_box(is_empty));
+            let stands_for_box = form.read(cx).stands_for_box();
+            // Whatever hands the box the keys means what stands there now.
             let box_focus = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
-            if takes_it && box_focus.is_focused(window) {
+            if stands_for_box && box_focus.is_focused(window) {
                 form.update(cx, |form, cx| form.take_keys(window, cx));
             }
-            form.read(cx).stands_for_box()
+            stands_for_box
         });
         let state = thread.read(cx);
         let Some(model) = state.model.as_ref() else {
@@ -5601,9 +5616,10 @@ impl WorkspaceView {
                             .gap_1()
                             // A press on Esc says no to what waits, and stops.
                             .when(asks, |d| {
+                                let id = thread_id.clone();
                                 d.on_action(cx.listener(
-                                    |this, _: &gpui_kit::component::input::Escape, _, cx| {
-                                        this.interrupt(cx)
+                                    move |this, _: &gpui_kit::component::input::Escape, _, cx| {
+                                        this.interrupt_chat(&id, cx)
                                     },
                                 ))
                             })
@@ -6868,11 +6884,17 @@ impl Render for WorkspaceView {
             // but on nothing a click can land on: `track_focus` takes every
             // press under it, which would keep text from being selected.
             .child(div().absolute().size_0().track_focus(&self.focus))
-            // Esc lets go of threads picked together in the sidebar.
-            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" && !this.multi.is_empty() {
+            // Esc lets go of threads picked together in the sidebar. With
+            // the keys nowhere in particular, it stops a chat that asks.
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
+                if e.keystroke.key != "escape" {
+                    return;
+                }
+                if !this.multi.is_empty() {
                     this.multi.clear();
                     cx.notify();
+                } else if this.focus.is_focused(window) && this.is_asked(cx) {
+                    this.interrupt(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(None, None, cx)))

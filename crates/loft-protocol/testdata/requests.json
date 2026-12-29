@@ -119,6 +119,7 @@
     {"op": "refresh_pull_request", "thread_id": "$THREAD"},
     {"op": "pull_request_details", "thread_id": "$THREAD"},
     {"op": "look_up_pulls", "thread_id": "$THREAD", "pulls": [{"number": 7}]},
+    {"op": "find_media", "thread_id": "$THREAD", "target": "a.png", "pressed": true},
     {"op": "list_issues", "project_id": "$PROJECT"},
     {"op": "list_ports", "thread_id": "$THREAD"},
     {"op": "list_verify_checks", "project_id": "$PROJECT"},

@@ -1459,6 +1459,47 @@ pub enum Allowed {
     Memory,
 }
 
+/// What an answer shows beside its words.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Picture,
+    Video,
+    Audio,
+}
+
+/// What a chat has for a picture, video or sound its agent named
+/// ([`crate::Request::FindMedia`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "found", rename_all = "snake_case")]
+pub enum MediaFound {
+    /// A file on the daemon's computer. `size`: a picture's, upright.
+    File {
+        path: String,
+        kind: MediaKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<(u32, u32)>,
+    },
+    /// A video or sound on the web, of which nothing was loaded.
+    Web {
+        address: String,
+        kind: MediaKind,
+    },
+    /// It is only looked for once the person presses it.
+    Asks,
+    /// On the web, and nothing to show here. It opens.
+    Link {
+        address: String,
+    },
+    /// A file of another kind.
+    Other {
+        path: String,
+    },
+    /// Nobody answered. It may later.
+    Offline,
+    Missing,
+}
+
 impl Allowed {
     /// "Edit files". `line`: how its command and folder fit into a line of
     /// so many characters.

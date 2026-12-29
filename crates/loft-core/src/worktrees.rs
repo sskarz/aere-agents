@@ -660,6 +660,7 @@ impl Core {
         }])?;
         self.clear_cards_about(&thread.project_id, id);
         self.sites_thread_deleted(id);
+        self.media.thread_deleted(id);
         self.who_pays.forget_chat(id);
         self.browser_thread_deleted(id);
         Ok(Response::Ok)
@@ -704,6 +705,7 @@ impl Core {
         // Worktrees removed just before the daemon last stopped.
         let worktrees_dir = self.opts().worktrees_dir.clone();
         tokio::task::spawn_blocking(move || wt::sweep_aside(&worktrees_dir));
+        self.tidy_media();
         let core = Arc::downgrade(self);
         let mut changes = self.config_changes();
         tokio::spawn(async move {
