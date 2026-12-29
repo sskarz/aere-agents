@@ -70,6 +70,14 @@ pub(crate) fn has_more(to: &Thread, by: &Writer) -> bool {
     writer(to) != *by && rank(thread_reach(to)) > rank(thread_level(by.mode))
 }
 
+/// The one of `writers` that may do the least: what several wrote goes as one
+/// message only where each of them may write.
+pub(crate) fn lowest<'a>(writers: impl Iterator<Item = &'a Writer>) -> Option<Writer> {
+    writers
+        .min_by_key(|by| rank(thread_level(by.mode)))
+        .cloned()
+}
+
 pub(crate) fn label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "read-only",

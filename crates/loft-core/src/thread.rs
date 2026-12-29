@@ -3519,7 +3519,7 @@ impl ThreadActor {
             } => {
                 let message = Outgoing {
                     from: from.clone(),
-                    most: writer(&item).or_else(|| turn.most.clone()),
+                    most: writer(&item),
                     ..Outgoing::typed(text.clone(), attachments.clone())
                 };
                 Some((item, message))
@@ -4610,7 +4610,10 @@ impl ThreadActor {
         let Some(turn) = turn.filter(|t| is_put_away || self.is_too_much(t.most.as_ref())) else {
             return false;
         };
-        let (id, most) = (turn.id.clone(), turn.most.clone());
+        // (What the person sent on by hand has its writer's limit again.)
+        let writers = self.writers.iter().map(|(_, by)| by);
+        let most = crate::agent_limits::lowest(writers.chain(&turn.most));
+        let id = turn.id.clone();
         // What they allowed goes only with its own message, not in this one.
         let asked = std::mem::take(&mut self.goes_ahead).then(|| self.ask_again(Some(&id)));
         let asked = asked.unwrap_or_else(|| Ok(Vec::new()));

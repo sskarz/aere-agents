@@ -143,6 +143,8 @@ struct Log {
     /// The agents that were started, each with its model, and the models
     /// they were given while they ran.
     ran_on: Vec<(&'static str, Option<String>)>,
+    /// An agent that is told to stop still takes its time.
+    is_slow_to_stop: bool,
     /// What the project's files have every agent start.
     brings: Vec<loft_harness::Brought>,
     /// The effort each was started with.
@@ -365,7 +367,12 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             tokio::select! {
                 said = &mut turn => break Some(said),
                 command = ends.commands.recv() => match command {
-                    Some(SessionCommand::Interrupt) => break None,
+                    Some(SessionCommand::Interrupt) => {
+                        while crate::lock(&working.log).is_slow_to_stop {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        break None;
+                    }
                     Some(SessionCommand::Shutdown) | None => return,
                     Some(SessionCommand::Respond { native_request_id, decision, .. }) => {
                         let mut log = crate::lock(&working.log);

@@ -3022,40 +3022,45 @@ impl Core {
             let Some(thread) = thread else { continue };
             let is_untold = crate::thread::held::is_untold(&requests, &turn.id);
             let Some(role) = &thread.role else { continue };
-            // What the person put into the turn themselves is theirs.
-            let most = |from: &Option<MessageFrom>| turn.most.clone().filter(|_| from.is_some());
-            let queued = |text: String, attachments, from| QueuedMessage {
-                id: self.next_queued_id(),
-                text,
-                attachments,
-                queued_at_ms: now_ms(),
-                most: most(&from),
-                is_held: most(&from).is_some_and(|by| agent_limits::has_more(&thread, &by)),
-                from,
+            let is_stopped = was_stopped(&thread, turn);
+            // What the person sent on by hand, whoever wrote it, was for this
+            // turn, not for one after a Stop or after the project is back.
+            let is_limited = is_stopped || self.is_put_away(&thread);
+            let queued = |text: String, attachments, from: Option<MessageFrom>, nth: usize| {
+                // What the person put into the turn themselves is theirs.
+                let most = turn.most.clone().filter(|_| from.is_some());
+                let most = match is_limited {
+                    true => most
+                        .filter(|_| nth == 0)
+                        .or_else(|| least(&thread, from.as_ref())),
+                    false => most,
+                };
+                let is_held = (most.as_ref()).is_some_and(|by| agent_limits::has_more(&thread, by));
+                QueuedMessage {
+                    id: self.next_queued_id(),
+                    text,
+                    attachments,
+                    // It waits with what was there when they pressed Stop.
+                    queued_at_ms: (thread.stopped_at_ms.filter(|_| is_stopped))
+                        .unwrap_or_else(now_ms),
+                    most,
+                    is_held,
+                    from,
+                }
             };
-            if was_stopped(&thread, turn) {
-                let messages = self.with_store(|s| s.messages_of_last_turn(id, &turn.id))?;
-                let unread = messages.into_iter().filter_map(|item| match item.body {
-                    ItemBody::UserMessage {
-                        text,
-                        attachments,
-                        from,
-                    } => {
-                        let by = turn.most.clone().or_else(|| least(&thread, from.as_ref()));
-                        Some(QueuedMessage {
-                            // It waits with what was there when they pressed Stop.
-                            queued_at_ms: thread.stopped_at_ms.unwrap_or_default(),
-                            is_held: by
-                                .as_ref()
-                                .is_some_and(|by| agent_limits::has_more(&thread, by)),
-                            most: by,
-                            ..queued(text, attachments, from)
-                        })
-                    }
-                    _ => None,
-                });
+            let messages = self.with_store(|s| s.messages_of_last_turn(id, &turn.id))?;
+            let messages = messages.into_iter().enumerate();
+            let messages = messages.filter_map(|(nth, item)| match item.body {
+                ItemBody::UserMessage {
+                    text,
+                    attachments,
+                    from,
+                } => Some(queued(text, attachments, from, nth)),
+                _ => None,
+            });
+            if is_stopped {
                 let mut line: Vec<_> = match role {
-                    ThreadRole::Coordinator => unread.filter(outlives_stop).collect(),
+                    ThreadRole::Coordinator => messages.filter(outlives_stop).collect(),
                     ThreadRole::Thread { .. } => Vec::new(),
                 };
                 if !line.is_empty() {
@@ -3074,21 +3079,10 @@ impl Core {
                         // It goes on with what it was at, folded or not.
                         let folds_answer = Folding::after(&items);
                         let from = MessageFrom::Updates { folds_answer };
-                        vec![queued(CUT_OFF.to_owned(), Vec::new(), Some(from))]
+                        vec![queued(CUT_OFF.to_owned(), Vec::new(), Some(from), 0)]
                     }
-                    AfterCutOff::Again => items
-                        .into_iter()
-                        .filter(|i| i.turn_id.as_ref() == Some(&turn.id))
-                        .filter_map(|item| match item.body {
-                            ItemBody::UserMessage {
-                                text,
-                                attachments,
-                                from,
-                            } if !(is_untold && from == Some(MessageFrom::Allowed)) => {
-                                Some(queued(text, attachments, from))
-                            }
-                            _ => None,
-                        })
+                    AfterCutOff::Again => messages
+                        .filter(|m| !(is_untold && m.from == Some(MessageFrom::Allowed)))
                         .collect(),
                 };
             if resumed.is_empty() {
@@ -3315,18 +3309,22 @@ impl Core {
     }
 }
 
-/// The writer of a message to a coordinator that the person sent themselves,
-/// whatever `thread` may do, when nobody knows any more who that was: one that
-/// may do nothing. They sent it for the turn that they stopped, not for another.
+/// The writer of a message that the person sent themselves, whatever `thread`
+/// may do, when nobody knows any more who that was: one that may do nothing.
 fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
-    // Only what comes from outside the project ever waits for that. (Another
-    // project's answer doesn't. A thread's may, now: it doesn't say it is one.)
-    let is_limited = matches!(
-        from?,
-        MessageFrom::OtherProject { answers: false, .. }
-            | MessageFrom::OtherThread { .. }
-            | MessageFrom::OtherChat { .. }
-    );
+    let is_limited = match from? {
+        // (An answer isn't. A thread's may be, now: it doesn't say it is one.)
+        MessageFrom::OtherProject { answers, .. } => !answers,
+        MessageFrom::OtherThread { .. } | MessageFrom::OtherChat { .. } => true,
+        // Its own threads write to a coordinator whatever it may do.
+        MessageFrom::Coordinator | MessageFrom::Thread { .. } | MessageFrom::Forwarded { .. } => {
+            !thread.is_coordinator()
+        }
+        MessageFrom::Updates { .. }
+        | MessageFrom::Answer
+        | MessageFrom::Allowed
+        | MessageFrom::Automation => false,
+    };
     is_limited.then(|| Writer {
         agent: thread.harness.clone(),
         mode: Some(loft_protocol::PermissionMode::ReadOnly),
