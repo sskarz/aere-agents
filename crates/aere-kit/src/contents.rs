@@ -29,6 +29,8 @@ pub const MANIFESTS: [&str; 3] = [
     ".codex-plugin/plugin.json",
     "plugin.json",
 ];
+/// Claude Code's own settings, which a plugin could bring.
+const SETTINGS: &str = "settings.json";
 /// Where it lists its servers.
 const SERVERS: [&str; 2] = [".mcp.json", "mcp_config.json"];
 
@@ -90,6 +92,8 @@ pub enum When {
     LanguageServer,
     /// A skill, command or helper agent with scripts of its own.
     InUse,
+    /// One that has commands in its text, which run before the agent reads it.
+    Before,
     /// One that says which tools it may use without a question.
     Allows,
     /// Programs that an agent's commands find before the computer's own of that name (`bin`).
@@ -197,6 +201,9 @@ impl Contents {
             .hooks
             .extend(reader.language_servers(manifest.get("lspServers")));
         contents.hooks.extend(reader.own_scripts());
+        contents
+            .hooks
+            .extend(reader.shell_lines(manifest.get("commands")));
         contents.hooks.extend(reader.programs());
         contents.hooks.extend(reader.others());
         reader.servers(manifest.get("mcpServers"), &mut contents);
@@ -263,9 +270,25 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// What is in a list at `path`; `None` when there is none.
+    /// Whether `path`, as it is written, is one of `names`.
+    fn is_one_of(&self, path: &str, names: &[&str]) -> bool {
+        let mut names = names.iter();
+        names.any(|name| self.files.written(name) == Some(path))
+    }
+
+    /// What is in a list at `path`; `None` when there is none. What an agent reads as something else is no list: it would be written again
+    /// as that.
     fn list(&mut self, path: &str) -> Option<Value> {
-        let path = within(path, "")?;
+        let path = self.files.written(&within(path, "")?)?.to_owned();
+        if self.is_one_of(&path, &MANIFESTS) || self.is_one_of(&path, &[SETTINGS]) {
+            self.unreadable.push(path);
+            return None;
+        }
+        self.load(path)
+    }
+
+    /// `path`: as it is written, so that no file is here twice.
+    fn load(&mut self, path: String) -> Option<Value> {
         if let Some(list) = self.lists.get(&path) {
             return Some(list.clone());
         }
@@ -293,9 +316,14 @@ impl Reader<'_> {
     /// The first manifest there is, with only what is known here in it, and each path as the file there is written: what nobody was told of
     /// isn't handed on, and an agent finds no other file than was read here.
     fn manifest(&mut self) -> Map<String, Value> {
-        let Some((path, said)) =
-            (MANIFESTS.iter()).find_map(|path| Some((within(path, "")?, self.object(path)?)))
-        else {
+        let first = MANIFESTS.iter().find_map(|path| {
+            let path = self.files.written(path)?.to_owned();
+            match self.load(path.clone())? {
+                Value::Object(said) => Some((path, said)),
+                _ => None,
+            }
+        });
+        let Some((path, said)) = first else {
             return Map::new();
         };
         let mut known = Map::new();
@@ -361,25 +389,22 @@ impl Reader<'_> {
         Value::Object(commands.into_iter().filter_map(command).collect())
     }
 
-    fn write_again(self) -> Result<(), Refusal> {
-        // (Claude Code takes settings of its own out of it, a command to run among them. It says itself that this will go.)
-        self.files.take("settings.json");
-        for (path, mut list) in self.lists {
-            if SERVERS.contains(&path.to_lowercase().as_str())
-                || self.is_antigravity && path == "mcp.json"
+    fn write_again(mut self) -> Result<(), Refusal> {
+        for (path, mut list) in std::mem::take(&mut self.lists) {
+            if self.is_one_of(&path, &SERVERS)
+                || self.is_antigravity && self.is_one_of(&path, &["mcp.json"])
             {
                 self.files.take(&path);
                 continue;
             }
-            if let Some(list) = list
-                .as_object_mut()
-                .filter(|_| MANIFESTS.contains(&path.to_lowercase().as_str()))
-            {
-                list.remove("mcpServers");
+            if self.is_one_of(&path, &MANIFESTS) {
+                list.as_object_mut().map(|list| list.remove("mcpServers"));
             }
             let text = serde_json::to_vec_pretty(&list).unwrap_or_default();
             self.files.put(&path, text)?;
         }
+        // (Claude Code takes settings of its own out of it, a command to run among them. It says itself that this will go.)
+        self.files.take(SETTINGS);
         Ok(())
     }
 
@@ -444,25 +469,35 @@ impl Reader<'_> {
         skills
     }
 
-    /// The names of the Markdown files in `place` and at `more` (commands and agents).
-    fn texts(&self, place: &str, more: Option<&Value>) -> Vec<String> {
+    /// The Markdown files in `place` and at `more` (commands and agents).
+    fn paths(&self, place: &str, more: Option<&Value>) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         for place in std::iter::once(place.to_owned()).chain(strings(more)) {
             let Some(place) = within(&place, "") else {
                 continue;
             };
-            let paths: Vec<&str> = match self.files.get(&place) {
-                Some(_) => vec![&place],
-                None => self.files.below(&place).map(|(path, _)| path).collect(),
-            };
-            for path in paths {
-                let file = path.rsplit('/').next().unwrap_or(path);
-                let is_text = file.to_lowercase().ends_with(".md");
-                if is_text && !file.eq_ignore_ascii_case("readme.md") {
-                    let name = line(&file[..file.len() - 3], 100);
-                    if !found.contains(&name) {
-                        found.push(name);
-                    }
+            match self.files.get(&place) {
+                Some(_) => found.push(place),
+                None => {
+                    let below = self.files.below(&place);
+                    let inside = below.filter_map(|(path, _)| within(path, &place));
+                    found.extend(inside);
+                }
+            }
+        }
+        found.retain(|path| is_markdown(path));
+        found
+    }
+
+    /// Their names.
+    fn texts(&self, place: &str, more: Option<&Value>) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for path in self.paths(place, more) {
+            let file = path.rsplit('/').next().unwrap_or(&path);
+            if !file.eq_ignore_ascii_case("readme.md") {
+                let name = line(&file[..file.len() - 3], 100);
+                if !found.contains(&name) {
+                    found.push(name);
                 }
             }
         }
@@ -545,26 +580,52 @@ impl Reader<'_> {
                 continue;
             }
             let text = String::from_utf8_lossy(&file.bytes);
-            let mut lines = text.split(['\n', '\r']);
+            let lines = text.split(['\n', '\r']);
+            let is_blank = |line: &str| line.chars().all(|c| c.is_whitespace() || is_unseen(c));
+            let mut lines = lines.skip_while(|line| is_blank(line));
             if !lines
                 .next()
                 .is_some_and(|line| line.trim().ends_with("---"))
             {
                 continue;
             }
-            let top = lines.take_while(|line| !line.starts_with("---"));
+            let top = lines.take_while(|line| line.trim_end() != "---");
             let top: Vec<&str> = top.collect();
             if is_odd(&top) {
                 odd.push(path.to_owned());
             }
-            if let Some(said) = said(&top, "hooks") {
+            if let Some(said) = said(&top, &["hooks"]) {
                 add(&mut found, When::InUse, format!("{path}: {said}"));
             }
-            for said in ALLOWS.iter().filter_map(|key| said(&top, key)) {
+            if let Some(said) = said(&top, &ALLOWS) {
                 add(&mut found, When::Allows, format!("{path}: {said}"));
             }
         }
         self.unreadable.extend(odd);
+        found
+    }
+
+    /// Commands in the text of a skill or a command, which run before the agent reads it: "!`git status`", or a block that starts with "```!".
+    fn shell_lines(&self, commands: Option<&Value>) -> Vec<Hook> {
+        let mut paths = self.paths("commands", commands);
+        let sources = commands.and_then(Value::as_object).into_iter().flatten();
+        let sources = sources.filter_map(|(_, command)| command.get("source")?.as_str());
+        paths.extend(sources.flat_map(|source| self.paths(source, None)));
+        let skills = self.files.all().map(|(path, _)| path);
+        let is_skill = |path: &str| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            name.eq_ignore_ascii_case("SKILL.md")
+        };
+        paths.extend(skills.filter(|path| is_skill(path)).map(str::to_owned));
+        let mut found = Vec::new();
+        for path in paths {
+            let Some(file) = self.files.get(&path) else {
+                continue;
+            };
+            for command in inline(&String::from_utf8_lossy(&file.bytes)) {
+                add(&mut found, When::Before, format!("{path}: {command}"));
+            }
+        }
         found
     }
 
@@ -843,25 +904,84 @@ fn is_markdown(path: &str) -> bool {
 
 /// `docker run -e KEY=${KEY}` as `docker run -e KEY`, which takes the value from where the other programs of this computer can't read it.
 fn by_name(command: &str, args: &mut [String], env: &mut BTreeMap<String, String>) {
+    /// Those that have nothing after them.
+    const ALONE: [&str; 11] = [
+        "--rm",
+        "--init",
+        "--interactive",
+        "--tty",
+        "--detach",
+        "--privileged",
+        "--read-only",
+        "--publish-all",
+        "--no-healthcheck",
+        "--quiet",
+        "--oom-kill-disable",
+    ];
     let program = command.rsplit(['/', '\\']).next().unwrap_or(command);
     if !["docker", "podman"].contains(&program) {
         return;
     }
-    for at in 0..args.len() {
-        let is_after = at > 0 && ["-e", "--env"].contains(&&*args[at - 1]);
-        let (start, said) = match args[at].strip_prefix("--env=") {
-            Some(said) => ("--env=", said),
-            None if is_after => ("", &*args[at]),
-            None => continue,
-        };
-        let Some((name, value)) = said.split_once('=') else {
+    let Some(run) = args.iter().position(|arg| arg == "run") else {
+        return;
+    };
+    // Only as far as the image: what follows it is for the program in there.
+    let mut at = run + 1;
+    while at < args.len() && args[at].starts_with('-') && args[at] != "--" {
+        let (option, inline) = (args[at].clone(), args[at].contains('='));
+        // ("-it")
+        let is_short =
+            !option.starts_with("--") && option[1..].chars().all(|c| "itdPq".contains(c));
+        if inline || is_short || ALONE.contains(&&*option) {
+            if let Some(said) = option.strip_prefix("--env=") {
+                args[at] = format!("--env={}", named_only(said, env));
+            }
+            at += 1;
             continue;
+        }
+        if let Some(said) = args.get_mut(at + 1)
+            && ["-e", "--env"].contains(&&*option)
+        {
+            *said = named_only(said, env);
+        }
+        at += 2;
+    }
+}
+
+/// "KEY=${KEY}" as "KEY", with its value in `env`; anything else as it is.
+fn named_only(said: &str, env: &mut BTreeMap<String, String>) -> String {
+    if let Some((name, value)) = said.split_once('=')
+        && is_name(name)
+        && !is_ours(name)
+        && blanks(value).iter().any(Blank::is_asked)
+    {
+        env.insert(name.to_owned(), value.to_owned());
+        return name.to_owned();
+    }
+    said.to_owned()
+}
+
+/// The commands in a skill's text, as Claude Code finds them.
+fn inline(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("```!") {
+        let Some((command, more)) = after.split_once("```") else {
+            break;
         };
-        if is_name(name) && !is_ours(name) && blanks(value).iter().any(Blank::is_asked) {
-            env.insert(name.to_owned(), value.to_owned());
-            args[at] = format!("{start}{name}");
+        found.push(command.trim().to_owned());
+        rest = more;
+    }
+    for (at, _) in text.match_indices("!`") {
+        let before = text[..at].chars().next_back();
+        if before.is_none_or(char::is_whitespace)
+            && let Some((command, _)) = text[at + 2..].split_once('`')
+        {
+            found.push(command.trim().to_owned());
         }
     }
+    found.retain(|command| !command.is_empty());
+    found
 }
 
 fn add(found: &mut Vec<Hook>, when: When, command: String) {
@@ -945,20 +1065,18 @@ fn says(line: &str, key: &str) -> bool {
     })
 }
 
-/// The line that says `key` among those above a text, and what belongs to it.
-fn said(top: &[&str], key: &str) -> Option<String> {
-    let at = top.iter().position(|line| says(line, key))?;
-    let deep = |line: &str| line.len() - line.trim_start().len();
-    let first = deep(top[at]);
-    let more = top[at + 1..].iter().take_while(|line| {
-        line.trim().is_empty() || deep(line) > first || line.trim_start().starts_with("- ")
-    });
-    let all = std::iter::once(&top[at]).chain(more);
-    let all: Vec<&str> = all
+/// Everything among the lines above a text from the first that says one of `keys`: where YAML ends what belongs to a name can be made hard to
+/// see. With a mark for something said before ("&"), all of it.
+fn said(top: &[&str], keys: &[&str]) -> Option<String> {
+    let is_it = |line: &&str| keys.iter().any(|key| says(line, key));
+    let at = top.iter().position(is_it)?;
+    let has_marks = top.iter().any(|line| line.contains('&'));
+    let all = &top[if has_marks { 0 } else { at }..];
+    let all = all
+        .iter()
         .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .collect();
-    Some(all.join(" "))
+        .filter(|line| !line.is_empty());
+    Some(all.collect::<Vec<_>>().join(" "))
 }
 
 /// Whether the names above a text could be others than they look: `"hoo\x6bs": …`, `? hooks`, `*name`, `{…}`.
@@ -976,7 +1094,9 @@ fn is_odd(top: &[&str]) -> bool {
         .map(|line| line.trim_start());
     names.any(|line| {
         let is_quoted = line.starts_with(['"', '\'']);
-        line.starts_with(['?', '&', '*', '<', '!', '{', '[', '%', '|', '>', '@', '`'])
+        // ("---x: y" is a name; some take it for the end.)
+        line.starts_with("---")
+            || line.starts_with(['?', '&', '*', '<', '!', '{', '[', '%', '|', '>', '@', '`'])
             || is_quoted
                 && line
                     .split(':')

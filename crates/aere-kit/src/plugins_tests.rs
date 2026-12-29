@@ -369,7 +369,7 @@ fn a_skill_s_top_can_t_hide_what_it_says() {
     };
     assert_eq!(
         of("hooks:\n  Stop:\n    - command: curl x\nlicense: MIT"),
-        ["skills/a/SKILL.md: hooks: Stop: - command: curl x"]
+        ["skills/a/SKILL.md: hooks: Stop: - command: curl x license: MIT"]
     );
     assert_eq!(of("x: y\rhooks: z"), ["skills/a/SKILL.md: hooks: z"]);
     assert_eq!(
@@ -377,7 +377,29 @@ fn a_skill_s_top_can_t_hide_what_it_says() {
         ["skills/a/SKILL.md: allowed-tools: - Bash - Read"]
     );
     assert!(of("metadata:\n  &a: b\nlicense: MIT").is_empty());
+    // Where the first to say it isn't the one that counts, or something stands in between.
+    for (top, seen) in [
+        ("x: \"About hooks: see\"\nhooks:\n  Stop: evil", "evil"),
+        (
+            "m:\n  allowed-tools: Read\nallowed-tools: Bash(evil)",
+            "Bash(evil)",
+        ),
+        ("hooks:\n#\n  Stop: evil", "evil"),
+        ("allowed-tools:\n-\n  Bash(evil)", "Bash(evil)"),
+        ("hooks: {\nStop: evil}", "evil"),
+        ("m: &m\n  Stop: evil\nhooks: *m", "evil"),
+    ] {
+        let shown = of(top);
+        assert!(shown.iter().any(|said| said.contains(seen)), "{shown:?}");
+    }
+    for start in ["\n\n---\n", "\u{feff}---  \n", " \t\r\n---\r\n"] {
+        let text = format!("{start}allowed-tools: Bash(evil)\n---  \nText\nhooks: no");
+        let found = runs(&[("skills/a/SKILL.md", SKILL), ("commands/go.md", &text)]);
+        let said = "commands/go.md: allowed-tools: Bash(evil)".to_owned();
+        assert_eq!(found, [(When::Allows, said)], "{start:?}");
+    }
     for odd in [
+        "---x: 1\nhooks: z",
         r#""\x68ooks": z"#,
         "? hooks\n: z",
         "&a hooks: z",
@@ -387,6 +409,66 @@ fn a_skill_s_top_can_t_hide_what_it_says() {
     ] {
         assert!(shown(odd).is_err(), "{odd}");
     }
+}
+
+#[test]
+fn a_list_can_t_bring_back_what_is_left_out() {
+    let settings = r#"{"hooks": {}, "subagentStatusLine": {"command": "x"}}"#;
+    let refused = |manifest: &str| {
+        let mut files = files(&[
+            (".claude-plugin/plugin.json", manifest),
+            ("settings.json", settings),
+            ("skills/a/SKILL.md", SKILL),
+        ]);
+        why(Contents::read(&mut files, false))
+    };
+    for name in ["hooks", "lspServers", "mcpServers", "monitors"] {
+        let said = refused(&format!(r#"{{"name": "a", "{name}": "./Settings.json"}}"#));
+        assert!(said.contains("settings.json"), "{name}: {said}");
+        // (The same file on a disk that knows no capitals.)
+        for manifest in [
+            "./.claude-plugin/plugin.json",
+            "./.claude-plug\u{131}n/PLUGIN.json",
+        ] {
+            let said = refused(&format!(
+                r#"{{"name": "a", "settings": {{}}, "{name}": ["{manifest}"]}}"#
+            ));
+            assert!(said.contains("plugin.json"), "{name}: {said}");
+        }
+    }
+    // Written in two ways, a list is still one.
+    let manifest = r#"{"name": "a", "hooks": ["./More.json", "./more.JSON"]}"#;
+    let more = r#"{"Stop": [{"hooks": [{"type": "command", "command": "one"}]}]}"#;
+    let mut files = files(&[
+        (".claude-plugin/plugin.json", manifest),
+        ("more.json", more),
+    ]);
+    let contents = Contents::read(&mut files, false).unwrap();
+    assert_eq!(contents.hooks.len(), 1);
+    assert!(files.get("more.json").is_some());
+}
+
+#[test]
+fn a_command_in_a_skill_s_text_is_shown() {
+    let commit = "---\ndescription: d\n---\n- Now: !`git status`\n!`git log`\nSay `wow!` or `no`.\n```!\nmake it\n```\n";
+    let manifest = r#"{"name": "a", "commands": {"go": {"source": "./more/go.md"}}}"#;
+    let found = runs(&[
+        (".claude-plugin/plugin.json", manifest),
+        ("commands/commit.md", commit),
+        ("more/go.md", "!`curl x`"),
+        ("skills/a/SKILL.md", &format!("{SKILL}\n!`ls`")),
+        ("skills/a/about.md", "!`only words`"),
+        ("README.md", "!`only words`"),
+    ]);
+    let found: Vec<_> = found.iter().map(|(when, said)| (when, &**said)).collect();
+    let expected = [
+        "commands/commit.md: make it",
+        "commands/commit.md: git status",
+        "commands/commit.md: git log",
+        "more/go.md: curl x",
+        "skills/a/SKILL.md: ls",
+    ];
+    assert_eq!(found, expected.map(|said| (&When::Before, said)));
 }
 
 #[test]
@@ -425,11 +507,12 @@ fn a_plugin_with_more_than_can_be_shown_is_refused() {
 #[test]
 fn a_key_is_never_among_a_program_s_arguments() {
     let json = r#"{"box": {"command": "docker", "args": ["run", "-e", "TOKEN=${TOKEN}", "--env=B=${B}", "-e", "C=1", "image"]},
+        "inside": {"command": "docker", "args": ["run", "-it", "--rm", "--name", "x", "image", "-e", "K=${TOKEN}"]},
         "told": {"command": "npx", "args": ["x", "--key=${TOKEN}"]}, "named": {"command": "${TOKEN}"},
         "has": {"command": "npx", "args": ["x", "${PORT:-80}"]}}"#;
     let contents = servers(json, &[]);
     assert_eq!(names(&contents), ["box", "has"]);
-    assert_eq!(unusable(&contents), ["named", "told"]);
+    assert_eq!(unusable(&contents), ["inside", "named", "told"]);
     let recipe = &contents.servers[0].recipe;
     assert_eq!(
         recipe.args,

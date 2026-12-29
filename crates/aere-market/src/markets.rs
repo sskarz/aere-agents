@@ -105,7 +105,7 @@ struct Taken {
 
 /// One list to ask for.
 #[derive(Clone)]
-struct Ask {
+pub(crate) struct Ask {
     key: String,
     market: Market,
     from: From,
@@ -199,7 +199,7 @@ impl Markets {
 
     // -- asking ------------------------------------------------------------------
 
-    fn asks(&self) -> Vec<Ask> {
+    pub(crate) fn asks(&self) -> Vec<Ask> {
         let ask = |key: &str, market: &str, from| Ask {
             key: key.to_owned(),
             market: Market(market.to_owned()),
@@ -266,9 +266,21 @@ impl Markets {
             }
         }
         if started == 0 {
-            // (Nobody takes them: they are asked for at the next look.)
-            self.state().going = 0;
+            let asks = std::mem::take(&mut *asks.lock().unwrap_or_else(PoisonError::into_inner));
+            self.give_up(asks);
         }
+    }
+
+    /// Nobody takes `asks`: like lists that couldn't be read, they aren't asked for again at once.
+    pub(crate) fn give_up(&self, asks: impl IntoIterator<Item = Ask>) {
+        {
+            let (mut state, now) = (self.state(), Instant::now());
+            for ask in asks {
+                state.failures.insert(ask.key, (ask.market, now));
+            }
+            state.going = 0;
+        }
+        (self.hears)();
     }
 
     fn read(&self, ask: &Ask) {

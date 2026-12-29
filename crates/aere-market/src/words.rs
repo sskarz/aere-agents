@@ -99,19 +99,22 @@ pub fn agents(contents: &Contents) -> [(&'static str, String); 4] {
 
 const GIVEN: &str = "the address you give it";
 
+/// What is started: one with a way to it can be anything, whatever its last name says.
+fn program(recipe: &Recipe) -> String {
+    let program = recipe.command.as_deref().unwrap_or_default();
+    match program.is_empty() || program.contains(['/', '\\', '$']) {
+        true => "a program of its own".into(),
+        false => program.to_owned(),
+    }
+}
+
 /// Where its tools are: "Connects to mcp.notion.com, runs npx on this computer".
 pub fn places(contents: &Contents) -> String {
     let recipes = || contents.servers.iter().map(|server| &server.recipe);
     let hosts = recipes().filter(|recipe| recipe.is_web());
     let hosts = once(hosts.map(|recipe| recipe.host().unwrap_or_else(|| GIVEN.into())));
     let programs = recipes().filter(|recipe| !recipe.is_web());
-    let programs = once(programs.map(|recipe| {
-        let program = recipe.command.as_deref().unwrap_or_default();
-        match program.contains(['/', '\\', '$']) {
-            true => "a program of its own".into(),
-            false => program.to_owned(),
-        }
-    }));
+    let programs = once(programs.map(program));
     let mut parts = Vec::new();
     if !hosts.is_empty() {
         parts.push(format!("connects to {}", list(&hosts)));
@@ -131,6 +134,7 @@ pub fn scripts(contents: &Contents) -> Option<String> {
         When::Along | When::Module | When::Style => "all the time a chat is open",
         When::LanguageServer => "when the agent works on code",
         When::InUse => "while one of its skills or helper agents is used",
+        When::Before => "when one of its skills or commands is used",
         When::Allows => "without asking you while one of its skills or helper agents is used",
         When::Programs => "when the agent runs a command by one of its names",
         When::Workflow => "when the agent starts one of its workflows",
@@ -178,6 +182,7 @@ pub fn runs(contents: &Contents) -> Vec<String> {
             When::Module => "Inside Claude Code",
             When::LanguageServer => "Code checking",
             When::InUse => "Scripts of its own, in",
+            When::Before => "A command that runs first, in",
             When::Allows => "What it may do without asking, in",
             When::Programs => "A command called",
             When::Workflow => "A workflow, in",
@@ -247,11 +252,7 @@ fn used(contents: &Contents, name: &str) -> String {
     let users: BTreeSet<String> = users
         .map(|recipe| match recipe.is_web() {
             true => recipe.host().unwrap_or_else(|| GIVEN.into()),
-            false => {
-                let program = recipe.command.as_deref().unwrap_or("its program");
-                let end = program.rsplit(['/', '\\']).next();
-                end.unwrap_or(program).to_owned()
-            }
+            false => program(recipe),
         })
         .collect();
     match users.is_empty() {

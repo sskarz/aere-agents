@@ -989,6 +989,11 @@ fn each_list_is_kept_by_itself() {
     assert_eq!(it.markets.failed(), [market("codex"), own.clone()]);
     assert_eq!(it.card("claudes").id, "claudes");
     assert!(it.open().is_empty(), "back from a card, nobody is asked");
+    // This computer has no thread left for them: they wait like the others.
+    let other = setup(QUICK);
+    other.markets.give_up(other.markets.asks());
+    assert!(!other.markets.is_loading());
+    assert!(other.open().is_empty(), "not over and over");
 
     // Two minutes later: only those that failed. Some of it comes: shown, and asked for again soon.
     let set = |it: &mut Setup, kept_for, asked_again_after| {
@@ -1226,7 +1231,7 @@ fn what_a_plugin_brings_is_said_in_words() {
                 "Acme key",
                 "Only mcp.acme.com gets it. Its maker says: “Create one in Settings.”"
             ),
-            ("OTHER", "Only run gets it. You can leave it empty."),
+            ("OTHER", "Only a program of its own gets it. You can leave it empty."),
             ("MY_HOST", "Its tools are there."),
         ]
     );
