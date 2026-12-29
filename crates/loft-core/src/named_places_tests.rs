@@ -358,6 +358,10 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
             thread_id: thread_id.clone(),
             id: one,
         },
+        Request::SendQueueNow {
+            thread_id: thread_id.clone(),
+            first: None,
+        },
         Request::RetryTurn {
             thread_id: thread_id.clone(),
             turn_id,

@@ -198,7 +198,8 @@ impl Core {
 
     /// How the shell of `thread`'s agent reads, and where it stood at first.
     fn shell_of(&self, thread: &Thread) -> Shell {
-        Shell::new(&thread.cwd, &self.env())
+        let agents = crate::harness_config(&self.config(), &thread.harness);
+        Shell::new(&thread.cwd, &crate::agent_env(&self.env(), &agents))
     }
 
     /// Whether the agent's shell may be somewhere else than in the thread's
