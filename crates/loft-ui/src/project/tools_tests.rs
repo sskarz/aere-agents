@@ -19,6 +19,7 @@ pub(super) fn tool(name: &str) -> ProjectTool {
         tool_count: Some(2),
         problem: None,
         sign_in: ToolSignIn::default(),
+        moved_from: Vec::new(),
     }
 }
 
@@ -80,7 +81,9 @@ impl Shown<'_> {
     fn adds_a_tool(&mut self) {
         self.clicks("add context");
         self.cx.simulate_keystrokes("down down down down enter");
-        self.draws();
+        self.settles();
+        self.clicks("set up a tool");
+        self.settles();
         assert!(self.sees("save tool"));
     }
 
@@ -157,6 +160,7 @@ fn a_tool_is_tried_and_added_with_one_press(cx: &mut TestAppContext) {
     assert_eq!(draft.keys[0].name, "TOKEN");
     assert_eq!(draft.keys[0].value, Some(SecretString::new("abc")));
     app.is_given();
+    app.settles();
     assert!(app.sees("tool Discord") && !app.sees("save tool"));
 }
 
@@ -181,7 +185,7 @@ fn one_that_doesnt_work_needs_a_second_press(cx: &mut TestAppContext) {
     let (tried, saved) = drafts(&engine);
     assert_eq!((tried.len(), saved.len()), (1, 0));
     app.clicks("save tool");
-    app.draws();
+    app.settles();
     let (tried, saved) = drafts(&engine);
     assert_eq!((tried.len(), saved.len()), (0, 1));
     assert!(!app.sees("save tool"));
@@ -200,7 +204,7 @@ fn what_is_missing_is_said_and_nothing_is_added(cx: &mut TestAppContext) {
     }
     assert!(drafts(&engine).1.is_empty());
     app.clicks("cancel tool");
-    app.draws();
+    app.settles();
     assert!(!app.sees("save tool"));
 }
 
@@ -237,10 +241,35 @@ fn a_card_that_goes_stops_what_it_tries(cx: &mut TestAppContext) {
     built::is_on_its_way();
     app.clicks("check tool");
     app.clicks("cancel tool");
-    app.draws();
+    app.settles();
     let asked = asked(&engine);
     let is_stopped = |request: &Request| matches!(request, Request::StopToolCheck { .. });
     assert!(asked.iter().any(is_stopped), "{asked:?}");
+}
+
+/// It is saved while the card goes: what is behind it stays.
+#[gpui::test]
+fn an_edited_tool_s_card_closes_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let tool = wants_sign_in();
+    app.has_made(with_tools(vec![tool.clone()]));
+    app.cx.update(|_, cx| cx.set_reduce_motion(false));
+    app.sets_up(Page::Tools);
+    let store = app.store.clone();
+    app.cx.update(|window, cx| {
+        crate::project::tools::open_card(&store, &ProjectId("p".into()), Some(&tool), window, cx);
+    });
+    app.settles();
+    app.clicks("check tool");
+    app.settles();
+    built::is_on_its_way();
+    app.clicks("save tool");
+    app.clicks("cancel tool");
+    app.draws();
+    built::arrives();
+    app.draws();
+    app.settles();
+    assert!(!app.sees("save tool") && app.sees("sign in Discord"));
 }
 
 #[gpui::test]

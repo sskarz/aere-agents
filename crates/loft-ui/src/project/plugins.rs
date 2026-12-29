@@ -389,6 +389,7 @@ mod tests {
             tool_count: count,
             problem: None,
             sign_in: ToolSignIn::default(),
+            moved_from: Vec::new(),
         }
     }
 

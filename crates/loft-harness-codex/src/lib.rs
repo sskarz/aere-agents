@@ -5,6 +5,7 @@
 
 mod earlier;
 mod held;
+mod own;
 mod pay;
 mod project_files;
 pub mod translate;
@@ -54,6 +55,7 @@ impl Harness for CodexHarness {
             skills: Some(SkillsIn::Agents),
             plugins: false,
             folders: true,
+            without: true,
         }
     }
 
@@ -116,6 +118,35 @@ impl Harness for CodexHarness {
         )];
         let mut answers = app_server_calls_within(&binary, env, &calls, MARKETS_WAIT)?.into_iter();
         answers.next().context("no answer")?.map(Some)
+    }
+
+    fn own_servers(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
+        let binary = binary.or_else(|| in_path(env));
+        binary.map(|it| own::servers(&it, env)).transpose()
+    }
+
+    fn add_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::change(&binary.context(NOT_HERE)?, env, server, true)
+    }
+
+    fn remove_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::change(&binary.context(NOT_HERE)?, env, server, false)
     }
 
     fn keeps_chats(&self) -> bool {
@@ -827,13 +858,19 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     args
 }
 
+const NOT_HERE: &str = "`codex` not found on PATH";
+
+fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
+    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
+    loft_config::which("codex", path)
+}
+
 fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
     if let Some(bin) = &cfg.binary {
         return Ok(bin.clone());
     }
-    let path = cfg.env.get("PATH").map(String::as_str).unwrap_or_default();
-    loft_config::which("codex", path)
-        .context("`codex` not found on PATH — install the Codex CLI or set harness.codex.path")
+    in_path(&cfg.env)
+        .with_context(|| format!("{NOT_HERE} — install the Codex CLI or set harness.codex.path"))
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 use crate::info_cards::Limit;
 use crate::ink;
-use crate::plan_limits::{LIMIT_AGENTS, limit_agent_available};
+use crate::plan_limits::{LIMIT_AGENTS, SIGN_IN_TO_OPENCODE, limit_agent_available};
 use crate::press::ClaimsPress as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
@@ -380,6 +380,8 @@ pub(crate) struct UsageCard {
     limits: Vec<Limit>,
     /// It answered, be it that there are none.
     has_answered: bool,
+    /// It would say them of an account that nobody is signed in to.
+    needs_account: bool,
 }
 
 impl UsageCard {
@@ -398,6 +400,7 @@ impl UsageCard {
             pointed: None,
             limits: Vec::new(),
             has_answered: false,
+            needs_account: false,
         }
     }
 
@@ -415,10 +418,11 @@ impl UsageCard {
             self.days.clear();
             self.limits.clear();
             self.has_answered = false;
+            self.needs_account = false;
             self.days_of = Some(agent.clone());
         }
         // Its report about the plan: how much is used, and from one agent what its account used day by day.
-        let has_plan = has_plan(agent);
+        let has_plan = has_plan(agent) && self.is_on_plan(agent, cx);
         if has_plan && limit_agent_available(self.store.read(cx), agent.as_str()) {
             let (card, agent) = (cx.weak_entity(), agent.clone());
             let ask = Request::PlanLimits {
@@ -426,15 +430,21 @@ impl UsageCard {
                 refresh: false,
             };
             self.store.update(cx, |store, cx| {
-                store.request(ask, cx, move |_, answer, cx| {
-                    let Response::AgentInfo { info } = answer else {
-                        return;
+                store.request_result(ask, cx, move |store, answer, cx| {
+                    let info = match answer {
+                        Ok(Response::AgentInfo { info }) => info,
+                        // Out of reach, or too old to say it: the card goes without.
+                        Err(_) if agent.as_str() == HarnessId::OPENCODE => serde_json::Value::Null,
+                        Err(err) => return store.fail(err.message, cx),
+                        Ok(_) => return,
                     };
                     let _ = card.update(cx, |card, cx| {
                         if card.days_of == Some(agent) {
                             card.days = DayTokens::in_report(&info);
                             card.limits = crate::info_cards::limits(&info);
                             card.has_answered = true;
+                            card.needs_account = aere_limits::opencode::go_plan(&info)
+                                .is_some_and(|plan| !plan.has_account);
                             cx.notify();
                         }
                     });
@@ -488,22 +498,45 @@ impl UsageCard {
         )
     }
 
+    /// Whether the chat's model is one that the agent's plan pays for:
+    /// OpenCode has others beside those of its Go plan.
+    fn is_on_plan(&self, agent: &HarnessId, cx: &App) -> bool {
+        if agent.as_str() != HarnessId::OPENCODE {
+            return true;
+        }
+        let thread = self.thread.as_ref();
+        let state = thread.and_then(|id| self.store.read(cx).threads.get(id));
+        let model = state.and_then(|state| state.read(cx).model.as_ref()?.thread.model.as_deref());
+        model.is_some_and(aere_limits::opencode::is_on_go)
+    }
+
     /// What is used of the agent's plan.
-    fn plan(&self, p: &Palette) -> Option<AnyElement> {
+    fn plan(&self, p: &Palette, cx: &App) -> Option<AnyElement> {
         let agent = self.days_of.as_ref()?;
+        let is_opencode = agent.as_str() == HarnessId::OPENCODE;
+        if !self.is_on_plan(agent, cx) {
+            return None;
+        }
         let lines = v_flex().gap_1().px(px(MARGIN)).pt_2().pb_2p5();
+        let heading = heading(if is_opencode { "Go plan" } else { "Limits" }, p);
+        let note = |note: &str| {
+            let line = line(div(), note, "").child(note.to_owned());
+            line.text_size(px(10.5)).text_color(p.muted_foreground)
+        };
+        if is_opencode && self.needs_account {
+            let lines = lines.child(heading).child(note(SIGN_IN_TO_OPENCODE));
+            return Some(lines.into_any_element());
+        }
         let has_none = self.has_answered && self.limits.is_empty();
-        if !has_plan(agent) || has_none {
+        if !has_plan(agent) || has_none && !is_opencode {
             let agent = crate::workspace::harness_name(agent);
-            let note = format!("{agent} doesn't report plan limits.");
-            let note = line(div(), &note, "").child(note.clone());
-            let note = note.text_size(px(10.5)).text_color(p.muted_foreground);
+            let note = note(&format!("{agent} doesn't report plan limits."));
             return Some(lines.child(note).into_any_element());
         }
         if self.limits.is_empty() {
             return None;
         }
-        let lines = lines.child(heading("Limits", p));
+        let lines = lines.child(heading);
         let limits = self.limits.iter().map(|limit| {
             let used = format!("{} used", percent(limit.used));
             let said = match &limit.resets {
@@ -880,7 +913,7 @@ fn row(name: impl Into<SharedString>, value: String, p: &Palette) -> gpui_kit::D
 
 /// Small capitals over a part of the card.
 fn heading(words: &str, p: &Palette) -> gpui_kit::Div {
-    div()
+    line(div(), words, "")
         .text_size(px(10.))
         .font_weight(FontWeight::BOLD)
         .text_color(p.muted_foreground)
@@ -1008,7 +1041,7 @@ impl Render for UsageCard {
         let compacts = agent.is_some_and(crate::model_picker::can_compact);
         let fills = said.context.is_some().then(|| self.fills(&p, cx));
         let context = self.context(&said, compact, &p);
-        let plan = self.plan(&p);
+        let plan = self.plan(&p, cx);
         let tokens = self.tokens(&said, width, &p, window, cx);
         // Nothing to unfold them from.
         let price = said.price_at_rates().filter(|_| tokens.is_none());

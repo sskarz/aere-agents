@@ -369,6 +369,8 @@ async fn an_answer_goes_to_one_that_may_do_more() {
     let lead = Lead::new(rest).await;
     lead.person_writes("Begin.").await;
     let thread = lead.thread("Look.").await.id;
+    // Once it may do more, a first message still on its way waits for the person.
+    lead.rests(&thread).await;
     let (_, theirs) = lead.begun("Site").await;
     for chat in [&lead.chat, &thread] {
         lead.mode(chat, PermissionMode::FullAccess).await;

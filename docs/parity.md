@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 98 | 0 |
+| Has it | 104 | 0 |
 | Differs | 14 | 1 |
 | Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **121** | **4** |
+| **All** | **127** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -137,6 +137,12 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Has it** (`ui/project/market.rs`, `plugin_card.rs`, `plugins.rs`): in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
 | Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`, `ui/project/folders.rs`). Beside "Made …" the artifacts are counted, their size isn't said | – | no |
 | Models: coordinator and threads apart, "Automatic" (`project-models.md`) | Has it (`ui/settings/project_models.rs`) | medium | no |
+| A note's menu: Open, Put Back an Earlier Version, Show in Finder, Rename…, Delete (`Projects/Memory/ProjectMemoryViews.swift`) | **Has it**, by the right button, F2 and the menu key. The index has no row of its own, so no menu | small | no |
+| The agents' own tools, turned off for one project (`project-tools.md`) | **Has it**: Claude Code, Codex, OpenCode. Antigravity can't leave one out, which is said | medium | no |
+| Move Here and Move Back: an agent's own tool becomes the project's, and goes back (`project-tools.md`) | **Has it**, with Undo | medium | no |
+| A plugin's card in the marketplace's place, with Back | **Has it** | small | no |
+| A mode for each folder of a project, "Own copy per thread" or "Work right in it", in its settings (`Projects/ProjectContextView.swift`) | **Has it** (piece 31) | small | no |
+| "Locate…" for a folder that is gone | **Has it** (piece 31) | small | no |
 | Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
 | Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |
 | Copies left over, and what they take (settings) | **Has it** (`ui/settings/worktrees.rs`) | – | no |
@@ -167,7 +173,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
 | "New chats start in": one mode for all agents | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
-| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`) | – | no |
+| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`), with OpenCode's Go plan | – | no |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |

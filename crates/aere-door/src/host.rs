@@ -845,7 +845,13 @@ impl Host {
                 artifacts::lock(&self.served).forget(artifact.into());
                 self.say_artifact_changed(Some(artifact));
             }
-            EngineEvent::ModelsChanged { harness } => self.look_at_models(harness),
+            EngineEvent::ModelsChanged { harness } => {
+                // (Its account may be another one.)
+                if harness.as_str() == HarnessId::OPENCODE {
+                    self.asked_limits.remove(harness.as_str());
+                }
+                self.look_at_models(harness);
+            }
             _ => {}
         }
         // (Said before they are forgotten.)
@@ -959,7 +965,12 @@ impl Host {
                     // One that couldn't say it now may have said it before.
                     if let Some(info) = info {
                         agent.limits = Some(agents::limits(&kind, &info));
+                        agent.needs_account = agents::needs_account(&info);
                         agent.days = agents::days(&info);
+                    } else if kind.as_str() == HarnessId::OPENCODE {
+                        // (What it said before comes as an answer while it holds.)
+                        agent.limits = agent.limits.take().map(|_| (None, Vec::new()));
+                        agent.needs_account = false;
                     }
                 }
                 self.say_agents();
@@ -1702,7 +1713,12 @@ impl Host {
         // One turned off since is still in `self.agents`.
         let on = self.engine.agents();
         for (name, agent) in &mut self.agents {
-            let says = [HarnessId::CLAUDE, HarnessId::CODEX, HarnessId::ANTIGRAVITY];
+            let says = [
+                HarnessId::CLAUDE,
+                HarnessId::CODEX,
+                HarnessId::ANTIGRAVITY,
+                HarnessId::OPENCODE,
+            ];
             let asked = self.asked_limits.get(name);
             if !says.contains(&name.as_str())
                 || !on.iter().any(|kind| kind.as_str() == name.as_str())

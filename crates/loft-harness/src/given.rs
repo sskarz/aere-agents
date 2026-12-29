@@ -17,6 +17,9 @@ pub struct Given {
     /// Whole plugins, each a folder, for an agent that [takes](Takes) them.
     /// Their MCP servers aren't in them: those are the project's tools.
     pub plugins: Vec<PathBuf>,
+    /// Servers of the agent's own settings that it starts without
+    /// ([`own`](crate::own)), by their names.
+    pub without: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,15 @@ pub struct Takes {
     /// Claude Code's plugins, whole. Else it gets the skills in them.
     pub plugins: bool,
     pub folders: bool,
+    /// It can start one chat without a server of its own settings.
+    pub without: bool,
+}
+
+/// Said when an agent that could leave them out this time can't.
+pub fn leaves_none_out(agent: &str) -> String {
+    format!(
+        "{agent} can’t leave out the tools you turned off in this project, so they are on in this chat."
+    )
 }
 
 /// What the person reads when an agent goes without some of it.

@@ -64,6 +64,17 @@ In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`a
 
 Tried with Codex 0.180.0.
 
+## OpenCode's helpers
+
+OpenCode (2.6.7 and later) runs its subagents in the background, each in a session of its own, and says what they do in the conversation that began them, marked with `_meta["opencode/child-session"]`. Aere shows that under the call that began the helper (`crates/loft-harness-acp/src/translate/helpers.rs`); of one whose call isn't known only the steps, not its words.
+
+- Aere tells OpenCode, and no other agent, that it takes `opencode/child-session-updates` (in `initialize`, `clientCapabilities._meta`). It is the only way to hear when a helper ends, and what it does once the main answer is over. Without it, all that is marked stops with the answer.
+- It says nothing of a helper from before it was last started, also when that gets more to do. Such a step isn't waited for.
+- Stop ends the main answer only. The helpers work on, and the agent answers once more when they are done, outside any turn and with no word of when that is over.
+- The name of a helper is what a model called it, and is never shown as what the helper asks to do.
+
+Recorded with 2.6.7 and 2.7.0 (npm `@opencode/cli-*`) and a stand-in model: `fixtures/opencode-2.*-helper*.jsonl`.
+
 ## When an agent is ended
 
 An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (10; 0 is never) and comes back with the next message, in the same conversation. It has something to do while
@@ -110,6 +121,20 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh. If it doesn't answer within 20 seconds there is no tag, rather than the one of last time.
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
+
+## OpenCode's Go plan
+
+How much of it is used isn't in ACP. OpenCode's own service says it (2.x): `GET /api/experimental/usage/limits`, once `opencode auth list` has answered, which is when it has settled whose account it is. `data.go` has `rolling` (5 hours), `weekly` and `monthly`, each with `percent`, `limited` and `resetsAt`. Without `go` there is no such plan; `data: null` means nobody is signed in to an OpenCode account (a key alone doesn't do: the app says to sign in); an answer without `data` means its website is out of reach. Tried with 2.5.1, 2.6.7 and 2.7.0, a made-up account and a stand-in for the website. The two older ones also say "out of reach" for a sign-in that has ended. No saved key is read, and of the answer only the numbers are kept (`aere-limits/src/opencode.rs`).
+
+It costs a start of its program, a second or so. So one look counts for all chats, for 3 minutes, a failed one for 1 minute, and:
+
+- where a chat on the plan begins, the service that is started for what pays is asked this too, not a second one;
+- else it is started when somebody opens the usage card of a chat on the plan or Settings ▸ Usage, when a reply on the plan has ended, for an iPhone that is connected, or when another agent runs low and this one would go on with a model of the plan; each only if the last answer is too old;
+- after a reply on the plan that failed it is asked afresh, and a sign-in or sign-out here forgets it.
+
+While it doesn't answer, what it said before is shown for an hour, without a limit that began anew since.
+
+Only a chat whose model is `opencode-go/…` shows it, and only for that it counts as near a limit. What OpenCode says a chat costs is each token at the model's list price, on the plan too: there it is "at API rates", not "spent". It is one sum for the chat, so after a move to a model that is paid per use it stays "at API rates".
 
 ## Codex's commands
 

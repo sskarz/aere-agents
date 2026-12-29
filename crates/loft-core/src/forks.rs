@@ -5,7 +5,7 @@
 //! state, so conversation and code start from the same point.
 
 use crate::worktrees::{blocking, slug_or};
-use crate::{Core, CoreResult, handoff};
+use crate::{Core, CoreResult, handoff, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
     DiffScope, ErrorBody, ErrorCode, Event, ForkKind, ForkSource, HarnessId, Item, ItemBody,
@@ -54,11 +54,9 @@ fn is_summary(item: &Item) -> bool {
     matches!(item.body, ItemBody::ContextSummary { .. })
 }
 
-fn summary(item: Item) -> Option<String> {
-    match item.body {
-        ItemBody::ContextSummary { text } => Some(text),
-        _ => None,
-    }
+/// Where `fork` is from, if it goes on in a copy of the agent's own chat.
+pub(crate) fn native_parent(fork: &Thread) -> Option<&ThreadParent> {
+    (fork.parent.as_ref()).filter(|parent| parent.kind == ForkKind::Native)
 }
 
 /// What `chat` has from the one it was forked from: before all else.
@@ -333,28 +331,25 @@ impl Core {
         (had != Some(&source)).then_some(source)
     }
 
-    /// What `fork`, a native one, is to have for an agent that wasn't in the
-    /// chat it is from, if it has nothing like that yet. `goes`: that chat
-    /// can't be read any more after this.
-    pub(crate) fn summary_to_add(&self, fork: &Thread, goes: bool) -> CoreResult<Option<Item>> {
-        let is_native = (fork.parent.as_ref()).is_some_and(|p| p.kind == ForkKind::Native);
-        let has = |s: &mut loft_store::Store| Ok(s.items(&fork.id)?.iter().any(is_summary));
-        if !is_native || self.with_store(has)? {
-            return Ok(None);
+    /// `fork`, a native one, has this from now on for an agent that wasn't in
+    /// the chat it is from, if it has nothing like that yet.
+    pub(crate) fn add_summary(&self, fork: &ThreadId, text: String) -> CoreResult<()> {
+        // (It may get one when it begins and one because that chat goes.)
+        let _adds = lock(&self.deleting.adds_summary);
+        if self.with_store(|s| s.context_summary(fork))?.is_none() {
+            let item = summary_item(fork, text);
+            self.commit(vec![Event::ItemUpserted { item }])?;
         }
-        let text = self.inherited(fork, goes)?;
-        Ok(text.map(|text| summary_item(&fork.id, text)))
+        Ok(())
     }
 
-    /// What another agent is told of the chat that `fork` is from.
-    fn inherited(&self, fork: &Thread, goes: bool) -> CoreResult<Option<String>> {
-        let items = self.with_store(|s| s.items(&fork.id))?;
-        if let Some(text) = items.into_iter().find_map(summary) {
-            return Ok(Some(text));
-        }
-        let parent = fork.parent.as_ref();
-        let Some(parent) = parent.filter(|p| p.kind == ForkKind::Native) else {
-            return Ok(None);
+    /// What another agent is told of the chat that `fork` is from: the same
+    /// for all that are from its same turn. `goes`: that chat can't be read
+    /// any more after this. (It can take a while.)
+    pub(crate) fn inherited(&self, fork: &Thread, goes: bool) -> CoreResult<Option<String>> {
+        let has = self.with_store(|s| s.context_summary(&fork.id))?;
+        let Some(parent) = native_parent(fork).filter(|_| has.is_none()) else {
+            return Ok(has);
         };
         let from = self.with_store(|s| s.thread_even_aside(&parent.thread_id))?;
         let Some(from) = from else { return Ok(None) };

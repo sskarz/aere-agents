@@ -7,21 +7,23 @@
 use super::project_card::{block, button, nothing, question, row};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
+use crate::project::note_menu::{self, Act, Offers, Renaming, when};
 use crate::project::notebook::Notebook;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{GoneNote, NoteInfo, ProjectId};
 use std::collections::HashMap;
+use std::rc::Rc;
 use web_time::Instant;
 
 const NAME_CHARACTERS: usize = 200;
@@ -41,6 +43,7 @@ pub(crate) struct MemoryPage {
     shows_all: bool,
     /// The person was told that these words of these notes aren't saved.
     told: HashMap<EntityId, String>,
+    renaming: Option<Renaming>,
     _sub: Subscription,
 }
 
@@ -62,6 +65,7 @@ impl MemoryPage {
             shows_gone: false,
             shows_all: false,
             told: HashMap::new(),
+            renaming: None,
         }
     }
 
@@ -120,15 +124,26 @@ impl MemoryPage {
 
     fn note(&self, note: &NoteInfo, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let name = words_on_a_line(&note.name, NAME_CHARACTERS);
-        let (notebook, file) = (cx.weak_entity(), note.file.clone());
+        let (page, file) = (cx.weak_entity(), note.file.clone());
         let is_unsaved = self.notebook.read(cx).is_unsaved(Some(&file), cx);
         let line = match is_unsaved {
             true => "Not saved yet".to_owned(),
             false => saved_by(note),
         };
         let (opens, menu_note) = (note.clone(), note.clone());
-        let (by_enter, by_key) = (note.clone(), file.clone());
+        let notes = self.notebook.read(cx).notes.as_ref();
+        let offers = Offers::of(note, notes, self.store.read(cx));
+        let acts: note_menu::Acts = Rc::new(move |act, window, cx| {
+            _ = page.update(cx, |this, cx| this.act(act, &menu_note, window, cx));
+        });
+        let renaming = self.renaming.as_ref().filter(|it| it.file == note.file);
+        let field = renaming.map(|it| it.field.clone());
+        let is_renaming = field.is_some();
         let selector = format!("memory {name}");
+        let at = Rc::default();
+        let place = note_menu::place(&at);
+        // (While it is renamed they are the name's.)
+        let keys = (!is_renaming).then(|| note_menu::keys(at, acts.clone()));
         let remove = {
             let (name, file) = (name.clone(), file.clone());
             Button::new(SharedString::from(format!("forget-{file}")))
@@ -163,18 +178,8 @@ impl MemoryPage {
             .hover(|d| d.bg(p.hover))
             .tab_index(0)
             .focus_visible(|d| d.bg(p.hover))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "up" => window.focus_prev(cx),
-                    "down" => window.focus_next(cx),
-                    "enter" | "space" => {
-                        this.open(Some(by_enter.clone()), window, cx);
-                    }
-                    "backspace" | "delete" => this.delete(by_key.clone(), cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
+            .when_some(keys, |d, keys| d.on_key_down(keys))
+            .child(place)
             .child(
                 v_flex()
                     .flex_1()
@@ -184,7 +189,10 @@ impl MemoryPage {
                             .truncate()
                             .text_size(px(15.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("{name}{rule}")),
+                            .map(|d| match field {
+                                Some(field) => d.child(field),
+                                None => d.child(format!("{name}{rule}")),
+                            }),
                     )
                     .child(div().truncate().text_size(px(13.)).child(what))
                     .child(
@@ -208,20 +216,25 @@ impl MemoryPage {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))
-            .context_menu(move |menu, _, _| {
-                let (opens, deletes) = (notebook.clone(), notebook.clone());
-                let (note, file) = (menu_note.clone(), menu_note.file.clone());
-                menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
-                    let note = Some(note.clone());
-                    _ = opens.update(cx, |this, cx| this.open(note, window, cx));
-                }))
-                .separator()
-                .item(PopupMenuItem::new("Delete Note").on_click(move |_, _, cx| {
-                    let file = file.clone();
-                    _ = deletes.update(cx, |this, cx| this.delete(file, cx));
-                }))
-            })
+            .context_menu(move |menu, window, cx| note_menu::menu(menu, &offers, &acts, window, cx))
             .into_any_element()
+    }
+
+    fn act(&mut self, act: Act, note: &NoteInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let file = note.file.clone();
+        match act {
+            Act::Open => self.open(Some(note.clone()), window, cx),
+            Act::PutBack(version) => {
+                (self.notebook).update(cx, |notebook, cx| notebook.put_back(file, version, cx))
+            }
+            Act::Show(file) => cx.reveal_path(&file),
+            // (Its form has what was begun in it, and its name too.)
+            Act::Rename if self.notebook.read(cx).is_unsaved(Some(&file), cx) => {
+                self.open(Some(note.clone()), window, cx);
+            }
+            Act::Rename => note_menu::rename_in_place(self, note, 15., window, cx),
+            Act::Delete => self.delete(file, cx),
+        }
     }
 
     fn delete(&mut self, file: String, cx: &mut Context<Self>) {
@@ -232,7 +245,7 @@ impl MemoryPage {
     fn gone(&self, gone: &GoneNote, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let name = gone.file.strip_suffix(".md").unwrap_or(&gone.file);
         let name = words_on_a_line(name, NAME_CHARACTERS);
-        let one = gone.clone();
+        let (file, id) = (gone.file.clone(), gone.version.id.clone());
         let back = Button::new(SharedString::from(format!("put-back-{}", gone.file)))
             .debug_selector(|| "put back".into())
             .cursor_pointer()
@@ -240,8 +253,9 @@ impl MemoryPage {
             .outline()
             .label("Put Back")
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.notebook
-                    .update(cx, |notebook, cx| notebook.put_back(&one, cx));
+                this.notebook.update(cx, |notebook, cx| {
+                    notebook.put_back(file.clone(), id.clone(), cx)
+                });
             }));
         row(name, when(gone.version.at_ms), back.into_any_element(), p)
     }
@@ -293,10 +307,14 @@ fn saved_by(note: &NoteInfo) -> String {
     }
 }
 
-fn when(at_ms: i64) -> String {
-    let at = chrono::DateTime::from_timestamp_millis(at_ms).unwrap_or_default();
-    let at = at.with_timezone(&chrono::Local);
-    at.format("%b %-d, %-I:%M %p").to_string()
+impl note_menu::Renames for MemoryPage {
+    fn renaming(&mut self) -> &mut Option<Renaming> {
+        &mut self.renaming
+    }
+
+    fn rename(&mut self, file: String, name: String, cx: &mut Context<Self>) {
+        (self.notebook).update(cx, |notebook, cx| notebook.rename(file, name, cx));
+    }
 }
 
 impl Render for MemoryPage {

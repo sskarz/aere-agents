@@ -53,8 +53,8 @@ pub(crate) struct NoteForm {
     fills: bool,
     /// The same for its description alone.
     fills_line: bool,
-    /// It was opened before its words were there: they get the keys when they come, unless the person went on to something else.
-    keys: Option<Option<FocusHandle>>,
+    /// It has the keys when it was opened before its words were there: they get them when they come, unless the person went on to something else.
+    waits: FocusHandle,
     is_busy: bool,
     problem: Option<SharedString>,
     /// Somebody else saved it since the person opened it.
@@ -97,7 +97,7 @@ impl NoteForm {
             filled: NoteDraft::default(),
             fills: false,
             fills_line: false,
-            keys: None,
+            waits: cx.focus_handle(),
             is_busy: false,
             problem: None,
             is_other: false,
@@ -109,7 +109,7 @@ impl NoteForm {
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.file {
-            Some(_) if self.there.is_none() => self.keys = Some(window.focused(cx)),
+            Some(_) if self.there.is_none() => self.waits.focus(window, cx),
             Some(_) => self.body.update(cx, |body, cx| body.focus(window, cx)),
             None => self.name.update(cx, |name, cx| name.focus(window, cx)),
         }
@@ -351,9 +351,7 @@ impl NoteForm {
         (self.body).update(cx, |field, cx| field.set_value(body, window, cx));
         // As the fields have it: they may write a line's end their own way.
         self.filled = self.draft(cx);
-        if let Some(had) = self.keys.take()
-            && window.focused(cx) == had
-        {
+        if self.waits.is_focused(window) {
             self.body.update(cx, |body, cx| body.focus(window, cx));
         }
     }
@@ -490,6 +488,7 @@ impl Render for NoteForm {
         let says = gpui_kit::InteractiveElement::debug_selector(says, || "what a note says".into());
         v_flex()
             .key_context(super::KEY_CONTEXT)
+            .when(!is_here, |d| d.track_focus(&self.waits))
             // (Return is a new line in the note, and is done with the other fields.)
             .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
                 let has_keys = |field: &Entity<InputState>| {

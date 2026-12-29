@@ -4,13 +4,15 @@
 //! thread hears counts for all of them.
 //!
 //! Nothing here asks by itself: `thread/low_usage.rs` does, when a turn has
-//! ended. Another agent is only asked once the thread's own is nearly out, by a
-//! program started for the question (`Harness::plan_limits`), which costs no
-//! tokens and wakes no agent that rests.
+//! ended. OpenCode, whose program has to be started for the question, is asked
+//! along with what pays where that asks it anyway (`who_pays.rs`). Another
+//! agent is only asked once the thread's own is nearly out, by a program started
+//! for the question (`Harness::plan_limits`), which costs no tokens and wakes no
+//! agent that rests.
 
-use crate::{Core, agent_env, harness_config, lock, probe_harness_auth};
+use crate::{Core, CoreResult, agent_env, harness_config, lock, probe_harness_auth};
 use aere_limits::Limit;
-use loft_harness::SessionCommand;
+use loft_harness::{SaysPlan, SessionCommand};
 use loft_protocol::{HarnessId, Thread, ThreadId};
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +27,15 @@ const STOPPED_MS: i64 = 60 * 60 * 1000;
 /// Antigravity is asked no more often: each question is a program and a
 /// conversation of its own, written to the disk.
 const ANTIGRAVITY_GAP: Duration = Duration::from_secs(5 * 60);
+/// What OpenCode said of its Go plan counts so long for all its chats: each
+/// question starts its program.
+const GO_GAP: Duration = Duration::from_secs(3 * 60);
+/// One it didn't answer (no internet) it may the next time.
+const GO_SILENT_GAP: Duration = Duration::from_secs(60);
+/// What it said before is shown so long while it doesn't answer.
+const GO_HOLDS: Duration = Duration::from_secs(60 * 60);
+/// What a card or a page is shown without a question, of any other agent.
+const FRESH: Duration = Duration::from_secs(30);
 /// A thread's own agent has this long to answer. What comes later still counts
 /// for the next time.
 const OWN_WAIT: Duration = Duration::from_secs(20);
@@ -43,6 +54,12 @@ pub(crate) struct PlanUse {
     asking: Turns,
     /// Whoever holds an agent's has started it to ask.
     starting: Turns,
+    /// What an agent was asked before then is of another account, or of
+    /// before a reply that failed.
+    old: Mutex<HashMap<String, Instant>>,
+    /// Agents with a chat that begins on their plan, to be asked where they
+    /// are started anyway.
+    wanted: Mutex<HashSet<String>>,
     /// Threads a limit stopped where another agent may be about to go on.
     changing: Mutex<HashSet<ThreadId>>,
     /// How many looks at a thread's agent are over.
@@ -88,6 +105,54 @@ impl PlanUse {
         turn_in(&self.starting, harness).await
     }
 
+    /// A chat of `harness` is on its plan, or was: ask how much is used, if
+    /// that isn't known.
+    pub(crate) fn want(&self, harness: &HarnessId) {
+        if self.due(harness, None) {
+            lock(&self.wanted).insert(harness.to_string());
+        }
+    }
+
+    /// Whether to ask `harness` now that it is started anyway.
+    pub(crate) fn is_wanted(&self, harness: &HarnessId) -> bool {
+        lock(&self.wanted).remove(harness.as_str()) && self.due(harness, None)
+    }
+
+    /// A reply on the plan of `harness` failed: it may be used up since. (One
+    /// that didn't answer just now wouldn't either.)
+    pub(crate) fn may_be_used_up(&self, harness: &HarnessId) {
+        lock(&self.old).insert(harness.to_string(), Instant::now());
+        if let Some(heard) = lock(&self.heard).get_mut(harness.as_str())
+            && !heard.silent
+        {
+            heard.asked = None;
+        }
+    }
+
+    /// Somebody signed in or out there: nothing it said counts any more.
+    fn forget_account(&self, harness: &HarnessId) {
+        lock(&self.old).insert(harness.to_string(), Instant::now());
+        let had = lock(&self.heard).remove(harness.as_str());
+        if had.is_some() {
+            self.want(harness);
+        }
+    }
+
+    /// Whether an answer to a question asked at `began` came too late.
+    pub(crate) fn is_old(&self, harness: &HarnessId, began: Instant) -> bool {
+        lock(&self.old)
+            .get(harness.as_str())
+            .is_some_and(|old| began <= *old)
+    }
+
+    /// `harness` was asked, and said nothing.
+    fn silent(&self, harness: &HarnessId) {
+        let mut heard = lock(&self.heard);
+        let heard = heard.entry(harness.to_string()).or_default();
+        heard.asked = Some(Instant::now());
+        heard.silent = true;
+    }
+
     /// `harness` said how much of its plan is used.
     pub(crate) fn heard(&self, harness: &HarnessId, report: &serde_json::Value) {
         let heard = Heard {
@@ -96,6 +161,7 @@ impl PlanUse {
             silent: false,
         };
         lock(&self.heard).insert(harness.to_string(), heard);
+        lock(&self.wanted).remove(harness.as_str());
     }
 
     /// The limit that ends `harness`'s work with `model` first, as last heard.
@@ -107,11 +173,14 @@ impl PlanUse {
     /// The same for an agent that could take over. An old answer still tells
     /// that it is nearly out, but not that it has enough.
     fn fullest_now(&self, harness: &HarnessId, model: Option<&str>) -> Option<Limit> {
-        let silent = lock(&self.heard)
-            .get(harness.as_str())
-            .is_some_and(|h| h.silent);
+        let silent = self.is_silent(harness);
         self.fullest(harness, model)
             .filter(|l| !silent || l.is_low())
+    }
+
+    fn is_silent(&self, harness: &HarnessId) -> bool {
+        let heard = lock(&self.heard);
+        heard.get(harness.as_str()).is_some_and(|h| h.silent)
     }
 
     /// Whether what was heard last is too old to go by. An agent that didn't
@@ -120,6 +189,8 @@ impl PlanUse {
         let used = self.fullest(harness, model).map(|l| l.used);
         let gap = match harness.as_str() {
             HarnessId::ANTIGRAVITY => aere_limits::good_for(used).max(ANTIGRAVITY_GAP),
+            HarnessId::OPENCODE if self.is_silent(harness) => GO_SILENT_GAP,
+            HarnessId::OPENCODE => GO_GAP,
             _ => aere_limits::good_for(used),
         };
         lock(&self.heard)
@@ -214,7 +285,133 @@ impl PlanUse {
     }
 }
 
+/// What an agent answered when its program was started to ask it.
+#[derive(Clone)]
+pub(crate) struct Answer {
+    began: Instant,
+    ended: Instant,
+    said: CoreResult<serde_json::Value>,
+    /// What it said before, if it says nothing now. (OpenCode asks its
+    /// website, which may be out of reach for a while.) And when it did.
+    before: Option<(serde_json::Value, Instant)>,
+}
+
+impl Answer {
+    /// What a card or a page is told.
+    pub(crate) fn told(self) -> CoreResult<serde_json::Value> {
+        self.said.or_else(|err| {
+            let before = self.before.filter(|(_, at)| at.elapsed() < GO_HOLDS);
+            let before = before.and_then(|(said, _)| aere_limits::opencode::still(said, now_ms()));
+            before.ok_or(err)
+        })
+    }
+
+    /// The last thing it did say.
+    fn heard(self) -> Option<(serde_json::Value, Instant)> {
+        let ended = self.ended;
+        self.said.ok().map(|said| (said, ended)).or(self.before)
+    }
+}
+
+#[cfg(test)]
 impl Core {
+    /// `time` goes by since agents were last asked.
+    pub(crate) fn plans_age(&self, time: Duration) {
+        let earlier = |at: &mut Instant| *at = at.checked_sub(time).unwrap();
+        for answer in lock(&self.plan_limits).values_mut() {
+            earlier(&mut answer.began);
+            earlier(&mut answer.ended);
+            if let Some((_, at)) = answer.before.as_mut() {
+                earlier(at);
+            }
+        }
+        for heard in lock(&self.plan_use.heard).values_mut() {
+            heard.asked.as_mut().map(earlier);
+        }
+    }
+}
+
+impl Core {
+    /// What `harness` said last, as long as nobody has to ask it again.
+    /// `came`: since when somebody waits; what another one was told meanwhile
+    /// will do, a failure too.
+    pub(crate) fn last_answer(
+        &self,
+        harness: &HarnessId,
+        refresh: bool,
+        came: Instant,
+    ) -> Option<Answer> {
+        let last = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
+        if last.said.is_ok() && self.plan_use.is_old(harness, last.began) {
+            return None;
+        }
+        let good_for = match (harness.as_str(), &last.said) {
+            (HarnessId::OPENCODE, Ok(_)) => GO_GAP,
+            (HarnessId::OPENCODE, Err(_)) => GO_SILENT_GAP,
+            (_, Ok(_)) => FRESH,
+            (_, Err(_)) => Duration::ZERO,
+        };
+        let is_new = last.ended > came || (!refresh && last.ended.elapsed() < good_for);
+        is_new.then_some(last)
+    }
+
+    /// Keep what `harness` answered to a question asked at `began`. `None`: it
+    /// doesn't count any more.
+    pub(crate) fn keep_answer(
+        &self,
+        harness: &HarnessId,
+        said: CoreResult<serde_json::Value>,
+        began: Instant,
+    ) -> Option<Answer> {
+        // (Whoever makes it old takes it away after that.)
+        let mut all = lock(&self.plan_limits);
+        if self.plan_use.is_old(harness, began) {
+            return None;
+        }
+        let mut before = None;
+        match &said {
+            Ok(report) => self.plan_use.heard(harness, report),
+            Err(_) if harness.as_str() == HarnessId::OPENCODE => {
+                self.plan_use.silent(harness);
+                let last = all.remove(harness.as_str());
+                before = last.and_then(Answer::heard);
+            }
+            Err(_) => {}
+        }
+        let answer = Answer {
+            began,
+            ended: Instant::now(),
+            said,
+            before,
+        };
+        all.insert(harness.as_str().to_owned(), answer.clone());
+        Some(answer)
+    }
+
+    /// Somebody signed in to `harness` or out of it, or it is another program.
+    pub(crate) fn forget_plan(&self, harness: &HarnessId) {
+        self.plan_use.forget_account(harness);
+        lock(&self.plan_limits).remove(harness.as_str());
+    }
+
+    pub(crate) fn says_plan(&self, harness: &HarnessId, model: Option<&str>) -> SaysPlan {
+        let agent = self.harness(harness);
+        agent.map_or(SaysPlan::NotOf, |agent| agent.says_plan(model))
+    }
+
+    /// Have an agent that is started for the question say how much is used, if
+    /// that isn't known.
+    pub(crate) async fn ask_apart(self: &Arc<Self>, harness: HarnessId, model: Option<String>) {
+        let core = self.clone();
+        let asked = tokio::spawn(async move {
+            if let Some(_one) = core.plan_use.ask(&harness, model.as_deref()).await {
+                // `PlanUse::heard` keeps the answer.
+                let _ = core.plan_limits(&harness, false).await;
+            }
+        });
+        let _ = tokio::time::timeout(OWN_WAIT, asked).await;
+    }
+
     /// Have a thread's own agent say how much is used, in the session it runs
     /// in, if that isn't known.
     pub(crate) async fn ask_own(
@@ -306,9 +503,12 @@ impl Core {
                 if with_modes && core.modes(&there).is_empty() {
                     let _ = core.list_models(&there, false).await;
                 }
-                if let Some(_one) = core.plan_use.ask(&there, with.as_deref()).await {
+                let says = core.says_plan(&there, with.as_deref());
+                if says != SaysPlan::NotOf
+                    && let Some(_one) = core.plan_use.ask(&there, with.as_deref()).await
+                {
                     // `PlanUse::heard` keeps the answer.
-                    let _ = core.plan_limits(&there, true).await;
+                    let _ = core.plan_limits(&there, says == SaysPlan::InSession).await;
                 }
             });
             asked.push((harness, model, signed_in == Some(true), answer));

@@ -2,10 +2,10 @@
 //! A project's notes as the engine has them, and those of them that are open. It asks again when they change, never twice at a time.
 
 use super::notes::{NoteEvent, NoteForm};
-use super::{Asking, went_away};
+use super::{Asking, note_menu, went_away};
 use crate::store::{AppStore, StoreEvent, request_in};
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Subscription, Window};
-use loft_protocol::{ErrorBody, GoneNote, NoteInfo, NotesOverview, ProjectId, Request, Response};
+use loft_protocol::{ErrorBody, NoteInfo, NotesOverview, ProjectId, Request, Response};
 use std::collections::HashMap;
 
 pub(crate) struct Notebook {
@@ -188,13 +188,18 @@ impl Notebook {
         });
     }
 
-    pub fn put_back(&mut self, gone: &GoneNote, cx: &mut Context<Self>) {
-        let request = Request::RestoreNote {
-            project_id: self.project.clone(),
-            file: gone.file.clone(),
-            version: gone.version.id.clone(),
-        };
-        self.change(request, cx, |_, _| {});
+    pub fn put_back(&mut self, file: String, version: String, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        note_menu::send_put_back(&store, &project, file, version, cx, |this, answer, cx| {
+            this.changed(answer, cx, |_, _| {});
+        });
+    }
+
+    pub fn rename(&mut self, file: String, name: String, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        note_menu::send_rename(&store, &project, file, name, cx, |this, answer, cx| {
+            this.changed(answer, cx, |_, _| {});
+        });
     }
 
     /// All of them, for good.
@@ -215,18 +220,29 @@ impl Notebook {
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         let store = self.store.clone();
-        request_in(&store, request, cx, |this, answer, cx| match answer {
+        request_in(&store, request, cx, |this, answer, cx| {
+            this.changed(answer, cx, then);
+        });
+    }
+
+    fn changed(
+        &mut self,
+        answer: Result<Response, ErrorBody>,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        match answer {
             // (The event brings the list too. This is for the one that asked, right away.)
             Ok(answer) => {
-                then(this, cx);
+                then(self, cx);
                 match answer {
-                    Response::Notes { .. } => this.got(Ok(answer), cx),
-                    _ => this.ask(cx),
+                    Response::Notes { .. } => self.got(Ok(answer), cx),
+                    _ => self.ask(cx),
                 }
             }
-            Err(err) => this
-                .store
-                .update(cx, |store, cx| store.fail(err.message, cx)),
-        });
+            Err(err) => {
+                (self.store).update(cx, |store, cx| store.fail(err.message, cx));
+            }
+        }
     }
 }

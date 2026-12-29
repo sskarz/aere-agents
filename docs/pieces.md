@@ -178,7 +178,9 @@ Asked for on 2026-12-27, for every agent: whether a chat runs on a plan or on an
 
 **Done when** each agent's recorded answers give the right tag for a plan, a key and neither, and a chat that moves to another model or agent shows the new one's.
 
-**Built.** How each agent is read is in [agents.md](agents.md#what-pays-for-a-chat). What pays: `loft-protocol/src/pay.rs`, and `pay.rs` in each harness; for each chat, `loft-core/src/who_pays.rs`; the tag and the headings, `loft-ui/src/pay.rs`; for phones, `ModelPay` in `aere-wire`, as [pull request 449](https://github.com/sskarz/aere-browser/pull/449) of aere-browser has it (not merged yet). Not tried: real accounts, Antigravity.
+**Built.** How each agent is read is in [agents.md](agents.md#what-pays-for-a-chat). What pays: `loft-protocol/src/pay.rs`, and `pay.rs` in each harness; for each chat, `loft-core/src/who_pays.rs`; the tag and the headings, `loft-ui/src/pay.rs`; for phones, `ModelPay` in `aere-wire`, as [pull request 449](https://github.com/sskarz/aere-browser/pull/449) of aere-browser has it. Not tried: real accounts, Antigravity.
+
+**Since then:** how much of OpenCode's Go plan is used, as [pull request 474](https://github.com/sskarz/aere-browser/pull/474) of aere-browser has it: in the usage card, in Settings ▸ Usage, on the iPhone and for the hand-over near a limit. How it is asked: [agents.md](agents.md#opencodes-go-plan). For whoever wants it elsewhere: `Request::PlanLimits` of `opencode`, read with `aere_limits::opencode::go_plan`. Not tried: a real Go plan.
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 
@@ -329,7 +331,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
 
-- After aere-browser's pull request 460 is merged. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
+- As aere-browser has it since its pull request 460 (`4f525c09`; `docs/features/own-api-keys.md`, `RemoteAgentSettings`, `RemoteSettingChange`, `RemoteKeys`, `RemoteNextAgent`, the flags in `RemoteProjects`); each part is offered only when it is announced. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
 ### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
@@ -366,6 +368,21 @@ What is added to today's app is added here too. Built already: the coordinator h
 - After 10 minutes with some still at work one note, not while the person is away. A failure, or a thread that is stuck, is told at once. Away and all done: one notification.
 - **Done when** the cases of `testThePersonHearsOnceWhenTheWorkIsDone`, `testAStuckThreadIsToldAtOnce`, `testAwayModeCatchesUpOnceAndQuestionsStillNotify`, `ProjectNoteLineUnitTests` and `PhoneChatRowsTests` have their like here.
 
+### 46. The rest of a project's Context tab: `crates/loft-ui/src/project`, `crates/aere-kit`, `loft-core/src/project_context.rs`, `crates/loft-harness*`
+
+**Done**, except agents' own skills and plugins (38) and where keys are kept (18). What today's app has on its main (read at `4f525c0`) and this one lacks, after 16 and 32. By the same thread, on top of the join of 31 and 32.
+
+- **Spec:** `docs/features/project-tools.md` ("The agents' own tools"), `project-memory.md`; `Agents/Projects/Kit/ProjectSharedTools`, `ProjectSharedToolViews`, `ProjectToolViews`, `Memory/ProjectMemoryViews`, `MemoryNoteEditing`, `ProjectMarketCard`, `ProjectPluginCard`, `ProjectContextView` (`ProjectFolderRowView`); `ProjectSharedToolsUnitTests`, `AgentPaneE2ETests+ProjectInstructions`.
+- **A note's menu,** on right-click and with the keys: Open, Put Back an Earlier Version (the newest ten, each with who saved it and when it was replaced), Show in Finder or its folder, Rename…, Delete Note. A rename keeps what an agent changed meanwhile, and the index's line follows (`aere-notes` does that already). Show only on the computer that has the file.
+- **The agents' own tools, for one project:** "From your agents" under Tools and skills in the project's settings, read when it is opened, from the agents' own settings, without starting a server. A switch for each: off, this project's chats start without it, and nothing is written into an agent's settings. How each agent leaves one out is in the spec's table; Antigravity can't, and its row says so. What isn't there any more is forgotten.
+- **Move Here,** from "Your Own Tool…", and **Move Back to …** in the tool's menu, with Undo: the only thing in a project that changes an agent's settings, and only by that press. Tried first; saved in the project before it is taken out there, so that it is always in at least one place; what the agent's settings say afterwards counts, not how its command ended; one at a time; never over a server that has taken the name since. What can't move says why.
+- **Look:** a plugin's card takes the marketplace's place, and Back leads to it as it was left (search, page, how far it was scrolled); the selected page in a project's settings has the ink outline.
+- **Folders,** in the project's settings: each one of git has a pop-up, "Own copy per thread" or "Work right in it", also in its menu; one that isn't of git, or that threads work right in, says "Threads share this folder". It counts for new threads, those that exist keep where they work. A folder that is gone says "Can't find this folder" and has "Locate…", which puts another in its place and keeps the mode where that one is of git. The new place goes through `Core::picked` like any folder, and a yes to the old one's files is none to the new one's (`Core::works_on`).
+- **Not:** what agents bring along as skills and plugins, and the switches for those: 38, which puts them into the same "From your agents" that this piece makes for their tools. Where the keys are kept: 18.
+- **Differs from today's app on purpose:** today a key stands on the command line of an agent's `mcp add` while a tool moves back. Here nothing secret goes on a command line, where other accounts could read it. A tool with a key goes back another way, or stays and says why.
+- **Reviews:** security, by two reviewers who don't see each other's findings: this reads and changes the agents' own settings. No key from them in a log, an answer to a client or an argument; whether a phone or an agent may ask for any of it (`docs/who-may.md`: no).
+- **Done when** the spec's cases have their like here with stand-in agents, moving there and back leaves an agent's settings as they were, a move that is cut off at each step leaves the tool in at least one place, and `real_agents` shows that Claude Code, Codex and OpenCode start a project's chat without a tool that is off, and another chat with it.
+
 ### 47. Folders in any chat: `crates/loft-core/src/chat_folders.rs`, `thread/folders.rs`, `crates/loft-ui/src/workspace/add_menu.rs`
 
 - The + of the box has Files, Images and Folder. Folder turns into the chat's folders, a search and the system's own panel; a folder of the chat's has a page of its own. Nothing about folders stands under the box. Any chat has it at any time: outside projects, a coordinator's, a thread's.
@@ -383,6 +400,11 @@ What this app has first and today's Mac app should have too, so that the two sta
 
 - **Undo says what else goes** (piece 29): when the agent of a deleted chat deletes its own copy of it once Undo is over, the line says so: "Deleted “x”. Codex deletes its own copy too." Only when that is really so.
 - **A question that only sounds like ours** (piece 24; the iPhone app too): the engine marks its own request for a secret with `isStored` (`aere-wire/src/question.rs`). Only then may the first line look like a place where the secret goes; an agent's own hidden question says that it goes to the agent.
+- **No key on a command line** (piece 46). While a tool moves from a project back to its agent, the Mac runs the agent's `mcp add` with the key among its arguments, which other accounts on the computer can read. The Rust app gives it to Claude Code on its standard input, to Codex through its app server, and writes it into OpenCode's and Antigravity's own file. So a web address with a key can go back to Codex too.
+- **A move that is cut off** (piece 46). When the tool or its project is deleted while it moves, the Rust app gives it back to every agent it came from, also when one of them refuses, and keeps it in the project when one did.
+- **A tool that a permission rule or a hook names stays** (piece 46). In a project its tools are called otherwise, so a rule like `mcp__github__delete` or a hook for `mcp__github__.*` in Claude Code's, or `github_*` in OpenCode's settings would count for nothing. The Rust app says so in the place of Move Here.
+- **What goes with a deleted project** (piece 46). A tool that moved here is nowhere else any more. The Rust app's question before deleting a project says "2 tools that moved here from your agents"; the Mac's doesn't.
+- **A tool Claude Code can't leave out** (piece 46). One with a space or a dot in its name, or any when Claude Code is started with a settings file of the person's. The Rust app says "can't be turned off for one project". The Mac offers the switch for every name (whether it then works there was not tried).
 
 ## To try when the two are compared
 

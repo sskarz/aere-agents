@@ -12,7 +12,7 @@
 use anyhow::{Context as _, Result};
 use loft_protocol::{
     Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId, Project,
-    ProjectId, RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn, TurnStatus,
+    ProjectId, RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -216,6 +216,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE IF NOT EXISTS shells_left (thread_id TEXT PRIMARY KEY);
     "#,
 ];
+
+const MESSAGES_FROM_THE_END: &str = "SELECT data FROM items INDEXED BY items_thread
+     WHERE thread_id = ?1
+       AND json_extract(data, '$.body.kind') = 'user_message'
+       AND json_extract(data, '$.parent_id') IS NULL
+     ORDER BY ordinal DESC";
 
 const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
      FROM threads JOIN items INDEXED BY items_user_messages ON items.thread_id = threads.id
@@ -987,6 +993,25 @@ impl Store {
         )
     }
 
+    /// The messages that turn `turn`, the thread's latest, has so far. (Read
+    /// from the end, so that a long chat costs no more than a short one.)
+    pub fn messages_of_last_turn(&self, thread: &ThreadId, turn: &TurnId) -> Result<Vec<Item>> {
+        let mut stmt = self.conn.prepare_cached(MESSAGES_FROM_THE_END)?;
+        let mut rows = stmt.query([thread.as_str()])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Some(item) = read::<Item>(row.get_ref(0)?) else {
+                continue;
+            };
+            if item.turn_id.as_ref() != Some(turn) {
+                break;
+            }
+            messages.push(item);
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// The person's own messages in all chats of a project that aren't
     /// longer than `most`, each whole. One that something came with isn't
     /// among them: its words may mean that.
@@ -995,6 +1020,18 @@ impl Store {
         let most = i64::try_from(most).unwrap_or(i64::MAX);
         let rows = stmt.query_map((project.as_str(), most), |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What a fork was told of the chat it is from: the item before all its
+    /// others. No other item is read.
+    pub fn context_summary(&self, thread: &ThreadId) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json_extract(data, '$.body.text') FROM items
+             WHERE thread_id = ?1 AND ordinal = 0
+               AND json_extract(data, '$.body.kind') = 'context_summary'",
+        )?;
+        let text = stmt.query_row([thread.as_str()], |row| row.get(0));
+        Ok(text.optional()?)
     }
 
     pub fn items_count(&self, thread: &ThreadId) -> Result<usize> {
@@ -1815,6 +1852,67 @@ mod tests {
             steps
                 .iter()
                 .any(|step| step.contains("items_user_messages")),
+            "{steps:?}"
+        );
+    }
+
+    /// Those of its latest turn, whatever stands between them, and without a
+    /// look at what was said before.
+    #[test]
+    fn the_last_turns_messages() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t.clone() },
+        ];
+        let (first, last) = (TurnId::new(), TurnId::new());
+        let mut say = |turn: Option<&TurnId>, kind: &str, text: &str, parent: Option<ItemId>| {
+            let item = serde_json::json!({
+                "id": ItemId::new(), "thread_id": t.id, "turn_id": turn, "ordinal": events.len(),
+                "status": "completed", "updated_at_ms": 1, "parent_id": parent,
+                "body": { "kind": kind, "text": text },
+            });
+            let item = serde_json::from_value(item).unwrap();
+            events.push(Event::ItemUpserted { item });
+        };
+        say(Some(&first), "user_message", "one", None);
+        say(Some(&last), "user_message", "two", None);
+        say(None, "assistant_message", "between", None);
+        say(
+            Some(&last),
+            "user_message",
+            "a helper's",
+            Some(ItemId::new()),
+        );
+        say(Some(&last), "user_message", "three", None);
+        // A helper of the turn before still says something.
+        say(
+            Some(&first),
+            "assistant_message",
+            "late",
+            Some(ItemId::new()),
+        );
+        store.commit(events).unwrap();
+        let said = |turn: &TurnId| {
+            let items = store.messages_of_last_turn(&t.id, turn).unwrap();
+            let texts = items.into_iter().map(|item| match item.body {
+                ItemBody::UserMessage { text, .. } => text,
+                other => panic!("{other:?}"),
+            });
+            texts.collect::<Vec<_>>()
+        };
+        assert_eq!(said(&last), ["two", "three"]);
+        assert_eq!(said(&TurnId::new()), [""; 0]);
+        let plan = format!("EXPLAIN QUERY PLAN {MESSAGES_FROM_THE_END}");
+        let mut plan = store.conn.prepare(&plan).unwrap();
+        let steps = plan.query_map([t.id.as_str()], |row| row.get::<_, String>(3));
+        let steps: Vec<_> = steps.unwrap().map(Result::unwrap).collect();
+        assert!(
+            steps
+                .iter()
+                .all(|step| !step.contains("SORT") && !step.contains("B-TREE")),
             "{steps:?}"
         );
     }

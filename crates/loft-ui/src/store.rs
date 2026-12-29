@@ -926,6 +926,10 @@ pub enum StoreEvent {
     },
     /// A transient message for the user (toast).
     Notify { message: String, error: bool },
+    /// An agent's own tool is a project's now. The notice has Undo.
+    ToolMoved(crate::project::shared::Moved),
+    /// A note says again what it said earlier. The notice has Undo.
+    NotePutBack(crate::project::note_menu::PutBack),
     /// A newer release of an agent's CLI is out (shown once per release).
     AgentUpdate {
         harness: HarnessId,

@@ -181,11 +181,18 @@ fn an_earlier_version_comes_back_and_can_be_undone() {
     lab.create("a.md", &note("Alpha", "First", "One.\n"))
         .unwrap();
     lab.replace("a.md", "One.", "Two.").unwrap();
+    lab.create("b.md", &note("Beta", "Never changed", "One.\n"))
+        .unwrap();
     let newest = || lab.notes.versions("a.md").unwrap()[0].id.clone();
     lab.notes.restore("a.md", &newest(), lab.now()).unwrap();
     assert!(lab.text("a.md").unwrap().contains("One."));
     lab.notes.restore("a.md", &newest(), lab.now()).unwrap();
     assert!(lab.text("a.md").unwrap().contains("Two."));
+    // All that can come back, for a menu: the newest of each note.
+    let earlier = lab.notes.earlier(2).unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!((&*earlier[0].0, earlier[0].1.len()), ("a.md", 2));
+    assert_eq!(earlier[0].1[0].id, newest());
     // Only a version of that note.
     lab.write_by_hand("stray.md", "x");
     for id in ["../../../stray.md", "stray.md", ""] {

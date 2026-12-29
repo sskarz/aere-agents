@@ -372,6 +372,9 @@ impl Core {
             | Request::ChangeProjectContext { .. }
             | Request::CheckToolDraft { .. }
             | Request::CheckProjectTool { .. }
+            | Request::AgentsTools { .. }
+            | Request::MoveToolHere { .. }
+            | Request::MoveToolBack { .. }
             | Request::StopToolCheck { .. }
             | Request::StartToolSignIn { .. }
             | Request::FinishToolSignIn { .. }

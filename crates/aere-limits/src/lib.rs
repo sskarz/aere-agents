@@ -1,12 +1,13 @@
 //! How much of its plan an agent has left, from the agent's own report, and which agent has the most.
 //!
-//! Every agent that says so has a shape of its own: Claude Code's `get_usage`, Codex's `account/rateLimits/read` and Antigravity's
-//! `/usage`. [`read`] makes one list of them. An agent that says nothing has no limits here, which means "not known" and never "plenty".
+//! Every agent that says so has a shape of its own: Claude Code's `get_usage`, Codex's `account/rateLimits/read`, Antigravity's
+//! `/usage` and what OpenCode's own service says of its Go plan ([`opencode`]). [`read`] makes one list of them. An agent that says nothing has no limits here, which means "not known" and never "plenty".
 //!
 //! There is no clock and no zone in here: both are handed in. A report is text from another program, so what doesn't look like a limit is
 //! left out, and there is a bound on how many are kept.
 
 mod antigravity;
+pub mod opencode;
 
 pub use antigravity::{
     from_text as antigravity_from_text, quota_reached as antigravity_quota_reached,
@@ -29,6 +30,8 @@ pub struct Limit {
     pub resets_at_ms: Option<i64>,
     /// The models it counts for, as the agent names them. Empty: all.
     models: Vec<String>,
+    /// It counts only for models of this provider, the first part of their names.
+    provider: Option<&'static str>,
 }
 
 impl Limit {
@@ -47,6 +50,7 @@ pub fn read(report: &Value) -> Vec<Limit> {
     claude(report, &mut out);
     codex(report, &mut out);
     antigravity::read(report, &mut out);
+    opencode::read(report, &mut out);
     out
 }
 
@@ -95,6 +99,7 @@ fn claude(report: &Value, out: &mut Vec<Limit>) {
                 .map(words)
                 .into_iter()
                 .collect(),
+            provider: None,
         });
     }
 }
@@ -117,6 +122,7 @@ fn codex(report: &Value, out: &mut Vec<Limit>) {
             used,
             resets_at_ms: resets.filter(|s| *s > 0).map(|s| s.saturating_mul(1000)),
             models: Vec::new(),
+            provider: None,
         });
     }
 }
@@ -127,8 +133,14 @@ fn codex(report: &Value, out: &mut Vec<Limit>) {
 /// A limit for some models counts if the model is one of them, and of two
 /// that name it only the closer one ("Gemini 4 Argon", not "Gemini").
 /// Without a model, or if the report doesn't name it anywhere, every limit
-/// counts that isn't known to be for another model.
+/// counts that isn't known to be for another model. One for a provider's
+/// models counts only for those.
 pub fn fullest(limits: &[Limit], model: Option<&str>, now_ms: i64) -> Option<Limit> {
+    let is_its = |limit: &Limit| {
+        let is_of = |provider| model.is_some_and(|model| opencode::is_of(model, provider));
+        limit.provider.is_none_or(is_of)
+    };
+    let limits: Vec<&Limit> = limits.iter().filter(|limit| is_its(limit)).collect();
     let model = model.map(words);
     // How closely each limit names the model; 0: not at all.
     let close = |limit: &Limit| -> usize {
@@ -139,9 +151,9 @@ pub fn fullest(limits: &[Limit], model: Option<&str>, now_ms: i64) -> Option<Lim
             .filter(|m| m.len() > 2 && model.contains(m.as_str()));
         named.map(String::len).max().unwrap_or(0)
     };
-    let closest = limits.iter().map(close).max().unwrap_or(0);
+    let closest = limits.iter().map(|limit| close(limit)).max().unwrap_or(0);
     let for_all = limits.iter().any(|l| l.models.is_empty());
-    let counts = |limit: &&Limit| {
+    let counts = |limit: &Limit| {
         limit.models.is_empty()
             || model.is_none()
             || if closest > 0 {
@@ -164,7 +176,8 @@ pub fn fullest(limits: &[Limit], model: Option<&str>, now_ms: i64) -> Option<Lim
             .total_cmp(&b.used)
             .then(a.resets_at_ms.cmp(&b.resets_at_ms))
     };
-    limits.iter().filter(counts).map(now).max_by(order)
+    let counting = limits.into_iter().filter(|limit| counts(limit));
+    counting.map(now).max_by(order)
 }
 
 /// An agent that could go on with a chat.

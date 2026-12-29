@@ -43,6 +43,7 @@ mod project_market;
 mod project_models;
 mod project_notes;
 mod project_servers;
+mod project_shared;
 pub use project_servers::OpenTool;
 mod project_tools;
 mod projects;
@@ -160,6 +161,8 @@ pub enum BusMsg {
 
 /// The longest title of a chat, in characters.
 const NAME: usize = 200;
+/// What agents know our own tools by.
+pub(crate) const OUR_SERVER: &str = "agentloft";
 
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
@@ -455,7 +458,7 @@ pub struct Core {
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
-    plan_limits: Mutex<HashMap<String, (std::time::Instant, CoreResult<serde_json::Value>)>>,
+    plan_limits: Mutex<HashMap<String, plan_use::Answer>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
     /// The worktree setup command the user allowed per project (by id),
@@ -961,6 +964,7 @@ impl Core {
             attachments: images,
             from: by.flatten(),
             most: None,
+            lifted: None,
             answers: None,
             is_typed: false,
         })
@@ -1441,6 +1445,7 @@ impl Core {
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         // (First: who asks it now sees by this that their answer is old.)
         self.who_pays.forget_agent(harness);
+        self.forget_plan(harness);
         let had = lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
         self.forget_status(harness);
@@ -1575,13 +1580,10 @@ impl Core {
     /// with a brief cache so hovering the footer and opening Settings ▸ Usage
     /// share the same answer.
     async fn plan_limits(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
-        const FRESH: Duration = Duration::from_secs(30);
         let came = std::time::Instant::now();
         let kept = || {
-            let (at, said) = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
-            // What another one was told meanwhile will do, a failure too.
-            let is_new = at > came || (!refresh && said.is_ok() && at.elapsed() < FRESH);
-            is_new.then(|| said.map(|info| Response::AgentInfo { info }))
+            let last = self.last_answer(harness, refresh, came)?;
+            Some(last.told().map(|info| Response::AgentInfo { info }))
         };
         if let Some(kept) = kept() {
             return kept;
@@ -1597,13 +1599,20 @@ impl Core {
         if let Some(kept) = kept() {
             return kept;
         }
-        let said = self.start_for_limits(harness, h, turn.clone()).await;
-        if let Ok(info) = &said {
-            self.plan_use.heard(harness, info);
+        // Once more if somebody signed in or out meanwhile, or a reply failed.
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            let said = self
+                .start_for_limits(harness, h.clone(), turn.clone())
+                .await;
+            if let Some(answer) = self.keep_answer(harness, said, began) {
+                return answer.told().map(|info| Response::AgentInfo { info });
+            }
         }
-        let kept = (std::time::Instant::now(), said.clone());
-        lock(&self.plan_limits).insert(harness.as_str().to_owned(), kept);
-        said.map(|info| Response::AgentInfo { info })
+        Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "its account just changed",
+        ))
     }
 
     async fn start_for_limits(
@@ -1632,10 +1641,11 @@ impl Core {
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;
         got.ok_or_else(|| {
-            ErrorBody::new(
-                ErrorCode::Unsupported,
-                "this agent doesn't report plan limits",
-            )
+            let why = match harness.as_str() {
+                HarnessId::OPENCODE => "Update OpenCode to see its limits.",
+                _ => "this agent doesn't report plan limits",
+            };
+            ErrorBody::new(ErrorCode::Unsupported, why)
         })
     }
 
@@ -1933,7 +1943,8 @@ impl Core {
                 Event::QueueUpdated { thread_id, queue } if thread_id == id => Some(queue.clone()),
                 _ => None,
             });
-            let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
+            let (requests, before, thread) =
+                self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?, s.thread(id)?)))?;
             events.extend(thread::held::cut_off(
                 &turn.id,
                 requests,
@@ -1941,7 +1952,8 @@ impl Core {
             ));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
-            turn.error = Some(projects::RESTARTED.into());
+            let is_stopped = thread.is_some_and(|thread| projects::was_stopped(&thread, &turn));
+            turn.error = (!is_stopped).then(|| projects::RESTARTED.into());
             events.push(Event::TurnUpdated { turn });
         }
         for mut thread in threads {
@@ -2649,6 +2661,17 @@ impl Core {
             Request::CheckToolDraft { project_id, draft } => {
                 self.check_tool_draft(&project_id, draft).await
             }
+            Request::AgentsTools { project_id } => self.agents_tools(&project_id).await,
+            Request::MoveToolHere {
+                project_id,
+                name,
+                agents,
+                seen,
+            } => self.move_tool_here(&project_id, name, agents, seen).await,
+            Request::MoveToolBack {
+                project_id,
+                tool_id,
+            } => self.move_tool_back(&project_id, &tool_id).await,
             Request::CheckProjectTool {
                 project_id,
                 tool_id,
@@ -4998,6 +5021,8 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod go_plan_tests;
 #[cfg(test)]
 mod named_places_tests;
 #[cfg(test)]

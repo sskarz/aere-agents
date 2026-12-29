@@ -421,7 +421,7 @@ impl Core {
                 drop_done_branch(copy, None).await;
             }
         }
-        self.say_to_a_window(copies.notice());
+        self.say_settled(None, copies.notice());
     }
 }
 

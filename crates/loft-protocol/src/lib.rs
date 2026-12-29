@@ -1452,6 +1452,29 @@ pub enum Request {
         project_id: ProjectId,
         tool_id: String,
     },
+    /// The servers that agents have in the person's own settings, read now.
+    /// Nothing is started. What is off in the project and isn't there any
+    /// more is forgotten (`Response::AgentsTools`).
+    AgentsTools {
+        project_id: ProjectId,
+    },
+    /// Moves one of them, as `AgentsTool` names it, out of these agents'
+    /// settings into the project, once it was tried from here. It runs to
+    /// its end, and leaves it in one of the two places at least.
+    /// `Conflict`: why it stays where it is (`Response::ToolMoved`).
+    MoveToolHere {
+        project_id: ProjectId,
+        name: String,
+        agents: Vec<HarnessId>,
+        /// The one that the person saw.
+        seen: String,
+    },
+    /// Moves it back into the settings it came from
+    /// (`Response::ToolMoved`). `NotFound`: the project has no such tool.
+    MoveToolBack {
+        project_id: ProjectId,
+        tool_id: String,
+    },
     /// Nobody waits for the check of this tool any more.
     StopToolCheck {
         project_id: ProjectId,
@@ -2046,6 +2069,15 @@ pub enum Response {
     },
     ToolSignInPage {
         url: String,
+    },
+    AgentsTools {
+        found: AgentsTools,
+    },
+    /// `left`: what is to be said of the agents that may still have it.
+    ToolMoved {
+        tool_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<String>,
     },
     PluginsFound {
         found: PluginsFound,

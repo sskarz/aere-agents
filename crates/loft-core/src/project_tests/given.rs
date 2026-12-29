@@ -50,6 +50,7 @@ pub(super) const ALL: Takes = Takes {
     skills: Some(SkillsIn::Agents),
     plugins: false,
     folders: true,
+    without: true,
 };
 
 pub(super) struct Place {
@@ -76,6 +77,15 @@ impl Place {
 
     /// With what `change` changes of the engine's options, in that folder.
     pub(super) async fn with(takes: Takes, change: impl FnOnce(&Path, &mut CoreOptions)) -> Self {
+        Self::among(takes, Vec::new(), change).await
+    }
+
+    /// With other agents too.
+    pub(super) async fn among(
+        takes: Takes,
+        mut agents: Vec<Arc<dyn Harness>>,
+        change: impl FnOnce(&Path, &mut CoreOptions),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for name in ["work", "aere", "more", "skills/letters", "skills/maths"] {
             std::fs::create_dir_all(dir.path().join(name)).unwrap();
@@ -85,6 +95,7 @@ impl Place {
             std::fs::write(dir.path().join(format!("skills/{name}/SKILL.md")), text).unwrap();
         }
         let (tx, sessions) = mpsc::unbounded_channel();
+        agents.push(Arc::new(Taker(takes, tx)));
         let mut options = CoreOptions {
             paths: Some(loft_config::Paths::new(dir.path().join("aere"))),
             artifacts_file: Some(dir.path().join("artifacts/list.sqlite")),
@@ -97,7 +108,7 @@ impl Place {
         change(dir.path(), &mut options);
         let core = Core::new(
             Store::open(&dir.path().join("db.sqlite")).unwrap(),
-            vec![Arc::new(Taker(takes, tx))],
+            agents,
             options,
         );
         let path = dir.path().join("work").to_string_lossy().into_owned();

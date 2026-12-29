@@ -6,7 +6,7 @@
 //! All of it is a stranger's words: shown as text. A key goes to the engine, and never comes back.
 
 use super::tools::{called, on_a_line};
-use super::{plugin_pictures, plugins};
+use super::{plugin_pictures, plugins, when_done};
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -45,7 +45,7 @@ pub(crate) struct First {
     pub has_update: bool,
 }
 
-/// What had been there goes with the card, once the plugin is added.
+/// Shows again what the card took the place of, when the plugin isn't added.
 pub(crate) type Behind = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -281,8 +281,7 @@ impl PluginCard {
                 keys,
             },
             (None, Some(_)) if keys.is_empty() => {
-                self.is_open = false;
-                cx.notify();
+                self.closes(cx);
                 return;
             }
             (None, Some(id)) => Request::ChangeProjectContext {
@@ -308,8 +307,11 @@ impl PluginCard {
                     Ok(Response::ProjectContext { context }) => (had, context),
                     Ok(_) => return,
                     Err(err) => {
-                        let is_there = card.update(cx, |card, cx| card.wasnt_saved(&err, cx));
-                        if is_there.is_err() {
+                        let is_there = card.update(cx, |card, cx| {
+                            card.wasnt_saved(&err, cx);
+                            card.is_open
+                        });
+                        if !is_there.unwrap_or(false) {
                             let why = on_a_line(&err.message);
                             store.fail(format!("{name} wasn’t saved. {why}"), cx);
                             // (The card left it to this.)
@@ -335,6 +337,14 @@ impl PluginCard {
             // for it may be another version. (Not in here: the store is being changed.)
             let this = cx.weak_entity();
             cx.defer(move |cx| _ = this.update(cx, |this, cx| this.load(cx)));
+        }
+    }
+
+    fn closes(&mut self, cx: &mut Context<Self>) {
+        // (Not one that was added and goes already.)
+        if self.is_open {
+            self.is_open = false;
+            cx.notify();
         }
     }
 
@@ -373,7 +383,7 @@ fn tries(
     }
 }
 
-/// `behind`: it was opened from the marketplace, which goes with it once the plugin is added.
+/// `behind`: it was opened from the marketplace, which it leads back to. (Once the plugin is added that has done what it was opened for.)
 pub(crate) fn open(
     store: &Entity<AppStore>,
     project: &ProjectId,
@@ -396,20 +406,18 @@ pub(crate) fn open(
         )
     });
     card.update(cx, |card, cx| card.load(cx));
-    let sub = window.observe(&card, cx, move |card, window, cx| {
-        if card.read(cx).is_open {
-            return;
-        }
-        window.close_dialog(cx);
-        if card.read(cx).is_added
+    let then = move |card: &Entity<PluginCard>, window: &mut Window, cx: &mut App| {
+        if !card.read(cx).is_added
             && let Some(behind) = &behind
         {
             behind(window, cx);
         }
-    });
+    };
+    let sub = when_done(&card, |card| card.is_open, then, window, cx);
     // It is heard as long as the dialog is there.
     let shown = Rc::new((card, sub));
     window.open_dialog(cx, move |dialog, window, _| {
+        let left = shown.0.clone();
         dialog
             .centered()
             .w(crate::theme::dialog_width(window, WIDTH))
@@ -419,6 +427,11 @@ pub(crate) fn open(
             .child(shown.0.clone())
             // (↩ is the card's own.)
             .on_ok(|_, _, _| false)
+            // (Escape does what Back does.)
+            .on_cancel(move |_, _, cx| {
+                left.update(cx, |card, cx| card.closes(cx));
+                false
+            })
             .p_0()
             .border_0()
             .shadow_none()
@@ -619,7 +632,7 @@ impl PluginCard {
             .child(
                 named("close plugin", Button::new("close-plugin"))
                     .label(back)
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                    .on_click(cx.listener(|this, _, _, cx| this.closes(cx))),
             )
             .when(retries, |d| {
                 d.child(

@@ -825,6 +825,12 @@ impl WorkspaceView {
                 };
                 window.push_notification(note, cx);
             }
+            StoreEvent::ToolMoved(moved) => {
+                crate::project::shared::says_moved(&self.store, moved, window, cx);
+            }
+            StoreEvent::NotePutBack(note) => {
+                crate::project::note_menu::says_put_back(&self.store, note, window, cx);
+            }
             StoreEvent::AgentUpdate {
                 harness,
                 version,

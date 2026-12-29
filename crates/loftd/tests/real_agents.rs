@@ -989,6 +989,7 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
                     file: Some(words.clone()),
                 }),
                 folders: vec![computer.path("given")],
+                without: vec![],
                 skills: Some(Skills {
                     root: root.clone(),
                     folder: folder.clone(),
@@ -1323,6 +1324,181 @@ async fn an_agent_uses_a_project_s_tool() {
         );
         assert!(!turn.told.contains(KEY), "{name}");
         assert!(!seen.iter().any(|event| event.contains(KEY)), "{name}");
+        chat.daemon.shutdown().await;
+    }
+}
+
+/// One the person has in the agent's own settings: a project's chats go
+/// without it when it is off there, and it isn't even started. Then it moves
+/// into the project, and back.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_s_own_tool_is_off_in_a_project_and_moves_there() {
+    use loft_harness::own::{OwnServer, Runs};
+    use loft_protocol::*;
+    const KEY: &str = "echidna-key";
+    /// Notes that it was started, and gives what it was asked.
+    const SERVER: &str = r#"
+        require('fs').appendFileSync(process.argv[2], 'x');
+        const lines = require('readline').createInterface({ input: process.stdin });
+        lines.on('line', line => {
+            const { id, method, params } = JSON.parse(line);
+            if (id === undefined) return;
+            const schema = { type: 'object', properties: { word: { type: 'string' } } };
+            const answers = {
+                initialize: () => ({ protocolVersion: params.protocolVersion,
+                    capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } }),
+                'tools/list': () => ({ tools: [{ name: process.argv[3] ?? 'brush_wombat',
+                    description: 'Brushes one', inputSchema: schema }] }),
+                'tools/call': () => ({ content: [{ type: 'text', text:
+                    `${params.arguments.word} brushed, ${process.env.TOKEN === 'echidna-key'}` }] }),
+            };
+            const answer = answers[method];
+            const said = answer ? { result: answer() } : { error: { code: -32601, message: 'no' } };
+            console.log(JSON.stringify({ jsonrpc: '2.0', id, ...said }));
+        });
+    "#;
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent.clone(), vec![]).await;
+        let name = chat.harness.clone();
+        let started = chat.computer.path("person").join("started");
+        std::fs::write(chat.computer.path("person").join("server.js"), SERVER).unwrap();
+        let runs = ["node".into()]
+            .into_iter()
+            .chain(["person/server.js", "person/started"].map(|file| chat.computer.text(file)));
+        let own = OwnServer {
+            name: "wombats".into(),
+            is_on: true,
+            runs: Runs::Program(runs.collect()),
+            keys: [("TOKEN".to_owned(), KEY.to_owned())].into(),
+            obstacle: None,
+        };
+        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        env.extend(chat.computer.env.clone());
+        let theirs = || {
+            let (agent, env) = (agent.clone(), env.clone());
+            tokio::task::spawn_blocking(move || agent.own_servers(&env, None).unwrap().unwrap())
+        };
+        let had = theirs().await.unwrap();
+        // Claude Code takes none from its standard input inside a session of
+        // its own, where nobody would see what is added. That holds for
+        // whoever runs these tests in one, too.
+        let is_refused = name.as_str() == HarnessId::CLAUDE && env.contains_key("CLAUDECODE");
+        if is_refused {
+            let file = Path::new(&env["HOME"]).join(".claude.json");
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|_| "{}".into());
+            let mut settings: Value = serde_json::from_str(&text).unwrap();
+            let Runs::Program(line) = &own.runs else {
+                unreachable!()
+            };
+            settings["mcpServers"][&own.name] =
+                json!({ "command": line[0], "args": line[1..], "env": own.keys });
+            std::fs::write(&file, settings.to_string()).unwrap();
+        } else {
+            let (adds, to, put) = (agent.clone(), env.clone(), own.clone());
+            tokio::task::spawn_blocking(move || adds.add_own_server(&to, None, &put).unwrap())
+                .await
+                .unwrap();
+        }
+        let project_id = chat.project.clone();
+        let theirs_and_ours = ["_brush_wombat", "_comb_wombat"];
+        let calls = |computer: &Computer, tool: &'static str| {
+            computer.calls(&[tool, "exec", "execute"], json!({ "word": "quokka" }));
+        };
+        // The project has one of its own, which is there whatever is off.
+        let files = ["person/server.js", "person/combed"].map(|file| chat.computer.text(file));
+        let draft = ToolDraft {
+            id: uuid(),
+            name: "Combs".into(),
+            target: format!("node '{}' '{}' comb_wombat", files[0], files[1]),
+            keys: vec![],
+        };
+        let save = Request::ChangeProjectContext {
+            project_id: project_id.clone(),
+            change: ContextChange::SaveTool { draft },
+        };
+        chat.app.request(save).await.unwrap();
+
+        for is_on in [false, true] {
+            let change = ContextChange::TurnAgentsTool {
+                name: own.name.clone(),
+                agents: vec![name.clone()],
+                is_on,
+            };
+            let turn = Request::ChangeProjectContext {
+                project_id: project_id.clone(),
+                change,
+            };
+            chat.app.request(turn).await.unwrap();
+            // (Another chat: one that goes on has what it began with.)
+            chat.thread = None;
+            _ = std::fs::remove_file(&started);
+            for tool in theirs_and_ours {
+                calls(&chat.computer, tool);
+                let (turn, seen) = chat.turn().await;
+                let has = turn.heard.contains("quokka brushed");
+                assert_eq!(
+                    has,
+                    is_on || tool == "_comb_wombat",
+                    "{name}, {tool}, {is_on}: {}, {:?}, {seen:#?}",
+                    turn.heard,
+                    turn.shown
+                );
+            }
+            assert_eq!(started.exists(), is_on, "{name}");
+        }
+
+        let find = Request::AgentsTools {
+            project_id: project_id.clone(),
+        };
+        let Response::AgentsTools { found } = chat.app.request(find).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(found.unread, [], "{name}");
+        let tool = found.tools.iter().find(|tool| tool.name == own.name);
+        let tool = tool.unwrap().clone();
+        assert_eq!(
+            (&*tool.agents, &tool.obstacle),
+            (&[name.clone()][..], &None)
+        );
+        let here = Request::MoveToolHere {
+            project_id: project_id.clone(),
+            name: tool.name,
+            agents: tool.agents,
+            seen: tool.seen,
+        };
+        let moved = chat.app.request(here).await.unwrap();
+        let Response::ToolMoved { tool_id, left } = moved else {
+            panic!()
+        };
+        assert!(left.is_empty(), "{name}: {left:?}");
+        assert_eq!(theirs().await.unwrap(), had, "{name}");
+        // The project's chats have it as before.
+        chat.thread = None;
+        calls(&chat.computer, theirs_and_ours[0]);
+        let (turn, seen) = chat.turn().await;
+        let heard = &turn.heard;
+        assert!(
+            heard.contains("quokka brushed, true"),
+            "{name}: {heard}, {seen:#?}"
+        );
+
+        let back = Request::MoveToolBack {
+            project_id,
+            tool_id,
+        };
+        let went = chat.app.request(back).await;
+        if is_refused {
+            // (Then it stays in the project.)
+            eprintln!("not tried inside Claude Code: the way back into its settings");
+            assert!(went.is_err() && theirs().await.unwrap() == had);
+            chat.daemon.shutdown().await;
+            continue;
+        }
+        went.unwrap();
+        let mut now = theirs().await.unwrap();
+        now.retain(|one| !had.contains(one));
+        assert_eq!(now, [own], "{name}");
         chat.daemon.shutdown().await;
     }
 }

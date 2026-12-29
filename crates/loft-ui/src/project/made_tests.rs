@@ -17,6 +17,8 @@ mod given_tests;
 mod market_tests;
 #[path = "models_tests.rs"]
 mod models_tests;
+#[path = "shared_tests.rs"]
+mod shared_tests;
 #[path = "tools_tests.rs"]
 mod tools_tests;
 
@@ -42,6 +44,12 @@ struct Kept {
     /// A comment is refused.
     refuses: bool,
     is_deleted: bool,
+    /// What a note said before (`v1`).
+    earlier: Option<(String, String)>,
+    /// How many times one was put back.
+    versions: usize,
+    /// Where its notes are on this computer.
+    notes_folder: Option<String>,
     /// How often a note was saved.
     saves: i64,
     /// Who made the artifacts.
@@ -58,6 +66,8 @@ struct Kept {
     folders_gone: Vec<WorkFolder>,
     /// The marketplace, and the plugins that were removed.
     shop: market_tests::Shop,
+    /// What the agents have in their own settings.
+    shared: shared_tests::Shared,
     /// It knows nothing of what a project is given, or can't read any of it.
     is_without_context: bool,
     /// Every request but the lists.
@@ -103,7 +113,12 @@ impl Kept {
         let gone: Vec<_> = (self.gone.iter())
             .map(|(file, _)| json!({"file": file, "version": {"id": "v", "at_ms": 0, "by": "t1"}}))
             .collect();
-        read(json!({"kind": "notes", "notes": {"notes": notes, "gone": gone}}))
+        let mut all = json!({"notes": notes, "gone": gone, "folder": self.notes_folder});
+        if let Some((file, _)) = &self.earlier {
+            let id = format!("v{}", self.versions + 1);
+            all["earlier"] = json!({file: [{"id": id, "at_ms": 0, "by": "the person"}]});
+        }
+        read(json!({"kind": "notes", "notes": all}))
     }
 
     fn one(&self, file: &str) -> Response {
@@ -192,6 +207,9 @@ impl Kept {
             | Request::AddMarketplace { .. }
             | Request::RemoveMarketplace { .. }
             | Request::RestoreMarketplace { .. } => self.sells(request),
+            Request::AgentsTools { .. }
+            | Request::MoveToolHere { .. }
+            | Request::MoveToolBack { .. } => self.shares(request),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -205,7 +223,9 @@ impl Kept {
                     ));
                 }
                 self.saves += 1;
-                self.notes.retain(|(f, _)| *f != file);
+                // (Over one of another name: it is called this now.)
+                let was = over.as_ref().map(|over| over.file.clone());
+                (self.notes).retain(|(f, _)| *f != file && Some(f) != was.as_ref());
                 self.notes.push((file.clone(), draft.body.clone()));
                 Ok(self.one(&file))
             }
@@ -213,6 +233,15 @@ impl Kept {
                 let at = self.notes.iter().position(|(f, _)| f == file).unwrap();
                 self.gone.push(self.notes.remove(at));
                 Ok(self.overview())
+            }
+            // (What it said until now is a version then.)
+            Request::RestoreNote { file, version, .. } if self.earlier.is_some() => {
+                assert_eq!(*version, format!("v{}", self.versions + 1));
+                self.versions += 1;
+                let (_, text) = self.earlier.as_mut().unwrap();
+                let note = self.notes.iter_mut().find(|(f, _)| f == file).unwrap();
+                std::mem::swap(&mut note.1, text);
+                Ok(self.one(file))
             }
             Request::RestoreNote { file, .. } => {
                 let at = self.gone.iter().position(|(f, _)| f == file).unwrap();
@@ -558,6 +587,75 @@ fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
     app.clicks("deleted notes");
     app.clicks("put back");
     assert_eq!(engine.borrow().notes.len(), 2);
+}
+
+#[gpui::test]
+fn a_note_in_the_context_tab_has_its_keys(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    let mut tabs = 0;
+    while !app.sees("name field") {
+        tabs += 1;
+        assert!(tabs < 60, "the note is never reached");
+        app.cx.simulate_keystrokes("tab");
+        app.cx.simulate_keystrokes("f2");
+        app.plays(200);
+    }
+    app.types("Uno");
+    app.cx.simulate_keystrokes("enter");
+    app.settles();
+    assert_eq!(engine.borrow().notes[0].0, "Uno.md");
+    assert!(app.sees("note Uno"));
+}
+
+#[gpui::test]
+fn a_notes_menu_puts_back_what_it_said_and_renames_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = notes(&["One", "Two"]);
+    kept.earlier = Some(("One.md".into(), "What it said".into()));
+    kept.notes_folder = Some("/notes".into());
+    let engine = app.has_made(kept);
+    app.clicks("tab Context");
+    let does = |app: &mut Shown, keys: &str| {
+        app.clicks_right("note One");
+        app.cx.simulate_keystrokes(keys);
+        app.plays(200);
+    };
+    // (By the pointer the other menu may open to the left.)
+    does(&mut app, "down down left enter");
+    assert_eq!(engine.borrow().notes[0].1, "What it said");
+    app.settles();
+    app.clicks("undo put back");
+    app.settles();
+    assert_eq!(engine.borrow().notes[0].1, "About One");
+    assert!(!app.sees("undo put back"));
+
+    // An agent writes in it while the person types its new name.
+    does(&mut app, "down down down down enter");
+    assert!(app.sees("name field"));
+    engine.borrow_mut().notes[0].1 = "The agent’s words".into();
+    app.types("Uno");
+    app.cx.simulate_keystrokes("enter");
+    app.settles();
+    let has = ("Uno.md".to_owned(), "The agent’s words".to_owned());
+    assert_eq!(engine.borrow().notes.last(), Some(&has));
+    assert_eq!(engine.borrow().notes.len(), 2);
+    assert!(app.sees("note Uno") && !app.sees("note One") && !app.sees("name field"));
+
+    // Esc leaves it as it was.
+    asked(&engine);
+    app.clicks_right("note Two");
+    app.cx.simulate_keystrokes("down down down enter");
+    app.types("Dos");
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.sees("note Two") && asked(&engine).is_empty());
+
+    app.clicks_right("note Two");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
+    assert!(!app.sees("note Two"));
 }
 
 #[gpui::test]

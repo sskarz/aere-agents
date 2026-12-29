@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio::time::Instant;
@@ -37,8 +37,8 @@ const TO_FINISH: Duration = Duration::from_secs(10);
 /// How often an agent that doesn't start is asked to delete its own copies,
 /// once for each start of the daemon.
 const START_TRIES: u32 = 3;
-/// So many of them are waited for at most.
-const MAX_OWED: usize = 300;
+/// So many of them are waited for at most: more than anybody deletes at once, and still a small file.
+const MAX_OWED: usize = 10_000;
 /// Worktrees looked into side by side.
 const LOOKS_AT_ONCE: usize = 4;
 const UNCOMMITTED: &str = "has changes that aren't committed";
@@ -67,9 +67,25 @@ pub(crate) struct Deleting {
     /// nobody writes in them any more.
     leaves: Mutex<HashSet<ThreadId>>,
     saved: Mutex<Option<Saved>>,
-    /// A window was there since this daemon started. (Only changed with
-    /// `saved` held.)
-    was_seen: AtomicBool,
+    /// The windows of the person's that are there now, each with a number of
+    /// its own. (Only changed with `saved` held.)
+    windows: Mutex<BTreeSet<u64>>,
+    /// Held while a fork gets what was said in the chat it is from: once.
+    pub adds_summary: Mutex<()>,
+}
+
+/// A window hears what happens as long as this is there.
+pub struct WindowListens(Weak<Core>, u64);
+
+impl Drop for WindowListens {
+    fn drop(&mut self) {
+        if let Some(core) = self.0.upgrade() {
+            core.deleting_saved(|_| {
+                lock(&core.deleting.windows).remove(&self.1);
+                ((), false)
+            });
+        }
+    }
 }
 
 /// One that Undo can still bring back.
@@ -81,6 +97,8 @@ struct Open {
     stops: Arc<tokio::sync::Mutex<()>>,
     is_gone: watch::Receiver<bool>,
     says_gone: watch::Sender<bool>,
+    /// The windows that were there when it was deleted.
+    windows: BTreeSet<u64>,
 }
 
 struct Going {
@@ -111,13 +129,23 @@ struct Ending {
     keepers: Vec<HarnessId>,
 }
 
+impl Ending {
+    /// Whether `thread` goes with it.
+    fn is_of(&self, thread: &Thread) -> bool {
+        is_of(&self.project, self.thread.as_ref(), thread)
+    }
+}
+
+/// Whether `thread` goes with `one`, or with all of `project`.
+fn is_of(project: &ProjectId, one: Option<&ThreadId>, thread: &Thread) -> bool {
+    *project == thread.project_id && one.is_none_or(|one| *one == thread.id)
+}
+
 impl Deleting {
     /// Whether `thread` is going for good now, too.
     pub(crate) fn goes_too(&self, thread: &Thread) -> bool {
-        lock(&self.going).values().any(|going| {
-            going.project == thread.project_id
-                && going.thread.as_ref().is_none_or(|its| *its == thread.id)
-        })
+        let is_it = |going: &Going| is_of(&going.project, going.thread.as_ref(), thread);
+        lock(&self.going).values().any(is_it)
     }
 }
 
@@ -131,9 +159,10 @@ struct FilesTold {
 }
 
 impl FilesTold {
-    /// Whether these are the ones, as they were.
+    /// Whether these are the ones, as they were. (Of so many that they weren't
+    /// all looked at, nobody knows.)
     fn are_all(&self, there: &workbenches::Beside) -> bool {
-        there.files == 0 && !there.has_more || there.mark == self.mark
+        !there.has_more && (there.files == 0 || there.mark == self.mark)
     }
 }
 
@@ -456,6 +485,8 @@ fn settle_own(dir: &Path, to: &Path, name: &str, told: &FilesTold) -> Option<Kep
             ..kept
         })
     };
+    let is_known_to_git =
+        |there: &workbenches::Beside| there.is_known_to_git || there.has_more && knows_git(dir);
     match there {
         Ok(there) if told.are_all(&there) => {
             let gone = std::fs::remove_dir_all(dir);
@@ -463,14 +494,18 @@ fn settle_own(dir: &Path, to: &Path, name: &str, told: &FilesTold) -> Option<Kep
             tracing::warn!(%err, "a deleted chat's folder stays");
             stays(dir, "couldn't be removed", true)
         }
-        Ok(there) if there.is_known_to_git => stays(dir, "has a copy that git knows in it", false),
+        Ok(there) if is_known_to_git(&there) => {
+            stays(dir, "has a copy that git knows in it", false)
+        }
         Ok(_) => {
             let kept = place_for(to, name).and_then(|place| {
                 std::fs::rename(dir, &place)?;
                 Ok(place)
             });
             match kept {
-                Ok(place) if told.count == 0 && !told.has_more => stays(&place, HAS_FILES, false),
+                // They were told that it is kept.
+                Ok(_) if told.has_more => None,
+                Ok(place) if told.count == 0 => stays(&place, HAS_FILES, false),
                 Ok(place) => stays(&place, "changed after you were asked", false),
                 Err(err) => {
                     tracing::warn!(%err, "a deleted chat's folder stays where it is");
@@ -483,6 +518,28 @@ fn settle_own(dir: &Path, to: &Path, name: &str, told: &FilesTold) -> Option<Kep
             stays(dir, "couldn't be looked through", true)
         }
     }
+}
+
+/// Whether git remembers where something in `dir` is, however much there is
+/// in it, or that can't be told.
+fn knows_git(dir: &Path) -> bool {
+    let mut look = vec![dir.to_owned()];
+    while let Some(dir) = look.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
+                return true;
+            };
+            if entry.file_name() != ".git" {
+                look.extend(kind.is_dir().then(|| entry.path()));
+            } else if workbenches::has_worktrees(&entry.path(), kind.is_dir()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Where something called `own` can go in the folder `to`.
@@ -546,6 +603,7 @@ impl Core {
     }
 
     fn deleting_saved<T>(&self, change: impl FnOnce(&mut Saved) -> (T, bool)) -> T {
+        crate::InStore::is_not_entered();
         self.deleting.saved(self.deleting_file().as_deref(), change)
     }
 
@@ -714,6 +772,11 @@ impl Core {
         // What can't be read isn't counted, and goes all the same.
         if let Ok(Response::Notes { notes, .. }) = self.list_notes(id).await {
             takes.notes = notes.notes.len() as u32;
+        }
+        if let Ok(kit) = self.kit_of(id)
+            && let Ok(tools) = kit.tools()
+        {
+            takes.moved_tools = tools.iter().filter(|it| it.origin.is_some()).count() as u32;
         }
         if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
             (takes.artifacts, takes.artifact_bytes) = (count, bytes);
@@ -901,6 +964,7 @@ impl Core {
             stops,
             is_gone,
             says_gone,
+            windows: lock(&self.deleting.windows).clone(),
         };
         lock(&self.deleting.open).insert(id.clone(), open);
         if let Err(err) = self.commit(events) {
@@ -1194,22 +1258,11 @@ impl Core {
         }
         let (said, _) = self.finish_one(&open.ending).await;
         open.says_gone.send_replace(true);
-        self.say_settled(Some(&id), said);
+        self.say_settled(Some((&id, &open.windows)), said);
         lock(&self.deleting.going).remove(&id);
         self.deleting.closes.notify_waiters();
         let said = self.ask_agents(&open.ending.keepers, Asks::Now).await;
-        self.say_settled(Some(&id), said);
-    }
-
-    fn say_settled(&self, id: Option<&DeletionId>, said: Option<(String, bool)>) {
-        if let Some((text, is_problem)) = said {
-            let id = id.cloned();
-            let _ = self.commit(vec![Event::DeleteSettled {
-                id,
-                text,
-                is_problem,
-            }]);
-        }
+        self.say_settled(Some((&id, &open.windows)), said);
     }
 
     /// What the person has to be told about it, and whether it is gone.
@@ -1463,40 +1516,65 @@ impl Core {
             endings.sort_by_key(|ending| ending.thread.is_none());
             for ending in endings {
                 let (said, _) = core.finish_one(&ending).await;
-                core.say_to_a_window(said);
+                core.say_settled(None, said);
             }
             let said = core.ask_agents(&[], Asks::Again).await;
-            core.say_to_a_window(said);
+            core.say_settled(None, said);
         })
     }
 
-    /// What the last daemon left is often finished before a window is there
-    /// to hear of it.
-    pub(crate) fn say_to_a_window(&self, said: Option<(String, bool)>) {
+    /// The person has to hear this: now, or as soon as a window is there.
+    /// `of`: the deletion it is about, and the windows that were there then.
+    /// The one it was deleted in says it, or any if that may be closed.
+    pub(crate) fn say_settled(
+        &self,
+        of: Option<(&DeletionId, &BTreeSet<u64>)>,
+        said: Option<(String, bool)>,
+    ) {
         let Some(said) = said else { return };
-        let is_heard = self.deleting_saved(|saved| {
-            let is_heard = self.deleting.was_seen.load(Ordering::Relaxed);
+        let now = self.deleting_saved(|saved| {
+            let now = lock(&self.deleting.windows).clone();
+            let is_heard = !now.is_empty();
             if !is_heard {
                 saved.unsaid.push(said.clone());
             }
-            (is_heard, !is_heard)
+            (now, !is_heard)
         });
-        if is_heard {
-            self.say_settled(None, Some(said));
+        if !now.is_empty() {
+            let its = of.filter(|(_, then)| !then.is_empty() && then.is_subset(&now));
+            self.say_now(its.map(|(id, _)| id), said);
         }
     }
 
+    /// Whether a window of the person's is there.
+    pub fn has_window(&self) -> bool {
+        !lock(&self.deleting.windows).is_empty()
+    }
+
+    fn say_now(&self, id: Option<&DeletionId>, (text, is_problem): (String, bool)) {
+        let id = id.cloned();
+        let _ = self.commit(vec![Event::DeleteSettled {
+            id,
+            text,
+            is_problem,
+        }]);
+    }
+
     /// A window of the person's hears what happens from here on.
-    pub fn window_listens(&self) {
+    #[must_use]
+    pub fn window_listens(self: &Arc<Self>) -> WindowListens {
+        static NUMBERS: AtomicU64 = AtomicU64::new(0);
+        let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
         let unsaid = self.deleting_saved(|saved| {
-            self.deleting.was_seen.store(true, Ordering::Relaxed);
+            lock(&self.deleting.windows).insert(number);
             let unsaid = std::mem::take(&mut saved.unsaid);
             let is_changed = !unsaid.is_empty();
             (unsaid, is_changed)
         });
         for said in unsaid {
-            self.say_settled(None, Some(said));
+            self.say_now(None, said);
         }
+        WindowListens(Arc::downgrade(self), number)
     }
 
     // MARK: The agents' own copies
@@ -1553,7 +1631,7 @@ impl Core {
             let of = (source.harness.to_string(), source.native_session_id.clone());
             tokio::spawn(async move {
                 let said = core.ask_agents(&[], Asks::Late(of)).await;
-                core.say_to_a_window(said);
+                core.say_settled(None, said);
             });
         }
     }
@@ -1566,17 +1644,24 @@ impl Core {
         asks: Asks,
     ) -> Option<(String, bool)> {
         let _asks = self.deleting.asks.lock().await;
-        // Another chat may go on with the same one.
-        let threads = self.with_store(|s| s.threads_and_aside()).ok()?;
-        let held: HashSet<_> = threads.iter().flat_map(sessions_of).collect();
-        // (That one goes once the fork has read it.)
-        let unread: HashSet<_> = threads.iter().filter_map(source_of).collect();
         let owed = self.deleting_saved(|saved| {
+            // (Whoever isn't in `saved.ending` any more isn't there either.)
+            let Ok(threads) = self.with_store(|s| s.threads_and_aside()) else {
+                return (Vec::new(), false);
+            };
+            let is_going = |thread: &&Thread| saved.ending.iter().any(|one| one.is_of(thread));
+            let (going, stay): (Vec<_>, Vec<_>) = threads.iter().partition(is_going);
+            // Another chat may go on with the same one.
+            let held: HashSet<_> = stay.into_iter().flat_map(sessions_of).collect();
+            // A fork has yet to read it, or it is of one that is just being
+            // deleted: its agent is asked after that.
+            let mut later: HashSet<_> = threads.iter().filter_map(source_of).collect();
+            later.extend(going.into_iter().flat_map(sessions_of));
             let before = saved.owed.len();
             let of = |one: &Owed| (one.agent.clone(), one.chat.clone());
             saved.owed.retain(|one| !held.contains(&of(one)));
             let is_asked = |one: &&Owed| {
-                !unread.contains(&of(one)) && !matches!(&asks, Asks::Late(only) if *only != of(one))
+                !later.contains(&of(one)) && !matches!(&asks, Asks::Late(only) if *only != of(one))
             };
             let now = saved.owed.iter().filter(is_asked);
             (now.cloned().collect::<Vec<_>>(), saved.owed.len() != before)

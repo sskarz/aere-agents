@@ -33,6 +33,8 @@ mod notes;
 mod plans;
 mod rules;
 #[cfg(unix)]
+mod shared;
+#[cfg(unix)]
 mod tools;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
@@ -144,6 +146,10 @@ struct Log {
     /// The agents that were started, each with its model, and the models
     /// they were given while they ran.
     ran_on: Vec<(&'static str, Option<String>)>,
+    /// An agent that is told to stop still takes its time.
+    is_slow_to_stop: bool,
+    /// What the project's files have every agent start.
+    brings: Vec<loft_harness::Brought>,
     /// The effort each was started with.
     efforts: Vec<Option<String>>,
     /// How many of them ended.
@@ -281,8 +287,13 @@ impl Harness for StandIn {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             client_session_id: true,
+            compact: true,
             ..Default::default()
         }
+    }
+
+    fn project_files(&self, _: &Path, _: &HashMap<String, String>) -> Vec<loft_harness::Brought> {
+        crate::lock(&self.log).brings.clone()
     }
 
     fn list_models(
@@ -359,7 +370,12 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             tokio::select! {
                 said = &mut turn => break Some(said),
                 command = ends.commands.recv() => match command {
-                    Some(SessionCommand::Interrupt) => break None,
+                    Some(SessionCommand::Interrupt) => {
+                        while crate::lock(&working.log).is_slow_to_stop {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        break None;
+                    }
                     Some(SessionCommand::Shutdown) | None => return,
                     Some(SessionCommand::Respond { native_request_id, decision, .. }) => {
                         let mut log = crate::lock(&working.log);
@@ -433,6 +449,8 @@ struct Machine {
     /// What turns wait for.
     turns: crate::TurnRules,
     git_wait: Duration,
+    /// A chat is made shorter before its next message, however short it is.
+    makes_shorter: bool,
 }
 
 impl Machine {
@@ -452,6 +470,7 @@ impl Machine {
             speed: SPEED,
             turns: crate::TurnRules::default(),
             git_wait: Duration::from_secs(10),
+            makes_shorter: false,
         }
     }
 
@@ -492,6 +511,11 @@ impl Machine {
         let program = self.path("agent").to_string_lossy().into_owned();
         for agent in [&mut config.harness.claude, &mut config.harness.codex] {
             agent.path.clone_from(&program);
+        }
+        if self.makes_shorter {
+            config.threads.compact_when_idle = true;
+            config.threads.compact_idle_minutes = 0;
+            config.threads.compact_min_tokens = 1;
         }
         let options = CoreOptions {
             config,

@@ -394,3 +394,33 @@ async fn a_program_that_reads_nothing_is_hung_up_on() {
         .expect("it is still connected");
     daemon.shutdown().await;
 }
+
+/// What the person has to be told waits for a window: this is what counts as
+/// one.
+#[tokio::test]
+async fn a_window_is_there_until_its_connection_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    let daemon = start(&paths).await;
+    let core = daemon.core.clone();
+    let until = async |is: bool| {
+        let comes = async {
+            while core.has_window() != is {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let comes = tokio::time::timeout(Duration::from_secs(5), comes).await;
+        comes.unwrap_or_else(|_| panic!("has_window isn't {is}"));
+    };
+    let (client, mut rx) = connect(&paths).await;
+    assert!(!core.has_window());
+    let sub = client.subscribe(Topic::Workspace);
+    let _ = next(&mut rx).await;
+    until(true).await;
+    client.unsubscribe(sub);
+    until(false).await;
+    client.subscribe(Topic::Workspace);
+    until(true).await;
+    drop((client, rx));
+    until(false).await;
+}

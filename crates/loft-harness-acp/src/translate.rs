@@ -8,9 +8,11 @@
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
 mod earlier;
+mod helpers;
 pub use earlier::Replay;
 
 use crate::subagents::SubagentNotice;
+use helpers::Helper;
 use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, says_nothing};
@@ -20,7 +22,7 @@ use loft_protocol::{
     RequestReply, Tokens, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// ACP protocol version we speak.
@@ -136,6 +138,8 @@ struct ToolState {
     /// The person said no to it, and the agent hasn't said since that it
     /// runs. It may never say what became of it.
     refused: bool,
+    /// The session of the helper whose step it is.
+    helper: Option<String>,
 }
 
 impl ToolState {
@@ -145,8 +149,8 @@ impl ToolState {
         if let Some(v) = s("name") {
             self.name = Some(v);
         }
-        if let Some(v) = s("title").filter(|t| !t.is_empty()) {
-            self.title = v;
+        if let Some(v) = helpers::title(u) {
+            self.title = v.to_owned();
         }
         if let Some(v) = s("kind") {
             self.kind = Some(v);
@@ -173,6 +177,9 @@ impl ToolState {
         }
         if let Some(v) = u.get("locations").and_then(Value::as_array) {
             self.locations = v.clone();
+        }
+        if let Some(v) = helpers::of(u) {
+            self.helper = Some(v);
         }
     }
 
@@ -258,6 +265,17 @@ struct OpenStream {
     message_id: Option<String>,
 }
 
+impl OpenStream {
+    fn ends(self) -> Out {
+        Out::Event(HarnessEvent::ItemCompleted {
+            native_id: self.native_id,
+            body: None,
+            tool_result: None,
+            status: ItemStatus::Completed,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Translator {
     /// Human name for messages ("OpenCode").
@@ -329,6 +347,10 @@ pub struct Translator {
     /// `session/load` in flight: its history replay is not re-emitted.
     replaying: bool,
     model_setting: Option<Setting>,
+    /// The model it is on until it agrees to those in `models_asked`, the
+    /// oldest first. What it was last asked for stands in `model_setting`.
+    model_held: String,
+    models_asked: VecDeque<String>,
     pub(crate) awaiting_models: bool,
     mode_setting: Option<Setting>,
     /// The `thought_level` option (OpenCode's `effort`). Its values depend
@@ -365,6 +387,9 @@ pub struct Translator {
     cost_at_start: Option<f64>,
     cost_now: Option<f64>,
     costs_from_zero: bool,
+    /// The turn began on a model that OpenCode's Go plan pays for. What it
+    /// says such a turn costs is the model's list price.
+    is_plan_s: bool,
     /// The whole session's tokens, from an agent that counts them
     /// (`usage_update.cumulativeUsage`).
     whole_tokens: Option<Tokens>,
@@ -405,6 +430,10 @@ pub struct Translator {
     autonomous_spoke: bool,
     /// Ready to finish the autonomous turn after a short quiet window.
     autonomous_settle: bool,
+    /// The agent's helpers, by their sessions.
+    helpers: BTreeMap<String, Helper>,
+    /// The agent tells when a helper ends.
+    tells_of_helpers: bool,
     /// Pending signals for the local Antigravity subagent transcript watcher.
     subagent_notices: Vec<SubagentNotice>,
 }
@@ -453,7 +482,9 @@ impl Translator {
     // -- outgoing -----------------------------------------------------------
 
     pub fn initialize(&mut self) -> Value {
-        self.request(Pending::Initialize, "initialize", initialize_params())
+        let mut params = initialize_params();
+        self.ask_of_helpers(&mut params);
+        self.request(Pending::Initialize, "initialize", params)
     }
 
     fn mcp_servers_json(&self) -> Value {
@@ -546,8 +577,12 @@ impl Translator {
             says.retain(|_| is_new);
         }
         says.extend(given::goes_without(&self.agent, &without));
-        let says = says.into_iter();
-        says.map(|text| Self::notice(NoticeLevel::Warning, text))
+        // (That is said of a chat that goes on, too: it may be new there.)
+        if !given.without.is_empty() && !self.is_given_in_its_settings {
+            says.push(given::leaves_none_out(&self.agent));
+        }
+        says.into_iter()
+            .map(|text| Self::notice(NoticeLevel::Warning, text))
             .collect()
     }
 
@@ -630,6 +665,7 @@ impl Translator {
         let prompt = prompt_blocks(text, &images);
         if self.active_prompt.is_none() {
             self.cost_at_start = self.cost_now;
+            self.is_plan_s = self.is_on_go();
         }
         let request = self.request(
             Pending::Prompt,
@@ -693,6 +729,9 @@ impl Translator {
         if self.modes.is_empty() && (is_picked || self.is_left_unsure()) {
             self.modes.clone_from(&self.known_modes);
         }
+        // (First, so that it is ready with the model that was picked, not with
+        // the agent's own.)
+        let model = self.apply_model(self.is_kiro);
         let mut out = vec![Out::Event(HarnessEvent::SessionReady {
             models,
             native_session_id: self.session_id.clone().unwrap_or_default(),
@@ -703,7 +742,6 @@ impl Translator {
                 .filter(|m| !m.is_empty()),
             slash_commands: vec![],
         })];
-        let model = self.apply_model(self.is_kiro);
         // A model switch resets effort. Reapply it when the switch is answered.
         let switching = model.iter().any(|o| matches!(o, Out::Send(_)));
         out.extend(model);
@@ -790,11 +828,12 @@ impl Translator {
             .map(background_tool_label)
             .collect();
         labels.extend(self.waiting_subagents.iter().cloned());
+        labels.extend(self.helpers_at_work());
         labels
     }
 
     fn sync_background_tasks(&mut self) -> Vec<Out> {
-        if !self.is_antigravity {
+        if !self.is_antigravity && !self.tells_of_helpers {
             return vec![];
         }
         let now = self.background_tasks();
@@ -811,6 +850,7 @@ impl Translator {
         self.autonomous_settle = false;
         self.interrupted = false;
         self.cost_at_start = self.cost_now;
+        self.is_plan_s = self.is_on_go();
         self.waiting_subagents.clear();
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnStarted);
@@ -1006,6 +1046,16 @@ impl Translator {
         Out::Send(Self::reply(open.rpc_id, result))
     }
 
+    /// The agent wants no answer to its request any more: a helper that asked
+    /// was stopped, say.
+    fn withdrawn(&mut self, id: &Value) -> Vec<Out> {
+        let resolved = self.approvals.withdraw(&id_string(id)).map(|native_id| {
+            // (The core has no more to say to it.)
+            Out::Event(HarnessEvent::RequestResolved { native_id })
+        });
+        resolved.into_iter().collect()
+    }
+
     fn cancel_approvals(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         let mut steps = Vec::new();
@@ -1163,9 +1213,37 @@ impl Translator {
             return vec![];
         }
         let req = self.setting_request(&setting, &value, Pending::SetModel);
+        if self.models_asked.is_empty() {
+            self.model_held = setting.current().to_owned();
+        }
+        self.models_asked.push_back(value.clone());
         setting.set_current(&value);
         self.model_setting = Some(setting);
         vec![Out::Send(req)]
+    }
+
+    /// The agent answered the oldest switch to another model. If the last one
+    /// asked for was refused, it is on the one before that.
+    fn model_answered(&mut self, agrees: bool) -> Vec<Out> {
+        let asked = self.models_asked.pop_front();
+        if agrees {
+            self.model_held = asked.unwrap_or_default();
+            return vec![];
+        }
+        let Some(setting) = self.model_setting.as_mut() else {
+            return vec![];
+        };
+        if !self.models_asked.is_empty() || self.model_held.is_empty() {
+            return vec![];
+        }
+        setting.set_current(&self.model_held);
+        // (Only what is known of it anew.)
+        vec![Out::Event(HarnessEvent::SessionReady {
+            models: vec![],
+            native_session_id: String::new(),
+            model: Some(self.model_held.clone()),
+            slash_commands: vec![],
+        })]
     }
 
     /// Ask the agent for `self.effort` (or, asked explicitly for none, its
@@ -1562,6 +1640,8 @@ impl Translator {
         match (method, v.get("id")) {
             (Some(m), Some(id)) => self.on_agent_request(m, id.clone(), params),
             (Some("session/update"), None) => self.on_session_update(params),
+            (Some("$/cancel_request"), None) => self.withdrawn(&params["requestId"]),
+            (Some(helpers::SAYS), None) if self.tells_of_helpers => self.on_helper(params),
             (Some(_), None) => vec![],
             (None, Some(id)) => self.on_response(id, v),
             (None, None) => vec![],
@@ -1604,6 +1684,7 @@ impl Translator {
                 self.takes_folders = caps
                     .pointer("/sessionCapabilities/additionalDirectories")
                     .is_some_and(Value::is_object);
+                self.hear_of_helpers(caps);
                 self.takes_words = self.is_antigravity
                     && caps.pointer("/_meta/antigravity/systemPrompt/append")
                         == Some(&Value::Bool(true));
@@ -1716,6 +1797,9 @@ impl Translator {
             Pending::SetModel | Pending::Setting | Pending::SetMode { .. } => {
                 self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
                 let mut out = Vec::new();
+                if kind == Pending::SetModel {
+                    out.extend(self.model_answered(true));
+                }
                 if let Pending::SetMode { to } = &kind {
                     match &mut self.mode_setting {
                         Some(setting) => setting.set_current(to),
@@ -1853,6 +1937,9 @@ impl Translator {
                     NoticeLevel::Warning,
                     format!("{}: {msg}", self.agent),
                 )];
+                if kind == Pending::SetModel {
+                    out.extend(self.model_answered(false));
+                }
                 out.extend(self.flush_queue());
                 out
             }
@@ -1958,6 +2045,11 @@ impl Translator {
         }
     }
 
+    fn is_on_go(&self) -> bool {
+        let model = self.model_setting.as_ref().map(Setting::current);
+        self.id == HarnessId::OPENCODE && model.is_some_and(aere_limits::opencode::is_on_go)
+    }
+
     /// What the turn that ends used, and the whole session. `None`: the agent
     /// doesn't say.
     fn turn_used(&mut self) -> Option<Usage> {
@@ -1977,6 +2069,7 @@ impl Translator {
         Some(Usage {
             cost_usd: cost.filter(|cost| *cost >= 0.0),
             whole: whole.map(Box::new),
+            at_rates: std::mem::take(&mut self.is_plan_s) || self.is_on_go(),
             ..counts.unwrap_or_default().usage(vec![])
         })
     }
@@ -1984,6 +2077,13 @@ impl Translator {
     fn end_turn(&mut self, status: TurnStatus, error: Option<String>) -> Vec<Out> {
         let usage = self.turn_used();
         let mut out = self.close_stream();
+        // Of a helper that nothing more is told of. After a turn that didn't
+        // end well a new part begins.
+        let goes_on = status == TurnStatus::Completed;
+        let silent = self.helpers.values_mut();
+        let silent = silent.filter(|helper| !(goes_on && helper.is_open));
+        let streams: Vec<_> = silent.filter_map(|helper| helper.stream.take()).collect();
+        out.extend(streams.into_iter().map(OpenStream::ends));
         // Whoever still waits hears no, and so does its step.
         out.extend(self.cancel_approvals());
         let held = !self.left_running.is_empty();
@@ -1993,6 +2093,7 @@ impl Translator {
             TurnStatus::Interrupted => ItemStatus::Declined,
             TurnStatus::Failed => ItemStatus::Failed,
         };
+        let mut go_on = Vec::new();
         for id in std::mem::take(&mut self.tool_order) {
             let Some(mut tool) = self.tools.remove(&id) else {
                 continue;
@@ -2000,7 +2101,13 @@ impl Translator {
             if tool.done {
                 continue;
             }
-            if tool.refused {
+            let helper = tool.helper.as_ref().map(|id| self.helpers.get(id));
+            if helper.flatten().is_some_and(|helper| helper.is_open) {
+                // It works on, and says how each step ends.
+                go_on.push((id, tool));
+                continue;
+            }
+            if tool.refused || helper.is_some() {
                 self.retire(&id);
             } else if status == TurnStatus::Completed
                 && tool.started
@@ -2035,6 +2142,10 @@ impl Translator {
             }));
         }
         self.tools.clear();
+        for (id, tool) in go_on {
+            self.tool_order.push(id.clone());
+            self.tools.insert(id, tool);
+        }
         if self.is_antigravity && status == TurnStatus::Interrupted {
             for id in std::mem::take(&mut self.background_order) {
                 let Some(tool) = self.background_tools.remove(&id) else {
@@ -2148,6 +2259,20 @@ impl Translator {
         }
         let u = p.get("update").unwrap_or(&Value::Null);
         let update_kind = u.get("sessionUpdate").and_then(Value::as_str);
+        if helpers::of(u).is_some()
+            && !matches!(
+                update_kind,
+                Some(
+                    "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "plan"
+                )
+            )
+        {
+            return vec![]; // what a helper costs, or is called
+        }
         // Slash commands arrive on new and resumed sessions alike (including
         // while `session/load` is replaying history).
         if update_kind == Some("available_commands_update") {
@@ -2349,14 +2474,19 @@ impl Translator {
     }
 
     fn close_stream(&mut self) -> Vec<Out> {
-        match self.stream.take() {
-            Some(s) => vec![Out::Event(HarnessEvent::ItemCompleted {
-                native_id: s.native_id,
-                body: None,
-                tool_result: None,
-                status: ItemStatus::Completed,
-            })],
-            None => vec![],
+        self.close_stream_of(None)
+    }
+
+    /// The agent's own, or that of one of its helpers.
+    fn close_stream_of(&mut self, helper: Option<&str>) -> Vec<Out> {
+        let stream = self.stream_of(helper).and_then(Option::take);
+        stream.into_iter().map(OpenStream::ends).collect()
+    }
+
+    fn stream_of(&mut self, helper: Option<&str>) -> Option<&mut Option<OpenStream>> {
+        match helper {
+            None => Some(&mut self.stream),
+            Some(id) => self.helpers.get_mut(id).map(|helper| &mut helper.stream),
         }
     }
 
@@ -2365,16 +2495,22 @@ impl Translator {
         if text.is_empty() {
             return vec![];
         }
+        let helper = helpers::of(u);
+        let parent = helper.as_ref().and_then(|id| self.step_of(id));
+        if helper.is_some() && parent.is_none() {
+            return vec![]; // nowhere to stand but in the agent's own answer
+        }
         let message_id = u
             .get("messageId")
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut out = Vec::new();
-        let same = self.stream.as_ref().is_some_and(|s| {
+        let open = self.stream_of(helper.as_deref()).and_then(|s| s.clone());
+        let mut open = open.filter(|s| {
             s.channel == channel && (message_id.is_none() || s.message_id == message_id)
         });
-        if !same {
-            out.extend(self.close_stream());
+        if open.is_none() {
+            out.extend(self.close_stream_of(helper.as_deref()));
             self.seq += 1;
             let (prefix, body) = match channel {
                 DeltaChannel::Reasoning => (
@@ -2394,17 +2530,20 @@ impl Translator {
             out.push(Out::Event(HarnessEvent::ItemStarted {
                 native_id: native_id.clone(),
                 body,
-                parent: None,
+                parent,
             }));
-            self.stream = Some(OpenStream {
+            open = Some(OpenStream {
                 native_id,
                 channel,
                 message_id,
             });
+            if let Some(stream) = self.stream_of(helper.as_deref()) {
+                stream.clone_from(&open);
+            }
         }
-        if let Some(s) = &self.stream {
+        if let Some(s) = open {
             out.push(Out::Event(HarnessEvent::ItemDelta {
-                native_id: s.native_id.clone(),
+                native_id: s.native_id,
                 channel,
                 text,
             }));
@@ -2413,12 +2552,12 @@ impl Translator {
     }
 
     fn start_tool(&mut self, id: &str, tool: &mut ToolState) -> Vec<Out> {
-        let mut out = self.close_stream();
+        let mut out = self.close_stream_of(tool.helper.as_deref());
         tool.started = true;
         out.push(Out::Event(HarnessEvent::ItemStarted {
             native_id: id.to_owned(),
             body: self.item_body(tool),
-            parent: None,
+            parent: tool.helper.as_ref().and_then(|id| self.step_of(id)),
         }));
         out
     }
@@ -2448,6 +2587,7 @@ impl Translator {
         // show them once they run (or ask for approval).
         if !tool.started && (!tool.is_pending() || tool.is_finished()) {
             out.extend(self.start_tool(&id, &mut tool));
+            self.may_go_on(&tool);
             if self.is_antigravity && tool.name.as_deref() == Some("invoke_subagent") {
                 let role = tool
                     .raw_input
@@ -2514,7 +2654,7 @@ impl Translator {
                         out.push(Out::Event(HarnessEvent::ToolOutput {
                             native_id: id.clone(),
                             result: ToolResult {
-                                output: "Async agent launched".to_owned(),
+                                output: helpers::RECEIPT.to_owned(),
                                 is_error: false,
                                 images: Vec::new(),
                             },
@@ -2571,6 +2711,12 @@ impl Translator {
                     _ => {}
                 }
             }
+            if let Some(session) = helpers::begun_by(&tool).filter(|_| !failed) {
+                out.extend(self.helper_begins(&id, &tool, session));
+                self.tools.insert(id, tool);
+                return out;
+            }
+            self.gets_no_more(&tool);
             out.push(Out::Event(HarnessEvent::ItemCompleted {
                 native_id: id.clone(),
                 body: Some(self.item_body(&tool)),
@@ -2661,7 +2807,12 @@ impl Translator {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let mut out = self.close_stream();
+        let helper = helpers::of(u);
+        let parent = helper.as_ref().and_then(|id| self.step_of(id));
+        if helper.is_some() && parent.is_none() {
+            return vec![];
+        }
+        let mut out = self.close_stream_of(helper.as_deref());
         self.seq += 1;
         let native_id = format!("acp:plan:{}", self.seq);
         out.push(Out::Event(HarnessEvent::ItemStarted {
@@ -2675,7 +2826,7 @@ impl Translator {
                 is_error: false,
                 images: Vec::new(),
             },
-            parent: None,
+            parent,
         }));
         out.push(Out::Event(HarnessEvent::ItemCompleted {
             native_id,
@@ -2759,11 +2910,15 @@ impl Translator {
             }
             self.autonomous_settle = false;
         }
-        out.extend(self.close_stream());
         let tool_id = p
             .get("toolCallId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // (OpenCode doesn't say which of its helpers asks, only leaves the
+        // step out. The answer goes on meanwhile.)
+        if tool_id.is_some() || self.helpers.is_empty() {
+            out.extend(self.close_stream());
+        }
         if let Some(id) = &tool_id
             && let Some(mut tool) = self.tools.remove(id)
         {
@@ -3626,6 +3781,10 @@ fn tool_images(tool: &ToolState) -> Vec<loft_harness::ToolImage> {
 /// Output text of a tool call: its content blocks (text, then diffs), else a
 /// textual `rawOutput`.
 fn tool_output(tool: &ToolState, cwd: &str) -> String {
+    if helpers::begun_by(tool).is_some() {
+        // Not what the agent is told about waiting for it.
+        return helpers::RECEIPT.to_owned();
+    }
     let text: Vec<String> = tool
         .content
         .iter()
@@ -3803,7 +3962,11 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
         _ if matches!(name, "todowrite" | "todo_write" | "TodoWrite") => {
             ("TodoWrite".to_owned(), ToolKind::Todo)
         }
-        _ if matches!(name, "task" | "Task" | "agent" | "invoke_subagent") => {
+        _ if matches!(
+            name,
+            "task" | "Task" | "agent" | "subagent" | "invoke_subagent"
+        ) =>
+        {
             ("Agent".to_owned(), ToolKind::Subagent)
         }
         _ if matches!(name, "ask_question" | "AskUserQuestion") => {
@@ -4011,6 +4174,11 @@ pub fn offered_efforts(result: &Value) -> Option<Vec<String>> {
         return None;
     };
     Some(values.into_iter().filter(|v| v != "default").collect())
+}
+
+/// Whether a session that the agent lists is one of its helpers'.
+pub fn is_helpers(session: &Value) -> bool {
+    helpers::of(session).is_some()
 }
 
 /// `initialize`'s params: what Agentloft is and what it offers the agent.
@@ -4582,6 +4750,127 @@ mod tests {
         let back = json!({"sessionUpdate": "usage_update", "used": 2, "size": 10,
             "cumulativeUsage": null});
         assert_eq!(turn(&[back]).unwrap().whole.unwrap().tokens, None);
+    }
+
+    /// Its turns are counted under that model, and it says whose plan pays.
+    #[test]
+    fn a_session_is_ready_with_the_model_that_was_picked() {
+        let ready_with = |picked: Option<&str>| {
+            let mut t = Translator::new(
+                "OpenCode",
+                "/tmp/probe".into(),
+                picked.map(str::to_owned),
+                None,
+                None,
+                vec![],
+            );
+            t.initialize();
+            t.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#,
+            );
+            let opened = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "S",
+                "configOptions": [{"id": "model", "category": "model", "type": "select",
+                    "currentValue": "opencode/own",
+                    "options": [{"value": "opencode/own"}, {"value": "opencode-go/picked"}]}]}});
+            let out = t.on_value(&opened);
+            let ready = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::SessionReady { model, .. } => model.clone(),
+                _ => None,
+            });
+            (ready.expect("a model"), sends(&out).len())
+        };
+        assert_eq!(ready_with(None), ("opencode/own".into(), 0));
+        let picked = ready_with(Some("opencode-go/picked"));
+        assert_eq!(picked, ("opencode-go/picked".into(), 1));
+        // One that isn't there any more.
+        let gone = ready_with(Some("opencode/gone"));
+        assert_eq!(gone, ("opencode/own".into(), 0));
+    }
+
+    /// It stays on the model it had, and its turns are counted under that.
+    #[test]
+    fn a_model_the_agent_refuses_is_not_the_one_it_is_on() {
+        let mut t = ready();
+        let values = ["own", "one", "two"].map(str::to_owned);
+        t.model_setting = Some(Setting::ConfigOption {
+            id: "model".into(),
+            current: "own".into(),
+            values: values.to_vec(),
+        });
+        let picks = |t: &mut Translator, model: &str| {
+            let out = t.set_model(Some(model.into()));
+            sends(&out)[0]["id"].as_u64().unwrap()
+        };
+        let answers = |t: &mut Translator, id: u64, agrees: bool| {
+            let mut answer = json!({"jsonrpc": "2.0", "id": id});
+            match agrees {
+                true => answer["result"] = json!({}),
+                false => answer["error"] = json!({"code": -1, "message": "no"}),
+            }
+            let out = t.on_value(&answer);
+            let said = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::SessionReady {
+                    model,
+                    models,
+                    native_session_id,
+                    ..
+                } => {
+                    assert!(models.is_empty() && native_session_id.is_empty());
+                    model.clone()
+                }
+                _ => None,
+            });
+            let now = t.model_setting.as_ref().unwrap().current().to_owned();
+            (now, said)
+        };
+        let id = picks(&mut t, "one");
+        let own = "own".to_owned();
+        assert_eq!(answers(&mut t, id, false), (own.clone(), Some(own)));
+        // Two at once: the first is taken, the second isn't.
+        let (first, second) = (picks(&mut t, "one"), picks(&mut t, "two"));
+        assert_eq!(answers(&mut t, first, true), ("two".into(), None));
+        let one = "one".to_owned();
+        assert_eq!(answers(&mut t, second, false), (one.clone(), Some(one)));
+        // And the other way round.
+        let (first, second) = (picks(&mut t, "two"), picks(&mut t, "own"));
+        assert_eq!(answers(&mut t, first, false), ("own".into(), None));
+        assert_eq!(answers(&mut t, second, true), ("own".into(), None));
+    }
+
+    /// OpenCode says each token's list price, also where its Go plan pays.
+    #[test]
+    fn what_the_go_plan_pays_for_is_not_spent() {
+        let used = |models: [&str; 2]| {
+            let on = |model: &str| Setting::ConfigOption {
+                id: "model".into(),
+                current: model.into(),
+                values: Vec::new(),
+            };
+            let mut t = ready();
+            t.id = HarnessId::OPENCODE.into();
+            t.model_setting = Some(on(models[0]));
+            t.start_turn("x");
+            t.on_line(&update(
+                json!({"sessionUpdate": "usage_update", "used": 1, "size": 10,
+                "cost": {"amount": 0.5, "currency": "USD"}}),
+            ));
+            // Another one was picked meanwhile.
+            t.model_setting = Some(on(models[1]));
+            let id = t.active_prompt.unwrap();
+            let end = json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}});
+            let out = t.on_line(&end.to_string());
+            let used = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::TurnCompleted { usage, .. } => usage.clone(),
+                _ => None,
+            });
+            let used = used.expect("the turn says its cost");
+            (used.cost_usd, used.at_rates)
+        };
+        let (go, balance) = ("opencode-go/glm-5.3", "opencode/glm-5.3");
+        assert_eq!(used([go, go]), (Some(0.5), true));
+        assert_eq!(used([go, balance]), (Some(0.5), true));
+        assert_eq!(used([balance, go]), (Some(0.5), true));
+        assert_eq!(used([balance, balance]), (Some(0.5), false));
     }
 
     #[test]
@@ -7154,6 +7443,7 @@ mod tests {
                     file: None,
                 }),
                 folders: vec!["/docs".into()],
+                without: Vec::new(),
                 skills: Some(loft_harness::given::Skills {
                     root: "/copy".into(),
                     folder: "/copy/.agents/skills".into(),

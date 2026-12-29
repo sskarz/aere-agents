@@ -13,6 +13,7 @@ pub mod events;
 pub mod fake;
 pub mod given;
 pub mod modes;
+pub mod own;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
@@ -470,6 +471,22 @@ pub struct Offered {
     pub modes: Vec<loft_protocol::ModeInfo>,
 }
 
+/// Asks a program that still runs how much of its plan is used, in the form
+/// [`Harness::plan_limits`] answers in, and ends it. So does dropping this.
+/// Blocking, both.
+pub type AskPlan = Box<dyn FnOnce() -> anyhow::Result<serde_json::Value> + Send>;
+
+/// How an agent says how much of its plan is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaysPlan {
+    /// In the chat's session (`SessionCommand::Limits`), if it does at all.
+    InSession,
+    /// Its program is started for the question (`Harness::plan_limits`).
+    Apart,
+    /// The plan doesn't pay for this model.
+    NotOf,
+}
+
 pub trait Harness: Send + Sync + 'static {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> Capabilities;
@@ -540,13 +557,56 @@ pub trait Harness: Send + Sync + 'static {
     }
     /// Put what pays on each of `models`, which a session listed, for an
     /// agent where it goes by the model. Blocking (starts the CLI briefly).
+    /// The program it started can then still say how much of its plan is
+    /// used, if it is one that says that so.
     fn say_who_pays(
         &self,
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
         _models: &mut [loft_protocol::ModelInfo],
+    ) -> anyhow::Result<Option<AskPlan>> {
+        Ok(None)
+    }
+    /// How it says what a chat on `model` has used of its plan.
+    fn says_plan(&self, _model: Option<&str>) -> SaysPlan {
+        SaysPlan::InSession
+    }
+    /// The MCP servers in the person’s own settings for it, for every folder:
+    /// none of one folder’s, a plugin’s or an account’s.
+    /// None of them is started. `None`: it has no such list, or there is no
+    /// such program here. Blocking.
+    fn own_servers(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+    ) -> anyhow::Result<Option<Vec<own::OwnServer>>> {
+        Ok(None)
+    }
+    /// Whether a chat that is started with the person's `args` can go without
+    /// the server `name` of those (`Given::without`).
+    fn can_go_without(&self, _args: &[String], _name: &str) -> bool {
+        self.takes().without
+    }
+    /// Puts one there. What they say afterwards counts, not this answer: a
+    /// program that ran out of time may have done it. No key is on a command
+    /// line, but the error may have one in it. Blocking.
+    fn add_own_server(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _server: &own::OwnServer,
     ) -> anyhow::Result<()> {
-        Ok(())
+        anyhow::bail!("It takes no servers.")
+    }
+    /// Takes that very one out of them, as above. Another one that has its
+    /// name by now stays, where the settings are changed by us.
+    fn remove_own_server(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _server: &own::OwnServer,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("It has no servers.")
     }
     /// Slash commands and skills for `cwd`, without a session. Blocking
     /// (may start the CLI briefly). Empty = they come with the session.

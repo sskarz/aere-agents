@@ -354,7 +354,14 @@ async fn a_daemon_that_stops_leaves_the_new_chat() {
     assert!(stored.unwrap().is_none());
     assert_eq!(lead.coordinator(), new);
     lead.person(&thread.id, "do: report The roof is on.").await;
-    lead.person(&new, "How is it?").await;
+    // (In line, if the news has begun a turn already.)
+    let ask = Request::Enqueue {
+        thread_id: new.clone(),
+        text: "How is it?".into(),
+        attachments: vec![],
+        answers: None,
+    };
+    lead.core().handle(ask).await.unwrap();
     until("the new one hears it", || {
         let told = lead.told(&new);
         told.iter()
