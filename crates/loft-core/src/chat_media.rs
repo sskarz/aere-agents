@@ -26,7 +26,8 @@ use crate::{Core, CoreResult, internal, lock};
 use address::{is_open, is_refused, may_be_asked, most_of, place, site, web_address};
 use format::Format;
 use loft_protocol::{
-    Event, Item, ItemBody, ItemStatus, MediaFound, MediaKind, Thread, ThreadId, ToolKind,
+    Event, Item, ItemBody, ItemStatus, MediaFound, MediaKind, Thread, ThreadId, ThreadWorkspace,
+    ToolKind,
 };
 use places::Places;
 use sha2::Digest as _;
@@ -394,6 +395,11 @@ impl Core {
             let mut folders = vec![folder];
             if !thread.cwd.is_empty() {
                 folders.push(thread.cwd.clone().into());
+            }
+            folders.extend(thread.folder.iter().map(PathBuf::from));
+            // (An entry of a workbench is a link to the folder, or a copy of it.)
+            if let ThreadWorkspace::Workbench { parts, .. } = &thread.workspace {
+                folders.extend(parts.iter().map(|part| PathBuf::from(&part.folder)));
             }
             folders.extend(project.map(|project| PathBuf::from(project.root_path)));
             folders.extend(home.iter().flat_map(|home| places::agents_folders(home)));

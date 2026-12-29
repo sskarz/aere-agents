@@ -270,6 +270,35 @@ fn a_chat_there_is_read_and_written_to(cx: &mut TestAppContext) {
     assert!(app.place().is_some(), "a page isn't left by Esc");
 }
 
+/// Its files aren't on this computer, and a picture on the web is a link.
+#[gpui::test]
+fn pictures_in_a_chat_there_are_only_named(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let store = app.store.clone();
+    (app.cx).update(|window, cx| crate::windows::has_store(window, &store, cx));
+    app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
+    app.clicks("chat c on Mac mini");
+    let mut chat = said("c", "chats");
+    let Snapshot::Thread { items, .. } = &mut chat else {
+        unreachable!()
+    };
+    let text = "![Mine](/work/a.png)\n\n![One](https://a.example/1.png)";
+    items[1].body = ItemBody::AssistantMessage { text: text.into() };
+    app.hears_chat("c", chat);
+    app.stands_there(
+        "c",
+        json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "ready"}),
+    );
+    app.clicks("media line /work/a.png");
+    assert_eq!(app.cx.opened_url(), None);
+    app.clicks("media line https://a.example/1.png");
+    let opened = app.cx.opened_url();
+    assert_eq!(opened.as_deref(), Some("https://a.example/1.png"));
+    let sent = built::sent();
+    let asked = |request: &&Request| matches!(request, Request::FindMedia { .. });
+    assert_eq!(sent.iter().filter(asked).count(), 0);
+}
+
 #[gpui::test]
 fn what_couldnt_be_sent_stands_in_the_box_again(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);

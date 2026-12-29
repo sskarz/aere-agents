@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-use super::text::read;
+use super::text::{Growing, read};
 use super::*;
 
 /// The Markdown with its comments as `{words|address}`.
@@ -115,6 +115,13 @@ fn pictures_stand_under_their_text() {
         ("**Before: ![a](1)**", "**Before:**\n{a|1}\n"),
         ("So **![a](1) it** is", "So **it** is\n{a|1}\n"),
         ("A ![a](1) *b*", "A *b*\n{a|1}\n"),
+        ("![a](1) <me@example.com>", "<me@example.com>\n\n{a|1}\n"),
+        ("Code `a\n![x](y)` ![b](2)", "Code `a\n![x](y)`\n{b|2}\n"),
+        ("Code `a\nb` ![b](2) `c`", "Code `a\nb` `c`\n{b|2}\n"),
+        (
+            "> Code `a\n> ![x](y)` ![b](2)",
+            "> Code `a\n> ![x](y)`\n> {b|2}\n",
+        ),
         // No words are lost with an address that isn't one.
         (
             "![x](<a.png> is broken, see (this) ok",
@@ -250,13 +257,71 @@ fn there_is_a_most() {
     let (left, comment) = made.split_once('\n').unwrap();
     assert_eq!(read(comment).unwrap().1.len(), 40);
     assert_eq!(left.matches("!\\[a](1)").count(), 10);
-    // Many that never close are given up on.
-    let open = "![".repeat(200_000);
-    let begun = std::time::Instant::now();
-    let _ = set_apart(&open);
-    assert!(begun.elapsed() < Duration::from_secs(20));
     let long = format!("![{}](1)", "w".repeat(1_000));
     assert_eq!(read(&set_apart(&long)).unwrap().1[0].words.len(), 300);
+}
+
+/// Text made to hold the window: just under what is still read, and far over it.
+#[test]
+fn hostile_text_is_read_soon_or_left_as_it_is() {
+    for (part, under) in [
+        ("![", 1_999),
+        ("[", 1_990),
+        ("[a](", 1_990),
+        ("*a*", 2_400),
+        ("<!-- ", 199),
+        ("<? ", 199),
+        ("a\n", 1_990),
+        ("| a \n", 1_990),
+        ("\n", 9_000),
+        ("a\n\n", 4_500),
+        ("> ", 31),
+        ("- ", 31),
+        ("1. ", 31),
+    ] {
+        let begun = std::time::Instant::now();
+        let text = |many: usize| format!("![a](1)\n\n{}![b](2)", part.repeat(many));
+        assert!(set_apart(&text(under)).starts_with("<!--"), "{part}");
+        let left = set_apart(&text(100_000)).into_owned();
+        assert_eq!(left, text(100_000).replace("![", "!\\["), "{part}");
+        let mut growing = Growing::default();
+        for many in [under, under + 1, 100_000] {
+            growing.grows(&text(many));
+        }
+        // (It takes some milliseconds. What it must not be is minutes.)
+        assert!(begun.elapsed() < Duration::from_secs(30), "{part}");
+    }
+}
+
+/// An answer comes word by word: what is shown goes on where it was, only its last block is read again, and at the end it is what it is when
+/// read whole.
+#[test]
+fn an_answer_that_is_written_goes_on() {
+    let text = "Two pictures: ![a](1) and **![b](2) this**.\n\n![c](3)\n\n- one ![d](4)\n- ![e](5)\n- three\n\n> said ![f](6)\n\n\
+        | a | b |\n|---|---|\n| ![g](7) | c |\n\n```\n![x](y)\n```\nEnd `![x\n](y)` ![h](8)\n\n";
+    let (mut growing, mut shown, mut replaced) = (Growing::default(), String::new(), 0);
+    for (at, c) in text.char_indices() {
+        let arrived = crate::items::arrived(&text[..at + c.len_utf8()]);
+        let now = growing.grows(arrived).unwrap().into_owned();
+        replaced += usize::from(!now.starts_with(&shown));
+        shown = now;
+    }
+    assert_eq!(shown, set_apart(text));
+    // (All of it anew only where a picture's text begins and ends.)
+    assert!(replaced <= 8 * 2, "{replaced}");
+    // What is settled isn't read again.
+    assert!(growing.last(text) < 30, "{}", growing.last(text));
+    // Another text begins anew.
+    assert_eq!(
+        growing.grows("![a](1)\n\n").unwrap(),
+        set_apart("![a](1)\n\n")
+    );
+
+    // One block that is long is read again now and then.
+    let list = "- one ![a](1)\n".repeat(3_000);
+    let mut growing = Growing::default();
+    let read = (1..list.len() / 14).filter(|n| growing.grows(&list[..n * 14]).is_some());
+    assert!(read.count() < 1_300);
 }
 
 #[test]

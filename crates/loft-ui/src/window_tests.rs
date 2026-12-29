@@ -176,8 +176,12 @@ impl<'a> Shown<'a> {
 
     /// The agent goes on writing its answer in this chat.
     fn writes(&mut self, name: &str, words: usize) {
+        self.writes_this(name, &vec![" more"; words]);
+    }
+
+    fn writes_this(&mut self, name: &str, words: &[&str]) {
         let state = self.state(name);
-        for _ in 0..words {
+        for word in words {
             state.update(self.cx, |state, cx| {
                 let last = state.model.as_ref().unwrap().items.last().unwrap();
                 let ItemBody::AssistantMessage { text } = &last.body else {
@@ -188,7 +192,7 @@ impl<'a> Shown<'a> {
                     item_id: last.id.clone(),
                     channel: DeltaChannel::Text,
                     offset: text.len(),
-                    text: " more".into(),
+                    text: (*word).into(),
                 };
                 state.apply_delta(&delta, cx);
             });

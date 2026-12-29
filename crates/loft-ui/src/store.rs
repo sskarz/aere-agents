@@ -5068,7 +5068,7 @@ impl ThreadState {
             model.older = older;
         }
         for item in &items {
-            self.sync_markdown(&item.id, &item.body, cx);
+            self.sync_markdown(item, cx);
             self.sync_view(item, cx);
         }
         if items.iter().any(is_card) {
@@ -5169,7 +5169,7 @@ impl ThreadState {
         let bookmark = self.scroll_bookmark(top);
         self.merge_keeping_cards(items.clone());
         for item in &items {
-            self.sync_markdown(&item.id, &item.body, cx);
+            self.sync_markdown(item, cx);
             self.sync_view(item, cx);
         }
         tracing::debug!(items = items.len(), "a subagent's steps came");
@@ -5847,6 +5847,7 @@ impl ThreadState {
             (top, self.scroll_bookmark(top))
         });
         self.markdown.clear();
+        self.media.growing.clear();
         self.named.clear();
         // What was fetched besides went with the old model.
         self.steps_asked.clear();
@@ -5939,7 +5940,7 @@ impl ThreadState {
         let changed = match &env.event {
             Event::ItemUpserted { item } => {
                 if self.markdown.contains_key(&item.id) || item.status == ItemStatus::InProgress {
-                    self.sync_markdown(&item.id, &item.body, cx);
+                    self.sync_markdown(item, cx);
                 }
                 self.sync_view(item, cx);
                 if item.status != ItemStatus::InProgress
@@ -5997,7 +5998,10 @@ impl ThreadState {
         if let ItemBody::AssistantMessage { text } = &item.body {
             // `set_text` appends incrementally when the new text extends the old.
             let shown = crate::items::arrived(text);
-            Self::sync_markdown_text(&mut self.markdown, &item.id, shown, cx);
+            let growing = self.media.growing.entry(item.id.clone()).or_default();
+            if let Some(shown) = growing.grows(shown) {
+                Self::show_markdown(&mut self.markdown, &item.id, &shown, cx);
+            }
             // A chunk that may close an inline code span, on a daemon
             // elsewhere: what is in it might be a file there.
             if self.elsewhere && delta.text.contains('`') {
@@ -6176,9 +6180,15 @@ impl ThreadState {
     }
 
     /// Keep a markdown document per assistant message in sync with its text.
-    fn sync_markdown(&mut self, id: &ItemId, body: &ItemBody, cx: &mut Context<Self>) {
-        if let ItemBody::AssistantMessage { text } = body {
-            Self::sync_markdown_text(&mut self.markdown, id, text, cx);
+    fn sync_markdown(&mut self, item: &loft_protocol::Item, cx: &mut Context<Self>) {
+        let id = &item.id;
+        if let ItemBody::AssistantMessage { text } = &item.body {
+            if item.status == ItemStatus::InProgress {
+                self.grow_markdown(id, text, cx);
+            } else {
+                self.media.growing.remove(id);
+                Self::sync_markdown_text(&mut self.markdown, id, text, cx);
+            }
             self.ask_which_are_files(id, text, cx);
         }
     }
@@ -6251,7 +6261,23 @@ impl ThreadState {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let text = &*crate::media::set_apart(text);
+        Self::show_markdown(markdown, id, &crate::media::set_apart(text), cx);
+    }
+
+    /// A reply that is still being written.
+    fn grow_markdown(&mut self, id: &ItemId, text: &str, cx: &mut Context<Self>) {
+        let growing = self.media.growing.entry(id.clone()).or_default();
+        if let Some(shown) = growing.grows(text) {
+            Self::show_markdown(&mut self.markdown, id, &shown, cx);
+        }
+    }
+
+    fn show_markdown(
+        markdown: &mut HashMap<ItemId, Entity<TextViewState>>,
+        id: &ItemId,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         match markdown.get(id) {
             Some(md) => md.update(cx, |md, cx| md.set_text(text, cx)),
             None => {

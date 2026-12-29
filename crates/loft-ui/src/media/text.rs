@@ -15,8 +15,16 @@ const MOST: usize = 40;
 const MOST_WORDS: usize = 300;
 /// A line of openers that never close isn't read to its end again and again.
 const MOST_MISSED: usize = 8;
-/// The parser takes long over thousands that never close.
+/// The parser's time grows with the square of these, so more of them in one paragraph would hold the window.
 const MOST_OPENED: usize = 2_000;
+const MOST_MARKS: usize = 5_000;
+const MOST_COMMENTS: usize = 200;
+const MOST_LINES: usize = 2_000;
+/// In the whole answer.
+const MOST_LINES_IN_ALL: usize = 10_000;
+const FURTHEST_IN: usize = 200;
+/// One block that is longer isn't read again with each word that comes.
+const MOST_AT_ONCE: usize = 16 * 1024;
 /// Quotes and lists in one another.
 const MOST_DEEP: usize = 32;
 static STARTS: LazyLock<String> =
@@ -25,20 +33,131 @@ const ENDS: &str = "-->";
 
 /// `text` with its pictures set apart.
 pub(crate) fn set_apart(text: &str) -> Cow<'_, str> {
-    if !text.contains("![") && !text.contains("<img") {
-        return text.into();
+    match has_pictures(text) {
+        true => Growing::default().read(text).into(),
+        false => text.into(),
     }
-    if is_too_much(text) {
-        return text.replace("![", "!\\[").into();
-    }
-    let mut made = Made::of(text);
-    made.blocks(&parsed(text), 0);
-    made.rest();
-    made.out.into()
 }
 
+fn has_pictures(text: &str) -> bool {
+    text.contains("![") || text.contains("<img")
+}
+
+/// An answer while it is written: only its last block is read again when more comes, nothing before that can change.
+#[derive(Default)]
+pub(crate) struct Growing {
+    /// How the answer begins, as far as it is read for good, and what is left of that.
+    begins: String,
+    so_far: SoFar,
+    /// How long the answer was when it was last read.
+    length: usize,
+}
+
+impl Growing {
+    /// `text` so far, with its pictures set apart. Those of the last block come with what follows it, so that what is written goes on where
+    /// it was. `None`: it stays as it was, a block this long is read again only when there is a good part more of it.
+    pub(crate) fn grows<'a>(&mut self, text: &'a str) -> Option<Cow<'a, str>> {
+        if !has_pictures(text) {
+            return Some(text.into());
+        }
+        let last = text.len().saturating_sub(self.begins.len());
+        if last > MOST_AT_ONCE && self.length <= text.len() && text.len() < self.length + last / 16
+        {
+            return None;
+        }
+        self.length = text.len();
+        Some(self.made(text, true).into())
+    }
+
+    /// How much of `text` is read again with what comes next.
+    #[cfg(test)]
+    pub(super) fn last(&self, text: &str) -> usize {
+        text.len() - self.begins.len()
+    }
+
+    /// `text`, which is whole.
+    pub(super) fn read(&mut self, text: &str) -> String {
+        self.made(text, false)
+    }
+
+    fn made(&mut self, text: &str, is_growing: bool) -> String {
+        if !text.starts_with(&self.begins) {
+            (self.begins, self.so_far) = Default::default();
+        }
+        let text = &text[self.begins.len()..];
+        let mut made = Made {
+            text,
+            done: 0,
+            so_far: self.so_far.clone(),
+        };
+        if has_pictures(text) && is_too_much(text) {
+            made.end();
+            made.so_far.out.push_str(&text.replace("![", "!\\["));
+            return made.so_far.out;
+        }
+        if has_pictures(text) {
+            let nodes = parsed(text);
+            let mut last_ones = &nodes[..];
+            if let [before @ .., last] = &nodes[..]
+                && !before.is_empty()
+                && let Some(last) = range(last)
+                // (A line that isn't whole yet can still go on what stands above it: `*`, then `**so**`.)
+                && text[last.start..].contains('\n')
+            {
+                made.blocks(before, 0);
+                made.up_to_block(text[..last.start].rfind('\n').map_or(0, |end| end + 1));
+                self.begins.push_str(&text[..made.done]);
+                self.so_far = made.so_far.clone();
+                last_ones = &nodes[before.len()..];
+            }
+            made.blocks(last_ones, 0);
+        }
+        made.up_to(text.len());
+        if !is_growing {
+            made.end();
+        }
+        made.so_far.out
+    }
+}
+
+/// Whether the parser would take long over it. (No answer that somebody reads is like that.)
 fn is_too_much(text: &str) -> bool {
-    text.matches("![").nth(MOST_OPENED).is_some()
+    let (mut lines, mut opened, mut marks, mut comments) = (0, 0, 0, 0);
+    text.split('\n').enumerate().any(|(n, line)| {
+        if n > MOST_LINES_IN_ALL {
+            return true;
+        }
+        let words = line.trim_start();
+        if words.is_empty() {
+            (lines, opened, marks, comments) = (0, 0, 0, 0);
+            return false;
+        }
+        lines += 1;
+        opened += line.bytes().filter(|c| *c == b'[').count();
+        marks += line.bytes().filter(|c| matches!(c, b'*' | b'_')).count();
+        comments += line.matches("<!").count() + line.matches("<?").count();
+        lines > MOST_LINES
+            || opened > MOST_OPENED
+            || marks > MOST_MARKS
+            || comments > MOST_COMMENTS
+            || line.len() - words.len() > FURTHEST_IN
+            || is_deep(line)
+    })
+}
+
+/// Whether more quotes and lists begin in this line than anybody writes.
+fn is_deep(line: &str) -> bool {
+    let is_mark = |word: &str| {
+        let digits = word.trim_end_matches(['.', ')']);
+        matches!(word, "-" | "*" | "+")
+            || word.starts_with('>')
+            || digits.len() < word.len() && digits.bytes().all(|c| c.is_ascii_digit())
+    };
+    let marks = line
+        .split_ascii_whitespace()
+        .take_while(|word| is_mark(word));
+    let quotes = |word: &str| word.bytes().take_while(|c| *c == b'>').count().max(1);
+    marks.map(quotes).sum::<usize>() > MOST_DEEP
 }
 
 fn parsed(text: &str) -> Vec<Node> {
@@ -62,19 +181,37 @@ fn range(node: &Node) -> Option<Range<usize>> {
     Some(at.start.offset..at.end.offset)
 }
 
-/// What is written so far.
 struct Made<'a> {
     text: &'a str,
     /// How much of it is written.
     done: usize,
+    so_far: SoFar,
+}
+
+/// What is written.
+#[derive(Clone)]
+struct SoFar {
     out: String,
     waiting: Option<Waiting>,
+    /// How many more may stand in the answer.
     left: usize,
     /// How many came before, in the whole answer.
     before: usize,
 }
 
+impl Default for SoFar {
+    fn default() -> Self {
+        Self {
+            out: String::new(),
+            waiting: None,
+            left: MOST,
+            before: 0,
+        }
+    }
+}
+
 /// Pictures that stand under what comes last, and before what they stand; the empty lines after it.
+#[derive(Clone)]
 struct Waiting {
     /// `None`: their line has begun.
     prefix: Option<String>,
@@ -93,18 +230,7 @@ struct Read {
     under: Vec<Named>,
 }
 
-impl<'a> Made<'a> {
-    fn of(text: &'a str) -> Self {
-        Self {
-            text,
-            done: 0,
-            out: String::with_capacity(text.len()),
-            waiting: None,
-            left: MOST,
-            before: 0,
-        }
-    }
-
+impl Made<'_> {
     fn blocks(&mut self, nodes: &[Node], depth: usize) {
         if depth > MOST_DEEP {
             return;
@@ -148,15 +274,24 @@ impl<'a> Made<'a> {
         };
         let read = match node {
             Node::Html(html) => only_pictures(&html.value)
-                .filter(|found| found.len() <= self.left)
+                .filter(|found| found.len() <= self.so_far.left)
                 .map(|above| {
-                    self.left -= above.len();
+                    self.so_far.left -= above.len();
                     Read {
                         above,
                         ..Read::default()
                     }
                 }),
-            _ => read_block(own, is_table, is_heading, &mut self.left),
+            _ => {
+                let mut codes = Vec::new();
+                codes_in(node, 0, &mut codes);
+                let own = Own {
+                    text: own,
+                    at: at.start,
+                    codes: &codes,
+                };
+                read_block(own, is_table, is_heading, &mut self.so_far.left)
+            }
         };
         let Some(read) = read else {
             return true;
@@ -175,15 +310,15 @@ impl<'a> Made<'a> {
         }
         self.done = at.end;
         if has_words {
-            if self.waiting.is_some() {
+            if self.so_far.waiting.is_some() {
                 self.end();
-                self.out.push_str(&under);
+                self.so_far.out.push_str(&under);
             }
-            self.out.push_str(&read.rest);
+            self.so_far.out.push_str(&read.rest);
         }
         if !read.under.is_empty() {
             let is_html = |line: &str| line.trim_start_matches([' ', '\t', '>']).starts_with('<');
-            self.waiting = Some(Waiting {
+            self.so_far.waiting = Some(Waiting {
                 prefix: Some(under),
                 found: read.under,
                 blanks: String::new(),
@@ -191,7 +326,7 @@ impl<'a> Made<'a> {
             });
         }
         // The end of its line is written with them.
-        if self.waiting.is_some() {
+        if self.so_far.waiting.is_some() {
             let after = &self.text[self.done..];
             let line = after.trim_start_matches([' ', '\t', '\r']);
             if line.starts_with('\n') {
@@ -204,9 +339,8 @@ impl<'a> Made<'a> {
     /// `found` stand in the place of the words that begin at `start`: with those that wait right above.
     fn stands_at(&mut self, start: usize, under: &str, found: Vec<Named>) {
         let between = &self.text[self.done..start];
-        let is_blank = |text: &str| text.bytes().all(|c| b" \t\r\n>".contains(&c));
         let (lines, line) = between.split_at(between.rfind('\n').map_or(0, |end| end + 1));
-        if let Some(waiting) = &mut self.waiting
+        if let Some(waiting) = &mut self.so_far.waiting
             && is_blank(between)
             && waiting.prefix.as_deref() == Some(under)
         {
@@ -219,10 +353,10 @@ impl<'a> Made<'a> {
         self.end();
         let begins = !is_blank(line);
         if begins {
-            self.out.push_str(line);
+            self.so_far.out.push_str(line);
         }
         self.done = start;
-        self.waiting = Some(Waiting {
+        self.so_far.waiting = Some(Waiting {
             prefix: (!begins).then(|| under.to_owned()),
             found,
             blanks: String::new(),
@@ -233,36 +367,65 @@ impl<'a> Made<'a> {
     fn up_to(&mut self, at: usize) {
         if at > self.done {
             self.end();
-            self.out.push_str(&self.text[self.done..at]);
+            self.so_far.out.push_str(&self.text[self.done..at]);
             self.done = at;
         }
     }
 
     /// The block they stand under ended.
     fn end(&mut self) {
-        let Some(waiting) = self.waiting.take() else {
+        let Some(waiting) = self.so_far.waiting.take() else {
             return;
         };
         if let Some(prefix) = &waiting.prefix {
-            if !self.out.is_empty() && !self.out.ends_with('\n') {
-                self.out.push('\n');
+            if !self.so_far.out.is_empty() && !self.so_far.out.ends_with('\n') {
+                self.so_far.out.push('\n');
             }
             if waiting.is_after_blank {
-                self.out.push_str(prefix.trim_end());
-                self.out.push('\n');
+                self.so_far.out.push_str(prefix.trim_end());
+                self.so_far.out.push('\n');
             }
-            self.out.push_str(prefix);
+            self.so_far.out.push_str(prefix);
         }
-        self.out.push_str(&written(self.before, &waiting.found));
-        self.before += waiting.found.len();
-        self.out.push('\n');
-        self.out.push_str(&waiting.blanks);
+        self.so_far
+            .out
+            .push_str(&written(self.so_far.before, &waiting.found));
+        self.so_far.before += waiting.found.len();
+        self.so_far.out.push('\n');
+        self.so_far.out.push_str(&waiting.blanks);
     }
 
-    fn rest(&mut self) {
-        self.up_to(self.text.len());
-        self.end();
+    /// Up to the line at `at` that a block begins with: pictures in it can stand with those that wait.
+    fn up_to_block(&mut self, at: usize) {
+        let between = &self.text[self.done.min(at)..at];
+        match &mut self.so_far.waiting {
+            Some(waiting) if is_blank(between) => {
+                waiting.blanks.push_str(between);
+                self.done = self.done.max(at);
+            }
+            _ => self.up_to(at),
+        }
     }
+}
+
+fn is_blank(text: &str) -> bool {
+    text.bytes().all(|c| b" \t\r\n>".contains(&c))
+}
+
+/// Where code stands in the words of `node`.
+fn codes_in(node: &Node, depth: usize, codes: &mut Vec<Range<usize>>) {
+    if let Node::InlineCode(_) = node {
+        codes.extend(range(node));
+    } else if depth <= MOST_DEEP {
+        let children = node.children().into_iter().flatten();
+        children.for_each(|child| codes_in(child, depth + 1, codes));
+    }
+}
+
+/// Where the code ends that `at` is in.
+fn code_end(codes: &[Range<usize>], at: usize) -> Option<usize> {
+    let code = codes[..codes.partition_point(|code| code.start <= at)].last()?;
+    (at < code.end).then_some(code.end)
 }
 
 /// What a line under one that begins with `prefix` begins with, to stand in the same lists and quotes.
@@ -284,8 +447,22 @@ fn under(prefix: &str) -> String {
     under
 }
 
+/// The words of a block.
+struct Own<'a> {
+    text: &'a str,
+    /// Where they begin.
+    at: usize,
+    /// Where code stands, as counted for `at`.
+    codes: &'a [Range<usize>],
+}
+
 /// `None` if nothing in it changes.
-fn read_block(own: &str, is_table: bool, is_heading: bool, left: &mut usize) -> Option<Read> {
+fn read_block(own: Own, is_table: bool, is_heading: bool, left: &mut usize) -> Option<Read> {
+    let Own {
+        text: own,
+        at: mut line_at,
+        codes,
+    } = own;
     let mut read = Read::default();
     let mut is_changed = false;
     // (The line under a heading's words.)
@@ -297,12 +474,15 @@ fn read_block(own: &str, is_table: bool, is_heading: bool, left: &mut usize) -> 
         let words = if read.rest.is_empty() { line } else { words };
         let at = line.len() - words.len();
         let words = words.trim_end();
-        let taken = match picture_tag(words) {
+        let words_at = line_at + at;
+        line_at += line.len();
+        let tag = picture_tag(words).filter(|_| code_end(codes, words_at).is_none());
+        let taken = match tag {
             Some(one) if *left > 0 => {
                 *left -= 1;
                 Some((String::new(), vec![one]))
             }
-            _ => take(words, left, is_table),
+            _ => take(words, words_at, codes, left, is_table),
         };
         let is_first = read.rest.is_empty();
         // (`<br>` between pictures would begin a block of HTML, and it shows nothing.)
@@ -347,11 +527,11 @@ fn read_block(own: &str, is_table: bool, is_heading: bool, left: &mut usize) -> 
 fn is_only_tags(text: &str) -> bool {
     let mut left = text.trim_start();
     while let Some(tag) = left.strip_prefix('<') {
-        let is_tag = tag.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic());
-        let Some(end) = tag
-            .find('>')
-            .filter(|end| is_tag && !tag[..*end].contains(':'))
-        else {
+        // (`<me@example.com>` and `<https://b.com>` are links.)
+        let name = tag.trim_start_matches('/');
+        let after = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+        let is_tag = after.len() < name.len() && after.starts_with(['>', '/', ' ', '\t']);
+        let Some(end) = tag.find('>').filter(|_| is_tag) else {
             return false;
         };
         left = tag[end + 1..].trim_start();
@@ -389,7 +569,14 @@ fn only_pictures(block: &str) -> Option<Vec<Named>> {
 
 /// `text` without its pictures, and the pictures; `None` if nothing in it is changed. Not in `code`, and not `\![escaped]`. One that can't
 /// be read, or is too many, is left as it is written. In a table a cell keeps the words.
-fn take(text: &str, left: &mut usize, keeps_words: bool) -> Option<(String, Vec<Named>)> {
+/// `text_at` and `codes` as in [`Own`].
+fn take(
+    text: &str,
+    text_at: usize,
+    codes: &[Range<usize>],
+    left: &mut usize,
+    keeps_words: bool,
+) -> Option<(String, Vec<Named>)> {
     if !text.contains("![") {
         return None;
     }
@@ -398,9 +585,14 @@ fn take(text: &str, left: &mut usize, keeps_words: bool) -> Option<(String, Vec<
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
+        if let Some(end) = code_end(codes, text_at + at) {
+            let end = (end - text_at).min(text.len());
+            out.push_str(&text[at..end]);
+            at = end;
+            continue;
+        }
         let end = match bytes[at] {
             b'\\' => next_char(text, at + 1),
-            b'`' => after_code(bytes, at),
             b'!' | b'[' => {
                 let may_be = *left > 0 && misses < MOST_MISSED;
                 if let Some((one, end)) = may_be.then(|| picture_at(text, at)).flatten() {
@@ -500,21 +692,6 @@ fn plainly(text: &str) -> String {
 fn next_char(text: &str, at: usize) -> usize {
     let rest = text.get(at..).unwrap_or_default();
     at.min(text.len()) + rest.chars().next().map_or(0, char::len_utf8)
-}
-
-/// Where the code that begins at `at` ends; without an end only its marks count.
-fn after_code(bytes: &[u8], at: usize) -> usize {
-    let run = |at: usize| bytes[at..].iter().take_while(|c| **c == b'`').count();
-    let length = run(at);
-    let mut end = at + length;
-    while end < bytes.len() {
-        match run(end) {
-            0 => end += 1,
-            here if here == length => return end + here,
-            here => end += here,
-        }
-    }
-    at + length
 }
 
 /// `![words](address "title")` or `[![words](picture)](address)` at `at`, and the place after it.
@@ -641,8 +818,12 @@ fn whole(nodes: &[Node], text: &str, done: usize, depth: usize, out: &mut String
             let own = range(node).filter(|at| at.start >= done);
             if let Some((at, own)) = own.and_then(|at| Some((at.clone(), text.get(at)?))) {
                 out.push_str(&text[done..at.start]);
+                let mut codes = Vec::new();
+                codes_in(node, 0, &mut codes);
+                let mut line_at = at.start;
                 for line in own.split_inclusive('\n') {
-                    without_whole(line, out);
+                    without_whole(line, line_at, &codes, out);
+                    line_at += line.len();
                 }
                 done = at.end;
             }
@@ -653,13 +834,18 @@ fn whole(nodes: &[Node], text: &str, done: usize, depth: usize, out: &mut String
     done
 }
 
-fn without_whole(line: &str, out: &mut String) {
+fn without_whole(line: &str, line_at: usize, codes: &[Range<usize>], out: &mut String) {
     let bytes = line.as_bytes();
     let (mut at, mut misses) = (0, 0);
     while at < bytes.len() {
+        if let Some(end) = code_end(codes, line_at + at) {
+            let end = (end - line_at).min(line.len());
+            out.push_str(&line[at..end]);
+            at = end;
+            continue;
+        }
         let end = match bytes[at] {
             b'\\' => next_char(line, at + 1),
-            b'`' => after_code(bytes, at),
             b'!' if bytes[at..].starts_with(b"![") && misses < MOST_MISSED => {
                 match picture_at(line, at) {
                     Some((one, end)) if super::is_data(&one.target) => {
