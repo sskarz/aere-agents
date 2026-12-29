@@ -804,6 +804,7 @@ impl Core {
                 }),
                 most,
                 answers: None,
+                is_typed: false,
             }
         };
         let counted = if forward {
@@ -891,6 +892,7 @@ impl Core {
             }),
             most: Some(writer(&caller.me)),
             answers: None,
+            is_typed: false,
         };
         match self.deliver(&to.id, message).await {
             Ok(true) => Ok(words::sent_to_project(&other.name, words::Reached::Busy)),
@@ -930,6 +932,7 @@ impl Core {
             // the same: what it writes is marked as an agent's.
             most: None,
             answers: None,
+            is_typed: false,
         };
         match self.deliver(&to.id, message).await {
             Ok(_) => Ok(words::asked_coordinator()),
