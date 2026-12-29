@@ -2957,6 +2957,42 @@ async fn who_is_done_choosing_is_not_waited_for_again() {
     d.turns(2).await;
 }
 
+/// The agent that was picked from the person's phone didn't get their message,
+/// and the one before has the thread again. Nobody chooses any more then, and
+/// what other agents wrote goes to that one.
+#[tokio::test]
+async fn going_back_ends_the_choosing_and_keeps_the_line() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    let before = d.thread();
+    d.pick(CODEX).await;
+    assert!(d.told("two", &before).await.unwrap());
+    d.is_through().await;
+    d.turns(1).await;
+    d.core.device_goes_back(before.clone(), None).await.unwrap();
+    d.turns(2).await;
+    let sent = d.sent().pop().unwrap();
+    assert!(
+        sent.starts_with("claude") && sent.ends_with("two"),
+        "{sent}"
+    );
+    assert_eq!(d.queue(), []);
+
+    // The person's own that came since was for the agent they picked.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    let before = d.thread();
+    d.pick(CODEX).await;
+    assert!(d.told("two", &before).await.unwrap());
+    d.enqueue("mine").await;
+    let back = d.core.device_goes_back(before, None).await;
+    assert_eq!(back.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(d.thread().harness.as_str(), CODEX);
+}
+
 /// Who stops a chat while they choose an agent for it has stopped it.
 #[tokio::test]
 async fn a_stop_ends_the_choosing_too() {

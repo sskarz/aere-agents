@@ -37,7 +37,11 @@ pub trait Engine: Send + Sync + 'static {
         had: Option<String>,
     ) -> BoxFuture<'_, Result<(), ErrorBody>>;
 
-    /// The same for a project.
+    /// `to`, made by [`Engine::goes_on`], has its first message, and nothing runs in `from`: that one is put away, and what is for it
+    /// goes to `to` from here on, also what agents wrote that waits there.
+    fn went_on(&self, from: ThreadId, to: ThreadId) -> BoxFuture<'_, Result<(), ErrorBody>>;
+
+    /// A new project with the id that the device made, as for a chat.
     fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>>;
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>>;
@@ -50,6 +54,9 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The agents it can start, whether they are installed or not.
     fn agents(&self) -> Vec<HarnessId>;
+
+    /// Whether the settings here say how new chats with it begin.
+    fn has_usual(&self, agent: &HarnessId) -> bool;
 
     /// How a new chat with the agent begins where nobody picked anything: the person's own settings here.
     fn usual(&self, agent: &HarnessId) -> Usual;

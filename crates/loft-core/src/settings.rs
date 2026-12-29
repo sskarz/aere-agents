@@ -34,6 +34,11 @@ const AGENTS: &[&str] = &[
     HarnessId::COPILOT,
 ];
 
+/// Whether the settings here say how `agent` works. (Not one that the person added by hand, which isn't changed from here.)
+pub fn has_settings(agent: &HarnessId) -> bool {
+    AGENTS.contains(&agent.as_str())
+}
+
 /// What a setting holds.
 #[derive(Clone, Copy)]
 enum Kind {

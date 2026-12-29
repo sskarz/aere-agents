@@ -12,9 +12,9 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ContextChange, ErrorBody, ErrorCode, Event, HarnessId, KeyAnswer, KeyChange, KeyService,
-    LocalServer, PermissionMode, ProjectId, Response, SecretString, ServiceKey, Thread, ThreadId,
-    ThreadStatus,
+    ContextChange, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, KeyAnswer, KeyChange,
+    KeyService, LocalServer, PermissionMode, ProjectId, Response, SecretString, ServiceKey, Thread,
+    ThreadId, ThreadParent, ThreadStatus,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -204,6 +204,57 @@ impl Core {
             Response::Forked { thread, .. } => Ok((thread, true)),
             _ => Err(crate::internal("the chat wasn't forked")),
         }
+    }
+
+    /// `to`, which goes on from `from` ([`Core::device_goes_on`]), has its
+    /// first message: `from` is put away, and what is for it goes to `to`,
+    /// what agents wrote that waits there first of all. Asked for twice it
+    /// does what is left of that.
+    pub async fn device_went_on(
+        self: &Arc<Self>,
+        from: &ThreadId,
+        to: &ThreadId,
+    ) -> CoreResult<()> {
+        let next = self.load_thread(to)?;
+        let is_its = |parent: &ThreadParent| {
+            parent.thread_id == *from && matches!(parent.kind, ForkKind::Handoff | ForkKind::Native)
+        };
+        if next.role.is_some() || !next.parent.as_ref().is_some_and(is_its) {
+            let why = "that chat doesn't go on from it";
+            return Err(ErrorBody::new(ErrorCode::BadRequest, why));
+        }
+        if self.load_thread(from)?.status != ThreadStatus::Archived {
+            self.archive_thread(from, false).await?;
+        }
+        let from = from.clone();
+        self.thread_call(to, |reply| ThreadCmd::TakeOver { from, reply })
+            .await?;
+        Ok(())
+    }
+
+    /// Thread `id`, or the chat that took its place once it was put away.
+    /// `None`: it is gone, and nobody did.
+    pub(crate) fn now_in(&self, id: &ThreadId) -> CoreResult<Option<Thread>> {
+        let is_there = |thread: &Thread| thread.status != ThreadStatus::Archived;
+        let first = self.with_store(|s| s.thread(id))?;
+        if let Some(thread) = first.filter(is_there) {
+            return Ok(Some(thread));
+        }
+        let all = self.with_store(|s| s.threads())?;
+        let mut id = id.clone();
+        // (Each is newer than the one before.)
+        for _ in 0..all.len() {
+            let next = all.iter().filter(|thread| {
+                let parent = thread.parent.as_ref();
+                parent.is_some_and(|parent| parent.took_over && parent.thread_id == id)
+            });
+            match next.max_by_key(|thread| thread.created_at_ms) {
+                Some(thread) if is_there(thread) => return Ok(Some(thread.clone())),
+                Some(thread) => id = thread.id.clone(),
+                None => break,
+            }
+        }
+        Ok(None)
     }
 
     /// The agent that a device picked for a thread didn't get its message:

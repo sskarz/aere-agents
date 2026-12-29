@@ -898,6 +898,9 @@ pub struct ThreadParent {
     /// (still linked: who started it can follow it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// It took the parent's place: what was for that one is for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_over: bool,
     /// What a native fork goes on from, until its own first turn is done: the
     /// parent may be deleted before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]

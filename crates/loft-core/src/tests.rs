@@ -6587,6 +6587,53 @@ async fn automation_reuse_thread_appends_turns_to_same_thread() {
     assert_eq!(turns.len(), 2);
 }
 
+/// Outside projects another agent goes on in a chat of its own, which takes the place of the one before.
+#[tokio::test]
+async fn an_automation_goes_on_in_the_chat_that_took_over() {
+    let f = fixture();
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = Request::CreateChat {
+        harness: harness.clone(),
+        folder: None,
+        own_copy: false,
+    };
+    let Ok(Response::Thread { thread: chat }) = f.core.handle(chat).await else {
+        panic!("no chat");
+    };
+    let spec = serde_json::json!({
+        "name": "Check", "prompt": "check", "project_id": chat.project_id, "harness": harness,
+        "schedule": { "kind": "interval", "minutes": 60 }, "enabled": false, "worktree": false,
+        "reuse_thread": true,
+    });
+    let save = Request::SaveAutomation {
+        id: None,
+        spec: serde_json::from_value(spec).unwrap(),
+        from: None,
+    };
+    let Ok(Response::Automation { automation }) = f.core.handle(save).await else {
+        panic!("no automation");
+    };
+    let runs_in = async || {
+        let id = automation.id.clone();
+        let ran = f.core.handle(Request::RunAutomation { id }).await;
+        let Ok(Response::Thread { thread }) = ran else {
+            panic!("{ran:?}");
+        };
+        wait_for(&f.core, &thread.id, turn_done).await;
+        thread.id
+    };
+    let first = runs_in().await;
+    let next = ThreadId::new();
+    let fork = f
+        .core
+        .fork_thread(next.clone(), &first, None, true, None)
+        .await;
+    fork.unwrap();
+    assert_eq!(runs_in().await, first);
+    f.core.device_went_on(&first, &next).await.unwrap();
+    assert_eq!(runs_in().await, next);
+}
+
 #[tokio::test]
 async fn prompts_save_list_and_delete_round_trip() {
     use loft_protocol::PromptScope;

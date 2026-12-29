@@ -390,6 +390,11 @@ pub(crate) enum ThreadCmd {
         before: Box<Thread>,
         reply: Reply,
     },
+    /// This chat takes the place of `from`, which it was forked from and which is put away: what waits there waits here.
+    TakeOver {
+        from: loft_protocol::ThreadId,
+        reply: Reply,
+    },
     Rename {
         title: String,
         reply: Reply,
@@ -1695,6 +1700,9 @@ impl ThreadActor {
             ThreadCmd::GoesBack { before, reply } => {
                 let _ = reply.send(self.go_back(*before));
             }
+            ThreadCmd::TakeOver { from, reply } => {
+                let _ = reply.send(self.take_over(from));
+            }
             ThreadCmd::Reverted {
                 ordinal,
                 files,
@@ -1991,6 +1999,56 @@ impl ThreadActor {
         if waits {
             self.core.line_stopped(&self.thread.id);
         } else if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+            self.core.begin_soon(&self.thread.id);
+        }
+        Ok(Response::Ok)
+    }
+
+    /// (The person's own words stay in the chat that they wrote them in.)
+    fn take_over(&mut self, from: loft_protocol::ThreadId) -> CoreResult<Response> {
+        // How the last turn ended says what comes now.
+        self.write_end()?;
+        let line = self.core.with_store(|s| s.queue(&from))?;
+        let (stays, comes): (Vec<_>, Vec<_>) = line.into_iter().partition(|m| m.is_persons());
+        let is_known = self.thread.parent.as_ref().is_some_and(|p| p.took_over);
+        if comes.is_empty() && is_known {
+            return Ok(Response::Ok);
+        }
+        let mut thread = self.thread.clone();
+        if let Some(parent) = thread.parent.as_mut().filter(|p| p.thread_id == from) {
+            parent.took_over = true;
+        } else {
+            return Err(internal("it isn't that one's fork"));
+        }
+        let mut events = vec![Event::ThreadUpdated {
+            thread: thread.clone(),
+        }];
+        let had = self.queue.len();
+        if !comes.is_empty() {
+            self.queue.extend(comes.into_iter().map(|mut message| {
+                message.is_held = message
+                    .most
+                    .as_ref()
+                    .is_some_and(|by| has_more(&thread, by));
+                message
+            }));
+            events.push(self.queue_now());
+            events.push(Event::QueueUpdated {
+                thread_id: from,
+                queue: stays,
+            });
+        }
+        if let Err(err) = self.core.commit(events) {
+            self.queue.truncate(had);
+            return Err(err);
+        }
+        self.thread = thread;
+        // (A turn that runs says at its end what comes next.)
+        if self.turn.is_none()
+            && !self.is_clear()
+            && self.queue.iter().all(|m| m.from.is_some())
+            && self.core.ended_well(&self.thread.id)
+        {
             self.core.begin_soon(&self.thread.id);
         }
         Ok(Response::Ok)

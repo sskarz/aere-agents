@@ -54,6 +54,8 @@ pub struct State {
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
     pub works_after: Option<ThreadId>,
+    /// One that the settings here say nothing of.
+    pub by_hand: Option<HarnessId>,
     /// It is usually not installed.
     pub has_opencode: bool,
     /// None is installed.
@@ -658,6 +660,7 @@ impl Engine for Fake {
                     turn_id: None,
                     kind: ForkKind::Handoff,
                     detached: false,
+                    took_over: false,
                     source: None,
                 }),
                 // Its mode is that of the one before.
@@ -681,6 +684,19 @@ impl Engine for Fake {
                 .did
                 .push(format!("back to {}, had {had:?}", before.harness));
             state.happen(Event::ThreadUpdated { thread: before });
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn went_on(&self, from: ThreadId, to: ThreadId) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            state.did.push(format!("{from} went on as {to}"));
+            let before = state.threads.iter().find(|thread| thread.id == from);
+            let mut thread = before.expect("a chat").clone();
+            thread.status = loft_protocol::ThreadStatus::Archived;
+            state.happen(Event::ThreadUpdated { thread });
             Ok(())
         }
         .boxed()
@@ -738,6 +754,10 @@ impl Engine for Fake {
         ["claude", "codex", "opencode"]
             .map(|kind| HarnessId(kind.into()))
             .into()
+    }
+
+    fn has_usual(&self, agent: &HarnessId) -> bool {
+        Some(agent) != self.state().by_hand.as_ref()
     }
 
     fn usual(&self, _: &HarnessId) -> Usual {

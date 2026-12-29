@@ -544,17 +544,17 @@ async fn a_chat_outside_projects_goes_on_as_one_of_its_own() {
             ..
         },
         Request::Enqueue { thread_id, .. },
-        Request::ArchiveThread {
-            thread_id: before,
-            force: false,
-        },
     ] = &told[..]
     else {
         panic!("{told:?}");
     };
-    assert_eq!((thread_id.as_str(), before.as_str()), (NEW, PLAIN));
-    let did = format!("codex goes on from {PLAIN}");
-    assert_eq!(room.engine.state().did.last(), Some(&did));
+    assert_eq!(thread_id.as_str(), NEW);
+    let did = std::mem::take(&mut room.engine.state().did);
+    let (goes, went) = (
+        format!("codex goes on from {PLAIN}"),
+        format!("{PLAIN} went on as {NEW}"),
+    );
+    assert_eq!(did[did.len() - 2..], [goes, went]);
     // Its answer got lost, and the one before is gone since.
     let gone = ThreadId(PLAIN.into());
     let gone = loft_protocol::Event::ThreadDeleted { thread_id: gone };
@@ -562,6 +562,7 @@ async fn a_chat_outside_projects_goes_on_as_one_of_its_own() {
     room.wait(SECOND).await;
     assert_eq!(room.press(conn, &from("d2", PLAIN, json!({}))).await, None);
     assert_eq!(room.engine.told(), []);
+    assert!(room.engine.state().did.is_empty());
 
     let mut room = Room::new();
     let mac = room.come_in(&Phone::new(DeviceKind::Mac)).await;
@@ -626,6 +627,106 @@ async fn the_one_before_isnt_put_away_while_it_is_at_work() {
     assert_eq!(room.press(conn, &press).await, None);
     let told = room.engine.told();
     assert!(matches!(&told[..], [Request::Enqueue { .. }]), "{told:?}");
+    let state = room.engine.state();
+    assert!(!state.did.iter().any(|did| did.contains("went on as")));
+}
+
+/// What agents wrote and still waits there isn't shown on a phone, and nobody there could take it out: it keeps no other agent away.
+#[tokio::test]
+async fn what_agents_wrote_doesnt_keep_another_agent_away() {
+    let mut room = Room::new();
+    for chat in [CHAT, PLAIN] {
+        let waits = json!({ "id": 7, "text": "Done.", "queued_at_ms": 1, "from": { "who": "coordinator" } });
+        let waits = serde_json::from_value(waits).expect("a message");
+        let mut state = room.engine.state();
+        state.queues.push((ThreadId(chat.into()), vec![waits]));
+    }
+    let conn = room.phone().await;
+    room.engine.told();
+    let next = json!({ "agent": "codex", "picks": {} });
+    assert_eq!(room.press(conn, &go_on("a", Some(CHAT), next)).await, None);
+    let told = room.engine.told();
+    assert!(matches!(told[0], Request::SetThreadHarness { .. }));
+    let setup = json!({ "goesOnFrom": PLAIN, "picks": {} });
+    let press = new_chat("b", json!({ "agent": "codex", "setup": setup }));
+    assert_eq!(room.press(conn, &press).await, None);
+    let went = format!("{PLAIN} went on as {NEW}");
+    assert_eq!(room.engine.state().did.last(), Some(&went));
+}
+
+/// One that was taken out of the archive for a message that isn't taken goes back there.
+#[tokio::test]
+async fn a_message_that_isnt_taken_leaves_a_chat_put_away() {
+    let mut room = Room::new();
+    room.engine.state().threads[1].status = ThreadStatus::Archived;
+    let conn = room.phone().await;
+    room.engine.told();
+    let error = ErrorBody::new(ErrorCode::Internal, "no");
+    room.engine.state().refuses = Some(("Enqueue", error));
+    let press = asked(
+        json!({ "send": { "id": "a", "project": aere_wire::Id::NO_PROJECT, "chat": PLAIN, "text": "Hi" } }),
+    );
+    assert!(room.press(conn, &press).await.is_some());
+    let told = room.engine.told();
+    assert!(
+        matches!(
+            &told[..],
+            [
+                Request::UnarchiveThread { .. },
+                Request::Enqueue { .. },
+                Request::ArchiveThread { force: false, .. }
+            ]
+        ),
+        "{told:?}"
+    );
+}
+
+/// The engine stopped before the message was sent, or somebody picked something else there meanwhile.
+#[tokio::test]
+async fn what_was_picked_with_a_message_is_picked_again() {
+    let mut room = Room::new();
+    {
+        let mut state = room.engine.state();
+        state.threads[0].model = Some("sonnet".into());
+        state.threads[0].effort = Some("low".into());
+    }
+    let conn = room.phone().await;
+    room.engine.told();
+    let next = |picks: Value| json!({ "agent": "claude", "picks": picks });
+    let picks = next(json!({ "model": "opus", "thought_level": "low" }));
+    // (Without a word of the thinking where the model has none.)
+    let _ = room.press(conn, &go_on("a", Some(CHAT), picks)).await;
+    let told = room.engine.told();
+    let model = Request::SetModel {
+        thread_id: ThreadId(CHAT.into()),
+        model: Some("opus".into()),
+        agent: Some(harness("claude")),
+    };
+    assert_eq!(told.first(), Some(&model), "{told:?}");
+    let same = next(json!({ "model": "sonnet", "thought_level": "high" }));
+    assert_eq!(room.press(conn, &go_on("b", Some(CHAT), same)).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::SetEffort { effort: Some(effort), .. }, Request::Enqueue { .. }] if effort == "high"),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_without_settings_here_offers_none() {
+    let mut room = Room::new();
+    room.engine.state().by_hand = Some(harness("claude"));
+    let conn = room.phone().await;
+    let events = room.ask(conn, &follow(true)).await;
+    let settings = settings_in(&events);
+    let settings = settings.last().expect("the settings");
+    let claude = settings.agents.iter().find(|one| one.kind == "claude");
+    let claude = claude.expect("it is listed");
+    assert!(claude.options.is_empty() && claude.keeps_own_mode.is_none());
+    let press = usual("a", "mode", Some("plan"), false);
+    let why = room.press(conn, &press).await;
+    assert_eq!(why.as_deref(), Some("That can\u{2019}t be set there."));
+    assert!(room.engine.state().did.is_empty());
 }
 
 /// The engine stopped after it had made it: it goes on in the mode of the one before, which nobody was told of yet.
@@ -643,23 +744,42 @@ async fn a_chat_that_was_only_made_asks_first_too() {
     }
     let conn = room.phone().await;
     room.engine.told();
-    let setup = json!({ "goesOnFrom": PLAIN, "picks": {} });
-    let press = new_chat("a", json!({ "agent": "codex", "setup": setup }));
-    assert_eq!(room.press(conn, &press).await, None);
+    // (Made with Claude Code here, whose models and modes are known.)
+    let press = |id: &str, picks: Value| {
+        let setup = json!({ "goesOnFrom": PLAIN, "picks": picks });
+        new_chat(id, json!({ "agent": "claude", "setup": setup }))
+    };
+    // Not set up as it was meant to be, it gets no message, and stays for the next try.
+    let error = ErrorBody::new(ErrorCode::Internal, "no");
+    room.engine.state().refuses = Some(("SetModel", error));
+    let model = json!({ "model": "opus" });
+    assert!(room.press(conn, &press("a", model.clone())).await.is_some());
     let told = room.engine.told();
-    assert!(
-        matches!(
-            &told[..],
-            [
-                Request::SetPermissionMode {
-                    mode: Some(PermissionMode::AskAll),
-                    ..
-                },
-                Request::Enqueue { .. }
-            ]
-        ),
-        "{told:?}"
-    );
+    assert!(matches!(&told[..], [Request::SetModel { .. }]), "{told:?}");
+    assert_eq!(room.press(conn, &press("b", model.clone())).await, None);
+    let told = room.engine.told();
+    let [
+        Request::SetModel {
+            model: Some(picked),
+            ..
+        },
+        Request::SetPermissionMode {
+            mode: Some(PermissionMode::AskAll),
+            ..
+        },
+        Request::Enqueue { .. },
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert_eq!(picked, "opus");
+    // The one before is put away now, also when that is all that was left to do.
+    let went = format!("{PLAIN} went on as {NEW}");
+    assert_eq!(std::mem::take(&mut room.engine.state().did), [&*went]);
+    room.engine.state().threads[1].status = ThreadStatus::Idle;
+    assert_eq!(room.press(conn, &press("c", model)).await, None);
+    assert_eq!(room.engine.told(), []);
+    assert_eq!(room.engine.state().did, [went]);
 }
 
 /// The phone shows it as one line, and the way back to that chat.
