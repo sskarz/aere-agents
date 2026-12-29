@@ -3116,6 +3116,8 @@ impl AppStore {
         self.request(
             Request::CreateChat {
                 harness: self.default_harness.clone(),
+                folder: None,
+                own_copy: false,
             },
             cx,
             move |store, resp, cx| {

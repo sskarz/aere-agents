@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The thread's details card (title-bar button): where it runs, open in
 //! an editor, its branch and changes, its subagents and the threads it
 //! started, where it came from. On a wide window it docks beside the
@@ -857,6 +858,14 @@ impl Render for DetailsCard {
             ThreadWorkspace::NewWorktree { .. } => {
                 (Some("New worktree (on first message)".into()), None)
             }
+            // (Each of its copies has one; they are called alike.)
+            ThreadWorkspace::Workbench { parts, .. } => {
+                match parts.iter().find_map(|part| part.copy.as_ref()) {
+                    Some(copy) => (Some(copy.branch.clone()), Some(copy.base.clone())),
+                    None => (None, None),
+                }
+            }
+            ThreadWorkspace::NewWorkbench { .. } => (None, None),
             ThreadWorkspace::Released { branch, base, .. } => {
                 (Some(branch.clone()), Some(base.clone()))
             }

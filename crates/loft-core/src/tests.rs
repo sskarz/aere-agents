@@ -504,7 +504,11 @@ async fn chats_of_every_kind(f: &Fixture) -> [ThreadId; 3] {
             project_id: thread.project_id,
             harness: harness.clone(),
         },
-        Request::CreateChat { harness },
+        Request::CreateChat {
+            harness,
+            folder: None,
+            own_copy: false,
+        },
     ] {
         let Response::Thread { thread } = f.core.handle(ask).await.unwrap() else {
             panic!()
@@ -1799,6 +1803,7 @@ async fn config_reload_applies_to_new_threads() {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
     let paths = scratch_paths(dir.path());
     let config = paths.config_file();
     let core = Core::new(
@@ -2586,6 +2591,8 @@ async fn chats_get_a_folder_of_their_own_in_one_project() {
             match core
                 .handle(Request::CreateChat {
                     harness: HarnessId(HarnessId::FAKE.into()),
+                    folder: None,
+                    own_copy: false,
                 })
                 .await
                 .unwrap()
@@ -4198,6 +4205,7 @@ async fn agents_read_only_threads_in_their_scope() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             chats_dir: dir.path().join("chats"),
+            scratch_dir: dir.path().join("scratch"),
             paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
@@ -6356,6 +6364,7 @@ async fn prompts_save_list_and_delete_round_trip() {
         CoreOptions {
             paths: Some(Paths::new(&home)),
             chats_dir: home.join("chats"),
+            scratch_dir: home.join("scratch"),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },

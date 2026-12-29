@@ -6483,15 +6483,24 @@ pub(crate) fn place_of(
         }
         // Cleaned up; the next message makes a new one.
         ThreadWorkspace::Released { base, .. } => (IconName::GitMerge, Some(format!("In {base}"))),
-        // A chat's own folder has a name only the daemon reads.
+        ThreadWorkspace::NewWorkbench { parts } => {
+            (IconName::Folder, Some(format!("{} folders", parts.len())))
+        }
+        ThreadWorkspace::Workbench { parts, .. } => {
+            (IconName::Folder, Some(format!("{} folders", parts.len())))
+        }
+        // A folder that Aere made has a name only the daemon reads.
         ThreadWorkspace::Local => {
             let mut projects = store.workspace.projects.iter();
-            let in_project = projects.any(|p| p.id == thread.project_id && !store.is_chats(p));
-            let name = std::path::Path::new(&thread.cwd).file_name();
-            let name = name.filter(|_| in_project);
+            let project = projects.find(|p| p.id == thread.project_id);
+            let its_first = project.and_then(|p| p.folders.first());
+            let its_first = its_first
+                .map(|f| &f.path)
+                .filter(|path| **path == thread.cwd);
+            let folder = thread.folder.as_ref().or(its_first);
             (
                 IconName::Folder,
-                name.map(|name| name.to_string_lossy().into_owned()),
+                folder.map(|path| loft_protocol::folder_name(path).to_owned()),
             )
         }
     }

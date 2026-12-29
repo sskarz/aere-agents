@@ -54,7 +54,7 @@ mod work;
 mod tests;
 
 pub use door::{Door, Looking, PORTS, Seat, Settings, Unsaved};
-pub use engine::{Change, Engine, Made, MadeThing, MadeVersion, NewChat, ServedFile};
+pub use engine::{Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewProject, ServedFile};
 pub use host::Machine;
 pub use nearby::is_this_machine;
 pub use tailscale::FindProgram;

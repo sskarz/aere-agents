@@ -3304,7 +3304,14 @@ async fn a_plain_chat_goes_on_in_plain_words() {
     for when_low in ["ask", "most_left"] {
         let mut d = desk(when_low, &agents, |c| c.threads.resume_at_reset = true).await;
         let harness = HarnessId(CLAUDE.into());
-        let made = d.ask(Request::CreateChat { harness }).await.unwrap();
+        let made = d
+            .ask(Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            })
+            .await
+            .unwrap();
         let Response::Thread { thread } = made else {
             panic!("{made:?}")
         };

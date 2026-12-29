@@ -346,6 +346,12 @@ impl Core {
             | Request::SavePrompt { .. }
             | Request::DeletePrompt { .. } => return Err(not_an_agents("Changing or reading settings")),
             Request::AddProject { .. }
+            | Request::NewProject { .. }
+            | Request::EditProject { .. }
+            | Request::ArchiveProject { .. }
+            | Request::LookAtFolder { .. }
+            | Request::FindFolders { .. }
+            | Request::SetChatFolder { .. }
             | Request::CreateProject { .. }
             | Request::CloneProject { .. }
             | Request::RenameProject { .. }

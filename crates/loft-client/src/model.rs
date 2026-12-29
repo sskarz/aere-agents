@@ -359,6 +359,7 @@ mod tests {
             title: "t".into(),
             harness: HarnessId::claude(),
             cwd: "/".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,

@@ -138,26 +138,68 @@ impl Caller {
                 copy: path.clone(),
                 branch: Some(branch.clone()),
             },
-            ThreadWorkspace::NewWorktree { .. } => Place::CopyBeingMade,
-            ThreadWorkspace::Local => {
-                let coordinator = if self.me.is_coordinator() {
-                    Sharer::You
+            ThreadWorkspace::NewWorktree { .. } | ThreadWorkspace::NewWorkbench { .. } => {
+                Place::CopyBeingMade
+            }
+            ThreadWorkspace::Workbench { path, .. } => {
+                let shared_with = if in_place(of).next().is_some() {
+                    self.sharers(of)
                 } else {
-                    Sharer::Coordinator
+                    Vec::new()
                 };
-                let others = self.threads.iter().filter(|t| {
-                    t.id != of.id
-                        && is_open(t)
-                        && t.workspace == ThreadWorkspace::Local
-                        && t.cwd == of.cwd
-                });
-                let others = others.map(|t| Sharer::Thread(number(t)));
-                Place::ProjectFolder {
-                    folder: of.cwd.clone(),
-                    shared_with: std::iter::once(coordinator).chain(others).collect(),
+                Place::Workbench {
+                    folder: path.clone(),
+                    shared_with,
                 }
             }
+            ThreadWorkspace::Local if self.project.folders.is_empty() => Place::Scratch {
+                folder: of.cwd.clone(),
+            },
+            ThreadWorkspace::Local => Place::ProjectFolder {
+                folder: of.cwd.clone(),
+                shared_with: self.sharers(of),
+            },
         }
+    }
+
+    /// Who works in a folder that `of` works right in.
+    fn sharers(&self, of: &Thread) -> Vec<Sharer> {
+        // The coordinator is in the first one.
+        let first = &self.project.root_path;
+        let coordinator = if self.me.is_coordinator() {
+            Sharer::You
+        } else {
+            Sharer::Coordinator
+        };
+        let coordinator = in_place(of).any(|f| f == first).then_some(coordinator);
+        let others = self.threads.iter().filter(|t| {
+            t.id != of.id && is_open(t) && in_place(t).any(|f| in_place(of).any(|own| own == f))
+        });
+        let others = others.map(|t| Sharer::Thread(number(t)));
+        coordinator.into_iter().chain(others).collect()
+    }
+}
+
+/// The folders `thread` works right in, with whoever else does.
+fn in_place(thread: &Thread) -> impl Iterator<Item = &String> {
+    let (own, linked) = match &thread.workspace {
+        ThreadWorkspace::Local => (Some(&thread.cwd), &[][..]),
+        ThreadWorkspace::Workbench { parts, .. } => (None, &parts[..]),
+        _ => (None, &[][..]),
+    };
+    let linked = linked.iter().filter(|part| part.copy.is_none());
+    own.into_iter().chain(linked.map(|part| &part.folder))
+}
+
+/// The copies `thread` works in.
+fn copies_of(thread: &Thread) -> Vec<PathBuf> {
+    match &thread.workspace {
+        ThreadWorkspace::Worktree { path, .. } => vec![PathBuf::from(path)],
+        ThreadWorkspace::Workbench { path, parts } => (parts.iter())
+            .filter(|part| part.copy.is_some())
+            .map(|part| Path::new(path).join(&part.name))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -370,14 +412,8 @@ impl Core {
                     changed.push(file.path.clone());
                 }
             }
-            let uncommitted = match &thread.workspace {
-                ThreadWorkspace::Worktree { path, .. }
-                    if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error) =>
-                {
-                    !uncommitted(path).await.is_empty()
-                }
-                _ => false,
-            };
+            let uncommitted = matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error)
+                && !uncommitted_in(thread).await.is_empty();
             rows.push(words::Row {
                 thread: number(thread),
                 agent: agent(&thread.harness),
@@ -513,13 +549,9 @@ impl Core {
         let mut thread = self
             .new_thread(ThreadId::new(), &caller.project, harness, Some(title))
             .map_err(trouble)?;
-        let root = PathBuf::from(&caller.project.root_path);
-        let has_commits = {
-            let root = root.clone();
-            blocking(move || Ok(loft_git::has_commits(&root))).await
-        };
-        let has_commits = has_commits.unwrap_or(false);
-        let is_apart = place_apart(&mut thread, start.workplace, has_commits);
+        let is_apart = self
+            .place_apart(&mut thread, &caller.project, start.workplace)
+            .map_err(trouble)?;
         self.hold_to(&mut thread, &caller.me);
 
         self.create_with_message(&mut thread, message, StartedBy::Coordinator, |_| {
@@ -540,18 +572,32 @@ impl Core {
         let caller = self.caller(&caller.me.id).map_err(trouble)?;
         let thread = self.load_thread(&thread.id).map_err(trouble)?;
         let place = caller.place(&thread);
-        let left_out = match &place {
-            Place::OwnCopy { .. } | Place::CopyBeingMade => uncommitted(&root).await,
-            _ => Vec::new(),
-        };
+        let mut left_out = Vec::new();
+        for folder in &caller.project.folders {
+            let is_copied = match &thread.workspace {
+                ThreadWorkspace::Local => false,
+                ThreadWorkspace::Workbench { parts, .. } => {
+                    (parts.iter()).any(|part| part.copy.is_some() && part.folder == folder.path)
+                }
+                _ => true,
+            };
+            let files = match is_copied {
+                true => uncommitted(&folder.path).await,
+                false => Vec::new(),
+            };
+            if !files.is_empty() {
+                left_out.push((folder.path.clone(), files));
+            }
+        }
+        let other_folders = left_out.len().saturating_sub(1);
         let started = words::Started {
             thread: number(&thread),
             agent: start.agent,
-            nothing_to_copy: is_apart && !has_commits,
-            uncommitted: (!left_out.is_empty()).then(|| words::Uncommitted {
-                folder: caller.project.root_path.clone(),
-                files: left_out,
-                other_folders: 0,
+            nothing_to_copy: is_apart && !thread.workspace.is_apart(),
+            uncommitted: (left_out.into_iter().next()).map(|(folder, files)| words::Uncommitted {
+                folder,
+                files,
+                other_folders,
             }),
             place,
             forwarded,
@@ -773,7 +819,7 @@ impl Core {
         let all = self.with_store(|s| s.projects()).map_err(trouble)?;
         let others: Vec<&Project> = all
             .iter()
-            .filter(|p| p.id != caller.project.id && !self.is_chats(p))
+            .filter(|p| p.id != caller.project.id && !p.is_archived && !self.is_chats(p))
             .collect();
         let called: Vec<&&Project> = others.iter().filter(|p| is_called(&p.name, name)).collect();
         let other = match called[..] {
@@ -928,9 +974,9 @@ impl Core {
     }
 
     async fn report(self: &Arc<Self>, caller: &Caller, text: &str, done: bool) -> Done {
-        let left = match &caller.me.workspace {
-            ThreadWorkspace::Worktree { path, .. } if done => uncommitted(path).await,
-            _ => Vec::new(),
+        let left = match done {
+            true => uncommitted_in(&caller.me).await,
+            false => Vec::new(),
         };
         // Said once: it may have its reasons.
         let is_held = !left.is_empty() && self.first_told_uncommitted(&caller.me.id);
@@ -984,24 +1030,45 @@ impl Core {
     }
 }
 
-/// Where a thread that an agent asked for works: apart, if its project has
-/// that so or the agent `asked` for it, and there is something to copy.
-fn place_apart(thread: &mut Thread, asked: Option<Workplace>, has_commits: bool) -> bool {
-    let set = match thread.workspace {
-        ThreadWorkspace::Local => Separation::Folder,
-        _ => Separation::OwnCopy,
-    };
-    let asked = asked.map(|place| match place {
-        Workplace::OwnCopy => Separation::OwnCopy,
-        Workplace::ProjectFolder => Separation::Folder,
-    });
-    let is_apart = separation(set, asked, aere_inbox::StartedBy::Agent) == Separation::OwnCopy;
-    thread.workspace = if is_apart && has_commits {
-        ThreadWorkspace::NewWorktree { base: None }
-    } else {
-        ThreadWorkspace::Local
-    };
-    is_apart
+impl Core {
+    /// Where a thread that an agent asked for works: apart, if its project
+    /// has that so or the agent `asked` for it. (There has to be something to
+    /// copy: without folders each thread has its own anyway.)
+    fn place_apart(
+        &self,
+        thread: &mut Thread,
+        project: &Project,
+        asked: Option<Workplace>,
+    ) -> CoreResult<bool> {
+        if project.folders.is_empty() {
+            return Ok(false);
+        }
+        let set = match project.folders.iter().any(|f| f.own_copy) {
+            false => Separation::Folder,
+            true => Separation::OwnCopy,
+        };
+        let asked = asked.map(|place| match place {
+            Workplace::OwnCopy => Separation::OwnCopy,
+            Workplace::ProjectFolder => Separation::Folder,
+        });
+        let wanted = separation(set, asked, aere_inbox::StartedBy::Agent);
+        let is_apart = wanted == Separation::OwnCopy;
+        if wanted != set {
+            let place = self.place_in(project, &thread.id, Some(is_apart))?;
+            self.say_at_start(&thread.id, place.notice.clone());
+            place.give_to(thread);
+        }
+        Ok(is_apart)
+    }
+}
+
+/// What nobody committed in the copies `thread` works in.
+async fn uncommitted_in(thread: &Thread) -> Vec<String> {
+    let mut files = Vec::new();
+    for copy in copies_of(thread) {
+        files.extend(uncommitted(copy).await);
+    }
+    files
 }
 
 /// The names of files that nobody committed; none if git can't say.

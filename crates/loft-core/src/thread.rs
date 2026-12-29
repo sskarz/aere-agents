@@ -2793,10 +2793,13 @@ impl ThreadActor {
         // conversation, and to the agent with this prompt.
         let renewed = match self.core.take_pending_note(&self.thread.id) {
             Some((notice, note)) => {
-                self.pending_note = Some(match self.pending_note.take() {
-                    Some(earlier) => format!("{earlier}\n{note}"),
-                    None => note,
-                });
+                // (What only the person reads comes without one.)
+                if !note.is_empty() {
+                    self.pending_note = Some(match self.pending_note.take() {
+                        Some(earlier) => format!("{earlier}\n{note}"),
+                        None => note,
+                    });
+                }
                 Some(Item {
                     id: ItemId::new(),
                     thread_id: self.thread.id.clone(),
@@ -2926,6 +2929,7 @@ impl ThreadActor {
         if !matches!(
             self.thread.workspace,
             loft_protocol::ThreadWorkspace::Worktree { .. }
+                | loft_protocol::ThreadWorkspace::Workbench { .. }
         ) {
             return Ok(None);
         }
