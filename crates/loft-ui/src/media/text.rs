@@ -50,7 +50,7 @@ fn has_pictures(text: &str) -> bool {
 
 /// The lines of `text`, and whether each is surely in a block of code between fences (or is a fence): no picture is there, and it takes the
 /// parser no time.
-fn lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
+pub(super) fn lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
     /// Whether a fence is one: not in HTML, nor where it can't be told without the parser.
     #[derive(PartialEq)]
     enum Fences {
@@ -58,12 +58,23 @@ fn lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
         AfterBlank,
         Unclear,
     }
-    let mut fences = Fences::Are;
+    // (The parser leaves out a mark of the byte order that a text begins with.)
+    let mut fences = match text.starts_with('\u{feff}') {
+        true => Fences::Unclear,
+        false => Fences::Are,
+    };
     // Its mark, how long it is and how far in.
     let mut code: Option<(u8, usize, usize)> = None;
     text.split_inclusive('\n').map(move |line| {
         let words = line.trim_start_matches(' ');
-        let (inside, words) = (line.len() - words.len(), words.trim_end());
+        let inside = line.len() - words.len();
+        // (No other sign is a space to the parser.)
+        let words = words.trim_end_matches([' ', '\t', '\r', '\n']);
+        // It ends a line at a `\r` alone too.
+        let own_end = line.strip_suffix("\r\n").unwrap_or(line);
+        if own_end.contains('\r') {
+            (code, fences) = (None, Fences::Unclear);
+        }
         if let Some((mark, length, start)) = code {
             if inside >= start || words.is_empty() {
                 let run = words.bytes().take_while(|c| *c == mark).count();
@@ -82,17 +93,17 @@ fn lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
         if words.is_empty() && fences == Fences::AfterBlank {
             fences = Fences::Are;
         }
-        if fences != Fences::Are {
+        if fences == Fences::Unclear {
             return (line, false);
         }
         let is_mark = |c: char| c.is_ascii_digit() || " \t>-*+.)".contains(c);
         let own = words.trim_start_matches(is_mark);
         if let Some((mark, length)) = fence_of(own) {
-            if own.len() == words.len() && inside < 4 {
+            if own.len() == words.len() && inside < 4 && fences == Fences::Are {
                 code = Some((mark, length, inside));
                 return (line, true);
             }
-            if !words.starts_with('>') {
+            if !words.starts_with('>') || fences == Fences::AfterBlank {
                 fences = Fences::Unclear;
             }
         } else if let Some(tag) = own.strip_prefix('<') {
