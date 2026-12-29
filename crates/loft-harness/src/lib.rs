@@ -7,6 +7,7 @@
 
 mod asked;
 pub mod brought;
+pub mod counts;
 pub mod events;
 pub mod fake;
 pub mod given;
@@ -493,6 +494,12 @@ pub trait Harness: Send + Sync + 'static {
         _files: ProjectFiles,
     ) -> anyhow::Result<Vec<loft_protocol::SlashCommandInfo>> {
         Ok(Vec::new())
+    }
+    /// Whether `binary` starts and speaks this agent's language, without a
+    /// conversation and also when nobody is signed in: asked of a new version
+    /// before open chats move to it. Blocking (starts the CLI briefly).
+    fn starts(&self, _env: &HashMap<String, String>, _binary: &Path) -> anyhow::Result<()> {
+        Ok(())
     }
     /// Account plan limits, without starting or resuming a thread session.
     /// Blocking (may run the CLI briefly; uses no tokens). `Ok(None)` when

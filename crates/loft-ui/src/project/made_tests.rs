@@ -5,7 +5,7 @@
 use super::*;
 use loft_protocol::{
     ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
-    ProjectContext, ProjectSkill, Response,
+    ProjectContext, ProjectFolder, ProjectSkill, Response,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -41,6 +41,10 @@ struct Kept {
     context: ProjectContext,
     /// The skills that were removed.
     skills_gone: Vec<ProjectSkill>,
+    /// The folder that was removed last, and its place.
+    folder_gone: Option<(usize, ProjectFolder)>,
+    /// It knows nothing of what a project is given, or can't read any of it.
+    is_without_context: bool,
     /// Every request but the lists.
     asked: Vec<Request>,
 }
@@ -134,6 +138,9 @@ impl Kept {
         let one = |id: &ArtifactId| id.0[MADE.len()..].parse::<usize>().unwrap();
         match request {
             Request::ListNotes { .. } => Ok(self.overview()),
+            Request::ProjectContext { .. } if self.is_without_context => {
+                Err(ErrorBody::new(ErrorCode::Unsupported, "it can't be read"))
+            }
             Request::ProjectContext { .. } => Ok(self.given()),
             Request::ChangeProjectContext { change, .. } => {
                 self.changes(change)?;

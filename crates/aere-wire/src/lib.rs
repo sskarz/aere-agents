@@ -49,15 +49,15 @@ pub use greeting::{DeviceKind, Greeting, Refusal};
 pub use host::{Ending, Event, Numbered};
 pub use id::{Bytes, Id};
 pub use media::{
-    Artifact, ArtifactAsk, ArtifactAskPart, ArtifactPart, ArtifactState, FilePart, FileState,
-    Media, MediaAsk, MediaAskPart, MediaName, MediaPart, MediaPress, MediaSize, MediaState,
-    SENT_SCHEME,
+    Artifact, ArtifactAsk, ArtifactAskPart, ArtifactEdit, ArtifactItem, ArtifactPart,
+    ArtifactState, ArtifactVersion, FilePart, FileState, Media, MediaAsk, MediaAskPart, MediaName,
+    MediaPart, MediaPress, MediaSize, MediaState, SENT_SCHEME,
 };
 pub use phone::{ONLY_ON_THE_HOST, phone_may_answer, phone_may_pick, phone_may_press};
 pub use project::{
-    Agent, AgentCommand, AgentCommands, Alert, AlertKey, AlertOffer, CHANGED_MEANWHILE, Folder,
-    Folders, Limits, Merge, Meter, Note, NoteChange, NoteGroup, Notes, OptionChoice, Options,
-    PickOption, Project, ProjectSettings, Projects, Thread, Usage,
+    Agent, AgentCommand, AgentCommands, Alert, AlertKey, AlertOffer, CHANGED_MEANWHILE, DayTokens,
+    Folder, Folders, Limits, Merge, Meter, ModelTokens, Note, NoteChange, NoteGroup, Notes,
+    OptionChoice, Options, PickOption, Project, ProjectSettings, Projects, Thread, Tokens, Usage,
 };
 pub use question::{Choice, MAX_CHOICES, Question, SKIP};
 pub use request::{

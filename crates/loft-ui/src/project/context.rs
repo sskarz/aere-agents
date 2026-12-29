@@ -34,6 +34,8 @@ use std::time::Duration;
 const HEAD_HEIGHT: f32 = 44.;
 const NOTE_HEIGHT: f32 = 54.;
 const GONE_HEIGHT: f32 = 42.;
+const PROBLEM_HEIGHT: f32 = 50.;
+const PROBLEM_LINES: usize = 2;
 /// What a note is called, at the longest.
 const NAME_CHARACTERS: usize = 200;
 
@@ -80,6 +82,8 @@ impl Filter {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
+    /// What is wrong with what the person gave the project.
+    Problem(String),
     /// The person's words for every chat, as much as fits.
     Instructions,
     Title(&'static str),
@@ -106,6 +110,7 @@ impl Row {
             Self::Title(_) => TITLE_HEIGHT,
             Self::Tiles(_) => TILE_HEIGHT,
             Self::Head | Self::Nothing(_) => HEAD_HEIGHT,
+            Self::Problem(_) => PROBLEM_HEIGHT,
             Self::New | Self::Note(_) | Self::Folder(_) | Self::GoneNote(_) => NOTE_HEIGHT,
             Self::Gone(_) | Self::Removed(_) => GONE_HEIGHT,
         }
@@ -126,6 +131,7 @@ struct Shows<'a> {
     notes: &'a NotesOverview,
     /// `None`: the engine hasn't said yet.
     given: Option<&'a ProjectContext>,
+    problem: Option<String>,
     order: Order,
     filter: Filter,
     /// What the person looks for, in small letters.
@@ -141,6 +147,7 @@ impl Shows<'_> {
         let is_meant = |name: &str| name.to_lowercase().contains(self.words);
         let is_searched = !self.words.is_empty();
         let mut rows = Vec::new();
+        rows.extend(self.problem.clone().map(Row::Problem));
         if self.given.is_some() && self.filter == Filter::Everything && !is_searched {
             rows.push(Row::Instructions);
         }
@@ -332,6 +339,7 @@ impl ContextView {
         let shows = Shows {
             notes,
             given: self.given.read(cx).context.as_ref(),
+            problem: self.given.read(cx).said(),
             order: self.order,
             filter: self.filter,
             words: words.as_deref().unwrap_or_default(),
@@ -478,6 +486,18 @@ impl ContextView {
 
     fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[ix] {
+            Row::Problem(problem) => {
+                let place = div().size_full().px(px(9.)).text_sm();
+                #[cfg(all(test, feature = "test-support"))]
+                let place = place.debug_selector(|| "what is wrong with it".into());
+                let said = div().text_color(p.danger).line_clamp(PROBLEM_LINES);
+                let said = said.child(problem.clone()).id("problem");
+                let whole: SharedString = problem.clone().into();
+                let said = said.tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+                });
+                place.child(said).into_any_element()
+            }
             Row::Instructions => self.sheet(p, cx),
             Row::Title(title) => div()
                 .size_full()
@@ -773,7 +793,7 @@ impl ContextView {
             return;
         };
         let (view, store) = (cx.weak_entity(), self.store.clone());
-        let change = ContextChange::AddFolder { path: path.clone() };
+        let change = ContextChange::RestoreFolder { path: path.clone() };
         self.given.update(cx, |given, cx| {
             given.change(change, cx, move |problem, cx| {
                 let is_back = problem.is_none();
@@ -862,7 +882,7 @@ impl ContextView {
             tile.debug_selector(move || format!("skill {name}"))
         };
         let tip: SharedString = match &skill.problem {
-            Some(problem) => problem.clone().into(),
+            Some(problem) => crate::command_text::words_on_a_line(problem, 1_000).into(),
             None => name.clone().into(),
         };
         tile.w(px(TILE_WIDTH))
@@ -915,6 +935,8 @@ impl ContextView {
             remove.debug_selector(move || format!("remove folder {name}"))
         };
         let (path, shown) = (folder.path.clone(), PathBuf::from(&folder.path));
+        let place = crate::workspace::tilde_path_str(&folder.path);
+        let place: SharedString = crate::command_text::words_on_a_line(&place, 1_000).into();
         let under = match folder.is_there {
             true => div().child("Folder"),
             false => div().text_color(p.danger).child("Not there"),
@@ -943,6 +965,10 @@ impl ContextView {
                     this.take_out(path.clone(), cx);
                 })),
         ))
+        // (One that was picked by another name, through a link, has its own.)
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(place.clone()).build(window, cx)
+        })
         .when(is_here, |d| {
             d.cursor_pointer()
                 .hover(|d| d.bg(p.hover))
@@ -1088,8 +1114,7 @@ impl Render for ContextView {
                 .child(edits);
             return place.child(v_flex().size_full().px(px(14.)).child(top).child(edits));
         }
-        let given_problem = self.given.read(cx).problem.clone();
-        if let Some(problem) = self.problem.as_ref().or(given_problem.as_ref()) {
+        if let Some(problem) = &self.problem {
             let problem = div().text_sm().text_color(p.danger).child(problem.clone());
             return place.px(px(20.)).py(px(14.)).child(problem);
         }

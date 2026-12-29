@@ -7,6 +7,7 @@ mod agent_limits;
 mod agent_role;
 mod agent_setup;
 mod agent_updates;
+mod agent_versions;
 mod allowed_commands;
 mod automations;
 mod browser;
@@ -14,6 +15,7 @@ mod browser_app;
 mod cleanup;
 mod context;
 mod device_role;
+mod device_shelf;
 pub mod devices;
 mod forks;
 mod handoff;
@@ -229,6 +231,9 @@ pub struct CoreOptions {
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
+    /// How long an agent has had nothing to do before its chat moves to a new
+    /// version of it: it may still have something to say.
+    pub version_wait: Duration,
     /// Attach the Agentloft MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
@@ -240,6 +245,9 @@ pub struct CoreOptions {
     /// What agents and the person write down for later chats. `None`: there
     /// are no notes.
     pub notes_dir: Option<PathBuf>,
+    /// The person's home folder, where their agents read skills. `None`: Aere
+    /// puts none there.
+    pub skills_home: Option<PathBuf>,
     /// What agents make for the person. `None`: nothing can be made.
     pub artifacts_file: Option<PathBuf>,
     /// How long a deleted one can be had back.
@@ -254,8 +262,6 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
-    /// Asks the web for model prices (`None`: never asks).
-    pub fetch_prices: Option<PriceFetcher>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
@@ -283,7 +289,6 @@ pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 pub use pages::Installed;
-pub use usage::PriceFetcher;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -294,18 +299,19 @@ impl Default for CoreOptions {
             stop_wait: Duration::from_secs(8),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
+            version_wait: Duration::from_secs(8),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
             notes_dir: None,
+            skills_home: None,
             artifacts_file: None,
             artifact_undo: Duration::from_secs(30),
             paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
-            fetch_prices: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             device_backends: Vec::new(),
@@ -338,6 +344,8 @@ pub struct Core {
     pages: pages::Pages,
     /// What agents made for the person.
     shelf: project_artifacts::Shelf,
+    /// Held while what was said before is read for an agent.
+    earlier: tokio::sync::Mutex<()>,
     setup: Arc<browser_app::Setup>,
     /// Agents that are being set up or signed in to.
     setups: agent_setup::Setups,
@@ -370,7 +378,7 @@ pub struct Core {
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
-    plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    plan_limits: Mutex<HashMap<String, (std::time::Instant, CoreResult<serde_json::Value>)>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
     /// The worktree setup command the user allowed per project (by id),
@@ -393,10 +401,6 @@ pub struct Core {
     file_walk: tokio::sync::Mutex<()>,
     /// Bumped whenever the live config is replaced.
     config_rev: tokio::sync::watch::Sender<u64>,
-    /// Model prices fetched from models.dev (`Core::usage_report`).
-    price_catalog: std::sync::RwLock<Option<Arc<loft_config::pricing::Catalog>>>,
-    /// When they were last asked for.
-    prices_asked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// Wakes the automation scheduler when an automation changes.
     automation_wake: Arc<tokio::sync::Notify>,
     /// Threads to carry on when their usage limit resets, and when that is
@@ -409,6 +413,9 @@ pub struct Core {
     latest_releases: agent_updates::Latest,
     /// Harnesses whose CLI is being updated now.
     updating: Mutex<std::collections::HashSet<String>>,
+    /// How the agents' new versions did when they were tried
+    /// (`agent_versions.rs`).
+    tried_versions: agent_versions::TriedVersions,
     /// Voice input's models and the processes that run them.
     voice: loft_voice::Voice,
     /// The keys of the agents' sessions that run now (`agent_role.rs`).
@@ -595,6 +602,7 @@ impl Core {
             places: opts.paths.as_ref().map(project_context::Places::of),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
+            earlier: Default::default(),
             setup,
             agent_keys: Default::default(),
             devices,
@@ -626,8 +634,6 @@ impl Core {
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
-            price_catalog: std::sync::RwLock::new(None),
-            prices_asked: tokio::sync::Mutex::new(None),
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
@@ -635,6 +641,7 @@ impl Core {
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
             latest_releases: Default::default(),
             updating: Mutex::new(Default::default()),
+            tried_versions: Default::default(),
             opts,
             // Scripts (D)
             scripts: scripts::Scripts::default(),
@@ -730,22 +737,6 @@ impl Core {
         self.terminals.read_since(id, from)
     }
 
-    /// The model prices fetched last, if any (none once they are turned off).
-    pub fn price_catalog(&self) -> Option<Arc<loft_config::pricing::Catalog>> {
-        self.config().usage.price_catalog_url()?;
-        self.price_catalog
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn set_price_catalog(&self, catalog: loft_config::pricing::Catalog) {
-        *self
-            .price_catalog
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog));
-    }
-
     /// The current config (reloaded by the settings window).
     pub fn config(&self) -> loft_config::Config {
         self.config
@@ -807,25 +798,54 @@ impl Core {
             attachments: images,
             from: by.flatten(),
             most: None,
+            may_answer: false,
         })
     }
 
-    /// The person wrote a message.
+    /// Whether the agent waits with a question of its own that a message is no
+    /// answer to, such as the fields of a tool server's form.
+    fn asks_for_no_words(&self, id: &ThreadId) -> CoreResult<bool> {
+        let Some(thread) = self.with_store(|s| s.thread(id))? else {
+            return Ok(false);
+        };
+        let requests = self.with_store(|s| s.requests(id))?;
+        Ok(requests.iter().any(|asked| {
+            asked.status == RequestStatus::Open
+                && asked.kind == loft_protocol::RequestKind::Question
+                && !asked.takes_a_message(&thread.harness)
+        }))
+    }
+
+    /// The person wrote a message. `is_typed`: in the message box, for when
+    /// the agent is done, or as the answer to what it asks.
     async fn person_sends(
         self: &Arc<Self>,
         id: &ThreadId,
         text: String,
         attachments: Vec<loft_protocol::Attachment>,
         way: Way,
+        is_typed: bool,
     ) -> CoreResult<Response> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
         }
         let attachments = self.store_attachments(id, attachments).await?;
-        if let projects::Heard::Answer = self.person_typed(id, &text, &attachments).await {
-            return Ok(Response::Ok);
+        if !is_typed || self.asks_for_no_words(id)? {
+            self.person_wrote(id).await;
+        } else if let projects::Heard::Answer = self.person_typed(id, &text).await {
+            if attachments.is_empty() {
+                return Ok(Response::Ok);
+            }
+            // An answer is words. Its files come right after it.
+            let files = Outgoing::beside_an_answer(attachments);
+            let now = self.send_in(id, files.clone(), Way::Steer).await;
+            return match now {
+                Ok(told) => Ok(told),
+                Err(_) => self.send_in(id, files, Way::Queue).await,
+            };
         }
-        let message = Outgoing::typed(text, attachments);
+        let mut message = Outgoing::typed(text, attachments);
+        message.may_answer = is_typed && way == Way::Queue;
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -1052,7 +1072,7 @@ impl Core {
         let id = harness.as_str().to_owned();
         let can_be_set_up = hcfg.path == "auto" && self.setups.can_set_up(harness);
         let is_ours = path.as_ref().is_ok_and(|path| self.setups.holds(path));
-        let status = tokio::task::spawn_blocking(move || {
+        let mut status = tokio::task::spawn_blocking(move || {
             let path = match path {
                 Ok(path) => path,
                 Err(bin) => {
@@ -1080,10 +1100,14 @@ impl Core {
                         .map(|l| l.trim().to_owned()),
                     None,
                 ),
-                Ok(o) => (
-                    None,
-                    Some(String::from_utf8_lossy(&o.stderr).trim().to_owned()),
-                ),
+                Ok(o) => {
+                    let said = sign_in::last_line(&String::from_utf8_lossy(&o.stderr));
+                    let nothing = || "it ended without a word".to_owned();
+                    (
+                        None,
+                        Some(Some(said).filter(|s| !s.is_empty()).unwrap_or_else(nothing)),
+                    )
+                }
                 Err(e) => (None, Some(e.to_string())),
             };
             let update = version
@@ -1122,6 +1146,8 @@ impl Core {
         })
         .await
         .map_err(internal)?;
+        // Said by one that was started for a conversation: more to the point.
+        status.error = self.why_it_fails(harness).or(status.error);
         // What was found before the agent changed is no longer true.
         let mut known = lock(&self.harness_status_cache);
         if self.forgotten.load(Ordering::Relaxed) == forgotten {
@@ -1143,7 +1169,10 @@ impl Core {
         if self.setups.holds(&path) {
             let stop = self.download_agent(harness)?;
             return match self.agent_stood(harness, &stop).await? {
-                true => self.probe_harness(harness).await,
+                true => {
+                    self.take_new_version(harness).await;
+                    self.probe_harness(harness).await
+                }
                 // The person took it back.
                 false => Ok(Response::Ok),
             };
@@ -1160,13 +1189,15 @@ impl Core {
                 return Err(failed("It's already being updated.".into()));
             }
         }
-        struct Done<'a>(&'a Core, String);
+        struct Done<'a>(&'a Core, HarnessId);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
-                lock(&self.0.updating).remove(&self.1);
+                lock(&self.0.updating).remove(self.1.as_str());
+                // Those that looked meanwhile, also if it failed.
+                self.0.look_for_versions(&self.1);
             }
         }
-        let _done = Done(self, harness.as_str().to_owned());
+        let done = Done(self, harness.clone());
 
         // The package manager's own folder first, so npm finds the Node
         // that owns the package.
@@ -1207,7 +1238,9 @@ impl Core {
                 install.command_line().unwrap_or_default()
             )));
         }
+        drop(done);
         self.forget_agent(harness);
+        self.take_new_version(harness).await;
         self.probe_harness(harness).await
     }
 
@@ -1215,6 +1248,11 @@ impl Core {
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
+        self.forget_status(harness);
+    }
+
+    /// The same, but for what may be known of its models.
+    pub(crate) fn forget_status(&self, harness: &HarnessId) {
         let mut known = lock(&self.harness_status_cache);
         self.forgotten.fetch_add(1, Ordering::Relaxed);
         known.remove(harness.as_str());
@@ -1314,38 +1352,67 @@ impl Core {
     /// share the same answer.
     async fn plan_limits(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
         const FRESH: Duration = Duration::from_secs(30);
-        if !refresh
-            && let Some((at, info)) = lock(&self.plan_limits).get(harness.as_str()).cloned()
-            && at.elapsed() < FRESH
-        {
-            return Ok(Response::AgentInfo { info });
+        let came = std::time::Instant::now();
+        let kept = || {
+            let (at, said) = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
+            // What another one was told meanwhile will do, a failure too.
+            let is_new = at > came || (!refresh && said.is_ok() && at.elapsed() < FRESH);
+            is_new.then(|| said.map(|info| Response::AgentInfo { info }))
+        };
+        if let Some(kept) = kept() {
+            return kept;
         }
+        // (Nothing is kept of a name no agent has.)
         let h = self.harness(harness).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::BadRequest,
                 format!("unknown harness `{harness}`"),
             )
         })?;
+        let turn = Arc::new(self.plan_use.start(harness).await);
+        if let Some(kept) = kept() {
+            return kept;
+        }
+        let said = self.start_for_limits(harness, h, turn.clone()).await;
+        if let Ok(info) = &said {
+            self.plan_use.heard(harness, info);
+        }
+        let kept = (std::time::Instant::now(), said.clone());
+        lock(&self.plan_limits).insert(harness.as_str().to_owned(), kept);
+        said.map(|info| Response::AgentInfo { info })
+    }
+
+    async fn start_for_limits(
+        &self,
+        harness: &HarnessId,
+        h: Arc<dyn Harness>,
+        turn: impl Send + 'static,
+    ) -> CoreResult<serde_json::Value> {
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
+        if !hcfg.enabled {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "this agent is turned off",
+            ));
+        }
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
-        let got = tokio::task::spawn_blocking(move || h.plan_limits(&env, binary))
+        let program = move || {
+            // Until it ends, also when nobody waits for it any more.
+            let _turn = turn;
+            h.plan_limits(&env, binary)
+        };
+        let got = tokio::task::spawn_blocking(program)
             .await
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;
-        let Some(info) = got else {
-            return Err(ErrorBody::new(
+        got.ok_or_else(|| {
+            ErrorBody::new(
                 ErrorCode::Unsupported,
                 "this agent doesn't report plan limits",
-            ));
-        };
-        self.plan_use.heard(harness, &info);
-        lock(&self.plan_limits).insert(
-            harness.as_str().to_owned(),
-            (std::time::Instant::now(), info.clone()),
-        );
-        Ok(Response::AgentInfo { info })
+            )
+        })
     }
 
     async fn list_models(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
@@ -2074,7 +2141,7 @@ impl Core {
                 utc_offset_min,
                 from_day,
                 to_day,
-            } => self.usage_report(utc_offset_min, from_day, to_day).await,
+            } => self.usage_report(utc_offset_min, from_day, to_day),
             Request::ChangeSetting { key, value } => self.change_setting(&key, &value),
             Request::SaveTheme { toml, select, id } => {
                 self.save_theme(&toml, select, id.as_deref())
@@ -2156,7 +2223,7 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send)
+                self.person_sends(&thread_id, text, attachments, Way::Send, true)
                     .await
             }
             Request::Steer {
@@ -2164,15 +2231,16 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Steer)
+                self.person_sends(&thread_id, text, attachments, Way::Steer, false)
                     .await
             }
             Request::Enqueue {
                 thread_id,
                 text,
                 attachments,
+                typed,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Queue)
+                self.person_sends(&thread_id, text, attachments, Way::Queue, typed)
                     .await
             }
             Request::OpenCoordinator {
@@ -2192,6 +2260,11 @@ impl Core {
             Request::ChangeProjectContext { project_id, change } => {
                 self.change_project_context(&project_id, change).await
             }
+            Request::StartPlanned {
+                project_id,
+                card,
+                step,
+            } => self.start_planned(&project_id, &card, step).await,
             Request::ListNotes { project_id } => self.list_notes(&project_id).await,
             Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
             Request::SaveNote {
@@ -3463,6 +3536,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         })
     }
 

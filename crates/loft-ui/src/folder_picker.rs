@@ -195,9 +195,11 @@ impl FolderPicker {
             .map(|e| (e.name.clone(), e.path.clone()));
         if looks_like_path(&self.query) {
             let typed = self.query.trim_start().to_owned();
-            let next = match (&target, typed.rfind('/')) {
+            let next = match (&target, typed.rfind(std::path::is_separator)) {
                 (Some((name, _)), Some(slash)) => format!("{}{name}/", &typed[..=slash]),
-                _ if expand(&typed).is_dir() && !typed.ends_with('/') => format!("{typed}/"),
+                _ if expand(&typed).is_dir() && !typed.ends_with(std::path::is_separator) => {
+                    format!("{typed}/")
+                }
                 _ => return,
             };
             let end = next.len();
@@ -265,21 +267,20 @@ impl FolderPicker {
             .min_w_0()
             .overflow_hidden();
         // `~` stands for home; everything above it is shown as-is.
-        let (root_label, root, rest) = match self.dir.strip_prefix(&home) {
-            Ok(rest) => ("~".to_owned(), home.clone(), rest.to_path_buf()),
-            Err(_) => ("/".to_owned(), PathBuf::from("/"), {
-                self.dir
-                    .strip_prefix("/")
-                    .unwrap_or(&self.dir)
-                    .to_path_buf()
-            }),
-        };
-        let mut crumbs = vec![(root_label, root.clone())];
-        let mut acc = root;
-        for part in rest.components() {
-            acc = acc.join(part);
-            crumbs.push((part.as_os_str().to_string_lossy().into_owned(), acc.clone()));
+        let mut crumbs = Vec::new();
+        for dir in self.dir.ancestors() {
+            let is_home = dir == home;
+            let label = match dir.file_name() {
+                _ if is_home => "~".to_owned(),
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => dir.to_string_lossy().into_owned(),
+            };
+            crumbs.push((label, dir.to_path_buf()));
+            if is_home {
+                break;
+            }
         }
+        crumbs.reverse();
         let last = crumbs.len() - 1;
         for (ix, (label, path)) in crumbs.into_iter().enumerate() {
             if ix > 0 {
@@ -633,20 +634,19 @@ impl Render for FolderPicker {
                             .child(key("⌫", "up", &p))
                             .child(key("esc", "close", &p)),
                     )
-                    .when(!self.is_plain, |d| {
-                        d.child(
-                            div()
-                                .id("folder-system")
-                                .cursor_pointer()
-                                .hover(|d| d.text_color(p.foreground))
-                                .child("System picker…")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let dir = this.dir.clone();
+                    .child(
+                        div()
+                            .id("folder-system")
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(p.foreground))
+                            .child("System picker…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_plain {
                                     cx.emit(FolderPickerEvent::Close);
-                                    system_picker(this.store.clone(), dir, cx);
-                                })),
-                        )
-                    }),
+                                }
+                                system_picker(this.store.clone(), this.is_plain, cx);
+                            })),
+                    ),
             )
     }
 }
@@ -668,17 +668,27 @@ fn key(k: &'static str, what: &'static str, p: &Palette) -> AnyElement {
 }
 
 /// The macOS folder dialog, for when it's really wanted.
-fn system_picker(store: Entity<AppStore>, _from: PathBuf, cx: &mut Context<FolderPicker>) {
+/// A plain one hears of the folder itself, the others are gone by then.
+fn system_picker(store: Entity<AppStore>, is_plain: bool, cx: &mut Context<FolderPicker>) {
+    let prompt = if is_plain {
+        "Add Folder"
+    } else {
+        "Add project"
+    };
     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("Add project".into()),
+        prompt: Some(prompt.into()),
     });
-    cx.spawn(async move |_, cx| {
+    cx.spawn(async move |this, cx| {
         if let Ok(Ok(Some(paths))) = rx.await
             && let Some(path) = paths.into_iter().next()
         {
+            if is_plain {
+                _ = this.update(cx, |_, cx| cx.emit(FolderPickerEvent::Pick(path)));
+                return;
+            }
             store.update(cx, |s, cx| {
                 s.add_project(path.to_string_lossy().into_owned(), cx)
             });
@@ -698,7 +708,7 @@ fn split_path_query(text: &str) -> Option<(PathBuf, String)> {
         return None;
     }
     let text = text.trim_start();
-    let slash = text.rfind('/')?;
+    let slash = text.rfind(std::path::is_separator)?;
     let (dir, partial) = text.split_at(slash + 1);
     Some((expand(dir), partial.to_owned()))
 }
@@ -709,13 +719,14 @@ fn tilde_text(path: &Path) -> String {
 
 fn looks_like_path(query: &str) -> bool {
     let q = query.trim();
-    q.starts_with('/') || q.starts_with('~')
+    let is_drive = cfg!(windows) && q.get(1..).is_some_and(|rest| rest.starts_with(':'));
+    q.starts_with(std::path::is_separator) || q.starts_with('~') || is_drive
 }
 
 fn expand(query: &str) -> PathBuf {
     let q = query.trim();
     match q.strip_prefix('~') {
-        Some(rest) => home().join(rest.trim_start_matches('/')),
+        Some(rest) => home().join(rest.trim_start_matches(std::path::is_separator)),
         None => PathBuf::from(q),
     }
 }

@@ -156,6 +156,7 @@ name = "aere-door"
 version = "0.0.0"
 dependencies = [
  "aere-inbox",
+ "aere-notes",
  "aere-secure",
  "aere-wire",
  "futures",
@@ -5874,6 +5875,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]

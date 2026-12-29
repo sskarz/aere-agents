@@ -251,6 +251,10 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// The person typed it in the message box, not a button for them: it
+        /// answers the question the agent waits with.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
     },
     /// Take a queued message out: dropped, or back to the composer.
     Dequeue {
@@ -1154,6 +1158,17 @@ pub enum Request {
         request_id: RequestId,
         press: CardPress,
     },
+    /// The person starts what the coordinator proposed on a plan's card, item
+    /// `card` of its chat: one `step`, or all that aren't started (`None`).
+    /// The card says which threads they are, in the same stroke. If one can't
+    /// be started, the others are all the same. `Conflict`: they were started
+    /// already. `Unsupported`: enough of the coordinator's threads are open.
+    StartPlanned {
+        project_id: ProjectId,
+        card: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<usize>,
+    },
     /// A thread of a project is done, or isn't after all
     /// (`Response::Thread`).
     SetThreadResolved {
@@ -1259,7 +1274,8 @@ pub enum Request {
         artifact_id: ArtifactId,
     },
     /// Save a version to `to`, a path on the daemon's computer that the person
-    /// chose. A folder is never written over what is there.
+    /// chose, with the format's ending. A folder is never written over what is
+    /// there.
     SaveArtifact {
         artifact_id: ArtifactId,
         version: u32,
@@ -1988,6 +2004,77 @@ pub enum DeltaChannel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn money_is_said_shortly() {
+        for (amount, said) in [
+            (0., "$0.00"),
+            (0.008, "$0.008"),
+            (0.00123, "$0.0012"),
+            (0.06, "$0.06"),
+            (12.3, "$12.30"),
+            (999.999, "$1,000.00"),
+            (1_234_567.891, "$1,234,567.89"),
+            (-3., "$0.00"),
+            (f64::NAN, "$0.00"),
+        ] {
+            assert_eq!(super::dollars(amount), said);
+        }
+        assert!(super::dollars(f64::MAX).len() < 30);
+    }
+
+    #[test]
+    fn a_chat_used_what_its_last_turn_that_says_so_says() {
+        use super::{ChatCount, ChatUse, HarnessId, Tokens, Turn, TurnStatus, Usage};
+        let turn = |n: u32, usage: Option<Usage>| -> Turn {
+            let turn = serde_json::json!({ "id": n.to_string(), "thread_id": "t", "ordinal": n,
+                "status": "completed", "started_at_ms": 0, "ended_at_ms": null,
+                "usage": usage, "error": null });
+            serde_json::from_value(turn).unwrap()
+        };
+        let tokens = |total| Tokens {
+            total,
+            ..Tokens::default()
+        };
+        let said = |reply: u64, whole: Option<ChatCount>| {
+            Some(Usage {
+                reply: Some(tokens(reply)),
+                whole: whole.map(Box::new),
+                at_rates: true,
+                ..Usage::default()
+            })
+        };
+        let whole = |total: u64| ChatCount {
+            tokens: Some(tokens(total)),
+            cost_usd: Some(0.5),
+            ..ChatCount::default()
+        };
+        assert!(ChatUse::of(&[]).is_empty());
+        // One from before agents' own counts were kept says nothing.
+        assert!(ChatUse::of(&[turn(1, Some(Usage::default()))]).is_empty());
+        let mut turns = vec![turn(1, said(10, Some(whole(10)))), turn(2, None)];
+        let expected = ChatUse {
+            reply: Some(&tokens(10)),
+            whole: Some(&tokens(10)),
+            cost_usd: Some(0.5),
+            at_rates: true,
+        };
+        assert_eq!(ChatUse::of(&turns), expected);
+        // Its whole count is not the chat's any more: none is shown.
+        turns.push(turn(3, said(7, Some(ChatCount::default()))));
+        let used = ChatUse::of(&turns);
+        assert_eq!((used.reply, used.whole), (Some(&tokens(7)), None));
+        assert_eq!(used.cost_usd, None);
+        // Another agent goes on, and says nothing when it is done.
+        turns[2].harness = Some(HarnessId("one".into()));
+        let mut other = turn(4, None);
+        other.harness = Some(HarnessId("other".into()));
+        other.status = TurnStatus::Running;
+        turns.push(other);
+        assert_eq!(ChatUse::of(&turns).reply, Some(&tokens(7)));
+        turns[3].status = TurnStatus::Completed;
+        assert!(ChatUse::of(&turns).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -2016,6 +2103,51 @@ mod tests {
             let json = serde_json::to_string(&msg).unwrap();
             let back: ClientMsg = serde_json::from_str(&json).unwrap();
             assert_eq!(msg, back, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_message_answers_a_question_that_takes_words() {
+        let request = |kind: &str, status: &str, questions: serde_json::Value| -> RuntimeRequest {
+            let request = serde_json::json!({
+                "id": "r", "thread_id": "t", "turn_id": null, "item_id": null, "kind": kind, "title": "Asks",
+                "detail": { "questions": questions }, "options": ["allow_once", "deny"], "status": status,
+                "decision": null, "opened_at_ms": 1_000,
+            });
+            serde_json::from_value(request).unwrap()
+        };
+        let [claude, codex] = [HarnessId::CLAUDE, HarnessId::CODEX].map(|id| HarnessId(id.into()));
+        let options = serde_json::json!([{ "label": "One" }]);
+        let which = serde_json::json!([
+            { "id": "a", "question": "Which?", "options": options, "allow_other": true },
+        ]);
+        let asks = request("question", "open", which.clone());
+        assert!(asks.takes_a_message(&claude));
+
+        let only_these =
+            serde_json::json!([{ "id": "a", "question": "Which?", "options": options }]);
+        let secret = serde_json::json!([
+            { "id": "a", "question": "Key?", "options": options, "allow_other": true, "secret": true },
+        ]);
+        for not in [
+            request("question", "resolved", which.clone()),
+            request("tool_approval", "open", which),
+            request("question", "open", only_these),
+            request("question", "open", secret),
+            request("question", "open", serde_json::json!([])),
+        ] {
+            assert!(!not.takes_a_message(&claude), "{not:?}");
+        }
+        // A field of a form, which may be a number for some tool's server.
+        let field =
+            serde_json::json!([{ "id": "a", "question": "How many?", "allow_other": true }]);
+        let field = request("question", "open", field);
+        assert!(!field.takes_a_message(&claude));
+        assert!(field.takes_a_message(&codex));
+
+        assert!(can_be_answer("Neither") && can_be_answer(" /usr/local is fine"));
+        for not in ["", "  ", "/compact", "/model opus a/b"] {
+            assert!(!can_be_answer(not), "{not}");
         }
     }
 

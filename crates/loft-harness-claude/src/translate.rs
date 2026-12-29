@@ -4,12 +4,13 @@
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
 //! in tests. Unknown message types are ignored (tolerant parsing, PLAN §2.10).
 
+use loft_harness::counts::{Counts, add_models, claude_models, dollars};
 use loft_harness::modes::{Picked, fits, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
-    ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, ModeInfo, NoticeLevel,
-    PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
-    Usage,
+    ChatCount, ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, ModeInfo, ModelTokens,
+    NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind,
+    TurnStatus, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -136,18 +137,23 @@ pub struct Translator {
     cost_before: Option<f64>,
     /// Our question for that total, asked as the session starts.
     cost_query: Option<String>,
+    /// It said that the account is on no plan. It says so too when it was
+    /// given a plan's token.
+    says_no_plan: bool,
+    /// It works with an API key.
+    has_key: bool,
     /// Whether Claude has produced anything in this process: a total that
     /// arrives after that may already count some of the first turn.
     replied: bool,
     /// What the turn used before a message sent mid-turn made it go on.
     /// Claude ends one part and starts the next, with a result for each.
-    carried: Option<Usage>,
+    carried: Option<Used>,
     /// Claude finished its part and the turn is held open only for a
     /// message it hasn't echoed yet. Stopping then gets no result back.
     awaiting_echo: bool,
     /// The result that left the turn waiting for an echo, with what the
     /// turn had used before it: ends the turn if the echo never comes.
-    parked_result: Option<(Value, Option<Usage>)>,
+    parked_result: Option<(Value, Option<Used>)>,
     /// The "Compacting…" line while Claude summarizes the conversation
     /// (its native item id): open until Claude says how it went.
     compacting: Option<String>,
@@ -397,11 +403,49 @@ impl Translator {
             out.extend(self.deny_open());
             out.push(Out::Event(HarnessEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
-                usage: self.carried.take(),
+                usage: self.carried.take().map(|used| {
+                    let mut usage = used.usage();
+                    if let Some((result, _)) = self.parked_result.take() {
+                        self.add_whole(&mut usage, &result);
+                        usage.cost_usd = self.cost_since(&result);
+                    }
+                    usage
+                }),
                 error: None,
             }));
         }
         out
+    }
+
+    /// What was added to the conversation's cost until `result`, since this
+    /// was last asked.
+    fn cost_since(&mut self, result: &Value) -> Option<f64> {
+        let total = dollars(result.get("total_cost_usd"))?;
+        let before = self.cost_before.replace(total)?;
+        // A total below the last one is a count that started over.
+        Some(if total >= before {
+            total - before
+        } else {
+            total
+        })
+    }
+
+    /// What the whole conversation used, as `result` says it. Its subagents
+    /// and what it did by itself are in it, and what the conversation used
+    /// before it was resumed.
+    fn add_whole(&self, usage: &mut Usage, result: &Value) {
+        let whole = result.get("modelUsage").and_then(claude_models);
+        let whole = ChatCount {
+            tokens: whole.and_then(|(counts, models)| counts.tokens(models)),
+            cost_usd: dollars(result.get("total_cost_usd")),
+            ..ChatCount::default()
+        };
+        usage.whole = Some(whole)
+            .filter(|w| *w != ChatCount::default())
+            .map(Box::new);
+        // On a plan, what Claude calls a cost is only what the same would cost
+        // at API rates. Whether it is on one isn't always known.
+        usage.at_rates = !(self.says_no_plan && self.has_key);
     }
 
     /// Ask Claude for a report; the answer comes back as `Out::Reply`
@@ -892,6 +936,8 @@ impl Translator {
     fn on_system(&mut self, v: &Value) -> Vec<Out> {
         match str_at(v, "subtype") {
             Some("init") => {
+                let key = str_at(v, "apiKeySource");
+                self.has_key = key.is_some_and(|key| !matches!(key, "" | "none" | "oauth"));
                 let mut out = self.mode_said(v);
                 out.push(Out::Event(HarnessEvent::SessionReady {
                     models: vec![],
@@ -1604,10 +1650,10 @@ impl Translator {
             // Ours, and nobody is waiting for it: a CLI too old to answer
             // just leaves the first turn without a cost.
             self.cost_query = None;
+            let plan = v.pointer("/response/response/subscription_type");
+            self.says_no_plan = plan.is_some_and(|p| p.as_str().is_none_or(str::is_empty));
             if self.cost_before.is_none() && !self.replied {
-                self.cost_before = v
-                    .pointer("/response/response/session/total_cost_usd")
-                    .and_then(Value::as_f64);
+                self.cost_before = dollars(v.pointer("/response/response/session/total_cost_usd"));
             }
             return vec![];
         }
@@ -1831,38 +1877,33 @@ impl Translator {
                 .unwrap_or_else(|| subtype.to_owned())
         });
         // Tokens and time are this result's own; the cost is the session's.
-        let usage = v.get("usage").map(|u| Usage {
-            input_tokens: u64_at(u, "input_tokens"),
-            output_tokens: u64_at(u, "output_tokens"),
-            cache_read_tokens: u64_at(u, "cache_read_input_tokens"),
-            cache_write_tokens: u64_at(u, "cache_creation_input_tokens"),
-            cost_usd: None,
+        let used = v.get("usage").and_then(Counts::claude).map(|counts| Used {
+            counts,
+            models: v
+                .get("model_usage_since_last_result")
+                .and_then(claude_models)
+                .map(|(_, models)| models)
+                .unwrap_or_default(),
             duration_ms: v.get("duration_ms").and_then(Value::as_u64),
         });
         self.streamed_messages.clear();
         self.denied_tools.clear();
         let before = self.carried.clone();
-        let mut usage = add_usage(self.carried.take(), usage);
+        let used = both(self.carried.take(), used);
         if goes_on {
-            self.carried = usage;
+            self.carried = used;
             self.awaiting_echo = true;
             self.parked_result = Some((v.clone(), before));
             return out;
         }
         self.parked_result = None;
-        if let Some(total) = v.get("total_cost_usd").and_then(Value::as_f64) {
-            let cost = self.cost_before.map(|before| {
-                // A total below the last one is a count that started over.
-                if total >= before {
-                    total - before
-                } else {
-                    total
-                }
-            });
-            self.cost_before = Some(total);
-            if let Some(usage) = usage.as_mut() {
-                usage.cost_usd = cost;
-            }
+        let mut usage = used.map(Used::usage);
+        if let Some(usage) = usage.as_mut() {
+            self.add_whole(usage, v);
+        }
+        let cost = self.cost_since(v);
+        if let Some(usage) = usage.as_mut() {
+            usage.cost_usd = cost;
         }
         // A turn of Claude's own ended; ours hasn't gone out.
         if self.turn_held.is_some() {
@@ -1938,22 +1979,35 @@ pub fn questions(input: &Value) -> Vec<Question> {
         .collect()
 }
 
+/// What one result says its part of a turn used.
+#[derive(Debug, Clone)]
+struct Used {
+    counts: Counts,
+    models: Vec<ModelTokens>,
+    duration_ms: Option<u64>,
+}
+
+impl Used {
+    fn usage(self) -> Usage {
+        Usage {
+            duration_ms: self.duration_ms,
+            ..self.counts.usage(self.models)
+        }
+    }
+}
+
 /// Two parts of one turn, added up.
-fn add_usage(a: Option<Usage>, b: Option<Usage>) -> Option<Usage> {
-    let (Some(a), Some(b)) = (&a, &b) else {
-        return a.or(b);
+fn both(first: Option<Used>, then: Option<Used>) -> Option<Used> {
+    let (Some(mut all), Some(then)) = (first.clone(), then.clone()) else {
+        return first.or(then);
     };
-    Some(Usage {
-        input_tokens: a.input_tokens + b.input_tokens,
-        output_tokens: a.output_tokens + b.output_tokens,
-        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
-        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
-        cost_usd: None,
-        duration_ms: match (a.duration_ms, b.duration_ms) {
-            (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
-        },
-    })
+    all.counts.add(&then.counts);
+    add_models(&mut all.models, then.models);
+    all.duration_ms = match (all.duration_ms, then.duration_ms) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    Some(all)
 }
 
 /// What Claude Code is told for the mode `picked`: that one's own id, else
@@ -2193,6 +2247,7 @@ pub fn models(response: &Value) -> Vec<loft_protocol::ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loft_protocol::Tokens;
 
     #[test]
     fn modes_come_from_the_help() {
@@ -3381,6 +3436,99 @@ mod tests {
             .expect("a finished turn with its usage")
     }
 
+    fn tokens(parts: [u64; 5], models: &[(&str, u64)]) -> Tokens {
+        let [cache_read, cache_write, new_input, answer, thinking] = parts;
+        Tokens {
+            total: parts.iter().sum(),
+            cache_read: Some(cache_read),
+            cache_write: Some(cache_write),
+            new_input: Some(new_input),
+            input: None,
+            answer: Some(answer),
+            thinking: Some(thinking).filter(|n| *n > 0),
+            models: models
+                .iter()
+                .map(|(name, total)| loft_harness::counts::model(name, *total))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_turn_says_what_the_reply_and_the_whole_chat_used() {
+        let (_, out) = replay(include_str!("../fixtures/2.1.322-prompt-suggestion.jsonl"));
+        let usage = used(&out);
+        // The reply is the main conversation's, and the models are all that
+        // worked meanwhile.
+        let reply = tokens(
+            [48_825, 990, 4, 218, 0],
+            &[("claude-sonnet-5-5", 510 + 223 + 72_785 + 1_045)],
+        );
+        assert_eq!(usage.reply, Some(reply));
+        // The conversation had begun before this process.
+        let whole = tokens(
+            [105_769, 13_621, 514, 374, 0],
+            &[("claude-sonnet-5-5", 120_278)],
+        );
+        let whole = ChatCount {
+            tokens: Some(whole),
+            cost_usd: Some(0.0698289),
+            ..ChatCount::default()
+        };
+        assert_eq!(usage.whole, Some(whole.into()));
+
+        // The thinking is told apart from the answer that Claude counts it in.
+        let (_, out) = replay(include_str!("../fixtures/2.1.323-resumed-subagent.jsonl"));
+        let reply = tokens(
+            [116_815, 18_054, 10, 780 - 341, 341],
+            &[("claude-haiku-5-5", 18 + 1_211 + 161_215 + 36_004)],
+        );
+        assert_eq!(used(&out).reply, Some(reply));
+
+        // An older Claude says nothing by model.
+        let (_, out) = replay(include_str!("../fixtures/2.1.319-text-turn.jsonl"));
+        let usage = used(&out);
+        assert_eq!(usage.reply, Some(tokens([0, 37_120, 2, 4, 0], &[])));
+        assert_eq!(usage.whole.unwrap().tokens, None);
+    }
+
+    /// `/context` and the like: Claude answers them by itself.
+    #[test]
+    fn a_turn_without_tokens_has_no_reply() {
+        let mut t = Translator::new();
+        t.start_turn("/context");
+        let usage = used(&t.on_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok",
+            "usage":{"input_tokens":0,"output_tokens":0}}"#,
+        ));
+        assert_eq!((usage.reply, usage.whole), (None, None));
+    }
+
+    #[test]
+    fn a_cost_is_spent_only_with_a_key_and_no_plan() {
+        let session = json!({"total_cost_usd": 0.0});
+        let no_plan = json!({"session": session, "subscription_type": null});
+        let on_plan = json!({"session": session, "subscription_type": "max"});
+        for (answer, key, at_rates) in [
+            (&no_plan, Some("ANTHROPIC_API_KEY"), false),
+            (&on_plan, Some("ANTHROPIC_API_KEY"), true),
+            // What 2.1.358 says with a plan's token in its environment.
+            (&no_plan, Some("none"), true),
+            // An older Claude doesn't say: then nobody claims it was spent.
+            (&no_plan, None, true),
+            (&json!({"session": session}), Some("user"), true),
+        ] {
+            let mut t = Translator::new();
+            let ask = t.ask_cost_so_far();
+            t.on_value(&json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": ask["request_id"], "response": answer,
+            }}));
+            t.start_turn("x");
+            t.on_value(&json!({"type": "system", "subtype": "init", "session_id": "s", "apiKeySource": key}));
+            let usage = used(&t.on_line(&result(10, 900, 0.25)));
+            assert_eq!((usage.cost_usd, usage.at_rates), (Some(0.25), at_rates));
+        }
+    }
+
     /// The session's total, as Claude answers our question at the start.
     fn cost_so_far(t: &mut Translator, total: f64) -> Vec<Out> {
         let ask = t.ask_cost_so_far();
@@ -3449,6 +3597,7 @@ mod tests {
         assert_eq!(usage.input_tokens, 120);
         assert_eq!(usage.output_tokens, 2);
         assert_eq!(usage.duration_ms, Some(14_200));
+        assert_eq!(usage.reply.as_ref().unwrap().total, 122);
         assert_eq!(cents(&usage), Some(9));
         // The next turn starts from nothing carried over.
         t.start_turn("again");
@@ -3602,6 +3751,27 @@ mod tests {
         t.give_up_echo();
         let out = t.on_line(&echo("late"));
         assert!(events(&out).is_empty(), "already given up on: not ours");
+    }
+
+    /// Stopped between two parts of a turn: the first had its result.
+    #[test]
+    fn a_turn_stopped_while_a_message_is_on_its_way_says_what_it_used() {
+        let mut t = Translator::new();
+        cost_so_far(&mut t, 0.0);
+        t.start_turn("x");
+        t.on_line(&result(10, 900, 0.25));
+        t.start_turn("y");
+        t.steer_with("and this", &[]);
+        t.echoes = true;
+        assert!(!completed(&t.on_line(&result(10, 900, 0.75))));
+        let usage = used(&t.interrupt());
+        assert_eq!(cents(&usage), Some(50));
+        assert_eq!(usage.whole.unwrap().cost_usd, Some(0.75));
+        assert!(usage.reply.is_some() && usage.at_rates, "{:?}", usage.reply);
+        // The next turn is given only its own.
+        t.start_turn("z");
+        t.echoes = false;
+        assert_eq!(cents(&used(&t.on_line(&result(10, 900, 0.80)))), Some(5));
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub(crate) struct Given {
     pub context: Option<ProjectContext>,
     pub problem: Option<SharedString>,
     asking: Asking,
+    /// So many changes were made here. What was asked before one is old.
+    changes: u64,
     was_connected: bool,
     _subs: [Subscription; 2],
 }
@@ -69,6 +71,7 @@ impl Given {
             context: None,
             problem: None,
             asking: Asking::default(),
+            changes: 0,
             _subs: subs,
         };
         this.ask(cx);
@@ -80,9 +83,13 @@ impl Given {
             let project_id = self.project.clone();
             let store = self.store.clone();
             let request = Request::ProjectContext { project_id };
-            request_in(&store, request, cx, |this, answer, cx| {
-                this.got(answer, cx);
-                if this.asking.ends() {
+            let changes = self.changes;
+            request_in(&store, request, cx, move |this, answer, cx| {
+                let is_old = this.changes != changes;
+                if !is_old {
+                    this.got(answer, cx);
+                }
+                if this.asking.ends() || is_old {
                     this.ask(cx);
                 }
             });
@@ -92,8 +99,8 @@ impl Given {
     fn got(&mut self, answer: Result<Response, ErrorBody>, cx: &mut Context<Self>) {
         match answer {
             Ok(Response::ProjectContext { context }) => {
-                self.problem = None;
-                if self.context.as_ref() == Some(&context) {
+                let had = self.problem.take().is_some();
+                if !had && self.context.as_ref() == Some(&context) {
                     return;
                 }
                 self.context = Some(context);
@@ -104,6 +111,12 @@ impl Given {
             Err(err) => self.problem = Some(err.message.into()),
         }
         cx.notify();
+    }
+
+    /// What is wrong: with asking for it, or with a part of it.
+    pub fn said(&self) -> Option<String> {
+        let of_it = self.context.iter().find_map(|has| has.problem.as_deref());
+        self.problem.as_deref().or(of_it).map(said_on_a_line)
     }
 
     /// `then` hears what the engine says against it, if anything.
@@ -119,6 +132,7 @@ impl Given {
         };
         let store = self.store.clone();
         request_in(&store, request, cx, |this, answer, cx| {
+            this.changes += 1;
             let problem = answer.as_ref().err().map(|err| err.message.clone().into());
             match answer {
                 Ok(_) => this.got(answer, cx),
@@ -185,9 +199,9 @@ impl GivenView {
         let text = cx.new(|cx| TextareaState::new(window, cx).placeholder(HINT));
         let subs = [
             cx.observe(&given, |this, _, cx| this.hears(cx)),
-            cx.subscribe(&text, |_, _, event: &InputEvent, cx| {
+            cx.subscribe(&text, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    this.hears(cx);
                 }
             }),
             cx.on_release(|this, cx| this.leave(cx)),
@@ -246,6 +260,9 @@ impl GivenView {
             } else {
                 self.shows(cx);
             }
+        } else if self.shown == there {
+            // (Changed back, it goes over what is there again.)
+            self.is_other = false;
         }
         cx.notify();
     }
@@ -279,12 +296,11 @@ impl GivenView {
             this.is_saving = false;
             if is_done {
                 // (More may have been written meanwhile, which isn't saved yet.)
-                this.shown = this.there(cx);
+                this.shown = Some(sent.clone());
                 this.filled = sent;
-            } else {
-                // Somebody else may have saved them. If so, that is heard now.
-                this.hears(cx);
             }
+            // Somebody else may have saved others by now.
+            this.hears(cx);
         });
     }
 
@@ -333,35 +349,52 @@ impl GivenView {
         cx: &mut Context<Self>,
     ) {
         self.change(part, change, cx, move |this, is_done, cx| {
-            if !is_done {
-                return;
+            if is_done {
+                this.is_removed(part, at, name, back, cx);
             }
-            let over = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(UNDO).await;
-                _ = this.update(cx, |this, cx| {
-                    this.removed = None;
-                    cx.notify();
-                });
+        });
+    }
+
+    /// It can be had back for a while from now.
+    fn is_removed(
+        &mut self,
+        part: Part,
+        at: usize,
+        name: SharedString,
+        back: ContextChange,
+        cx: &mut Context<Self>,
+    ) {
+        let over = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO).await;
+            _ = this.update(cx, |this, cx| {
+                this.removed = None;
+                cx.notify();
             });
-            this.removed = Some(Removed {
-                part,
-                at,
-                name,
-                back,
-                _over: over,
-            });
+        });
+        self.removed = Some(Removed {
+            part,
+            at,
+            name,
+            back,
+            _over: over,
         });
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(removed) = self.removed.take() else {
+        let Some(Removed {
+            part,
+            at,
+            name,
+            back,
+            _over,
+        }) = self.removed.take()
+        else {
             return;
         };
-        let back = removed.back.clone();
-        self.change(removed.part, back, cx, move |this, is_done, _| {
+        self.change(part, back.clone(), cx, move |this, is_done, cx| {
             // The engine may be away for a moment.
             if !is_done && this.removed.is_none() {
-                this.removed = Some(removed);
+                this.is_removed(part, at, name, back, cx);
             }
         });
     }
@@ -462,7 +495,12 @@ impl GivenView {
                     )
                     .children(action),
             )
-            .children(said.map(|said| div().text_sm().text_color(p.danger).child(said)))
+            .children(said.map(|said| {
+                let said = div().text_sm().text_color(p.danger).child(said);
+                #[cfg(all(test, feature = "test-support"))]
+                let said = said.debug_selector(|| "why not".into());
+                said
+            }))
             .child(body)
             .into_any_element()
     }
@@ -581,7 +619,9 @@ impl GivenView {
         let name: SharedString =
             crate::command_text::words_on_a_line(&skill.name, NAME_CHARACTERS).into();
         let under = match &skill.problem {
-            Some(problem) => div().text_color(p.danger).child(problem.clone()),
+            Some(problem) => (div().text_color(p.danger)).child(
+                crate::command_text::words_on_a_line(problem, WORDS_CHARACTERS),
+            ),
             None => div().text_color(p.muted_foreground).truncate().child(
                 crate::command_text::words_on_a_line(&skill.description, WORDS_CHARACTERS),
             ),
@@ -698,12 +738,16 @@ impl GivenView {
                     .tooltip("Remove from the project")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let change = ContextChange::RemoveFolder { path: path.clone() };
-                        let back = ContextChange::AddFolder { path: path.clone() };
+                        let back = ContextChange::RestoreFolder { path: path.clone() };
                         this.remove(change, back, (Part::Folders, ix, said.clone()), cx);
                     })),
             )
             .into_any_element()
     }
+}
+
+fn said_on_a_line(problem: &str) -> String {
+    crate::command_text::words_on_a_line(problem, WORDS_CHARACTERS)
 }
 
 fn line(p: &Palette, ix: usize) -> gpui_kit::Div {
@@ -755,10 +799,14 @@ impl Render for GivenView {
         self.fill(window, cx);
         let place = v_flex().key_context(super::KEY_CONTEXT);
         let given = self.given.read(cx);
-        if let Some(problem) = given.problem.clone() {
-            return place.child(div().pt_6().text_sm().text_color(p.danger).child(problem));
-        }
-        let Some(context) = given.context.clone() else {
+        let context = given.context.clone();
+        let place = place.children(given.said().map(|said| {
+            let said = div().pt_6().text_sm().text_color(p.danger).child(said);
+            #[cfg(all(test, feature = "test-support"))]
+            let said = said.debug_selector(|| "what is wrong with it".into());
+            said
+        }));
+        let Some(context) = context else {
             return place;
         };
         let skills = (context.skills.iter().enumerate())

@@ -1196,10 +1196,6 @@ pub struct AppStore {
     pub worktrees_config: loft_config::WorktreeConfig,
     /// `[voice]` in the settings (dictation), kept current.
     pub voice: loft_config::VoiceConfig,
-    /// `[pricing]` in the settings: API prices over the built-in ones.
-    pub pricing: std::collections::BTreeMap<String, loft_config::ModelPrice>,
-    /// The model prices the daemon fetched (models.dev), as it last saved them.
-    pub price_catalog: Option<std::sync::Arc<loft_config::pricing::Catalog>>,
     /// Models left out of the pickers, per agent.
     pub hidden_models: HashMap<String, Vec<String>>,
     /// Terminal panes fed by `Topic::Terminal` subscriptions.
@@ -1359,8 +1355,6 @@ impl AppStore {
             threads_config: Default::default(),
             worktrees_config: Default::default(),
             voice: Default::default(),
-            pricing: Default::default(),
-            price_catalog: None,
             hidden_models: HashMap::new(),
             terminals: HashMap::new(),
             terminal_subs: HashMap::new(),
@@ -1663,18 +1657,6 @@ impl AppStore {
         self.threads_config = config.threads.clone();
         self.worktrees_config = config.worktrees.clone();
         self.voice = config.voice.clone();
-        self.pricing = config.pricing.clone();
-        let file = loft_config::pricing::catalog_file(&self.paths);
-        let fetched = self.price_catalog.as_ref().map(|c| c.fetched_at_ms);
-        if config.usage.price_catalog_url().is_none() {
-            self.price_catalog = None;
-        } else if let Some(catalog) = crate::host::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<loft_config::pricing::Catalog>(&text).ok())
-            .filter(|c| Some(c.fetched_at_ms) != fetched)
-        {
-            self.price_catalog = Some(std::sync::Arc::new(catalog));
-        }
         self.disabled_agents.clear();
         self.hidden_models.clear();
         self.custom_acp = config.harness.acp.clone();
@@ -1895,6 +1877,15 @@ impl AppStore {
         });
     }
 
+    /// Whether a chat with `harness` has something under way.
+    fn is_at_work(&self, harness: &HarnessId) -> bool {
+        use loft_protocol::ThreadStatus::{Running, WaitingApproval};
+        self.workspace.threads.iter().any(|t| {
+            t.harness == *harness
+                && (matches!(t.status, Running | WaitingApproval) || t.is_waiting())
+        })
+    }
+
     /// Install the newer release of `harness`'s CLI (the daemon runs its
     /// package manager), with a progress toast until it's done.
     pub fn update_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
@@ -1915,19 +1906,14 @@ impl AppStore {
             cx.emit(StoreEvent::Progress { message: None });
             match result {
                 Ok(Response::HarnessStatus { status }) => {
-                    let message = match status.version.as_deref() {
-                        Some(v) => format!(
-                            "{name} updated to v{}",
-                            crate::settings::agents::short_version(v).unwrap_or(v.to_owned())
-                        ),
-                        None => format!("{name} updated"),
-                    };
+                    let (message, error) = crate::settings::agents::said_after_update(
+                        name,
+                        &status,
+                        store.is_at_work(&harness),
+                    );
                     store.harness_status.insert(harness.clone(), status);
                     store.refresh_models(harness, cx);
-                    cx.emit(StoreEvent::Notify {
-                        message,
-                        error: false,
-                    });
+                    cx.emit(StoreEvent::Notify { message, error });
                 }
                 Ok(_) => {}
                 Err(err) => store.fail(format!("Couldn't update {name}. {}", err.message), cx),
@@ -3925,10 +3911,32 @@ impl AppStore {
     /// it then, whether or not this window is still open). If the daemon
     /// doesn't take it, it goes back to the composer.
     pub fn enqueue(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
+        self.queue(thread_id, message, false, cx);
+    }
+
+    /// The same with what the person typed in the message box: it answers
+    /// the question the agent waits with.
+    pub fn enqueue_typed(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(thread_id, message, true, cx);
+    }
+
+    fn queue(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        typed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let body = Request::Enqueue {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
             attachments: message.attachments(),
+            typed,
         };
         self.hand_over(thread_id, message, body, cx, |_, _, _, _| false);
     }
@@ -3986,7 +3994,13 @@ impl AppStore {
         .detach();
     }
 
-    fn give_back(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
+    /// A message that reached nobody goes back to the message box.
+    pub(crate) fn give_back(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
         self.unsent
             .entry(thread_id.clone())
             .or_default()

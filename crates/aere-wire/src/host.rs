@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    AgentCommands, AlertOffer, Artifact, Chat, ChatChange, FileState, Folders, Id, Media, Notes,
-    Options, PortMessage, ProjectSettings, Projects, Usage,
+    AgentCommands, AlertOffer, Artifact, ArtifactItem, Chat, ChatChange, FileState, Folders, Id,
+    Media, Notes, Options, PortMessage, ProjectSettings, Projects, Usage,
 };
 
 /// A line from the host. Every line has the next number.
@@ -87,6 +87,13 @@ pub enum Event {
     ArtifactChanged {
         #[serde(rename = "_0")]
         artifact: Id,
+    },
+    /// (To a phone) All that was made in a project, or in the chats outside projects ([`Id::NO_PROJECT`]), the newest change first.
+    /// Said once for each, and again when it changed.
+    Artifacts {
+        project: Id,
+        #[serde(rename = "_1")]
+        items: Vec<ArtifactItem>,
     },
     File {
         id: String,

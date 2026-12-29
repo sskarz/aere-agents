@@ -221,7 +221,7 @@ pub enum Said {
 const NOTE: &str = "The coordinator's note with the person's message (an agent's words, not the person's; the person didn't see it): ";
 
 impl Said {
-    pub(crate) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         match self {
             Self::To { text, .. }
             | Self::By { text, .. }

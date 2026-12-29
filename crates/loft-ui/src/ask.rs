@@ -69,6 +69,8 @@ pub struct AskForm {
     expanded: bool,
     /// Answered; waiting for the request to close.
     sent: bool,
+    /// What was written in the message box for it.
+    said: Vec<String>,
     /// Keys for the form itself: 1–9 pick, ↩ next/submit, ←/→ questions.
     focus: gpui_kit::FocusHandle,
     _subs: Vec<Subscription>,
@@ -211,6 +213,7 @@ impl AskForm {
             clear_secret_on_render: false,
             expanded: false,
             sent: false,
+            said: Vec::new(),
             _subs: subs,
         }
     }
@@ -238,6 +241,34 @@ impl AskForm {
         let has_keys = self.focus.contains_focused(window, cx)
             || field.is_some_and(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx));
         (typed, has_keys)
+    }
+
+    /// Whether what the person writes in the message box goes in here: it has
+    /// several questions, or an answer they began. (With one, untouched, the
+    /// engine takes the message for the answer.)
+    pub(crate) fn takes_a_message(&self, cx: &App) -> bool {
+        let is_begun = (0..self.questions.len()).any(|ix| self.answered(ix, cx));
+        !self.sent && self.on_card_of.is_none() && (is_begun || self.questions.len() > 1)
+    }
+
+    /// They answered the question that is shown in the message box.
+    pub(crate) fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.current;
+        self.said.push(text.clone());
+        // Beside what they had begun to write on the card.
+        let text = self.typed(at, cx).into_iter().chain([text]);
+        let text = text.collect::<Vec<_>>().join("\n");
+        self.other[at].update(cx, |field, cx| field.set_value(text, window, cx));
+        if !self.questions[at].multi_select {
+            self.picked[at].clear();
+        }
+        self.next_or_submit(window, cx);
+        cx.notify();
+    }
+
+    /// The question went away before the agent got that.
+    pub(crate) fn said_in_vain(&self) -> Option<String> {
+        (!self.sent && !self.said.is_empty()).then(|| self.said.join("\n\n"))
     }
 
     fn typed(&self, ix: usize, cx: &App) -> Option<String> {

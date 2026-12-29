@@ -38,6 +38,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 clap.workspace = true
 base64.workspace = true
 libc.workspace = true
@@ -59,7 +60,7 @@ getrandom = "0.3"
 # This computer's addresses (web/mod.rs).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
-# Model prices and the agents' newest releases: the OS TLS stack on macOS and
+# The agents' newest releases: the OS TLS stack on macOS and
 # Windows, rustls with ring elsewhere (as the terminal's build script does).
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }

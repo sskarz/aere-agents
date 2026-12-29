@@ -457,10 +457,13 @@ pub fn eyes_script() -> &'static str {
     include_str!("../assets/eyes.js")
 }
 
+/// The longest link that may leave the view.
+const LINK_BYTES: usize = 8 * 1_024;
+
 /// Whether a link may leave the view, once the person said so: to the web or to a mail address.
 pub fn opens_outside(address: &str) -> bool {
     // (Or it could be shown as another one.)
-    if address.chars().any(|c| is_unseen(c) || c.is_whitespace()) {
+    if address.len() > LINK_BYTES || address.chars().any(|c| is_unseen(c) || c.is_whitespace()) {
         return false;
     }
     let Some((scheme, rest)) = address.split_once(':') else {
@@ -815,6 +818,8 @@ mod tests {
         ] {
             assert!(!opens_outside(bad), "{bad:?}");
         }
+        let long = |by: usize| format!("https://x.test/{}", "a".repeat(LINK_BYTES + by - 15));
+        assert!(opens_outside(&long(0)) && !opens_outside(&long(1)));
     }
 
     #[test]

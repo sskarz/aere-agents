@@ -24,6 +24,7 @@ use std::time::Duration;
 mod artifacts;
 mod given;
 mod notes;
+mod plans;
 mod rules;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
@@ -123,6 +124,9 @@ struct Log {
     is_broken: bool,
     /// How often one of them didn't.
     failed_starts: usize,
+    /// Looked for whenever an agent starts, and whether it was there.
+    looks_for: Vec<PathBuf>,
+    found: Vec<bool>,
     /// What the person decided, by what the agent asked.
     decided: HashMap<String, DecisionKind>,
 }
@@ -265,6 +269,8 @@ impl Harness for StandIn {
             let mut log = crate::lock(&self.log);
             log.failed_starts += usize::from(log.is_broken);
             anyhow::ensure!(!log.is_broken, "no such program");
+            let found = log.looks_for.iter().all(|file| file.is_file());
+            log.found.push(found);
         }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
@@ -377,6 +383,8 @@ struct Machine {
     undo: Duration,
     /// Aere's own folder, for tests that have one.
     paths: Option<loft_config::Paths>,
+    /// Where the agents read skills, for tests that have some.
+    skills_home: Option<PathBuf>,
 }
 
 impl Machine {
@@ -392,6 +400,7 @@ impl Machine {
             scripts: [(LEAD, lead), (HAND, hand)],
             undo: HUNG,
             paths: None,
+            skills_home: None,
         }
     }
 
@@ -448,6 +457,7 @@ impl Machine {
             artifacts_file: Some(self.path("private/artifacts.db")),
             artifact_undo: self.undo,
             paths: self.paths.clone(),
+            skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
             inbox_speed: SPEED,
@@ -628,8 +638,7 @@ const WISH: &str = "Build me a house.";
 
 /// Everything three threads were started for is done, and nothing is going on.
 fn is_over(core: &Core, log: &Mutex<Log>, project: &ProjectId, lead: &ThreadId) -> bool {
-    let threads = threads_of(core, project);
-    let done = |thread: &Thread| {
+    let is_done = |thread: &Thread| {
         let session = thread.native_session_id.as_ref();
         let log = crate::lock(log);
         let is_done = session
@@ -637,26 +646,35 @@ fn is_over(core: &Core, log: &Mutex<Log>, project: &ProjectId, lead: &ThreadId) 
             .is_some_and(|m| m.is_done);
         is_done && thread.status == ThreadStatus::Idle
     };
-    let told = updates(core, lead);
+    let is_quiet = || {
+        let threads = threads_of(core, project);
+        threads.len() == PARTS.len()
+            && threads.iter().all(is_done)
+            && core.load_thread(lead).unwrap().status == ThreadStatus::Idle
+            && core.with_store(|s| s.queue(lead)).unwrap().is_empty()
+    };
+    // First: what is said while this looks would be missing below.
+    if !is_quiet() {
+        return false;
+    }
     let (reported, sent) = {
         let log = crate::lock(log);
         (log.reported.clone(), log.sent.clone())
     };
+    let told = updates(core, lead);
     // One of the last may still be on its way to its thread.
+    let threads = threads_of(core, project);
     let chats = threads.iter().map(|t| &t.id).chain([lead]);
     let there: HashSet<_> = chats
         .flat_map(|id| delivered(core, id))
         .map(|(text, _)| text)
         .collect();
     let has_come = |(text, sure): (&String, &bool)| !sure || there.contains(text);
-    threads.len() == PARTS.len()
-        && sent.iter().all(has_come)
-        && threads.iter().all(done)
+    sent.iter().all(has_come)
         && reported
             .iter()
             .all(|(text, sure)| !sure || told.contains(text.as_str()))
-        && core.load_thread(lead).unwrap().status == ThreadStatus::Idle
-        && core.with_store(|s| s.queue(lead)).unwrap().is_empty()
+        && is_quiet()
 }
 
 /// The messages of a chat, each with who wrote it. One that its agent had done

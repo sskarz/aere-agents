@@ -723,3 +723,68 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
 
 #[path = "setting_up_tests.rs"]
 mod setting_up;
+
+/// The question on the screen gets it, and what was picked before stays. (With one question the engine does it.)
+#[gpui::test]
+fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("a", 30);
+    app.opens("a");
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("Nei");
+    let mut asks = which();
+    let mut second = asks["questions"][0].clone();
+    second["id"] = json!("q2");
+    asks["questions"].as_array_mut().unwrap().push(second);
+    for question in asks["questions"].as_array_mut().unwrap() {
+        question["allow_other"] = json!(true);
+    }
+    app.asks_for("a", "r", "question", asks);
+    app.waits(5_000);
+    app.cx.simulate_input("ther");
+    built::sent();
+    // Into the running turn is still that.
+    app.cx.simulate_keystrokes("secondary-enter");
+    assert_eq!(app.answered("a"), 0);
+    built::sent();
+    assert_eq!(app.message("a"), "Neither", "no engine took it");
+
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.message("a"), "");
+    assert_eq!(built::sent(), [], "the second question is still to come");
+    // It goes away before the agent has all: what was written isn't lost.
+    let requests = |app: &mut Shown, status: loft_protocol::RequestStatus| {
+        app.state("a").update(app.cx, |state, cx| {
+            state.model.as_mut().unwrap().requests[0].status = status;
+            cx.notify();
+        });
+        app.draws();
+    };
+    requests(&mut app, loft_protocol::RequestStatus::Expired);
+    assert_eq!(app.message("a"), "Neither");
+    requests(&mut app, loft_protocol::RequestStatus::Open);
+    app.waits(5_000);
+    built::sent();
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(built::sent(), []);
+    app.cx.simulate_input("Both");
+    app.cx.simulate_keystrokes("enter");
+    let sent = built::sent();
+    let [
+        Request::RespondRequest {
+            reply: Some(reply), ..
+        },
+    ] = &sent[..]
+    else {
+        panic!("{sent:?}");
+    };
+    let answers = reply.answers.iter().map(|a| (&a.id[..], &a.answers[0][..]));
+    assert_eq!(
+        answers.collect::<Vec<_>>(),
+        [("q", "Neither"), ("q2", "Both")]
+    );
+}
+
+#[path = "usage_tests.rs"]
+mod usage;

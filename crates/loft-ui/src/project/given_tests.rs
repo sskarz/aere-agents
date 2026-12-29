@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::project::given::GivenView;
-use loft_protocol::{ContextChange, Event, ProjectFolder, ProjectId};
+use loft_protocol::{ContextChange, Event, ProjectId};
 
 fn skill(name: &str) -> ProjectSkill {
     ProjectSkill {
@@ -31,6 +31,7 @@ fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Kept {
             instructions: instructions.into(),
             folders: folders.collect(),
             skills: skills.iter().map(|name| skill(name)).collect(),
+            problem: None,
         },
         ..Kept::default()
     }
@@ -55,8 +56,23 @@ impl Kept {
                 }
                 has.instructions = text.clone();
             }
-            ContextChange::AddFolder { path } => has.folders.push(folder(path, 1_000)),
-            ContextChange::RemoveFolder { path } => has.folders.retain(|f| f.path != *path),
+            ContextChange::AddFolder { path } => {
+                // (As the engine: one that is away can't be added, only put back.)
+                if path.contains("away") || has.folders.iter().any(|f| f.path == *path) {
+                    return Err(ErrorBody::new(ErrorCode::Conflict, "it isn't there"));
+                }
+                has.folders.push(folder(path, 1_000));
+            }
+            ContextChange::RemoveFolder { path } => {
+                let at = has.folders.iter().position(|f| f.path == *path).unwrap();
+                self.folder_gone = Some((at, has.folders.remove(at)));
+            }
+            ContextChange::RestoreFolder { path } => {
+                let gone = self.folder_gone.take().filter(|(_, f)| f.path == *path);
+                let (at, folder) =
+                    gone.ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "another one was"))?;
+                has.folders.insert(at, folder);
+            }
             ContextChange::AddSkill { path } => has.skills.push(skill(path)),
             ContextChange::TurnSkill { id, is_on } => {
                 has.skills.iter_mut().find(|s| s.id == *id).unwrap().is_on = *is_on;
@@ -196,7 +212,8 @@ fn the_filter_shows_one_kind(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_folder_that_was_taken_out_can_be_had_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    let engine = app.has_made(given("", &["/w/Garden", "/w/House"], &[]));
+    // It may be on a disk that is away.
+    let engine = app.has_made(given("", &["/w/Garden", "/away/House"], &[]));
     app.clicks("tab Context");
     app.hovers("folder House");
     app.clicks("remove folder House");
@@ -209,7 +226,8 @@ fn a_folder_that_was_taken_out_can_be_had_back(cx: &mut TestAppContext) {
     app.clicks("undo folder");
     engine.borrow_mut().is_away = false;
     app.clicks("undo folder");
-    assert_eq!(engine.borrow().context.folders[1].path, "/w/House");
+    // As it was: it isn't a new one.
+    assert_eq!(engine.borrow().context.folders[1], folder("/away/House", 2));
     assert!(app.sees("folder House") && !app.sees("undo folder"));
 }
 
@@ -223,6 +241,59 @@ fn a_folder_can_be_had_back_for_a_while_only(cx: &mut TestAppContext) {
     app.waits(9_000);
     app.draws();
     assert!(!app.sees("undo folder"));
+}
+
+/// A try that failed gives the whole time again, and no more than that.
+#[gpui::test]
+fn what_couldnt_be_had_back_can_be_tried_for_as_long_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("", &["/w/House"], &["Letters"]));
+    app.changes_what_is_given();
+    for name in ["remove House", "remove Letters"] {
+        app.clicks(name);
+        app.waits(6_000);
+        engine.borrow_mut().is_away = true;
+        app.clicks("undo removal");
+        engine.borrow_mut().is_away = false;
+        app.waits(6_000);
+        assert!(app.sees("undo removal"), "{name}");
+        app.waits(3_000);
+        assert!(!app.sees("undo removal"), "{name}");
+    }
+}
+
+/// What can't be read is said, and the rest stays.
+#[gpui::test]
+fn a_problem_hides_nothing_else(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = given("", &[], &["Letters"]);
+    kept.notes = notes(&["Other"]).notes;
+    kept.is_without_context = true;
+    let engine = app.has_made(kept);
+    app.clicks("tab Context");
+    assert!(app.sees("what is wrong with it") && app.sees("note Other"));
+    engine.borrow_mut().is_without_context = false;
+    app.is_given();
+    assert!(!app.sees("what is wrong with it") && app.sees("skill Letters"));
+    engine.borrow_mut().context.problem = Some("The list is damaged".into());
+    app.is_given();
+    assert!(app.sees("what is wrong with it") && app.sees("skill Letters"));
+    app.changes_what_is_given();
+    assert!(app.sees("what is wrong with it") && app.sees("turn Letters"));
+}
+
+/// Nothing else changed: that it can be read again is news by itself.
+#[gpui::test]
+fn a_problem_that_is_over_goes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("One", &[], &[]));
+    app.changes_what_is_given();
+    for is_without in [true, false] {
+        engine.borrow_mut().is_without_context = is_without;
+        app.is_given();
+        assert_eq!(app.sees("what is wrong with it"), is_without);
+        assert!(app.sees("instructions text"));
+    }
 }
 
 #[gpui::test]
@@ -284,6 +355,96 @@ fn what_somebody_else_wrote_is_never_written_over_unseen(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn words_changed_back_are_nobodys_against_anybodys(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("One", &[], &[]));
+    app.changes_what_is_given();
+    app.clicks("instructions text");
+    app.types("x");
+    engine.borrow_mut().context.instructions = "Two".into();
+    app.is_given();
+    assert!(app.sees("keep my instructions"));
+    app.cx.simulate_keystrokes("backspace");
+    app.draws();
+    assert!(!app.sees("keep my instructions") && !app.sees("save instructions"));
+    // It follows again: what is written now goes over the new ones.
+    app.types("y");
+    app.clicks("save instructions");
+    let words = engine.borrow().context.instructions.clone();
+    assert!(words.contains("Two") && words.contains('y'), "{words}");
+}
+
+#[gpui::test]
+fn what_is_written_while_it_is_saved_is_saved_next(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("", &[], &[]));
+    app.changes_what_is_given();
+    app.clicks("instructions text");
+    app.types("One");
+    built::is_on_its_way();
+    app.clicks("save instructions");
+    app.clicks("instructions text");
+    app.cx.simulate_keystrokes("end");
+    app.types(" two");
+    built::arrives();
+    app.draws();
+    assert_eq!(engine.borrow().context.instructions, "One");
+    assert!(!app.sees("keep my instructions"));
+    app.clicks("save instructions");
+    assert_eq!(engine.borrow().context.instructions, "One two");
+    assert!(!app.sees("save instructions"));
+}
+
+/// The engine was asked just before something was saved, and answers after.
+#[gpui::test]
+fn a_late_answer_brings_nothing_old_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("Old", &[], &[]));
+    app.changes_what_is_given();
+    app.clicks("instructions text");
+    app.types("!");
+    built::is_on_its_way();
+    app.is_given();
+    built::but_no_more();
+    app.clicks("save instructions");
+    let saved = engine.borrow().context.instructions.clone();
+    built::arrives();
+    app.draws();
+    assert!(!app.sees("save instructions") && !app.sees("keep my instructions"));
+    app.clicks("instructions text");
+    app.types("?");
+    app.clicks("save instructions");
+    let words = engine.borrow().context.instructions.clone();
+    assert!(
+        words.contains('!') && words.contains('?'),
+        "{saved}, {words}"
+    );
+}
+
+/// Instructions saved here, and by somebody else right after.
+#[gpui::test]
+fn what_came_right_after_a_save_is_shown(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("", &[], &[]));
+    app.changes_what_is_given();
+    app.clicks("instructions text");
+    app.types("Mine");
+    built::is_on_its_way();
+    app.clicks("save instructions");
+    built::but_no_more();
+    engine.borrow_mut().context.instructions = "Theirs".into();
+    app.is_given();
+    built::arrives();
+    app.draws();
+    assert!(!app.sees("save instructions") && !app.sees("keep my instructions"));
+    app.clicks("instructions text");
+    app.types("x");
+    app.clicks("save instructions");
+    let words = engine.borrow().context.instructions.clone();
+    assert!(words.contains("Theirs"), "{words}");
+}
+
+#[gpui::test]
 fn what_couldnt_be_saved_stays_in_the_field(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &[]));
@@ -294,6 +455,7 @@ fn what_couldnt_be_saved_stays_in_the_field(cx: &mut TestAppContext) {
         engine.borrow_mut().is_away = is_away;
         engine.borrow_mut().refuses = !is_away;
         app.clicks("save instructions");
+        assert!(app.sees("why not"), "it says so");
         assert_eq!(engine.borrow().context.instructions, "One");
     }
     engine.borrow_mut().is_away = false;
@@ -372,6 +534,28 @@ fn the_settings_keep_what_isnt_saved(cx: &mut TestAppContext) {
     opens(&mut app, "p");
     app.clicks("save instructions");
     assert!(engine.borrow().context.instructions.contains("Mine"));
+}
+
+/// In a browser the settings are only made when they are opened.
+#[gpui::test]
+fn the_first_time_the_settings_open_on_the_project_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(given("One", &[], &[]));
+    let store = app.store.clone();
+    app.cx.update(|window, cx| {
+        window.activate_window();
+        crate::settings::open_project_over(store, ProjectId("p".into()), cx);
+    });
+    app.plays(1_000);
+    let overlay = app
+        .cx
+        .update(|_, cx| crate::settings::overlay(cx).is_some());
+    assert!(
+        overlay
+            && app
+                .cx
+                .update(|_, cx| crate::settings::is_on(&ProjectId("p".into()), cx))
+    );
 }
 
 /// The window with the settings was closed, say.

@@ -31,6 +31,13 @@ pub(super) struct ProjectsPage {
     confirming: bool,
 }
 
+#[cfg(all(test, feature = "test-support"))]
+impl ProjectsPage {
+    pub(super) fn is_open(&self, project: &ProjectId) -> bool {
+        self.open.as_ref() == Some(project)
+    }
+}
+
 impl SettingsView {
     /// Open a project's page (the sidebar's "Project Settings…").
     pub(crate) fn open_project(&mut self, id: ProjectId) {
