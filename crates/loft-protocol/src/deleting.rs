@@ -42,6 +42,9 @@ pub struct Takes {
     /// Tools that moved here out of agents' own settings.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub moved_tools: u32,
+    /// Its tools can't be read: some of them may have moved here too.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tools_unread: bool,
     /// Things its agents may do without asking.
     #[serde(default)]
     pub allowed: u32,

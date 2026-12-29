@@ -1425,6 +1425,10 @@ pub struct ProjectContext {
     /// project's chats go without: their names, by the agent.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agents_tools_off: BTreeMap<String, BTreeSet<String>>,
+    /// How many of its chats have one of those still, as their agent started
+    /// before that and isn't done: by the agent, then by the server's name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents_tools_still: BTreeMap<String, BTreeMap<String, u32>>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,

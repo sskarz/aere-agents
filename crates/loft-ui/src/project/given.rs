@@ -684,7 +684,7 @@ impl GivenView {
                 this.change(Part::Agents, change, cx, |_, _, _| {});
             });
         };
-        let off = &context.agents_tools_off;
+        let off = (&context.agents_tools_off, &context.agents_tools_still);
         let have = have.read(cx);
         let them = shared::from_agents(have, off, self.is_away(cx), turns, p, cx);
         let both = v_flex().w_full().gap(px(8.));
