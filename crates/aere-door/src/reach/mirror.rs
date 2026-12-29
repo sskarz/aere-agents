@@ -7,11 +7,12 @@ use aere_wire::{Activity, Chat, Entry, FileChange, Tool};
 use loft_protocol::{
     AttachmentRef, Delta, DeltaChannel, Event, EventEnvelope, HarnessId, Item, ItemBody, ItemId,
     ItemStatus, MachineChatState, MessageFrom, NoticeLevel, ProjectId, Snapshot, Thread, ThreadId,
-    ThreadStatus,    ToolKind, Turn, TurnId, TurnStatus,
+    ThreadStatus, ToolKind, Turn, TurnId, TurnStatus,
 };
 use serde_json::{Value, json};
 
 use crate::text::{one_line, visible};
+use std::collections::BTreeMap;
 
 /// Items of one entry have their numbers in between.
 const ROOM: u64 = 1 << 20;
@@ -40,6 +41,8 @@ pub(crate) struct Mirror {
     /// The number of its first item, another with each whole telling.
     next: u64,
     shown: Option<Shown>,
+    /// When what is going on now was first heard of, by its number.
+    began: BTreeMap<u64, i64>,
     state: Option<MachineChatState>,
 }
 
@@ -59,6 +62,7 @@ impl Mirror {
             seq: 0,
             next: ROOM,
             shown: None,
+            began: BTreeMap::new(),
             state: None,
         }
     }
@@ -112,6 +116,7 @@ impl Mirror {
             chat,
             places,
         };
+        self.look_whats_going(&shown, now_ms);
         let items = (0..shown.chat.entries.len()).flat_map(|at| self.items(&shown, at));
         let items = note.into_iter().chain(items).collect();
         told.push(self.whole(shown.thread.clone(), shown.turn.clone(), items));
@@ -147,6 +152,19 @@ impl Mirror {
             parent_id: None,
             started_at_ms: Some(0),
         }
+    }
+
+    /// Nobody says when a step began: it is when it was first heard of.
+    fn look_whats_going(&mut self, shown: &Shown, now_ms: i64) {
+        let mut began = BTreeMap::new();
+        for at in first_of_turn(&shown.chat)..shown.chat.entries.len() {
+            for after in going(&shown.chat.entries[at]) {
+                let ordinal = shown.places[at] + after;
+                let before = self.began.get(&ordinal).copied();
+                began.insert(ordinal, before.unwrap_or(now_ms));
+            }
+        }
+        self.began = began;
     }
 
     fn places(&mut self, count: usize) -> Vec<u64> {
@@ -186,6 +204,7 @@ impl Mirror {
             chat: chat.clone(),
             places: old.places.iter().copied().chain(more).collect(),
         };
+        self.look_whats_going(&new, now_ms);
         let began = |shown: &Shown| shown.turn.as_ref().map(|turn| turn.id.clone());
         let is_other_turn = began(&old) != began(&new);
         if new.thread != old.thread {
@@ -311,6 +330,14 @@ impl Mirror {
         let (entry, place) = (&shown.chat.entries[at], shown.places[at]);
         let is_of_turn = at >= first_of_turn(&shown.chat);
         let turn = shown.turn.as_ref().filter(|_| is_of_turn);
+        // (Of one that is over it is known at most how long it took.)
+        let times = |ordinal: u64, is_going: bool, seconds: i64| match is_going {
+            true => {
+                let began = self.began.get(&ordinal).copied();
+                (began, began.unwrap_or(0))
+            }
+            false => (Some(0), seconds.clamp(0, 1_000_000) * 1_000),
+        };
         let item = |after: u64, is_going: bool, seconds: i64, body: ItemBody| Item {
             id: self.item_id(place + after),
             thread_id: self.id.clone(),
@@ -322,9 +349,9 @@ impl Mirror {
                 _ => ItemStatus::Completed,
             },
             body,
-            updated_at_ms: seconds.clamp(0, 1_000_000) * 1_000,
+            started_at_ms: times(place + after, is_going, seconds).0,
+            updated_at_ms: times(place + after, is_going, seconds).1,
             parent_id: None,
-            started_at_ms: Some(0),
         };
         if entry.is_on_card == Some(true) {
             return Vec::new();
@@ -392,7 +419,9 @@ fn body(entry: &Entry) -> ItemBody {
         "card" => {
             let card = entry.card.as_deref().map(serde_json::from_str::<Value>);
             match card {
-                Some(Ok(card)) if card.is_object() && is_flat(&card, 24) => ItemBody::Card { card, words: text },
+                Some(Ok(card)) if card.is_object() && is_flat(&card, 24) => {
+                    ItemBody::Card { card, words: text }
+                }
                 _ => notice(text),
             }
         }
@@ -431,21 +460,41 @@ fn written_by(from: &str) -> MessageFrom {
     }
 }
 
+fn is_going(tool: &Tool) -> bool {
+    matches!(tool.status.as_str(), "pending" | "inProgress")
+}
+
+/// The numbers of an activity's tools, within its entry. The oldest of many go: the others keep theirs.
+fn numbered(activity: &Activity) -> impl Iterator<Item = (&Tool, u64)> {
+    let gone = u64::try_from(activity.dropped).unwrap_or(0).min(ROOM / 2);
+    let tools = activity.tools.iter().take(aere_wire::MAX_TOOLS);
+    tools.zip(gone + 1..)
+}
+
+/// The numbers of what isn't over in an entry.
+fn going(entry: &Entry) -> Vec<u64> {
+    match &entry.activity {
+        Some(activity) if entry.kind == "activity" => {
+            let thinks = activity.is_running && activity.tools.is_empty();
+            let tools = numbered(activity).filter(|(tool, _)| is_going(tool));
+            let tools = tools.map(|(_, after)| after);
+            thinks.then_some(0).into_iter().chain(tools).collect()
+        }
+        _ if entry.is_streaming == Some(true) => vec![0],
+        _ => Vec::new(),
+    }
+}
+
 fn steps(activity: &Activity, item: impl Fn(u64, bool, i64, ItemBody) -> Item) -> Vec<Item> {
     let mut items = Vec::new();
     if !activity.thought.is_empty() || activity.tools.is_empty() {
-        let is_going = activity.is_running && activity.tools.is_empty();
+        let thinks = activity.is_running && activity.tools.is_empty();
         let text = activity.thought.clone();
         let seconds = activity.thought_seconds.unwrap_or(0);
-        items.push(item(0, is_going, seconds, ItemBody::Reasoning { text }));
+        items.push(item(0, thinks, seconds, ItemBody::Reasoning { text }));
     }
-    // The oldest of many go: the others keep their numbers.
-    let gone = u64::try_from(activity.dropped).unwrap_or(0).min(ROOM / 2);
-    let tools = activity.tools.iter().take(aere_wire::MAX_TOOLS);
-    items.extend(tools.zip(gone + 1..).map(|(tool, after)| {
-        let is_going = matches!(tool.status.as_str(), "pending" | "inProgress");
-        item(after, is_going, 0, call(tool))
-    }));
+    items
+        .extend(numbered(activity).map(|(tool, after)| item(after, is_going(tool), 0, call(tool))));
     items
 }
 

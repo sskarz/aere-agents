@@ -44,7 +44,12 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         parts.clear();
         ask.tool.is_cut = Some(true);
     }
-    if ask.tool.plan.as_deref().is_some_and(|plan| long(plan) > MOST_SHOWN) {
+    if ask
+        .tool
+        .plan
+        .as_deref()
+        .is_some_and(|plan| long(plan) > MOST_SHOWN)
+    {
         ask.tool.plan = Some(String::new());
         ask.tool.is_cut = Some(true);
     }
@@ -55,7 +60,12 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
     }
     if let Some(question) = &ask.question {
         (&question.text, &question.source, question.position_index).hash(&mut hasher);
-        (question.multi_select, question.allows_other, question.is_secret).hash(&mut hasher);
+        (
+            question.multi_select,
+            question.allows_other,
+            question.is_secret,
+        )
+            .hash(&mut hasher);
         for option in &question.options {
             (&option.label, &option.detail).hash(&mut hasher);
         }
@@ -96,6 +106,16 @@ fn headline(tool: &Tool) -> &'static str {
     }
 }
 
+/// The command, if there is nothing else in it at all: written again it is the same, letter for letter.
+fn only_a_command(said: &str) -> Option<String> {
+    let input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(said).ok()?;
+    if serde_json::to_string(&input).ok()? != said {
+        return None;
+    }
+    let command = input.get("command").filter(|_| input.len() == 1)?;
+    command.as_str().map(str::to_owned)
+}
+
 /// All of what it would do, part for part.
 fn parts(tool: &Tool) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
@@ -134,6 +154,14 @@ fn parts(tool: &Tool) -> Vec<String> {
     }
     if tool.plan.is_none() || tool.kind != "switch_mode" {
         tool.input.iter().for_each(|input| say(input));
+    }
+    // An input that is nothing but the command that is shown says nothing more.
+    if parts.len() > 1
+        && let Some(command) = tool.input.as_deref().and_then(only_a_command)
+        && (tool.input.as_deref()).map(command_text::shown).as_ref() == parts.last()
+        && parts[..parts.len() - 1].contains(&command_text::shown(command.trim_end()))
+    {
+        parts.pop();
     }
     // A command's name is only its first line once more.
     if tool.kind == "execute" && parts.len() > 1 {
@@ -318,8 +346,11 @@ impl ThereView {
         };
         let steps = (count > 1).then(|| {
             let may_go_on = question.answered_before == Some(true) && at + 1 < count;
+            // At the end of the card's first line, where it says so for a chat here.
             h_flex()
-                .justify_end()
+                .absolute()
+                .top(px(9.))
+                .right(px(12.))
                 .items_center()
                 .gap_1()
                 .text_xs()
@@ -342,9 +373,8 @@ impl ThereView {
         Some(
             v_flex()
                 .gap_1()
-                .children(steps)
                 .children(earlier)
-                .child(form)
+                .child(div().relative().w_full().child(form).children(steps))
                 .into_any_element(),
         )
     }
@@ -546,7 +576,10 @@ mod words {
         let chat = ThreadId::there("mini", "c");
         let came = |ask: &Ask| {
             let ask = Some(serde_json::to_value(ask).unwrap());
-            let state = MachineChatState { ask, ..Default::default() };
+            let state = MachineChatState {
+                ask,
+                ..Default::default()
+            };
             read(&chat, &state).unwrap()
         };
         let one = ask(json!({ "kind": "execute", "title": "ls" }));
@@ -561,10 +594,29 @@ mod words {
     }
 
     #[test]
+    fn an_input_that_is_only_the_command_isnt_shown_twice() {
+        let of = |input| {
+            let tool = json!({ "kind": "execute", "title": "ls", "input": input });
+            parts(&ask(tool).tool)
+        };
+        assert_eq!(of(r#"{"command":"ls"}"#), ["ls"]);
+        assert_eq!(of(r#"{"command":"ls -a"}"#).len(), 2);
+        assert_eq!(of(r#"{"command":"ls","cwd":"/"}"#).len(), 2);
+        assert_eq!(of(r#"{"command":"rm","command":"ls"}"#).len(), 2);
+        // Nor does it take anything else with it.
+        let input = r#"{"command":"ls"}"#;
+        let tool = json!({ "title": input, "detail": "ls", "input": input, "paths": ["/etc"] });
+        assert_eq!(parts(&ask(tool).tool), [input, "ls", "/etc"]);
+    }
+
+    #[test]
     fn what_comes_with_a_plan_is_shown_too() {
-        let plan = ask(json!({ "kind": "switch_mode", "title": "Plan", "plan": "# Do it", "paths": ["a.txt"] }));
+        let plan = ask(
+            json!({ "kind": "switch_mode", "title": "Plan", "plan": "# Do it", "paths": ["a.txt"] }),
+        );
         assert_eq!(parts(&plan.tool), ["a.txt"]);
-        let more = ask(json!({ "kind": "execute", "title": "Plan", "plan": "# Do it", "input": "rm" }));
+        let more =
+            ask(json!({ "kind": "execute", "title": "Plan", "plan": "# Do it", "input": "rm" }));
         assert_eq!(parts(&more.tool), ["rm"]);
     }
 

@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 40 | 0 |
-| Differs | 43 | 30 |
-| Missing | 31 | 20 |
-| In work | 4 | 4 |
-| **All** | **118** | **54** |
+| Has it | 45 | 0 |
+| Differs | 41 | 28 |
+| Missing | 29 | 16 |
+| In work | 3 | 3 |
+| **All** | **118** | **47** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -182,7 +182,9 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`) | – | no |
-| New project or chat on another machine ("Where") | **Has it** (`ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message). The sheet for a new project on this computer (piece 22) can take `where_tiles` from there | – | no |
+| New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
+| "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Missing**: such a link opens this computer's own address | medium | no |
+| An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Missing** | large | no |
 | Cue, "Playful" (`cue-mascot.md`) | **Has it** (`aere-cue`), only in fewer places | – | no |
 
 ## In the Rust app, not in today's

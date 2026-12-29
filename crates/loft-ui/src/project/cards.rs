@@ -455,7 +455,8 @@ fn waits(
     // On another machine: on which.
     let place = place.or_else(|| {
         let name = there.machine_of(&asks.thread).filter(|_| is_command)?;
-        let icon = gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Laptop).with_size(px(14.));
+        let icon =
+            gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Laptop).with_size(px(14.));
         Some((icon, one_line(name, TITLE_CHARACTERS)))
     });
     let mut who = who(there, &asks.thread, &asks.title, "");

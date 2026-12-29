@@ -392,9 +392,7 @@ async fn a_press_isnt_open_for_ever() {
     pair.link.take_out();
     pair.link.tick(now + Duration::from_secs(120));
     let over = pair.link.take_out();
-    let is_over = |act: &Act| {
-        matches!(act, Act::Done { press, problem: Some(_) } if press == "never answered")
-    };
+    let is_over = |act: &Act| matches!(act, Act::Done { press, problem: Some(_) } if press == "never answered");
     assert!(over.iter().any(is_over), "{over:?}");
 }
 

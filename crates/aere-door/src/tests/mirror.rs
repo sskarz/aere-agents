@@ -80,12 +80,10 @@ impl App {
         let seen = |item: &Item| {
             let is_of_turn = item.turn_id.is_some();
             assert_eq!(item.turn_id, running.clone().filter(|_| is_of_turn));
-            (
-                item.body.clone(),
-                item.status,
-                item.updated_at_ms,
-                is_of_turn,
-            )
+            // What goes on began when each heard of it first.
+            let is_over = item.status != ItemStatus::InProgress;
+            let at = is_over.then_some(item.updated_at_ms);
+            (item.body.clone(), item.status, at.unwrap_or(0), is_of_turn)
         };
         self.items.values().map(seen).collect()
     }
@@ -241,6 +239,32 @@ fn an_answer_that_comes_in_costs_only_its_new_words() {
     }
     assert_eq!(app.items.len(), 2);
     assert_eq!(app.running().map(|turn| turn.started_at_ms), Some(4_000));
+}
+
+#[test]
+fn a_step_goes_on_since_it_was_first_heard_of() {
+    let mut now = chat(vec![Entry::new(1, "user", "Hi")]);
+    now.state.turn_seconds = Some(1.0);
+    let mut mirror = Mirror::new("a key", "Mac mini", now.id);
+    let mut app = App::default();
+    app.hear(mirror.tell(Some(&now), 1_000));
+    let first = tool("execute", "inProgress");
+    now.entries.push(steps(2, vec![first.clone()], true));
+    app.hear(mirror.tell(Some(&now), 5_000));
+    now.entries[1] = steps(2, vec![first, tool("read", "inProgress")], true);
+    app.hear(mirror.tell(Some(&now), 9_000));
+    let since = |app: &App| {
+        let steps = app.items.values().skip(1);
+        let since = steps.map(|item| (item.status, item.started_at_ms));
+        since.collect::<Vec<_>>()
+    };
+    let is_on = ItemStatus::InProgress;
+    assert_eq!(since(&app), [(is_on, Some(5_000)), (is_on, Some(9_000))]);
+    let over = vec![tool("execute", "completed"), tool("read", "inProgress")];
+    now.entries[1] = steps(2, over, true);
+    app.hear(mirror.tell(Some(&now), 12_000));
+    let is_over = (ItemStatus::Completed, Some(0));
+    assert_eq!(since(&app), [is_over, (is_on, Some(9_000))]);
 }
 
 /// A long chat loses its oldest entries there with each new one. Here they stay, and nothing is told anew.
@@ -436,7 +460,11 @@ fn no_chat_is_too_long_to_be_told() {
     let tools = || vec![tool("read", "completed"); aere_wire::MAX_TOOLS];
     let entries: Vec<_> = (0..300).map(|n| steps(n, tools(), false)).collect();
     let app = told(&chat(entries));
-    assert!((5_000..=10_001).contains(&app.items.len()), "{}", app.items.len());
+    assert!(
+        (5_000..=10_001).contains(&app.items.len()),
+        "{}",
+        app.items.len()
+    );
 }
 
 /// Numbers and counts that no machine of ours would send.

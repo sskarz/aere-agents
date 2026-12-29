@@ -928,7 +928,9 @@ impl Two {
     fn seen(&self, at: usize, own: &[[u8; 4]]) -> loft_protocol::Machine {
         let own: Vec<_> = own.iter().map(|it| IpAddr::from(*it)).collect();
         let one = &self.all[at];
-        let mut all = one.others.machines(one.room.host.gate.devices(), &own, "this one");
+        let mut all = one
+            .others
+            .machines(one.room.host.gate.devices(), &own, "this one");
         assert_eq!(all.len(), 1);
         all.remove(0)
     }
@@ -1027,7 +1029,11 @@ async fn one_that_calls_itself_like_this_one_is_told_apart() {
     let one = &two.all[0];
     let devices = one.room.host.gate.devices();
     let same = one.others.machines(devices, &[], &name.to_uppercase());
-    assert!(same[0].name.starts_with(&format!("{name} \u{00B7} ")), "{}", same[0].name);
+    assert!(
+        same[0].name.starts_with(&format!("{name} \u{00B7} ")),
+        "{}",
+        same[0].name
+    );
     // What the person called it is theirs.
     let own = "Shed".to_owned();
     two.does(0, MachineAct::Rename { name: own }).await;

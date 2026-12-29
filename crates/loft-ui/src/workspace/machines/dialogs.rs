@@ -202,13 +202,13 @@ pub(super) fn project_menu(
                 .on_click(rename),
         )
         .separator()
-            .item(
-                PopupMenuItem::new("Remove Project\u{2026}")
-                    .disabled(!is_on)
-                    .on_click(move |_, window, cx| {
-                        remove_project(store.clone(), key.clone(), &name, &project, window, cx)
-                    }),
-            )
+        .item(
+            PopupMenuItem::new("Remove Project\u{2026}")
+                .disabled(!is_on)
+                .on_click(move |_, window, cx| {
+                    remove_project(store.clone(), key.clone(), &name, &project, window, cx)
+                }),
+        )
     }
 }
 

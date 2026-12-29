@@ -7,8 +7,8 @@ use crate::folder_search::{FolderSearch, FolderSearchEvent};
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
-use crate::{ink, project_icon};
 use crate::workspace::machines::{Elsewhere, PickedThere, where_tiles};
+use crate::{ink, project_icon};
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,9 +17,9 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
+    ExternalPaths, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
@@ -129,7 +129,9 @@ fn open(
             // Return makes it wherever it is pressed, if there is enough to make it.
             .on_ok(move |_, window, cx| {
                 let entered = entered.clone();
-                window.defer(cx, move |_, cx| entered.update(cx, |sheet, cx| sheet.create(cx)));
+                window.defer(cx, move |_, cx| {
+                    entered.update(cx, |sheet, cx| sheet.create(cx))
+                });
                 false
             })
             .child(content.clone())
@@ -753,9 +755,7 @@ impl Render for ProjectSheet {
                             .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Done))),
                     )
-                    .child(
-                        create,
-                    ),
+                    .child(create),
             )
     }
 }

@@ -151,7 +151,9 @@ fn chat(one: Thread) -> MachineChat {
 
 /// One that says where it leads: "https://github.com@evil.example" doesn't.
 fn is_address(text: &str) -> bool {
-    let host = text.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next());
+    let host = text
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
     let is_plain = |host: &str| !host.is_empty() && !host.contains(['@', '\\']);
     text.len() <= 1_000 && host.is_some_and(is_plain) && one_line(text, 1_000) == *text
 }

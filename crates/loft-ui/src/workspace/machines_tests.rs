@@ -570,7 +570,13 @@ fn a_machine_that_is_taken_off_the_list_takes_its_page_with_it(cx: &mut TestAppC
 fn what_was_here_before_comes_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
-    app.has_project(3, vec![super::project::member("one", "one", json!({})), super::project::member("two", "two", json!({}))]);
+    app.has_project(
+        3,
+        vec![
+            super::project::member("one", "one", json!({})),
+            super::project::member("two", "two", json!({})),
+        ],
+    );
     app.store.update(app.cx, |store, cx| {
         store.select_thread(id("one"), cx);
         store.layout = vec![vec![id("one")], vec![id("two")]];
@@ -584,7 +590,9 @@ fn what_was_here_before_comes_back(cx: &mut TestAppContext) {
     assert_eq!(app.selected(), Some(id("one")));
     // Also when that machine is taken off the list, but nothing that went meanwhile.
     app.clicks("chat c on Mac mini");
-    app.hears_of("one", |thread| thread.status = loft_protocol::ThreadStatus::Archived);
+    app.hears_of("one", |thread| {
+        thread.status = loft_protocol::ThreadStatus::Archived
+    });
     app.hears_machines(vec![]);
     assert_eq!(panes(&app), [id("two")]);
     assert_eq!(app.selected(), Some(id("two")));
@@ -602,7 +610,9 @@ fn nothing_goes_on_where_nobody_hears_of_it(cx: &mut TestAppContext) {
         turns.push(serde_json::from_value(turn).unwrap());
     }
     app.hears_chat("c", works);
-    let counts = |app: &Shown| (app.store).read_with(app.cx, |store, cx| store.counts_there(&there("c"), cx));
+    let counts = |app: &Shown| {
+        (app.store).read_with(app.cx, |store, cx| store.counts_there(&there("c"), cx))
+    };
     assert!(counts(&app));
     one["state"] = json!({"kind": "trouble", "why": "asleep"});
     app.hears_machines(vec![machine(one.clone())]);
@@ -640,7 +650,10 @@ fn return_makes_a_project_only_when_it_can_be_made(cx: &mut TestAppContext) {
                 problem: None,
             },
         }),
-        _ => Err(ErrorBody::new(loft_protocol::ErrorCode::Conflict, "Not there.")),
+        _ => Err(ErrorBody::new(
+            loft_protocol::ErrorCode::Conflict,
+            "Not there.",
+        )),
     });
     new_project(&mut app);
     app.keys("enter");
@@ -735,7 +748,8 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
     app.hears_machines(vec![machine(json!({}))]);
     opens(&mut app);
     assert!(app.sees("where Mac mini") && !app.sees("other folder"));
-    let folder = |name: &str| json!({"path": format!("/Users/a/{name}"), "name": name, "is_git": false});
+    let folder =
+        |name: &str| json!({"path": format!("/Users/a/{name}"), "name": name, "is_git": false});
     let folders = json!({"path": "/Users/a", "recent": [folder("code"), folder("music")], "folders": [], "is_cut": false});
     let folders: MachineFolders = serde_json::from_value(folders).unwrap();
     *answers.borrow_mut() = Box::new(move |act| match act {
@@ -771,7 +785,8 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
     app.settles();
     let sent = built::sent();
     assert!(
-        sent.iter().any(|it| matches!(it, Request::NewProject { name, .. } if name == "music")),
+        sent.iter()
+            .any(|it| matches!(it, Request::NewProject { name, .. } if name == "music")),
         "{sent:?}"
     );
 }
