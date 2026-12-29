@@ -1049,9 +1049,11 @@ done
         let (log, binary) = (dir.join("told"), dir.join("codex"));
         let answers = [
             (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+            (r#""skills/extraRoots/set""#, r#"{"id":2,"result":{}}"#),
+            (r#""config/read""#, r#"{"id":3,"result":{"config":{}}}"#),
             (
                 r#""thread/start""#,
-                r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+                r#"{"id":4,"result":{"thread":{"id":"T"}}}"#,
             ),
         ];
         let script = loft_harness::fake::recorder(&answers, &log);

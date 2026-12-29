@@ -5,7 +5,6 @@
 
 use loft_harness::Brought;
 use loft_harness::brought::{Finder, folders_up};
-use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -195,7 +194,7 @@ pub fn left_out(cwd: &Path, env: &HashMap<String, String>, args: &[String]) -> L
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     /// A repository of its own, a folder in it and a home beside it.
     struct Repo {
