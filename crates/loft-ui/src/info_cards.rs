@@ -728,7 +728,7 @@ fn usage_body(
     }
     let mut body = Vec::new();
     let plan = text(info, "subscription_type")
-        .map(|s| s[..1].to_uppercase() + &s[1..])
+        .map(capital)
         .unwrap_or_default();
     let limits = arr(info, "/rate_limits/limits");
     if limits.is_empty() {
@@ -1062,9 +1062,7 @@ fn window_label(mins: f64) -> String {
 fn status_body(info: &Value, p: &Palette) -> (String, Vec<AnyElement>) {
     let mut body = Vec::new();
     let account = info.pointer("/account/account").unwrap_or(&Value::Null);
-    let plan = text(account, "planType")
-        .map(|s| s[..1].to_uppercase() + &s[1..])
-        .unwrap_or_default();
+    let plan = text(account, "planType").map(capital).unwrap_or_default();
     // Who and what.
     let session = info.get("session").unwrap_or(&Value::Null);
     let mut rows = Vec::new();

@@ -83,6 +83,8 @@ pub struct ModelPicker {
     query: String,
     /// The list is long enough to be searched, as it was when it opened: the field never goes from under what is typed.
     is_searched: bool,
+    /// ↑ or ↓ was pressed since it opened.
+    has_stepped: bool,
     /// What the keys are on, once the person moved them; until then they are on the choice in use. (By what it does: the rows may change
     /// under it, and with them who is where.)
     highlighted: Option<Does>,
@@ -172,16 +174,19 @@ impl Pick {
     }
 }
 
-/// Which row the keys are on: the one they were moved to, else the choice in use, else the first there is to choose.
-fn at(rows: &[Row], highlighted: Option<&Does>) -> Option<usize> {
+/// Which row the keys are on: the one they were moved to, else the choice in use. Of what was searched for (`is_found`) it is the first.
+/// Where none is in use it is none: ⏎ mustn't pick what nobody pointed at, such as a freer mode.
+fn at(rows: &[Row], highlighted: Option<&Does>, is_found: bool) -> Option<usize> {
     let line = |is_it: &dyn Fn(&Pick) -> bool| {
         rows.iter()
             .position(|row| matches!(row, Row::Pick(pick) if pick.is_enabled && is_it(pick)))
     };
     highlighted
         .and_then(|does| line(&|pick| pick.does == *does))
-        .or_else(|| line(&|pick| pick.is_on))
-        .or_else(|| line(&|pick| !matches!(pick.does, Does::Update | Does::Refresh)))
+        .or_else(|| match is_found {
+            true => line(&|pick| !matches!(pick.does, Does::Update | Does::Refresh)),
+            false => line(&|pick| pick.is_on),
+        })
 }
 
 impl Snapshot {
@@ -471,6 +476,7 @@ impl ModelPicker {
             search,
             query: String::new(),
             is_searched: false,
+            has_stepped: false,
             highlighted: None,
             new_chats: None,
             came: Slide::default(),
@@ -514,6 +520,7 @@ impl ModelPicker {
             })
             .flatten();
         self.highlighted = None;
+        self.has_stepped = false;
         self.shows_the_choice(&snap);
         // What a press on its word gave the keys to may be the field of the list before.
         self.list_focus(cx).focus(window, cx);
@@ -524,7 +531,7 @@ impl ModelPicker {
 
     fn shows_the_choice(&self, snap: &Snapshot) {
         let rows = snap.rows(self.menu, "", self.new_chats);
-        let line = at(&rows, self.highlighted.as_ref()).unwrap_or(0);
+        let line = at(&rows, self.highlighted.as_ref(), false).unwrap_or(0);
         self.scroll
             .scroll_to_item(first_with_its_heading(&rows, line));
     }
@@ -608,7 +615,7 @@ impl ModelPicker {
                 _ => None,
             })
             .collect();
-        let now = at(&rows, self.highlighted.as_ref());
+        let now = at(&rows, self.highlighted.as_ref(), !self.query.is_empty());
         let now = now.and_then(|now| picks.iter().position(|(line, _)| *line == now));
         if picks.is_empty() {
             return;
@@ -619,6 +626,7 @@ impl ModelPicker {
         };
         let (line, pick) = picks[next];
         self.highlighted = Some(pick.does.clone());
+        self.has_stepped = true;
         let line = first_with_its_heading(&rows, line);
         self.scroll.scroll_to_item(line);
         cx.notify();
@@ -628,8 +636,8 @@ impl ModelPicker {
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let snap = self.snapshot(cx);
         let rows = snap.rows(self.menu, &self.query, self.new_chats);
-        if let Some(Row::Pick(pick)) = at(&rows, self.highlighted.as_ref()).map(|line| &rows[line])
-        {
+        let on = at(&rows, self.highlighted.as_ref(), !self.query.is_empty());
+        if let Some(Row::Pick(pick)) = on.map(|line| &rows[line]) {
             self.pick(pick.does.clone(), cx);
         }
     }
@@ -824,7 +832,7 @@ impl Render for ModelPicker {
             }
             self.shows_the_choice(&snap);
         }
-        let on = at(&rows, self.highlighted.as_ref());
+        let on = at(&rows, self.highlighted.as_ref(), !self.query.is_empty());
         let came = self.came.update(true, window, cx);
         let mut list = v_flex()
             .id("picks")
@@ -893,7 +901,8 @@ impl Render for ModelPicker {
                 // (A key held down since before is meant for what was there then.)
                 let now = cx.background_executor().now();
                 let since = this.enter.replace(now).unwrap_or(this.opened);
-                if !this.query.is_empty() || now.saturating_duration_since(since) >= HELD {
+                let is_meant = this.has_stepped || !this.query.is_empty();
+                if is_meant || now.saturating_duration_since(since) >= HELD {
                     this.confirm(cx);
                 }
             }))
@@ -1581,7 +1590,7 @@ mod tests {
         snap.update = true;
         let on = |snap: &Snapshot, does: Option<&Does>| {
             let rows = snap.model_rows("");
-            at(&rows, does).map(|line| said(rows)[line].clone())
+            at(&rows, does, false).map(|line| said(rows)[line].clone())
         };
         // Its models aren't known yet: there is only the update and to ask again.
         assert_eq!(on(&snap, None), None);
@@ -1594,6 +1603,12 @@ mod tests {
         assert_eq!(on(&snap, Some(&one)), there);
         snap.models.insert(0, model("new", None, false));
         assert_eq!(on(&snap, Some(&one)), there);
+        // None is in use, as far as anybody knows: it waits for a ↓.
+        let current = snap.current_model.replace("unheard of".into());
+        assert_eq!(on(&snap, None), None);
+        snap.current_model = current;
+        // Of what was searched for it is the first, whichever is in use.
+        assert_eq!(at(&snap.model_rows(""), None, true), Some(2));
         // One that is gone: back to the one in use.
         let gone = Does::Model("gone".into());
         assert_eq!(on(&snap, Some(&gone)), Some("✓ two".into()));

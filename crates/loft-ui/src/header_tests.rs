@@ -239,6 +239,103 @@ fn the_last_chats_open_and_take_keys(cx: &mut TestAppContext) {
     assert_eq!(renamed(&mut app), [("c7".to_owned(), "Tulips".to_owned())]);
 }
 
+/// Where the last chats weren't under the keys, a name changed there goes back to the message.
+#[gpui::test]
+fn a_name_changed_with_the_pointer_gives_the_keys_to_the_message(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    has_chat(&mut app, "one", 1);
+    app.draws();
+    let view = app.view.clone();
+    app.cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.renames_in_recent(id("one"), window, cx);
+        });
+    });
+    app.draws();
+    app.cx.simulate_input("Tulips");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(renamed(&mut app), [("one".to_owned(), "Tulips".to_owned())]);
+    app.cx.simulate_input("a b");
+    app.draws();
+    assert_eq!(
+        (selected(&app), app.message("new")),
+        ("new".into(), "a b".into())
+    );
+}
+
+/// Low windows: what is measured in a frame settles, and no height makes the list come and go.
+#[gpui::test]
+fn the_last_chats_stay_or_go_at_every_height(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    for n in 1..=5 {
+        let name = ["c1", "c2", "c3", "c4", "c5"][n - 1];
+        has_chat(&mut app, name, n as i64);
+    }
+    let rows = |app: &mut Shown| {
+        let day =
+            |name: &str, day: &str| -> &'static str { format!("recent {name}: {day}").leak() };
+        ["c1", "c2", "c3", "c4", "c5"]
+            .into_iter()
+            .filter(|name| app.sees(day(name, "Jan 1")) || app.sees(day(name, "Dec 31")))
+            .count()
+    };
+    let mut seen = Vec::new();
+    for high in (400..=700).step_by(3) {
+        app.cx
+            .simulate_resize(gpui::size(px(1000.), px(high as f32)));
+        for _ in 0..3 {
+            app.draws();
+        }
+        let now = rows(&mut app);
+        app.draws();
+        assert_eq!(rows(&mut app), now, "at {high}");
+        seen.push(now);
+    }
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert_eq!((seen[0], seen[seen.len() - 1]), (0, 5));
+}
+
+/// ⏎ picks no mode that nobody pointed at.
+#[gpui::test]
+fn enter_waits_where_no_choice_is_in_use(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    has_models(&mut app, 3);
+    app.state("new").update(app.cx, |state, cx| {
+        state.model.as_mut().unwrap().thread.model = Some("unheard of".into());
+        cx.notify();
+    });
+    app.draws();
+    built::sent();
+    app.clicks("choice-model");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(asked_for_models(&mut app), []);
+    app.cx.simulate_keystrokes("down down enter");
+    app.draws();
+    assert_eq!(asked_for_models(&mut app), [Some("m1".to_owned())]);
+}
+
+/// A ⏎ that is still held when a long list opens picks nothing; ↓ and ⏎ do at once.
+#[gpui::test]
+fn a_long_list_takes_no_key_meant_for_something_else(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    has_models(&mut app, 30);
+    built::sent();
+    app.clicks("choice-model");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert!(app.sees("Model 1"), "it is still open");
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    assert!(!app.sees("Model 1"));
+    assert_eq!(asked_for_models(&mut app), [Some("m1".to_owned())]);
+}
+
 /// With something in the box ↓ is the box's.
 #[gpui::test]
 fn what_is_typed_keeps_the_keys(cx: &mut TestAppContext) {
@@ -457,6 +554,12 @@ fn the_panel_is_as_wide_as_before(cx: &mut TestAppContext) {
     app.draws();
     assert!(!is_out(&mut app));
     assert_eq!(width(&mut app), before);
+    // (Nobody closed it to be rid of it: an agent may still show something there.)
+    let is_shut = |app: &mut Shown| {
+        let view = app.view.clone();
+        view.read_with(app.cx, |view, _| view.sides.closed_in.contains(&id("one")))
+    };
+    assert!(!is_shut(&mut app));
     // It was open.
     toggles(&mut app);
     let before = width(&mut app);

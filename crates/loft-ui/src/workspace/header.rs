@@ -56,14 +56,16 @@ struct Shown {
 struct Aside {
     width: f32,
     was_out: bool,
+    /// The person had closed it in this chat.
+    was_shut: bool,
 }
 
 /// What the header keeps.
 #[derive(Default)]
 pub(crate) struct Header {
     renaming: Option<Renaming>,
-    /// Where the last field stood.
-    renamed_in: Option<Renames>,
+    /// The keys were on the last chats when a name was to be changed there.
+    came_by_keys: bool,
     shown: Option<Shown>,
     /// A new name writes itself in since.
     writes: Option<Instant>,
@@ -126,6 +128,11 @@ impl Header {
             }
         }
     }
+}
+
+/// What was measured in this frame is seen in the next one. (While it draws, a window can't be asked to draw.)
+pub(super) fn draws_again(window: &mut Window) {
+    window.on_next_frame(|window, _| window.refresh());
 }
 
 /// How wide words are on one line.
@@ -260,6 +267,16 @@ fn tool(
 }
 
 impl WorkspaceView {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn renames_in_recent(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_in(id, Renames::Recent, window, cx);
+    }
+
     /// The strip over the conversation: where it belongs, its title, where
     /// it works. `beside`: the side panel stands next to it, up to the
     /// window's corner.
@@ -360,7 +377,7 @@ impl WorkspaceView {
                         let room = if was { room - words } else { room };
                         if was != (room < wanted) {
                             is_tight.set(!was);
-                            window.refresh();
+                            draws_again(window);
                         }
                     },
                     |_, _, _, _| {},
@@ -703,22 +720,34 @@ impl WorkspaceView {
 
     /// The chat makes room for what stands beside it, or takes the window again as it was before.
     fn moves_aside(&mut self, cx: &mut Context<Self>) {
+        let here = self.store.read(cx).selected.clone();
         if self.is_aside() {
             match self.header.aside {
                 Some(Aside {
                     width,
                     was_out: true,
+                    ..
                 }) => {
                     self.sides.width.set(width);
                     self.header.aside = None;
                 }
-                _ => self.toggle_panel(cx),
+                before => {
+                    self.toggle_panel(cx);
+                    // Only what was asked for is undone: the panel wasn't closed to be rid of it.
+                    if let Some(here) = &here
+                        && before.is_some_and(|before| !before.was_shut)
+                    {
+                        self.sides.closed_in.remove(here);
+                    }
+                }
             }
         } else {
             let was_out = self.sides.is_out();
+            let was_shut = here.is_some_and(|here| self.sides.closed_in.contains(&here));
             self.header.aside.get_or_insert(Aside {
                 width: self.sides.width.get(),
                 was_out,
+                was_shut,
             });
             self.header.moves_aside = true;
             if !was_out {
@@ -837,7 +866,6 @@ impl WorkspaceView {
             field.set_value(name.clone(), window, cx);
             field
         });
-        field.update(cx, |field, cx| takes_keys(field, window, cx));
         let sub = cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => {
                 this.ends_rename(true, cx);
@@ -846,6 +874,9 @@ impl WorkspaceView {
             InputEvent::Blur => this.ends_rename(true, cx),
             _ => {}
         });
+        let keys = self.new_chat.keys.as_ref();
+        self.header.came_by_keys =
+            at == Renames::Recent && keys.is_some_and(|keys| keys.is_focused(window));
         self.header.renaming = Some(Renaming {
             id,
             was: name,
@@ -853,6 +884,7 @@ impl WorkspaceView {
             field: field.clone(),
             _sub: sub,
         });
+        field.update(cx, |field, cx| takes_keys(field, window, cx));
         // A menu that closes gives the keys back to what had them, after this.
         let is_ours = field.downgrade();
         window.on_next_frame(move |window, cx| {
@@ -869,7 +901,6 @@ impl WorkspaceView {
         let Some(renaming) = self.header.renaming.take() else {
             return;
         };
-        self.header.renamed_in = Some(renaming.at);
         let name = renaming.field.read(cx).value().trim().to_owned();
         // (Another name may have come meanwhile: a field that nobody typed in doesn't take it back.)
         if keeps && !name.is_empty() && name != renaming.was.trim() {
@@ -880,10 +911,10 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// ↩ and Esc in a name: on with the last chats, where it was one of them, else with the message.
+    /// ↩ and Esc in a name: on with the last chats, if the keys came from there, else with the message.
     fn gives_the_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.store.read(cx).selected.clone();
-        if self.header.renamed_in == Some(Renames::Recent) && self.takes_recent_keys(window, cx) {
+        if self.header.came_by_keys && self.takes_recent_keys(window, cx) {
             return;
         }
         if let Some(composer) = shown.and_then(|shown| self.composers.get(&shown)) {

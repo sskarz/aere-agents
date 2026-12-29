@@ -28,7 +28,7 @@ const BOX_HIGH: f32 = 170.;
 #[derive(Default)]
 pub(crate) struct NewChat {
     /// The last chats take the keys: ↓ from the empty box.
-    keys: Option<FocusHandle>,
+    pub(super) keys: Option<FocusHandle>,
     /// The one they are on. (By its name in the engine: another one may come before it.)
     at: Option<ThreadId>,
     /// How high the box is that has the focus, with what stands on and under it.
@@ -260,10 +260,16 @@ impl WorkspaceView {
         };
         gpui_kit::canvas(
             move |bounds, window, _| {
-                let now = f32::from(bounds.size.height) - below;
+                // (With the air that `gap_1` puts over them.)
+                let gap = if below > 0. {
+                    f32::from(window.rem_size()) / 4.
+                } else {
+                    0.
+                };
+                let now = f32::from(bounds.size.height) - below - gap;
                 if (high.get() - now).abs() > 0.5 {
                     high.set(now);
-                    window.refresh();
+                    header::draws_again(window);
                 }
             },
             |_, _, _, _| {},
@@ -542,7 +548,7 @@ impl WorkspaceView {
                         let now = f32::from(bounds.size.width);
                         if (measured.get() - now).abs() > 0.5 {
                             measured.set(now);
-                            window.refresh();
+                            header::draws_again(window);
                         }
                     },
                     |_, _, _, _| {},
