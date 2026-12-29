@@ -105,13 +105,15 @@ impl Shell {
                     // Not a shell that is read here.
                     || tool == "PowerShell"
                     // A command, whatever the agent calls the step.
-                    || (input.get("command").is_some() || input.get("cmd").is_some())
-                        && runs(input)
+                    || NAMES.iter().any(|name| input.get(*name).is_some()) && runs(input)
             }
             _ => false,
         }
     }
 }
+
+/// What agents call the command in a step's input.
+const NAMES: [&str; 4] = ["command", "cmd", "CommandLine", "command_line"];
 
 /// The command that a step runs; `None` when it doesn't say, or not for sure.
 fn command(input: &Value) -> Option<String> {
@@ -126,11 +128,11 @@ fn command(input: &Value) -> Option<String> {
         }
         _ => None,
     };
-    match (input.get("command"), input.get("cmd")) {
-        (Some(one), Some(other)) => text(one).filter(|one| text(other).as_ref() == Some(one)),
-        (Some(one), None) | (None, Some(one)) => text(one),
-        (None, None) => None,
-    }
+    let mut said = NAMES.iter().filter_map(|name| input.get(*name)).map(text);
+    let first = said.next()??;
+    // More than one: they have to say the same.
+    said.all(|other| other.as_ref() == Some(&first))
+        .then_some(first)
 }
 
 /// A helper that Claude Code itself comes with, in the same folder. (One of
@@ -197,19 +199,49 @@ pub(crate) struct ShellPlace {
     /// Steps that haven't ended and leave the folder, or don't say yet what
     /// they run.
     open: HashSet<ItemId>,
+    /// Whether what the chat held before was read too.
+    is_whole: bool,
 }
 
 impl ShellPlace {
-    pub(crate) fn new(shell: Shell) -> Self {
+    /// `has_left`: what was kept of it.
+    pub(crate) fn new(shell: Shell, has_left: bool) -> Self {
         Self {
             shell,
-            has_left: false,
+            has_left,
             open: HashSet::new(),
+            is_whole: false,
         }
     }
 
-    pub(crate) fn is_of(&self, shell: &Shell) -> bool {
-        self.shell == *shell
+    /// Another folder or another shell than before: the chat has to be read
+    /// again.
+    pub(crate) fn look_from(&mut self, shell: Shell) {
+        if self.shell != shell {
+            self.shell = shell;
+            self.is_whole = false;
+        }
+    }
+
+    pub(crate) fn wants_the_chat(&self) -> bool {
+        !self.is_whole && !self.has_left
+    }
+
+    pub(crate) fn knows_the_chat(&mut self) {
+        self.is_whole = true;
+    }
+
+    fn leave(&mut self) {
+        self.has_left = true;
+        self.open = HashSet::new();
+    }
+
+    /// A step that the chat held. `None`: one that can't be read.
+    pub(crate) fn note_old(&mut self, item: Option<&Item>) {
+        match item {
+            Some(item) => self.note(item),
+            None => self.leave(),
+        }
     }
 
     pub(crate) fn has_left(&self) -> bool {
@@ -239,8 +271,7 @@ impl ShellPlace {
         }
         let has_ended = item.status != ItemStatus::InProgress;
         if self.open.len() > MAX_OPEN || has_ended && self.open.contains(&item.id) {
-            self.has_left = true;
-            self.open = HashSet::new();
+            self.leave();
         }
     }
 }

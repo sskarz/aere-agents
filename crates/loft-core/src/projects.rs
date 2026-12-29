@@ -1866,7 +1866,7 @@ impl Core {
             }
         };
         self.media.hear(envs.iter().map(|env| &env.event));
-        self.note_steps(envs.iter().map(|env| &env.event));
+        self.note_steps(&mut store, envs.iter().map(|env| &env.event));
         for env in &envs {
             let _ = self.bus.send(BusMsg::Event(Arc::new(env.clone())));
         }

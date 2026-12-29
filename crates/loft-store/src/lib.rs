@@ -210,6 +210,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE projects_new RENAME TO projects;
     CREATE INDEX projects_root ON projects(root_path);
     "#,
+    // 11: the threads whose agent's shell may have left their folder. Kept
+    // by itself: the step that did it may say later on that it was another.
+    r#"
+    CREATE TABLE IF NOT EXISTS shells_left (thread_id TEXT PRIMARY KEY);
+    "#,
 ];
 
 const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
@@ -1082,6 +1087,56 @@ impl Store {
         Ok(None)
     }
 
+    /// [`Store::find_item_newest_first`] for the steps that run something or
+    /// go somewhere (commands, helpers and those of no known kind), without
+    /// what they gave. `None`: one that can't be read.
+    pub fn find_run_newest_first<T>(
+        &self,
+        thread: &ThreadId,
+        mut pick: impl FnMut(Option<Item>) -> Option<T>,
+    ) -> Result<Option<T>> {
+        // (What doesn't say what it is may be one.)
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT CASE WHEN json_valid(data)
+                    THEN json_remove(data, '$.body.output', '$.body.images') END
+             FROM items
+             WHERE thread_id = ?1 AND CASE WHEN json_valid(data)
+                THEN ifnull(json_extract(data, '$.body.kind'), 'tool_call') = 'tool_call'
+                    AND ifnull(json_extract(data, '$.body.tool_kind'), 'other')
+                        NOT IN ('file_change', 'file_read', 'search', 'web_fetch', 'mcp', 'todo')
+                ELSE 1 END
+             ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([thread.as_str()])?;
+        while let Some(row) = rows.next()? {
+            if let Some(found) = pick(read(row.get_ref(0)?)) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether [`Store::shell_left`] was said of the thread.
+    pub fn has_shell_left(&self, thread: &ThreadId) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM shells_left WHERE thread_id = ?1)";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        Ok(stmt.query_row([thread.as_str()], |r| r.get(0))?)
+    }
+
+    /// The shell of the thread's agent may stand somewhere else than in its
+    /// folder, for as long as the thread is there.
+    pub fn shell_left(&mut self, thread: &ThreadId) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO shells_left SELECT id FROM threads WHERE id = ?1",
+            [thread.as_str()],
+        )?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
+        Ok(())
+    }
+
     /// When any of a thread's items last changed.
     pub fn last_item_update_ms(&self, thread: &ThreadId) -> Result<Option<i64>> {
         let mut stmt = self.conn.prepare_cached(
@@ -1520,6 +1575,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM queues WHERE thread_id = ?1",
                 "DELETE FROM setups WHERE thread_id = ?1",
                 "DELETE FROM marks WHERE thread_id = ?1",
+                "DELETE FROM shells_left WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
                 conn.execute(sql, params![id])?;
@@ -2598,6 +2654,87 @@ mod tests {
         drop(store);
         let err = Store::open(&path).err().unwrap();
         assert!(err.to_string().contains("newer version"), "{err}");
+    }
+
+    /// What says where an agent's shell stands: the steps that run
+    /// something, those that can't be read too, and what is kept of it.
+    #[test]
+    fn steps_that_run_something_are_found_from_the_newest() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t.clone() },
+            Event::ItemUpserted {
+                item: item(&t, 0, "words"),
+            },
+        ];
+        let kinds = [
+            loft_protocol::ToolKind::Command,
+            loft_protocol::ToolKind::FileRead,
+            loft_protocol::ToolKind::Subagent,
+            loft_protocol::ToolKind::Mcp,
+            loft_protocol::ToolKind::Other,
+            loft_protocol::ToolKind::Command,
+        ];
+        for (n, tool_kind) in kinds.into_iter().enumerate() {
+            let mut item = item(&t, n as u64 + 1, "");
+            item.body = ItemBody::ToolCall {
+                tool: format!("{n}"),
+                tool_kind,
+                title: String::new(),
+                input: serde_json::json!({ "command": "ls" }),
+                output: Some("long".into()),
+                is_error: false,
+                images: vec![],
+            };
+            events.push(Event::ItemUpserted { item });
+        }
+        store.commit(events).unwrap();
+        let found = |store: &Store| {
+            let mut found = Vec::new();
+            let all = store.find_run_newest_first(&t.id, |item| {
+                found.push(item.map(|item| match item.body {
+                    ItemBody::ToolCall { tool, output, .. } => {
+                        assert_eq!(output, None);
+                        tool
+                    }
+                    other => panic!("{other:?}"),
+                }));
+                None::<()>
+            });
+            assert!(all.unwrap().is_none());
+            found
+        };
+        let tools = |all: &[&str]| all.iter().map(|t| Some((*t).into())).collect::<Vec<_>>();
+        assert_eq!(found(&store), tools(&["5", "4", "2", "0"]));
+        let first = store.find_run_newest_first(&t.id, |item| item.map(|item| item.ordinal));
+        assert_eq!(first.unwrap(), Some(6));
+        for (path, value) in [
+            ("$.body.input", None),
+            ("$.body.kind", None),
+            ("$.body.tool_kind", Some("something new")),
+        ] {
+            let sql = "UPDATE items SET data = CASE WHEN ?2 IS NULL THEN json_remove(data, ?1)
+                           ELSE json_set(data, ?1, ?2) END
+                       WHERE json_extract(data, '$.ordinal') = 6";
+            store.conn.execute(sql, params![path, value]).unwrap();
+            assert_eq!(found(&store)[0], None, "{path}");
+        }
+
+        assert!(!store.has_shell_left(&t.id).unwrap());
+        store.shell_left(&t.id).unwrap();
+        store.shell_left(&t.id).unwrap();
+        store.shell_left(&ThreadId::new()).unwrap();
+        assert!(store.has_shell_left(&t.id).unwrap());
+        let thread_id = t.id.clone();
+        store
+            .commit(vec![Event::ThreadDeleted { thread_id }])
+            .unwrap();
+        let rows = "SELECT COUNT(*) FROM shells_left";
+        let left: i64 = store.conn.query_row(rows, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
