@@ -494,13 +494,19 @@ impl WorkspaceView {
             .map_or(harness_name(&thread.harness), |(_, name)| name);
         let models = store.models.get(&thread.harness);
         let models = models.map_or(&[][..], |models| models.as_slice());
-        let all = model_picker::choices(thread, agent, models, store.modes_of(thread));
+        let pay = store.pay_of(thread);
+        let all = model_picker::choices(thread, agent, models, store.modes_of(thread), pay);
         let wide: Vec<Wide> = all
             .iter()
             .map(|choice| Wide {
                 menu: choice.menu,
                 long: words_width(&choice.long, WORDS, window),
                 short: words_width(&choice.short, WORDS, window),
+                tag: choice.pay.as_ref().map_or(0., |pay| {
+                    let (size, weight) = (crate::pay::WORDS, FontWeight::SEMIBOLD);
+                    let words = header::text_width(&pay.name, size, weight, None, window);
+                    crate::pay::width(pay, words)
+                }),
             })
             .collect();
         let measured = picker.read(cx).room.clone();
@@ -589,6 +595,7 @@ fn choice_word(
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let menu = word.choice.menu;
+    let id = picker.read(cx).thread_id().0.clone();
     let (side, gap) = model_picker::spacing(word.is_tight);
     let trigger = Button::new(menu.id())
         .cursor_pointer()
@@ -620,6 +627,10 @@ fn choice_word(
                 let words = div().flex_1().min_w_0().truncate().text_color(color);
                 d.child(words.child(word.words.to_owned()))
             })
+            .children(
+                (word.choice.pay.as_ref())
+                    .map(|pay| crate::pay::tag(&format!("chat {id}"), pay, p)),
+            )
             .child(
                 Icon::new(IconName::ChevronDown)
                     .size(px(CHEVRON + 4.))

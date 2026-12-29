@@ -188,6 +188,25 @@ async fn a_question_of_a_thread_that_rests_is_there_from_the_start() {
     assert_eq!(ask.expect("a question").holds_turn, None);
 }
 
+/// The phone says who held it back, and that nothing waits for it.
+#[tokio::test]
+async fn what_the_agents_reviewer_held_back_can_be_allowed_from_a_phone() {
+    let mut room = with_coordinator();
+    let detail = json!({
+        "tool": "Shell", "input": { "command": "git push" },
+        "decision_reason": "It sends your work away.", "held": { "event": {} },
+    });
+    let request = request(ASK, RequestKind::ToolApproval, detail);
+    room.engine.state().requests.push(request);
+    let conn = room.phone().await;
+    let ask = seen(&mut room, conn, CHAT).await.state.ask;
+    let ask = ask.expect("what was held back");
+    assert_eq!((ask.is_held, ask.holds_turn), (Some(true), Some(false)));
+    assert_eq!(ask.tool.title, "git push");
+    let why = ask.tool.detail.expect("the reviewer's reason");
+    assert!(why.contains("It sends your work away."), "{why}");
+}
+
 /// The project's own chat shows its threads' questions too: then a message there is one.
 #[tokio::test]
 async fn a_message_to_the_coordinator_answers_only_its_own_question() {

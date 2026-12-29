@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! "Which agent, which model" for one-off jobs outside a thread (e.g.
 //! designing a theme): agent tabs with logos over that agent's models.
 
@@ -10,7 +11,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use loft_protocol::HarnessId;
+use loft_protocol::{HarnessId, ModelInfo, Pay};
 
 pub enum AgentChoiceEvent {
     Close,
@@ -70,7 +71,14 @@ impl Render for AgentChoice {
             let store = self.store.read(cx);
             (
                 store.available_harnesses(),
-                store.models.get(&self.harness).cloned().unwrap_or_default(),
+                (store.models.get(&self.harness))
+                    .map(|all| {
+                        ModelInfo::grouped(all)
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
                 store.models_note(&self.harness),
             )
         };
@@ -111,6 +119,7 @@ impl Render for AgentChoice {
         let row = |id: String,
                    name: String,
                    detail: Option<String>,
+                   pay: Option<&Pay>,
                    chosen: bool,
                    value: Option<String>,
                    cx: &mut Context<Self>| {
@@ -141,6 +150,7 @@ impl Render for AgentChoice {
                         .text_color(p.faint_foreground)
                         .children(detail),
                 )
+                .children(pay.map(|pay| crate::pay::tag(&id, pay, &p)))
                 .when(chosen, |d| {
                     d.child(Icon::new(IconName::Check).xsmall().text_color(p.accent))
                 })
@@ -151,14 +161,13 @@ impl Render for AgentChoice {
                 }))
                 .into_any_element()
         };
-        let default_name = models
-            .iter()
-            .find(|m| m.is_default)
-            .map(|m| m.display_name.clone());
+        let default = models.iter().find(|m| m.is_default);
+        let default_name = default.map(|m| m.display_name.clone());
         list = list.child(row(
             "default".into(),
             "Agent's default".into(),
             default_name,
+            default.and_then(|m| m.pay.as_ref()),
             self.model.is_none(),
             None,
             cx,
@@ -172,12 +181,15 @@ impl Render for AgentChoice {
                     .child(models_note),
             );
         }
-        for m in &models {
+        let groups = crate::pay::Groups::of(&models);
+        for (ix, m) in models.iter().enumerate() {
+            list = list.children(groups.heading(ix, &p));
             let chosen = self.model.as_deref() == Some(m.id.as_str());
             list = list.child(row(
                 m.id.clone(),
-                m.display_name.clone(),
+                m.short_name().to_owned(),
                 m.description.clone(),
+                groups.own(ix),
                 chosen,
                 Some(m.id.clone()),
                 cx,

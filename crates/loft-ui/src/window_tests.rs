@@ -987,3 +987,5 @@ mod usage;
 
 #[path = "header_tests.rs"]
 mod header;
+#[path = "pay_tests.rs"]
+mod pay;

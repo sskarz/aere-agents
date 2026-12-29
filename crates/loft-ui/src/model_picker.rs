@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use loft_config::SettingValue;
 use loft_protocol::{
-    HarnessId, ModeInfo, ModelInfo, PermissionMode, Request, ThreadId, mode_of, picked_mode,
+    HarnessId, ModeInfo, ModelInfo, Pay, PermissionMode, Request, ThreadId, mode_of, picked_mode,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -134,6 +134,10 @@ enum Place {
 /// A line of a list.
 enum Row {
     Heading(SharedString),
+    /// A heading with what pays for all that is under it.
+    Paid(SharedString, Pay),
+    /// Whom the models under it come from, and what pays for them.
+    Group(String, Option<Pay>),
     Note(SharedString),
     Pick(Pick),
 }
@@ -146,6 +150,8 @@ struct Pick {
     /// The agent whose logo stands before it.
     logo: Option<String>,
     warns: bool,
+    /// What pays for it, where no heading says so.
+    pay: Option<Pay>,
     does: Does,
 }
 
@@ -169,6 +175,7 @@ impl Pick {
             is_enabled: true,
             logo: None,
             warns: false,
+            pay: None,
             does,
         }
     }
@@ -198,7 +205,7 @@ impl Snapshot {
 
     /// What is picked here is written into the settings, which another computer and an agent of the person's own don't have here.
     fn is_kept(&self) -> bool {
-        !self.is_remote && agent_config(&Default::default(), &self.harness).is_some()
+        !self.is_remote && has_settings(&self.harness)
     }
 
     fn rows(&self, menu: Menu, query: &str, new_chats: Option<Option<PermissionMode>>) -> Vec<Row> {
@@ -243,7 +250,16 @@ impl Snapshot {
     }
 
     fn model_rows(&self, query: &str) -> Vec<Row> {
-        let mut rows = vec![Row::Heading("Model".into())];
+        let found: Vec<ModelInfo> = (self.models.iter())
+            .filter(|model| finds(model, query))
+            .take(MOST)
+            .cloned()
+            .collect();
+        let groups = crate::pay::Groups::of(&found);
+        let mut rows = vec![match groups.all {
+            Some(pay) => Row::Paid("Model".into(), pay.clone()),
+            None => Row::Heading("Model".into()),
+        }];
         if self.update && query.is_empty() {
             let update = format!("Update {}", self.agent);
             rows.push(Row::Pick(Pick::new(update, false, Does::Update)));
@@ -255,20 +271,21 @@ impl Snapshot {
             }
             return rows;
         }
-        let has = |text: &str| text.to_lowercase().contains(query);
-        let mut found = (self.models.iter())
-            .filter(|m| {
-                let description = m.description.as_deref();
-                has(&m.display_name) || has(&m.id) || description.is_some_and(has)
-            })
-            .peekable();
-        if found.peek().is_none() {
+        if found.is_empty() {
             rows.push(Row::Note("No models match.".into()));
             return rows;
         }
         // Pinned versions (`claude-opus-5`) after the families' names.
         let mut are_pinned = false;
-        for model in found.take(MOST) {
+        let mut group = None;
+        for (ix, model) in found.iter().enumerate() {
+            if let Some(from) = &model.group
+                && group != Some(from)
+            {
+                group = Some(from);
+                let pay = groups.over(Some(from)).cloned();
+                rows.push(Row::Group(from.clone(), pay));
+            }
             if model.id.starts_with("claude-") && !are_pinned {
                 are_pinned = true;
                 rows.push(Row::Heading("Earlier versions".into()));
@@ -285,8 +302,9 @@ impl Snapshot {
                             .then(|| "The agent's own default".to_owned())
                     })
                     .map(Into::into),
+                pay: groups.own(ix).cloned(),
                 ..Pick::new(
-                    crate::command_text::line(&model.display_name, NAME),
+                    crate::command_text::line(model.short_name(), NAME),
                     is_on,
                     Does::Model(model.id.clone()),
                 )
@@ -432,21 +450,47 @@ pub(crate) fn mode_line(mode: Option<PermissionMode>) -> &'static str {
     }
 }
 
-/// The settings of an agent that has some.
-fn agent_config<'a>(
-    config: &'a loft_config::Config,
-    agent: &HarnessId,
-) -> Option<&'a loft_config::HarnessConfig> {
-    let all = &config.harness;
-    Some(match agent.as_str() {
-        HarnessId::CLAUDE => &all.claude,
-        HarnessId::CODEX => &all.codex,
-        HarnessId::OPENCODE => &all.opencode,
-        HarnessId::ANTIGRAVITY => &all.antigravity,
-        HarnessId::KIRO => &all.kiro,
-        HarnessId::COPILOT => &all.copilot,
-        _ => return None,
-    })
+/// The settings have a place for what is picked for it.
+fn has_settings(agent: &HarnessId) -> bool {
+    let id = agent.as_str();
+    HarnessId::CLAUDE == id
+        || HarnessId::CODEX == id
+        || HarnessId::OPENCODE == id
+        || HarnessId::ANTIGRAVITY == id
+        || HarnessId::KIRO == id
+        || HarnessId::COPILOT == id
+}
+
+/// As every heading, and what pays for all of them with where it comes from.
+fn paid_heading(words: &str, pay: &Pay, agent: &str, p: &Palette) -> AnyElement {
+    let tip = crate::pay::tip(agent, Some(pay));
+    h_flex()
+        .id("picker-pays")
+        .flex_none()
+        .h(px(26.))
+        .px(px(12.))
+        .pt(px(4.))
+        .gap(px(8.))
+        .items_center()
+        .text_color(p.muted_foreground)
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::BOLD)
+                .child(words.to_uppercase()),
+        )
+        .child(crate::pay::tag("picker", pay, p))
+        .children(
+            pay.source
+                .clone()
+                .map(|source| div().min_w_0().truncate().text_size(px(10.5)).child(source)),
+        )
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .into_any_element()
 }
 
 impl ModelPicker {
@@ -512,12 +556,7 @@ impl ModelPicker {
         let snap = self.snapshot(cx);
         self.is_searched = menu == Menu::Model && snap.models.len() > SEARCHED;
         self.new_chats = (menu == Menu::Permissions && !snap.is_remote)
-            .then(|| {
-                let store = self.store.read(cx);
-                let config = crate::host::load_config(store.paths()).ok()?;
-                let mode = &agent_config(&config, &snap.harness)?.default_permission_mode;
-                Some(serde_json::from_value(serde_json::json!(mode)).ok())
-            })
+            .then(|| (self.store.read(cx).usual_modes.get(snap.harness.as_str())).copied())
             .flatten();
         self.highlighted = None;
         self.has_stepped = false;
@@ -568,15 +607,21 @@ impl ModelPicker {
             }
             None => (HarnessId::claude(), false, false, false, None, None),
         };
-        let all = store.models.get(&harness).cloned().unwrap_or_default();
+        let mut all = store.models.get(&harness).cloned().unwrap_or_default();
+        if let Some(pay) = store.chat_pay(&self.thread_id, &harness) {
+            for model in &mut all {
+                model.pay = pay.cloned();
+            }
+        }
         let hidden = store.hidden_models.get(harness.as_str());
-        let models = all
+        let models = ModelInfo::grouped(&all)
             .into_iter()
             // Hidden in Settings, unless it's the one in use.
             .filter(|m| {
                 !hidden.is_some_and(|hidden| hidden.contains(&m.id))
                     || is_current(m, current_model.as_deref())
             })
+            .cloned()
             .collect();
         let agents = store.available_harnesses_all();
         let agent = (agents.iter())
@@ -797,6 +842,13 @@ impl ModelPicker {
                             .child(detail)
                     })),
             )
+            .children((pick.pay.as_ref()).map(|pay| {
+                let place = match &does {
+                    Does::Model(id) => id.as_str(),
+                    _ => "pick",
+                };
+                crate::pay::tag(place, pay, p)
+            }))
             .when_some(words, |d, words| {
                 d.tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(words.clone()).build(window, cx)
@@ -852,6 +904,12 @@ impl Render for ModelPicker {
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.muted_foreground)
                     .child(words.to_uppercase())
+                    .into_any_element(),
+                Row::Paid(words, pay) => paid_heading(&words, &pay, &snap.agent, &p),
+                Row::Group(from, pay) => div()
+                    .flex_none()
+                    .px(px(4.))
+                    .child(crate::pay::group_heading(&from, pay.as_ref(), line > 1, &p))
                     .into_any_element(),
                 Row::Note(words) => div()
                     .flex_none()
@@ -953,6 +1011,8 @@ pub(crate) struct Choice {
     /// Under the pointer.
     pub tip: String,
     pub warns: bool,
+    /// What pays for it.
+    pub pay: Option<Pay>,
 }
 
 /// The four words of `thread`, without the ones its agent has no choice for. `models`: as it lists them, if it did yet.
@@ -961,6 +1021,7 @@ pub(crate) fn choices(
     agent: &str,
     models: &[ModelInfo],
     modes: &[ModeInfo],
+    pay: Option<&Pay>,
 ) -> Vec<Choice> {
     let word = |menu, long: String, short: String, tip: String| Choice {
         menu,
@@ -969,6 +1030,7 @@ pub(crate) fn choices(
         logo: None,
         tip,
         warns: false,
+        pay: None,
     };
     let id = thread.harness.as_str().to_owned();
     let mut all = vec![Choice {
@@ -989,12 +1051,16 @@ pub(crate) fn choices(
         (None, Some(id)) => crate::workspace::pretty_model(id),
         (None, None) => "Default model".into(),
     };
-    all.push(word(
-        Menu::Model,
-        short_name(&name),
-        without_maker(&name),
-        name,
-    ));
+    // What pays says more than whom it comes from, which the tip and the list say.
+    let long = match model.filter(|_| pay.is_some()) {
+        Some(model) => short_name(&crate::command_text::line(model.short_name(), NAME)),
+        None => short_name(&name),
+    };
+    let tip = crate::pay::tip(&name, pay).to_string();
+    all.push(Choice {
+        pay: pay.cloned(),
+        ..word(Menu::Model, long, without_maker(&name), tip)
+    });
     let (level, mode) = mode_of(thread, modes);
     if !modes.is_empty() || level.is_some() {
         let name = mode_name(modes, level, mode).to_string();
@@ -1037,6 +1103,8 @@ pub(crate) struct Wide {
     pub menu: Menu,
     pub long: f32,
     pub short: f32,
+    /// The tag with what pays for it, which is always whole.
+    pub tag: f32,
 }
 
 pub(crate) const LOGO: f32 = 16.;
@@ -1059,7 +1127,16 @@ impl Wide {
         let (side, gap) = spacing(is_tight);
         let logo = if self.menu == Menu::Agent { LOGO } else { 0. };
         let logo_gap = if logo > 0. && words > 0. { gap } else { 0. };
-        2. * side + logo + logo_gap + words + gap + CHEVRON
+        2. * side + logo + logo_gap + words + gap + CHEVRON + self.whole(is_tight)
+    }
+
+    /// What of it can't be cut.
+    fn whole(self, is_tight: bool) -> f32 {
+        if self.tag > 0. {
+            self.tag + spacing(is_tight).1
+        } else {
+            0.
+        }
     }
 }
 
@@ -1086,12 +1163,17 @@ pub(crate) fn plan(all: &[Wide], room: f32) -> Plan {
     // With the model's name cut as far as it may be.
     let least = |some: &[Wide], is_tight: bool| -> f32 {
         let model = some.iter().find(|it| it.menu == Menu::Model);
-        let spare = model.map_or(0., |it| (it.width(true, is_tight) - LEAST_MODEL).max(0.));
+        let spare = model.map_or(0., |it| {
+            (it.width(true, is_tight) - it.whole(is_tight) - LEAST_MODEL).max(0.)
+        });
         total(some, &order, is_tight) - spare
     };
     let line = |some: &[Wide], short: &[Menu], is_tight: bool| -> Vec<(Menu, f32)> {
         let mut line: Vec<_> = (some.iter())
-            .map(|it| (it.menu, it.width(short.contains(&it.menu), is_tight)))
+            .map(|it| {
+                let width = it.width(short.contains(&it.menu), is_tight);
+                (it.menu, width - it.whole(is_tight))
+            })
             .collect();
         let mut over = total(some, short, is_tight) - room;
         if let Some((_, width)) = line.iter_mut().find(|(menu, _)| *menu == Menu::Model)
@@ -1118,6 +1200,9 @@ pub(crate) fn plan(all: &[Wide], room: f32) -> Plan {
                 *width -= cut;
             }
             over -= cut;
+        }
+        for ((_, width), it) in line.iter_mut().zip(some) {
+            *width += it.whole(is_tight);
         }
         line
     };
@@ -1185,12 +1270,12 @@ pub const MODES: [Option<PermissionMode>; 6] = [
 
 pub fn mode_icon(mode: Option<PermissionMode>) -> IconName {
     match mode {
-        None => IconName::ShieldCheck,
+        None => IconName::Settings,
         Some(PermissionMode::ReadOnly) => IconName::Eye,
         Some(PermissionMode::AskAll) => IconName::Hand,
         Some(PermissionMode::AcceptEdits) => IconName::FilePen,
-        Some(PermissionMode::Auto) => IconName::WandSparkles,
-        Some(PermissionMode::FullAccess) => IconName::ShieldOff,
+        Some(PermissionMode::Auto) => IconName::ShieldCheck,
+        Some(PermissionMode::FullAccess) => IconName::LockOpen,
     }
 }
 
@@ -1298,8 +1383,17 @@ pub fn compaction_row<V: 'static>(
         .into_any_element()
 }
 
+/// Whether every word of `query` is somewhere in what `model` says of
+/// itself: whom it comes from stands over it, and may be typed too.
+fn finds(model: &ModelInfo, query: &str) -> bool {
+    let said = [Some(&model.display_name), Some(&model.id)];
+    let said = said.into_iter().chain([model.description.as_ref()]);
+    let said: Vec<String> = said.flatten().map(|text| text.to_lowercase()).collect();
+    (query.split_whitespace()).all(|word| said.iter().any(|text| text.contains(word)))
+}
+
 /// Whether `model` is what the thread runs (`None` = the default model).
-fn is_current(model: &ModelInfo, current: Option<&str>) -> bool {
+pub(crate) fn is_current(model: &ModelInfo, current: Option<&str>) -> bool {
     match current {
         Some(c) => model.id == c || model.resolved_id.as_deref() == Some(c),
         None => model.is_default,
@@ -1326,7 +1420,12 @@ mod tests {
 
     /// As wide as they are on the screen, about.
     fn four() -> Vec<Wide> {
-        let wide = |menu, long, short| Wide { menu, long, short };
+        let wide = |menu, long, short| Wide {
+            menu,
+            long,
+            short,
+            tag: 0.,
+        };
         vec![
             wide(Menu::Agent, 82., 0.),
             wide(Menu::Model, 140., 90.),
@@ -1390,6 +1489,21 @@ mod tests {
         assert_eq!(plan(&all, 0.).lines.len(), 2);
     }
 
+    /// What pays for it can be read however little room there is; the name gives way.
+    #[test]
+    fn the_tag_is_never_cut() {
+        let tag = 60.;
+        let mut all = four();
+        let model = all.iter_mut().find(|it| it.menu == Menu::Model).unwrap();
+        model.tag = tag;
+        for room in 220..700 {
+            let plan = plan(&all, room as f32);
+            let mut words = plan.lines.iter().flatten();
+            let (_, width) = words.find(|(menu, _)| *menu == Menu::Model).unwrap();
+            assert!(*width >= tag + LEAST, "{room}: {width}");
+        }
+    }
+
     #[test]
     fn names_are_short() {
         assert_eq!(
@@ -1436,6 +1550,8 @@ mod tests {
     fn said(rows: Vec<Row>) -> Vec<String> {
         let one = |row| match row {
             Row::Heading(words) => words.to_uppercase(),
+            Row::Paid(words, pay) => format!("{} [{}]", words.to_uppercase(), pay.name),
+            Row::Group(from, pay) => format!("{from} [{}]", pay.map_or("?".into(), |pay| pay.name)),
             Row::Note(words) => format!("({words})"),
             Row::Pick(pick) => {
                 let mark = match (pick.is_on, pick.is_enabled) {
@@ -1643,7 +1759,7 @@ mod tests {
             mode("Ask", PermissionMode::AskAll),
         ];
         let said = |thread: &loft_protocol::Thread| {
-            let all = choices(thread, "Mine", &[], &modes);
+            let all = choices(thread, "Mine", &[], &modes, None);
             let it = all.into_iter().find(|it| it.menu == Menu::Permissions);
             it.map(|it| (it.short, it.warns)).unwrap()
         };
@@ -1666,7 +1782,7 @@ mod tests {
         thread.harness = HarnessId(HarnessId::OPENCODE.into());
         (thread.model, thread.effort, thread.permission_mode) = (None, None, None);
         let words = |thread: &loft_protocol::Thread, models: &[ModelInfo], modes: &[ModeInfo]| {
-            let all = choices(thread, "OpenCode", models, modes);
+            let all = choices(thread, "OpenCode", models, modes, None);
             let all = all.iter().map(|it| format!("{}|{}", it.long, it.short));
             all.collect::<Vec<_>>().join(", ")
         };

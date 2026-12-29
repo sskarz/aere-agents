@@ -1757,9 +1757,11 @@ impl WorkspaceView {
                 }
                 "models" => {
                     self.sides.open = false;
-                    let picker = self.model_picker_for(&thread_id, window, cx);
-                    picker.update(cx, |p, cx| p.opens(Menu::Model, window, cx));
-                    self.picker_open = Some((thread_id.clone(), Menu::Model));
+                    self.opens_choice(&thread_id, Menu::Model, window, cx);
+                }
+                "modes" => {
+                    self.sides.open = false;
+                    self.opens_choice(&thread_id, Menu::Permissions, window, cx);
                 }
                 "changes" => self
                     .panel
@@ -2762,9 +2764,11 @@ impl WorkspaceView {
             crate::attention::request_browser_permission();
             let done = match typed.as_str() {
                 "/model" => {
-                    let picker = self.model_picker_for(thread_id, window, cx);
-                    picker.update(cx, |p, cx| p.opens(Menu::Model, window, cx));
-                    self.picker_open = Some((thread_id.clone(), Menu::Model));
+                    self.opens_choice(thread_id, Menu::Model, window, cx);
+                    true
+                }
+                "/permissions" => {
+                    self.opens_choice(thread_id, Menu::Permissions, window, cx);
                     true
                 }
                 "/diff" => {
@@ -5162,7 +5166,7 @@ impl WorkspaceView {
                     }))
                     .child(crate::items::approval_card(
                         req,
-                        model.only_open_request().is_some(),
+                        model.is_only_request(&req.id),
                         &self.store,
                         p,
                         &model.thread.cwd,

@@ -303,12 +303,12 @@ impl WorkspaceView {
             (false, true) => 24.,
             (false, false) => 14.,
         };
-        let shown = title.as_ref().map(|(_, thread)| &thread.id);
-        if let Some(shown) = shown {
-            self.header.comes_to(shown);
+        if let Some((_, thread)) = &title {
+            self.header.comes_to(&thread.id);
         }
         // An open list goes with its chat, and doesn't come back with it.
-        if (self.picker_open.as_ref()).is_some_and(|(of, _)| Some(of) != shown) {
+        let shown = &self.store.read(cx).selected;
+        if (self.picker_open.as_ref()).is_some_and(|(of, _)| Some(of) != shown.as_ref()) {
             self.picker_open = None;
         }
         // One that hasn't begun has no name yet.
