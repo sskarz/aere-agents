@@ -160,7 +160,7 @@ The usage card then says what the Mac app's and the iPhone app's say (**Spec:** 
 
 **Done when** each agent's recorded lines give these numbers, one that reports nothing shows nothing, and the engine asks nobody for prices.
 
-**Built.** Each agent's own counts: `loft-harness/src/counts.rs` and its harness. The card: `loft-ui/src/usage_card.rs`. For phones: `wire_use` in `aere-door/src/agents.rs`. Still to do: compare with pull request 439 once it is merged.
+**Built.** Each agent's own counts: `loft-harness/src/counts.rs` and its harness. The card: `loft-ui/src/usage_card.rs`. For phones: `wire_use` in `aere-door/src/agents.rs`. The same fields as pull request 439, which is merged.
 
 ### 20. Open chats take an agent's new version: `loft-core/src/agent_versions.rs`, `thread/new_version.rs`
 
@@ -177,6 +177,8 @@ Asked for on 2026-12-27, for every agent: whether a chat runs on a plan or on an
 **Rules:** no part of a key is ever read into the app, shown or logged. No prices.
 
 **Done when** each agent's recorded answers give the right tag for a plan, a key and neither, and a chat that moves to another model or agent shows the new one's.
+
+**Built.** How each agent is read is in [agents.md](agents.md#what-pays-for-a-chat). What pays: `loft-protocol/src/pay.rs`, and `pay.rs` in each harness; for each chat, `loft-core/src/who_pays.rs`; the tag and the headings, `loft-ui/src/pay.rs`; for phones, `ModelPay` in `aere-wire`, as [pull request 449](https://github.com/sskarz/aere-browser/pull/449) of aere-browser has it (not merged yet). Not tried: real accounts, Antigravity.
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 
@@ -260,7 +262,8 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 What is added to today's app is added here too. Not yet given to anyone; none is built before its design is settled there.
 
 - **No fixed number of agents at work.** The limit on how many threads run at once goes, and its counter. What stays is only what keeps the computer from running out of memory, by looking at the memory.
-- **The coordinator hears at once.** The note about a finished thread goes about 1 s after its turn when no other thread works, instead of 20 s after. If it works on, 20 s after the first note. A failure or a question waits for no other thread: 5 s after the newest, at most 20 s after the first. While others work, routine notes wait up to 2 minutes as now (one constant). `crates/aere-inbox`.
+- **The coordinator hears at once: built** (`tells_at` in `crates/aere-inbox/src/inbox.rs`). A note goes 1 s after its thread is done when no other thread works, instead of 20 s. If it works on, 20 s after its first note. A failure or a question waits for no thread: 5 s after the newest, at most 20 s after the first. While others work, routine notes wait up to 2 minutes as before (`MAX_WAIT_FOR_OTHERS`).
+- **Alerts between phone and Mac** go another way since the Mac's PR 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`): `crates/aere-wire` follows when the door gets alerts.
 - **Projects' agents write to each other.** Coordinators, threads and chats outside projects write to another project's coordinator by its name, and get the answer back; `docs/features/project-to-project.md` in aere-browser has the limits, the line that names who wrote, and that it is never the person's yes.
 - **Another agent for a chat from the iPhone,** new folders from there, and the coordinator's models: what `aere-wire` and `aere-door` need is in aere-browser's pull request 460.
 - **Agents set themselves up,** and work on other machines over the secure line, each change shown and taken back; **each agent's plugins and skills in Settings,** from its own marketplace; **another computer's screen and terminal.** Designs are being looked at.

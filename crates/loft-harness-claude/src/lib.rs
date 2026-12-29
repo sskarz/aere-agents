@@ -2,6 +2,7 @@
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 
+mod pay;
 mod project_files;
 pub mod translate;
 
@@ -169,6 +170,7 @@ impl Harness for ClaudeHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let mut t = Translator::new();
+        t.given = pay::Given::of(&cfg.env);
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
@@ -469,7 +471,11 @@ fn probe_models(
 ) -> Result<Vec<loft_protocol::ModelInfo>> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux).
     let v = probe_initialize(binary, env, &loft_config::ask_dir()?, &[])?;
-    let models = translate::models(&v);
+    let mut models = translate::models(&v);
+    let pay = pay::read(&v, pay::Given::of(env)).flatten();
+    for model in &mut models {
+        model.pay.clone_from(&pay);
+    }
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
     Ok(models)
 }
@@ -704,7 +710,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn cfg() -> SessionConfig {
+    pub(crate) fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
@@ -810,6 +816,7 @@ mod tests {
             let input = loft_harness::TurnInput {
                 text: "[A note.]\n\nfix the login".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: name_for.map(str::to_owned),
             };

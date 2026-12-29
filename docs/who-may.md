@@ -74,7 +74,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `send_queued` | Only what the person wrote: the device doesn't show what agents left in line |
 | `dequeue` | The same |
 | `interrupt` | |
-| `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a rule is made, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
+| `respond_request` | A phone: allows once, never for good, also what Codex's reviewer held back ([agents.md](agents.md)). No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a rule is made, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | It says whose model was picked, and is refused if the thread has another agent by then |
 | `set_effort` | The same |
@@ -263,7 +263,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `probe_harness` | yes | yes | An agent: without the person's account and where the program is |
 | `update_harness` | no | no | |
 | `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it |
-| `list_models` | yes | yes | |
+| `list_models` | yes | yes | An agent: without what the person pays with |
 | `list_commands` | no | limits | In a project's or a thread's folder |
 | `list_automations` | yes | yes | An agent: its project's, and those it made |
 | `save_automation` | project, asks | yes | An agent: with no more than its own mode |

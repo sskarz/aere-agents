@@ -9,6 +9,7 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod pay;
 mod project_files;
 mod subagents;
 pub mod translate;
@@ -460,6 +461,11 @@ fn probe_session(
         }
     }
     let mut models = translate::offered_models(&session);
+    if let Some(pay) = pay::antigravity(&session).filter(|_| agent == HarnessId::ANTIGRAVITY) {
+        for model in &mut models {
+            model.pay = Some(pay.clone());
+        }
+    }
     let modes = translate::offered_modes(&session, agent);
     let mut next = 2;
     // Kiro publishes each model's efforts and default in its model list,
@@ -676,6 +682,26 @@ impl Harness for AcpHarness {
             self.id == HarnessId::KIRO,
             &self.id,
         )
+    }
+
+    fn pays_by_model(&self) -> bool {
+        self.id == HarnessId::OPENCODE
+    }
+
+    fn say_who_pays(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        models: &mut [loft_protocol::ModelInfo],
+    ) -> Result<()> {
+        if self.pays_by_model() {
+            let binary = match binary {
+                Some(b) => b,
+                None => self.which(env)?,
+            };
+            pay::OpenCode::ask(&binary, env)?.say(models);
+        }
+        Ok(())
     }
 
     fn starts(&self, env: &HashMap<String, String>, binary: &Path) -> Result<()> {
@@ -1424,6 +1450,7 @@ mod tests {
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Hello".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -1475,6 +1502,7 @@ mod tests {
         loft_harness::TurnInput {
             text: text.into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         }
@@ -1788,6 +1816,7 @@ read -r line
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Start daemon".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -1982,6 +2011,7 @@ read -r line
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Ask me two questions".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -2072,6 +2102,7 @@ read -r line
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -2361,6 +2392,7 @@ done
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "draw".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -2446,6 +2478,7 @@ done
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))

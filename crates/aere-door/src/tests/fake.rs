@@ -1,7 +1,7 @@
 // Changed for Aere Agents.
 //! An engine that keeps its chats in memory, and remembers what it was asked.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
@@ -40,6 +40,10 @@ pub struct State {
     pub usual_mode: Option<Option<PermissionMode>>,
     /// None is installed.
     pub has_no_agents: bool,
+    /// Models of a company of their own, and what pays for them.
+    pub more_models: Vec<ModelInfo>,
+    /// Chats that something else pays for.
+    pub pays: BTreeMap<ThreadId, Option<Pay>>,
     /// Messages wait behind others.
     pub is_queueing: bool,
     /// Happens between the look at the projects and the one at the open questions.
@@ -276,7 +280,8 @@ impl State {
                     { "id": "sonnet", "display_name": "Sonnet", "is_default": true, "efforts": ["low", "high"] },
                     { "id": "opus", "display_name": "Opus", "resolved_id": "claude-opus-5-6" },
                 ]);
-                let models = serde_json::from_value(models).expect("models");
+                let mut models: Vec<ModelInfo> = serde_json::from_value(models).expect("models");
+                models.splice(1..1, self.more_models.clone());
                 let modes = json!([
                     { "id": "plan", "name": "Plan", "level": "read-only" },
                     { "id": "default", "name": "Manual", "level": "ask-all" },
@@ -286,7 +291,11 @@ impl State {
                     { "name": "Bypass", "level": "full-access" },
                 ]);
                 let modes = serde_json::from_value(modes).expect("modes");
-                Response::Models { models, modes }
+                Response::Models {
+                    models,
+                    modes,
+                    chats: self.pays.clone(),
+                }
             }
             Request::ListCommands { .. } => Response::Commands {
                 commands: vec![SlashCommandInfo {

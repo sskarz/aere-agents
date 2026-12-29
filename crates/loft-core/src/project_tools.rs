@@ -367,8 +367,10 @@ impl Core {
             let id = &thread.id;
             Ok((s.requests(id)?, s.turns(id)?, s.queue(id)?))
         })?;
-        let open = requests.iter().find(|r| r.status == RequestStatus::Open);
-        if let Some(open) = open {
+        // It goes on without what its reviewer held back.
+        let mut waits_for =
+            (requests.iter()).filter(|r| r.status == RequestStatus::Open && !r.is_held());
+        if let Some(open) = waits_for.next() {
             return Ok((format!("Needs you · {}", open.title), true, turns));
         }
         let last = turns.last();

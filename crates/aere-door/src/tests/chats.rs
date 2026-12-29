@@ -477,10 +477,26 @@ async fn a_message_answers_the_question_that_is_shown() {
         { "id": "b", "question": "And?", "options": options, "allow_other": true },
     ] });
     let asks = request("r", RequestKind::Question, detail);
-    room.engine.state().requests.push(asks);
+    room.engine.state().requests.push(asks.clone());
     let conn = room.phone().await;
     room.wait(2 * SECOND).await;
     room.engine.told();
+    // What the agent's reviewer held back takes no words, and stands behind the question.
+    let mut held = request(
+        "held",
+        RequestKind::ToolApproval,
+        json!({ loft_protocol::HELD: true }),
+    );
+    held.opened_at_ms = 0;
+    room.engine.state().requests = vec![held.clone(), asks.clone()];
+    for request in [held, asks] {
+        room.engine.happen(EngineEvent::RequestUpdated { request });
+    }
+    let mut over = request("new", RequestKind::Question, json!({}));
+    over.status = loft_protocol::RequestStatus::Resolved;
+    room.engine
+        .happen(EngineEvent::RequestUpdated { request: over });
+    room.settle().await;
 
     assert_eq!(room.press(conn, &send("s1", "Neither")).await, None);
     assert_eq!(room.engine.told(), []);

@@ -182,6 +182,7 @@ impl ThreadModel {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::ModelsChanged { .. }
             | Event::ArtifactsChanged { .. } => return false,
         }
         true
@@ -310,11 +311,26 @@ impl ThreadModel {
     }
 
     /// The open request, when it is the only one: a key press that names none
-    /// can be for no other.
+    /// can be for no other. One the agent waits for comes before what its
+    /// reviewer held back.
     pub fn only_open_request(&self) -> Option<&RuntimeRequest> {
-        let mut open = self.open_requests();
-        let one = open.next()?;
-        open.next().is_none().then_some(one)
+        let only = |is_held: bool| {
+            let mut open = self.open_requests().filter(|r| r.is_held() == is_held);
+            (open.next(), open.next().is_none())
+        };
+        match only(false) {
+            (None, _) => match only(true) {
+                (one, true) => one,
+                _ => None,
+            },
+            (one, true) => one,
+            _ => None,
+        }
+    }
+
+    /// A key press that names no request is for this one.
+    pub fn is_only_request(&self, id: &loft_protocol::RequestId) -> bool {
+        self.only_open_request().is_some_and(|only| only.id == *id)
     }
 
     /// The request a shortcut's `decision` answers: the only one open, when
@@ -508,6 +524,18 @@ mod tests {
         m.requests[0].status = RequestStatus::Resolved;
         assert!(m.only_open_request().is_none());
         assert_eq!(m.request_for_item(&id).unwrap().opened_at_ms, 3);
+        // What its reviewer held back comes after what the agent waits for.
+        let mut held = ask(4, RequestStatus::Open);
+        held.detail = serde_json::json!({ loft_protocol::HELD: {} });
+        m.requests = vec![held.clone(), ask(5, RequestStatus::Open)];
+        assert_eq!(m.only_open_request().unwrap().opened_at_ms, 5);
+        assert!(!m.is_only_request(&held.id));
+        m.requests.push(ask(6, RequestStatus::Open));
+        assert!(m.only_open_request().is_none());
+        m.requests.truncate(1);
+        assert!(m.is_only_request(&held.id));
+        m.requests.push(held);
+        assert!(m.only_open_request().is_none());
     }
 
     #[test]

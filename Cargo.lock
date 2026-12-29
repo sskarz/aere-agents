@@ -5582,10 +5582,12 @@ dependencies = [
  "loft-config",
  "loft-harness",
  "loft-protocol",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
  "workspace-hack",
 ]
 
