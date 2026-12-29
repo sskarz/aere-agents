@@ -90,12 +90,14 @@ impl Engine {
                 folders: vec![FoundFolder {
                     path: path.clone(),
                     is_git: path.contains("site"),
+                    changed_at_ms: None,
                 }],
             },
             Request::FindFolders { .. } => Response::Folders {
                 folders: vec![FoundFolder {
                     path: "/code/site".into(),
                     is_git: true,
+                    changed_at_ms: None,
                 }],
             },
             Request::SetChatFolder {

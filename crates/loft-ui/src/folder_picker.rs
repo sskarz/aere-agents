@@ -39,6 +39,8 @@ pub struct FolderPicker {
     store: Entity<AppStore>,
     /// It is for a project that is there: any folder will do.
     is_plain: bool,
+    /// What the person is asked, if it isn't which folder to add.
+    asks: Option<&'static str>,
     dir: PathBuf,
     entries: Vec<Entry>,
     loading: bool,
@@ -75,6 +77,7 @@ impl FolderPicker {
         let mut this = Self {
             store,
             is_plain: false,
+            asks: None,
             dir: start.clone(),
             entries: Vec::new(),
             loading: true,
@@ -94,11 +97,13 @@ impl FolderPicker {
     /// For a folder that a project gets beside its own.
     pub(crate) fn for_a_project(
         store: Entity<AppStore>,
+        asks: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             is_plain: true,
+            asks,
             ..Self::new(store, window, cx)
         }
     }
@@ -525,6 +530,8 @@ impl Render for FolderPicker {
 
         let add_label = if here_added {
             "Already added"
+        } else if self.asks.is_some() {
+            "Use this folder"
         } else {
             "Add this folder"
         };
@@ -556,6 +563,10 @@ impl Render for FolderPicker {
                 } else {
                     this.open_highlighted(window, cx);
                 }
+            }))
+            .children(self.asks.map(|asks| {
+                let asks = div().px_3().pt_3().child(asks);
+                asks.font_weight(FontWeight::MEDIUM)
             }))
             // Header: up, where you are, add.
             .child(

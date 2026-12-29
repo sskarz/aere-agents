@@ -152,7 +152,7 @@ pub(crate) fn folders_of(project: &Project) -> String {
     }
 }
 
-const SHOW_IN: &str = if cfg!(target_os = "macos") {
+pub(crate) const SHOW_IN: &str = if cfg!(target_os = "macos") {
     "Show in Finder"
 } else {
     "Show Folder"

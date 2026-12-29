@@ -146,6 +146,7 @@ struct Shared {
     url: Url,
     agent: ureq::Agent,
     hooks: Hooks,
+    hello: Duration,
     state: Mutex<State>,
     /// Requests, and notifications.
     running: Mutex<[usize; 2]>,
@@ -248,11 +249,22 @@ pub(crate) fn agent(for_url: &Url) -> ureq::Agent {
 
 impl Web {
     pub(crate) fn new(url: Url, headers: BTreeMap<String, String>, hooks: Hooks) -> Self {
+        Self::patient(url, headers, hooks, HELLO)
+    }
+
+    /// `hello`: how long all of `initialize` may take.
+    pub(crate) fn patient(
+        url: Url,
+        headers: BTreeMap<String, String>,
+        hooks: Hooks,
+        hello: Duration,
+    ) -> Self {
         let is_signed_in = (hooks.renew.as_ref()).is_some_and(|renew| renew.is_signed_in);
         Self(Arc::new(Shared {
             agent: agent(&url),
             url,
             hooks,
+            hello,
             state: Mutex::new(State {
                 headers,
                 is_signed_in,
@@ -411,7 +423,7 @@ impl Shared {
     fn serve(&self, kind: Kind, line: &[u8], id: Option<&Value>) {
         let (mut may_reopen, mut may_renew) = (kind != Kind::Hello, self.hooks.renew.is_some());
         let mut later = None;
-        let by = (kind == Kind::Hello).then(|| Instant::now() + HELLO);
+        let by = (kind == Kind::Hello).then(|| Instant::now() + self.hello);
         let came = loop {
             let begun = Instant::now();
             let came = self.post(kind, line, id, by);
@@ -558,7 +570,7 @@ impl Shared {
         let takes = HeaderValue::from_static("application/json, text/event-stream");
         headers.insert(header::ACCEPT, takes);
         let silence = match kind {
-            Kind::Hello | Kind::Again => HELLO,
+            Kind::Hello | Kind::Again => self.hello,
             Kind::Request => REQUEST,
             Kind::Told => SHORT,
         };
@@ -686,7 +698,7 @@ impl Shared {
         };
         let id = Peek::at(&hello).and_then(|peek| peek.id());
         // (Others wait for this: it ends in time whatever the server does.)
-        let by = Some(Instant::now() + HELLO);
+        let by = Some(Instant::now() + self.hello);
         let came = self.post(Kind::Again, &hello, id.as_ref(), by);
         if came.is_answered {
             let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;

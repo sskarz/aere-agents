@@ -52,6 +52,14 @@
     {"op": "start_tool_sign_in", "project_id": "$PROJECT", "tool_id": "none"},
     {"op": "finish_tool_sign_in", "project_id": "$PROJECT", "tool_id": "none"},
     {"op": "stop_tool_sign_in", "project_id": "$PROJECT", "tool_id": "none"},
+    {"op": "find_plugins", "project_id": "$PROJECT", "search": {"typed": "x", "most": 1}},
+    {"op": "look_at_plugin", "project_id": "$PROJECT", "look": "none", "at": {"kind": "project", "id": "none"}},
+    {"op": "stop_looking_at_plugin", "look": "none"},
+    {"op": "add_plugin", "project_id": "$PROJECT", "look": "none", "keys": []},
+    {"op": "plugin_icon", "project_id": "$PROJECT", "logo": "none"},
+    {"op": "add_marketplace", "repo": "none"},
+    {"op": "remove_marketplace", "repo": "none"},
+    {"op": "restore_marketplace", "repo": "none"},
     {"op": "list_notes", "project_id": "$PROJECT"},
     {"op": "read_note", "project_id": "$PROJECT", "file": "MEMORY.md"},
     {"op": "save_note", "project_id": "$PROJECT", "draft": {"name": "x", "description": "x", "body": "x"}},
@@ -214,7 +222,6 @@
     {"op": "voice_live_cancel", "id": 1}
   ],
   "too_far": [
-    {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_folder", "path": "$OUTSIDE"}},
     {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_skill", "path": "$OUTSIDE"}},
     {"op": "add_project", "path": "$OUTSIDE"},
     {"op": "new_project", "name": "x", "folders": [{"path": "$OUTSIDE"}]},

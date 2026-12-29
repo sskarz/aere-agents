@@ -8,7 +8,8 @@
 //! No key is in any other file, nor in a log, an event or what a tool is shown as. An agent is given neither file (`aere-servers`).
 
 use crate::{Kit, Refusal, is_unseen, no, read};
-use aere_servers::{Launch, Wanted, address, words};
+use aere_servers::recipe::Places;
+use aere_servers::{Launch, Recipe, Wanted, address, words};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -52,6 +53,19 @@ pub struct Tool {
     /// It wants the person to sign in, or they did. `None`: it never asked.
     #[serde(default)]
     pub sign_in: Option<SignIn>,
+    /// The plugin it came with. `None`: the person typed it.
+    #[serde(default)]
+    pub plugin: Option<PartOf>,
+}
+
+/// A server of a plugin that the person added (`plugins.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartOf {
+    pub id: String,
+    /// What the plugin calls it.
+    pub server: String,
+    /// What is started. ([`Tool::target`] is only for reading then.)
+    pub recipe: Recipe,
 }
 
 fn yes() -> bool {
@@ -72,7 +86,27 @@ pub struct SignIn {
 
 impl Tool {
     pub fn is_web(&self) -> bool {
-        address::looks_like_web(&self.target)
+        match &self.plugin {
+            Some(part) => part.recipe.is_web(),
+            None => address::looks_like_web(&self.target),
+        }
+    }
+
+    /// Whether it came with the plugin `id`.
+    pub fn is_of(&self, id: &str) -> bool {
+        self.plugin.as_ref().is_some_and(|part| part.id == id)
+    }
+
+    /// Whether it starts the same.
+    fn is_as(&self, other: &Self) -> bool {
+        let what = |tool: &Self| {
+            (
+                tool.target.clone(),
+                tool.key_names.clone(),
+                tool.plugin.clone(),
+            )
+        };
+        what(self) == what(other)
     }
 
     /// What agents know the server by: "discord_3f9a". Part of its id is in it, so two tools called the same, or the person's own server of
@@ -83,11 +117,29 @@ impl Tool {
         format!("{}_{}", slug(&self.name), &id[id.len() - 4..])
     }
 
-    /// What to start, with its keys filled in. `path`: where programs are.
-    pub fn launch(&self, keys: &Keys, path: Option<&str>) -> Result<Launch, Refusal> {
-        let missing = |name: &&String| keys.get(*name).is_none_or(String::is_empty);
+    /// What to start, with its keys filled in. `places`: where the files are of the plugin it came with. `path`: where programs are.
+    pub fn launch(
+        &self,
+        keys: &Keys,
+        places: Option<&Places>,
+        path: Option<&str>,
+    ) -> Result<Launch, Refusal> {
+        let optional = self.plugin.iter().flat_map(|part| &part.recipe.optional);
+        let optional: Vec<&String> = optional.collect();
+        let missing = |name: &&String| {
+            keys.get(*name).is_none_or(String::is_empty) && !optional.contains(name)
+        };
         if let Some(name) = self.key_names.iter().find(missing) {
             return no(format!("Its key {name} is missing."));
+        }
+        if let Some(part) = &self.plugin {
+            let launch = part.recipe.launch(keys, places, path);
+            return launch.ok_or_else(|| {
+                Refusal(match part.recipe.is_web() {
+                    true => "Its address isn’t one Aere can use.".into(),
+                    false => "What it runs can’t be read.".into(),
+                })
+            });
         }
         let named = self.key_names.iter();
         let keys = named.filter_map(|name| Some((name.clone(), keys.get(name)?.clone())));
@@ -99,6 +151,7 @@ impl Tool {
             return Ok(Launch::Web {
                 url,
                 headers: keys.collect(),
+                secrets: Vec::new(),
             });
         }
         let Some(words) = words::split(&self.target, std::env::home_dir().as_deref()) else {
@@ -109,8 +162,10 @@ impl Tool {
             command: words.next().unwrap_or_default(),
             args: words.collect(),
             keys: keys.collect(),
+            vars: BTreeMap::new(),
             path: path.map(str::to_owned),
             folder: None,
+            secrets: Vec::new(),
         })
     }
 }
@@ -332,18 +387,18 @@ fn is_kept(lower: &str, is_web: bool) -> bool {
 /// `tools.json`
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Tools {
-    tools: Vec<Tool>,
+pub(crate) struct Tools {
+    pub tools: Vec<Tool>,
 }
 
 /// `keys.json`
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Kept {
+pub(crate) struct Kept {
     /// By the tool.
-    keys: BTreeMap<Uuid, Keys>,
+    pub keys: BTreeMap<Uuid, Keys>,
     /// As whoever signs in writes them.
-    sign_ins: BTreeMap<Uuid, String>,
+    pub sign_ins: BTreeMap<Uuid, String>,
 }
 
 /// The tool each project lost last, with its keys, to be put back. It is nowhere but here: none is left behind when Aere ends.
@@ -374,9 +429,10 @@ impl fmt::Debug for Taken {
 }
 
 const GONE: &str = "This tool isn’t in the project any more.";
+const OF_PLUGIN: &str = "It is part of a plugin. Change that one instead.";
 
 impl Kit {
-    fn read_tools(&self) -> Result<Tools, Refusal> {
+    pub(crate) fn read_tools(&self) -> Result<Tools, Refusal> {
         match read(&self.folder.join("tools.json"))? {
             // (Never written over when it can't be read: the person would lose the list.)
             Some(text) => serde_json::from_str(&text)
@@ -385,14 +441,14 @@ impl Kit {
         }
     }
 
-    fn save_tools(&self, tools: &Tools) -> Result<(), Refusal> {
+    pub(crate) fn save_tools(&self, tools: &Tools) -> Result<(), Refusal> {
         self.make()?;
         let text = serde_json::to_vec_pretty(tools).map_err(io::Error::other)?;
         let file = self.folder.join("tools.json");
         Ok(loft_config::replace_private(&file, &text)?)
     }
 
-    fn read_kept(&self) -> Result<Kept, Refusal> {
+    pub(crate) fn read_kept(&self) -> Result<Kept, Refusal> {
         match read(&self.folder.join("keys.json"))? {
             // (Not why: that could have some of a key in it.)
             Some(text) => serde_json::from_str(&text)
@@ -401,7 +457,7 @@ impl Kit {
         }
     }
 
-    fn save_kept(&self, kept: &Kept) -> Result<(), Refusal> {
+    pub(crate) fn save_kept(&self, kept: &Kept) -> Result<(), Refusal> {
         let file = self.folder.join("keys.json");
         if kept.keys.is_empty() && kept.sign_ins.is_empty() {
             return match std::fs::remove_file(file) {
@@ -432,7 +488,12 @@ impl Kit {
         let draft = draft.trimmed();
         let tools = self.read_tools()?.tools;
         let old = tools.iter().find(|tool| tool.id == draft.id);
-        let others: Vec<&Tool> = tools.iter().filter(|tool| tool.id != draft.id).collect();
+        if old.is_some_and(|old| old.plugin.is_some()) {
+            return no(OF_PLUGIN);
+        }
+        // (A plugin's own may be called the same.)
+        let is_other = |tool: &&Tool| tool.id != draft.id && tool.plugin.is_none();
+        let others: Vec<&Tool> = tools.iter().filter(is_other).collect();
         let saved = if draft.keys.iter().any(|(_, value)| value.is_none()) {
             self.keys_of(draft.id)?
         } else {
@@ -453,6 +514,7 @@ impl Kit {
             problem: None,
             starts_clear_problem: false,
             sign_in: (old.filter(|_| is_same && !has_own)).and_then(|old| old.sign_in.clone()),
+            plugin: None,
         };
         let keys = draft.keys.into_iter().filter_map(|(name, value)| {
             let value = value.or_else(|| saved.get(&name).cloned())?;
@@ -513,6 +575,9 @@ impl Kit {
 
     pub fn turn_tool(&self, id: Uuid, is_on: bool) -> Result<bool, Refusal> {
         let _alone = self.alone();
+        if self.tool(id)?.plugin.is_some() {
+            return no(OF_PLUGIN);
+        }
         self.edit_tool(id, |tool| tool.is_on = is_on)
     }
 
@@ -520,7 +585,7 @@ impl Kit {
     pub fn note_tool(&self, checked: &Tool, found: &Found) -> Result<bool, Refusal> {
         let _alone = self.alone();
         self.edit_tool(checked.id, |tool| {
-            if tool.target == checked.target && tool.key_names == checked.key_names {
+            if tool.is_as(checked) {
                 tool.note(found);
             }
         })
@@ -533,6 +598,9 @@ impl Kit {
         let Some(at) = tools.tools.iter().position(|tool| tool.id == id) else {
             return Ok(None);
         };
+        if tools.tools[at].plugin.is_some() {
+            return no(OF_PLUGIN);
+        }
         let tool = tools.tools.remove(at);
         let mut kept = self.read_kept()?;
         let (keys, sign_in) = (kept.keys.remove(&id), kept.sign_ins.remove(&id));
@@ -565,7 +633,13 @@ impl Kit {
         let Some(last) = taken.get(&self.folder).filter(|last| last.tool.id == id) else {
             return no("It can’t be put back any more. Add it again.");
         };
-        if tools.tools.len() >= MAX_TOOLS {
+        if tools
+            .tools
+            .iter()
+            .filter(|tool| tool.plugin.is_none())
+            .count()
+            >= MAX_TOOLS
+        {
             return no("Another tool took its place.");
         }
         let mut kept = self.read_kept()?;
@@ -597,6 +671,7 @@ impl Kit {
         let last = taken
             .get(&self.folder)
             .and_then(|last| last.sign_in.clone());
+        let last = last.into_iter().chain(self.taken_sign_ins());
         kept.into_values().chain(last).collect()
     }
 

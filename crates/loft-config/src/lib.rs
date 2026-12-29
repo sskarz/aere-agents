@@ -205,6 +205,11 @@ impl Paths {
         self.home.join("skills")
     }
 
+    /// What the programs of projects' plugins keep between their starts.
+    pub fn plugin_data_dir(&self) -> PathBuf {
+        self.home.join("plugin-data")
+    }
+
     /// What agents made for the person, with their comments (private;
     /// `crates/aere-artifacts`).
     pub fn artifacts_file(&self) -> PathBuf {
@@ -231,6 +236,27 @@ impl Paths {
     /// (private, 0700 on Unix; swept on daemon startup).
     pub fn secrets_dir(&self) -> PathBuf {
         self.run_dir().join("secrets")
+    }
+
+    /// The folders in here that the person can't have agents work in: Aere
+    /// keeps, runs or cleans up what is in them. The others hold what is the
+    /// person's own (`projects/`, `kept/`, `received/`). A new folder of
+    /// Aere's goes in here too.
+    pub fn own_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.private_dir(),
+            self.run_dir(),
+            self.models_dir(),
+            self.worktrees_dir(),
+            self.chats_dir(),
+            self.scratch_dir(),
+            self.attachments_dir(),
+            self.agents_dir(),
+            self.themes_dir(),
+            self.skills_dir(),
+            self.home.join("bin"),
+            self.home.join("icons"),
+        ]
     }
 
     /// Create the directory layout. `private/` and `run/` are the person's

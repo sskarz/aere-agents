@@ -12,6 +12,7 @@ use loft_protocol::{
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub(crate) const ARCHIVED: &str = "This project is archived. Unarchive it to go on.";
 const NO_COMMITS: &str = "This folder has no saved versions yet, so this thread works right in it.";
@@ -77,6 +78,14 @@ pub(crate) fn make_own_folder(folder: &Path) -> CoreResult<()> {
     make.create(folder).map_err(internal)
 }
 
+/// How long a folder that was taken out of a project can come back without being picked again: longer than Undo is there.
+const CAN_COME_BACK: Duration = Duration::from_secs(60);
+
+pub(crate) struct TakenOut {
+    pub folder: WorkFolder,
+    pub until: Instant,
+}
+
 /// A folder of the project that a thread works in beside the one it starts in.
 pub(crate) struct Further {
     pub path: PathBuf,
@@ -84,8 +93,9 @@ pub(crate) struct Further {
     pub is_linked: bool,
 }
 
-/// Those of `thread`, as the person picked them. Not the ones it has a copy of: it works in the copy. Blocking.
-pub(crate) fn further_folders(thread: &Thread, project: &Project) -> Vec<Further> {
+/// Those of `thread`, as the person picked them, and what to say of others that stand in the place of one. Not the ones it has a copy of: it works
+/// in the copy. Blocking.
+pub(crate) fn further_folders(thread: &Thread, project: &Project) -> (Vec<Further>, Vec<String>) {
     let (folders, is_linked): (Vec<&String>, bool) = match &thread.workspace {
         ThreadWorkspace::Workbench { parts, .. } => {
             let linked = parts.iter().filter(|part| part.copy.is_none());
@@ -105,12 +115,21 @@ pub(crate) fn further_folders(thread: &Thread, project: &Project) -> Vec<Further
             (all.map(|folder| &folder.path).collect(), false)
         }
     };
-    let there = folders.into_iter().filter(|folder| is_there(folder));
-    let further = there.map(|folder| Further {
-        path: PathBuf::from(folder),
-        is_linked,
-    });
-    further.collect()
+    let (mut further, mut led_away) = (Vec::new(), Vec::new());
+    for folder in folders {
+        // (One on a disk that is away is left out without a word: the project's list says so.)
+        if leads_elsewhere(folder) {
+            led_away.push(format!(
+                "{folder} leads somewhere else now. Remove it from the project and add it again."
+            ));
+        } else if is_there(folder) {
+            further.push(Further {
+                path: PathBuf::from(folder),
+                is_linked,
+            });
+        }
+    }
+    (further, led_away)
 }
 
 impl Core {
@@ -229,12 +248,7 @@ impl Core {
                 self.made_place(&made.to_string_lossy(), thread, missing)
             }
             [folder] => {
-                // (Nobody said anything about copies of it: then the settings count.)
-                let usual = match (project.folders.len(), project.defaults.worktree) {
-                    (1, None) => self.wants_copies(&project.defaults),
-                    _ => folder.own_copy,
-                };
-                let mut place = place_at(&folder.path, own_copy.unwrap_or(usual));
+                let mut place = place_at(&folder.path, own_copy.unwrap_or(folder.own_copy));
                 if !folder.is_git && own_copy.is_none() {
                     // It never had versions, and nobody asked for a copy of it.
                     place.notice = None;
@@ -333,19 +347,33 @@ impl Core {
                 project_id,
                 name,
                 folders,
+                over,
                 icon,
             } => {
-                let id = project_id.clone();
+                let (id, was) = (project_id.clone(), over.clone());
                 let look = move |core: &Self| {
-                    let had = core.project(&id)?.folders;
-                    let folders = folders.map(|picked| core.picked_folders(picked, &had));
+                    // (Those it has now decide which may stay.)
+                    if core.has_other_folders(&id, was.as_deref())? {
+                        return Ok(None);
+                    }
+                    let folders = folders.map(|picked| {
+                        let mut had = core.project(&id)?.folders;
+                        had.extend(core.taken_out(&id, &picked));
+                        core.picked_folders(picked, &had)
+                    });
                     folders.transpose()
                 };
                 let folders = self.aside(look).await?;
                 // No thread gets its copy of the folders meanwhile.
                 let _guard = self.worktree_lock.lock().await;
-                self.aside(move |core| core.edit_project(&project_id, name, folders, icon))
-                    .await
+                self.aside(move |core| {
+                    if core.has_other_folders(&project_id, over.as_deref())? {
+                        let project = core.project(&project_id)?;
+                        return Ok(Response::ProjectChanged { project });
+                    }
+                    core.edit_project(&project_id, name, folders, icon)
+                })
+                .await
             }
             Request::ArchiveProject {
                 project_id,
@@ -451,12 +479,14 @@ impl Core {
         if private.is_some_and(|private| is_in(&private)) {
             return Err(bad("Aere's own private folder can't be worked in"));
         }
-        // What Aere makes for its threads goes with them.
+        // What Aere makes for its threads goes with them, and what it starts or runs on (its agents' programs, say) isn't theirs to change. What
+        // was made, kept or received for the person is their own.
         let opts = self.opts();
-        let home = opts.paths.as_ref().map(|p| p.home.clone());
-        let is_home = home
-            .is_some_and(|home| loft_config::canonicalize(&home).is_ok_and(|home| home == real));
-        if is_home
+        let is_aeres = opts.paths.as_ref().is_some_and(|paths| {
+            loft_config::canonicalize(&paths.home).is_ok_and(|home| home == real)
+                || paths.own_dirs().iter().any(|dir| is_in(dir))
+        });
+        if is_aeres
             || [&opts.chats_dir, &opts.scratch_dir, &opts.worktrees_dir]
                 .map(|d| is_in(d))
                 .contains(&true)
@@ -477,7 +507,7 @@ impl Core {
                 "a project has at most {MAX_PROJECT_FOLDERS} folders"
             )));
         }
-        let mut folders: Vec<WorkFolder> = Vec::new();
+        let mut folders: Vec<(bool, WorkFolder)> = Vec::new();
         for one in picked {
             let before = had.iter().find(|f| f.path == one.path);
             let folder = match before {
@@ -496,11 +526,16 @@ impl Core {
                     }
                 }
             };
-            if !folders.iter().any(|f| f.path == folder.path) {
-                folders.push(folder);
+            // (Two names can lead to one folder. The one it had already says how threads work in it.)
+            let same = folders.iter().position(|(_, f)| f.path == folder.path);
+            match same {
+                Some(at) if before.is_some() && !folders[at].0 => _ = folders.remove(at),
+                Some(_) => continue,
+                None => {}
             }
+            folders.push((before.is_some(), folder));
         }
-        Ok(folders)
+        Ok(folders.into_iter().map(|(_, folder)| folder).collect())
     }
 
     /// Give `project` these folders: where it works, and what its settings say about copies.
@@ -560,6 +595,12 @@ impl Core {
         Ok(project)
     }
 
+    /// Whether another window changed its folders since they were `over`.
+    fn has_other_folders(&self, id: &ProjectId, over: Option<&[WorkFolder]>) -> CoreResult<bool> {
+        let folders = self.project(id)?.folders;
+        Ok(over.is_some_and(|over| *over != *folders))
+    }
+
     /// `Request::EditProject`, with the folders as they were looked at. Whoever calls this holds the worktrees' lock.
     pub(crate) fn edit_project(
         &self,
@@ -588,9 +629,35 @@ impl Core {
             self.drop_picture(old_picture);
         }
         if project.folders != before {
+            self.keep_taken_out(&project, before);
             self.place_unstarted(&project)?;
         }
         Ok(Response::Project { project })
+    }
+
+    /// Those of `picked` that were folders of the project before. (Undo says how threads worked in it. One that is added again is a new one.)
+    pub(crate) fn taken_out(&self, id: &ProjectId, picked: &[PickedFolder]) -> Vec<WorkFolder> {
+        let is_back = |folder: &&WorkFolder| {
+            (picked.iter()).any(|one| one.path == folder.path && one.own_copy.is_some())
+        };
+        let all = lock(&self.folders_taken_out);
+        let now = Instant::now();
+        let out = all.get(id).into_iter().flatten();
+        let out = out.filter(|out| out.until > now).map(|out| &out.folder);
+        out.filter(is_back).cloned().collect()
+    }
+
+    /// Undo brings a folder back as it was. (Those the person picked last, no more than a project can have.)
+    fn keep_taken_out(&self, project: &Project, before: Vec<WorkFolder>) {
+        let has = |folder: &WorkFolder| project.folders.iter().any(|f| f.path == folder.path);
+        let mut all = lock(&self.folders_taken_out);
+        let out = all.entry(project.id.clone()).or_default();
+        let is_new = |folder: &WorkFolder| before.iter().any(|f| f.path == folder.path);
+        out.retain(|out| !has(&out.folder) && !is_new(&out.folder));
+        let until = Instant::now() + CAN_COME_BACK;
+        let gone = before.into_iter().filter(|folder| !has(folder));
+        out.extend(gone.map(|folder| TakenOut { folder, until }));
+        out.drain(..out.len().saturating_sub(MAX_PROJECT_FOLDERS));
     }
 
     /// Threads of `project` in which nothing was said yet work where the project does now.
@@ -831,11 +898,22 @@ impl Core {
             folders: (found.into_iter())
                 .map(|path| loft_protocol::FoundFolder {
                     is_git: is_git(&path),
+                    changed_at_ms: changed_at_ms(Path::new(&path)),
                     path,
                 })
                 .collect(),
         }
     }
+}
+
+/// When something in `folder` changed last, as far as it itself and git's list of its files say.
+fn changed_at_ms(folder: &Path) -> Option<i64> {
+    let of = |path: &Path| {
+        let changed = std::fs::metadata(path).ok()?.modified().ok()?;
+        let since = changed.duration_since(std::time::UNIX_EPOCH).ok()?;
+        i64::try_from(since.as_millis()).ok()
+    };
+    of(folder).max(of(&folder.join(".git").join("index")))
 }
 
 /// In `folder`, or in a copy of it if there is something to copy. When git can't tell now, the copy is made with the first message, or that says

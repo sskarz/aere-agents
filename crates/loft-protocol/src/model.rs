@@ -1369,7 +1369,7 @@ pub struct NotesOverview {
 /// So many characters a project's instructions may have.
 pub const MAX_INSTRUCTIONS: usize = 4_000;
 
-/// What the person gave a project for its agents, beside its folder.
+/// What the person gave a project for its agents, beside its folders.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectContext {
     /// The person's words for every chat of the project; empty when there are
@@ -1377,22 +1377,15 @@ pub struct ProjectContext {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub folders: Vec<ProjectFolder>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<ProjectSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ProjectTool>,
+    /// From the marketplace. Each one's tools are among the `tools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<ProjectPlugin>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProjectFolder {
-    pub path: String,
-    pub added_at_ms: i64,
-    /// Not on a disk that was taken out, say. Then agents don't get it.
-    pub is_there: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1417,16 +1410,6 @@ pub enum ContextChange {
     Instructions {
         text: String,
         over: String,
-    },
-    AddFolder {
-        path: String,
-    },
-    /// The folder itself stays. The last one can be put back.
-    RemoveFolder {
-        path: String,
-    },
-    RestoreFolder {
-        path: String,
     },
     /// The folder with the skill's SKILL.md, which is copied.
     AddSkill {
@@ -1458,10 +1441,199 @@ pub enum ContextChange {
     RestoreTool {
         id: String,
     },
-    /// Forgets the person's sign-in to it, and tells its service.
+    /// Forgets the person's sign-in to it, and tells its service. One of a
+    /// plugin's: to all of the plugin's.
     SignOutOfTool {
         id: String,
     },
+    /// With its tools.
+    TurnPlugin {
+        id: String,
+        is_on: bool,
+    },
+    /// With its tools and their keys. The last one can be put back.
+    RemovePlugin {
+        id: String,
+    },
+    RestorePlugin {
+        id: String,
+    },
+    /// Those that are in `keys`; the others stay.
+    SavePluginKeys {
+        id: String,
+        keys: Vec<ToolKey>,
+    },
+}
+
+/// A plugin the person added to a project from the marketplace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectPlugin {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// For `Request::PluginIcon`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    /// The marketplace it came from: "Claude Code".
+    pub from: String,
+    pub is_on: bool,
+    /// "Tools, 4 skills and 6 commands"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brings: String,
+    /// Its marketplace had another version of it, when that was last read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_update: bool,
+}
+
+/// What to look for in the marketplace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginSearch {
+    pub typed: String,
+    /// `None`: the popular ones. Something typed looks through all of them.
+    pub kind: Option<PluginKind>,
+    /// Only one marketplace (`Marketplace::id`).
+    pub market: Option<String>,
+    /// How many cards are wanted.
+    pub most: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    Work,
+    Design,
+    Data,
+    Coding,
+    Writing,
+}
+
+/// What the marketplaces have, as far as they were read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginsFound {
+    /// The likeliest first.
+    pub cards: Vec<PluginCard>,
+    /// How many there are, with those left out here.
+    pub count: u32,
+    /// The marketplaces something came from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markets: Vec<Marketplace>,
+    /// The ones the person added: "owner/name" on GitHub.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// More is on its way: `Event::MarketplacesChanged` says when.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_loading: bool,
+    /// Nothing at all could be read so far.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_empty: bool,
+    /// The names of those that couldn't be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Marketplace {
+    pub id: String,
+    pub name: String,
+}
+
+/// One plugin in the marketplace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginCard {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    /// The agents whose marketplaces have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<HarnessId>,
+    /// The marketplace it is from, if that is no agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The project has it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_added: bool,
+}
+
+/// Which plugin the person looks at.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginAt {
+    /// A card of the marketplace; `market`: of the one that was picked.
+    Card {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        market: Option<String>,
+    },
+    /// One the project has.
+    Project { id: String },
+}
+
+/// A plugin as the person sees it before they add it, and after. Nothing in
+/// it has run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginLook {
+    /// What was fetched, for `Request::AddPlugin`. `None`: nothing was; it is
+    /// what the project has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The project's plugin, if it has this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    /// "By Acme · From Claude Code · also in Codex"
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// "Tools, 4 skills and 6 commands"
+    pub brings: String,
+    /// What each agent has of it.
+    pub agents: Vec<(String, String)>,
+    /// "Connects to mcp.example.com"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub places: String,
+    /// Tools of it that can't be used, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<(String, String)>,
+    /// When something in it runs by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts: Option<String>,
+    /// All that does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<PluginAsk>,
+    /// There is a newer version, and why it can't be had now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_update: Option<String>,
+}
+
+/// Something the person has to give a plugin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginAsk {
+    pub name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help: String,
+    /// It is an address, not a key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_address: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_optional: bool,
+    /// Its maker has words for it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_told: bool,
+    /// There is one, which stays if nothing is typed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_one: bool,
 }
 
 /// One of a project's own MCP servers. Never with a key in it.
@@ -1472,6 +1644,9 @@ pub struct ProjectTool {
     /// What the person typed: a command line, or a web address.
     pub target: String,
     pub is_web: bool,
+    /// The plugin it came with (`ProjectPlugin::id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     /// The variables or headers whose values are kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_names: Vec<String>,

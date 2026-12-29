@@ -20,7 +20,8 @@ const KEPT: usize = 16 * 1024;
 pub struct Start<'a> {
     pub command: &'a str,
     pub args: &'a [String],
-    pub keys: BTreeMap<String, String>,
+    /// With the tool's keys.
+    pub vars: BTreeMap<String, String>,
     pub path: Option<&'a str>,
     pub folder: Option<PathBuf>,
     /// What mustn't show in what it says.
@@ -79,7 +80,7 @@ impl Program {
             .env_clear()
             .envs(env)
             .envs(start.path.map(|path| ("PATH", path)))
-            .envs(&start.keys)
+            .envs(&start.vars)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

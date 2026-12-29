@@ -3,7 +3,9 @@
 //! Whoever made it may change it meanwhile. So nothing is read by its name alone: each folder and file is opened through the one it is in,
 //! never through a link, and what was opened is what is checked.
 
-use crate::{MAX_SKILL_BYTES, MAX_SKILL_FILES, Refusal, no, shown};
+use crate::{
+    MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, MAX_SKILL_BYTES, MAX_SKILL_FILES, Refusal, no, shown,
+};
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata, OpenOptions};
@@ -33,6 +35,19 @@ pub(crate) enum As {
     Look,
     /// A copy of ours: everything in it counts.
     Copy,
+    /// A plugin's folder of the person's, which may hold more.
+    Plugin,
+}
+
+impl As {
+    /// How many files, and how many bytes.
+    fn most(self) -> (usize, u64) {
+        match self {
+            Self::Skill | Self::Look => (MAX_SKILL_FILES, MAX_SKILL_BYTES),
+            // (It was within one of the two when it was made.)
+            Self::Copy | Self::Plugin => (MAX_PLUGIN_FILES, MAX_PLUGIN_BYTES),
+        }
+    }
 }
 
 /// Opens `folder` one step at a time, so that none on the way to it is a link. For one whose real path is known.
@@ -68,11 +83,12 @@ fn down(dir: &Dir, within: &str) -> io::Result<Dir> {
 pub(crate) fn take(folder: &Dir, called: &str, reads: As) -> Result<Vec<Entry>, Refusal> {
     let called = shown(called);
     let mut entries = Vec::new();
-    let mut left = MAX_SKILL_BYTES;
+    let (most_files, most_bytes) = reads.most();
+    let mut left = most_bytes;
     let too_big = || {
         no(format!(
             "{called} is bigger than {} MB.",
-            MAX_SKILL_BYTES / 1024 / 1024
+            most_bytes / 1024 / 1024
         ))
     };
     let mut to_read = vec![String::new()];
@@ -144,10 +160,8 @@ pub(crate) fn take(folder: &Dir, called: &str, reads: As) -> Result<Vec<Entry>, 
                 return not_a_file();
             };
             entries.push(Entry { path, kind });
-            if entries.len() > MAX_SKILL_FILES {
-                return no(format!(
-                    "{called} has more than {MAX_SKILL_FILES} files in it."
-                ));
+            if entries.len() > most_files {
+                return no(format!("{called} has more than {most_files} files in it."));
             }
         }
     }
@@ -159,14 +173,14 @@ pub(crate) fn take(folder: &Dir, called: &str, reads: As) -> Result<Vec<Entry>, 
 }
 
 /// (Agents look for skills in every folder of one too.)
-fn is_a_skill_s(path: &str) -> bool {
+pub(crate) fn is_a_skill_s(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     // As a disk does that takes `ſ` for `s`.
     name.to_uppercase().to_lowercase() == "skill.md"
 }
 
 /// Whether every SKILL.md is one to be read, not run.
-fn tops(entries: &[Entry]) -> Result<(), Refusal> {
+pub(crate) fn tops(entries: &[Entry]) -> Result<(), Refusal> {
     for entry in entries.iter().filter(|entry| is_a_skill_s(&entry.path)) {
         match &entry.kind {
             Kind::File { bytes, .. } => only_text(&entry.path, bytes)?,

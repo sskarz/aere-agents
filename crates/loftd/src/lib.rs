@@ -193,6 +193,9 @@ impl Daemon {
                 web: opts
                     .check_agent_updates
                     .then(|| Arc::new(asker::Asker::new()) as Arc<dyn loft_core::Web>),
+                market_web: opts.check_agent_updates.then(|| {
+                    Arc::new(downloads::Downloads::of_plugins()) as Arc<dyn aere_market::Web>
+                }),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },

@@ -50,7 +50,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - is named, by the engine, as the one who wrote, in the chat and at the top of what the other agent gets: nothing it writes arrives as the person's, also when an automation it saved sends it. Where the person's message is passed on, the engine takes it from the chat.
 - fills the person's composer with a button on a page it made, and sends nothing with it. In a chat outside projects the words of such a button are sent as the person's next message, once they click it.
 - reads and writes the project's notes, whatever its mode is: all its agents and the person share them. A chat outside projects does that with the notes of those chats, while the person has *Remember across chats* on, and with no project's. Each note says who saved it, known from the key. It is given to an agent as text that somebody else wrote. The last 20 versions of a note can be put back, also of a deleted one, and always the last one the person wrote. An agent never changes a rule of the person's. It makes one only out of one whole message sent in the person's name in these chats, and only once they say yes to those words on a card, in full access too.
-- makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in and of nowhere else, never Aere's own. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
+- makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in, of the project's others as long as nothing in them waits for the person's yes or was refused, and of nowhere else, never Aere's own. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
 **The MCP servers the person added to a project** ("tools" in the app; `crates/loft-core/src/project_servers.rs`) are the engine's to run. An agent is told to start `agentloftd tool <number>`, which shows the agent's key and joins its input and output to the tool (`ClientMsg::Tool`; from then on that connection carries nothing else). The engine has the program running, or talks to the address, with the tool's keys and the person's sign-in. So an agent
@@ -59,6 +59,8 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - gets only tools of its own project that are on. One that is turned off, taken out or signed out of ends for the agents that have it.
 - asks before it uses one as it does for any other server's tools: its own program does that, in its own way, and the engine isn't asked.
 - adds, changes, tries and signs in to none.
+
+**A plugin from the marketplace** (`crates/aere-kit`, `crates/aere-market`) is fetched when the person opens its card, and nothing in it runs. The card says what would: its tools' programs and addresses, its scripts, what it may do without asking. Each list in it is written again as it was read here, so that an agent can't find more in it than the person saw. Adding it is the yes to all of that, for this project alone; another version of it is shown and asked about in the same way. Its servers are the project's tools like any other. Claude Code gets a read-only copy of the rest; other agents get the skills in it, and what those would run by themselves is asked about in the chat.
 
 A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
 
@@ -184,9 +186,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `rename_project` | no | yes | |
 | `mute_project` | no | yes | |
 | `new_project` | no | limits | Folders only where new projects go in, or that are worked in already |
-| `edit_project` | no | limits | The same, and those it has |
+| `edit_project` | no | limits | The same, those it has, and for a minute one that was taken out of it (Undo) |
 | `archive_project` | no | yes | |
-| `look_at_folder` | no | limits | As for `new_project` |
+| `look_at_folder` | no | limits | As for `new_project`, and a project's folder whose disk is away |
 | `find_folders` | no | no | Looking through this computer's folders |
 | `remove_project` | no | yes | |
 | `look_at_delete` | no | yes | What goes with a chat, thread or project, and which copies have changes |
@@ -196,13 +198,21 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
 | `project_context` | no | yes | An agent was given what is on when it started. Without terminals, a browser sees of a tool only which program it runs or which site it is at |
-| `change_project_context` | no | limits | Folders and skills only from where projects are kept. Adding or changing a tool: only with terminals |
+| `change_project_context` | no | limits | Skills only from where projects are kept. Adding or changing a tool, or a plugin's keys: only with terminals |
 | `check_tool_draft` | no | terminal | It starts the program, or asks the address |
 | `check_project_tool` | no | terminal | The same |
 | `stop_tool_check` | no | yes | |
 | `start_tool_sign_in` | no | no | Its page comes back to this computer |
 | `finish_tool_sign_in` | no | no | |
 | `stop_tool_sign_in` | no | yes | |
+| `find_plugins` | no | terminal | It has this computer read the marketplaces, and its agents' programs say which they have |
+| `look_at_plugin` | no | terminal | It fetches the plugin. Nothing in it runs |
+| `stop_looking_at_plugin` | no | yes | |
+| `add_plugin` | no | terminal | Its tools and scripts run here |
+| `plugin_icon` | no | yes | Only a picture that a card, or a plugin of the project, names |
+| `add_marketplace` | no | terminal | It reads a repository on GitHub |
+| `remove_marketplace` | no | yes | |
+| `restore_marketplace` | no | yes | |
 | `list_notes` | no | yes | An agent has its `memory` tool |
 | `read_note` | no | yes | |
 | `save_note` | no | yes | As the person's |

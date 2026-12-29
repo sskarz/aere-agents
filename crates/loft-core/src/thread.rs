@@ -20,7 +20,7 @@ use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
 use crate::allowed_here::{self, Here};
 use crate::forks::harness_display;
-use crate::project_context::{GivenNow, Gives};
+use crate::project_context::{GivenNow, Gives, StartedWith};
 use crate::project_files::{Answers, Brings};
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
@@ -708,7 +708,7 @@ struct ThreadActor {
     /// what the person gave the project, as it was found just now
     /// ([`Self::find_files`]).
     files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
-    /// What the running agent was given copies of: they stay as long.
+    /// What the running agent was given: copies stay as long.
     session_given: Option<GivenNow>,
     /// What the person was told that this chat goes on without.
     warned: std::collections::HashSet<String>,
@@ -4537,10 +4537,17 @@ impl ThreadActor {
             self.thread.model = model;
             self.save_thread()?;
         }
+        let mut folders = StartedWith::default();
         let given = match is_without {
-            true => gives.without,
+            true => {
+                let all = gives.given.folders.into_iter();
+                let left_out = all.filter(|folder| !gives.without.folders.contains(folder));
+                folders.left_out = left_out.collect();
+                gives.without
+            }
             false => gives.given,
         };
+        folders.folders = given.folders.clone();
         if harness.takes().instructions == Some(Words::Text) {
             self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
         }
@@ -4647,7 +4654,6 @@ impl ThreadActor {
                 loft_config::canonicalize(&dir).unwrap_or(dir)
             }),
         };
-        let folders = cfg.given.folders.clone();
         // Before the start: one that is replaced meanwhile is another one.
         let program = self.core.program_of(&self.thread.harness);
         let session = harness
@@ -4659,6 +4665,8 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        // (Letting go of an old one after this would take the new one along.)
+        self.session_given = None;
         self.session_given = Some((self.core).agent_has(&self.thread.id, folders, gives.held));
         self.program = program;
         self.session_key = key;

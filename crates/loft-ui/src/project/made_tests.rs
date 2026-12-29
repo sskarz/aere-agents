@@ -5,7 +5,7 @@
 use super::*;
 use loft_protocol::{
     ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
-    ProjectContext, ProjectFolder, ProjectSkill, Response,
+    ProjectContext, ProjectSkill, Response, WorkFolder,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -13,6 +13,8 @@ use std::{cell::RefCell, rc::Rc};
 mod card_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
+#[path = "market_tests.rs"]
+mod market_tests;
 #[path = "models_tests.rs"]
 mod models_tests;
 #[path = "tools_tests.rs"]
@@ -51,8 +53,11 @@ struct Kept {
     tools_gone: Vec<loft_protocol::ProjectTool>,
     /// What comes of trying a tool.
     found: loft_protocol::ToolFound,
-    /// The folder that was removed last, and its place.
-    folder_gone: Option<(usize, ProjectFolder)>,
+    /// Those the project works in, and those it did.
+    folders: Vec<WorkFolder>,
+    folders_gone: Vec<WorkFolder>,
+    /// The marketplace, and the plugins that were removed.
+    shop: market_tests::Shop,
     /// It knows nothing of what a project is given, or can't read any of it.
     is_without_context: bool,
     /// Every request but the lists.
@@ -139,6 +144,7 @@ impl Kept {
                 | Request::ListArtifacts { .. }
                 | Request::ProjectContext { .. }
                 | Request::ListAllowed { .. }
+                | Request::LookAtFolder { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -153,6 +159,10 @@ impl Kept {
                 Err(ErrorBody::new(ErrorCode::Unsupported, "it can't be read"))
             }
             Request::ProjectContext { .. } => Ok(self.given()),
+            Request::LookAtFolder { path } => Ok(self.look_at(path)),
+            Request::EditProject { folders, over, .. } => {
+                self.works_in(folders.as_deref(), over.as_deref())
+            }
             Request::ChangeProjectContext { change, .. } => {
                 self.changes(change)?;
                 Ok(self.given())
@@ -172,6 +182,14 @@ impl Kept {
                 url: "https://example.com/sign-in?state=1".into(),
             }),
             Request::StopToolSignIn { .. } | Request::StopToolCheck { .. } => Ok(Response::Ok),
+            Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::AddMarketplace { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => self.sells(request),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -312,6 +330,7 @@ type Engine = Rc<RefCell<Kept>>;
 impl Shown<'_> {
     /// A project with these, its page on the screen.
     fn has_made(&mut self, kept: Kept) -> Engine {
+        let folders = kept.folders.clone();
         let engine = Rc::new(RefCell::new(kept));
         let answers = engine.clone();
         self.store.update(self.cx, |store, _| {
@@ -321,6 +340,10 @@ impl Shown<'_> {
             }));
         });
         self.has_project(3, vec![helper(json!({}))]);
+        self.store.update(self.cx, |store, cx| {
+            store.workspace.projects[0].folders = folders;
+            cx.notify();
+        });
         self.opens(COORDINATOR);
         self.plays(1_000);
         engine
@@ -343,7 +366,7 @@ impl Shown<'_> {
     /// By the menu of the Context tab.
     fn begins_a_note(&mut self) {
         self.clicks("add context");
-        self.cx.simulate_keystrokes("down enter");
+        self.cx.simulate_keystrokes("down down down enter");
         self.draws();
     }
 

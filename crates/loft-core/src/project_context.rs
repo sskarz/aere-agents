@@ -1,21 +1,21 @@
 // Changed for Aere Agents: new here.
 //! What the person gave a project for its agents (`crates/aere-kit`): their
-//! words for every chat, folders beside its own, and skills. Only the person
-//! changes any of it: no tool of an agent's reaches this.
+//! words for every chat, and skills. Only the person changes any of it: no
+//! tool of an agent's reaches this. The project's further folders
+//! (`named_projects.rs`) reach its agents together with it.
 //!
 //! An agent is given it as it starts. One that runs goes on with what it had.
 
 use crate::named_projects::{Further, further_folders};
 use crate::project_files::Answers;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal};
-use aere_kit::{Copies, Held, Kit, Kits, Layout, Refusal, Removed};
+use aere_kit::{Copies, Held, Kit, Kits, Layout, Place, Refusal, Removed};
 use loft_harness::given::{Given, Instructions, Skills, SkillsIn, Words, goes_without};
 use loft_harness::{Brought, Harness};
 use loft_protocol::{
-    ContextChange, Event, Project, ProjectContext, ProjectFolder, ProjectId, ProjectSkill,
-    Response, Thread, ThreadId,
+    ContextChange, Event, PermissionMode, Project, ProjectContext, ProjectId, ProjectSkill,
+    Response, Thread, ThreadId, ThreadWorkspace,
 };
-use loft_store::now_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,7 +34,7 @@ impl Places {
     pub(crate) fn of(paths: &loft_config::Paths) -> Self {
         Self {
             kits: Kits::new(paths.kits_dir()),
-            copies: Copies::new(paths.skills_dir()),
+            copies: Copies::new(paths.skills_dir(), paths.plugin_data_dir()),
         }
     }
 }
@@ -62,6 +62,14 @@ pub(crate) struct Gives {
     pub tools: Vec<(String, Uuid)>,
     /// The agent's copies stay for as long as this.
     pub held: Vec<Held>,
+}
+
+/// The further folders of its project, as a running agent was started.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StartedWith {
+    pub folders: Vec<PathBuf>,
+    /// The person said no to what is in these.
+    pub left_out: Vec<PathBuf>,
 }
 
 /// What a running agent has of it, for as long as this is kept.
@@ -92,8 +100,6 @@ struct For<'a> {
     /// The person's own for this agent.
     args: &'a [String],
     project: Uuid,
-    /// Aere's own folder.
-    closed: Option<&'a Path>,
 }
 
 impl For<'_> {
@@ -170,7 +176,13 @@ impl Gives {
 }
 
 /// `is_fine`: what the person agreed to already.
-fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> bool) -> Gives {
+fn gives(
+    kit: &Kit,
+    copies: &Copies,
+    further: &[Further],
+    to: &For,
+    is_fine: &dyn Fn(&[Brought]) -> bool,
+) -> Gives {
     let (takes, project) = (to.harness.takes(), to.project);
     let agent = crate::forks::harness_display(&to.harness.id());
     let mut gives = Gives::default();
@@ -202,25 +214,8 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
     }
     gives.without.instructions = gives.given.instructions.clone();
 
-    let folders = kit.folders().unwrap_or_else(|why| {
-        or_say(why);
-        Vec::new()
-    });
-    // One that is on a disk that isn't there is left out without a word: the
-    // list says so.
-    let is_there = |folder: &aere_kit::Folder| {
-        folder.is_there(to.closed).unwrap_or_else(|why| {
-            or_say(why);
-            false
-        })
-    };
-    let folders: Vec<_> = folders.into_iter().filter(is_there).collect();
-    if !takes.folders && !folders.is_empty() {
+    if !takes.folders && !further.is_empty() {
         without.push("folders");
-    }
-    for folder in folders.into_iter().filter(|_| takes.folders) {
-        let brought = to.of_folder(&folder.path);
-        gives.add_folder(folder.path, brought, is_fine);
     }
 
     let skills = kit.skills().unwrap_or_else(|why| {
@@ -231,18 +226,60 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
     for skill in skills.into_iter().filter(|skill| skill.is_on) {
         match skill.problem {
             Some(why) => or_say(Refusal(format!("{} was left out. {why}", skill.name))),
-            None => on.push((skill.id, skill.folder)),
+            None => on.push((skill.id, Place::Own(skill.folder))),
         }
     }
     let layout = takes.skills.map(|skills| match skills {
         SkillsIn::Claude => Layout::Claude,
         SkillsIn::Agents => Layout::Agents,
     });
+    let plugins = kit.plugins().unwrap_or_else(|why| {
+        or_say(why);
+        Vec::new()
+    });
+    // What a plugin runs by itself, the person saw before they added it.
+    let mut has_skills = !on.is_empty();
+    for plugin in plugins.into_iter().filter(|plugin| plugin.is_on) {
+        let skills = &plugin.contents.skills;
+        has_skills |= !skills.is_empty();
+        let is_for_it = match takes.plugins {
+            true => plugin.contents.has_files(),
+            false => layout.is_some() && !skills.is_empty(),
+        };
+        if !is_for_it {
+            continue;
+        }
+        let (places, held) = match copies.plugin(project, kit, &plugin) {
+            Ok(copy) => copy,
+            Err(why) => {
+                or_say(Refusal(format!("{} was left out. {why}", plugin.name)));
+                continue;
+            }
+        };
+        gives.held.push(held);
+        if takes.plugins {
+            gives.given.plugins.push(places.root);
+            continue;
+        }
+        // Of two called the same, the project's own, then the first plugin's.
+        for skill in skills {
+            if on.iter().all(|(id, _)| *id != skill.id) {
+                let folder = match &*skill.path {
+                    "" => places.root.clone(),
+                    path => places.root.join(path),
+                };
+                let places = places.clone();
+                on.push((skill.id.clone(), Place::Plugin { folder, places }));
+            }
+        }
+    }
+    gives.without.plugins = gives.given.plugins.clone();
     match layout {
+        None if has_skills => without.push("skills"),
         _ if on.is_empty() => {}
-        None => without.push("skills"),
+        None => {}
         Some(layout) => {
-            let mut give = |on: &[(String, PathBuf)]| {
+            let mut give = |on: &[(String, Place)]| {
                 let made = copies.skills(project, on, layout)?;
                 let left_out = made.left_out.into_iter();
                 let left_out = left_out.map(|(name, why)| format!("{name} was left out. {why}"));
@@ -314,30 +351,54 @@ impl Core {
             env: &crate::agent_env(&self.env(), &hcfg),
             args: &hcfg.extra_args,
             project: id,
-            closed: self.closed_home(),
         };
         let is_fine = |brought: &[Brought]| {
             let said = || self.files_answer(works_on, &harness.id(), answers, brought);
             brought.is_empty() || said() == Some(true)
         };
+        let (further, led_away) = further_folders(thread, &project);
         let mut gives = match &self.places {
-            Some(places) => gives(&places.kits.of(id), &places.copies, &to, &is_fine),
+            Some(places) => gives(&places.kits.of(id), &places.copies, &further, &to, &is_fine),
             None => Gives::default(),
         };
-        if harness.takes().folders {
-            for folder in further_folders(thread, &project) {
-                let brought = to.of_further(&folder);
-                gives.add_folder(folder.path, brought, &is_fine);
-            }
+        for folder in further.into_iter().filter(|_| harness.takes().folders) {
+            let brought = to.of_further(&folder);
+            gives.add_folder(folder.path, brought, &is_fine);
         }
+        gives.notices.extend(led_away);
         gives
     }
 
-    /// The thread's agent started with `folders`.
+    /// The files of one of its plugins, for what starts from them.
+    pub(crate) fn plugin_copy(
+        &self,
+        kit: &Kit,
+        project: &ProjectId,
+        plugin: &str,
+    ) -> Result<(aere_servers::recipe::Places, Held), Refusal> {
+        let gone = || Refusal("The plugin it came with is gone.".into());
+        let places = self.places.as_ref().ok_or_else(gone)?;
+        let plugin = kit.plugin(plugin).map_err(|_| gone())?;
+        let project = of(project).map_err(|why| Refusal(why.message))?;
+        places.copies.plugin(project, kit, &plugin)
+    }
+
+    /// What the programs of a plugin saved goes, once nobody has it.
+    pub(crate) fn drop_plugin_data(&self, project: &ProjectId, kit: &Kit) {
+        let Some((places, id)) = self.places.as_ref().zip(of(project).ok()) else {
+            return;
+        };
+        if let Err(err) = places.copies.drop_data(id, kit) {
+            tracing::warn!(%err, "what a plugin saved stays");
+        }
+    }
+
+    /// The thread's agent started with this. The one it had before is gone,
+    /// and so is what this gave for it.
     pub(crate) fn agent_has(
         self: &Arc<Self>,
         thread: &ThreadId,
-        folders: Vec<PathBuf>,
+        folders: StartedWith,
         copies: Vec<Held>,
     ) -> GivenNow {
         crate::lock(&self.agents_folders).insert(thread.clone(), folders);
@@ -348,28 +409,52 @@ impl Core {
         }
     }
 
-    /// The folders the person gave the project beside its own, that the
-    /// thread's agent was started with.
-    pub(crate) fn agents_folders(&self, thread: &Thread) -> Vec<PathBuf> {
+    /// The folders of [`Self::given_to`], but for those with files the person
+    /// was to say yes to for this thread's agent, and didn't. Blocking.
+    pub(crate) fn agreed_folders(&self, thread: &Thread, project: &Project) -> Vec<PathBuf> {
+        let mut given = self.given_to(thread, Some(project));
         let has = crate::lock(&self.agents_folders).get(&thread.id).cloned();
-        let has = has.unwrap_or_default();
-        let mut given = self.given_folders(&thread.project_id);
-        given.retain(|folder| has.contains(folder));
+        let mut has = has.unwrap_or_default();
+        // Where it works itself: without a yes to that it doesn't start, or
+        // it passes over those files.
+        match &thread.workspace {
+            ThreadWorkspace::Workbench { parts, .. } => {
+                let copied = parts.iter().filter(|part| part.copy.is_some());
+                (has.folders).extend(copied.map(|part| PathBuf::from(&part.folder)));
+            }
+            _ => has.folders.push(PathBuf::from(match &thread.folder {
+                Some(folder) => folder,
+                None => &project.root_path,
+            })),
+        }
+        given.retain(|folder| !has.left_out.contains(folder));
+        let is_full = thread.permission_mode == Some(PermissionMode::FullAccess);
+        if is_full || given.iter().all(|folder| has.folders.contains(folder)) {
+            return given;
+        }
+        // The others came since, or it wasn't told of them.
+        let agent = self.harness(&thread.harness).zip(of(&project.id).ok());
+        let Some((harness, project)) = agent else {
+            given.retain(|folder| has.folders.contains(folder));
+            return given;
+        };
+        let hcfg = crate::harness_config(&self.config(), &harness.id());
+        let to = For {
+            harness: &*harness,
+            env: &crate::agent_env(&self.env(), &hcfg),
+            args: &hcfg.extra_args,
+            project,
+        };
+        let works_on = self.works_on(thread);
+        given.retain(|folder| {
+            let is_fine = |brought: Vec<Brought>| {
+                let here = Answers::default();
+                let said = || self.files_answer(&works_on, &harness.id(), &here, &brought);
+                brought.is_empty() || said() == Some(true)
+            };
+            has.folders.contains(folder) || is_fine(to.of_folder(folder))
+        });
         given
-    }
-
-    /// Aere's own folder.
-    fn closed_home(&self) -> Option<&Path> {
-        self.opts().paths.as_ref().map(|paths| paths.home.as_path())
-    }
-
-    /// The folders the person gave a project beside its own.
-    pub(crate) fn given_folders(&self, project: &ProjectId) -> Vec<std::path::PathBuf> {
-        let kit = (self.places.as_ref()).and_then(|places| Some(places.kits.of(of(project).ok()?)));
-        let folders = kit.and_then(|kit| kit.folders().ok()).unwrap_or_default();
-        let folders = folders.into_iter();
-        let there = folders.filter(|folder| folder.is_there(self.closed_home()) == Ok(true));
-        there.map(|folder| folder.path).collect()
     }
 
     /// What the person gave the project.
@@ -400,21 +485,11 @@ impl Core {
         if self.is_chats(&of) {
             return Err(not_for_chats());
         }
-        let closed = self.closed_home().map(Path::to_owned);
         let core = self.clone();
         let context = self.with_kit(project, move |kit| {
             // What can't be read leaves the rest.
             let mut problems = Vec::new();
             let mut or_say = |why: Refusal| problems.push(why.0);
-            let folders = kit.folders().unwrap_or_else(|why| {
-                or_say(why);
-                Vec::new()
-            });
-            let folders = folders.into_iter().map(|folder| ProjectFolder {
-                is_there: folder.is_there(closed.as_deref()) == Ok(true),
-                path: folder.path.to_string_lossy().into_owned(),
-                added_at_ms: folder.added_at_ms,
-            });
             let skills = kit.skills().unwrap_or_else(|why| {
                 or_say(why);
                 Vec::new()
@@ -435,13 +510,15 @@ impl Core {
                 or_say(why);
                 Vec::new()
             });
-            // (The folders and which skills are off stand in one file.)
-            problems.dedup();
+            let plugins = kit.plugins().unwrap_or_else(|why| {
+                or_say(why);
+                Vec::new()
+            });
             Ok(ProjectContext {
                 instructions,
-                folders: folders.collect(),
                 skills: skills.collect(),
                 tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
+                plugins: core.shown_plugins(plugins),
                 problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });
@@ -465,11 +542,25 @@ impl Core {
             ContextChange::Instructions { .. }
                 | ContextChange::RemoveSkill { .. }
                 | ContextChange::TurnSkill { is_on: false, .. }
+                | ContextChange::RemovePlugin { .. }
+                | ContextChange::TurnPlugin { is_on: false, .. }
         );
         self.change_context(&of, change).await?;
+        self.context_changed(&of, takes_away).await?;
+        self.project_context(project).await
+    }
+
+    /// Something was saved. `takes_away`: agents aren't given some of it any
+    /// more.
+    pub(crate) async fn context_changed(
+        self: &Arc<Self>,
+        of: &Project,
+        takes_away: bool,
+    ) -> CoreResult<()> {
+        let project = &of.id;
         if self.project(project).is_err() {
             // It was removed while this was being saved.
-            self.forget_context(&of).await?;
+            self.forget_context(of).await?;
             return Err(ErrorBody::new(ErrorCode::NotFound, "the project is gone"));
         }
         if takes_away && let Some(places) = &self.places {
@@ -482,7 +573,7 @@ impl Core {
         self.commit(vec![Event::ProjectContextChanged {
             project_id: project.clone(),
         }])?;
-        self.project_context(project).await
+        Ok(())
     }
 
     async fn change_context(
@@ -490,8 +581,6 @@ impl Core {
         of: &Project,
         change: ContextChange,
     ) -> CoreResult<()> {
-        let own = std::path::PathBuf::from(&of.root_path);
-        let closed = self.closed_home().map(Path::to_owned);
         let private = self.opts().paths.as_ref().map(|paths| paths.private_dir());
         let project = &of.id;
         // The tools' own ways: their services have to hear of some of it.
@@ -500,6 +589,13 @@ impl Core {
             ContextChange::RemoveTool { id } => return self.remove_tool(project, &id).await,
             ContextChange::SignOutOfTool { id } => {
                 return self.sign_out_of_tool(project, &id).await;
+            }
+            ContextChange::TurnPlugin { id, is_on } => {
+                return self.turn_plugin(project, id, is_on).await;
+            }
+            ContextChange::RemovePlugin { id } => return self.remove_plugin(project, id).await,
+            ContextChange::SavePluginKeys { id, keys } => {
+                return self.save_plugin_keys(project, id, keys).await;
             }
             _ => {}
         }
@@ -510,14 +606,6 @@ impl Core {
         let tool = |id: &str| Uuid::parse_str(id).map_err(|err| Refusal(err.to_string()));
         let done = self.with_kit(project, move |kit| match change {
             ContextChange::Instructions { text, over } => kit.save_instructions(&text, &over),
-            ContextChange::AddFolder { path } => kit.add_folder(
-                &crate::expand_tilde(&path),
-                &own,
-                closed.as_deref(),
-                now_ms(),
-            ),
-            ContextChange::RemoveFolder { path } => kit.remove_folder(Path::new(&path)),
-            ContextChange::RestoreFolder { path } => kit.put_folder_back(Path::new(&path)),
             ContextChange::AddSkill { path } => {
                 let path = crate::expand_tilde(&path);
                 kit.add_skill(&path, private.as_deref()).map(|_| ())
@@ -527,14 +615,17 @@ impl Core {
             ContextChange::RestoreSkill { id } => kit.put_back(&Removed(id)),
             ContextChange::TurnTool { id, is_on } => kit.turn_tool(tool(&id)?, is_on).map(|_| ()),
             ContextChange::RestoreTool { id } => kit.put_tool_back(tool(&id)?),
+            ContextChange::RestorePlugin { id } => kit.put_plugin_back(&id),
             ContextChange::SaveTool { .. }
             | ContextChange::RemoveTool { .. }
-            | ContextChange::SignOutOfTool { .. } => Ok(()),
+            | ContextChange::SignOutOfTool { .. }
+            | ContextChange::TurnPlugin { .. }
+            | ContextChange::RemovePlugin { .. }
+            | ContextChange::SavePluginKeys { .. } => Ok(()),
         });
         done.await?;
         if let Some(id) = is_turned_off.and_then(|id| Uuid::parse_str(&id).ok()) {
-            self.stop_check(project, id);
-            self.close_tool(id);
+            self.end_tools(project, [id]);
         }
         Ok(())
     }
@@ -556,7 +647,9 @@ impl Core {
     pub(crate) fn tidy_copies(&self) {
         let now = std::time::SystemTime::now();
         let Some(places) = &self.places else { return };
-        let done = places.copies.tidy(now).and(places.kits.tidy(now));
+        let done = (places.copies.tidy(now))
+            .and(places.kits.tidy(now))
+            .and(places.copies.tidy_data(&places.kits));
         if let Err(err) = done {
             tracing::warn!(%err, "old copies of skills stay");
         }

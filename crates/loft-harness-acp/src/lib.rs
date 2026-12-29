@@ -693,6 +693,7 @@ impl Harness for AcpHarness {
         Takes {
             instructions,
             skills,
+            plugins: false,
             // Or it says that it doesn't.
             folders: true,
         }

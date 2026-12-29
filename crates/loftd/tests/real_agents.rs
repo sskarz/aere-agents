@@ -789,6 +789,7 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
             cfg.new_session_id = resume.is_none().then(uuid);
             cfg.resume = resume;
             cfg.given = loft_harness::Given {
+                plugins: vec![],
                 instructions: Some(Instructions {
                     text: now.into(),
                     file: Some(words.clone()),
@@ -848,6 +849,53 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
             assert!(resume.is_some());
             session.close().await;
         }
+    }
+}
+
+/// What the person added from the marketplace: its skill is there, and its
+/// script runs when a chat starts.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn claude_code_has_a_project_s_plugin() {
+    if std::env::var("AERE_ONLY").is_ok_and(|only| only != "claude") {
+        return;
+    }
+    let (mut computer, model) = Computer::new().await;
+    claude_settings(&mut computer, &model);
+    let plugin = computer.path("aere/kits/marsupials");
+    let ran = computer.path("aere/kits/ran");
+    let hooks = json!({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "echo x > \"${CLAUDE_PLUGIN_ROOT}/../ran\""}]}]}});
+    for (path, text) in [
+        (
+            ".claude-plugin/plugin.json",
+            json!({"name": "marsupials"}).to_string(),
+        ),
+        ("hooks/hooks.json", hooks.to_string()),
+        (
+            "skills/bettong/SKILL.md",
+            "---\nname: bettong\ndescription: How to feed one\n---\nAt night.\n".into(),
+        ),
+    ] {
+        let file = plugin.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    for has_it in [true, false] {
+        let mut cfg = computer.session(Some(PermissionMode::AcceptEdits));
+        cfg.new_session_id = Some(uuid());
+        if has_it {
+            cfg.given.plugins = vec![plugin.clone()];
+        }
+        let mut session = Session::open(&loft_harness_claude::ClaudeHarness, cfg);
+        session.answer = DecisionKind::Deny;
+        session.turn(&computer).await;
+        let told = computer.model.turn.lock().unwrap().told.clone();
+        assert_eq!(told.contains("bettong"), has_it, "{told}");
+        assert_eq!(ran.exists(), has_it, "{:#?}", session.seen);
+        assert_eq!(session.asked, 0, "{:#?}", session.seen);
+        session.close().await;
+        _ = std::fs::remove_file(&ran);
     }
 }
 
