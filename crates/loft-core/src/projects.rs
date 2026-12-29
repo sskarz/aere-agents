@@ -395,7 +395,8 @@ pub(crate) fn ask_person_answered(
 /// The same, for a question that the agent doesn't wait for any more.
 fn answered_late(question: Option<&Question>, words: &str) -> String {
     let which = match question {
-        Some(question) => format!("\u{201c}{}\u{201d}", question.question.trim()),
+        // The agent's words, in a message that is the person's.
+        Some(question) => agent_limits::quoted(&question.question, 160),
         None => "your question".to_owned(),
     };
     format!("They answered {which} in their own words, after it was closed: {words}")
@@ -1710,10 +1711,13 @@ impl Core {
         known.is_some_and(|k| k.is_coordinator && k.rests == Some(Rest::Stopped))
     }
 
-    /// The same, of any project chat.
-    pub(crate) fn is_stopped_chat(&self, id: &ThreadId) -> CoreResult<bool> {
-        let rests = self.with_store(|s| rest_of(s, id))?;
-        Ok(rests == Some(Rest::Stopped) || self.is_stopped_coordinator(id))
+    /// Whether what they wrote to it before waits until they write again: they
+    /// stopped it, or put it away.
+    pub(crate) fn waits_for_person(&self, thread: &Thread) -> CoreResult<bool> {
+        let rests = self.with_store(|s| rest_of(s, &thread.id))?;
+        Ok(is_put_away(thread)
+            || rests == Some(Rest::Stopped)
+            || self.is_stopped_coordinator(&thread.id))
     }
 
     /// The person stopped chat `id` while nothing ran in it: what is in line
@@ -2079,10 +2083,9 @@ impl Core {
                 });
                 if let Some((thread, message)) = late {
                     // With the step's number: neither is written down alone.
-                    let told = self.thread_call(&thread, |reply| ThreadCmd::Deliver {
+                    let told = self.thread_call(&thread, |reply| ThreadCmd::PutInLine {
                         message,
-                        room: Room::Late,
-                        step: Some(done.clone()),
+                        step: done.clone(),
                         reply,
                     });
                     match told.await {
@@ -2113,10 +2116,13 @@ impl Core {
         doing.lock_owned().await
     }
 
+    /// Whether a question of chat `id` waits for words.
     #[cfg(test)]
-    pub(crate) fn has_step(&self, project: &ProjectId) -> bool {
+    pub(crate) fn asks_for_words(&self, id: &ThreadId) -> bool {
         let state = self.projects.state();
-        state.homes[project].inbox.next().is_some()
+        let known = &state.chats[id];
+        let inbox = &state.homes[&known.project].inbox;
+        inbox.asks_in_the_box(known.chat()).is_some()
     }
 
     /// The question was gone before the person's `words` got there: they go to
@@ -2279,6 +2285,7 @@ impl Core {
         };
         let taken = form.clone();
         let request_id = RequestId(plain(ask));
+        let gone = || ErrorBody::new(ErrorCode::NotFound, "that question is closed");
         let form = match form {
             Some(form) => Some(form),
             // One from before the daemon restarted.
@@ -2286,6 +2293,12 @@ impl Core {
                 .with_store(|s| s.requests(thread))?
                 .into_iter()
                 .find(|r| r.id == request_id && r.kind == RequestKind::Question)
+                .map(|r| {
+                    (r.status == RequestStatus::Open)
+                        .then_some(r)
+                        .ok_or_else(gone)
+                })
+                .transpose()?
                 .map(|request| Form {
                     questions: request.questions(),
                     request,
@@ -2477,7 +2490,13 @@ impl Core {
                 last = turns.last().map(|turn| turn.id.clone());
                 let last = turns.last();
                 let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
+                let is_answer =
+                    (first.as_ref()).is_some_and(|m| m.from == Some(MessageFrom::Answer));
                 let is_persons = first.is_some_and(|m| m.from.is_none());
+                // One that came too late, to what they had stopped.
+                if is_answer && last.and_then(Rest::after) == Some(Rest::Stopped) {
+                    return Ok(true);
+                }
                 Ok(match last {
                     None => false,
                     Some(turn) if turn.status == TurnStatus::Completed => false,
@@ -2537,6 +2556,17 @@ impl Core {
     /// A little later, for what is tried again soon.
     pub(crate) fn soon(&self) -> Duration {
         STEP_TRIES[0] / self.projects.state().clock.speed
+    }
+
+    /// Send what waits for it, now or as soon as its program starts.
+    pub(crate) fn begin_soon(self: &Arc<Self>, id: &ThreadId) {
+        let (core, id) = (self.clone(), id.clone());
+        tokio::spawn(async move {
+            if let Err(err) = core.begin_waiting(&id).await {
+                tracing::debug!(thread = %id, err = %err.message, "its program doesn't start now");
+                core.start_later(&id);
+            }
+        });
     }
 
     /// Its program didn't start for a message, which waits now. Nothing else

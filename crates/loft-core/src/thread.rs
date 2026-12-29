@@ -157,6 +157,12 @@ pub(crate) enum ThreadCmd {
         step: Option<StepDone>,
         reply: Reply,
     },
+    /// The person's words that came too late for what they were about.
+    PutInLine {
+        message: Outgoing,
+        step: StepDone,
+        reply: Reply,
+    },
     /// Send what waits in the queue, if nothing runs.
     Kick {
         reply: Reply,
@@ -395,9 +401,6 @@ pub(crate) enum Room {
     Now,
     /// Into the queue too, while fewer than so many wait there.
     Queue(usize),
-    /// The person's words, too late for what they were about: always in line,
-    /// but nothing they stopped or put away since begins again for them.
-    Late,
 }
 
 impl ThreadCmd {
@@ -981,6 +984,13 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.deliver(message, room, step));
             }
+            ThreadCmd::PutInLine {
+                message,
+                step,
+                reply,
+            } => {
+                let _ = reply.send(self.put_in_line(message, step));
+            }
             ThreadCmd::Kick { reply } => {
                 self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
@@ -1541,17 +1551,14 @@ impl ThreadActor {
         // How the last turn ended says what comes now.
         self.write_end()?;
         let core = self.core.clone();
-        let is_put_away = self.thread.is_resolved() || self.thread.status == ThreadStatus::Archived;
-        let waits_for_them =
-            room == Room::Late && (is_put_away || core.is_stopped_chat(&self.thread.id)?);
         // Counted before it opens this one again.
-        let _room = (self.turn.is_none() && self.thread.is_resolved() && !waits_for_them)
+        let _room = (self.turn.is_none() && self.thread.is_resolved())
             .then(|| core.room_for(&self.thread))
             .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
         // One would fail at the limit, or be sent before what was cut off.
-        let rests = is_stopped || waits_for_them || self.goes_on_first();
+        let rests = is_stopped || self.goes_on_first();
         if self.turn.is_none() && self.is_clear() && !rests && !self.is_between() {
             let with = With {
                 step,
@@ -1560,12 +1567,7 @@ impl ThreadActor {
             self.send(message, with)?;
             return waits(false);
         }
-        let has_place = match room {
-            Room::Now => false,
-            Room::Queue(most) => self.queue.len() < most,
-            Room::Late => true,
-        };
-        if !has_place {
+        if !matches!(room, Room::Queue(most) if self.queue.len() < most) {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "too many messages wait for this thread",
@@ -1584,6 +1586,27 @@ impl ThreadActor {
             return waits(!self.is_clear());
         }
         waits(true)
+    }
+
+    /// The person's words, too late for what they were about: in line in any
+    /// case, written down in one stroke with the `step`. Nothing that they
+    /// stopped or put away since begins again for them.
+    fn put_in_line(&mut self, message: Outgoing, step: StepDone) -> CoreResult<Response> {
+        // How the last turn ended says whether they stopped it.
+        self.write_end()?;
+        let waits = self.core.waits_for_person(&self.thread)?;
+        let message = self.queued(message);
+        self.queue.push(message);
+        let line = vec![self.queue_now()];
+        if let Err(err) = self.core.commit_step(line, Some(step)) {
+            self.queue.pop();
+            return Err(err);
+        }
+        // Behind what else the person wrote it waits for them.
+        if self.turn.is_none() && !waits && self.queue.iter().all(|m| m.from.is_some()) {
+            self.core.begin_soon(&self.thread.id);
+        }
+        Ok(Response::Ok)
     }
 
     /// Whether this thread may do more than who wrote.

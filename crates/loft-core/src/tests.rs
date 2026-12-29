@@ -641,10 +641,11 @@ async fn an_answer_that_comes_too_late_reaches_the_chat_in_a_project_too() {
         let (id, project) = (&thread.id, &thread.project_id);
         f.core.handle(says(id, "one question", None)).await.unwrap();
         let asked = is_asked(&f, id).await;
+        until("it waits for words", || f.core.asks_for_words(id)).await;
         let held = f.core.hold_steps(project).await;
         let (core, answer) = (f.core.clone(), says(id, "Neither", Some(&asked)));
         let answers = tokio::spawn(async move { core.handle(answer).await });
-        until("it was heard", || f.core.has_step(project)).await;
+        until("it was heard", || !f.core.asks_for_words(id)).await;
         let (core, gone) = (f.core.clone(), gone(id, &asked));
         let goes = tokio::spawn(async move { core.handle(gone).await });
         until("the question is gone", || !is_open(&f, id, &asked)).await;
