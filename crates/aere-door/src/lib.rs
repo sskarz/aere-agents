@@ -11,6 +11,7 @@
 //! | `files`, `folders` | What a phone sends, and where a project may be |
 //! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
 //! | `reach`, `finder`, `seen` | The other way: the machines that this one opens, and how they are found and connected |
+//! | `reach::said`, `mirror`, `pages` | What they say, made harmless, as this machine's app hears it, and what the person does there |
 //!
 //! # Who gets what
 //!
@@ -53,8 +54,9 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-pub use door::{Door, Looking, PORTS, Seat, Settings, Unsaved};
+pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, Unsaved};
 pub use engine::{Change, Engine, Made, MadeThing, MadeVersion, NewChat, ServedFile};
 pub use host::Machine;
 pub use nearby::is_this_machine;
+pub use reach::Told;
 pub use tailscale::FindProgram;

@@ -122,6 +122,32 @@ impl Pair {
         pair
     }
 
+    fn chat(&self) -> Id {
+        let said = self.link.said().expect("said at the start");
+        let chat = said.projects[0].threads[0].id.parse();
+        chat.expect("an id")
+    }
+
+    fn send(&self, id: &str) -> Asked {
+        let said = self.link.said().expect("said at the start");
+        Asked::Send {
+            id: id.into(),
+            project: said.projects[0].id.parse().expect("an id"),
+            chat: Some(self.chat()),
+            text: "Go on".into(),
+            files: None,
+        }
+    }
+
+    fn done(&mut self) -> Vec<(String, Option<String>)> {
+        let told = std::mem::take(&mut self.told).into_iter();
+        let done = told.filter_map(|act| match act {
+            Act::Done { press, problem } => Some((press, problem)),
+            _ => None,
+        });
+        done.collect()
+    }
+
     /// The line breaks, and neither side was told.
     fn break_line(&mut self) {
         if let Some(conn) = self.conn.take() {
@@ -139,17 +165,108 @@ async fn a_machine_that_said_yes_shows_its_projects() {
         _ => None,
     });
     assert_eq!(name, Some("Workshop"));
-    assert_eq!(
-        pair.link.projects(),
-        Some(&["App".to_owned(), "App".to_owned()][..])
-    );
+    let said = pair.link.said().expect("said at the start");
+    let names: Vec<_> = said.projects.iter().map(|one| &*one.name).collect();
+    assert_eq!(names, ["App", "App"]);
+    assert_eq!(said.projects[0].threads.len(), 1);
     let is_at = |act: &Act| matches!(act, Act::IsAt(about) if about.kind == "linux");
     assert!(pair.told.iter().any(is_at));
 }
 
 #[tokio::test]
+async fn a_chat_there_is_shown_as_long_as_somebody_looks() {
+    let mut pair = Pair::allowed().await;
+    let chat = pair.chat();
+    // In two windows.
+    for _ in 0..2 {
+        assert!(pair.link.watch(chat, pair.room.now.steady));
+    }
+    assert!(pair.link.chat(chat).is_none());
+    pair.wait(Duration::from_secs(1)).await;
+    assert!(pair.told.contains(&Act::Chat(chat)));
+    let title = |pair: &Pair| {
+        let chat = pair.link.chat(chat).expect("it is watched");
+        chat.expect("it is there").state.title.clone()
+    };
+    let before = title(&pair);
+    let mut renamed = pair.room.engine.state().threads[0].clone();
+    renamed.title = "Another name".into();
+    pair.room
+        .engine
+        .happen(loft_protocol::Event::ThreadUpdated { thread: renamed });
+    pair.wait(Duration::from_secs(1)).await;
+    assert_ne!(before, "Another name");
+    assert_eq!(title(&pair), "Another name");
+    pair.link.unwatch(chat);
+    assert!(pair.link.chat(chat).is_some());
+    pair.link.unwatch(chat);
+    assert!(pair.link.chat(chat).is_none());
+}
+
+/// Its answer may get lost, and then nobody can tell. So it is sent again, and that machine does it once.
+#[tokio::test]
+async fn a_press_is_done_once_also_when_the_line_breaks() {
+    let mut pair = Pair::allowed().await;
+    pair.link.press(pair.send("one"), pair.room.now.steady);
+    pair.settle().await;
+    pair.wait(Duration::from_secs(1)).await;
+    assert_eq!(pair.done(), [("one".to_owned(), None)]);
+    // It arrives, and the answer doesn't.
+    pair.link.press(pair.send("two"), pair.room.now.steady);
+    let conn = pair.conn.expect("a line");
+    for act in pair.link.take_out() {
+        if let Act::Send(line) = act {
+            pair.room.line(conn, &line).await;
+        }
+    }
+    pair.break_line();
+    pair.wait(Duration::from_secs(3)).await;
+    pair.wait(Duration::from_secs(1)).await;
+    assert_eq!(pair.done(), [("two".to_owned(), None)]);
+    let told = pair.room.engine.told();
+    let is_message = |request: &&loft_protocol::Request| {
+        matches!(request, loft_protocol::Request::Enqueue { .. })
+    };
+    assert_eq!(told.iter().filter(is_message).count(), 2);
+    // Never known, once the person has moved on.
+    pair.is_near = false;
+    pair.link.press(pair.send("three"), pair.room.now.steady);
+    pair.break_line();
+    pair.wait(Duration::from_secs(125)).await;
+    let done = pair.done();
+    assert!(matches!(&done[..], [(id, Some(_))] if id == "three"));
+    pair.link.press(pair.send("four"), pair.room.now.steady);
+    pair.settle().await;
+    assert!(matches!(&pair.done()[..], [(id, Some(_))] if id == "four"));
+}
+
+/// It isn't asked again by itself: whoever still wants to know does that.
+#[tokio::test]
+async fn folders_are_told_or_the_line_broke() {
+    let mut pair = Pair::allowed().await;
+    let now = pair.room.now.steady;
+    pair.link.folders("one".into(), None, now);
+    pair.wait(Duration::from_secs(1)).await;
+    let told = |pair: &mut Pair| {
+        let told = std::mem::take(&mut pair.told).into_iter();
+        let folders = told.filter_map(|act| match act {
+            Act::Folders { id, folders } => Some((id, folders)),
+            _ => None,
+        });
+        folders.collect::<Vec<_>>()
+    };
+    assert!(matches!(&told(&mut pair)[..], [(id, Some(_))] if id == "one"));
+    pair.link.folders("two".into(), None, pair.room.now.steady);
+    pair.break_line();
+    pair.settle().await;
+    assert!(matches!(&told(&mut pair)[..], [(id, None)] if id == "two"));
+}
+
+#[tokio::test]
 async fn it_comes_back_by_itself_and_later_each_time() {
     let mut pair = Pair::allowed().await;
+    let chat = pair.chat();
+    pair.link.watch(chat, pair.room.now.steady);
     pair.wait(Duration::from_secs(1)).await;
     pair.is_near = false;
     pair.dials = 0;
@@ -160,11 +277,12 @@ async fn it_comes_back_by_itself_and_later_each_time() {
         pair.wait(Duration::from_secs(seconds)).await;
         assert_eq!(pair.dials, dials);
     }
-    assert!(pair.link.projects().is_some());
+    assert!(pair.link.said().is_some() && pair.link.chat(chat).is_some());
     pair.is_near = true;
     pair.link.network_changed(pair.room.now.steady);
     pair.settle().await;
     assert_eq!(*pair.link.state(), State::On);
+    assert!(pair.link.chat(chat).is_some_and(|chat| chat.is_ok()));
 }
 
 /// A machine that is known and never there: how long it waits before each try.
@@ -351,8 +469,8 @@ async fn of_very_many_projects_some_are_kept() {
     let event = Some(Event::Projects { projects });
     let line = aere_wire::line(&Numbered { n: 9, event });
     pair.link.heard(&line, pair.room.now.steady);
-    let names = pair.link.projects().expect("their names");
-    assert_eq!((names.len(), &*names[499]), (500, "App 499"));
+    let all = &pair.link.said().expect("some").projects;
+    assert_eq!((all.len(), &*all[499].name), (500, "App 499"));
 }
 
 /// Lines that no machine of ours would send.
@@ -367,6 +485,8 @@ async fn what_it_doesnt_know_or_didnt_ask_for_is_passed_over() {
         r#"{"n":9223372036854775807,"event":{"pong":{}}}"#,
         r#"{"n":-5,"event":{"somethingNew":{}}}"#,
         r#"{"n":3,"event":{"done":{"id":"never sent"}}}"#,
+        r#"{"n":4,"event":{"gone":{"chat":"00000000-0000-0000-0000-000000000001"}}}"#,
+        r#"{"n":5,"event":{"folders":{"id":"never asked","folders":{"folders":[]}}}}"#,
     ] {
         pair.link.heard(line.as_bytes(), now);
     }

@@ -11,12 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aere_secure::{
     Allowed, Gate, Identity, Invite, KeyProblem, KeyStore, Now, Pairing, Way, sign_of,
 };
-use aere_wire::{DeviceKind, Nearby, Refusal, Route};
+use aere_wire::{DeviceKind, Id, Nearby, Refusal, Route};
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
-use loft_protocol::{DoorAsking, DoorDevice, DoorStatus};
+use loft_protocol::{DoorAsking, DoorDevice, DoorStatus, Machine as OtherMachine, MachineAct};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::engine::{Change, Engine};
@@ -25,7 +25,7 @@ use crate::host::{Done, Host, Machine, Out};
 use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
-use crate::reach::{Do, Found, Others, Place};
+use crate::reach::{Came, Do, Found, Others, Place, Told};
 use crate::seen::{Search, Seen, Tried};
 use crate::tailscale::{FindProgram, Tailscale};
 
@@ -49,6 +49,11 @@ const SAVE_PAUSE: Duration = Duration::from_secs(30);
 const MAX_WAITING: usize = 4 * aere_wire::MAX_LINE_BYTES;
 /// Lines that wait to be answered, of all devices together. After that they aren't read.
 const MAX_UNREAD: usize = 64;
+/// Between two looks at a chat of another machine's: an answer that comes in there is a new one many times a second.
+const CHAT_PAUSE: Duration = Duration::from_millis(100);
+/// A machine that says nothing of its folders for this long won't.
+const FOLDERS_TIME: Duration = Duration::from_secs(20);
+const GONE: &str = "Aere is closing.";
 
 pub struct Settings {
     pub machine: Machine,
@@ -70,6 +75,7 @@ pub struct Door {
     to: mpsc::Sender<Msg>,
     seats: Seats,
     status: watch::Receiver<DoorStatus>,
+    machines: Arc<watch::Sender<Option<Vec<OtherMachine>>>>,
     watchers: Arc<watch::Sender<Watchers>>,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -121,6 +127,30 @@ pub(crate) enum Msg {
         conn: u64,
         binding: Option<String>,
         at: Option<SocketAddr>,
+    },
+    /// The machine that `conn` is for says that nothing takes lines there.
+    Refused {
+        conn: u64,
+    },
+    /// Somebody looks at a chat there ([`Door::chat`]).
+    Read {
+        reader: u64,
+        machine: String,
+        chat: Id,
+        wake: Arc<Notify>,
+    },
+    /// What is new for them.
+    Tell {
+        reader: u64,
+        told: oneshot::Sender<Vec<Told>>,
+    },
+    Leave {
+        reader: u64,
+    },
+    Act {
+        machine: String,
+        act: MachineAct,
+        done: oneshot::Sender<Came>,
     },
     /// All before this was acted on.
     Settled {
@@ -174,6 +204,7 @@ impl Door {
         let seats = Seats::new(to.clone());
         let (status, status_out) = watch::channel(DoorStatus::default());
         let watchers = Arc::new(watch::Sender::new(Watchers::default()));
+        let machines = Arc::new(watch::Sender::new(None));
         let (is_looking, looking_out) = watch::channel(false);
         let (about, about_out) = watch::channel(None);
         let lines = Arc::new(Lines {
@@ -214,6 +245,7 @@ impl Door {
             is_looking,
             about,
             status,
+            machines: machines.clone(),
             kept,
             is_saved: true,
             save_at: None,
@@ -227,6 +259,7 @@ impl Door {
             to,
             seats,
             status: status_out,
+            machines,
             watchers,
             task: tokio::sync::Mutex::new(Some(task)),
         })
@@ -244,6 +277,52 @@ impl Door {
     /// Somebody sees the machines that this one opens: for as long as this is held, there are lines to them.
     pub fn watch(&self) -> Looking {
         Looking::new(&self.watchers, false)
+    }
+
+    /// The machines that this one opens, with their projects and chats. There are lines to them for as long as this is held.
+    pub fn machines(&self) -> Machines {
+        let mut all = self.machines.subscribe();
+        all.mark_changed();
+        let _looking = self.watch();
+        Machines { all, _looking }
+    }
+
+    /// A chat of one of them, for one window. `chat` `None`: there is no such chat.
+    pub async fn chat(&self, machine: &str, chat: &str) -> Option<ChatThere> {
+        let chat: Id = chat.parse().ok()?;
+        let reader = self.seats.next.fetch_add(1, Ordering::Relaxed);
+        let wake = Arc::new(Notify::new());
+        let reading = ChatThere {
+            reader,
+            to: self.to.clone(),
+            wake: wake.clone(),
+            last: None,
+            _looking: self.watch(),
+        };
+        let machine = machine.to_owned();
+        let read = Msg::Read {
+            reader,
+            machine,
+            chat,
+            wake,
+        };
+        self.to.send(read).await.ok()?;
+        Some(reading)
+    }
+
+    /// What the person does on one of them. `Err`: why it wasn't done, for them.
+    pub async fn act(&self, machine: String, act: MachineAct) -> Came {
+        let is_look = matches!(act, MachineAct::Folders { .. });
+        let (done, is_done) = oneshot::channel();
+        let act = Msg::Act { machine, act, done };
+        self.to.send(act).await.ok();
+        let came = async { is_done.await.unwrap_or_else(|_| Err(GONE.to_owned())) };
+        if !is_look {
+            return came.await;
+        }
+        let late = || Err("It took too long to answer.".to_owned());
+        let came = tokio::time::timeout(FOLDERS_TIME, came).await;
+        came.unwrap_or_else(|_| late())
     }
 
     /// Off: whoever is in is sent away. The devices stay in the list.
@@ -293,6 +372,74 @@ impl Door {
         if let Some(task) = self.task.lock().await.take() {
             task.await.ok();
         }
+    }
+}
+
+/// [`Door::machines`].
+pub struct Machines {
+    all: watch::Receiver<Option<Vec<OtherMachine>>>,
+    _looking: Looking,
+}
+
+impl Machines {
+    /// All of them, now and then whenever something changes. `None`: the door is closed.
+    pub async fn next(&mut self) -> Option<Vec<OtherMachine>> {
+        loop {
+            self.all.changed().await.ok()?;
+            if let Some(all) = self.all.borrow_and_update().clone() {
+                return Some(all);
+            }
+        }
+    }
+}
+
+/// [`Door::chat`]. Dropped, that machine says nothing more of it.
+pub struct ChatThere {
+    reader: u64,
+    to: mpsc::Sender<Msg>,
+    wake: Arc<Notify>,
+    last: Option<tokio::time::Instant>,
+    _looking: Looking,
+}
+
+impl ChatThere {
+    /// All of the chat, then what changes. `None`: the door is closed. Whoever takes long gets more at once, and nothing piles up.
+    pub async fn next(&mut self) -> Option<Vec<Told>> {
+        loop {
+            self.wake.notified().await;
+            if let Some(last) = self.last {
+                tokio::time::sleep_until(last + CHAT_PAUSE).await;
+            }
+            let (told, is_told) = oneshot::channel();
+            let reader = self.reader;
+            self.to.send(Msg::Tell { reader, told }).await.ok()?;
+            let told = is_told.await.ok()?;
+            self.last = Some(tokio::time::Instant::now());
+            if !told.is_empty() {
+                return Some(told);
+            }
+        }
+    }
+}
+
+impl Drop for ChatThere {
+    fn drop(&mut self) {
+        say_in_the_end(
+            &self.to,
+            Msg::Leave {
+                reader: self.reader,
+            },
+        );
+    }
+}
+
+/// For what is dropped: the host may be busy just now, and has to hear this.
+fn say_in_the_end(to: &mpsc::Sender<Msg>, msg: Msg) {
+    if let Err(mpsc::error::TrySendError::Full(msg)) = to.try_send(msg)
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        let to = to.clone();
+        runtime.spawn(async move { to.send(msg).await });
     }
 }
 
@@ -425,6 +572,12 @@ impl Seat {
         self.to.send(Msg::Opened { conn, binding, at }).await.ok();
     }
 
+    /// A machine is there, and nothing of Aere's.
+    pub(crate) async fn refused(&self) {
+        let conn = self.conn;
+        self.to.send(Msg::Refused { conn }).await.ok();
+    }
+
     /// Whatever [`Self::hear`] leads to is there now.
     pub(crate) async fn is_settled(&self) {
         let (done, is_done) = oneshot::channel();
@@ -470,13 +623,7 @@ impl Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let (conn, to) = (self.conn, self.to.clone());
-        // The host may be busy just now, and has to hear this.
-        if let Err(mpsc::error::TrySendError::Full(msg)) = to.try_send(Msg::Closed { conn })
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(async move { to.send(msg).await });
-        }
+        say_in_the_end(&self.to, Msg::Closed { conn: self.conn });
     }
 }
 
@@ -510,6 +657,8 @@ struct Running {
     is_looking: watch::Sender<bool>,
     about: watch::Sender<Option<Nearby>>,
     status: watch::Sender<DoorStatus>,
+    /// `None`: nobody looks at them.
+    machines: Arc<watch::Sender<Option<Vec<OtherMachine>>>>,
     /// As it is on the disk.
     kept: Kept,
     is_saved: bool,
@@ -551,7 +700,14 @@ impl Running {
                 msg = from.recv() => match msg {
                     None | Some(Msg::Quit) => break,
                     Some(msg) => {
-                        is_about_door = !matches!(msg, Msg::Line { .. });
+                        is_about_door = !matches!(
+                            msg,
+                            Msg::Line { .. }
+                                | Msg::Read { .. }
+                                | Msg::Tell { .. }
+                                | Msg::Leave { .. }
+                                | Msg::Act { .. }
+                        );
                         self.take(msg);
                     }
                 },
@@ -725,6 +881,19 @@ impl Running {
                 let gate = &mut self.host.gate;
                 self.others.opened(conn, binding, at, gate, now);
             }
+            Msg::Refused { conn } => self.others.refused(conn, &mut self.host.gate, now),
+            Msg::Read {
+                reader,
+                machine,
+                chat,
+                wake,
+            } => self.others.read(reader, machine, chat, wake, now.steady),
+            Msg::Tell { reader, told } => {
+                let new = self.others.tell(reader, now.unix.saturating_mul(1_000));
+                told.send(new).ok();
+            }
+            Msg::Leave { reader } => self.others.leave(reader),
+            Msg::Act { machine, act, done } => self.others.act(&machine, act, done, now.steady),
             Msg::Settled { done } => {
                 self.act();
                 done.send(()).ok();
@@ -1022,7 +1191,11 @@ impl Running {
         });
         let device = |device: &Allowed| DoorDevice {
             id: device.id.clone(),
-            name: device.name.clone(),
+            name: self
+                .others
+                .name_of(&device.id)
+                .unwrap_or(&device.name)
+                .to_owned(),
             is_phone: device.kind == DeviceKind::Phone,
             allowed_at: device.allowed_at,
             last_seen: device.last_seen,
@@ -1056,6 +1229,21 @@ impl Running {
         self.status.send_if_modified(|shown| {
             let is_new = *shown != status;
             *shown = status;
+            is_new
+        });
+        self.show_machines();
+    }
+
+    fn show_machines(&self) {
+        let machines = (self.machines.receiver_count() > 0).then(|| {
+            // Asking the system for its networks takes no time.
+            let networks = if_addrs::get_if_addrs().unwrap_or_default();
+            let own = nearby::addresses(&networks);
+            self.others.machines(self.host.gate.devices(), &own)
+        });
+        self.machines.send_if_modified(|shown| {
+            let is_new = *shown != machines;
+            *shown = machines;
             is_new
         });
     }
@@ -1138,6 +1326,8 @@ mod tests {
             id: "a key".into(),
             kind: "linux".into(),
             route: None,
+            name: None,
+            projects: Vec::new(),
         });
         assert!(later != kept && later.who() == kept.who());
         for change in [

@@ -9,6 +9,7 @@ use aere_wire::{
     Card, CardKind, DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked,
     Route,
 };
+use loft_client::model::ThreadModel;
 use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
 use loft_protocol::*;
@@ -674,8 +675,109 @@ async fn the_person_connects_another_computer_from_here() {
     };
     let status = here.shows(is_on).await;
     assert_eq!((status.devices.len(), status.connecting), (1, None));
+    let machine = status.devices[0].id.clone();
+    uses_an_agent_there(&mut here, &there, machine).await;
     here.daemon.shutdown().await;
     there.daemon.shutdown().await;
+}
+
+/// The person here starts a chat on that machine and reads its answer, as the
+/// app does it.
+async fn uses_an_agent_there(here: &mut Env, there: &Env, machine: String) {
+    let folder = there._dir.path().join("site");
+    std::fs::create_dir_all(&folder).unwrap();
+    let act = |act| Request::Machine {
+        machine: machine.clone(),
+        act,
+    };
+    let folders = here.app.request(act(MachineAct::Folders { path: None }));
+    let Response::MachineFolders { folders } = folders.await.unwrap() else {
+        panic!("folders were asked for");
+    };
+    let site = folders.folders.iter().find(|one| one.name == "site");
+    let add = MachineAct::AddProject {
+        folder: site.expect("the folder there").path.clone(),
+        name: "Site".into(),
+        agent: None,
+        icon: None,
+        id: Id::new().to_string(),
+    };
+    assert_eq!(here.app.request(act(add)).await.unwrap(), Response::Ok);
+    let machines = here.app.subscribe(Topic::Machines);
+    let project = loop {
+        let event = tokio::time::timeout(HUNG, here.events.recv()).await;
+        let ClientEvent::Snapshot { snapshot, .. } = event.expect("in time").unwrap() else {
+            continue;
+        };
+        if let Snapshot::Machines { machines } = snapshot {
+            assert!(machines.len() == 1 && machines[0].is_on());
+            if let Some(project) = machines[0].projects.iter().find(|it| it.name == "Site") {
+                break project.id.clone();
+            }
+        }
+    };
+    here.app.unsubscribe(machines);
+
+    let chat = Id::new().to_string();
+    let new = MachineAct::NewChat {
+        chat: chat.clone(),
+        folder: None,
+        agent: None,
+        text: "slow good morning".into(),
+    };
+    assert_eq!(here.app.request(act(new)).await.unwrap(), Response::Ok);
+    let id = ThreadId::there(&machine, &chat);
+    here.app.subscribe(Topic::Thread(id.clone()));
+    let mut model = None::<ThreadModel>;
+    let is_answered = |model: &ThreadModel| {
+        let has_ended = model
+            .turns
+            .iter()
+            .any(|it| it.status == TurnStatus::Completed);
+        let says = |item: &Item| match &item.body {
+            ItemBody::AssistantMessage { text } => text.contains("good morning"),
+            _ => false,
+        };
+        has_ended && model.items.iter().any(says)
+    };
+    while !model.as_ref().is_some_and(is_answered) {
+        let event = tokio::time::timeout(HUNG, here.events.recv()).await;
+        match event.expect("in time").unwrap() {
+            ClientEvent::Snapshot {
+                snapshot: all @ Snapshot::Thread { .. },
+                ..
+            } => model = ThreadModel::from_snapshot(all),
+            ClientEvent::Event { event, .. } => {
+                model.as_mut().unwrap().apply_event(&event);
+            }
+            ClientEvent::Delta { delta, .. } => {
+                assert!(model.as_mut().unwrap().apply_delta(&delta));
+            }
+            ClientEvent::Fatal(err) => panic!("{err}"),
+            _ => {}
+        }
+    }
+    // It is that machine's chat, and nothing of it is kept here.
+    here.app.subscribe(Topic::Workspace);
+    let kept = async {
+        loop {
+            if let Some(ClientEvent::Snapshot {
+                snapshot: Snapshot::Workspace { threads, .. },
+                ..
+            }) = here.events.recv().await
+            {
+                return threads;
+            }
+        }
+    };
+    let kept = tokio::time::timeout(HUNG, kept).await.expect("in time");
+    assert!(kept.is_empty(), "{kept:?}");
+    let gone = act(MachineAct::RemoveProject { project });
+    assert_eq!(here.app.request(gone).await.unwrap(), Response::Ok);
+    let machine = "nobody".to_owned();
+    let act = MachineAct::TryAgain;
+    let nobody = here.app.request(Request::Machine { machine, act }).await;
+    assert!(nobody.is_err());
 }
 
 /// Without a door the app hears why, and it can't be asked for anything.

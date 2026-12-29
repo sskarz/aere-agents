@@ -876,6 +876,7 @@ impl Core {
             Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
+            Request::Machine { .. } => Err(forbidden("Using another machine")),
             // Agent-facing requests (the Agentloft MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
@@ -971,6 +972,7 @@ impl Core {
             Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
                 Err(forbidden("Letting other machines in"))
             }
+            Topic::Machines => Err(forbidden("Using another machine")),
             // It names pages and codes for signing in.
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
@@ -1654,6 +1656,7 @@ mod tests {
             Topic::Door,
             Topic::DoorPage,
             Topic::DoorAsks,
+            Topic::Machines,
             Topic::AgentSetup,
         ] {
             let r = f.core.check_remote_topic(&topic, &with_terminal);

@@ -16,6 +16,8 @@ use loft_protocol::{DoorConnecting, DoorMachine, DoorMachineState};
 use serde::{Deserialize, Serialize};
 
 use super::link::{Act, Link, State, Trouble};
+use super::pages::Pages;
+use super::said::Known;
 use crate::net::There;
 use crate::tailscale::is_tailscale_text;
 
@@ -34,6 +36,12 @@ pub(crate) struct Place {
     pub kind: String,
     /// `None`: it didn't say. The network may know.
     pub route: Option<Route>,
+    /// What the person calls it here. `None`: as it calls itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// As it last said, so that they are there at once when Aere opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<Known>,
 }
 
 /// One that could be connected.
@@ -81,14 +89,22 @@ pub(crate) enum Do {
     },
 }
 
-struct One {
-    link: Link,
+pub(super) struct One {
+    pub link: Link,
     conn: Option<u64>,
+    /// When it was there last, in seconds since 1970. `None`: not since Aere opened.
+    pub on_until: Option<i64>,
+    was_on: bool,
 }
 
 impl One {
     fn new(link: Link) -> Self {
-        Self { link, conn: None }
+        Self {
+            link,
+            conn: None,
+            on_until: None,
+            was_on: false,
+        }
     }
 }
 
@@ -120,15 +136,18 @@ pub(crate) struct Others {
     name: String,
     /// Numbers for lines: the host's come from the same place.
     next: Arc<AtomicU64>,
-    places: Vec<Place>,
-    known: HashMap<String, One>,
+    pub(super) places: Vec<Place>,
+    pub(super) known: HashMap<String, One>,
+    pub(super) pages: Pages,
     new: Option<New>,
     is_wanted: bool,
     /// When the lines are let go.
     idle_at: Option<Instant>,
     /// What this machine says of itself.
     about: About,
-    out: Vec<Do>,
+    /// The time, in seconds since 1970, when something last came or was done.
+    unix: i64,
+    pub(super) out: Vec<Do>,
 }
 
 impl Others {
@@ -145,6 +164,7 @@ impl Others {
             next,
             places,
             known: HashMap::new(),
+            pages: Pages::default(),
             new: None,
             is_wanted: false,
             idle_at: None,
@@ -152,6 +172,7 @@ impl Others {
                 kind: kind.to_owned(),
                 route: None,
             },
+            unix: 0,
             out: Vec::new(),
         }
     }
@@ -179,7 +200,7 @@ impl Others {
         }
     }
 
-    fn one(&mut self, id: &str, act: impl FnOnce(&mut Link)) {
+    pub(super) fn one(&mut self, id: &str, act: impl FnOnce(&mut Link)) {
         if let Some(one) = self.known.get_mut(id) {
             act(&mut one.link);
             self.act_on_known(id);
@@ -231,6 +252,7 @@ impl Others {
     }
 
     fn with(&mut self, conn: u64, gate: &mut Gate, now: Now, act: impl FnOnce(&mut Link)) {
+        self.unix = now.unix;
         match self.which(conn) {
             Some(Which::New) => {
                 if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
@@ -253,6 +275,7 @@ impl Others {
     }
 
     pub fn tick(&mut self, gate: &mut Gate, now: Now) {
+        self.unix = now.unix;
         self.each(|link| link.tick(now.steady));
         if let Some(one) = self.new.as_mut().and_then(|new| new.one.as_mut()) {
             one.link.tick(now.steady);
@@ -281,6 +304,7 @@ impl Others {
 
     /// The gate's devices may be others now.
     pub fn follow(&mut self, gate: &Gate, now: Now) {
+        self.unix = now.unix;
         // One that the person allowed, and which comes in directly itself. A phone has nothing to open.
         let is_open = |id: &str| {
             let mut devices = gate.devices().iter();
@@ -308,9 +332,24 @@ impl Others {
             if !self.known.contains_key(&place.id) {
                 let link = Link::new(self.identity.clone(), &self.name, place.id.clone());
                 self.known.insert(place.id.clone(), One::new(link));
+                self.show_again(&place.id, now);
                 self.one(&place.id, |link| link.connect(now.steady));
             }
         }
+    }
+
+    /// What somebody looks at there, on a new link.
+    fn show_again(&mut self, id: &str, now: Now) {
+        for chat in self.pages.chats_of(id) {
+            self.one(id, |link| {
+                link.watch(chat, now.steady);
+            });
+        }
+    }
+
+    /// Nothing of Aere's answers there.
+    pub fn refused(&mut self, conn: u64, gate: &mut Gate, now: Now) {
+        self.with(conn, gate, now, |link| link.is_closed(now.steady));
     }
 
     /// It is on the network now, says somebody there.
@@ -357,6 +396,8 @@ impl Others {
             id: id.to_owned(),
             kind: clean_kind(about.kind),
             route: route.or(old_route),
+            name: old.and_then(|place| place.name.clone()),
+            projects: old.map(|place| place.projects.clone()).unwrap_or_default(),
         };
         if old != Some(&new) {
             self.places.retain(|place| place.id != id);
@@ -406,8 +447,14 @@ impl Others {
                     self.dial(&mut one, there);
                 }
                 Act::IsAt(about) => self.is_at(id, about),
-                Act::Changed => self.out.push(Do::Changed),
+                Act::Changed => {
+                    self.keep(id, &one.link);
+                    self.out.push(Do::Changed);
+                }
                 Act::Reached(_) | Act::IsThere(_) => {}
+                act @ (Act::Chat(_) | Act::Done { .. } | Act::Folders { .. }) => {
+                    self.pages.hear(id, act);
+                }
                 Act::IsOn { .. } => {
                     self.pass_on(&mut one, act);
                     // It may not know where this one is today.
@@ -418,9 +465,25 @@ impl Others {
                 act => self.pass_on(&mut one, act),
             }
         }
+        let was_on = std::mem::replace(&mut one.was_on, one.link.is_on());
+        if was_on && !one.was_on {
+            one.on_until = Some(self.unix);
+        }
         self.known.insert(id.to_owned(), one);
         if is_new {
             self.act_on_known(id);
+        }
+    }
+
+    /// Its projects are shown at once when Aere opens the next time.
+    fn keep(&mut self, id: &str, link: &Link) {
+        let place = self.places.iter_mut().find(|place| place.id == id);
+        if let (Some(place), Some(said)) = (place, link.said()) {
+            let known = said.known();
+            if place.projects != known {
+                place.projects = known;
+                self.out.push(Do::Save);
+            }
         }
     }
 
@@ -699,13 +762,19 @@ impl Others {
         one.link.say(&Request::Mutual { about });
         // One that was here before: this line is the newer one.
         self.close(&host);
-        self.places.retain(|place| place.id != host);
+        let old = self.places.iter().position(|place| place.id == host);
+        let old = old.map(|at| self.places.remove(at));
+        let (name, projects) = old.map_or((None, Vec::new()), |old| (old.name, old.projects));
         self.places.push(Place {
             id: host.clone(),
             kind: new.found.kind,
             route: Some(new.found.route),
+            name,
+            projects,
         });
+        self.unix = now.unix;
         self.known.insert(host.clone(), one);
+        self.show_again(&host, now);
         // Before that machine hears that it may come in.
         self.out.push(Do::Save);
         self.act_on_known(&host);
@@ -728,12 +797,15 @@ impl Others {
             Some(State::On) => (DoorMachineState::On, None),
             Some(State::Trouble(why)) => (DoorMachineState::Away, Some(why.text().to_owned())),
         };
-        let projects = link.and_then(Link::projects).unwrap_or_default();
+        let projects = match link.and_then(Link::said) {
+            Some(said) => said.projects.iter().map(|one| one.name.clone()).collect(),
+            None => place.projects.iter().map(|one| one.name.clone()).collect(),
+        };
         Some(DoorMachine {
             kind: place.kind.clone(),
             state,
             problem,
-            projects: projects.to_vec(),
+            projects,
         })
     }
 

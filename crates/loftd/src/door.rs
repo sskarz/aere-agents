@@ -1,4 +1,3 @@
-// Changed for Aere Agents.
 // Added for Aere Agents.
 //! Where the person's iPhone and their other machines come in: the door
 //! (`crates/aere-door`) on this daemon's core.
@@ -6,7 +5,7 @@
 use crate::conn::Hub;
 use crate::outbox::Outbox;
 use aere_door::{
-    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, ServedFile,
+    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, ServedFile, Told,
 };
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -14,8 +13,8 @@ use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_core::{BusMsg, Core};
 use loft_protocol::{
-    ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, PermissionMode, Project, ProjectId,
-    Request, Response, RuntimeRequest, ServerMsg, Snapshot, Topic,
+    ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, MachineChatState, PermissionMode,
+    Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, Snapshot, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -157,6 +156,61 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
         }
         if status.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// The machines that this one opens, with what is on them, now and whenever
+/// that changes.
+pub(crate) async fn forward_machines(door: Doorway, sub_id: u64, out: Outbox) {
+    let send = async |machines| {
+        let snapshot = Snapshot::Machines { machines };
+        let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
+        sent.await.is_ok()
+    };
+    // (Why there is no door, its page says.)
+    let Ok(door) = door else {
+        send(Vec::new()).await;
+        return;
+    };
+    let mut all = door.machines();
+    while let Some(machines) = all.next().await {
+        if !send(machines).await {
+            return;
+        }
+    }
+}
+
+/// A chat of one of them, as any thread is followed.
+pub(crate) async fn forward_chat(door: Doorway, id: ThreadId, sub_id: u64, out: Outbox) {
+    let there = match (&door, id.is_there()) {
+        (Ok(door), Some((machine, chat))) => door.chat(machine, chat).await,
+        _ => None,
+    };
+    let Some(mut there) = there else {
+        let state = MachineChatState {
+            is_gone: true,
+            ..MachineChatState::default()
+        };
+        let snapshot = Snapshot::MachineChat {
+            thread_id: id,
+            state,
+        };
+        out.send(ServerMsg::Snapshot { sub_id, snapshot })
+            .await
+            .ok();
+        return;
+    };
+    while let Some(all) = there.next().await {
+        for told in all {
+            let sent = match told {
+                Told::Snapshot(snapshot) => ServerMsg::Snapshot { sub_id, snapshot },
+                Told::Event(event) => ServerMsg::Event { sub_id, event },
+                Told::Delta(delta) => ServerMsg::Delta { sub_id, delta },
+            };
+            if out.send(sent).await.is_err() {
+                return;
+            }
         }
     }
 }
