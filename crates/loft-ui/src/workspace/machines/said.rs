@@ -346,10 +346,9 @@ pub(super) fn as_a_place(machine: &Machine, now_ms: i64) -> (String, Option<Stri
                 ),
             ),
         },
-        MachineState::Connecting { .. } => place(
-            "Connecting\u{2026}",
-            format!("{name} is just connecting."),
-        ),
+        MachineState::Connecting { .. } => {
+            place("Connecting\u{2026}", format!("{name} is just connecting."))
+        }
         MachineState::Waits { code } => place(
             "Waits for Allow",
             match machine.needs_folder {

@@ -21,14 +21,14 @@ mod page;
 mod picture;
 mod rows;
 mod said;
-#[cfg(all(test, feature = "test-support"))]
-mod tests;
 mod transcript;
 
-pub(super) use page::ThereView;
-pub(crate) use transcript::artifact_there;
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) use make::open as new_project_there;
 #[expect(unused_imports, reason = "for the sheet of a new project")]
 pub(crate) use make::where_tiles;
+pub(super) use page::ThereView;
+pub(crate) use transcript::artifact_there;
 
 use crate::project::cards::{Asks, Wants};
 use crate::store::{AppStore, ThreadState};
@@ -94,7 +94,6 @@ impl OtherMachines {
     pub fn open(&self) -> Option<&Place> {
         self.open.as_ref()
     }
-
 
     pub fn get(&self, machine: &str) -> Option<&Machine> {
         self.all.iter().find(|m| m.id == machine)
@@ -244,7 +243,12 @@ impl AppStore {
     }
 
     /// Opens a project that was just made there, as soon as it is listed.
-    fn open_when_there(&mut self, place: Place, within: std::time::Duration, cx: &mut Context<Self>) {
+    fn open_when_there(
+        &mut self,
+        place: Place,
+        within: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.other_machines.wanted = Some(place.clone());
         self.open_wanted(cx);
         cx.spawn(async move |store, cx| {
@@ -275,9 +279,7 @@ impl AppStore {
                 let project = there.get(&open.machine).and_then(|m| project(m, id));
                 let own = project.and_then(|p| p.coordinator.as_ref());
                 let own = own.map(|c| at(&c.id));
-                own.into_iter()
-                    .chain(thread.as_deref().map(at))
-                    .collect()
+                own.into_iter().chain(thread.as_deref().map(at)).collect()
             }
         }
     }
@@ -455,7 +457,8 @@ impl AppStore {
             return;
         }
         // It says so again if this one isn't heard. Not with every key until then.
-        if let Some(state) = (self.other_machines.chats.get_mut(chat)).and_then(|c| c.state.as_mut())
+        if let Some(state) =
+            (self.other_machines.chats.get_mut(chat)).and_then(|c| c.state.as_mut())
         {
             state.is_unseen = false;
         }
@@ -790,6 +793,54 @@ impl super::WorkspaceView {
     pub(super) fn close_place(&mut self, cx: &mut Context<Self>) {
         if !self.back_in_place(cx) {
             self.store.update(cx, |s, cx| s.leave_place(cx));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod stand_in {
+    use super::*;
+
+    /// The numbers the engine would send under: for the machines, and from here on for each chat.
+    const MACHINES: u64 = 900;
+
+    impl AppStore {
+        pub(crate) fn hears_of_machines(&mut self, machines: Vec<Machine>, cx: &mut Context<Self>) {
+            self.other_machines.sub = Some(MACHINES);
+            let snapshot = Snapshot::Machines {
+                machines,
+                here: "MacBook Pro".into(),
+                here_kind: "macBookPro".into(),
+            };
+            let sub_id = MACHINES;
+            let event = ClientEvent::Snapshot { sub_id, snapshot };
+            assert!(self.on_other_machines(event, cx).is_none());
+        }
+
+        /// Whether the chat is on the screen, and so heard of.
+        pub(crate) fn hears_there(
+            &mut self,
+            chat: &ThreadId,
+            snapshot: Snapshot,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            if !self.chats_open().contains(chat) {
+                return false;
+            }
+            let at = self.other_machines.chats.keys().position(|id| id == chat);
+            let sub_id = MACHINES + 1 + at.unwrap() as u64;
+            self.other_machines.chats.get_mut(chat).unwrap().sub = Some(sub_id);
+            let event = ClientEvent::Snapshot { sub_id, snapshot };
+            assert!(self.on_other_machines(event, cx).is_none());
+            true
+        }
+
+        pub(crate) fn begins_there(&mut self, machine: &str, cx: &mut Context<Self>) {
+            self.new_chat_there(machine, cx);
+        }
+
+        pub(crate) fn kept_there(&self) -> usize {
+            self.other_machines.chats.len()
         }
     }
 }

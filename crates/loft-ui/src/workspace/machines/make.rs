@@ -4,8 +4,8 @@
 use super::super::*;
 use super::said;
 use super::*;
-use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::{Div, WeakEntity};
 use loft_protocol::{MachineFolder, MachineFolders};
 
@@ -371,13 +371,24 @@ impl FolderSheet {
             return;
         };
         let machine = self.store.read(cx).other_machines.get(&self.looker.machine);
-        let title = format!("New folder in {}", short(&place, self.looker.home.as_deref()));
+        let title = format!(
+            "New folder in {}",
+            short(&place, self.looker.home.as_deref())
+        );
         let note = format!("On {}.", machine.map_or("that machine", |m| &m.name));
         let sheet = cx.weak_entity();
         let then = move |name: String, cx: &mut App| {
             _ = sheet.update(cx, |sheet, cx| sheet.make_folder(&place, &name, cx));
         };
-        dialogs::ask_name(title, note, "untitled folder".into(), "Create", window, cx, then);
+        dialogs::ask_name(
+            title,
+            note,
+            "untitled folder".into(),
+            "Create",
+            window,
+            cx,
+            then,
+        );
     }
 
     fn make_folder(&mut self, place: &str, name: &str, cx: &mut Context<Self>) {
@@ -451,15 +462,15 @@ impl Render for FolderSheet {
             };
             let (picked, id) = (folder.clone(), SharedString::from(format!("folder-{at}")));
             let note = looker.note(folder, false);
-            folder_row(id, folder, note, is_chosen, Some(Box::new(open)), &p).on_click(
-                cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
+            folder_row(id, folder, note, is_chosen, Some(Box::new(open)), &p).on_click(cx.listener(
+                move |this, e: &gpui_kit::ClickEvent, _, cx| {
                     if e.click_count() == 2 {
                         return this.open(picked.path.clone(), cx);
                     }
                     this.picked = Some(picked.clone());
                     cx.notify();
-                }),
-            )
+                },
+            ))
         });
         let is_cut = looker.folders.as_ref().is_some_and(|f| f.is_cut);
         let rows: Vec<_> = rows.collect();
@@ -469,7 +480,10 @@ impl Render for FolderSheet {
                 let is_empty = rows.is_empty() && !looker.is_looking && looker.folders.is_some();
                 is_empty.then(|| "No folders in here.".to_owned())
             })
-            .or_else(|| (is_cut && !looker.is_looking).then(|| "There are more than can be listed here.".to_owned()));
+            .or_else(|| {
+                (is_cut && !looker.is_looking)
+                    .then(|| "There are more than can be listed here.".to_owned())
+            });
         let mut words = words.map(|words| {
             div()
                 .flex_none()
@@ -549,7 +563,9 @@ impl Render for FolderSheet {
                             .cursor_pointer()
                             .label("New Folder\u{2026}")
                             .disabled(!may_make)
-                            .on_click(cx.listener(|this, _, window, cx| this.new_folder(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_folder(window, cx)),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(
@@ -591,7 +607,11 @@ pub(crate) fn where_tiles(
         (id, name, machine.kind.clone(), note, problem.is_none())
     }));
     // (Four look better in two rows of two.)
-    let columns = if places.len() == 4 { 2 } else { places.len().min(3) };
+    let columns = if places.len() == 4 {
+        2
+    } else {
+        places.len().min(3)
+    };
     let pick: Rc<Pick> = Rc::new(pick);
     let tiles = places.into_iter().map(|(id, name, kind, note, may)| {
         let is_picked = id.as_deref() == picked;
@@ -676,7 +696,7 @@ impl Looks for NewProject {
 }
 
 /// "New project" on another machine.
-pub(super) fn open(
+pub(crate) fn open(
     store: &Entity<AppStore>,
     machine: String,
     view: WeakEntity<WorkspaceView>,
@@ -686,7 +706,11 @@ pub(super) fn open(
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
     name.update(cx, |name, cx| name.focus(window, cx));
     let sheet = cx.new(|cx| {
-        let enter = |this: &mut NewProject, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<NewProject>| {
+        let enter = |this: &mut NewProject,
+                     _: &Entity<InputState>,
+                     event: &InputEvent,
+                     window: &mut Window,
+                     cx: &mut Context<NewProject>| {
             match event {
                 InputEvent::PressEnter { .. } => this.make(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -758,14 +782,18 @@ impl NewProject {
         }
         let agents = machine.agents.iter().flatten();
         let usual = &store.default_harness;
-        let agent = (agents.clone().find(|agent| agent.kind == *usual))
-            .map(|agent| agent.kind.clone());
+        let agent =
+            (agents.clone().find(|agent| agent.kind == *usual)).map(|agent| agent.kind.clone());
         let (id, key) = (
             uuid::Uuid::new_v4().to_string().to_uppercase(),
             machine.id.clone(),
         );
         let act = MachineAct::AddProject {
-            folder: self.folder.as_ref().map(|f| f.path.clone()).unwrap_or_default(),
+            folder: self
+                .folder
+                .as_ref()
+                .map(|f| f.path.clone())
+                .unwrap_or_default(),
             name,
             agent,
             icon: None,
@@ -915,7 +943,11 @@ impl Render for NewProject {
         let create = Button::new("create")
             .cursor_pointer()
             .primary()
-            .label(if self.is_making { "Creating\u{2026}" } else { "Create" })
+            .label(if self.is_making {
+                "Creating\u{2026}"
+            } else {
+                "Create"
+            })
             .disabled(!may_make)
             .on_click(cx.listener(|this, _, window, cx| this.make(window, cx)));
         #[cfg(all(test, feature = "test-support"))]
@@ -967,11 +999,20 @@ mod paths {
             let way = way(to, Some(home));
             way.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
         };
-        assert_eq!(names("/Users/a/code/app", "/Users/a"), ["Disk", "Home", "code", "app"]);
+        assert_eq!(
+            names("/Users/a/code/app", "/Users/a"),
+            ["Disk", "Home", "code", "app"]
+        );
         assert_eq!(names("/srv/www", "/Users/a"), ["Disk", "srv", "www"]);
         assert_eq!(names("/", "/Users/a"), ["Disk"]);
-        assert_eq!(names("/Users/a/1/2/3/4/5", "/Users/a"), ["Disk", "Home", "3", "4", "5"]);
-        assert_eq!(names("C:\\Users\\a\\code", "C:\\Users\\a"), ["Home", "code"]);
+        assert_eq!(
+            names("/Users/a/1/2/3/4/5", "/Users/a"),
+            ["Disk", "Home", "3", "4", "5"]
+        );
+        assert_eq!(
+            names("C:\\Users\\a\\code", "C:\\Users\\a"),
+            ["Home", "code"]
+        );
         assert_eq!(names("D:\\work", "C:\\Users\\a"), ["Disk", "work"]);
         // Whatever it is, it ends.
         assert_eq!(names("", "/Users/a"), ["Disk"]);

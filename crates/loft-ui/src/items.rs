@@ -1252,7 +1252,9 @@ fn render_news(
         _ => None,
     };
     let known = sender.as_ref().and_then(|id| store_now.known(id));
-    let title = known.as_ref().map(|t| command_text::words_on_a_line(&t.title, 200));
+    let title = known
+        .as_ref()
+        .map(|t| command_text::words_on_a_line(&t.title, 200));
     let title = title.map(|title| title.trim().to_owned());
     let title = title.filter(|t| !t.is_empty());
     let title = title.map_or_else(|| written_by(from), SharedString::from);

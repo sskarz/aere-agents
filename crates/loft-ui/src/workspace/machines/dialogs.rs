@@ -152,9 +152,8 @@ pub(super) fn machine_menu(
         )
         .item(PopupMenuItem::new("Rename\u{2026}").on_click(rename))
         .item(
-            PopupMenuItem::new(format!("Remove {name}\u{2026}")).on_click(move |_, window, cx| {
-                remove_machine(store.clone(), &machine, window, cx)
-            }),
+            PopupMenuItem::new(format!("Remove {name}\u{2026}"))
+                .on_click(move |_, window, cx| remove_machine(store.clone(), &machine, window, cx)),
         )
     }
 }
@@ -168,7 +167,8 @@ pub(super) fn project_menu(
     let (store, key, id) = (store.clone(), machine.id.clone(), project.id.clone());
     move |menu, _, cx| {
         let there = store.read(cx).other_machines.get(&key);
-        let Some((machine, project)) = there.and_then(|m| Some((m, super::project(m, &id)?))) else {
+        let Some((machine, project)) = there.and_then(|m| Some((m, super::project(m, &id)?)))
+        else {
             return menu;
         };
         let open = {
@@ -252,15 +252,12 @@ pub(super) fn ask_name(
             .centered()
             .title(title.clone())
             .child(
-                v_flex()
-                    .gap(px(8.))
-                    .child(Input::new(&field))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .child(note.clone()),
-                    ),
+                v_flex().gap(px(8.)).child(Input::new(&field)).child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted_foreground)
+                        .child(note.clone()),
+                ),
             )
             .footer(buttons(ok, false))
             .on_ok(move |_, _, cx| {
@@ -278,10 +275,18 @@ fn rename_machine(store: Entity<AppStore>, machine: Machine, window: &mut Window
         said::noun(&machine.kind)
     );
     let id = machine.id;
-    ask_name(title, note, machine.name, "Rename", window, cx, move |name, cx| {
-        let act = MachineAct::Rename { name };
-        store.update(cx, |s, cx| s.do_there(&id, act, cx));
-    });
+    ask_name(
+        title,
+        note,
+        machine.name,
+        "Rename",
+        window,
+        cx,
+        move |name, cx| {
+            let act = MachineAct::Rename { name };
+            store.update(cx, |s, cx| s.do_there(&id, act, cx));
+        },
+    );
 }
 
 fn rename_project(
@@ -297,16 +302,24 @@ fn rename_project(
         machine.name
     );
     let (key, id, before) = (machine.id.clone(), project.id, project.name.clone());
-    ask_name(title, note, project.name, "Rename", window, cx, move |name, cx| {
-        if name.is_empty() || name == before {
-            return;
-        }
-        let act = MachineAct::RenameProject {
-            project: id.clone(),
-            name,
-        };
-        store.update(cx, |s, cx| s.do_there(&key, act, cx));
-    });
+    ask_name(
+        title,
+        note,
+        project.name,
+        "Rename",
+        window,
+        cx,
+        move |name, cx| {
+            if name.is_empty() || name == before {
+                return;
+            }
+            let act = MachineAct::RenameProject {
+                project: id.clone(),
+                name,
+            };
+            store.update(cx, |s, cx| s.do_there(&key, act, cx));
+        },
+    );
 }
 
 fn ask(
@@ -348,12 +361,7 @@ fn remove_words(machine: &Machine) -> String {
     }
 }
 
-fn remove_machine(
-    store: Entity<AppStore>,
-    machine: &Machine,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn remove_machine(store: Entity<AppStore>, machine: &Machine, window: &mut Window, cx: &mut App) {
     let title = format!("Remove \u{201C}{}\u{201D}?", machine.name);
     let id = machine.id.clone();
     ask(title, remove_words(machine), window, cx, move |cx| {

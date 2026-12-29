@@ -68,7 +68,12 @@ fn needs(machine: &Machine) -> (usize, usize) {
 /// Those that wait for the person first, then the one used last. One without a time was just opened.
 pub(super) fn in_order(chats: &[MachineChat]) -> Vec<&MachineChat> {
     let mut chats: Vec<_> = chats.iter().collect();
-    chats.sort_by_key(|c| (!c.needs_you(), std::cmp::Reverse(c.at_ms.unwrap_or(i64::MAX))));
+    chats.sort_by_key(|c| {
+        (
+            !c.needs_you(),
+            std::cmp::Reverse(c.at_ms.unwrap_or(i64::MAX)),
+        )
+    });
     chats
 }
 
@@ -197,18 +202,24 @@ impl WorkspaceView {
             let has_more = self.query.is_empty() && all > FEW;
             let shows_all = !has_more || self.there.side.more.contains(HERE);
             let (projects, projects_height) = projects;
-            let part = if projects_height > 0. && all > 0 { PART } else { 0. };
+            let part = if projects_height > 0. && all > 0 {
+                PART
+            } else {
+                0.
+            };
             let mut height = projects_height + part;
             let mut rows = v_flex().relative().pl(px(INDENT)).child(line(false, p));
-            rows = rows
-                .child(projects)
-                .child(div().flex_none().h(px(part)));
+            rows = rows.child(projects).child(div().flex_none().h(px(part)));
             if all > 0 {
                 let few = heights(FEW.min(all));
                 let rest = if has_more { heights(all) - few } else { 0. };
                 let is_out = rest_open > 0. || !has_more;
                 let chats = chats(if is_out { all } else { FEW });
-                let open = if has_more { few + rest * rest_open } else { heights(all) };
+                let open = if has_more {
+                    few + rest * rest_open
+                } else {
+                    heights(all)
+                };
                 height += open;
                 let is_cut = has_more && rest_open < 1.;
                 rows = rows.child(
@@ -397,7 +408,11 @@ impl WorkspaceView {
             .relative()
             .child(place.absolute().top_0().left_0().size_0())
             .child(div().flex_none().h(px(before)))
-            .children(chats[built].iter().map(|c| self.chat_there(machine, c, p, cx)))
+            .children(
+                chats[built]
+                    .iter()
+                    .map(|c| self.chat_there(machine, c, p, cx)),
+            )
             .child(div().flex_none().h(px(after)))
     }
 

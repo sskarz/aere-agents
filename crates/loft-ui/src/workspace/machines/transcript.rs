@@ -73,7 +73,9 @@ impl ThereView {
         let agent_name = said.unwrap_or_else(|| match chat.is_coordinator() {
             true => "the project\u{2019}s coordinator".into(),
             false => {
-                let picked = self.agent_of(chat, &agents, cx).map(|agent| agent.name.clone());
+                let picked = self
+                    .agent_of(chat, &agents, cx)
+                    .map(|agent| agent.name.clone());
                 (picked.filter(|_| chat.is_new))
                     .or_else(|| row.map(|row| row.agent_name.clone()))
                     .unwrap_or_else(|| "the agent".into())
@@ -103,7 +105,12 @@ impl ThereView {
     }
 
     /// The agent a new chat begins with: the picked one, the one used last, or the first.
-    fn agent_of<'a>(&self, chat: &Chat, agents: &'a [MachineAgent], cx: &App) -> Option<&'a MachineAgent> {
+    fn agent_of<'a>(
+        &self,
+        chat: &Chat,
+        agents: &'a [MachineAgent],
+        cx: &App,
+    ) -> Option<&'a MachineAgent> {
         let picked = self.new.get(&chat.key()).and_then(|new| new.agent.as_ref());
         let found = |id: &HarnessId| agents.iter().find(|agent| agent.kind == *id);
         picked
@@ -132,13 +139,19 @@ impl ThereView {
             && writing.placeholder != placeholder
         {
             writing.placeholder.clone_from(&placeholder);
-            field.update(cx, |field, cx| field.set_placeholder(placeholder, window, cx));
+            field.update(cx, |field, cx| {
+                field.set_placeholder(placeholder, window, cx)
+            });
         }
         let sending: Vec<_> = (self.boxes.get(&chat.key()).into_iter())
             .flat_map(|writing| writing.sending.iter().map(|(_, text)| text.clone()))
             .collect();
 
-        let side_pad = if chat.is_thread || self.width <= 560. { 20. } else { 24. };
+        let side_pad = if chat.is_thread || self.width <= 560. {
+            20.
+        } else {
+            24.
+        };
         let is_empty = (now.thread.as_ref())
             .and_then(|t| t.read(cx).model.as_ref())
             .is_none_or(|model| model.items.is_empty());
@@ -248,9 +261,7 @@ impl ThereView {
             return now.away.1.clone();
         }
         if chat.is_new {
-            return format!(
-                "Write the first message. The chat starts on {name} and works there."
-            );
+            return format!("Write the first message. The chat starts on {name} and works there.");
         }
         let is_there = (now.thread.is_some()) && !now.status.is_empty();
         if chat.id.is_none() || is_there && chat.is_coordinator() {
@@ -416,15 +427,17 @@ impl ThereView {
                 for agent in &agents {
                     let (page, key, id) = (page.clone(), key.clone(), agent.kind.clone());
                     let name = crate::command_text::line(&agent.name, 60);
-                    menu = menu.item(PopupMenuItem::new(name).checked(agent.kind == is_it).on_click(
-                        move |_, _, cx| {
-                            let (key, id) = (key.clone(), id.clone());
-                            _ = page.update(cx, |page, cx| {
-                                page.new.entry(key).or_default().agent = Some(id);
-                                cx.notify();
-                            });
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(agent.kind == is_it)
+                            .on_click(move |_, _, cx| {
+                                let (key, id) = (key.clone(), id.clone());
+                                _ = page.update(cx, |page, cx| {
+                                    page.new.entry(key).or_default().agent = Some(id);
+                                    cx.notify();
+                                });
+                            }),
+                    );
                 }
                 menu
             })
@@ -439,9 +452,14 @@ impl ThereView {
     }
 
     pub(super) fn send(&mut self, chat: &Chat, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(now) = self.now(chat, cx) else { return };
-        let agent = self.agent_of(chat, &now.agents, cx).map(|agent| agent.kind.clone());
-        let folder = (self.new.get(&chat.key())).and_then(|new| Some(new.folder.as_ref()?.path.clone()));
+        let Some(now) = self.now(chat, cx) else {
+            return;
+        };
+        let agent = self
+            .agent_of(chat, &now.agents, cx)
+            .map(|agent| agent.kind.clone());
+        let folder =
+            (self.new.get(&chat.key())).and_then(|new| Some(new.folder.as_ref()?.path.clone()));
         let Some(writing) = self.boxes.get_mut(&chat.key()) else {
             return;
         };

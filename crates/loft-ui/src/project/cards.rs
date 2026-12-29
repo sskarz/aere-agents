@@ -303,7 +303,10 @@ pub(crate) fn render(
             thread: Some(id),
             from,
             text,
-        }) => line(who(there, &thread_in(&item.thread_id, id), &from, ":"), &text),
+        }) => line(
+            who(there, &thread_in(&item.thread_id, id), &from, ":"),
+            &text,
+        ),
         Ok(CardKind::Ended {
             thread: Some(id),
             from,

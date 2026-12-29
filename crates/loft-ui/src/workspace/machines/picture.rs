@@ -129,10 +129,7 @@ fn drawing(look: Look, dark: bool, width: f32) -> String {
             pen.line("M5 23H41M20 28L19 35H27L26 28M15 35.5H31");
         }
         Look::MacBook => {
-            pen.shape(
-                "M9 7H37A2 2 0 0 1 39 9V28H7V9A2 2 0 0 1 9 7Z",
-                colors.coral,
-            );
+            pen.shape("M9 7H37A2 2 0 0 1 39 9V28H7V9A2 2 0 0 1 9 7Z", colors.coral);
             pen.shape("M3 31.5H43L41.5 34.5H4.5Z", colors.card);
             pen.line("M19.5 31.5C20 32.7 26 32.7 26.5 31.5");
         }

@@ -8,8 +8,8 @@ use super::*;
 use crate::ask::AskForm;
 use crate::pictures::SafeImage;
 use gpui_kit::Div;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::StyledImage as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use loft_protocol::{HarnessId, MachineFolder, MachineFolders};
@@ -230,7 +230,8 @@ impl ThereView {
                 }) => Some((machine.clone(), id.clone())),
                 _ => None,
             };
-            let is_same_project = project(&place).is_some() && project(&place) == project(&self.place);
+            let is_same_project =
+                project(&place).is_some() && project(&place) == project(&self.place);
             // (From a thread one comes back to the threads.)
             self.shows_threads = thread.is_some() || is_same_project && self.shows_threads;
             if !is_same_project {
@@ -243,7 +244,10 @@ impl ThereView {
             self.place = place;
         }
         // (It was known by its project until that machine said which chat it is.)
-        if let Some(own) = own.as_ref().filter(|chat| chat.is_coordinator() && chat.id.is_some()) {
+        if let Some(own) = own
+            .as_ref()
+            .filter(|chat| chat.is_coordinator() && chat.id.is_some())
+        {
             let before = Chat {
                 id: None,
                 ..own.clone()
@@ -255,7 +259,8 @@ impl ThereView {
             let Some(id) = chat.there() else { continue };
             let entity = self.store.read(cx).other_machines.thread(&id).cloned();
             if let Some(entity) = entity {
-                (self.watched.entry(id)).or_insert_with(|| cx.observe(&entity, |_, _, cx| cx.notify()));
+                (self.watched.entry(id))
+                    .or_insert_with(|| cx.observe(&entity, |_, _, cx| cx.notify()));
             }
         }
         let open: Vec<_> = [&own, &thread].into_iter().flatten().cloned().collect();
@@ -307,7 +312,9 @@ impl ThereView {
         cx: &mut Context<Self>,
     ) {
         if let Some(writing) = chat.and_then(|chat| self.boxes.get(&chat.key())) {
-            writing.field.update(cx, |field, cx| field.focus(window, cx));
+            writing
+                .field
+                .update(cx, |field, cx| field.focus(window, cx));
         }
     }
 
@@ -349,29 +356,33 @@ impl ThereView {
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
         });
-        let sub = cx.subscribe_in(&field, window, |this, field, event, window, cx| match event {
-            InputEvent::PressEnter { shift: false, .. } => {
-                let now = cx.background_executor().now();
-                let just_came = this.store.read(cx).requests_just_came.clone();
-                if just_came.borrow_mut().is_enter_of_before(now) {
-                    return;
+        let sub = cx.subscribe_in(
+            &field,
+            window,
+            |this, field, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    let now = cx.background_executor().now();
+                    let just_came = this.store.read(cx).requests_just_came.clone();
+                    if just_came.borrow_mut().is_enter_of_before(now) {
+                        return;
+                    }
+                    let (own, thread) = this.chats(cx);
+                    let mut chats = [own, thread].into_iter().flatten();
+                    let is_its = |chat: &Chat| {
+                        let writing = this.boxes.get(&chat.key());
+                        writing.is_some_and(|writing| writing.field == *field)
+                    };
+                    if let Some(chat) = chats.find(is_its) {
+                        this.send(&chat, window, cx);
+                    }
                 }
-                let (own, thread) = this.chats(cx);
-                let mut chats = [own, thread].into_iter().flatten();
-                let is_its = |chat: &Chat| {
-                    let writing = this.boxes.get(&chat.key());
-                    writing.is_some_and(|writing| writing.field == *field)
-                };
-                if let Some(chat) = chats.find(is_its) {
-                    this.send(&chat, window, cx);
+                InputEvent::Change => {
+                    this.attend(window, cx);
+                    cx.notify();
                 }
-            }
-            InputEvent::Change => {
-                this.attend(window, cx);
-                cx.notify();
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+        );
         let writing = Writing {
             field: field.clone(),
             placeholder: String::new(),
@@ -416,7 +427,8 @@ impl ThereView {
     ) -> AnyElement {
         self.follow(window, cx);
         let (own, thread) = self.chats(cx);
-        let has_panel = matches!(&self.place, Some(place) if matches!(place.what, What::Project { .. }));
+        let has_panel =
+            matches!(&self.place, Some(place) if matches!(place.what, What::Project { .. }));
         let is_narrow = self.is_narrow();
         let shows_chat = !has_panel || !is_narrow || !self.shows_threads;
         let shows_panel = has_panel && (!is_narrow || self.shows_threads);
@@ -514,11 +526,18 @@ impl ThereView {
                 20.,
                 p.dark,
             )))
-            .child(div().min_w_0().truncate().child(format!("On {}", machine.name)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("On {}", machine.name)),
+            )
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             });
-        let folder = own.filter(|chat| chat.is_new).map(|chat| self.folder_button(chat, cx));
+        let folder = own
+            .filter(|chat| chat.is_new)
+            .map(|chat| self.folder_button(chat, cx));
         h_flex()
             .flex_1()
             .min_w_0()
@@ -695,24 +714,26 @@ impl ThereView {
                 let (page, key, machine) = (page.clone(), key.clone(), machine.clone());
                 let beside = picked.as_ref().and_then(|f| make::parent(&f.path));
                 menu.separator().item(
-                    PopupMenuItem::new("Choose Another Folder\u{2026}").on_click(move |_, window, cx| {
-                        let Some(view) = page.upgrade() else { return };
-                        let store = view.read(cx).store.clone();
-                        let (page, key) = (page.clone(), key.clone());
-                        make::choose_folder(
-                            &store,
-                            &machine,
-                            beside.clone(),
-                            window,
-                            cx,
-                            move |folder, window, cx| {
-                                let key = key.clone();
-                                _ = page.update(cx, |page, cx| {
-                                    page.pick_folder(key, Some(folder), window, cx);
-                                });
-                            },
-                        );
-                    }),
+                    PopupMenuItem::new("Choose Another Folder\u{2026}").on_click(
+                        move |_, window, cx| {
+                            let Some(view) = page.upgrade() else { return };
+                            let store = view.read(cx).store.clone();
+                            let (page, key) = (page.clone(), key.clone());
+                            make::choose_folder(
+                                &store,
+                                &machine,
+                                beside.clone(),
+                                window,
+                                cx,
+                                move |folder, window, cx| {
+                                    let key = key.clone();
+                                    _ = page.update(cx, |page, cx| {
+                                        page.pick_folder(key, Some(folder), window, cx);
+                                    });
+                                },
+                            );
+                        },
+                    ),
                 )
             })
             .into_any_element()
@@ -789,7 +810,9 @@ impl ThereView {
                 let p = Palette::of(cx);
                 let rows = rows.get(range).unwrap_or_default().iter();
                 rows.map(|row| match row {
-                    Line::Heading(at, count) => this.thread_heading(*at, *count, shows_done, &p, cx),
+                    Line::Heading(at, count) => {
+                        this.thread_heading(*at, *count, shows_done, &p, cx)
+                    }
                     Line::Thread(chat) => this.thread_row(chat, is_on, &p, cx),
                 })
                 .collect::<Vec<_>>()
@@ -873,7 +896,10 @@ impl ThereView {
                 })
         });
         let pulls = chat.pulls.iter().enumerate().map(|(at, url)| {
-            let number = url.rsplit('/').find(|part| !part.is_empty()).unwrap_or_default();
+            let number = url
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or_default();
             let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
             let title = match is_number {
                 true => format!("#{}", crate::command_text::line(number, 10)),
@@ -911,11 +937,11 @@ impl ThereView {
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
             .when(!is_on, |d| d.opacity(0.6))
-            .child(
-                div()
-                    .flex_none()
-                    .child(crate::brand::agent_logo(chat.agent.as_str(), px(18.), p)),
-            )
+            .child(div().flex_none().child(crate::brand::agent_logo(
+                chat.agent.as_str(),
+                px(18.),
+                p,
+            )))
             .child(
                 v_flex()
                     .flex_1()
@@ -999,7 +1025,8 @@ impl Render for ThereView {
         let p = Palette::of(cx);
         self.follow(window, cx);
         let (own, thread) = self.chats(cx);
-        let is_project = matches!(&self.place, Some(place) if matches!(place.what, What::Project { .. }));
+        let is_project =
+            matches!(&self.place, Some(place) if matches!(place.what, What::Project { .. }));
         let is_narrow = self.is_narrow();
         let shows_chat = !is_project || !is_narrow || !self.shows_threads;
         let shows_panel = is_project && (!is_narrow || self.shows_threads);

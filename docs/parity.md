@@ -29,7 +29,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Differs**: badge from favicon, initials or picture; no count on the row, instead a "Needs you" list on top of the sidebar; menu has only Pin, Project Settings…, Remove Project… (`ui/workspace/sidebar.rs`) | medium | yes |
 | "Archived · N" projects under the list, archive and bring back | **Missing**: projects can only be removed | small | yes |
 | Chats list: agent's logo, title, how long ago, last used first, all of them | **Differs**: chats older than 12 hours are behind "N more", archived ones under "Archived (N)" (`ui/workspace/sidebar.rs`) | small | yes |
-| Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Missing**: machines can be connected (`ui/settings/machines.rs`), but their projects and chats aren't shown. Only a separate window on an SSH host exists (`ui/remote.rs`) | large | yes |
+| Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Has it** (`ui/workspace/machines/rows.rs`; the page of a project or chat there, with its question cards, is `page.rs`, `transcript.rs` and `ask.rs` beside it) | – | no |
 | Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Differs**: Rename, Pin, Open in New Pane, Copy Thread ID, worktree items, Fork, Archive or Resolve, Delete…; no Close, no Show Files in Finder outside worktrees | small | yes |
 | Double-click a row to rename it | **Has it** (`start_rename`) | – | no |
 | Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Missing**: Cue is only over the chat and on the first start (`ui/cue.rs`) | medium | yes |
@@ -182,7 +182,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`) | – | no |
-| New project or chat on another machine ("Where") | **Missing** (comes with machines in the sidebar) | medium | yes |
+| New project or chat on another machine ("Where") | **Has it** (`ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message). The sheet for a new project on this computer (piece 22) can take `where_tiles` from there | – | no |
 | Cue, "Playful" (`cue-mascot.md`) | **Has it** (`aere-cue`), only in fewer places | – | no |
 
 ## In the Rust app, not in today's

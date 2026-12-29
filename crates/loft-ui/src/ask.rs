@@ -591,9 +591,8 @@ impl AskForm {
         let q = self.questions[ix].clone();
 
         // Top line: who asks (or the questions, as tabs) and where we are.
-        let asks = (self.on_card_of.as_ref()).and_then(|_| {
-            self.store.read(cx).known(&self.request.thread_id)
-        });
+        let asks = (self.on_card_of.as_ref())
+            .and_then(|_| self.store.read(cx).known(&self.request.thread_id));
         let mut top = h_flex()
             .gap_1()
             .items_center()

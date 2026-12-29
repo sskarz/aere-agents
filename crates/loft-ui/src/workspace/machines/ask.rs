@@ -71,7 +71,11 @@ fn parts(tool: &Tool) -> Vec<String> {
         if change.is_patch == Some(true) {
             text = format!("{text}\n{}", change.new);
         } else {
-            let old = change.old.iter().flat_map(|old| old.lines()).map(|line| ('-', line));
+            let old = change
+                .old
+                .iter()
+                .flat_map(|old| old.lines())
+                .map(|line| ('-', line));
             for (sign, line) in old.chain(change.new.lines().map(|line| ('+', line))) {
                 text.push_str(&format!("\n{sign}{line}"));
             }
@@ -83,7 +87,11 @@ fn parts(tool: &Tool) -> Vec<String> {
     }
     // A command's name is only its first line once more.
     if tool.kind == "execute" && parts.len() > 1 {
-        let first = |text: &str| text.split(['\n', '\u{23CE}']).next().map(|line| line.trim().to_owned());
+        let first = |text: &str| {
+            text.split(['\n', '\u{23CE}'])
+                .next()
+                .map(|line| line.trim().to_owned())
+        };
         if first(&parts[0]) == first(&parts[1]) {
             parts.remove(0);
         }
@@ -96,7 +104,11 @@ fn asked(ask: &Ask, chat: &ThreadId) -> Option<RuntimeRequest> {
     let question = ask.question.as_ref()?;
     let options = question.options.iter().map(|option| QuestionOption {
         label: command_text::words_on_a_line(&option.label, 200),
-        description: option.detail.as_deref().map(command_text::words).unwrap_or_default(),
+        description: option
+            .detail
+            .as_deref()
+            .map(command_text::words)
+            .unwrap_or_default(),
     });
     let one = loft_protocol::Question {
         id: String::new(),
@@ -203,7 +215,15 @@ impl ThereView {
             let is_typing = (store.read(cx).requests_just_came).borrow().is_typing(now);
             let takes_keys = is_in_box && !is_typing;
             let form = cx.new(|cx| {
-                AskForm::from_there(project, request, store, agent.into(), takes_keys, window, cx)
+                AskForm::from_there(
+                    project,
+                    request,
+                    store,
+                    agent.into(),
+                    takes_keys,
+                    window,
+                    cx,
+                )
             });
             self.forms.insert(name.clone(), (at, form));
         }
@@ -280,10 +300,13 @@ impl ThereView {
         let mut row = h_flex().gap_2().flex_wrap().justify_end();
         for option in buttons(ask) {
             let words = command_text::words_on_a_line(&option.name, BUTTON_CHARACTERS);
-            let button = Button::new(SharedString::from(format!("there-{}-{}", name.0, option.id)))
-                .cursor_pointer()
-                .label(words.clone())
-                .disabled(is_answered);
+            let button = Button::new(SharedString::from(format!(
+                "there-{}-{}",
+                name.0, option.id
+            )))
+            .cursor_pointer()
+            .label(words.clone())
+            .disabled(is_answered);
             #[cfg(all(test, feature = "test-support"))]
             let button = button.debug_selector(move || format!("answer {words}"));
             let button = match option.kind.as_str() {
@@ -317,13 +340,18 @@ impl ThereView {
             })
             .collect();
         if let Some(plan) = &tool.plan {
-            let view = crate::text::markdown(SharedString::from(format!("plan-{}", name.0)), plan.clone());
+            let view =
+                crate::text::markdown(SharedString::from(format!("plan-{}", name.0)), plan.clone());
             body = vec![crate::items::code_blocks(view).into_any_element()];
         }
         if tool.is_cut == Some(true) {
-            let machine = self.machine(cx).map_or("that machine", |machine| &machine.name);
+            let machine = self
+                .machine(cx)
+                .map_or("that machine", |machine| &machine.name);
             let words = match tool.plan {
-                Some(_) => format!("This plan is too long to show here. Read and answer it on {machine}."),
+                Some(_) => {
+                    format!("This plan is too long to show here. Read and answer it on {machine}.")
+                }
                 None => format!("Not all of it can be shown here. Allow it on {machine}."),
             };
             body.push(div().text_sm().child(words).into_any_element());
@@ -352,7 +380,11 @@ impl ThereView {
                             .children(logo)
                             .children(who),
                     )
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(headline(tool)))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(headline(tool)),
+                    )
                     .children(body),
             )
             .child(row)
@@ -424,14 +456,21 @@ mod words {
 
     #[test]
     fn what_isnt_shown_whole_can_only_be_denied() {
-        let names = |ask: &Ask| buttons(ask).iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+        let names = |ask: &Ask| {
+            buttons(ask)
+                .iter()
+                .map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(&ask(json!({}))), ["Deny", "Allow", "Always"]);
         assert_eq!(names(&ask(json!({ "isCut": true }))), ["Deny"]);
     }
 
     #[test]
     fn all_it_would_do_is_said() {
-        let command = ask(json!({ "kind": "execute", "title": "ls \u{23CE} rm -r x", "detail": "ls\nrm -r x" }));
+        let command = ask(
+            json!({ "kind": "execute", "title": "ls \u{23CE} rm -r x", "detail": "ls\nrm -r x" }),
+        );
         assert_eq!(parts(&command.tool), ["ls\nrm -r x"]);
         let named = ask(json!({ "kind": "execute", "title": "List", "detail": "rm -r x" }));
         assert_eq!(parts(&named.tool), ["List", "rm -r x"]);

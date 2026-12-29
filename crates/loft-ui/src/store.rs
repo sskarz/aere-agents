@@ -5741,7 +5741,11 @@ impl ThreadState {
         cx.notify();
     }
 
-    pub(crate) fn apply_event(&mut self, env: &loft_protocol::EventEnvelope, cx: &mut Context<Self>) {
+    pub(crate) fn apply_event(
+        &mut self,
+        env: &loft_protocol::EventEnvelope,
+        cx: &mut Context<Self>,
+    ) {
         let Some(model) = self.model.as_mut() else {
             return;
         };
