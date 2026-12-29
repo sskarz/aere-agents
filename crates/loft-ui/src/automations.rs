@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Automations page (sidebar ▸ Automations): prompts the daemon runs on
 //! a schedule, each run a new thread. A list with each automation's
 //! schedule, next run, recent runs and switches, and an editor for a new
@@ -133,6 +134,8 @@ impl AutomationsPage {
             .workspace
             .projects
             .iter()
+            // (An automation of one that was put away stays its.)
+            .filter(|pr| !pr.is_archived || automation.is_some_and(|a| a.spec.project_id == pr.id))
             .map(|pr| ProjectItem {
                 id: pr.id.clone(),
                 name: if store.is_chats(pr) {
@@ -140,7 +143,7 @@ impl AutomationsPage {
                 } else {
                     pr.name.clone().into()
                 },
-                path: crate::workspace::tilde_path_str(&pr.root_path).to_string(),
+                path: crate::workspace::folders_of(pr),
                 chat: store.is_chats(pr),
             })
             .collect();

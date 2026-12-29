@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Add Project without the system dialog: browse folders in place, with
 //! git repositories (and their branch) called out and the places your
 //! projects already live one click away.
@@ -309,7 +310,8 @@ impl FolderPicker {
             .workspace
             .projects
             .iter()
-            .filter_map(|p| Path::new(&p.root_path).parent().map(Path::to_path_buf))
+            .flat_map(|p| &p.folders)
+            .filter_map(|folder| Path::new(&folder.path).parent().map(Path::to_path_buf))
             .collect();
         parents.sort();
         parents.dedup();
@@ -387,7 +389,8 @@ impl Render for FolderPicker {
             .workspace
             .projects
             .iter()
-            .map(|p| PathBuf::from(&p.root_path))
+            .flat_map(|p| &p.folders)
+            .map(|folder| PathBuf::from(&folder.path))
             .collect();
         let rows: Vec<Entry> = self.visible().into_iter().cloned().collect();
         if self.highlighted >= rows.len() {

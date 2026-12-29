@@ -177,10 +177,11 @@ impl WorkspaceView {
                     gpui_kit::component::tooltip::Tooltip::new("New project").build(window, cx)
                 })
                 .claims_press()
-                // New, local folder, git URL or GitHub.
-                .on_click(cx.listener(|this, _, window, cx| {
-                    crate::new_in::open_sources(cx.entity(), &this.store, window, cx)
-                }));
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.new_project(vec![], None, window, cx)),
+                );
+            #[cfg(all(test, feature = "test-support"))]
+            let add = add.debug_selector(|| "new project".into());
             let heading = side_rows::heading("Projects", p)
                 .justify_between()
                 .child(add);
@@ -210,7 +211,11 @@ impl WorkspaceView {
                     d.child(space(4. - side_rows::GAP))
                 });
             }
-            list = list.child(heading).child(rows).child(space(12.));
+            let away = (!searching).then(|| self.archived_row(p, cx)).flatten();
+            list = list
+                .child(heading)
+                .child(rows.children(away))
+                .child(space(12.));
         }
 
         if !searching || !lists.chats.is_empty() {
@@ -227,10 +232,17 @@ impl WorkspaceView {
         }
 
         v_flex()
+            .relative()
+            .group("sidebar")
             .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
             .bg(p.sidebar)
+            .on_drop(
+                cx.listener(|this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                    this.drop_folders(paths, window, cx)
+                }),
+            )
             .child(self.sidebar_top(phone, p, window, cx))
             .children((self.search_open || searching).then(|| self.search_field(p, cx)))
             .child(
@@ -243,6 +255,7 @@ impl WorkspaceView {
                     .child(list.flex_shrink_0()),
             )
             .child(self.sidebar_foot(p, cx))
+            .child(self.drop_hint(p))
             .into_any_element()
     }
 

@@ -209,7 +209,7 @@ pub(super) fn heading(text: &str, p: &Palette) -> Div {
 
 /// Capitals set a little apart: GPUI has no letter spacing, so a hair space
 /// goes between them.
-fn spaced(text: &str) -> SharedString {
+pub(crate) fn spaced(text: &str) -> SharedString {
     let mut spaced = String::with_capacity(text.len() * 4);
     for (at, letter) in text.chars().enumerate() {
         if at > 0 {

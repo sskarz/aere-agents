@@ -187,10 +187,36 @@ pub(super) fn project_menu(
                 menu.item(pin).item(thread)
             }
         };
+        let is_away = (store.read(cx).project(&id)).is_some_and(|project| project.is_archived);
+        let icon = {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new("Change Icon…").on_click(move |_, _, cx| {
+                _ = view.update(cx, |view, cx| view.change_icon(id.clone(), cx));
+            })
+        };
+        let folders = {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new("Folders…").on_click(move |_, window, cx| {
+                _ = view.update(cx, |view, cx| view.edit_project(&id, window, cx));
+            })
+        };
+        let away = {
+            let (store, id) = (store.clone(), id.clone());
+            let title = if is_away { "Unarchive" } else { "Archive" };
+            PopupMenuItem::new(title).on_click(move |_, _, cx| {
+                store.update(cx, |s, cx| match is_away {
+                    true => s.bring_back_project(id.clone(), false, cx),
+                    false => s.archive_project(id.clone(), cx),
+                })
+            })
+        };
         let mut menu = menu
             .item(PopupMenuItem::new("Open Project").on_click(open))
             .separator()
             .item(PopupMenuItem::new("Project Settings…").on_click(settings))
+            .item(icon)
+            .item(folders)
+            .item(away)
             .item(PopupMenuItem::new("Rename…").on_click(rename))
             .submenu("More", window, cx, more)
             .separator();

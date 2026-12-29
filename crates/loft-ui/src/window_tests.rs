@@ -877,6 +877,8 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     });
 }
 
+#[path = "workspace/projects_tests.rs"]
+mod projects;
 #[path = "setting_up_tests.rs"]
 mod setting_up;
 

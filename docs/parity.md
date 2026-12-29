@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 29 | 0 |
-| Differs | 50 | 37 |
-| Missing | 33 | 21 |
-| In work | 6 | 5 |
-| **All** | **118** | **63** |
+| Has it | 34 | 0 |
+| Differs | 48 | 35 |
+| Missing | 31 | 19 |
+| In work | 5 | 4 |
+| **All** | **118** | **58** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -27,7 +27,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Agents are one side of the browser's sidebar, "Tabs \| Agents", ⌘J (`agents-redesign.md`) | **Differs** by nature: a window of its own with only the agents' side; ⌘J opens the side panel (`ui/workspace/sidebar.rs`) | small | no |
 | "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Differs**: ⌘N starts a new thread and asks where, ⌥⌘N is the new chat (`ui/keymap.rs`, `ui/new_in.rs`) | small | yes |
 | Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Differs**: badge from favicon, initials or picture; no count on the row, instead a "Needs you" list on top of the sidebar; menu has only Pin, Project Settings…, Remove Project… (`ui/workspace/sidebar.rs`) | medium | yes |
-| "Archived · N" projects under the list, archive and bring back | **Missing**: projects can only be removed | small | yes |
+| "Archived · N" projects under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
 | Chats list: agent's logo, title, how long ago, last used first, all of them | **Differs**: chats older than 12 hours are behind "N more", archived ones under "Archived (N)" (`ui/workspace/sidebar.rs`) | small | yes |
 | Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Missing**: machines can be connected (`ui/settings/machines.rs`), but their projects and chats aren't shown. Only a separate window on an SSH host exists (`ui/remote.rs`) | large | yes |
 | Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Differs**: Rename, Pin, Open in New Pane, Copy Thread ID, worktree items, Fork, Archive or Resolve, Delete…; no Close, no Show Files in Finder outside worktrees | small | yes |
@@ -46,7 +46,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | "Recent": the last five chats with their state, under the box | **Missing** | small | yes |
 | Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Differs**: one button (logo, model, effort) that opens one window with agents as tabs, models, an effort ladder and the mode (`ui/model_picker.rs`) | medium | yes |
 | Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Differs**: "Read-only (plan)", "Ask before acting", "Auto-accept edits", "Auto", "Full access", "The agent's own default" (`mode_label` in `ui/workspace.rs`) | small | yes |
-| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Differs**: a button picks "No folder" or a project, plus a worktree and base branch picker; a chat outside projects can't get just any folder (`ui/new_in.rs`, `ui/branch_picker.rs`) | medium | yes |
+| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Has it** (`ui/workspace/projects.rs`, `ui/folder_search.rs`, `loft-core/src/named_projects.rs`) | – | no |
 | Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Differs**: "project › title" with the underline, place, pull request, project actions; usage is a button in the message box; no history, + or × | medium | yes |
 | A name being found shows a pen, then writes itself in | **Missing** | small | no |
 | Double-click the name in the header to rename | **Missing** there (the title is text to select); the sidebar can | small | yes |
@@ -109,9 +109,9 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Differs**: a project **is** one folder. "New" makes a git repository; or a local folder, a git address, GitHub (`ui/folder_picker.rs`, `loft-protocol` `Project.root_path`) | large | yes |
-| Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Missing**: favicon, initials or a picture (`ui/project_icon.rs`) | medium | yes |
-| Several folders in one project (`project-spaces.md`) | **In work**: extra folders on the Context tab; the first one is still a must | medium | yes |
+| New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Has it** (`ui/project/sheet.rs`, `loft-protocol/src/project_shape.rs`). A new repository, a git address and GitHub are still there, under "New thread in…" | – | no |
+| Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
+| Several folders in one project (`project-spaces.md`) | **Has it** (`loft-core/src/workbenches.rs`): each thread gets a copy of every folder, or works right in it | – | no |
 | Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Missing**: badge and name only | small | yes |
 | Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Differs**: Threads, Artifacts and Context are tabs in one strip with Files, Changes, Terminal, Browser, Device (`ui/panel/mod.rs`) | medium | yes |
 | Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Differs**: a tab of its own | small | yes |

@@ -290,7 +290,7 @@ fn thread_info(store: &AppStore, id: &ThreadId) -> Option<Info> {
             .projects
             .iter()
             .find(|p| p.id == thread.project_id)
-            .map(|p| p.root_path.clone())
+            .map(|p| thread.folder.as_ref().unwrap_or(&p.root_path).clone())
             .unwrap_or_else(|| thread.cwd.clone()),
         _ => thread.cwd.clone(),
     };
