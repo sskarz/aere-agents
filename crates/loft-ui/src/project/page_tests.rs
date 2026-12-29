@@ -8,15 +8,15 @@ use loft_protocol::{ErrorBody, ErrorCode, Response};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-type Heard = Rc<RefCell<Vec<Request>>>;
+pub(super) type Heard = Rc<RefCell<Vec<Request>>>;
 
-fn running(id: &str, title: &str, at: i64) -> Thread {
+pub(super) fn running(id: &str, title: &str, at: i64) -> Thread {
     member(id, title, json!({"status": "running", "updated_at_ms": at}))
 }
 
 impl Shown<'_> {
     /// The engine sent the chat of a thread that is listed.
-    fn has_chat(&mut self, of: &Thread, rows: usize) {
+    pub(super) fn has_chat(&mut self, of: &Thread, rows: usize) {
         let mut said = chat(of.id.as_str(), rows);
         let Snapshot::Thread { thread, .. } = &mut said else {
             unreachable!()
@@ -29,7 +29,7 @@ impl Shown<'_> {
     }
 
     /// The project's page, with these threads and their chats.
-    fn shows_project(&mut self, threads: Vec<Thread>) {
+    pub(super) fn shows_project(&mut self, threads: Vec<Thread>) {
         self.has_project(3, threads.clone());
         for thread in &threads {
             self.has_chat(thread, 3);
@@ -40,7 +40,7 @@ impl Shown<'_> {
     }
 
     /// An engine that answers `answer`, and what it was asked.
-    fn answers(
+    pub(super) fn answers(
         &mut self,
         answer: impl Fn(&Request) -> Option<Result<Response, ErrorBody>> + 'static,
     ) -> Heard {
@@ -57,33 +57,33 @@ impl Shown<'_> {
     }
 
     /// The keyboard is in the coordinator's message box, as it is when a window comes up.
-    fn types_to_the_coordinator(&mut self) {
+    pub(super) fn types_to_the_coordinator(&mut self) {
         self.view
             .update_in(self.cx, |view, window, cx| view.focus_chat(window, cx));
         self.draws();
     }
 
-    fn keys(&mut self, keys: &str) {
+    pub(super) fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.draws();
     }
 
-    fn beside(&self) -> Option<ThreadId> {
+    pub(super) fn beside(&self) -> Option<ThreadId> {
         self.store
             .read_with(self.cx, |store, _| store.thread_beside().cloned())
     }
 
-    fn active(&self) -> Option<ThreadId> {
+    pub(super) fn active(&self) -> Option<ThreadId> {
         self.store
             .read_with(self.cx, |store, _| store.active_thread().cloned())
     }
 
-    fn types_into(&mut self, words: &str) {
+    pub(super) fn types_into(&mut self, words: &str) {
         self.cx.simulate_input(words);
         self.draws();
     }
 
-    fn double_clicks(&mut self, what: &'static str) {
+    pub(super) fn double_clicks(&mut self, what: &'static str) {
         let at = self.hovers(what);
         let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
         for click_count in [1, 2] {
@@ -105,7 +105,7 @@ impl Shown<'_> {
     }
 }
 
-fn two() -> Vec<Thread> {
+pub(super) fn two() -> Vec<Thread> {
     vec![running("one", "One", 2), running("two", "Two", 1)]
 }
 
@@ -157,8 +157,7 @@ fn what_the_keys_do_is_for_the_chat_the_person_is_in(cx: &mut TestAppContext) {
     app.clicks("project thread One");
     assert_eq!(app.active(), Some(id("one")));
     built::sent();
-    app.view.update(app.cx, |view, cx| view.interrupt(cx));
-    app.draws();
+    app.keys("secondary-.");
     let stops = |sent: Vec<Request>| -> Vec<ThreadId> {
         let stop = |r| match r {
             Request::Interrupt { thread_id, .. } => Some(thread_id),
@@ -174,8 +173,7 @@ fn what_the_keys_do_is_for_the_chat_the_person_is_in(cx: &mut TestAppContext) {
     app.cx.simulate_click(left, gpui::Modifiers::default());
     app.draws();
     assert_eq!(app.active(), Some(id(COORDINATOR)));
-    app.view.update(app.cx, |view, cx| view.interrupt(cx));
-    app.draws();
+    app.keys("secondary-.");
     assert_eq!(stops(built::sent()), [id(COORDINATOR)]);
     // Into the thread again.
     app.clicks("thread beside");
@@ -241,7 +239,7 @@ fn a_thread_beside_is_seen_and_only_while_it_shows(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_agent_that_writes_beside_builds_only_its_own_chat(cx: &mut TestAppContext) {
+fn an_agent_that_writes_beside_builds_nothing_of_the_list(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.shows_project(two());
     app.clicks("project thread One");
@@ -272,6 +270,11 @@ fn a_threads_files_come_up_on_its_own_page(cx: &mut TestAppContext) {
     });
     app.draws();
     assert_eq!(app.selected(), Some(id("one")));
+    let is_file = app.cx.read(|cx| {
+        let tab = app.view.read(cx).panel.read(cx).active_tab(cx);
+        matches!(tab, Some(Tab::File(path)) if path == "a.md")
+    });
+    assert!(is_file, "the file is in front there");
     // Its page has the message box: beside the coordinator is the list.
     app.opens(COORDINATOR);
     assert!(app.sees("chat beside"), "and there it is as it was");
@@ -392,11 +395,18 @@ fn the_list_is_gone_through_with_the_keys(cx: &mut TestAppContext) {
     assert!(app.sees("focus on two"));
     app.keys("secondary-down");
     assert_eq!(app.beside(), Some(id("two")));
-    // Return is for its name, as in a list of files.
+    // Return is for its name, over its chat.
     app.keys("escape");
     app.clicks("search threads");
+    built::sent();
     app.keys("down enter");
-    assert!(app.sees("name field"));
+    app.waits(100);
+    assert!(app.sees("name field") && app.sees("chat beside"));
+    let first = app.beside().unwrap();
+    app.types_into("Another");
+    app.keys("enter");
+    let named = |r: &Request| matches!(r, Request::RenameThread { thread_id, title } if *thread_id == first && title == "Another");
+    assert!(built::sent().iter().any(named));
 }
 
 #[gpui::test]
@@ -426,11 +436,12 @@ fn a_filter_leaves_only_those_threads(cx: &mut TestAppContext) {
 fn a_page_without_threads_says_how_they_come(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.shows_project(vec![]);
+    assert!(app.sees("Threads the coordinator starts show up here."));
     app.clicks("New thread");
     assert!(app.sees("new thread card"));
 }
 
-fn created(thread: &str) -> Response {
+pub(super) fn created(thread: &str) -> Response {
     let role = json!({"kind": "thread", "number": 5, "started_by": "person"});
     Response::Thread {
         thread: member(thread, "New", json!({"role": role, "harness": "codex"})),
@@ -501,7 +512,7 @@ fn a_thread_that_didnt_start_gives_its_words_back(cx: &mut TestAppContext) {
             true => Err(ErrorBody::new(ErrorCode::Internal, "It didn't start.")),
             false => Ok(created("new")),
         }),
-        Request::SendMessage { .. } => Some(Ok(Response::Ok)),
+        Request::SendMessage { .. } | Request::SetThreadHarness { .. } => Some(Ok(Response::Ok)),
         _ => None,
     });
     app.clicks("add to the panel");
@@ -579,7 +590,7 @@ fn the_panel_of_a_project_has_two_tabs_that_stay(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.shows_project(two());
     assert!(app.sees("tab Threads") && app.sees("tab Context"));
-    assert!(!app.sees("tab Artifacts") && !app.sees("close tab Threads"));
+    assert!(!app.sees("close tab Threads"));
     let is_threads = |app: &Shown| {
         app.cx
             .read(|cx| app.view.read(cx).panel.read(cx).active_tab(cx) == Some(Tab::Threads))
@@ -609,6 +620,13 @@ fn the_panel_is_as_wide_as_the_window_allows_until_it_is_dragged(cx: &mut TestAp
     resize(&mut app, 1_600.);
     let roomy = wide(&mut app);
     assert!((478. ..=488.).contains(&roomy), "{roomy}");
+    // Back and forth it loses nothing.
+    for _ in 0..3 {
+        resize(&mut app, 1_300.);
+        assert_eq!(wide(&mut app), snug);
+        resize(&mut app, 1_600.);
+        assert_eq!(wide(&mut app), roomy);
+    }
     // Dragged by its edge.
     let row = app.cx.debug_bounds("project thread One").unwrap();
     let edge = gpui::point(px(1_600. - 488.), row.center().y);
@@ -627,7 +645,19 @@ fn the_panel_is_as_wide_as_the_window_allows_until_it_is_dragged(cx: &mut TestAp
     let dragged = wide(&mut app);
     assert!((dragged - roomy - 60.).abs() < 3., "{dragged}");
     let kept = (app.store).read_with(app.cx, |store, _| store.beside.width);
-    assert!(kept.is_some_and(|kept| (kept - 548.).abs() < 3.), "{kept:?}");
+    assert!(
+        kept.is_some_and(|kept| (kept - 548.).abs() < 3.),
+        "{kept:?}"
+    );
     resize(&mut app, 1_300.);
     assert_eq!(wide(&mut app), dragged, "no window changes it now");
+    // The chat keeps its column, and the panel comes back with the room.
+    resize(&mut app, 1_120.);
+    let narrow = wide(&mut app);
+    let row = app.cx.debug_bounds("project thread One").unwrap();
+    assert!(narrow < dragged - 20., "{narrow}");
+    let chat = f32::from(row.left()) - crate::workspace::SIDEBAR_WIDTH;
+    assert!((420. ..=440.).contains(&chat), "{chat}");
+    resize(&mut app, 1_600.);
+    assert_eq!(wide(&mut app), dragged);
 }

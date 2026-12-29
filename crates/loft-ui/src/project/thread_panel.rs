@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use loft_protocol::{ProjectId, ThreadId};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The bar over the thread.
 pub(crate) const BAR_HEIGHT: f32 = 52.;
@@ -33,8 +33,12 @@ pub(crate) struct Beside {
     is_active: bool,
     /// It was on the screen when the window was last drawn.
     pub(crate) is_drawn: Cell<bool>,
+    /// The panel stood where the coordinator's chat has its place.
+    covers_chat: Cell<bool>,
     /// The panel is as wide as the person dragged it.
     pub(crate) width: Option<f32>,
+    /// Projects whose artifacts the person folded away.
+    pub(crate) folded_shelves: HashSet<ProjectId>,
 }
 
 impl AppStore {
@@ -75,10 +79,47 @@ impl AppStore {
         (is_there && self.pane_at(id).is_none()).then_some(id)
     }
 
+    /// The panel lies over `thread`'s chat, or has its whole place.
+    pub(crate) fn is_covered(&self, thread: &ThreadId) -> bool {
+        self.beside.covers_chat.get()
+            && self.selected.as_ref() == Some(thread)
+            && self.project_shown().is_some()
+    }
+
+    /// The window is drawn with these on the screen. True: something is there again that wasn't.
+    pub(crate) fn note_beside(&self, is_drawn: bool, covers_chat: bool) -> bool {
+        let was_drawn = self.beside.is_drawn.replace(is_drawn);
+        let did_cover = self.beside.covers_chat.replace(covers_chat);
+        (is_drawn && !was_drawn) || (did_cover && !covers_chat)
+    }
+
+    /// Another chat has the window: whoever comes back to a page is in its coordinator's chat.
+    pub(crate) fn beside_was_left(&mut self) {
+        self.beside.is_active = false;
+    }
+
     /// Whether the person sees what happens in `thread`.
     pub(crate) fn is_seen(&self, thread: &ThreadId) -> bool {
-        self.selected.as_ref() == Some(thread)
+        self.selected.as_ref() == Some(thread) && !self.is_covered(thread)
             || self.beside.is_drawn.get() && self.thread_beside() == Some(thread)
+    }
+
+    pub(crate) fn has_folded_shelf(&self, project: &ProjectId) -> bool {
+        self.beside.folded_shelves.contains(project)
+    }
+
+    pub(crate) fn fold_shelf(&mut self, project: ProjectId, is_folded: bool) {
+        match is_folded {
+            true => self.beside.folded_shelves.insert(project),
+            false => self.beside.folded_shelves.remove(&project),
+        };
+    }
+
+    /// Those of projects there are, to be kept for the next start.
+    pub(crate) fn folded_shelves(&self) -> Vec<ProjectId> {
+        let projects = self.workspace.projects.iter().map(|p| &p.id);
+        let folded = projects.filter(|id| self.has_folded_shelf(id));
+        folded.cloned().collect()
     }
 
     /// The person works in the thread beside, or in the chat again.
@@ -140,8 +181,14 @@ impl WorkspaceView {
     /// A thread was opened there: the panel comes out with it, and the keyboard goes to its message box.
     pub(crate) fn show_beside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_tab(crate::panel::Tab::Threads, window, cx);
+        self.type_beside(window, cx);
+        // (After the keys have left it: it would send them to the coordinator.)
         self.panel
             .update(cx, |panel, cx| panel.close_new_thread(window, cx));
+    }
+
+    /// The person works in the thread beside now.
+    pub(crate) fn type_beside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let thread = store.thread_beside().and_then(|id| store.threads.get(id));
         if let Some(thread) = thread.cloned()
@@ -149,8 +196,62 @@ impl WorkspaceView {
         {
             let composer = self.composer_for(&thread, window, cx);
             composer.update(cx, |c, cx| c.focus(window, cx));
+            self.keys_moved(cx);
         }
         self.store.update(cx, |s, cx| s.set_beside_active(true, cx));
+    }
+
+    /// The keyboard went to a message box by itself: a Return that was meant for what had it before sends nothing there.
+    pub(crate) fn keys_moved(&self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let just_came = self.store.read(cx).requests_just_came.clone();
+        let mut just_came = just_came.borrow_mut();
+        if just_came.is_typing(now) {
+            just_came.keys_moved(now);
+        }
+    }
+
+    /// The panel has the whole page, or stands beside the chat again. Nobody types into a chat that is out of sight.
+    pub(crate) fn panel_was_maximized(
+        &mut self,
+        is_whole: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_whole && self.beside(cx).is_some() {
+            self.type_beside(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// What had the keyboard is gone from a project's page. Whether its chat has it now.
+    pub(crate) fn chat_takes_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let store = self.store.read(cx);
+        let is_there = store.project_shown().is_some()
+            && !(store.automations_open || store.inbox_open || store.board_open);
+        let is_seen = store.selected.as_ref().is_some_and(|id| store.is_seen(id));
+        if !is_there || !is_seen || window.last_input_was_touch() {
+            return false;
+        }
+        self.focus_chat(window, cx);
+        true
+    }
+
+    /// A thread gets another name where it is read: over its chat, in the panel.
+    pub(crate) fn rename_beside(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = id.clone();
+        self.store.update(cx, |s, cx| s.open_beside(open, cx));
+        // (Once it has come: its message box takes the keyboard.)
+        cx.defer_in(window, move |this, window, cx| {
+            if this.store.read(cx).thread_beside() == Some(&id) {
+                this.start_rename_beside(id, window, cx);
+            }
+        });
     }
 
     /// Esc on a project's page, from what lies on top to what lies under it. False: there was nothing to leave.
@@ -286,8 +387,10 @@ impl WorkspaceView {
                 .into_any_element(),
             None => {
                 let tip = match thread.number() {
-                    Some(number) => format!("t{number} · {}", thread.title),
-                    None => thread.title.clone(),
+                    Some(number) => {
+                        format!("t{number} · {}", super::thread_row::one_line(&thread.title))
+                    }
+                    None => super::thread_row::one_line(&thread.title),
                 };
                 let place = div().id("thread-beside-title");
                 #[cfg(all(test, feature = "test-support"))]

@@ -336,6 +336,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_page_of(&thread_id, cx);
         let store = self.store.read(cx);
         let Some(project_id) = store
             .workspace

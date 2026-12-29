@@ -542,9 +542,14 @@ fn a_time_is_as_short_as_it_can_be() {
     assert_eq!(then(Duration::seconds(59)), "now");
     // A clock that runs ahead.
     assert_eq!(then(Duration::seconds(-90)), "now");
+    assert_eq!(then(Duration::seconds(60)), "1m");
     assert_eq!(then(Duration::minutes(5)), "5m");
+    assert_eq!(then(Duration::minutes(60)), "1h");
     assert_eq!(then(Duration::hours(23)), "23h");
+    assert_eq!(then(Duration::hours(24)), "Mon");
     assert_eq!(then(Duration::days(2)), "Sun");
+    // From six days on a weekday could be taken for the coming one.
+    assert_eq!(then(Duration::days(6)), "23 Dec");
     assert_eq!(then(Duration::days(10)), "19 Dec");
     assert_eq!(then(Duration::days(400)), "Nov 2025");
     assert_eq!(ago(i64::MIN, now), "");

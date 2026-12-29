@@ -6,7 +6,11 @@ use super::WorkspaceView;
 use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::{App, Context, Entity, Window};
 use loft_protocol::{ArtifactId, ThreadId};
-use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 struct Side {
     open: bool,
@@ -33,6 +37,8 @@ pub(crate) struct Sides {
     /// What `width` is the width of, and how wide the others were.
     name: &'static str,
     widths: HashMap<&'static str, f32>,
+    /// What `width` was made to fit the window, and what it would be with more room.
+    fitted: Option<(f32, f32)>,
 }
 
 /// The panel beside a project's page.
@@ -53,6 +59,13 @@ const LEAST: f32 = 320.;
 const MOST: f32 = 600.;
 /// The coordinator's chat keeps so much beside it.
 pub(super) const PROJECT_CHAT_MIN: f32 = 420.;
+/// In a window narrower than this the list, or a thread, lies over the chat instead of beside it.
+pub(super) const NARROW: f32 = 1_100.;
+/// So much of the chat is to be seen beside it then.
+pub(super) const STRIP: f32 = 44.;
+/// An artifact stands beside the chat from this window and this room on. Else it has the chat's place.
+pub(super) const MADE_WINDOW: f32 = 760.;
+pub(super) const MADE_ROOM: f32 = MADE_LEAST + PROJECT_CHAT_MIN;
 /// An artifact has this share of the room, and at least so much.
 const MADE_SHARE: f32 = 0.55;
 const MADE_LEAST: f32 = 480.;
@@ -97,6 +110,7 @@ impl Default for Sides {
             turned: false,
             name: "",
             widths: HashMap::new(),
+            fitted: None,
         }
     }
 }
@@ -109,18 +123,39 @@ impl Sides {
     /// The panel that shows is this one, as wide as it was left. `first`: it wasn't out yet.
     pub(super) fn named(&mut self, name: &'static str, first: f32) {
         if self.name != name {
+            self.unfit();
             if self.width.get() > 0. {
                 self.widths.insert(self.name, self.width.get());
             }
             self.name = name;
-            self.width.set(self.widths.get(name).copied().unwrap_or(first));
+            self.width
+                .set(self.widths.get(name).copied().unwrap_or(first));
         } else if self.width.get() <= 0. {
             self.width.set(first);
         }
     }
 
+    /// No narrower and no wider than the window has room for now. With more room it is again as wide as it was left.
+    pub(super) fn fit(&mut self, least: f32, most: f32) {
+        self.unfit();
+        let wanted = self.width.get();
+        let fits = wanted.clamp(least, most);
+        self.width.set(fits);
+        self.fitted = Some((fits, wanted));
+    }
+
+    /// As wide as it was left, whatever the room, unless it was dragged since.
+    fn unfit(&mut self) {
+        if let Some((fits, wanted)) = self.fitted.take()
+            && self.width.get() == fits
+        {
+            self.width.set(wanted);
+        }
+    }
+
     fn turn_to(&mut self, project: bool) {
         if self.on_project != project {
+            self.unfit();
             self.on_project = project;
             std::mem::swap(&mut self.open, &mut self.other.open);
             std::mem::swap(&mut self.width, &mut self.other.width);
@@ -151,14 +186,19 @@ impl WorkspaceView {
     }
 
     /// The person let go of the panel's edge. On a project's page it stays so wide, next time too.
-    pub(super) fn panel_was_dragged(&mut self, state: &Entity<ResizableState>, cx: &mut Context<Self>) {
+    pub(super) fn panel_was_dragged(
+        &mut self,
+        state: &Entity<ResizableState>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(width) = state.read(cx).sizes().get(1).map(|w| f32::from(*w)) else {
             return;
         };
         self.sides.width.set(width);
         if self.sides.name.starts_with("project-panel") {
             self.sides.widths.insert("project-panel", width);
-            self.store.update(cx, |store, _| store.beside.width = Some(width));
+            self.store
+                .update(cx, |store, _| store.beside.width = Some(width));
             cx.defer(crate::windows::save_session);
         }
         cx.notify();
@@ -229,7 +269,10 @@ mod tests {
         let wide = |room, chosen| on_a_project(room, chosen, false).first;
         assert_eq!((wide(1_259., None), wide(1_260., None)), (420., 488.));
         // Dragged, it follows no window.
-        assert_eq!((wide(900., Some(500.)), wide(2_000., Some(500.))), (500., 500.));
+        assert_eq!(
+            (wide(900., Some(500.)), wide(2_000., Some(500.))),
+            (500., 500.)
+        );
         // Whatever the file of an earlier session says.
         assert_eq!((wide(900., Some(-4.)), wide(900., Some(9e9))), (320., 600.));
         assert_eq!(on_a_project(1_000., Some(500.), true).first, 550.);
@@ -245,6 +288,28 @@ mod tests {
         assert_eq!(sides.width.get(), 550.);
         sides.named("a", 420.);
         assert_eq!(sides.width.get(), 400.);
+    }
+
+    #[test]
+    fn a_window_that_was_narrow_for_a_while_leaves_the_width_as_it_was() {
+        let mut sides = Sides::default();
+        sides.named("a", 420.);
+        sides.width.set(550.);
+        for (most, is) in [(600., 550.), (380., 380.), (330., 330.), (600., 550.)] {
+            sides.fit(320., most);
+            assert_eq!(sides.width.get(), is);
+        }
+        // Another one in between.
+        sides.fit(320., 380.);
+        sides.named("b", 500.);
+        sides.named("a", 420.);
+        sides.fit(320., 600.);
+        assert_eq!(sides.width.get(), 550.);
+        // Dragged while the window is narrow: that is what counts.
+        sides.fit(320., 380.);
+        sides.width.set(350.);
+        sides.fit(320., 600.);
+        assert_eq!(sides.width.get(), 350.);
     }
 
     #[test]

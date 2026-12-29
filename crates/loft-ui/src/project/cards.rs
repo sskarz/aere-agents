@@ -429,7 +429,7 @@ fn waits(
             let (store, id) = (store.clone(), asks.thread.clone());
             button("Open").primary().on_click(move |_, _, cx| {
                 let id = id.clone();
-                store.update(cx, |s, cx| s.select_thread(id, cx));
+                store.update(cx, |s, cx| s.open_beside(id, cx));
             })
         });
     let thread = there.workspace.thread(&asks.thread);
@@ -542,7 +542,7 @@ fn away_line(
                     store.update(cx, |s, cx| {
                         // One that was deleted since has nothing to show.
                         if s.workspace.thread(&id).is_some() {
-                            s.select_thread(id, cx);
+                            s.open_beside(id, cx);
                         }
                     });
                 }

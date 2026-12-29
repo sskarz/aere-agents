@@ -24,7 +24,6 @@ use crate::store::AppStore;
 use gpui_kit::{App, Entity};
 use loft_protocol::ErrorBody;
 
-
 /// Where a note or a comment is written: a shortcut pressed there answers no request.
 pub(crate) const KEY_CONTEXT: &str = "Made";
 

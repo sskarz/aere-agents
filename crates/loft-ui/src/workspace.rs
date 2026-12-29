@@ -93,7 +93,7 @@ pub use compose::QuoteSelection;
 pub use dictation::Dictate;
 
 const CONTEXT: &str = "Workspace";
-const SIDEBAR_WIDTH: f32 = 246.;
+pub(crate) const SIDEBAR_WIDTH: f32 = 246.;
 pub(crate) const HEADER_HEIGHT: f32 = 52.;
 /// What the window's upper right corner takes of the strip that ends there
 /// ([`WorkspaceView::corner`]).
@@ -407,7 +407,12 @@ impl WorkspaceView {
                 crate::panel::PanelEvent::AddToMessage(thread_id, text) => {
                     this.add_terminal_selection(thread_id, text, window, cx)
                 }
-                crate::panel::PanelEvent::Maximized(_) => cx.notify(),
+                crate::panel::PanelEvent::Maximized(is_whole) => {
+                    this.panel_was_maximized(*is_whole, window, cx)
+                }
+                crate::panel::PanelEvent::RenameThread(id) => {
+                    this.rename_beside(id.clone(), window, cx)
+                }
                 crate::panel::PanelEvent::ShowPanel => {
                     this.open_panel();
                     cx.notify();
@@ -496,7 +501,11 @@ impl WorkspaceView {
                 this.actions_bar.stale();
                 cx.notify()
             }),
-            cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !this.chat_takes_keys(window, cx) {
+                    this.focus.focus(window, cx);
+                }
+            }),
             cx.observe_keystrokes(|this, _, _, cx| {
                 let now = cx.background_executor().now();
                 let just_came = this.store.read(cx).requests_just_came.clone();
@@ -843,6 +852,7 @@ impl WorkspaceView {
                 );
             }
             StoreEvent::OpenedBeside => self.show_beside(window, cx),
+            StoreEvent::DoneBeside => self.leave_beside(window, cx),
             StoreEvent::CommandsUpdated => {
                 if let Some(tid) = self.store.read(cx).active_thread().cloned()
                     && let Some(composer) = self.composers.get(&tid).cloned()
@@ -965,7 +975,9 @@ impl WorkspaceView {
                 let store = self.store.read(cx);
                 let found = store.workspace.projects.iter().find(|p| p.name == name);
                 if let Some(id) = found.map(|p| p.id.clone()) {
-                    self.store.update(cx, |s, cx| s.open_project(id, cx));
+                    // (Not in the frame that still draws the other chat: that would stay as a pane.)
+                    let store = self.store.clone();
+                    cx.defer(move |cx| store.update(cx, |s, cx| s.open_project(id, cx)));
                 }
             }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
@@ -2692,6 +2704,11 @@ impl WorkspaceView {
                             cx.notify();
                         }
                     }
+                    // However the keyboard came here: what the keys do is for this chat.
+                    InputEvent::Focus => this.store.update(cx, |s, cx| {
+                        let is_beside = s.thread_beside() == Some(&thread_id);
+                        s.set_beside_active(is_beside, cx);
+                    }),
                     InputEvent::Blur if this.completion.take().is_some() => cx.notify(),
                     _ => {}
                 },
@@ -2767,11 +2784,16 @@ impl WorkspaceView {
             && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
             && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty())
             && self.diff_notes.get(thread_id).is_none_or(|n| n.is_empty());
-        let asked = self
-            .selected_model(cx)
-            .is_some_and(|m| m.open_requests().next().is_some());
+        let thread = self.store.read(cx).threads.get(thread_id);
+        let model = thread.and_then(|t| t.read(cx).model.as_ref());
+        let asked = model.is_some_and(|m| m.open_requests().next().is_some());
         if empty && asked {
-            self.answer(loft_protocol::DecisionKind::AllowOnce, window, cx);
+            self.answer_in(
+                thread_id,
+                loft_protocol::DecisionKind::AllowOnce,
+                window,
+                cx,
+            );
             return;
         }
         self.submit(thread_id, composer, window, cx, true);
@@ -2836,10 +2858,12 @@ impl WorkspaceView {
                     true
                 }
                 "/diff" => {
+                    self.show_page_of(thread_id, cx);
                     self.open_tab(Tab::Changes, window, cx);
                     true
                 }
                 "/verify" => {
+                    self.show_page_of(thread_id, cx);
                     self.run_verify(window, cx);
                     true
                 }
@@ -2868,10 +2892,12 @@ impl WorkspaceView {
                     true
                 }
                 "/btw" => {
+                    self.show_page_of(thread_id, cx);
                     self.open_btw(None, window, cx);
                     true
                 }
                 other if other.starts_with("/btw ") => {
+                    self.show_page_of(thread_id, cx);
                     let q = other.trim_start_matches("/btw ").trim().to_owned();
                     self.open_btw((!q.is_empty()).then_some(q), window, cx);
                     true
@@ -3586,15 +3612,6 @@ impl WorkspaceView {
             .unwrap_or(false)
     }
 
-    fn selected_model<'a>(
-        &self,
-        cx: &'a gpui_kit::App,
-    ) -> Option<&'a loft_client::model::ThreadModel> {
-        let store = self.store.read(cx);
-        let thread = store.threads.get(store.active_thread()?)?;
-        thread.read(cx).model.as_ref()
-    }
-
     /// The forms for `thread`'s open questions and plans, made as they
     /// open; forms whose request closed are dropped.
     fn ask_forms_for(
@@ -3678,6 +3695,19 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(thread) = self.store.read(cx).active_thread().cloned() {
+            self.answer_in(&thread, decision, window, cx);
+        }
+    }
+
+    /// The one that is open in `thread`.
+    fn answer_in(
+        &mut self,
+        thread: &ThreadId,
+        decision: loft_protocol::DecisionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gpui_kit::component::WindowExt as _;
         // The card is drawn, but behind something.
         if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
@@ -3690,6 +3720,7 @@ impl WorkspaceView {
             crate::panel::page::KEY_CONTEXT,
             crate::panel::device::KEY_CONTEXT,
             crate::project::KEY_CONTEXT,
+            crate::project::threads::KEY_CONTEXT,
         ];
         let within = window.context_stack();
         if (within.iter()).any(|at| elsewhere.iter().any(|name| at.contains(name))) {
@@ -3697,8 +3728,9 @@ impl WorkspaceView {
             return;
         }
         let on_screen = self.store.read(cx).requests_on_screen.clone();
-        let Some(req) = self
-            .selected_model(cx)
+        let thread = self.store.read(cx).threads.get(thread);
+        let model = thread.and_then(|t| t.read(cx).model.as_ref());
+        let Some(req) = model
             .and_then(|m| m.request_for_key(&on_screen.borrow(), decision))
             .cloned()
         else {
@@ -4775,6 +4807,15 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// A command typed in the thread beside a project's chat, whose answer comes in the side panel, is answered on the thread's own page.
+    pub(crate) fn show_page_of(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        if self.store.read(cx).thread_beside() == Some(thread) {
+            let id = thread.clone();
+            self.store.update(cx, |s, cx| s.select_thread(id, cx));
+            self.sync_sides(cx);
+        }
+    }
+
     pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tid) = self.store.read(cx).selected.clone() else {
             return;
@@ -4789,7 +4830,7 @@ impl WorkspaceView {
         let active = self.active_project(cx);
         let project_id = active.as_ref().map(|(id, _)| id.clone());
         let project_name = active.map(|(_, name)| name);
-        let thread_id = self.store.read(cx).selected.clone();
+        let thread_id = self.store.read(cx).active_thread().cloned();
         crate::context_inspector::open(
             self.store.clone(),
             project_id,
@@ -5274,8 +5315,8 @@ impl WorkspaceView {
             .clone();
         // (What an agent shows of its browser and devices belongs to the page's own chat.)
         let store = self.store.read(cx);
-        let is_elsewhere = store.active_thread() != store.selected.as_ref();
-        let is_main = !self.rendering_beside && (self.rendering_focused || is_elsewhere);
+        let is_main =
+            !self.rendering_beside && store.selected.as_ref() == Some(&thread.read(cx).id);
         let preview: Vec<AnyElement> = if is_main {
             let browser = self.browser_preview_card(p, window, cx);
             let device = self.device_preview_card(p, browser.is_some(), window, cx);
@@ -6919,12 +6960,19 @@ impl Render for WorkspaceView {
         // Not enough for both at a usable width: the panel takes the
         // conversation's place, as when it is asked to fill the window,
         // rather than squeeze the conversation to a sliver.
-        let cramped = room < CONVERSATION_MIN + PANEL_FLOOR;
+        // A project's list or thread lies over its chat before that.
+        let list = self.sides.on_project && !phone && !self.panel.read(cx).shows_made(cx);
+        let cramped = match (list, self.sides.on_project) {
+            (true, _) => room < sides::SNUG + sides::STRIP,
+            (false, true) => width < sides::MADE_WINDOW || room < sides::MADE_ROOM,
+            (false, false) => room < CONVERSATION_MIN + PANEL_FLOOR,
+        };
         // (Beside several chats it would take the place of one.)
         let panes = self.store.read(cx).layout.len().max(1) as f32;
         let all_panes = room < panes * PANE_MIN_W + sides::SNUG;
         self.sides.cramped = cramped || (panes > 1. && all_panes);
         let show_panel = self.sides.is_out() && header_title.is_some();
+        let lies_over = list && width < sides::NARROW && panes <= 1.;
         let show_dock = self.dock_open && header_title.is_some();
         if show_dock && self.panel.read(cx).dock_len(cx) == 0 {
             // A thread picked with the dock open gets a shell of its own.
@@ -6949,13 +6997,11 @@ impl Render for WorkspaceView {
         });
         // A project's thread that is open there stands over the list.
         let over = self.beside(cx).filter(|_| show_panel);
-        let is_new = !self.store.read(cx).beside.is_drawn.replace(over.is_some());
-        if is_new && let Some(thread) = &over {
-            // What happened in it meanwhile is on the screen now.
-            let (store, id) = (self.store.clone(), thread.read(cx).id.clone());
-            if store.read(cx).unread.contains(&id) {
-                cx.defer(move |cx| store.update(cx, |s, cx| s.see(vec![id], cx)));
-            }
+        let covers_chat = maximized && self.sides.on_project;
+        if (self.store.read(cx)).note_beside(over.is_some(), covers_chat) {
+            // What happened there meanwhile is on the screen now.
+            let store = self.store.clone();
+            cx.defer(move |cx| store.update(cx, |s, cx| s.see_shown(cx)));
         }
         let over = over.map(|thread| {
             div()
@@ -6993,13 +7039,22 @@ impl Render for WorkspaceView {
         let is_wide = self.sides.on_project && self.panel.read(cx).shows_made(cx);
         let project_sides = self.sides.on_project.then(|| {
             // (A sidebar on its way doesn't count: the panel would jump half-way.)
-            let sidebar = if self.sidebar_open && !phone { SIDEBAR_WIDTH } else { 0. };
+            let sidebar = if self.sidebar_open && !phone {
+                SIDEBAR_WIDTH
+            } else {
+                0.
+            };
             let chosen = self.store.read(cx).beside.width;
             sides::on_a_project(width - sidebar, chosen, is_wide)
         });
         let (panel_name, panel_min, panel_max) = match &project_sides {
             Some(own) => {
-                let max = (room - sides::PROJECT_CHAT_MIN).max(PANEL_FLOOR);
+                let left = if lies_over {
+                    sides::STRIP
+                } else {
+                    sides::PROJECT_CHAT_MIN
+                };
+                let max = (room - left).max(PANEL_FLOOR);
                 let max = max.min(own.most);
                 (own.name, max.min(own.least), max)
             }
@@ -7011,10 +7066,7 @@ impl Render for WorkspaceView {
         if show_panel && !maximized {
             let first = project_sides.map_or_else(|| default_panel_width(room), |own| own.first);
             self.sides.named(panel_name, first);
-        }
-        if show_panel && !maximized {
-            let width = &self.sides.width;
-            width.set(width.get().clamp(panel_min, panel_max));
+            self.sides.fit(panel_min, panel_max);
         }
         let corner = self.corner(header_title.is_some(), &p, window, cx);
         let header = self.render_header(header_title, beside, &p, window, cx);
@@ -7110,7 +7162,11 @@ impl Render for WorkspaceView {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &CloseInnermost, window, cx| this.close_innermost(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &CloseInnermost, window, cx| {
+                    this.close_innermost(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ReopenChat, _, cx| {
                 this.store.update(cx, |s, cx| s.reopen_chat(cx))
             }))
@@ -7262,7 +7318,37 @@ impl Render for WorkspaceView {
                                         .children(panel_slot.take()),
                                 )
                             })
-                            .when(!maximized && panel_sliding, |d| {
+                            .when(!maximized && lies_over, |d| {
+                                let width = self.sides.width.get();
+                                let panel = h_flex()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(px((panel_amount - 1.) * (width + ink::SHADOW)))
+                                    .occlude()
+                                    .child(ink::edge_shadow(&p))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .h_full()
+                                            .w(px(width))
+                                            .bg(p.background)
+                                            .border_l_1()
+                                            .border_color(p.foreground)
+                                            .children(panel_slot.take()),
+                                    );
+                                d.child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .children(body_slot.take())
+                                        .when(panel_amount > 0., |d| d.child(panel)),
+                                )
+                            })
+                            .when(!maximized && !lies_over && panel_sliding, |d| {
                                 // Mid-slide: a plain row at the panel's width.
                                 let shown = self.sides.width.get() * panel_amount;
                                 // A web page is a native view (or the picture of
@@ -7315,7 +7401,7 @@ impl Render for WorkspaceView {
                                         .child(panel),
                                 )
                             })
-                            .when(!maximized && !panel_sliding, |d| {
+                            .when(!maximized && !lies_over && !panel_sliding, |d| {
                                 // A box holding exactly the room under the header:
                                 // the group is "100% tall", and would otherwise
                                 // count the header too (and grow with tall content),
@@ -7324,48 +7410,53 @@ impl Render for WorkspaceView {
                                     div().flex_1().min_h_0().w_full().child(
                                         // (Which remembers its width by this name.)
                                         h_resizable(panel_name)
-                                        .on_resize(cx.listener(|this, state, _, cx| {
-                                            this.panel_was_dragged(state, cx)
-                                        }))
-                                        .child(
-                                            resizable_panel()
-                                                // Beside the panel, the
-                                                // conversation keeps a width
-                                                // it can be read and written
-                                                // at; alone, it has the lot.
-                                                .when(show_panel, |d| {
-                                                    d.size_range(px(conversation_min)..px(100_000.))
-                                                })
-                                                .children(body_slot.take()),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .size(px(self.sides.width.get()))
-                                                .size_range(px(panel_min)..px(panel_max))
-                                                // (An artifact keeps its share.)
-                                                .when(keeps_width, |d| d.fixed())
-                                                .visible(show_panel)
-                                                .child(
-                                                    div()
-                                                        .size_full()
-                                                        .relative()
-                                                        .border_l_1()
-                                                        .border_color(p.border)
-                                                        .children(panel_slot.take())
-                                                        .child(
-                                                            gpui_kit::canvas(
-                                                                move |bounds, _, _| {
-                                                                    panel_width.set(f32::from(
-                                                                        bounds.size.width,
-                                                                    ))
-                                                                },
-                                                                |_, _, _, _| {},
-                                                            )
-                                                            .absolute()
-                                                            .size_full(),
-                                                        ),
-                                                ),
-                                        ),
+                                            .on_resize(cx.listener(|this, state, _, cx| {
+                                                this.panel_was_dragged(state, cx)
+                                            }))
+                                            .child(
+                                                resizable_panel()
+                                                    // Beside the panel, the
+                                                    // conversation keeps a width
+                                                    // it can be read and written
+                                                    // at; alone, it has the lot.
+                                                    .when(show_panel, |d| {
+                                                        d.size_range(
+                                                            px(conversation_min)..px(100_000.),
+                                                        )
+                                                    })
+                                                    .children(body_slot.take()),
+                                            )
+                                            .child(
+                                                resizable_panel()
+                                                    .size(px(self.sides.width.get()))
+                                                    .size_range(px(panel_min)..px(panel_max))
+                                                    // (An artifact keeps its share.)
+                                                    .when(keeps_width, |d| d.fixed())
+                                                    .visible(show_panel)
+                                                    .child(
+                                                        div()
+                                                            .size_full()
+                                                            .relative()
+                                                            .border_l_1()
+                                                            .border_color(p.border)
+                                                            .children(panel_slot.take())
+                                                            .child(
+                                                                gpui_kit::canvas(
+                                                                    move |bounds, _, _| {
+                                                                        // (Its edge, a pixel, is outside of this.)
+                                                                        panel_width.set(
+                                                                            f32::from(
+                                                                                bounds.size.width,
+                                                                            ) + 1.,
+                                                                        );
+                                                                    },
+                                                                    |_, _, _, _| {},
+                                                                )
+                                                                .absolute()
+                                                                .size_full(),
+                                                            ),
+                                                    ),
+                                            ),
                                     ),
                                 )
                             })

@@ -206,6 +206,10 @@ impl ThreadsView {
                 // Shown for a search or a thread anyway: nothing to fold.
                 if this.look.query.is_empty() && this.shelf.made_by.is_none() {
                     this.shelf.is_folded = !this.shelf.is_folded;
+                    let (project, is_folded) = (this.project.clone(), this.shelf.is_folded);
+                    this.store
+                        .update(cx, |s, _| s.fold_shelf(project, is_folded));
+                    cx.defer(crate::windows::save_session);
                     this.list_again(false, cx);
                 }
             }));
@@ -451,9 +455,7 @@ impl ThreadsView {
             )
             .children(badge)
             .children(self.focus_mark(&Target::Artifact(id.clone()), p, window))
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(words.clone()).build(window, cx)
-            })
+            .tooltip(super::thread_row::tip(words))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let artifact_id = artifact_id.clone();
                 (this.store).update(cx, |_, cx| {

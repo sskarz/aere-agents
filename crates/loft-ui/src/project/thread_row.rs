@@ -5,7 +5,7 @@
 use super::artifacts::kind_icon;
 use super::list::{Group, Line, Pull, Row, ago};
 use super::search::Query;
-use super::threads::{Target, ThreadsView};
+use super::threads::{ListEvent, Target, ThreadsView};
 use crate::press::ClaimsPress as _;
 use crate::store::StoreEvent;
 use crate::theme::Palette;
@@ -278,15 +278,40 @@ fn copy(text: String, store: &gpui_kit::Entity<crate::store::AppStore>, cx: &mut
 }
 
 /// A name on one line, whatever it holds.
+/// A name is as long as this where it stands by itself.
+const NAME_CHARACTERS: usize = 200;
+
 pub(crate) fn one_line(words: &str) -> String {
-    words.split_whitespace().collect::<Vec<_>>().join(" ")
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::command_text::words_on_a_line(&words, NAME_CHARACTERS)
 }
 
+const EMPTY: &str = "Threads the coordinator starts show up here.";
+
+fn empty_words() -> gpui_kit::Div {
+    let words = div();
+    #[cfg(all(test, feature = "test-support"))]
+    let words = words.debug_selector(|| EMPTY.into());
+    words
+}
+
+/// A search that finds nothing.
+pub(super) fn nothing_matches(query: &str) -> String {
+    format!("Nothing matches “{query}”.")
+}
+
+/// What the pointer says after a moment over something. It would cover a menu that is open there.
 pub(crate) fn tip(
     words: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView {
     let words = words.into();
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(words.clone()).build(window, cx)
+    move |window, cx| {
+        let keys = window.context_stack();
+        if keys.iter().any(|context| context.contains("PopupMenu")) {
+            return cx.new(|_| gpui_kit::EmptyView).into();
+        }
+        gpui_kit::component::tooltip::Tooltip::new(words.clone()).build(window, cx)
+    }
 }
 
 /// A button of words, as this list has them where it is empty.
@@ -414,13 +439,13 @@ impl ThreadsView {
                     .text_color(p.muted_foreground)
                     .child(crate::ink::mark(&aere_ink::TRAIL, p.muted_foreground))
                     .child(
-                        div()
+                        empty_words()
                             .absolute()
                             .top(px(52.))
                             .left(px(24.))
                             .right(px(24.))
                             .text_center()
-                            .child("Threads the coordinator starts show up here."),
+                            .child(EMPTY),
                     )
                     .child(
                         div().absolute().top(px(96.)).child(
@@ -435,7 +460,7 @@ impl ThreadsView {
             }
             Row::NoMatch(_) | Row::NoFiltered => {
                 let words = match &self.rows[ix] {
-                    Row::NoMatch(query) => format!("Nothing matches “{query}”."),
+                    Row::NoMatch(query) => nothing_matches(query),
                     _ => "No threads match this filter.".into(),
                 };
                 let is_search = matches!(self.rows[ix], Row::NoMatch(_));
@@ -513,28 +538,21 @@ impl ThreadsView {
         let id = line.id.clone();
         let colors = Colors::of(p);
         let asks = line.group == Group::NeedsYou;
-        let field = (self.renaming.as_ref()).filter(|(of, ..)| *of == id);
-        let field = field.map(|(_, field, _)| field.clone());
-        let is_editing = field.is_some();
-        let title = match field {
-            Some(field) => div().flex_1().min_w_0().child(field).into_any_element(),
-            None => div()
-                .flex_initial()
-                .min_w_0()
-                .truncate()
-                .text_size(px(15.))
-                .line_height(px(20.))
-                .font_weight(match line.group {
-                    Group::Resolved => FontWeight::MEDIUM,
-                    _ => FontWeight::SEMIBOLD,
-                })
-                .child(marked(
-                    &line.shown_title(&self.look.query),
-                    &self.look.query,
-                    p,
-                ))
-                .into_any_element(),
-        };
+        let title = div()
+            .flex_initial()
+            .min_w_0()
+            .truncate()
+            .text_size(px(15.))
+            .line_height(px(20.))
+            .font_weight(match line.group {
+                Group::Resolved => FontWeight::MEDIUM,
+                _ => FontWeight::SEMIBOLD,
+            })
+            .child(marked(
+                &line.shown_title(&self.look.query),
+                &self.look.query,
+                p,
+            ));
         let end = div()
             .flex_none()
             .flex()
@@ -670,15 +688,14 @@ impl ThreadsView {
             .child(status)
             .children(hanging)
             .children(self.focus_mark(&Target::Thread(id.clone()), p, window))
-            .when(!is_editing, |d| {
-                d.tooltip(tip(words)).on_drag(
-                    DraggedThread {
-                        id: id.clone(),
-                        title: line.title.clone(),
-                    },
-                    |d, _, _, cx| cx.new(|_| d.clone()),
-                )
-            })
+            .tooltip(tip(words))
+            .on_drag(
+                DraggedThread {
+                    id: id.clone(),
+                    title: line.title.clone(),
+                },
+                |d, _, _, cx| cx.new(|_| d.clone()),
+            )
             .on_click(cx.listener({
                 let id = id.clone();
                 move |this, e: &gpui_kit::ClickEvent, _, cx| {
@@ -691,8 +708,8 @@ impl ThreadsView {
             return row.into_any_element();
         };
         let view = cx.weak_entity();
-        let rename = move |id, window: &mut Window, cx: &mut App| {
-            _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
+        let rename = move |id, _: &mut Window, cx: &mut App| {
+            _ = view.update(cx, |_, cx| cx.emit(ListEvent::Rename(id)));
         };
         row.context_menu(super::thread_panel::menu(
             thread,
@@ -892,8 +909,8 @@ pub(super) fn time_stands_for(
         match age {
             // (A clock elsewhere may be ahead.)
             ..0 => Some(MINUTE),
-            ..HOUR => Some(MINUTE - age % MINUTE),
-            ..DAY => Some(HOUR - age % HOUR),
+            0..HOUR => Some(MINUTE - age % MINUTE),
+            HOUR..DAY => Some(HOUR - age % HOUR),
             // A weekday or a date stays until the next one: once an hour is enough to see it.
             _ if age < 7 * DAY => Some(HOUR),
             _ => None,
@@ -961,6 +978,8 @@ mod tests {
         assert_eq!(stands(&[30]), Some(Duration::from_secs(30)));
         assert_eq!(stands(&[3_600 * 2 + 60]), Some(Duration::from_secs(3_540)));
         assert_eq!(stands(&[3_600 * 2 + 60, 119]), Some(Duration::from_secs(1)));
+        // A weekday becomes a date.
+        assert_eq!(stands(&[2 * 86_400]), Some(Duration::from_secs(3_600)));
         // Nothing runs for what is old.
         assert_eq!(stands(&[86_400 * 40]), None);
         assert_eq!(stands(&[-500]), Some(Duration::from_secs(60)));

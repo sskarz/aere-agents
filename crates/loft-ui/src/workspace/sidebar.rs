@@ -357,8 +357,7 @@ impl WorkspaceView {
     /// A project: a click opens its page, a second one renames it.
     fn project_row(&self, of: &OfProject, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let project = of.project;
-        let menu =
-            || {
+        let menu = || {
             let view = cx.entity().downgrade();
             let rename = WorkspaceView::start_project_rename;
             side_menus::project_menu(project, of.is_open, &self.store, view, rename)

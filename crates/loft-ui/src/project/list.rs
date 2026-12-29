@@ -241,6 +241,9 @@ fn pull_address(text: &str) -> Option<(&str, u64)> {
 fn named_pulls(text: &str) -> Vec<Pull> {
     let mut found: Vec<Pull> = Vec::new();
     for (at, _) in text.match_indices(GITHUB) {
+        if found.len() == MOST_PULLS {
+            return found;
+        }
         if let Some((base, number)) = pull_address(&text[at..])
             && !found.iter().any(|pull| pull.number == number)
         {
@@ -261,6 +264,9 @@ fn named_pulls(text: &str) -> Vec<Pull> {
             None => was_pr.then_some(word),
         };
         was_pr = is_pr;
+        if found.len() == MOST_PULLS {
+            break;
+        }
         let number = digits.and_then(|digits| {
             let end = digits.len()
                 - digits
@@ -280,7 +286,6 @@ fn named_pulls(text: &str) -> Vec<Pull> {
             });
         }
     }
-    found.truncate(MOST_PULLS);
     found
 }
 
@@ -536,7 +541,8 @@ impl<'a> Read<'a> {
                 found.push(line);
             }
         }
-        index.retain(|id, _| self.threads.iter().any(|(_, t)| t.id == *id));
+        let there: HashSet<&ThreadId> = self.threads.iter().map(|(_, t)| &t.id).collect();
+        index.retain(|id, _| there.contains(id));
         found.sort_by(|a, b| {
             let newest = b.changed_at_ms.cmp(&a.changed_at_ms);
             newest.then_with(|| a.title.cmp(&b.title))
@@ -622,7 +628,12 @@ impl<'a> Read<'a> {
                 Row::Thread(line) => match left.remove(&line.id) {
                     Some((group, thread)) => {
                         let new = self.line(group, thread);
-                        let same = new.pulls.len() == line.pulls.len();
+                        // (Its state may change, never where a press on it leads.)
+                        let leads = |line: &Line| -> Vec<(u64, Option<String>)> {
+                            let pulls = line.pulls.iter();
+                            pulls.map(|pull| (pull.number, pull.url.clone())).collect()
+                        };
+                        let same = leads(&new) == leads(line);
                         Row::Thread(Box::new(Line {
                             pulls: if same { new.pulls } else { line.pulls.clone() },
                             branch: line.branch.clone(),
@@ -749,8 +760,8 @@ pub(crate) fn ago(at_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
     const DAY: i64 = 86_400;
     match seconds {
         ..60 => "now".into(),
-        ..3_600 => format!("{}m", seconds / 60),
-        ..DAY => format!("{}h", seconds / 3_600),
+        60..3_600 => format!("{}m", seconds / 60),
+        3_600..DAY => format!("{}h", seconds / 3_600),
         _ if seconds < 6 * DAY => at.format("%a").to_string(),
         _ if seconds < 365 * DAY => at.format("%-d %b").to_string(),
         _ => at.format("%b %Y").to_string(),

@@ -206,6 +206,8 @@ pub enum PanelEvent {
     LeaveThread,
     /// The keyboard goes back to the chat.
     ToChat,
+    /// A thread of the project's list gets another name.
+    RenameThread(ThreadId),
     /// Show or hide the dock.
     ToggleDock,
     /// `thread`'s browser left annotation mode.
@@ -1120,6 +1122,7 @@ impl WorkbenchPanel {
         let watch = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             ListEvent::Leave => cx.emit(PanelEvent::ToChat),
             ListEvent::AskForThread => this.open_new_thread(window, cx),
+            ListEvent::Rename(id) => cx.emit(PanelEvent::RenameThread(id.clone())),
         });
         let panel = self.threads.get_mut(&id)?;
         panel.tabs.push(Open::Threads {
@@ -1150,8 +1153,9 @@ impl WorkbenchPanel {
         if panel.new_thread.is_none() {
             let store = self.store.clone();
             let card = cx.new(|cx| NewThreadCard::new(store, project, window, cx));
-            let watch = cx.subscribe(&card, |_, _, event, cx| match event {
+            let watch = cx.subscribe(&card, |this, card, event, cx| match event {
                 CardEvent::Left => cx.emit(PanelEvent::ToChat),
+                CardEvent::CameBack => this.show_list_of(&card, cx),
             });
             let panel = self.threads.get_mut(&id).expect("it is there");
             panel.new_thread = Some((card, watch));
@@ -1160,6 +1164,17 @@ impl WorkbenchPanel {
             card.update(cx, |card, cx| card.open(window, cx));
         }
         cx.notify();
+    }
+
+    /// The list lies under `card`, whatever the page showed.
+    fn show_list_of(&mut self, card: &Entity<NewThreadCard>, cx: &mut Context<Self>) {
+        let is_its = |p: &&mut ThreadPanel| p.new_thread.as_ref().is_some_and(|(c, _)| c == card);
+        if let Some(panel) = self.threads.values_mut().find(is_its)
+            && let Some(ix) = panel.find(&Tab::Threads)
+        {
+            panel.active = ix;
+            cx.notify();
+        }
     }
 
     /// Whether it was open.
@@ -2197,31 +2212,33 @@ impl Render for WorkbenchPanel {
             // With no room beside the conversation there is nothing to
             // fill or go back to: the panel is all there is.
             .when(!self.cramped, |strip| {
+                let fill = tool("panel-maximize");
+                #[cfg(all(test, feature = "test-support"))]
+                let fill = fill.debug_selector(|| "fill the page".into());
                 strip.child(
-                    tool("panel-maximize")
-                        .child(
-                            Icon::new(if self.maximized {
-                                IconName::Minimize2
-                            } else {
-                                IconName::Maximize2
-                            })
-                            .size(px(16.)),
-                        )
-                        .tooltip({
-                            let label = match (on_project, self.maximized) {
-                                (true, false) => "Fill the page",
-                                (true, true) => "Put it back beside the chat",
-                                (false, false) => "Fill the window",
-                                (false, true) => "Back beside the conversation",
-                            };
-                            move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
-                            }
+                    fill.child(
+                        Icon::new(if self.maximized {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize2
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let on = !this.maximized;
-                            this.set_maximized(on, cx);
-                        })),
+                        .size(px(16.)),
+                    )
+                    .tooltip({
+                        let label = match (on_project, self.maximized) {
+                            (true, false) => "Fill the page",
+                            (true, true) => "Put it back beside the chat",
+                            (false, false) => "Fill the window",
+                            (false, true) => "Back beside the conversation",
+                        };
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = !this.maximized;
+                        this.set_maximized(on, cx);
+                    })),
                 )
             });
 

@@ -103,7 +103,9 @@ impl Render for NameField {
         let place = place.debug_selector(|| "name field".into());
         place
             .key_context(super::KEY_CONTEXT)
-            // (A press in it is no press on the row it stands in.)
+            // A press elsewhere is as good as Return, also where nothing takes the keyboard.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.end(true, cx)))
+            // (A press in it is no press on what it stands in.)
             .claims_press()
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_action(cx.listener(|this, _: &Escape, _, cx| {

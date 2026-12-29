@@ -404,8 +404,7 @@ fn build(
     let store_entity = store.clone();
     let store = store.read(cx);
     let selected = store
-        .selected
-        .as_ref()
+        .active_thread()
         .and_then(|id| store.workspace.threads.iter().find(|t| &t.id == id))
         .cloned();
     let mut groups = Vec::new();

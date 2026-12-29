@@ -114,6 +114,11 @@ impl WorkspaceView {
             return cx.propagate();
         }
         self.toggle_panel(cx);
+        // The next time it stands beside the chat again.
+        if !self.sides.is_out() {
+            self.panel
+                .update(cx, |panel, cx| panel.set_maximized(false, cx));
+        }
         cx.notify();
     }
 

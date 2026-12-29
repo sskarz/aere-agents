@@ -11,7 +11,9 @@ impl AppStore {
     pub(super) fn note_unread(&mut self, thread: &Thread, cx: &mut Context<Self>) {
         if !thread.is_unread {
             self.unread.remove(&thread.id);
-        } else if self.pane_at(&thread.id).is_some() || self.is_seen(&thread.id) {
+        } else if (self.pane_at(&thread.id).is_some() && !self.is_covered(&thread.id))
+            || self.is_seen(&thread.id)
+        {
             self.see(vec![thread.id.clone()], cx);
         } else {
             self.unread.insert(thread.id.clone());
@@ -30,7 +32,7 @@ impl AppStore {
         let beside = self.thread_beside().filter(|id| self.is_seen(id));
         let shown = self.layout.iter().flatten().chain(beside);
         let shown: Vec<_> = shown
-            .filter(|id| self.unread.contains(id))
+            .filter(|id| self.unread.contains(id) && !self.is_covered(id))
             .cloned()
             .collect();
         self.see(shown, cx);

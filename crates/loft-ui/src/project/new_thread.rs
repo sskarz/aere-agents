@@ -26,6 +26,8 @@ const PLACEHOLDER: &str = "What should this thread do?";
 pub(crate) enum CardEvent {
     /// It is gone, and the keyboard was in it.
     Left,
+    /// Its thread didn't start: it is there again.
+    CameBack,
 }
 
 pub(crate) struct NewThreadCard {
@@ -34,6 +36,8 @@ pub(crate) struct NewThreadCard {
     task: Entity<TextareaState>,
     /// The one the person picked here.
     picked: Option<HarnessId>,
+    /// Made for what is typed, which it wasn't told: the next try is for the same one.
+    made: Option<Thread>,
     is_open: bool,
     _watch: Subscription,
 }
@@ -48,6 +52,13 @@ fn agent(agents: &Agents, wanted: [Option<&HarnessId>; 3]) -> Option<HarnessId> 
     let is_there = |id: &&HarnessId| agents.iter().any(|(there, _)| there == *id);
     let wanted = wanted.into_iter().flatten().find(is_there);
     wanted.or(agents.first().map(|(id, _)| id)).cloned()
+}
+
+/// A thread on its way.
+struct New {
+    typed: String,
+    harness: HarnessId,
+    window: gpui_kit::AnyWindowHandle,
 }
 
 impl NewThreadCard {
@@ -73,6 +84,7 @@ impl NewThreadCard {
             project,
             task,
             picked: None,
+            made: None,
             is_open: false,
             _watch: watch,
         }
@@ -93,7 +105,7 @@ impl NewThreadCard {
             return;
         }
         let had_keys = self.task.read(cx).focus_handle(cx).is_focused(window);
-        self.picked = None;
+        (self.picked, self.made) = (None, None);
         self.task
             .update(cx, |task, cx| task.set_value("", window, cx));
         if had_keys {
@@ -126,30 +138,62 @@ impl NewThreadCard {
         if typed.is_empty() || !self.is_open {
             return;
         }
+        let picked = self.picked.clone();
+        let made = self.made.take().filter(|made| made.harness == harness);
         self.close(window, cx);
+        let window = window.window_handle();
+        let new = New {
+            typed,
+            harness,
+            window,
+        };
+        if let Some(made) = made {
+            return self.tell(made, new, cx);
+        }
         let create = Request::CreateThread {
             project_id: self.project.clone(),
-            harness: harness.clone(),
+            harness: new.harness.clone(),
             title: None,
         };
-        let window = window.window_handle();
         let store = self.store.clone();
         request_in(&store, create, cx, move |this, answer, cx| {
             let thread = match answer {
                 Ok(Response::Thread { thread }) => thread,
                 Ok(_) => return,
-                Err(err) => return this.give_back(typed, harness, err, window, cx),
+                Err(err) => return this.give_back(new, None, err, cx),
             };
-            let send = Request::SendMessage {
+            // The project's own agent came instead of the one the person picked for this thread.
+            if thread.harness == new.harness || picked.is_none() {
+                return this.tell(thread, new, cx);
+            }
+            let other = Request::SetThreadHarness {
                 thread_id: thread.id.clone(),
-                text: typed.clone(),
-                attachments: Vec::new(),
+                harness: new.harness.clone(),
+                model: None,
+                effort: None,
             };
             let store = this.store.clone();
-            request_in(&store, send, cx, move |this, answer, cx| match answer {
-                Ok(_) => this.say(started(&thread), false, cx),
-                Err(err) => this.give_back(typed, harness, err, window, cx),
+            request_in(&store, other, cx, move |this, answer, cx| match answer {
+                Ok(_) => {
+                    let harness = new.harness.clone();
+                    this.tell(Thread { harness, ..thread }, new, cx);
+                }
+                Err(err) => this.give_back(new, Some(thread), err, cx),
             });
+        });
+    }
+
+    /// The thread is there: it hears what to do.
+    fn tell(&mut self, thread: Thread, new: New, cx: &mut Context<Self>) {
+        let send = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: new.typed.clone(),
+            attachments: Vec::new(),
+        };
+        let store = self.store.clone();
+        request_in(&store, send, cx, move |this, answer, cx| match answer {
+            Ok(_) => this.say(started(&thread), false, cx),
+            Err(err) => this.give_back(new, Some(thread), err, cx),
         });
     }
 
@@ -162,18 +206,25 @@ impl NewThreadCard {
     /// It didn't start: the card has its words again, unless the person writes another in it by now. The keyboard stays where it is.
     fn give_back(
         &mut self,
-        typed: String,
-        harness: HarnessId,
+        new: New,
+        made: Option<Thread>,
         err: ErrorBody,
-        window: gpui_kit::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        let New {
+            typed,
+            harness,
+            window,
+        } = new;
         self.say(err.message, true, cx);
         if self.is_open && !self.task.read(cx).value().trim().is_empty() {
             return;
         }
         self.is_open = true;
-        self.picked = Some(harness);
+        // (The agent it has: made anew, it would be another.)
+        let harness = made.as_ref().map_or(harness, |made| made.harness.clone());
+        (self.picked, self.made) = (Some(harness), made);
+        cx.emit(CardEvent::CameBack);
         let task = self.task.clone();
         // (An answer comes without a window.)
         cx.defer(move |cx| {

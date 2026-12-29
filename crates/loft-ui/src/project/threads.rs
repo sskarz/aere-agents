@@ -7,7 +7,6 @@
 
 use super::artifacts::ArtifactsView;
 use super::list::{Group, Index, Look, Read, Row, Word, is_listed, words};
-use super::naming::{NameField, Named};
 use super::search::{Filter, Query};
 use super::shelf::Shelf;
 use super::thread_row::{PADDING, Shape, time_stands_for};
@@ -31,15 +30,18 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
+use web_time::Instant;
 
 /// While the panel fills the page, the list is a column in its middle.
 pub(crate) const COLUMN: f32 = 800.;
+/// A row that came under the keys by itself takes so long to be seen.
+const SEEN: Duration = Duration::from_millis(700);
 /// So long nothing was typed before it is looked for.
 const PAUSE: Duration = Duration::from_millis(120);
 /// The engine looks through what threads were told: so many answers.
 const TOLD: u32 = 200;
 /// The keys of the list are its own there.
-const KEY_CONTEXT: &str = "ProjectThreads";
+pub(crate) const KEY_CONTEXT: &str = "ProjectThreads";
 
 /// Tab is one of the list's keys: without these it would go to the next button first.
 pub(crate) fn key_bindings() -> Vec<KeyBinding> {
@@ -52,6 +54,8 @@ pub(crate) enum ListEvent {
     Leave,
     /// "New thread".
     AskForThread,
+    /// It gets another name, over its chat.
+    Rename(ThreadId),
 }
 
 /// What the keyboard is on.
@@ -106,7 +110,7 @@ fn press(event: &KeyDownEvent, cx: &App) -> Option<Press> {
 
 pub(crate) struct ThreadsView {
     pub(super) store: Entity<AppStore>,
-    project: ProjectId,
+    pub(super) project: ProjectId,
     /// What the project's agents made, and the pictures of it.
     pub(super) made: Entity<ArtifactsView>,
     /// How many each thread made.
@@ -137,14 +141,16 @@ pub(crate) struct ThreadsView {
     shows_grid: bool,
     /// Whether the pointer is over the list. It is there while the list is drawn: gone from the screen, the list hears nothing of the pointer.
     pointer: WeakEntity<bool>,
-    /// The thread that gets another name, and its field.
-    pub(super) renaming: Option<(ThreadId, Entity<NameField>, Subscription)>,
+    /// Another project's page shows.
+    is_away: bool,
     /// The filter's menu is open, over the list.
     has_menu: bool,
     pub(super) keys: FocusHandle,
     /// What the keys are for, and where it stood.
     pub(super) pointed: Option<Target>,
     place: (usize, usize),
+    /// When the keys went to another row by themselves, because theirs was gone.
+    slipped: Option<Instant>,
     /// Until one of the times shown reads otherwise.
     clock: Option<Task<()>>,
     _subs: [Subscription; 3],
@@ -163,7 +169,20 @@ impl ThreadsView {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search threads and artifacts"));
         let subs = [
-            cx.observe(&store, |this, _, cx| this.read_again(cx)),
+            cx.observe(&store, |this, store, cx| {
+                // It is read again once its page is back.
+                let Some(shown) = store.read(cx).project_shown() else {
+                    return;
+                };
+                let is_away = *shown != this.project;
+                let was_away = std::mem::replace(&mut this.is_away, is_away);
+                match is_away {
+                    false => this.read_again(cx),
+                    // Another project's page: this one starts anew.
+                    true if !was_away => this.start_over(cx),
+                    true => {}
+                }
+            }),
             cx.observe(&made, |this, _, cx| {
                 this.count(cx);
                 // (A picture may have come, or turned out to be none.)
@@ -200,19 +219,37 @@ impl ThreadsView {
             shelf: Shelf::default(),
             shows_grid: false,
             pointer: WeakEntity::new_invalid(),
-            renaming: None,
+            is_away: false,
             has_menu: false,
             keys: cx.focus_handle(),
             pointed: None,
             place: (0, 0),
+            slipped: None,
             clock: None,
             _subs: subs,
         };
+        this.shelf.is_folded = this.store.read(cx).has_folded_shelf(&this.project);
         this.read_again(cx);
         this
     }
 
     // -- what is listed ---------------------------------------------------------
+
+    /// No filter, nothing folded or shown whole, and no artifacts in the list's place.
+    fn start_over(&mut self, cx: &mut Context<Self>) {
+        let query = std::mem::take(&mut self.look.query);
+        let told = std::mem::take(&mut self.look.told);
+        self.look = Look {
+            query,
+            told,
+            ..Look::default()
+        };
+        self.shelf.made_by = None;
+        self.shows_grid = false;
+        self.pointed = None;
+        self.is_measured = false;
+        cx.notify();
+    }
 
     fn read_again(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
@@ -265,14 +302,28 @@ impl ThreadsView {
     }
 
     pub(super) fn list(&mut self, cx: &mut Context<Self>) {
-        let is_busy = self.has_menu || self.renaming.is_some();
         let pointer = self.pointer.upgrade();
-        let is_held = pointer.is_some_and(|p| is_busy || *p.read(cx));
-        self.list_again(is_held && !self.rows.is_empty(), cx);
+        let is_held = pointer.is_some_and(|p| self.has_menu || *p.read(cx));
+        let was_held = self.held > 0;
+        if self.read_rows(is_held && !self.rows.is_empty(), cx) || (was_held && !is_held) {
+            // (What was held may lie otherwise now.)
+            self.is_measured = false;
+            cx.notify();
+        }
     }
 
+    /// The person asked for something else: it is drawn again whatever comes of it.
     pub(super) fn list_again(&mut self, is_held: bool, cx: &mut Context<Self>) {
+        self.read_rows(is_held, cx);
+        self.is_measured = false;
+        cx.notify();
+    }
+
+    /// Whether the rows read otherwise now.
+    fn read_rows(&mut self, is_held: bool, cx: &mut Context<Self>) -> bool {
         let all = self.made.read(cx).all();
+        // The last of them went: back to the list.
+        self.shows_grid &= !all.is_empty();
         self.shelf.list(all, &self.look.query, is_held);
         let shows = !self.shelf.items.is_empty() && self.look.filter == Filter::Everything;
         self.look.has_shelf = shows;
@@ -291,16 +342,12 @@ impl ThreadsView {
         };
         self.waiting = read.waiting();
         self.held = if is_held { self.rows.len() } else { 0 };
-        if rows != self.rows {
+        let is_new = rows != self.rows;
+        if is_new {
             self.rows = rows;
             self.clock = None;
-            self.is_measured = false;
-            cx.notify();
-        } else if !is_held {
-            // What was held may lie otherwise now.
-            self.is_measured = false;
-            cx.notify();
         }
+        is_new
     }
 
     /// How high each row is. A width or a font is only known where it is drawn.
@@ -404,7 +451,7 @@ impl ThreadsView {
         let at = (self.rows.iter())
             .position(|row| matches!(row, Row::Heading { group: g, .. } if *g == group));
         if let Some(at) = at {
-            self.scroll.scroll_to_item(at + 1, ScrollStrategy::Top);
+            self.scroll.scroll_to_item(at, ScrollStrategy::Top);
         }
     }
 
@@ -522,35 +569,6 @@ impl ThreadsView {
         }
     }
 
-    // -- a name typed over ------------------------------------------------------
-
-    pub(super) fn start_rename(
-        &mut self,
-        id: ThreadId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let title = self.store.read(cx).workspace.thread(&id);
-        let title = title.map(|t| t.title.clone()).unwrap_or_default();
-        let field = cx.new(|cx| NameField::new(title, 15., window, cx));
-        let watch = cx.subscribe_in(&field, window, |this, _, Named(name), window, cx| {
-            let Some((id, field, _)) = this.renaming.take() else {
-                return;
-            };
-            // The keys are the list's again, where they were before.
-            if field.read(cx).has_keys(window, cx) && this.pointed.is_some() {
-                this.keys.focus(window, cx);
-            }
-            if let Some(name) = name.clone() {
-                this.store.update(cx, |s, cx| s.rename_thread(id, name, cx));
-            }
-            this.list(cx);
-            cx.notify();
-        });
-        self.renaming = Some((id, field, watch));
-        cx.notify();
-    }
-
     // -- the keyboard -----------------------------------------------------------
 
     /// What the arrows go through, line by line: a thread is one, and so are the shelf's cards.
@@ -610,7 +628,10 @@ impl ThreadsView {
         });
         match same {
             Some(place) => self.place = place,
-            None => self.point_at(self.place, &lines, cx),
+            None => {
+                self.point_at(self.place, &lines, cx);
+                self.slipped = Some(cx.background_executor().now());
+            }
         }
     }
 
@@ -639,6 +660,12 @@ impl ThreadsView {
             return;
         }
         self.follow_pointed(cx);
+        // It was meant for a row that is gone, not for the one that stands there since a moment.
+        let now = cx.background_executor().now();
+        let is_new = (self.slipped).is_some_and(|then| now.duration_since(then) < SEEN);
+        if is_new && matches!(press, Press::Open | Press::Rename | Press::Delete) {
+            return;
+        }
         let (line, column) = self.place;
         let Some(pointed) = self.pointed.clone() else {
             if press == Press::Leave {
@@ -673,13 +700,13 @@ impl ThreadsView {
             }
             Press::Open => self.open_target(pointed, cx),
             Press::Rename => match pointed {
-                Target::Thread(id) => self.start_rename(id, window, cx),
+                Target::Thread(id) => cx.emit(ListEvent::Rename(id)),
                 target => self.open_target(target, cx),
             },
             Press::Delete => match pointed {
                 Target::Thread(id) => {
                     let title = self.store.read(cx).workspace.thread(&id);
-                    if let Some(title) = title.map(|t| t.title.clone()) {
+                    if let Some(title) = title.map(|t| super::thread_row::one_line(&t.title)) {
                         let store = self.store.clone();
                         crate::workspace::confirm_delete(store, id, title, window, cx);
                     }
@@ -979,7 +1006,15 @@ impl Render for ThreadsView {
         if self.width.get() == 0. {
             window.request_animation_frame();
         }
-        let list = if shows_grid {
+        let is_none = shows_grid && !self.look.query.is_empty() && self.made.read(cx).listed() == 0;
+        let list = if is_none {
+            let place = div();
+            #[cfg(all(test, feature = "test-support"))]
+            let place = place.debug_selector(|| "no artifact matches".into());
+            let words = super::thread_row::nothing_matches(&self.look.query.typed);
+            let place = place.px(px(PADDING)).pt(px(18.)).text_size(px(13.));
+            list.child(place.text_color(p.muted_foreground).child(words))
+        } else if shows_grid {
             list.child(self.made.clone())
         } else if self.width.get() > 0. {
             list.child(

@@ -1286,7 +1286,7 @@ pub(crate) fn news_name(
         .hover(move |d| d.text_color(color).underline())
         .on_click(move |_, _, cx| {
             let id = id.clone();
-            store.update(cx, |s, cx| s.select_thread(id, cx));
+            store.update(cx, |s, cx| s.open_beside(id, cx));
         })
 }
 
@@ -3583,7 +3583,7 @@ fn spawned_card(
                 if e.modifiers().secondary(cx) {
                     store.update(cx, |s, cx| s.open_pane(id, cx));
                 } else {
-                    store.update(cx, |s, cx| s.select_thread(id, cx));
+                    store.update(cx, |s, cx| s.open_beside(id, cx));
                 }
             })
         })

@@ -2,6 +2,7 @@
 //! A project's page in the whole window: its coordinator's chat, the cards in it, its threads beside it, and its row in the sidebar.
 //! What takes work is counted, not timed.
 
+mod beside_tests;
 mod made_tests;
 mod page_tests;
 
@@ -271,7 +272,7 @@ fn only_the_threads_on_the_screen_are_built_however_many_there_are(cx: &mut Test
             member(
                 &format!("t{n}"),
                 &format!("Thread {n}"),
-                json!({"updated_at_ms": n}),
+                json!({"updated_at_ms": n, "status": "running"}),
             )
         });
         threads.collect::<Vec<_>>()
@@ -346,7 +347,8 @@ fn a_card_that_shows_only_a_part_cant_say_yes(cx: &mut TestAppContext) {
     app.waits(1_000);
     app.clicks("card Open");
     assert_eq!(app.presses(), []);
-    assert_eq!(app.selected(), Some(id(HELPER)));
+    assert_eq!(app.selected(), Some(id(COORDINATOR)));
+    assert_eq!(app.beside(), Some(id(HELPER)), "beside its card");
 }
 
 #[gpui::test]

@@ -29,6 +29,8 @@ pub(crate) struct Header {
     /// The project whose name is typed over, and that name.
     renaming: Option<(ProjectId, String, Entity<NameField>, Subscription)>,
     menu: Option<Menu>,
+    /// The press that is on its way began while the menu was open: it closes it.
+    closes: bool,
     /// The menu comes when no second press does.
     waits: Option<Task<()>>,
 }
@@ -118,6 +120,9 @@ impl WorkspaceView {
                 cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.page.waits = None;
+                    if std::mem::take(&mut this.page.closes) && e.click_count() < 2 {
+                        return;
+                    }
                     if e.click_count() >= 2 {
                         this.rename_project_in_place(&id, window, cx);
                         return;
@@ -150,7 +155,9 @@ impl WorkspaceView {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
-                    .tooltip(super::thread_row::tip(project.name.clone()))
+                    .tooltip(super::thread_row::tip(super::thread_row::one_line(
+                        &project.name,
+                    )))
                     .child(words)
                     .child(
                         Icon::new(IconName::ChevronDown)
@@ -159,10 +166,16 @@ impl WorkspaceView {
                             .text_color(p.muted_foreground),
                     )
                     .claims_press()
+                    // (The menu goes with the press, before the click comes.)
+                    .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                        this.page.closes = this.page.menu.is_some();
+                    }))
                     // The ▾: nothing to wait for.
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.page.waits = None;
-                        this.open_project_menu(&of, window, cx);
+                        if !std::mem::take(&mut this.page.closes) {
+                            this.open_project_menu(&of, window, cx);
+                        }
                     })),
             )
             .into_any_element()
@@ -206,10 +219,6 @@ impl WorkspaceView {
     }
 
     fn open_project_menu(&mut self, id: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
-        // A press on the name while it is open closes it.
-        if self.page.menu.take().is_some() {
-            return cx.notify();
-        }
         let store = self.store.read(cx);
         if store.project_shown() != Some(id) {
             return;
@@ -316,6 +325,7 @@ impl WorkspaceView {
                 .update(cx, |s, cx| s.set_beside_active(false, cx));
             let composer = self.composer_for(&thread, window, cx);
             composer.update(cx, |c, cx| c.focus(window, cx));
+            self.keys_moved(cx);
         }
     }
 

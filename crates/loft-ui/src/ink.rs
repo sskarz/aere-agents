@@ -10,6 +10,8 @@ use gpui_kit::{
 
 /// How far a sheet's shadow falls.
 const SHADE: f32 = 3.;
+/// And how wide the one is that a whole sheet over the page has on its left.
+pub(crate) const SHADOW: f32 = 5.;
 
 fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, cx: &App) {
     // In whole pixels of the screen: pieces that touch keep touching.
@@ -79,6 +81,15 @@ pub(crate) fn outline(corners: Corners, color: Hsla) -> AnyElement {
         }
     })
     .into_any_element()
+}
+
+/// The same shadow, along the left edge of a sheet that lies over the page.
+pub(crate) fn edge_shadow(p: &Palette) -> gpui_kit::Div {
+    div()
+        .w(px(SHADOW))
+        .h_full()
+        .flex_none()
+        .bg(checkerboard(p.foreground, 1.5))
 }
 
 /// A sheet of paper under what the element holds, with its outline and a hard, checkered shadow.
