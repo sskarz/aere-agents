@@ -1150,7 +1150,13 @@ async fn a_name_is_one_line_with_an_end() {
     let Response::Project { project } = f.core.handle(rename).await.unwrap() else {
         panic!()
     };
-    assert_eq!(project.name, title);
+    // (A project's is shorter: `loft_protocol::project_name`.)
+    assert!(
+        project.name.starts_with("Two lines  and more more"),
+        "{}",
+        project.name
+    );
+    assert!((75..=80).contains(&project.name.chars().count()));
 }
 
 #[tokio::test]
