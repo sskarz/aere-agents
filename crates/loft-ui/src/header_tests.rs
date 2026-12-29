@@ -179,6 +179,8 @@ fn a_new_chat_has_no_name_and_nowhere_to_go(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_chat_moves_aside_and_back(cx: &mut TestAppContext) {
     let mut app = shown(cx);
+    // (Without them the panel's button comes with the first page in it, and takes room.)
+    app.has_extras(true);
     has_chat(&mut app, "one", 1);
     app.opens("one");
     let wide = |app: &mut Shown| {
@@ -196,8 +198,8 @@ fn a_chat_moves_aside_and_back(cx: &mut TestAppContext) {
     // Closed another way it is back too.
     app.clicks("Move to the side");
     let view = app.view.clone();
-    view.update(app.cx, |view, cx| {
-        view.toggle_panel(cx);
+    view.update_in(app.cx, |view, window, cx| {
+        view.toggle_panel(window, cx);
         cx.notify();
     });
     app.draws();
@@ -539,8 +541,8 @@ fn the_panel_is_as_wide_as_before(cx: &mut TestAppContext) {
     let width = |app: &mut Shown| app.view.read_with(app.cx, |view, _| view.sides.width.get());
     let is_out = |app: &mut Shown| app.view.read_with(app.cx, |view, _| view.sides.is_out());
     let toggles = |app: &mut Shown| {
-        view.update(app.cx, |view, cx| {
-            view.toggle_panel(cx);
+        view.update_in(app.cx, |view, window, cx| {
+            view.toggle_panel(window, cx);
             cx.notify();
         });
         app.draws();

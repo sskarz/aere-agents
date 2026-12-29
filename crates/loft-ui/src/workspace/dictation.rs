@@ -305,7 +305,7 @@ impl WorkspaceView {
     }
 
     /// The microphone button or the shortcut.
-    pub(super) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.dictation.as_ref().map(|d| &d.phase) {
             Some(Phase::Recording(_)) => {
                 self.finish_dictation(window, cx);
@@ -836,6 +836,10 @@ impl WorkspaceView {
             .as_ref()
             .filter(|d| &d.thread_id == thread_id);
         let Some(d) = active else {
+            // (The command bar and the key start it.)
+            if !crate::theme::extras(cx) {
+                return None;
+            }
             let hold = self.store.read(cx).voice.hold_to_talk();
             let what = if hold { "Hold to dictate" } else { "Dictate" };
             let side = crate::voice::keys::SideKey::parse(&self.store.read(cx).voice.key);
@@ -847,6 +851,7 @@ impl WorkspaceView {
             return Some(
                 div()
                     .id("dictate")
+                    .debug_selector(|| "microphone".into())
                     .size(px(26.))
                     .flex()
                     .items_center()

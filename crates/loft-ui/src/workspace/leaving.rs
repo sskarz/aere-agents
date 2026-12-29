@@ -142,11 +142,11 @@ impl WorkspaceView {
     }
 
     /// ⌥⌘P. It means something only on a project's page.
-    pub(super) fn toggle_project_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_project_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.read(cx).project_shown().is_none() {
             return cx.propagate();
         }
-        self.toggle_panel(cx);
+        self.toggle_panel(window, cx);
         // The next time it stands beside the chat again.
         if !self.sides.is_out() {
             self.panel

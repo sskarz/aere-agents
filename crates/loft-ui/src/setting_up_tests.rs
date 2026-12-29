@@ -835,6 +835,24 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
     }
 }
 
+#[gpui::test]
+fn one_switch_shows_all_tools(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.settings(Section::General);
+    let is_on = |app: &mut Shown| app.cx.update(|_, cx| crate::theme::extras(cx));
+    let kept = |app: &mut Shown| {
+        let paths = app.store.read_with(app.cx, |s, _| s.paths().clone());
+        std::fs::read_to_string(paths.config_file()).unwrap_or_default()
+    };
+    assert!(!is_on(&mut app));
+    app.clicks("show all tools");
+    assert!(is_on(&mut app));
+    assert!(kept(&mut app).contains("extras = true"));
+    // Off again nothing is left of it.
+    app.clicks("show all tools");
+    assert!(!kept(&mut app).contains("extras"));
+}
+
 #[test]
 fn an_update_says_what_becomes_of_open_chats() {
     let said = |status: &HarnessStatus, is_at_work| {

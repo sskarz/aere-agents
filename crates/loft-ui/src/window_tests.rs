@@ -8,6 +8,8 @@
 
 #[path = "workspace/deleting_tests.rs"]
 mod deleting;
+#[path = "workspace/extras_tests.rs"]
+mod extras;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]
@@ -146,6 +148,12 @@ impl<'a> Shown<'a> {
             view: view.unwrap(),
             cx,
         }
+    }
+
+    /// The switch in Settings ▸ General.
+    fn has_extras(&mut self, on: bool) {
+        self.cx.update(|_, cx| crate::theme::set_extras(on, cx));
+        self.draws();
     }
 
     /// The engine sent a chat.
@@ -318,6 +326,8 @@ impl<'a> Shown<'a> {
 #[gpui::test]
 fn only_what_is_on_the_screen_is_built_however_long_the_chat(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    // (With the ticks beside it.)
+    app.has_extras(true);
     app.gets("short", SHORT);
     app.gets("long", LONG);
     let rows = |app: &Shown, name| {

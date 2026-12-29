@@ -95,6 +95,7 @@ mod projects;
 pub(crate) use projects::folders_of;
 mod side_lists;
 mod side_menus;
+pub(crate) use side_menus::copy_id;
 pub(crate) use side_menus::project_menu;
 mod side_rows;
 pub(crate) use side_rows::spaced;
@@ -109,11 +110,6 @@ pub(crate) use message_box::is_the_persons;
 const CONTEXT: &str = "Workspace";
 pub(crate) const SIDEBAR_WIDTH: f32 = 246.;
 pub(crate) const HEADER_HEIGHT: f32 = 56.;
-/// What the window's upper right corner takes of the strip that ends there
-/// ([`WorkspaceView::corner`]).
-fn corner_width() -> f32 {
-    44. + crate::title_bar::CONTROLS_WIDTH
-}
 /// Leaves room for the macOS traffic lights in the transparent title bar
 /// (a browser tab has none, and Windows' buttons are on the right, so only
 /// the usual margin there).
@@ -260,6 +256,8 @@ pub struct WorkspaceView {
     reveals: Option<ThreadId>,
     /// Sidebar threads picked together (shift-click), in sidebar order.
     multi: Vec<ThreadId>,
+    /// A press on a row picks it, or lets it go again (asked for in the command bar).
+    is_picking: bool,
     /// Where a shift-click range starts: the last thread clicked.
     anchor: Option<ThreadId>,
     /// What is being renamed in its row in the sidebar, and its field.
@@ -329,6 +327,8 @@ pub struct WorkspaceView {
     /// The new-worktree branch chooser and whether it's open.
     branch_picker: Option<Entity<crate::branch_picker::BranchPicker>>,
     branch_picker_open: bool,
+    /// The chat that hasn't begun whose worktree and branch were asked for, where nothing shows them unasked (`ui.extras`).
+    place_asked: Option<ThreadId>,
     pub(crate) sidebar_open: bool,
     /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
     /// picking something else closes the sidebar that covers it.
@@ -523,7 +523,9 @@ impl WorkspaceView {
             cx.observe_in(&store, window, |this, store, window, cx| {
                 // (What is deleted isn't picked any more.)
                 let there = &store.read(cx).workspace;
+                let had_picked = !this.multi.is_empty();
                 this.multi.retain(|id| there.thread(id).is_some());
+                this.is_picking &= !(had_picked && this.multi.is_empty());
                 this.sync_sides(cx);
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
@@ -611,6 +613,7 @@ impl WorkspaceView {
             chats_at: Default::default(),
             reveals: None,
             multi: Vec::new(),
+            is_picking: false,
             anchor: None,
             renaming: None,
             closed_at: None,
@@ -640,6 +643,7 @@ impl WorkspaceView {
             box_top: Default::default(),
             branch_picker: None,
             branch_picker_open: false,
+            place_asked: None,
             draft_saves: HashMap::new(),
             ask_forms: HashMap::new(),
             drafts_restored: Default::default(),
@@ -2584,6 +2588,7 @@ impl WorkspaceView {
             )
             .children(dock.map(|card| {
                 div()
+                    .debug_selector(|| "details".into())
                     .when(float, |d| d.absolute().top_0().right_0())
                     .flex_none()
                     .w(px(DOCK_WIDTH * amount))
@@ -2678,11 +2683,45 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// One more tab of `tab`'s kind.
+    pub(crate) fn add_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_panel();
+        self.panel
+            .update(cx, |panel, cx| panel.add_tab(tab, window, cx));
+        cx.notify();
+    }
+
+    /// Where a chat of a project that hasn't begun will work: in the project's folder, or in a new worktree. It says so from then on.
+    pub(crate) fn asks_place(
+        &mut self,
+        thread_id: &ThreadId,
+        is_worktree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.place_asked = Some(thread_id.clone());
+        self.store.update(cx, |s, cx| {
+            s.set_thread_workspace(thread_id.clone(), is_worktree, None, cx)
+        });
+        cx.notify();
+    }
+
+    /// The list of branches a new worktree can start from.
+    pub(crate) fn asks_branch(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
+        let is_worktree = (self.store.read(cx).workspace.thread(thread_id))
+            .is_some_and(|thread| thread.workspace.is_new_worktree());
+        self.place_asked = Some(thread_id.clone());
+        self.branch_picker_open = true;
+        if !is_worktree {
+            self.asks_place(thread_id, true, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let already =
             self.sides.is_out() && self.panel.read(cx).active_tab(cx).as_ref() == Some(&tab);
         if already {
-            self.toggle_panel(cx);
+            self.toggle_panel(window, cx);
         } else {
             self.open_panel();
             self.panel
@@ -3178,6 +3217,10 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // (The command bar goes to one of them too.)
+        if !theme::extras(cx) {
+            return None;
+        }
         let state = thread.read(cx);
         let model = state.model.as_ref()?;
         let tid = state.id.clone();
@@ -3387,6 +3430,7 @@ impl WorkspaceView {
         }
         Some(
             v_flex()
+                .debug_selector(|| "ticks".into())
                 .absolute()
                 .left_0()
                 .top_0()
@@ -4579,6 +4623,51 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// From now on a press on a row picks it too, until Esc.
+    pub(crate) fn picks_several(&mut self, cx: &mut Context<Self>) {
+        (self.sidebar_open, self.is_picking) = (true, true);
+        self.multi.clear();
+        self.anchor = None;
+        if let Some(open) = self.store.read(cx).active_thread().cloned() {
+            self.picks_row(open, cx);
+        }
+        // Nothing on the screen says so by itself.
+        let message = "Click the chats you want, then right-click one of them.".to_owned();
+        self.store.update(cx, |_, cx| {
+            cx.emit(StoreEvent::Notify {
+                message,
+                error: false,
+            })
+        });
+        cx.notify();
+    }
+
+    /// Among those that are picked, or not any more.
+    fn picks_row(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        // A project keeps its own chat: nothing that is done with several goes for it.
+        let store = self.store.read(cx);
+        if store
+            .workspace
+            .thread(&id)
+            .is_none_or(|t| t.is_coordinator())
+        {
+            return;
+        }
+        match self.multi.iter().position(|picked| *picked == id) {
+            Some(at) => {
+                self.multi.remove(at);
+                self.is_picking &= !self.multi.is_empty();
+            }
+            None => self.multi.push(id),
+        }
+        cx.notify();
+    }
+
+    fn ends_picking(&mut self) {
+        self.is_picking = false;
+        self.multi.clear();
+    }
+
     /// Look for the sidebar query in every thread's messages (after a
     /// short pause in typing).
     fn search_messages(&mut self, cx: &mut Context<Self>) {
@@ -4813,6 +4902,7 @@ impl WorkspaceView {
             .child(
                 h_flex()
                     .id("hdr-details")
+                    .debug_selector(|| "place and details".into())
                     .min_w_0()
                     .h(px(28.))
                     .px(px(7.))
@@ -4881,6 +4971,12 @@ impl WorkspaceView {
         )
     }
 
+    /// What the window's upper right corner takes of the strip that ends there ([`Self::corner`]).
+    fn corner_width(&self, cx: &App) -> f32 {
+        let button = if self.has_panel(cx) { 44. } else { 12. };
+        button + crate::title_bar::CONTROLS_WIDTH
+    }
+
     /// The window's upper right corner, over whatever strip ends there:
     /// the side panel's button and, where we draw them, the window's.
     fn corner(
@@ -4896,14 +4992,14 @@ impl WorkspaceView {
             .right_0()
             .h(px(HEADER_HEIGHT))
             .items_center()
-            .when(has_thread, |d| {
+            .when(has_thread && self.has_panel(cx), |d| {
                 d.child(div().occlude().pr(px(10.)).child(toggle_button(
                     "hdr-panel",
                     IconName::PanelRight,
                     self.sides.is_out(),
                     p,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_panel(cx);
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_panel(window, cx);
                         cx.notify();
                     }),
                 )))
@@ -5083,8 +5179,11 @@ impl WorkspaceView {
             self.ready_to_type = blank;
         }
         // Where a pending worktree starts, and the controls to change it.
+        let asked_place = theme::extras(cx)
+            || self.place_asked.is_some() && self.place_asked == Some(thread.read(cx).id.clone());
         let pending = thread.read(cx).model.as_ref().and_then(|m| {
-            (m.items.is_empty()
+            (asked_place
+                && m.items.is_empty()
                 && m.thread.parent.is_none()
                 // (A chat outside projects says where it works on a line of its own.)
                 && m.thread.folder.is_none()
@@ -5390,7 +5489,7 @@ impl WorkspaceView {
                         },
                     ),
                 )
-                .when(project.is_some(), |d| {
+                .when(project.is_some() && asked_place, |d| {
                     let workspace = &model.thread.workspace;
                     d.child(workspace_picker(&thread_id, workspace, &self.store, p))
                 })
@@ -6488,10 +6587,10 @@ impl Render for WorkspaceView {
         // Beside the conversation the panel goes up to the window's edge,
         // and the terminals stand under it.
         let beside = panel_amount > 0.;
-        let dock_open = self.dock_open;
+        let (dock_open, corner) = (self.dock_open, self.corner_width(cx));
         self.panel.update(cx, |panel, _| {
             panel.cramped = cramped;
-            panel.corner = beside.then(corner_width);
+            panel.corner = beside.then_some(corner);
             panel.dock_open = dock_open;
         });
         // A project's thread that is open there stands over the list.
@@ -6667,8 +6766,8 @@ impl Render for WorkspaceView {
                 if e.keystroke.key != "escape" || e.keystroke.modifiers.modified() {
                     return;
                 }
-                if !this.multi.is_empty() {
-                    this.multi.clear();
+                if this.is_picking || !this.multi.is_empty() {
+                    this.ends_picking();
                     cx.notify();
                 } else if this.escapes_on_project(window, cx) || this.escape(window, cx) {
                     cx.stop_propagation();
@@ -6688,9 +6787,9 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
-            .on_action(
-                cx.listener(|this, _: &ToggleProjectPanel, _, cx| this.toggle_project_panel(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleProjectPanel, window, cx| {
+                this.toggle_project_panel(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &SearchProject, window, cx| this.search_project(window, cx)),
             )
@@ -6766,8 +6865,8 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.toggle_panel(cx);
+            .on_action(cx.listener(|this, _: &TogglePanel, window, cx| {
+                this.toggle_panel(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowFiles, w, cx| this.show_tab(Tab::Files, w, cx)))
@@ -7084,6 +7183,7 @@ fn toggle_button(
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .size(px(30.))
         .flex_none()
         .flex()
@@ -7695,13 +7795,48 @@ pub(crate) fn thread_menu_items(
                     }),
             );
         }
-        menu = side_menus::pin_pane_and_id(menu, &store, &id, cx);
+        // Without `ui.extras` it has what today's menu of a thread has. The command bar has the rest.
+        let extras = theme::extras(cx);
+        if extras {
+            menu = side_menus::pin_pane_and_id(menu, &store, &id, cx);
+        } else if is_coordinator {
+            let (store, id) = (store.clone(), id.clone());
+            let open = PopupMenuItem::new("Open Project").on_click(move |_, _, cx| {
+                let id = id.clone();
+                store.update(cx, |s, cx| s.select_thread(id, cx))
+            });
+            menu = menu.item(open);
+        }
         // What follows would end it, or make another of it.
         if is_coordinator {
             return menu;
         }
-        menu = fork_submenu(menu.separator(), &store, &id, &harness, window, cx);
-        if let Some((path, branch, base)) = &worktree {
+        if extras {
+            menu = fork_submenu(menu.separator(), &store, &id, &harness, window, cx);
+        } else {
+            menu = side_menus::hand_to(menu.separator(), &store, &id, &harness, window, cx);
+        }
+        if let Some((path, _, base)) = worktree.as_ref().filter(|_| !extras) {
+            let (s, t, path) = (store.clone(), id.clone(), path.clone());
+            menu = menu
+                .item(
+                    PopupMenuItem::new(format!("Merge into {base}"))
+                        .icon(IconName::GitMerge)
+                        .disabled(running)
+                        .on_click(move |_, _, cx| {
+                            let t = t.clone();
+                            s.update(cx, |s, cx| s.merge_thread(t, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Reveal worktree in Finder")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, _, cx| {
+                            cx.reveal_path(std::path::Path::new(&path));
+                        }),
+                );
+        }
+        if let Some((path, branch, base)) = worktree.as_ref().filter(|_| extras) {
             let (s, t) = (store.clone(), id.clone());
             let (s2, t2) = (store.clone(), id.clone());
             let (path, branch) = (path.clone(), branch.clone());
@@ -7742,7 +7877,7 @@ pub(crate) fn thread_menu_items(
                         }),
                 );
         }
-        if landed && !running {
+        if landed && !running && extras {
             let (s, t) = (store.clone(), id.clone());
             menu = menu.item(
                 PopupMenuItem::new("Clean up worktree")
@@ -7753,7 +7888,7 @@ pub(crate) fn thread_menu_items(
                     }),
             );
         }
-        if restorable {
+        if restorable && extras {
             let (s, t) = (store.clone(), id.clone());
             menu = menu.separator().item(
                 PopupMenuItem::new("Restore branch")
@@ -7843,7 +7978,7 @@ fn bulk_menu_items(
             let view = view.clone();
             move |cx: &mut gpui_kit::App| {
                 let _ = view.update(cx, |v, cx| {
-                    v.multi.clear();
+                    v.ends_picking();
                     cx.notify();
                 });
             }
@@ -8016,7 +8151,8 @@ fn place_button(
     p: &Palette,
 ) -> gpui_kit::component::button::Button {
     use gpui_kit::component::button::{Button, ButtonVariants as _};
-    Button::new(id).cursor_pointer().ghost().small().child(
+    let button = Button::new(id).debug_selector(|| format!("place {id}"));
+    button.cursor_pointer().ghost().small().child(
         h_flex()
             .gap(px(7.))
             .items_center()
@@ -8145,7 +8281,7 @@ fn turn_peek(items: &[loft_protocol::Item], message: usize) -> (String, String) 
 }
 
 /// A turn's card: `message` (the user's) and `reply`, the agent's last.
-fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String) {
+pub(crate) fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String) {
     let loft_protocol::ItemBody::UserMessage {
         text, attachments, ..
     } = &item.body

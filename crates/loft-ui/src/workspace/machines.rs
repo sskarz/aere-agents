@@ -802,9 +802,10 @@ impl super::WorkspaceView {
             (false, true) => 20.,
             (false, false) => 14.,
         };
+        let corner = self.corner_width(cx);
         let inside = page.update(cx, |page, cx| {
             page.width = room;
-            page.header(corner_width(), p, window, cx)
+            page.header(corner, p, window, cx)
         });
         h_flex()
             .id("titlebar")

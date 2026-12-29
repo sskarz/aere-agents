@@ -24,6 +24,7 @@ pub(crate) mod agent_row;
 pub(crate) mod agents;
 mod appearance;
 mod browser;
+mod general;
 pub(crate) mod machines;
 pub(crate) mod project_card;
 mod project_memory;
@@ -252,6 +253,11 @@ pub struct Findable {
 /// Every setting, by the name its row shows (for the command palette).
 pub const FINDABLE: &[Findable] = &[
     Findable {
+        label: "Show all tools",
+        keywords: "general extras tools files changes terminal browser device branches worktree pull request pins fork undo microphone hide simple",
+        section: Section::General,
+    },
+    Findable {
         label: "Voice input and speech models",
         keywords: "voice dictation dictate microphone mic speech transcribe transcription whisper parakeet model",
         section: Section::Voice,
@@ -410,6 +416,7 @@ pub const FINDABLE: &[Findable] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
+    General,
     Appearance,
     Agents,
     /// How threads are named.
@@ -438,7 +445,8 @@ impl Section {
             .find(|sec| sec.label().eq_ignore_ascii_case(s) || sec.slug() == s)
     }
 
-    const ALL: [Section; 12] = [
+    const ALL: [Section; 13] = [
+        Section::General,
         Section::Appearance,
         Section::Agents,
         Section::Threads,
@@ -466,6 +474,7 @@ impl Section {
     /// One word, for links and the dev hook (`settings:web`).
     fn slug(self) -> &'static str {
         match self {
+            Section::General => "general",
             Section::Appearance => "appearance",
             Section::Agents => "agents",
             Section::Threads => "threads",
@@ -483,6 +492,7 @@ impl Section {
 
     pub fn label(self) -> &'static str {
         match self {
+            Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
             Section::Threads => "Threads",
@@ -500,6 +510,7 @@ impl Section {
 
     pub fn icon(self) -> IconName {
         match self {
+            Section::General => IconName::Settings,
             Section::Appearance => IconName::Sun,
             Section::Agents => IconName::Bot,
             Section::Threads => IconName::MessageSquare,
@@ -1196,6 +1207,7 @@ impl SettingsView {
             self.leaves_agents();
         }
         match self.section {
+            Section::General => self.general(p, cx),
             Section::Appearance => self.appearance(p, window, cx),
             Section::Agents => self.agents_page(p, window, cx),
             Section::Threads => self.threads_page(p, cx),
