@@ -227,7 +227,15 @@ impl State {
                     *one = thread.clone();
                 }
             }
-            Event::ThreadDeleted { thread_id } => self.threads.retain(|it| it.id != *thread_id),
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id } => {
+                self.threads.retain(|it| it.id != *thread_id);
+            }
+            Event::ThreadBack { thread } => self.threads.push(thread.clone()),
+            Event::ProjectAside { project_id } => {
+                self.projects.retain(|it| it.id != *project_id);
+                self.threads.retain(|it| it.project_id != *project_id);
+            }
+            Event::ProjectBack { project } => self.projects.push(project.clone()),
             Event::ProjectAdded { project } => self.projects.push(project.clone()),
             Event::ItemUpserted { item } => {
                 self.items.retain(|one| one.id != item.id);

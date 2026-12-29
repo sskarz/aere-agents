@@ -188,7 +188,8 @@ impl Engine for OnCore {
         path: String,
         name: Option<String>,
     ) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
-        std::future::ready(self.core.device_project(id, path, name).map(as_made)).boxed()
+        let core = self.core.clone();
+        async move { core.device_project(id, path, name).await.map(as_made) }.boxed()
     }
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {

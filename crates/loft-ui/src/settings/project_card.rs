@@ -16,7 +16,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, NoAction,
@@ -24,7 +24,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
-use loft_protocol::{Project, ProjectDefaults, ProjectId, Request, Response};
+use loft_protocol::{Doomed, Project, ProjectDefaults, ProjectId, Request, Response};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -215,10 +215,6 @@ pub(crate) struct ProjectCard {
     /// What its threads may do without asking.
     allowed: Entity<AllowedView>,
     memory: Entity<MemoryPage>,
-    /// "Delete project" was pressed, and waits for a yes.
-    asks_delete: Option<Instant>,
-    /// They said yes. Its agents are stopped first.
-    is_deleting: bool,
     /// The project went, and the card goes with it.
     is_over: bool,
     /// How often a page was picked: each comes in once.
@@ -295,8 +291,6 @@ impl ProjectCard {
             given,
             allowed,
             memory,
-            asks_delete: None,
-            is_deleting: false,
             is_over: false,
             turned: 0,
             _subs: subs,
@@ -312,7 +306,6 @@ impl ProjectCard {
     fn turn(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.turned += 1;
-        self.asks_delete = None;
         self.memory.update(cx, |memory, _| memory.asks_nothing());
         self.scroll.set_offset(point(px(0.), px(0.)));
         if let Some(part) = page.part() {
@@ -735,60 +728,21 @@ impl ProjectCard {
                     .update(cx, |store, cx| store.mute_project(id, is_muted, cx));
             }));
         let hears = div().debug_selector(|| "notifications".into()).child(hears);
-        let delete = if let Some(since) = self.asks_delete {
-            let threads = self.threads(cx);
-            let its = match threads {
-                0 => String::new(),
-                1 => ", its thread with its worktree and checkpoints".into(),
-                n => format!(", its {n} threads with their worktrees and checkpoints"),
-            };
-            let words = format!(
-                "Delete “{}”{its} and what it remembers? The files in its folder stay.",
-                project.name
-            );
-            question(
-                words,
-                since,
-                "Delete",
-                cx.listener(|this, _, _, cx| {
-                    this.asks_delete = None;
-                    cx.notify();
-                }),
-                cx.listener(move |this, _, _, cx| {
-                    (this.asks_delete, this.is_deleting) = (None, true);
-                    cx.notify();
-                    this.store.update(cx, |store, cx| store.forget_pin(&id, cx));
+        // It asks only where something would be lost, and the line with Undo is in the workspace: this goes first.
+        let delete = button("delete-project", "Delete…")
+            .text_color(p.danger)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.stays(window, cx) {
+                    window.close_dialog(cx);
                     let project_id = id.clone();
-                    let request = Request::RemoveProject { project_id };
                     let store = this.store.clone();
-                    request_in(&store, request, cx, |this, answer, cx| {
-                        if let Err(err) = answer {
-                            this.is_deleting = false;
-                            cx.notify();
-                            this.store
-                                .update(cx, |store, cx| store.fail(err.message, cx));
-                        }
+                    cx.defer(move |cx| {
+                        let what = vec![Doomed::Project { project_id }];
+                        crate::windows::delete_in_front(&store, what, cx);
                     });
-                }),
-                p,
-            )
-        } else {
-            let label = if self.is_deleting {
-                "Deleting…"
-            } else {
-                "Delete…"
-            };
-            let delete = button("delete-project", label)
-                .text_color(p.danger)
-                .disabled(self.is_deleting)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.asks_delete = Some(cx.background_executor().now());
-                    // (The question is higher than its row, and the last on the page.)
-                    this.scroll.scroll_to_bottom();
-                    cx.notify();
-                }));
-            row("Delete project", "", delete.into_any_element(), p)
-        };
+                }
+            }));
+        let delete = row("Delete project", "", delete.into_any_element(), p);
         vec![
             block("", vec![self.name_block(project, p, cx)], p),
             self.given.clone().into_any_element(),

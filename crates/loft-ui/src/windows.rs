@@ -23,6 +23,9 @@ pub struct AppEnv {
     /// A connection to this computer's daemon for Settings, when every
     /// window shows another computer.
     local: Option<gpui_kit::Entity<AppStore>>,
+    /// The person has one of the app's windows in front of them. The engine
+    /// is told whenever that changes.
+    is_in_front: bool,
 }
 impl Global for AppEnv {}
 
@@ -34,7 +37,26 @@ pub fn init(runtime: crate::host::Runtime, paths: Paths, cx: &mut App) {
         paths,
         open: Vec::new(),
         local: None,
+        is_in_front: false,
     });
+    crate::attention::init(cx);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let cx = cx.to_async();
+        crate::attention::watch(move || cx.update(note_front));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    cx.observe_new::<gpui_kit::component::Root>(|_, window, cx| {
+        if let Some(window) = window {
+            let hears = cx.observe_window_activation(window, |_, _, cx| {
+                // From one window of ours to the next none is active for a
+                // moment.
+                cx.defer(note_front);
+            });
+            hears.detach();
+        }
+    })
+    .detach();
     // Remember the windows and tab groups for next launch.
     cx.on_app_quit(|cx| {
         save_session(cx);
@@ -62,6 +84,99 @@ pub(crate) fn has_store(
 ) {
     let shown = (window.window_handle(), store.downgrade());
     cx.global_mut::<AppEnv>().open.push(shown);
+}
+
+/// Whether the person has one of the app's windows in front of them.
+pub fn is_in_front(cx: &App) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = cx;
+        crate::attention::is_in_front()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    cx.active_window().is_some()
+}
+
+/// The person may have come to the app, or gone: every engine it shows hears
+/// of a change.
+fn note_front(cx: &mut App) {
+    let is = is_in_front(cx);
+    let Some(env) = cx.try_global::<AppEnv>() else {
+        return;
+    };
+    if env.is_in_front == is {
+        return;
+    }
+    let open = env.open.iter().filter_map(|(_, store)| store.upgrade());
+    let stores: Vec<_> = open.chain(env.local.clone()).collect();
+    cx.global_mut::<AppEnv>().is_in_front = is;
+    for store in stores {
+        store.update(cx, |store, cx| store.note_front(is, cx));
+    }
+}
+
+/// Every window hears all that its engine says: whether this store, on the
+/// engine of `remote`, is the one that says it to the person.
+pub(crate) fn speaks(store: gpui_kit::EntityId, remote: Option<&str>, cx: &App) -> bool {
+    let open = cx.try_global::<AppEnv>().map(|env| &env.open);
+    for (_, other) in open.into_iter().flatten() {
+        if other.entity_id() == store {
+            return true;
+        }
+        if (other.upgrade()).is_some_and(|other| other.read(cx).remote() == remote) {
+            return false;
+        }
+    }
+    // (Settings' own, when no window is there.)
+    true
+}
+
+/// The window `store` is in, or when that is gone another on the same engine (`remote`: that of an SSH host), a new one if there is none.
+/// What it shows.
+pub(crate) fn bring_to_front(
+    store: &gpui_kit::WeakEntity<AppStore>,
+    remote: Option<String>,
+    cx: &mut App,
+) -> Option<gpui_kit::Entity<AppStore>> {
+    cx.activate(true);
+    let find = |cx: &App| {
+        let open = cx.try_global::<AppEnv>().map(|env| &env.open);
+        let open = || open.into_iter().flatten();
+        let its = |same: &gpui_kit::Entity<AppStore>| same.read(cx).remote() == remote.as_deref();
+        let there = |(window, open): &(AnyWindowHandle, gpui_kit::WeakEntity<AppStore>)| {
+            Some((*window, open.upgrade()?))
+        };
+        (open().filter_map(there).find(|(_, open)| *open == *store))
+            .or_else(|| open().filter_map(there).find(|(_, open)| its(open)))
+    };
+    if let Some((window, shows)) = find(cx)
+        && (window.update(cx, |_, window, _| window.activate_window())).is_ok()
+    {
+        return Some(shows);
+    }
+    match remote.clone() {
+        Some(host) => open_remote(host, cx),
+        None => open(None, Placement::Window, cx),
+    }?;
+    find(cx).map(|(_, shows)| shows)
+}
+
+/// Deletes from a window that isn't the workspace: the question and the line with Undo are in that one, so it comes to the front.
+pub(crate) fn delete_in_front(
+    store: &gpui_kit::Entity<AppStore>,
+    what: Vec<loft_protocol::Doomed>,
+    cx: &mut App,
+) {
+    // (In a browser tab, settings lie over the workspace.)
+    let shows = if crate::settings::covers_the_window(cx) {
+        local_store(cx)
+    } else {
+        let remote = store.read(cx).remote().map(str::to_owned);
+        bring_to_front(&store.downgrade(), remote, cx)
+    };
+    if let Some(shows) = shows {
+        shows.update(cx, |store, cx| store.delete(what, cx));
+    }
 }
 
 /// Re-render every workspace window (e.g. a tab's title changed).
@@ -342,5 +457,20 @@ fn open_on(
             tracing::error!("open window: {err:#}");
             None
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) mod testing {
+    use super::*;
+
+    /// The window counts as one of the app's, which shows `store`.
+    pub(crate) fn is_open(
+        window: &gpui_kit::Window,
+        store: gpui_kit::WeakEntity<AppStore>,
+        cx: &mut App,
+    ) {
+        let open = (window.window_handle(), store);
+        cx.global_mut::<AppEnv>().open.push(open);
     }
 }

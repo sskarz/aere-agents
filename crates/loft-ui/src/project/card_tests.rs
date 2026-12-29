@@ -37,6 +37,21 @@ impl Shown<'_> {
         self.settles();
     }
 
+    /// Its window is one of the app's.
+    fn is_known(&mut self) {
+        let store = self.store.downgrade();
+        (self.cx).update(|window, cx| crate::windows::testing::is_open(window, store, cx));
+    }
+
+    /// The person goes to another app. What they are told of there.
+    fn is_left(&mut self) -> crate::attention::testing::Seen {
+        let seen = (self.cx).update(|_, cx| crate::attention::testing::on_paper(cx));
+        self.is_known();
+        self.cx.deactivate_window();
+        self.cx.run_until_parked();
+        seen
+    }
+
     fn is_set_up(&mut self) -> bool {
         self.sees("project settings")
     }
@@ -418,13 +433,19 @@ fn a_project_is_muted_and_heard_again(cx: &mut TestAppContext) {
         let project = ProjectId("p".into());
         let is = (app.store).read_with(app.cx, |store, _| store.is_muted(&project));
         assert_eq!(is, is_muted);
-        // Its thread is done.
-        built::called();
-        for status in ["running", "idle"] {
-            let thread = helper(json!({ "status": status }));
+        // Its coordinator needs the person, who works elsewhere.
+        let seen = app.is_left();
+        for reason in [None, Some("Sign in")] {
+            let coordinator = ThreadId::from(COORDINATOR);
+            let store = app.store.read_with(app.cx, |store, _| {
+                store.workspace.thread(&coordinator).cloned()
+            });
+            let mut thread = store.unwrap();
+            thread.handover = reason.map(str::to_owned);
             app.hears_that(loft_protocol::Event::ThreadUpdated { thread });
         }
-        assert_eq!(built::called().is_empty(), is_muted);
+        assert_eq!(seen.borrow().is_empty(), is_muted);
+        app.cx.update(|window, _| window.activate_window());
     }
 }
 
@@ -466,39 +487,25 @@ fn the_card_comes_from_elsewhere_too(cx: &mut TestAppContext) {
     assert!(app.is_set_up() && app.sees("instructions text"));
 }
 
+/// It asks as every delete does, in the workspace, where the line with Undo comes too.
 #[gpui::test]
-fn a_project_is_deleted_only_after_a_yes(cx: &mut TestAppContext) {
+fn a_project_is_deleted_like_everything_else(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(Kept::default());
     app.sets_up(Page::General);
-    let card = app.cx.debug_bounds("project settings").unwrap();
-    let deletes = || {
-        let asked = built::sent();
-        let mut asked = asked.iter();
-        asked.any(|request| matches!(request, Request::RemoveProject { .. }))
-    };
+    app.is_known();
+    built::sent();
     app.clicks("delete-project");
-    // It scrolls, and doesn't grow.
-    assert_eq!(app.cx.debug_bounds("project settings"), Some(card));
-    app.clicks("say no");
-    // The question isn't there still when the person comes back.
-    app.clicks("delete-project");
-    app.clicks("page Memory");
-    app.clicks("page General");
     app.settles();
-    assert!(!app.sees("say yes") && !deletes());
-    // Its yes stands where the button was: a double-click doesn't say it.
-    app.clicks("delete-project");
-    app.clicks("say yes");
-    assert!(app.sees("say yes") && !deletes());
-    app.settles();
-    app.clicks_again("say yes");
-    assert!(app.sees("say yes") && !deletes());
-    app.clicks("say yes");
-    assert!(deletes());
-    // It takes a while, and is asked for once.
-    app.clicks("delete-project");
-    assert!(!app.sees("say yes"));
+    assert!(!app.is_set_up());
+    let asked = built::sent();
+    let project_id = ProjectId("p".into());
+    let looks = Doomed::Project { project_id };
+    let is_it =
+        |request: &Request| matches!(request, Request::LookAtDelete { what } if *what == looks);
+    assert!(asked.iter().any(is_it), "{asked:?}");
+    // One that goes elsewhere takes its card with it.
+    app.sets_up(Page::General);
     app.becomes(Vec::clear);
     assert!(!app.is_set_up(), "it goes with its project");
 }

@@ -1102,6 +1102,25 @@ impl Core {
         }
     }
 
+    /// How many a project has, and how much they take.
+    pub(crate) async fn count_artifacts(&self, project: &Project) -> CoreResult<(u32, u64)> {
+        if self.opts().artifacts_file.is_none() {
+            return Ok((0, 0));
+        }
+        let Place::Project(id) = self.place_of(project)? else {
+            return Ok((0, 0));
+        };
+        let count = self.for_person(move |all| {
+            let its = all.list(Some(Place::Project(id)))?;
+            let mut bytes = 0;
+            for one in &its {
+                bytes += all.used_bytes(Some(one.id))?;
+            }
+            Ok((its.len() as u32, bytes))
+        });
+        count.await
+    }
+
     /// The project is being removed, and its chats are gone already. `is_over`:
     /// it is removed, and nothing is saved for it from then on.
     pub(crate) async fn forget_artifacts(
@@ -1636,7 +1655,11 @@ async fn answered(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &s
             {
                 return false;
             }
-            Event::ThreadDeleted { thread_id } if thread_id == id => return false,
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id }
+                if thread_id == id =>
+            {
+                return false;
+            }
             _ => {}
         }
     }

@@ -5791,7 +5791,6 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-user-notifications",
  "qrcode",
  "serde",
  "serde_json",
@@ -5808,6 +5807,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "workspace-hack",
+ "zbus 5.19.0",
 ]
 
 [[package]]

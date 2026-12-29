@@ -555,6 +555,24 @@ pub trait Harness: Send + Sync + 'static {
     fn starts(&self, _env: &HashMap<String, String>, _binary: &Path) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Whether the agent is known to keep its own copy of a chat that is
+    /// deleted here: it has no way to delete one. Unknown is `false`: what
+    /// [`Self::delete_chats`] says is remembered.
+    fn keeps_chats(&self) -> bool {
+        true
+    }
+    /// Have the agent delete its own copies of chats (`native_session_id`),
+    /// through what it has for that: its files are never touched. Blocking
+    /// (starts the CLI once). For each whether it did, also when it had none
+    /// any more. `Ok(None)`: it can't delete chats.
+    fn delete_chats(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _ids: &[String],
+    ) -> anyhow::Result<Option<Vec<anyhow::Result<()>>>> {
+        Ok(None)
+    }
     /// Account plan limits, without starting or resuming a thread session.
     /// Blocking (may run the CLI briefly; uses no tokens). `Ok(None)` when
     /// this agent doesn't report plan limits.

@@ -3,13 +3,15 @@
 //! what stays when something goes wrong.
 
 use super::*;
-use crate::projects::{AfterCutOff, Notice};
+use crate::projects::AfterCutOff;
 use crate::thread::ThreadCmd;
 use loft_protocol::ErrorCode;
 use loft_protocol::{
     AutomationSpec, Event, RequestId, RequestStatus, Schedule, StartedBy, ThreadRole,
     ThreadWorkspace,
 };
+
+mod deleted;
 
 /// Does what the line `do: …` of a message says.
 fn obey(me: &Working, message: String) -> Doing<'_> {
@@ -1703,18 +1705,30 @@ async fn an_old_thread_gets_a_number() {
 #[tokio::test]
 async fn a_person_who_is_away_is_called() {
     let lead = Lead::new(obey).await;
-    let mut notices = lead.core().notices();
-    let mut next = async || {
-        let notice = tokio::time::timeout(HUNG, notices.recv()).await;
-        notice.expect("a notice").unwrap()
+    let mut news = lead.core().subscribe();
+    let mut next = async || loop {
+        let news = tokio::time::timeout(HUNG, news.recv()).await;
+        if let crate::BusMsg::Event(event) = news.expect("a notice").unwrap()
+            && let Event::NoticeShown { .. } | Event::NoticeGone { .. } = event.event
+        {
+            break event.event.clone();
+        }
     };
     let runs = lead.thread("do: run ls").await.id;
-    let Notice::Show { key, body, .. } = next().await else {
+    let shown = next().await;
+    let Event::NoticeShown {
+        thread_id,
+        key,
+        body,
+        ..
+    } = shown
+    else {
         panic!("nothing to clear yet")
     };
+    assert_eq!(thread_id.as_ref(), Some(&runs));
     assert!(body.contains("ls"), "{body}");
     assert!(lead.press(&runs, CardPress::AllowOnce).await);
-    let Notice::Clear { key: cleared, .. } = next().await else {
+    let Event::NoticeGone { key: cleared, .. } = next().await else {
         panic!("it is answered")
     };
     assert_eq!(cleared, key);
@@ -1729,7 +1743,7 @@ async fn a_person_who_is_away_is_called() {
     lead.asked(&last).await;
     let called = loop {
         match next().await {
-            Notice::Show { body, .. } if body.contains("Run") => break body,
+            Event::NoticeShown { body, .. } if body.contains("Run") => break body,
             _ => {}
         }
     };

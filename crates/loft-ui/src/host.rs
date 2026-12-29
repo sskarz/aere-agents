@@ -223,7 +223,7 @@ mod imp {
                         &host,
                         loft_protocol::ClientKind::RemoteUi,
                         build,
-                        &[],
+                        &[loft_protocol::PRESENCE],
                     )
                     .await;
                 }
@@ -232,7 +232,7 @@ mod imp {
                     &loft_client::daemon_binary(),
                     loft_protocol::ClientKind::LocalUi,
                     build,
-                    &[loft_protocol::SOUND],
+                    &[loft_protocol::SOUND, loft_protocol::PRESENCE],
                 )
                 .await
             })

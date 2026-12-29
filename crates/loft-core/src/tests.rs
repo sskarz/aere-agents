@@ -1174,6 +1174,9 @@ async fn unknown_harness_and_missing_thread_are_errors() {
 pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
+        // Whatever the person who runs the tests set for themselves.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/nowhere/gitconfig")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .output()

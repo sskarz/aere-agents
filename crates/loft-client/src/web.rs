@@ -11,8 +11,8 @@
 use crate::{Client, ClientEvent, Pending, disconnect, dispatch};
 use anyhow::{Result, anyhow, bail};
 use loft_protocol::{
-    ClientKind, ClientMsg, DEFLATE, Hello, MAX_REMOTE_FRAME_LEN, PROTOCOL_VERSION, SecretString,
-    ServerMsg, Welcome,
+    ClientKind, ClientMsg, DEFLATE, Hello, MAX_REMOTE_FRAME_LEN, PRESENCE, PROTOCOL_VERSION,
+    SecretString, ServerMsg, Welcome,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -85,7 +85,7 @@ pub async fn connect(
         protocol_version: PROTOCOL_VERSION,
         client_kind: kind,
         client_build: build.to_owned(),
-        capabilities: vec![DEFLATE.into()],
+        capabilities: vec![DEFLATE.into(), PRESENCE.into()],
     }))?;
     let on_open = {
         let socket = socket.clone();

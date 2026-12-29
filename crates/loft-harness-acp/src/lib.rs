@@ -788,6 +788,39 @@ impl Harness for AcpHarness {
         probe.call(0, "initialize", hello, |_| {}).map(|_| ())
     }
 
+    fn keeps_chats(&self) -> bool {
+        // It says so when it starts.
+        false
+    }
+
+    fn delete_chats(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        ids: &[String],
+    ) -> Result<Option<Vec<Result<()>>>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => self.which(env)?,
+        };
+        let args = self.agent_args(&binary, env);
+        let cwd = loft_config::ask_dir()?;
+        let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, self.auth_hint)?;
+        let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+        // Not only named: `false` and `null` are a no.
+        let can = init.pointer("/agentCapabilities/sessionCapabilities/delete");
+        if !can.is_some_and(serde_json::Value::is_object) {
+            return Ok(None);
+        }
+        let mut done = Vec::new();
+        for (n, id) in (1..).zip(ids) {
+            let session = serde_json::json!({ "sessionId": id });
+            let deleted = probe.call(n, "session/delete", session, |_| {});
+            done.push(deleted.map(|_| ()));
+        }
+        Ok(Some(done))
+    }
+
     fn list_commands(
         &self,
         env: &HashMap<String, String>,
@@ -1778,6 +1811,49 @@ read l
         assert!(after.contains(r#""method":"session/delete""#), "{after}");
         assert!(after.contains(r#""sessionId":"s1""#), "{after}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_its_own_copies_if_it_says_that_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let ids = ["one", "two"].map(str::to_owned);
+        let ask = |name: &str, says: &str| {
+            let (fake, log) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}.log")),
+            );
+            let script = format!(
+                r#"#!/bin/sh
+read -r l; echo '{{"jsonrpc":"2.0","id":0,"result":{{"agentCapabilities":{{"sessionCapabilities":{says}}}}}}}'
+: > '{log}'
+read -r l || exit; echo "$l" >> '{log}'; echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+read -r l || exit; echo "$l" >> '{log}'; echo '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32603,"message":"busy"}}}}'
+read -r l
+"#,
+                log = log.display()
+            );
+            loft_config::write_program(&fake, script).unwrap();
+            let harness = AcpHarness::opencode();
+            let done = harness.delete_chats(&env, Some(fake), &ids).unwrap();
+            (done, std::fs::read_to_string(log).unwrap_or_default())
+        };
+        let (done, sent) = ask("can", r#"{"delete":{}}"#);
+        let done = done.unwrap();
+        assert!(done[0].is_ok() && done[1].is_err());
+        assert_eq!(sent.matches(r#""method":"session/delete""#).count(), 2);
+        assert!(sent.contains(r#""sessionId":"one""#) && sent.contains(r#""sessionId":"two""#));
+        // What OpenCode 1.19.6 says, and other ways to say no.
+        for (name, says) in [
+            ("cannot", r#"{"close":{},"list":{}}"#),
+            ("null", r#"{"delete":null}"#),
+            ("no", r#"{"delete":false}"#),
+        ] {
+            let (done, sent) = ask(name, says);
+            assert!(done.is_none(), "{name}");
+            assert_eq!(sent, "", "{name}");
+        }
     }
 
     #[test]

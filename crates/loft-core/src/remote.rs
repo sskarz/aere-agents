@@ -696,6 +696,9 @@ impl Core {
             | Request::DeletePrompt { .. }
             | Request::ArchiveThread { .. }
             | Request::DeleteThread { .. }
+            | Request::LookAtDelete { .. }
+            | Request::Delete { .. }
+            | Request::UndoDelete { .. }
             | Request::CleanUpWorktree { .. }
             | Request::RestoreBranch { .. }
             | Request::WorktreeLeftovers

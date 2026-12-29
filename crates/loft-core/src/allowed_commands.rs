@@ -19,6 +19,13 @@ type Commands = HashMap<String, BTreeSet<String>>;
 #[derive(Default)]
 pub(crate) struct AllowedCommands(Option<Commands>);
 
+/// Whether what is kept under `key` is about `project`: its commands, or one
+/// of its agents.
+fn is_of(key: &str, project: &ProjectId) -> bool {
+    let rest = key.strip_prefix(project.as_str());
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 impl AllowedCommands {
     /// What was saved, read once. A file that is missing or can't be read
     /// allows nothing: the person is asked again.
@@ -77,6 +84,33 @@ impl Core {
         match cwd {
             Some(cwd) if self.is_chats(project) => format!("{} {}", project.id, cwd.display()),
             _ => project.id.to_string(),
+        }
+    }
+
+    /// How much was allowed in `project`: commands, and what its agents may
+    /// take from its files.
+    pub(crate) fn count_allowed(&self, project: &ProjectId) -> u32 {
+        let file = self.allowed_commands_file();
+        let mut allowed = crate::lock(&self.allowed_commands);
+        let its = allowed.saved(file.as_deref()).iter();
+        let its = its.filter(|(key, _)| is_of(key, project));
+        its.map(|(_, what)| what.len() as u32).sum()
+    }
+
+    /// The project is deleted: nothing is allowed there any more.
+    pub(crate) fn forget_allowed(&self, project: &ProjectId) {
+        let file = self.allowed_commands_file();
+        let mut allowed = crate::lock(&self.allowed_commands);
+        let saved = allowed.saved(file.as_deref());
+        let before = saved.len();
+        saved.retain(|key, _| !is_of(key, project));
+        if saved.len() != before
+            && let Some(file) = file
+            && let Err(err) = serde_json::to_vec_pretty(saved)
+                .map_err(std::io::Error::other)
+                .and_then(|json| loft_config::replace_private(&file, &json))
+        {
+            tracing::warn!(%err, "a deleted project's allowed commands stay");
         }
     }
 

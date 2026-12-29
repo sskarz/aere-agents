@@ -16,9 +16,9 @@ use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
-    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PROTOCOL_VERSION,
-    PageButton, PageInput, PageMouse, RemoteAccess, Request, Response, SecretString, ServerMsg,
-    Snapshot, Topic, Welcome,
+    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PRESENCE,
+    PROTOCOL_VERSION, PageButton, PageInput, PageMouse, RemoteAccess, Request, Response,
+    SecretString, ServerMsg, Snapshot, Topic, Welcome,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -288,6 +288,7 @@ where
     // An app on this computer whose pages may play sound here; never a
     // browser session, whatever it says.
     let plays_sound: bool;
+    let tells_presence: bool;
     match hello {
         Some(ClientMsg::Hello(h))
             if h.protocol_version == PROTOCOL_VERSION
@@ -296,6 +297,7 @@ where
             plays_sound = remote.is_none()
                 && agent.is_none()
                 && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
+            tells_presence = h.capabilities.iter().any(|c| c == PRESENCE);
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
             let _ = out_tx
                 .send(ServerMsg::Welcome(Welcome {
@@ -333,8 +335,8 @@ where
         }
     }
 
-    // While one of theirs is connected the person isn't away.
-    let _here = agent.is_none().then(|| core.app_here());
+    // While they have one of theirs in front of them the person isn't away.
+    let mut here = (agent.is_none() && !tells_presence).then(|| core.app_here());
 
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -535,6 +537,11 @@ where
                     task.abort();
                 }
             }
+            ClientMsg::InFront { is } => {
+                if agent.is_none() && is != here.is_some() {
+                    here = is.then(|| core.app_here());
+                }
+            }
             ClientMsg::PageFrameAck { sub_id, seq } => {
                 if let Some(acked) = registered.page_acks.get(&sub_id) {
                     acked.send_if_modified(|last| {
@@ -681,6 +688,9 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
             .is_err()
         {
             return;
+        }
+        if topic == Topic::Workspace {
+            core.window_listens();
         }
         loop {
             match bus.recv().await {

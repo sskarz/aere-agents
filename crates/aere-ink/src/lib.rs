@@ -238,6 +238,15 @@ pieces! {
     /// The same, with it folded.
     pub FOLDED: 12.0 x 12.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M4 2L8 6L4 10" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// It goes.
+    pub BIN: 12.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="14"><path d="M1.1 3.4Q6 2.9 10.9 3.3M4.1 3Q4 1.2 6 1.2T7.9 3M2.2 3.5Q2.5 8 2.9 11.6Q3.1 12.9 4.4 12.9Q6 13.1 7.7 12.9Q9 12.8 9.1 11.5Q9.6 8 9.8 3.5M4.8 5.8L5 10.4M7.2 5.8L7 10.4" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// It stays.
+    pub KEPT: 12.0 x 12.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M1.6 6.6Q3.2 7.8 4.4 9.9Q6.6 5.2 10.5 2.2" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Look here first: a triangle with its mark.
+    pub CAREFUL: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M7 2.4Q8 .9 9 2.4L14.7 12.6Q15.4 14.1 13.8 14.2Q8 14.5 2.2 14.2Q.6 14.1 1.3 12.6ZM8 6L8 9.4M8 11.7v.1" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// Make a new one.
     pub PLUS: 16.0 x 16.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M8.2 2.1Q7.8 5 8 8T7.9 13.9M2.1 7.8Q5 8.2 8 8T13.9 8.1" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

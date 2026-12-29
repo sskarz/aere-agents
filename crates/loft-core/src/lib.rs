@@ -17,6 +17,7 @@ mod browser_app;
 mod chat_media;
 mod cleanup;
 mod context;
+mod deleting;
 mod device_role;
 mod device_shelf;
 pub mod devices;
@@ -63,12 +64,12 @@ pub use agent_role::{AgentPass, MAX_UNREAD};
 use anyhow::Result;
 use loft_harness::{Harness, modes};
 use loft_protocol::{
-    Delta, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
+    Delta, Doomed, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
     Project, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
     ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::{Store, now_ms};
-pub use projects::{AppHere, ChatSeen, Notice};
+pub use projects::{AppHere, ChatSeen};
 pub use remote::RemotePolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -265,6 +266,8 @@ pub struct CoreOptions {
     pub artifacts_file: Option<PathBuf>,
     /// How long a deleted one can be had back.
     pub artifact_undo: Duration,
+    /// The same for a chat, a thread or a project.
+    pub undo_wait: Duration,
     /// The home folder: its `config.toml` is re-read on
     /// `Request::ReloadConfig`, and agents are told to keep out of what is
     /// private in it. `None`: nothing is read or kept there (tests).
@@ -329,6 +332,7 @@ impl Default for CoreOptions {
             skills_home: None,
             artifacts_file: None,
             artifact_undo: Duration::from_secs(30),
+            undo_wait: Duration::from_secs(8),
             paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
@@ -366,6 +370,8 @@ pub struct Core {
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
     /// What agents made for the person.
+    /// What the person deleted and can still take back, or is going now.
+    deleting: deleting::Deleting,
     shelf: project_artifacts::Shelf,
     /// Held while what was said before is read for an agent.
     earlier: tokio::sync::Mutex<()>,
@@ -650,6 +656,7 @@ impl Core {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             starting_threads: Mutex::default(),
+            deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
             setup,
@@ -1807,6 +1814,7 @@ impl Core {
     /// Crash recovery (PLAN §5.6): turns left running become interrupted,
     /// open approvals expire, streaming items are closed, threads go idle.
     pub fn recover(&self) -> CoreResult<usize> {
+        self.take_up_deletions()?;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let (turns, requests, items, threads) = self.with_store(|s| {
             Ok((
@@ -2343,7 +2351,10 @@ impl Core {
     pub async fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
         match req {
             Request::Ping => Ok(Response::Pong),
-            Request::AddProject { path, name } => self.add_project(path, name),
+            Request::AddProject { path, name } => {
+                self.make_room_at(&path).await;
+                self.add_project(path, name)
+            }
             Request::CreateChat { harness } => self.create_chat(harness),
             Request::EarlierChats { harness, after } => {
                 let page = self.earlier_chats(harness, after).await?;
@@ -2402,7 +2413,9 @@ impl Core {
                 }
                 Ok(Response::Project { project })
             }
-            Request::RemoveProject { project_id } => self.remove_project(&project_id).await,
+            Request::RemoveProject { project_id } => {
+                self.delete_now(Doomed::Project { project_id }).await
+            }
             Request::GetSettings => self.get_settings(),
             Request::UsageReport {
                 utc_offset_min,
@@ -3156,12 +3169,18 @@ impl Core {
                 self.send_in(&thread_id, message, Way::Send).await
             }
             Request::DeleteThread { thread_id } => {
-                self.check_no_coordinator(&thread_id)?;
-                let thread = self.load_thread(&thread_id)?;
-                let deleted = self.delete_thread(&thread_id).await?;
-                self.hide_sessions(&thread);
-                Ok(deleted)
+                self.delete_now(Doomed::Thread { thread_id }).await
             }
+            Request::LookAtDelete { what } => {
+                let takes = self.look_at_delete(&what).await?;
+                Ok(Response::Takes { takes })
+            }
+            Request::Delete {
+                what,
+                told,
+                keep_copies,
+            } => self.delete(what, told, keep_copies).await,
+            Request::UndoDelete { id } => self.undo_delete(&id).await,
             Request::CleanUpWorktree { thread_id } => {
                 self.clean_up_worktree(&thread_id, true).await
             }
@@ -3499,6 +3518,22 @@ impl Core {
         Ok(Response::Project { project })
     }
 
+    /// The project of this folder that was deleted a moment ago makes room for
+    /// a new one: it can't come back beside that.
+    pub(crate) async fn make_room_at(&self, path: &str) {
+        let Ok(path) = loft_config::canonicalize(expand_tilde(path)) else {
+            return;
+        };
+        let path = path.to_string_lossy();
+        let there = self.with_store(|s| {
+            let there = s.project_by_path_even_aside(&path)?;
+            Ok(there.filter(|it| s.project(&it.id).is_ok_and(|seen| seen.is_none())))
+        });
+        if let Ok(Some(project)) = there {
+            self.finish_deletions(&project.id, None).await;
+        }
+    }
+
     /// The project with this folder, and whether it is a new one, which
     /// then has this id.
     fn project_at(
@@ -3550,13 +3585,18 @@ impl Core {
     /// and works in an empty folder of its own.
     /// Delete every thread of the project (stopping them, removing their
     /// worktrees and checkpoints), then its entry. Files stay on disk.
-    async fn remove_project(self: &Arc<Self>, id: &ProjectId) -> CoreResult<Response> {
+    /// `copies`: what becomes of the worktrees.
+    pub(crate) async fn remove_project_with(
+        self: &Arc<Self>,
+        id: &ProjectId,
+        copies: &mut deleting::Copies,
+    ) -> CoreResult<()> {
         let project = self
-            .with_store(|s| s.project(id))?
+            .with_store(|s| s.project_even_aside(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         // Its automations first: they would start threads in it.
         let gone: Vec<Event> = self
-            .with_store(|s| s.automations())?
+            .with_store(|s| s.automations_and_aside())?
             .into_iter()
             .filter(|a| &a.spec.project_id == id)
             .map(|a| Event::AutomationDeleted {
@@ -3564,10 +3604,9 @@ impl Core {
             })
             .collect();
         self.commit(gone)?;
-        let threads = self.with_store(|s| s.threads())?;
-        for t in threads.iter().filter(|t| &t.project_id == id) {
-            self.delete_thread(&t.id).await?;
-            self.hide_sessions(t);
+        let threads = self.with_store(|s| s.threads_of_and_aside(id))?;
+        for t in threads {
+            self.delete_thread_with(&t.id, copies).await?;
         }
         self.forget_notes(&project).await?;
         self.forget_allowed_here(id)?;
@@ -3596,7 +3635,8 @@ impl Core {
         if let Some(profile) = self.browser_profile(id) {
             self.pages.remove_profile(&profile).await;
         }
-        Ok(Response::Ok)
+        self.forget_allowed(id);
+        Ok(())
     }
 
     async fn create_project(
@@ -3953,6 +3993,7 @@ impl Core {
 
     /// Stop all harness sessions and terminals (daemon shutdown).
     pub async fn shutdown(&self) {
+        self.hand_on_deletions();
         self.terminals.shutdown();
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();

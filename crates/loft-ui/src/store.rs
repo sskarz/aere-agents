@@ -21,6 +21,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use web_time::Instant;
 
 mod closing;
+pub(crate) mod deleting;
+mod notices;
 mod unread;
 
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
@@ -816,6 +818,11 @@ pub enum StoreEvent {
         form: Entity<crate::ask::AskForm>,
         is_closed: bool,
     },
+    /// These are to be deleted, and Undo wouldn't bring everything back: ask first.
+    AskDelete { going: Vec<deleting::Going> },
+    /// The chat `from` went and `to` is in its place: what was typed there
+    /// goes on in this one.
+    TypedMeanwhile { from: ThreadId, to: ThreadId },
     /// Archiving needs confirmation (e.g. the worktree is dirty).
     ConfirmArchive { thread_id: ThreadId, reason: String },
     /// A message couldn't be handed to the daemon: it is back in
@@ -1119,6 +1126,8 @@ pub struct AppStore {
     pub(crate) beside: crate::project::thread_panel::Beside,
     /// What this window closed, to open it again.
     closed: closing::Closed,
+    deleting: deleting::Deleting,
+    unheard: notices::Unheard,
     /// Inbox items explicitly marked read: thread id -> attention stamp at the
     /// time it was marked read. If the thread updates later, it reappears.
     pub inbox_read: HashMap<ThreadId, i64>,
@@ -1314,6 +1323,8 @@ impl AppStore {
             unread: Default::default(),
             beside: Default::default(),
             closed: Default::default(),
+            deleting: Default::default(),
+            unheard: Default::default(),
             inbox_read,
             models: HashMap::new(),
             modes: HashMap::new(),
@@ -1470,6 +1481,7 @@ impl AppStore {
             self.ask_where_things_are_there(&client, cx);
         }
         self.client = Some(client);
+        self.tell_in_front(crate::windows::is_in_front(cx));
         self.browser_after_reconnect(cx);
         self.follow_agent_setups();
         self.follow_machines();
@@ -2221,9 +2233,12 @@ impl AppStore {
                         });
                     }
                 } else if Some(sub_id) == self.ws_sub {
+                    let before = self.all_stood();
                     self.workspace.apply_snapshot(snapshot);
                     self.note_where_things_are();
                     self.on_workspace_snapshot(cx);
+                    self.catch_up(before, cx);
+                    self.is_listed(cx);
                     self.note_all_unread(cx);
                     self.refresh_badge();
                     // Reopen the most recently active thread on launch.
@@ -2275,12 +2290,7 @@ impl AppStore {
                         _ => {}
                     }
                     let before = match &event.event {
-                        Event::ThreadUpdated { thread } => self
-                            .workspace
-                            .threads
-                            .iter()
-                            .find(|t| t.id == thread.id)
-                            .map(|t| (t.status, t.is_resolved())),
+                        Event::ThreadUpdated { thread } => self.stood(&thread.id),
                         _ => None,
                     };
                     let had_session = match &event.event {
@@ -2305,12 +2315,11 @@ impl AppStore {
                             }),
                         _ => false,
                     };
-                    // What comes in its place is known only as long as it is there.
-                    let next = match &event.event {
-                        Event::ThreadDeleted { thread_id } => self.after(thread_id),
-                        _ => None,
-                    };
-                    if self.workspace.apply_event(&event) {
+                    self.is_leaving(&event, cx);
+                    let has_changed = self.workspace.apply_event(&event);
+                    self.hear_of_deletions(&event.event, cx);
+                    self.hear_of_notices(&event.event, cx);
+                    if has_changed {
                         if matches!(
                             event.event,
                             Event::ThreadCreated { .. } | Event::ProjectAdded { .. }
@@ -2319,13 +2328,13 @@ impl AppStore {
                         }
                         if let Event::ThreadUpdated { thread } = &event.event {
                             self.note_unread(thread, cx);
-                            self.on_status_change(&thread.id, before, thread.status, cx);
+                            self.on_status_change(&thread.id, before, cx);
                             self.refresh_parent(&thread.id, cx);
                             // A first session may have told the daemon which
                             // models this agent offers (ACP).
                             let session_started =
                                 !had_session && thread.native_session_id.is_some();
-                            let turn_ended = before.map(|(status, _)| status)
+                            let turn_ended = before.map(|(status, ..)| status)
                                 == Some(loft_protocol::ThreadStatus::Running)
                                 && thread.status != loft_protocol::ThreadStatus::Running;
                             if (session_started || turn_ended)
@@ -2336,10 +2345,6 @@ impl AppStore {
                             if commands_changed {
                                 cx.emit(StoreEvent::CommandsUpdated);
                             }
-                        }
-                        // Deleted (here or from another window or agent).
-                        if let Event::ThreadDeleted { thread_id } = &event.event {
-                            self.forget_thread(thread_id, next, cx);
                         }
                         cx.notify();
                     }
@@ -2451,61 +2456,6 @@ impl AppStore {
             ClientEvent::Fatal(err) => self.fail(err.message, cx),
             ClientEvent::Disconnected => self.on_disconnected(cx),
         }
-    }
-
-    /// The Dock badge and bounce for thread status changes.
-    fn on_status_change(
-        &mut self,
-        id: &ThreadId,
-        before: Option<(loft_protocol::ThreadStatus, bool)>,
-        after: loft_protocol::ThreadStatus,
-        cx: &mut Context<Self>,
-    ) {
-        use loft_protocol::ThreadStatus::*;
-        let has_limit = (self.workspace.threads.iter()).any(|t| &t.id == id && t.limit.is_some());
-        let finished = has_finished(before, (after, has_limit));
-        let before = before.map(|(status, _)| status);
-        let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
-        let thread = self.workspace.threads.iter().find(|t| &t.id == id);
-        if (finished || needs_you) && !thread.is_some_and(|t| self.is_muted(&t.project_id)) {
-            let title = thread.map(|t| self.title_of(t)).unwrap_or_default();
-            let agent = thread
-                .map(|t| crate::workspace::harness_name(&t.harness))
-                .unwrap_or("The agent");
-            // What it waits on, when the thread is loaded here.
-            let asks = self
-                .threads
-                .get(id)
-                .and_then(|t| t.read(cx).model.as_ref())
-                .and_then(|m| {
-                    // (`false` comes first: one that it waits for.)
-                    let first = m.open_requests().min_by_key(|r| r.is_held());
-                    first.map(|r| r.kind)
-                });
-            // A browser tab it handed over (ADR-0017 §9): what for.
-            let handover = thread.and_then(|t| t.handover.clone());
-            let headline = if needs_you {
-                match (asks, handover) {
-                    (Some(loft_protocol::RequestKind::Question), _) => {
-                        format!("{agent} has a question")
-                    }
-                    (Some(loft_protocol::RequestKind::Plan), _) => {
-                        format!("{agent} has a plan for you")
-                    }
-                    (Some(loft_protocol::RequestKind::Secret), _) => {
-                        format!("{agent} requests a secret")
-                    }
-                    (None, Some(reason)) => format!("{agent} needs you in the browser: {reason}"),
-                    _ => format!("{agent} needs your approval"),
-                }
-            } else if after == Error {
-                format!("{agent} stopped with an error")
-            } else {
-                format!("{agent} finished")
-            };
-            crate::attention::request(cx, &headline, &title, id.as_str());
-        }
-        self.refresh_badge();
     }
 
     /// Dock badge: threads waiting for approval.
@@ -3205,12 +3155,6 @@ impl AppStore {
     pub(crate) fn forget_pin(&mut self, project: &ProjectId, _: &mut Context<Self>) {
         self.pinned_projects.retain(|p| p != project);
         self.save_sidebar();
-    }
-
-    /// Remove a project from Agentloft (its threads too; files stay).
-    pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        self.forget_pin(&project_id, cx);
-        self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
 
     pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
@@ -4048,22 +3992,6 @@ impl AppStore {
                 }
             },
         );
-    }
-
-    /// Delete a thread for good (after the user confirmed).
-    pub fn delete_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        let body = Request::DeleteThread {
-            thread_id: thread_id.clone(),
-        };
-        self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => {
-                // (Unless the word that it is gone came first.)
-                let next = store.after(&thread_id);
-                store.forget_thread(&thread_id, next, cx);
-                store.notify_result(Ok("Thread deleted".into()), cx);
-            }
-            Err(err) => store.notify_result(Err(err), cx),
-        });
     }
 
     /// A thread is gone for good: close its pane and drop what we held for

@@ -847,6 +847,14 @@ impl Host {
             EngineEvent::ModelsChanged { harness } => self.look_at_models(harness),
             _ => {}
         }
+        // (Said before they are forgotten.)
+        let gone = match &envelope.event {
+            EngineEvent::ThreadDeleted { thread_id } | EngineEvent::ThreadAside { thread_id } => {
+                vec![thread_id.clone()]
+            }
+            EngineEvent::ProjectAside { project_id } => self.work.threads_of(project_id),
+            _ => Vec::new(),
+        };
         if !self.work.hear(envelope, &*self.engine, is_watched) {
             return;
         }
@@ -855,10 +863,14 @@ impl Host {
         if let Some(thread) = thread {
             self.is_different(thread, now);
         }
-        if let EngineEvent::ThreadDeleted { thread_id } = &envelope.event {
-            self.live.remove(thread_id);
-            self.coming.remove(thread_id);
-            self.say_gone(thread_id);
+        for thread in gone {
+            self.live.remove(&thread);
+            self.coming.remove(&thread);
+            self.say_gone(&thread);
+        }
+        // What happened there meanwhile was said to nobody.
+        if let EngineEvent::ThreadBack { .. } | EngineEvent::ProjectBack { .. } = &envelope.event {
+            self.start_over(now);
         }
     }
 

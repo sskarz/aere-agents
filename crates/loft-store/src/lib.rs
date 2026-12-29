@@ -18,6 +18,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -226,11 +227,98 @@ const MAX_SOUGHT: usize = 200;
 
 pub struct Store {
     conn: Connection,
+    /// What nobody is to see now, though it is all still there.
+    aside: Aside,
     /// The copy made before the last upgrade, while there may be one.
     copy: Option<PathBuf>,
     /// The daemon as a test kills it.
     #[cfg(feature = "test-support")]
     pub life: Life,
+}
+
+/// Threads and projects that the person deleted and can still take back
+/// (`Event::ThreadAside`). Kept in memory alone: for a daemon that is killed
+/// meanwhile, nothing was deleted.
+#[derive(Default)]
+struct Aside {
+    threads: HashSet<ThreadId>,
+    projects: HashSet<ProjectId>,
+}
+
+impl Aside {
+    fn is_empty(&self) -> bool {
+        self.threads.is_empty() && self.projects.is_empty()
+    }
+
+    fn has(&self, thread: &Thread) -> bool {
+        self.threads.contains(&thread.id) || self.projects.contains(&thread.project_id)
+    }
+
+    /// Whether `event` is about something nobody is to see.
+    fn hides(&self, conn: &Connection, event: &Event) -> Result<bool> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        Ok(match event {
+            // They say themselves that it goes, or is back.
+            Event::ThreadDeleted { .. }
+            | Event::ProjectRemoved { .. }
+            | Event::ThreadAside { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. } => false,
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => self.has(thread),
+            Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
+                self.projects.contains(&project.id)
+            }
+            Event::NotesChanged { project_id } | Event::ArtifactsChanged { project_id, .. } => {
+                self.projects.contains(project_id)
+            }
+            Event::AutomationUpdated { automation } => {
+                self.projects.contains(&automation.spec.project_id)
+            }
+            Event::NoticeShown { project_id, .. } => self.projects.contains(project_id),
+            Event::AutomationDeleted { .. }
+            | Event::DeleteSettled { .. }
+            | Event::NoticeGone { .. } => false,
+            Event::TurnStarted { .. }
+            | Event::TurnUpdated { .. }
+            | Event::ItemUpserted { .. }
+            | Event::RequestOpened { .. }
+            | Event::RequestUpdated { .. }
+            | Event::QueueUpdated { .. } => match event.thread_id() {
+                Some(thread) if self.threads.contains(thread) => true,
+                Some(thread) if !self.projects.is_empty() => project_of(conn, thread)?
+                    .is_some_and(|project| self.projects.contains(&project)),
+                _ => false,
+            },
+        })
+    }
+
+    fn hear(&mut self, event: &Event) {
+        match event {
+            Event::ThreadAside { thread_id } => {
+                self.threads.insert(thread_id.clone());
+            }
+            Event::ThreadBack { thread } => {
+                self.threads.remove(&thread.id);
+            }
+            Event::ThreadDeleted { thread_id } => {
+                self.threads.remove(thread_id);
+            }
+            Event::ProjectAside { project_id } => {
+                self.projects.insert(project_id.clone());
+            }
+            Event::ProjectBack { project } => {
+                self.projects.remove(&project.id);
+            }
+            Event::ProjectRemoved { project_id } => {
+                self.projects.remove(project_id);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A daemon that a test ends at a chosen point: after so many writes none is
@@ -336,6 +424,7 @@ impl Store {
         )?;
         let mut store = Self {
             conn,
+            aside: Aside::default(),
             copy,
             #[cfg(feature = "test-support")]
             life: Life::default(),
@@ -436,7 +525,9 @@ impl Store {
     // -- writes -------------------------------------------------------------
 
     /// Number events and apply them to projections atomically. One about a
-    /// thread that is deleted (what its agent still said) is left out.
+    /// thread that is deleted (what its agent still said) is left out. One
+    /// about something set aside is written down and not in what is returned:
+    /// nobody hears of it.
     pub fn commit(&mut self, events: Vec<Event>) -> Result<Vec<EventEnvelope>> {
         self.commit_with(events, &[])
     }
@@ -464,6 +555,10 @@ impl Store {
         }
         let mut out = Vec::with_capacity(events.len());
         let (mut deleted, mut finished) = (false, Vec::new());
+        let mut aside = Aside {
+            threads: self.aside.threads.clone(),
+            projects: self.aside.projects.clone(),
+        };
         for event in events {
             let has_thread = match (&event, event.thread_id()) {
                 (Event::ThreadCreated { .. } | Event::ThreadDeleted { .. }, _) | (_, None) => true,
@@ -481,10 +576,14 @@ impl Store {
             );
             finished.extend(note_use(&tx, &event)?);
             apply(&tx, &event)?;
-            out.push(numbered(&tx, event)?);
+            aside.hear(&event);
+            if !aside.hides(&tx, &event)? {
+                out.push(numbered(&tx, event)?);
+            }
         }
         say_how_they_stand(&tx, &mut out, &finished)?;
         tx.commit()?;
+        self.aside = aside;
         #[cfg(feature = "test-support")]
         self.life.wrote();
         if deleted {
@@ -509,6 +608,10 @@ impl Store {
                 continue;
             };
             thread.is_unread = false;
+            if self.aside.has(&thread) {
+                apply(&tx, &Event::ThreadUpdated { thread })?;
+                continue;
+            }
             let event = Event::ThreadUpdated { thread };
             apply(&tx, &event)?;
             out.push(numbered(&tx, event)?);
@@ -681,15 +784,36 @@ impl Store {
         Ok(seq as u64)
     }
 
+    /// All but those set aside, as in everything here that doesn't say
+    /// otherwise.
     pub fn projects(&self) -> Result<Vec<Project>> {
+        let mut projects = self.projects_and_aside()?;
+        projects.retain(|project| !self.aside.projects.contains(&project.id));
+        Ok(projects)
+    }
+
+    /// With those set aside: for what must not take their folders for free.
+    pub fn projects_and_aside(&self) -> Result<Vec<Project>> {
         self.query_data("SELECT data FROM projects ORDER BY created_at_ms", [])
     }
 
     pub fn project(&self, id: &ProjectId) -> Result<Option<Project>> {
+        if self.aside.projects.contains(id) {
+            return Ok(None);
+        }
+        self.project_even_aside(id)
+    }
+
+    pub fn project_even_aside(&self, id: &ProjectId) -> Result<Option<Project>> {
         self.query_one("SELECT data FROM projects WHERE id = ?1", [id.as_str()])
     }
 
     pub fn project_by_path(&self, root_path: &str) -> Result<Option<Project>> {
+        let project = self.project_by_path_even_aside(root_path)?;
+        Ok(project.filter(|project| !self.aside.projects.contains(&project.id)))
+    }
+
+    pub fn project_by_path_even_aside(&self, root_path: &str) -> Result<Option<Project>> {
         self.query_one(
             "SELECT data FROM projects WHERE root_path = ?1",
             [root_path],
@@ -732,19 +856,41 @@ impl Store {
 
     /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
+        let mut automations = self.automations_and_aside()?;
+        automations.retain(|it| !self.aside.projects.contains(&it.spec.project_id));
+        Ok(automations)
+    }
+
+    pub fn automations_and_aside(&self) -> Result<Vec<Automation>> {
         self.query_data("SELECT data FROM automations ORDER BY created_at_ms", [])
     }
 
     pub fn automation(&self, id: &AutomationId) -> Result<Option<Automation>> {
-        self.query_one("SELECT data FROM automations WHERE id = ?1", [id.as_str()])
+        let automation: Option<Automation> =
+            self.query_one("SELECT data FROM automations WHERE id = ?1", [id.as_str()])?;
+        Ok(automation.filter(|it| !self.aside.projects.contains(&it.spec.project_id)))
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
+        let mut threads = self.threads_and_aside()?;
+        threads.retain(|thread| !self.aside.has(thread));
+        Ok(threads)
+    }
+
+    /// With those set aside: for what must not take their folders and
+    /// branches for free.
+    pub fn threads_and_aside(&self) -> Result<Vec<Thread>> {
         self.query_data("SELECT data FROM threads ORDER BY updated_at_ms DESC", [])
     }
 
     /// The threads of one project, as [`Store::threads`] orders them.
     pub fn threads_of(&self, project: &ProjectId) -> Result<Vec<Thread>> {
+        let mut threads = self.threads_of_and_aside(project)?;
+        threads.retain(|thread| !self.aside.has(thread));
+        Ok(threads)
+    }
+
+    pub fn threads_of_and_aside(&self, project: &ProjectId) -> Result<Vec<Thread>> {
         self.query_data(
             "SELECT data FROM threads WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
             [project.as_str()],
@@ -752,6 +898,11 @@ impl Store {
     }
 
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        let thread = self.thread_even_aside(id)?;
+        Ok(thread.filter(|thread| !self.aside.has(thread)))
+    }
+
+    pub fn thread_even_aside(&self, id: &ThreadId) -> Result<Option<Thread>> {
         self.query_one("SELECT data FROM threads WHERE id = ?1", [id.as_str()])
     }
 
@@ -1110,6 +1261,7 @@ fn say_how_they_stand(
         let counts = match &envelope.event {
             Event::ThreadCreated { .. }
             | Event::ThreadUpdated { .. }
+            | Event::ThreadBack { .. }
             | Event::TurnStarted { .. }
             | Event::TurnUpdated { .. }
             | Event::RequestOpened { .. }
@@ -1130,7 +1282,9 @@ fn say_how_they_stand(
     for id in threads {
         let mut own: Vec<&mut Thread> = (events.iter_mut())
             .filter_map(|envelope| match &mut envelope.event {
-                Event::ThreadCreated { thread } | Event::ThreadUpdated { thread }
+                Event::ThreadCreated { thread }
+                | Event::ThreadUpdated { thread }
+                | Event::ThreadBack { thread }
                     if thread.id == id =>
                 {
                     Some(thread)
@@ -1237,6 +1391,12 @@ fn thread_exists(conn: &Connection, thread: &ThreadId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM threads WHERE id = ?1")?
         .exists([thread.as_str()])?)
+}
+
+fn project_of(conn: &Connection, thread: &ThreadId) -> Result<Option<ProjectId>> {
+    let mut row = conn.prepare_cached("SELECT project_id FROM threads WHERE id = ?1")?;
+    let id = row.query_row([thread.as_str()], |r| r.get(0)).optional()?;
+    Ok(id.map(ProjectId))
 }
 
 /// Whether the copy at `path` has been there for longer than [`KEEP_COPY`].
@@ -1366,12 +1526,21 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 params![automation_id.as_str()],
             )?;
         }
-        // They are files (`aere-notes`): windows are told, nothing else.
+        // Only in memory ([`Aside`]).
+        Event::ThreadAside { .. }
+        | Event::ThreadBack { .. }
+        | Event::ProjectAside { .. }
+        | Event::ProjectBack { .. } => {}
+        // They are files (`aere-notes`), or words: windows are told, nothing
+        // else.
         Event::NotesChanged { .. }
         | Event::AllowedChanged { .. }
         | Event::ModelsChanged { .. }
         | Event::ProjectContextChanged { .. }
-        | Event::ArtifactsChanged { .. } => {}
+        | Event::ArtifactsChanged { .. }
+        | Event::DeleteSettled { .. }
+        | Event::NoticeShown { .. }
+        | Event::NoticeGone { .. } => {}
     }
     Ok(())
 }
@@ -2239,6 +2408,127 @@ mod tests {
         assert!(store.queue(&t.id).unwrap().is_empty());
         assert_eq!(store.view_state(&t.id, &late.id).unwrap(), None);
         assert_eq!(store.max_seq().unwrap(), 3);
+    }
+
+    #[test]
+    fn what_is_set_aside_is_nowhere_until_it_is_back() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (p, other) = (
+            project(),
+            Project {
+                root_path: "/other".into(),
+                created_at_ms: 2,
+                ..project()
+            },
+        );
+        let (t, u) = (thread(&p), thread(&p));
+        let created = |t: &Thread| Event::ThreadCreated { thread: t.clone() };
+        let updated = |t: &Thread| Event::ThreadUpdated { thread: t.clone() };
+        s.commit(vec![
+            Event::ProjectAdded { project: p.clone() },
+            Event::ProjectAdded {
+                project: other.clone(),
+            },
+            created(&t),
+            created(&u),
+        ])
+        .unwrap();
+        let seen = |s: &Store| s.threads().unwrap().len();
+
+        let aside = Event::ThreadAside {
+            thread_id: t.id.clone(),
+        };
+        assert_eq!(s.commit(vec![aside]).unwrap().len(), 1);
+        assert_eq!(s.thread(&t.id).unwrap(), None);
+        assert_eq!((seen(&s), s.threads_of(&p.id).unwrap().len()), (1, 1));
+        assert_eq!(s.threads_and_aside().unwrap().len(), 2);
+        // What it still says is written down, and nobody hears of it.
+        let mut now = t.clone();
+        now.title = "Later".into();
+        let item = item(&t, 0, "the last words");
+        let said = vec![updated(&now), Event::ItemUpserted { item }, updated(&u)];
+        let heard = s.commit(said).unwrap();
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].event.thread_id(), Some(&u.id));
+        let is = s.thread_even_aside(&t.id).unwrap().unwrap();
+        assert_eq!(is.title, "Later");
+        assert_eq!(s.items(&t.id).unwrap().len(), 1);
+
+        // Its project goes too: it stays away when the thread is back.
+        let project_id = p.id.clone();
+        s.commit(vec![Event::ProjectAside { project_id }]).unwrap();
+        assert_eq!(s.projects().unwrap(), vec![other.clone()]);
+        assert_eq!(s.project(&p.id).unwrap(), None);
+        assert_eq!(s.project_by_path(&p.root_path).unwrap(), None);
+        assert_eq!(seen(&s), 0);
+        assert!(s.commit(vec![updated(&u)]).unwrap().is_empty());
+        let back = |thread: Thread| Event::ThreadBack { thread };
+        assert!(s.commit(vec![back(is.clone())]).unwrap().is_empty());
+        assert_eq!(s.thread(&t.id).unwrap(), None);
+        let project = Event::ProjectBack { project: p.clone() };
+        let all = vec![project, back(is), back(u.clone())];
+        assert_eq!(s.commit(all).unwrap().len(), 3);
+        assert_eq!(seen(&s), 2);
+        assert_eq!(s.project(&p.id).unwrap(), Some(p.clone()));
+
+        // Deleted for good, it is heard of.
+        let thread_id = t.id.clone();
+        s.commit(vec![Event::ThreadAside {
+            thread_id: thread_id.clone(),
+        }])
+        .unwrap();
+        let gone = s.commit(vec![Event::ThreadDeleted { thread_id }]).unwrap();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(s.threads_and_aside().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_was_only_set_aside_is_there_for_the_next_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db");
+        let mut s = Store::open(&file).unwrap();
+        let p = project();
+        let t = thread(&p);
+        s.commit(vec![
+            Event::ProjectAdded { project: p.clone() },
+            Event::ThreadCreated { thread: t.clone() },
+            Event::ProjectAside {
+                project_id: p.id.clone(),
+            },
+        ])
+        .unwrap();
+        assert!(s.projects().unwrap().is_empty());
+        drop(s);
+        let s = Store::open(&file).unwrap();
+        assert_eq!(s.projects().unwrap(), vec![p]);
+        assert!(s.thread(&t.id).unwrap().is_some());
+    }
+
+    /// What happened to it meanwhile counts when it is back.
+    #[test]
+    fn a_thread_that_is_back_says_whether_it_waits() {
+        let mut s = Store::open_in_memory().unwrap();
+        let p = project();
+        let mut t = thread(&p);
+        t.status = ThreadStatus::Error;
+        let thread_id = t.id.clone();
+        s.commit(vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t },
+            Event::ThreadAside { thread_id },
+        ])
+        .unwrap();
+        let mut t = s.threads_and_aside().unwrap().remove(0);
+        assert!(t.waits_for_person);
+        t.status = ThreadStatus::Idle;
+        s.commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+            .unwrap();
+        let heard = s.commit(vec![Event::ThreadBack { thread: t }]).unwrap();
+        let Event::ThreadBack { thread } = &heard[0].event else {
+            panic!("{heard:?}");
+        };
+        assert!(!thread.waits_for_person);
+        assert!(!s.thread(&thread.id).unwrap().unwrap().waits_for_person);
     }
 
     #[test]

@@ -136,7 +136,7 @@ impl Core {
 
     /// What the agent listed as the person sees it, and remembered.
     fn as_shown(&self, harness: &HarnessId, mut page: EarlierPage) -> CoreResult<EarlierPage> {
-        let threads = self.with_store(|s| s.threads())?;
+        let threads = self.with_store(|s| s.threads_and_aside())?;
         let here: HashMap<&str, &Thread> = (threads.iter())
             .filter_map(|thread| Some((session_of(thread, harness)?, thread)))
             .collect();
@@ -205,7 +205,7 @@ impl Core {
     }
 
     fn thread_of_session(&self, harness: &HarnessId, id: &str) -> CoreResult<Option<Thread>> {
-        let threads = self.with_store(|s| s.threads())?;
+        let threads = self.with_store(|s| s.threads_and_aside())?;
         Ok((threads.into_iter()).find(|thread| session_of(thread, harness) == Some(id)))
     }
 

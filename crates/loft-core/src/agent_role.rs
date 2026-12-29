@@ -428,6 +428,9 @@ impl Core {
             | Request::ArchiveThread { .. }
             | Request::UnarchiveThread { .. }
             | Request::DeleteThread { .. }
+            | Request::LookAtDelete { .. }
+            | Request::Delete { .. }
+            | Request::UndoDelete { .. }
             | Request::SetDraft { .. }
             | Request::MarkSeen { .. }
             | Request::StopSubagent { .. }

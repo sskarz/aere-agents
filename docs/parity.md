@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 77 | 0 |
-| Differs | 25 | 12 |
-| Missing | 15 | 11 |
+| Has it | 81 | 0 |
+| Differs | 22 | 9 |
+| Missing | 14 | 10 |
 | In work | 1 | 1 |
-| **All** | **118** | **24** |
+| **All** | **118** | **20** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -99,9 +99,9 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Differs**: always asks, "can't be undone"; no Undo (`confirm_delete` in `ui/workspace.rs`) | medium | yes |
-| Delete Project…: exact numbers, keep the copies, Undo (`Projects/ProjectDeleteSheet.swift`) | **Differs**: "Remove project" asks once, no Undo | medium | yes |
-| Start a New Coordinator Chat | **Missing** | small | yes |
+| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Has it** (`loft-core/src/deleting.rs`, `ui/workspace/deleting.rs`), also for several picked rows. The Undo button has no flourish of its own | – | no |
+| Delete Project…: exact numbers, keep the copies, Undo (`Projects/ProjectDeleteSheet.swift`) | **Has it** (`ui/workspace/deleting.rs`); it also counts automations, which today's app doesn't have | – | no |
+| Start a New Coordinator Chat | **Has it** (the project's menu) | – | no |
 | Resolve and reopen a thread | **Has it** | – | no |
 | Undo for notes and artifacts | **Has it** (`ui/project/notes.rs`, `ui/project/artifacts.rs`) | – | no |
 
@@ -177,7 +177,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Differs**: on the Mac and in a browser tab only; on Linux and Windows nothing happens (`ui/attention.rs`). No code was found that opens the chat on a press | medium | yes |
+| Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Has it** (`ui/attention.rs`, `ui/store/notices.rs`): the desktop's own on Linux, GPUI's on the Mac and Windows, the browser's in a tab. Also told that a chat outside projects is done, which today's app leaves to its mark. Tried with stand-ins only, not on a Mac or Windows | – | no |
 | Unread marks stay after a restart | **Has it**: the engine keeps them (`loft-store`, table `marks`), the same for every window. A window that is put away still counts as seen | – | no |
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
@@ -215,8 +215,7 @@ These came with agentloft unless it says otherwise. For exactly the same app the
 - **Look and movement:** nothing was run. Sizes, colours, spacing and motion need the two apps side by side.
 - **Queue:** whether today's rule "one per turn" or "all together" after a turn matches wasn't followed to the end.
 - **Codex's questions** reach the Rust app (`loft-harness-codex/src/translate.rs`); whether those that come later, while it goes on working, behave as today wasn't checked.
-- **Deleting a chat:** whether the agent's own copy goes too, as today, wasn't found in the Rust code.
+- **Deleting a chat:** the agents' own copies are asked to go once Undo is over, as today; which agents do it (`Harness::forget`) was tried with stand-ins only.
 - **Find in a chat** and folding of long messages weren't found in today's docs or code; they are listed as extras.
 - **A folder dropped on the sidebar:** not found in the Rust app; today's sheet and Context tab take one, the sidebar wasn't followed.
 - **Coordinator's "Automatic" model** and **the away line's wording** are judged from the code's names, not from trying them.
-- **Notifications on a Mac:** the missing "press opens the chat" is a "not found" in `ui/attention.rs`, not a test.
