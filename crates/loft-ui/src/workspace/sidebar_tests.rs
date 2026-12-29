@@ -15,7 +15,7 @@ const WORKSPACE: u64 = 77;
 
 /// The engine: it does what it is asked, and says what became of the thread.
 #[derive(Default)]
-struct Engine {
+pub(super) struct Engine {
     threads: Vec<Thread>,
     news: Vec<Event>,
     /// Closing would throw something away: it wants to be told twice.
@@ -81,7 +81,11 @@ impl Shown<'_> {
         self.stands_with(projects, threads.collect())
     }
 
-    fn stands_with(&mut self, projects: &[&str], threads: Vec<Thread>) -> Rc<RefCell<Engine>> {
+    pub(super) fn stands_with(
+        &mut self,
+        projects: &[&str],
+        threads: Vec<Thread>,
+    ) -> Rc<RefCell<Engine>> {
         let engine = Rc::new(RefCell::new(Engine {
             threads: threads.clone(),
             ..Engine::default()

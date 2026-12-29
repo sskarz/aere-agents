@@ -2,9 +2,11 @@
 //! The menus of the rows on the window's left side: a chat's and a project's. The words and their order are those of the Mac app; what only
 //! this app has is under "More".
 
+use super::deleting::{delete, delete_threads};
 use super::*;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{Entity, WeakEntity};
+use loft_protocol::Doomed;
 use std::path::{Path, PathBuf};
 
 type MenuCx<'a> = Context<'a, PopupMenu>;
@@ -40,7 +42,7 @@ pub(super) fn chat_menu(
             return menu;
         };
         let is_closed = thread.status == ThreadStatus::Archived;
-        let (harness, title) = (thread.harness.clone(), thread.title.clone());
+        let harness = thread.harness.clone();
         // (It looks at the disk: only now that the menu is asked for.)
         let files = files_of(thread, now);
         let to = |act: fn(&mut AppStore, ThreadId, &mut Context<AppStore>)| {
@@ -86,9 +88,8 @@ pub(super) fn chat_menu(
         }
         let (store, id) = (store.clone(), id.clone());
         menu.item(
-            PopupMenuItem::new("Delete Chat…").on_click(move |_, window, cx| {
-                confirm_delete(store.clone(), id.clone(), title.clone(), window, cx)
-            }),
+            PopupMenuItem::new("Delete Chat…")
+                .on_click(move |_, _, cx| delete_threads(&store, vec![id.clone()], cx)),
         )
     }
 }
@@ -141,7 +142,7 @@ pub(super) fn project_menu(
     store: &Entity<AppStore>,
     view: WeakEntity<WorkspaceView>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut MenuCx) -> PopupMenu + 'static {
-    let (store, id, name) = (store.clone(), project.id.clone(), project.name.clone());
+    let (store, id) = (store.clone(), project.id.clone());
     move |menu, window, cx| {
         let open = {
             let (store, id) = (store.clone(), id.clone());
@@ -187,9 +188,39 @@ pub(super) fn project_menu(
                 menu.item(pin).item(thread)
             }
         };
+        let coordinator = {
+            let store = store.read(cx);
+            let mut threads = store.workspace.threads.iter();
+            threads
+                .find(|t| t.project_id == id && t.is_coordinator())
+                .cloned()
+        };
+        let talked_in = coordinator.filter(|chat| chat.is_started());
+        // It asks only where work would be lost, as every delete does.
+        let asks = talked_in.as_ref().is_some_and(|chat| {
+            chat.is_waiting()
+                || matches!(
+                    chat.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                )
+        });
+        let new_chat = PopupMenuItem::new(if asks {
+            "Start a New Coordinator Chat…"
+        } else {
+            "Start a New Coordinator Chat"
+        })
+        .disabled(talked_in.is_none())
+        .on_click({
+            let (store, id) = (store.clone(), id.clone());
+            move |_, _, cx| {
+                let project_id = id.clone();
+                delete(&store, vec![Doomed::Coordinator { project_id }], cx)
+            }
+        });
         let mut menu = menu
             .item(PopupMenuItem::new("Open Project").on_click(open))
             .separator()
+            .item(new_chat)
             .item(PopupMenuItem::new("Project Settings…").on_click(settings))
             .item(PopupMenuItem::new("Rename…").on_click(rename))
             .submenu("More", window, cx, more)
@@ -201,10 +232,11 @@ pub(super) fn project_menu(
             });
             menu = menu.item(close);
         }
-        let (store, id, name) = (store.clone(), id.clone(), name.clone());
+        let (store, id) = (store.clone(), id.clone());
         menu.item(
-            PopupMenuItem::new("Delete Project…").on_click(move |_, window, cx| {
-                confirm_remove_project(store.clone(), id.clone(), name.clone(), window, cx)
+            PopupMenuItem::new("Delete Project…").on_click(move |_, _, cx| {
+                let project_id = id.clone();
+                delete(&store, vec![Doomed::Project { project_id }], cx)
             }),
         )
     }

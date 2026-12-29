@@ -162,6 +162,25 @@ pub(crate) fn underline(p: &Palette) -> AnyElement {
     .into_any_element()
 }
 
+/// The pen goes through the words of the (`relative`) element it is in, so far from left to right.
+pub(crate) fn strike(far: f32, p: &Palette) -> AnyElement {
+    let color = p.red;
+    drawn(move |bounds, window, cx| {
+        if far <= 0. {
+            return;
+        }
+        let pen = &aere_ink::PEN;
+        let stroke = Placed {
+            x: -2.,
+            y: (f32::from(bounds.size.height) - pen.height) / 2. + 1.,
+            width: (f32::from(bounds.size.width) + 4.) * far.min(1.),
+            ..whole(pen, 0.)
+        };
+        place(bounds.origin, &stroke, color, window, cx);
+    })
+    .into_any_element()
+}
+
 /// Words in the hand of Aere's titles.
 pub(crate) fn title(size: f32) -> gpui_kit::Div {
     div()

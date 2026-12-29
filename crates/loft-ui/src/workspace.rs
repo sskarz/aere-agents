@@ -78,6 +78,7 @@ actions!(
 // The composer's recall, thread context and quoting (`workspace/compose.rs`).
 mod compose;
 mod cue_button;
+pub(crate) mod deleting;
 mod device_card;
 mod dictation;
 mod find;
@@ -309,6 +310,10 @@ pub struct WorkspaceView {
     /// Whether the side panel is out, and how wide: beside a chat, and
     /// beside a project's page, each as it was left (`workspace/sides.rs`).
     pub(crate) sides: sides::Sides,
+    /// The question before something is deleted, and the line with Undo.
+    deleting: Entity<deleting::DeletingView>,
+    /// Where the page and its message boxes are, for that line.
+    place: std::rc::Rc<deleting::Place>,
     /// When an agent last used each device for a thread (`DeviceDriven`):
     /// the Device panel opens for the first use in a while, not again
     /// every second after the person closed it.
@@ -500,6 +505,11 @@ impl WorkspaceView {
             let store = store.clone();
             cx.new(|_| crate::usage_card::UsageCard::new(store))
         };
+        let place = std::rc::Rc::<deleting::Place>::default();
+        let deleting = {
+            let (store, place) = (store.clone(), place.clone());
+            cx.new(|cx| deleting::DeletingView::new(store, place, window, cx))
+        };
         // The app's keys work from the start, before anything is clicked.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -564,6 +574,8 @@ impl WorkspaceView {
             sidebar_width: SIDEBAR_WIDTH,
             panel,
             sides: Default::default(),
+            deleting,
+            place,
             device_driven: HashMap::new(),
             dock,
             dock_open: false,
@@ -673,6 +685,9 @@ impl WorkspaceView {
                 open_in: Some(thread_id),
                 ..
             } => self.show_artifact(thread_id, artifact_id, window, cx),
+            StoreEvent::TypedMeanwhile { from, to } => self.take_typed(from, to, window, cx),
+            // (`deleting` asks.)
+            StoreEvent::AskDelete { .. } => {}
             // (The project's own tabs hear of these.)
             StoreEvent::ArtifactsChanged { .. } | StoreEvent::NotesChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
@@ -5761,6 +5776,7 @@ impl WorkspaceView {
                                     .p(px(10.))
                                     .gap_2()
                                     .child(ink::sheet(p.foreground, p))
+                                    .child(self.place.message_box())
                                     // While completions show, ↑/↓/⏎/⇥/esc drive them
                                     // instead of the textarea.
                                     // With nothing typed (or a recalled prompt
@@ -6635,6 +6651,7 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
         self.sync_sides(cx);
+        self.place.next_frame();
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
         store.requests_on_screen.borrow_mut().clear();
@@ -6892,7 +6909,14 @@ impl Render for WorkspaceView {
         let (top, mut body_slot) = if maximized {
             (Some(top), None)
         } else {
-            let body = div().flex_1().min_h_0().w_full().child(body);
+            let page = self.place.page();
+            let body = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(page)
+                .child(body);
             (None, Some(v_flex().size_full().child(top).child(body)))
         };
         let mut panel_slot = Some(panel);
@@ -7194,6 +7218,7 @@ impl Render for WorkspaceView {
             .children(crate::settings::overlay(cx))
             .children(crate::details::overlay(window, cx))
             .children(loft_browser::menu::overlay(window, cx))
+            .child(self.deleting.clone())
     }
 }
 
@@ -7879,7 +7904,6 @@ pub(crate) fn thread_menu_items(
     let store = store.clone();
     let id = thread.id.clone();
     let harness = thread.harness.clone();
-    let title = thread.title.clone();
     let worktree = match &thread.workspace {
         ThreadWorkspace::Worktree { path, branch, base } => {
             Some((path.clone(), branch.clone(), base.clone()))
@@ -7985,7 +8009,7 @@ pub(crate) fn thread_menu_items(
             );
         }
         let (s, t) = (store.clone(), id.clone());
-        let (s2, t2, title2) = (store.clone(), id.clone(), title.clone());
+        let (s2, t2) = (store.clone(), id.clone());
         let (words, icon) = match (is_projects, is_done) {
             (false, _) => ("Close Chat", IconName::X),
             (true, false) => ("Resolve", IconName::Check),
@@ -8003,9 +8027,7 @@ pub(crate) fn thread_menu_items(
             .item(
                 PopupMenuItem::new("Delete…")
                     .icon(IconName::Trash)
-                    .on_click(move |_, window, cx| {
-                        confirm_delete(s2.clone(), t2.clone(), title2.clone(), window, cx)
-                    }),
+                    .on_click(move |_, _, cx| deleting::delete_threads(&s2, vec![t2.clone()], cx)),
             )
     }
 }
@@ -8046,7 +8068,6 @@ fn fork_submenu(
     )
 }
 
-/// Confirm, then delete a thread for good.
 /// The menu for several sidebar threads picked together.
 fn bulk_menu_items(
     ids: Vec<ThreadId>,
@@ -8123,58 +8144,14 @@ fn bulk_menu_items(
         .item(
             PopupMenuItem::new(format!("Delete ({n})…"))
                 .icon(IconName::Trash)
-                .on_click(move |_, window, cx| {
-                    confirm_delete_many(s4.clone(), i4.clone(), clear.clone(), window, cx)
+                .on_click(move |_, _, cx| {
+                    deleting::delete_threads(&s4, i4.clone(), cx);
+                    clear(cx);
                 }),
         )
     }
 }
 
-/// "Delete 4 threads?" for a multi-selection.
-fn confirm_delete_many(
-    store: Entity<AppStore>,
-    ids: Vec<ThreadId>,
-    done: impl Fn(&mut gpui_kit::App) + 'static,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
-    use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-    let done = std::rc::Rc::new(done);
-    window.open_dialog(cx, move |dialog, _, _| {
-        let dialog = dialog.centered();
-        let (store, ids, done) = (store.clone(), ids.clone(), done.clone());
-        dialog
-            .title(format!("Delete {} threads?", ids.len()))
-            .child(
-                "Their conversations, turn history and checkpoints are erased and their agents \
-                 and terminals stopped. Worktrees are removed; their branches are kept. This \
-                 can't be undone.",
-            )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("ok").cursor_pointer().danger().label("Delete")),
-                    ),
-            )
-            .on_ok(move |_, _, cx| {
-                for id in &ids {
-                    let id = id.clone();
-                    store.update(cx, |s, cx| s.delete_thread(id, cx));
-                }
-                done(cx);
-                true
-            })
-    });
-}
-
-/// "Remove “name”?": its threads are deleted, its files stay.
 /// Cards over the message box, half the window at most. It shows when there
 /// is more of them.
 #[derive(IntoElement)]
@@ -8224,102 +8201,6 @@ fn first_agent(
     (enabled.iter())
         .find(|(id, _)| installed(id) == Some(true))
         .map(|(id, _)| HarnessId(id.clone()))
-}
-
-fn confirm_remove_project(
-    store: Entity<AppStore>,
-    project_id: ProjectId,
-    name: String,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
-    // All of them, also those listed elsewhere, archived or not.
-    let threads = (store.read(cx).workspace.threads.iter())
-        .filter(|t| t.project_id == project_id)
-        .count();
-    use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-    window.open_dialog(cx, move |dialog, _, _| {
-        let dialog = dialog.centered();
-        let (store, project_id) = (store.clone(), project_id.clone());
-        let what = match threads {
-            0 => "It has no threads.".to_owned(),
-            1 => "Its thread is deleted, with its worktree and checkpoints.".to_owned(),
-            n => format!("Its {n} threads are deleted, with their worktrees and checkpoints."),
-        };
-        dialog
-            .title(format!("Remove “{name}” from Agentloft?"))
-            .child(format!(
-                "{what} The folder and its files on disk are not touched."
-            ))
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("ok").cursor_pointer().danger().label("Remove")),
-                    ),
-            )
-            .on_ok(move |_, _, cx| {
-                let id = project_id.clone();
-                store.update(cx, |s, cx| s.remove_project(id, cx));
-                true
-            })
-    });
-}
-
-pub(crate) fn confirm_delete(
-    store: Entity<AppStore>,
-    thread_id: ThreadId,
-    title: String,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
-    use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-    let branch = store
-        .read(cx)
-        .workspace
-        .threads
-        .iter()
-        .find(|t| t.id == thread_id)
-        .and_then(|t| t.workspace.branch().map(str::to_owned));
-    window.open_dialog(cx, move |dialog, _, _| {
-        let dialog = dialog.centered();
-        let (store, thread_id) = (store.clone(), thread_id.clone());
-        let mut text = "Its conversation, turn history and checkpoints are erased and its \
-                        agent and terminals are stopped. This can't be undone."
-            .to_owned();
-        if let Some(branch) = &branch {
-            text.push_str(&format!(
-                " The worktree is removed; the branch {branch} is kept."
-            ));
-        }
-        dialog
-            .title(format!("Delete “{title}”?"))
-            .child(text)
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("ok").cursor_pointer().danger().label("Delete")),
-                    ),
-            )
-            .on_ok(move |_, _, cx| {
-                let t = thread_id.clone();
-                store.update(cx, |s, cx| s.delete_thread(t, cx));
-                true
-            })
-    });
 }
 
 fn confirm_archive(

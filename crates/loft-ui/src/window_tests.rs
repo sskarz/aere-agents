@@ -6,6 +6,8 @@
 //! A long chat opens and switches at once: only the rows on the screen are built, nothing is built twice, and nothing for a chat nobody sees.
 //! Counts, not times.
 
+#[path = "workspace/deleting_tests.rs"]
+mod deleting;
 #[path = "project/window_tests.rs"]
 mod project;
 #[path = "workspace/sidebar_tests.rs"]

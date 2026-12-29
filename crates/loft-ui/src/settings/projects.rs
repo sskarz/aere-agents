@@ -24,15 +24,12 @@ pub(super) struct ProjectsPage {
     open: Option<ProjectId>,
     /// Its name field.
     name: Option<(ProjectId, Entity<InputState>, Subscription)>,
-    /// Remove is asking "sure?".
-    confirming: bool,
 }
 
 impl SettingsView {
     /// Open a project's page (the sidebar's "Project Settings…").
     pub(super) fn open_project(&mut self, id: ProjectId) {
         self.projects.open = Some(id);
-        self.projects.confirming = false;
     }
 
     pub(super) fn projects_page(
@@ -199,17 +196,10 @@ impl SettingsView {
             self.projects.name = Some((id.clone(), input, sub));
         }
         let name_input = self.projects.name.as_ref().map(|(_, i, _)| i.clone());
-        let (pinned, threads, agents) = {
+        let (pinned, agents) = {
             let store = self.store.read(cx);
-            let threads = store
-                .workspace
-                .threads
-                .iter()
-                .filter(|t| t.project_id == id && t.status != loft_protocol::ThreadStatus::Archived)
-                .count();
             (
                 store.pinned_projects.contains(&id),
-                threads,
                 store.available_harnesses(),
             )
         };
@@ -235,51 +225,18 @@ impl SettingsView {
                         .border_color(p.border),
                 )
         };
-        let what = match threads {
-            0 => "the project entry".to_owned(),
-            1 => "the project entry and its thread".to_owned(),
-            n => format!("the project entry and its {n} threads"),
-        };
-        let remove = if self.projects.confirming {
-            let (cancel, yes) = (id.clone(), id.clone());
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("remove-cancel")
-                        .small()
-                        .ghost()
-                        .label("Cancel")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = &cancel;
-                            this.projects.confirming = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("remove-yes")
-                        .small()
-                        .danger()
-                        .icon(IconName::Trash)
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.projects.confirming = false;
-                            this.projects.open = None;
-                            let id = yes.clone();
-                            this.store.update(cx, |s, cx| s.remove_project(id, cx));
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        } else {
+        let remove = {
+            let id = id.clone();
             Button::new("remove")
                 .small()
                 .outline()
                 .icon(IconName::Trash)
-                .label("Remove project")
+                .label("Delete…")
                 .text_color(p.danger)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.projects.confirming = true;
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let project_id = id.clone();
+                    let what = vec![loft_protocol::Doomed::Project { project_id }];
+                    crate::windows::delete_in_front(&this.store, what, cx);
                 }))
                 .into_any_element()
         };
@@ -313,7 +270,6 @@ impl SettingsView {
                     .child("All projects")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.projects.open = None;
-                        this.projects.confirming = false;
                         cx.notify();
                     })),
             )
@@ -413,8 +369,8 @@ impl SettingsView {
             .child(card(
                 "Danger",
                 v_flex().child(self.setting_row(
-                    "Remove project",
-                    &format!("Deletes {what}. Files on disk are not touched."),
+                    "Delete project",
+                    "Its folders and files stay.",
                     remove,
                     p,
                 )),
