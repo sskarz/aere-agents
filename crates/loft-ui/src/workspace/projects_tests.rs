@@ -82,6 +82,10 @@ impl Engine {
                 });
                 Response::Thread { thread }
             }
+            Request::LookAtFolder { path } if path.contains("broken") => {
+                let why = "Nobody can say.";
+                return Err(ErrorBody::new(loft_protocol::ErrorCode::Internal, why));
+            }
             Request::LookAtFolder { path } => Response::Folders {
                 folders: vec![FoundFolder {
                     path: path.clone(),
@@ -382,4 +386,178 @@ fn a_chat_outside_projects_works_in_any_folder(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("enter");
     app.catches_up(&engine);
     assert_eq!(app.folder_now(), None);
+}
+
+/// How often the engine was asked about this folder.
+fn looks_at(engine: &Rc<RefCell<Engine>>, folder: &str) -> usize {
+    let asked =
+        |request: &&Request| matches!(request, Request::LookAtFolder { path } if path == folder);
+    engine.borrow().asked.iter().filter(asked).count()
+}
+
+#[gpui::test]
+fn a_folder_nobody_can_look_at_is_asked_about_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    app.store.update(app.cx, |s, cx| {
+        s.set_chat_folder(id("blank"), Some("/code/broken".into()), Some(false), cx)
+    });
+    app.catches_up(&engine);
+    for _ in 0..5 {
+        app.view.update(app.cx, |_, cx| cx.notify());
+        app.draws();
+    }
+    assert_eq!(looks_at(&engine, "/code/broken"), 1);
+    // The menu asks again: it may be mended.
+    app.clicks("chat folder");
+    app.draws();
+    assert_eq!(looks_at(&engine, "/code/broken"), 2);
+}
+
+#[gpui::test]
+fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppContext) {
+    use crate::items::built::{arrives, is_on_its_way, sent};
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    app.cx.simulate_input("look around");
+    // (An Enter in the very moment a chat opens isn't meant for it.)
+    app.waits(2_000);
+    is_on_its_way();
+    app.store.update(app.cx, |s, cx| {
+        s.set_chat_folder(id("blank"), Some("/papers".into()), None, cx)
+    });
+    app.draws();
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    let has_sent = || {
+        let is_message = |r: &Request| matches!(r, Request::SendMessage { .. });
+        sent().iter().any(is_message)
+    };
+    assert!(!has_sent());
+    assert_eq!(app.message("blank").trim(), "look around");
+    arrives();
+    app.catches_up(&engine);
+    assert!(has_sent());
+}
+
+#[gpui::test]
+fn nothing_starts_in_a_project_that_was_put_away(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut garden = project("Garden", &[]);
+    garden.is_archived = true;
+    let engine = app.works_on(vec![garden]);
+    let unread = id(COORDINATOR);
+    let id = ProjectId("Garden".into());
+    let begins = |app: &mut Shown, id: Option<ProjectId>| {
+        app.view
+            .update(app.cx, |view, cx| view.new_thread(id, None, cx));
+        app.catches_up(&engine);
+        let is_new = |r: &Request| matches!(r, Request::CreateThread { .. });
+        engine.borrow().asked.iter().any(is_new)
+    };
+    assert!(!begins(&mut app, Some(id.clone())));
+    // Also from its own page.
+    app.store.update(app.cx, |s, cx| s.open_project(id, cx));
+    app.catches_up(&engine);
+    assert_eq!(app.shows(), COORDINATOR);
+    assert!(!begins(&mut app, None));
+    // Its threads don't ask for the person either.
+    app.store.update(app.cx, |s, _| {
+        s.unread.insert(unread.clone());
+        assert_eq!(crate::inbox::attention_count(s), 0);
+        assert!(crate::inbox::collect_entries(s).is_empty());
+        s.workspace.projects[0].is_archived = false;
+        assert_eq!(crate::inbox::attention_count(s), 1);
+    });
+}
+
+#[gpui::test]
+fn the_folders_picked_last_are_offered_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let folders: Vec<_> = (0..7).map(|_| tempfile::tempdir().unwrap()).collect();
+    let paths: Vec<String> = (folders.iter())
+        .map(|dir| dir.path().to_str().unwrap().to_owned())
+        .collect();
+    let engine = app.works_on(vec![project("Garden", &["/papers"])]);
+    app.opens("blank");
+    for path in paths.iter().chain([&paths[4]]) {
+        app.store.update(app.cx, |s, cx| {
+            s.set_chat_folder(id("blank"), Some(path.clone()), None, cx)
+        });
+        app.catches_up(&engine);
+    }
+    let last = [4, 6, 5, 3, 2].map(|at| paths[at].clone());
+    let recent = |app: &Shown| app.store.read_with(app.cx, |s, _| s.recent_folders());
+    // (A project's folder isn't one that was picked here.)
+    assert_eq!(recent(&app), last);
+    // They are there with the next window too.
+    let kept = app.store.read_with(app.cx, |s, _| s.kept("folders_picked"));
+    assert_eq!(kept, last);
+}
+
+#[gpui::test]
+fn only_one_real_folder_can_be_dropped(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let (one, file) = (folder.path().to_path_buf(), folder.path().join("a.txt"));
+    std::fs::write(&file, "words").unwrap();
+    app.works_on(vec![]);
+    let can = |app: &mut Shown, paths: &[std::path::PathBuf]| {
+        let drop = |view: &mut WorkspaceView, cx: &mut Context<WorkspaceView>| {
+            view.folder_drop(paths, cx).is_some()
+        };
+        app.view.update(app.cx, drop)
+    };
+    assert!(can(&mut app, &[one.clone()]));
+    assert!(!can(&mut app, &[file.clone()]));
+    assert!(!can(&mut app, &[one.clone(), one.clone()]));
+    assert!(!can(&mut app, &[folder.path().join("gone")]));
+    assert!(!can(&mut app, &[]));
+}
+
+#[gpui::test]
+fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    let folders = ["/papers", "/code/site", "/code/broken", "/music"];
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.new_project(folders.map(String::from).to_vec(), None, window, cx)
+    });
+    app.catches_up(&engine);
+    // The one that can't be looked at isn't there.
+    assert!(app.cx.debug_bounds("sheet folder 2").is_some());
+    assert!(app.cx.debug_bounds("sheet folder 3").is_none());
+    app.clicks("sheet folder 0");
+    app.cx.simulate_keystrokes("down backspace");
+    app.draws();
+    assert!(app.cx.debug_bounds("sheet folder 2").is_none());
+    app.clicks("create project");
+    app.catches_up(&engine);
+    let made = engine.borrow().projects[0].clone();
+    let folders: Vec<&str> = made.folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(made.name, "papers", "the first one names it");
+    assert_eq!(folders, ["/papers", "/music"]);
+}
+
+#[gpui::test]
+fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let garden = project("Garden", &["/papers", "/code/site"]);
+    let engine = app.works_on(vec![garden.clone()]);
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.edit_project(&garden.id, window, cx)
+    });
+    app.catches_up(&engine);
+    app.clicks("create project");
+    app.catches_up(&engine);
+    let asked = engine.borrow().asked.clone();
+    let changed = asked.iter().find_map(|request| match request {
+        Request::EditProject { folders, name, .. } => Some((folders.clone(), name.clone())),
+        _ => None,
+    });
+    let (folders, name) = changed.unwrap();
+    let copies: Vec<_> = folders.unwrap().iter().map(|f| f.own_copy).collect();
+    assert_eq!((copies, name), (vec![Some(false), Some(true)], None));
 }

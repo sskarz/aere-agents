@@ -690,6 +690,7 @@ impl WorkspaceView {
                 if *error {
                     // (The chat for it couldn't be made.)
                     self.runs_when_open = None;
+                    self.opens_nothing_more();
                 }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
@@ -2628,7 +2629,11 @@ impl WorkspaceView {
             });
             self.observed.insert(id.clone(), sub);
         }
-        let placeholder_now = thread.read(cx).model.as_ref().map(composer_placeholder);
+        let is_put_away = self.store.read(cx).is_put_away(&id);
+        let placeholder_now = (thread.read(cx).model.as_ref()).map(|model| match is_put_away {
+            true => "This project is archived. Unarchive it to carry on.".into(),
+            false => composer_placeholder(model),
+        });
         if let Some(c) = self.composers.get(&id).cloned() {
             // Keep the placeholder in sync: a suggestion came or went, or
             // the agent changed.
@@ -2775,6 +2780,7 @@ impl WorkspaceView {
     ) {
         // (What was typed before its project was put away stays.)
         if self.store.read(cx).is_put_away(thread_id)
+            || self.waits_for_its_folder(thread_id, steer, cx)
             || self.submit_while_dictating(thread_id, window, cx, steer)
         {
             return;
@@ -4161,7 +4167,16 @@ impl WorkspaceView {
                     .thread(selected)
                     .map(|t| t.project_id.clone())
             })
-            .or_else(|| store.workspace.projects.first().map(|p| p.id.clone()));
+            .or_else(|| {
+                let mut open = store.workspace.projects.iter().filter(|p| !p.is_archived);
+                open.next().map(|p| p.id.clone())
+            });
+        let away = (project.as_ref()).and_then(|id| store.project(id).filter(|p| p.is_archived));
+        if let Some(away) = away {
+            let words = format!("{} is archived. Unarchive it to start a thread.", away.name);
+            self.store.update(cx, |s, cx| s.fail(words, cx));
+            return;
+        }
         match project {
             Some(id) => self.store.update(cx, |s, cx| s.new_thread(id, from, cx)),
             // No window here: open the folder browser on the next render.
@@ -5474,7 +5489,7 @@ impl WorkspaceView {
         } else {
             column >= 620.
         };
-        let cue = self.rendering_focused.then(|| {
+        let cue = (self.rendering_focused && !is_put_away).then(|| {
             let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
             let typed = composer.read(cx).value().chars().count();
             let now = chrono::Utc::now().timestamp_millis();
@@ -5601,7 +5616,8 @@ impl WorkspaceView {
         };
 
         let drop_accent = p.accent;
-        let action = if running || model.thread.starts_again {
+        let can_stop = running || model.thread.starts_again;
+        let action = if can_stop {
             let id = thread_id.clone();
             let stop = div().size(px(11.)).rounded(px(2.)).bg(p.background);
             let tip = if stop_hint.is_empty() {
@@ -6019,9 +6035,13 @@ impl WorkspaceView {
                                                     .child(action),
                                             ),
                                     )
-                                    // Nothing goes on in a project that was put away.
+                                    // Nothing goes on in a project that was put away. (What still
+                                    // runs there can be stopped: its button is in the corner.)
                                     .when(is_put_away, |d| {
-                                        d.child(div().absolute().inset_0().occlude())
+                                        let corner = px(if can_stop { 52. } else { 0. });
+                                        let over = || div().absolute().left_0().occlude();
+                                        d.child(over().top_0().right_0().bottom(corner))
+                                            .child(over().bottom_0().right(corner).h(corner))
                                     }),
                             )
                             .children(folder_line)

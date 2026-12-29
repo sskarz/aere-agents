@@ -181,6 +181,7 @@ pub(super) fn project_menu(
                 let (view, i) = (view.clone(), id.clone());
                 let thread = PopupMenuItem::new("New Thread")
                     .icon(IconName::Plus)
+                    .disabled((store.read(cx).project(&id)).is_some_and(|p| p.is_archived))
                     .on_click(move |_, _, cx| {
                         _ = view.update(cx, |view, cx| view.new_thread(Some(i.clone()), None, cx));
                     });

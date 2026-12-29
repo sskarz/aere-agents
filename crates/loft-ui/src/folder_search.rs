@@ -15,6 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{FoundFolder, Request, Response, folder_name};
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// So many folders stand in the list at most.
@@ -39,12 +40,17 @@ pub struct FolderSearch {
     /// The one the chat works in now: `Some(None)`, in none. Without it there is no "No folder" and nothing recent.
     now: Option<Option<String>>,
     recent: Vec<String>,
+    /// The projects' folders: offered once their name is typed.
+    known: Vec<String>,
     found: Vec<String>,
+    /// Why nothing could be looked for.
+    problem: Option<SharedString>,
     /// The words `found` is for.
     found_for: String,
     /// Which row the arrow keys are on.
     at: usize,
     asking: Option<Task<()>>,
+    looking: Option<Task<()>>,
     _typed: Subscription,
 }
 
@@ -76,23 +82,63 @@ impl FolderSearch {
             field,
             now: None,
             recent: vec![],
+            known: vec![],
             found: vec![],
+            problem: None,
             found_for: String::new(),
             at: 0,
             asking: None,
+            looking: None,
             _typed: typed,
         }
     }
 
     /// The list opens, for a chat that works in `now`.
     pub fn opens(&mut self, now: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.recent = self.store.read(cx).recent_folders();
+        let store = self.store.read(cx);
+        (self.recent, self.known) = (store.recent_folders(), store.projects_folders());
+        let is_here = !store.is_elsewhere();
         self.now = Some(now);
         self.clear(window, cx);
+        if is_here {
+            self.leaves_out_what_is_gone(cx);
+        }
+    }
+
+    /// (A disk that sleeps takes its time: not while the list opens.)
+    fn leaves_out_what_is_gone(&mut self, cx: &mut Context<Self>) {
+        let folders: Vec<String> = self.recent.iter().chain(&self.known).cloned().collect();
+        let look = cx.background_spawn(async move {
+            let gone = folders
+                .into_iter()
+                .filter(|f| !std::path::Path::new(f).is_dir());
+            gone.collect::<HashSet<String>>()
+        });
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            let gone = look.await;
+            if gone.is_empty() {
+                return;
+            }
+            _ = this.update(cx, |this, cx| {
+                let on = this.rows(cx).get(this.at).cloned();
+                this.recent.retain(|folder| !gone.contains(folder));
+                this.known.retain(|folder| !gone.contains(folder));
+                this.stays_on(on, cx);
+            });
+        }));
+    }
+
+    /// The chat works in `now` meanwhile.
+    pub fn works_in(&mut self, now: Option<String>, cx: &mut Context<Self>) {
+        if self.now.as_ref() != Some(&now) {
+            self.now = Some(now);
+            cx.notify();
+        }
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.asking = None;
+        self.problem = None;
         self.found.clear();
         self.found_for.clear();
         self.at = 0;
@@ -109,6 +155,7 @@ impl FolderSearch {
 
     fn typed(&mut self, cx: &mut Context<Self>) {
         self.at = 0;
+        self.problem = None;
         let words = self.words(cx);
         cx.notify();
         if is_path(&words) {
@@ -125,8 +172,8 @@ impl FolderSearch {
             return;
         }
         // (Until the answer is there, what was found before and still fits: Return takes the first row.)
-        let small = words.to_lowercase();
-        (self.found).retain(|path| folder_name(path).to_lowercase().contains(&small));
+        let small = plain(&words);
+        (self.found).retain(|path| plain(folder_name(path)).contains(&small));
         self.asking = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
             _ = this.update(cx, |this, cx| {
@@ -140,7 +187,15 @@ impl FolderSearch {
                     }
                     let found = match answer {
                         Ok(Response::Folders { folders }) => folders,
-                        _ => vec![],
+                        Ok(_) => vec![],
+                        Err(err) => {
+                            // (A browser may not look through a computer's folders, only name one.)
+                            this.problem = Some(match crate::host::IS_WEB {
+                                true => "Type the folder's full path".into(),
+                                false => err.message.into(),
+                            });
+                            vec![]
+                        }
                     };
                     this.has_found(words, found, cx);
                 });
@@ -155,8 +210,12 @@ impl FolderSearch {
             .flatten();
         self.found = found.into_iter().map(|folder| folder.path).collect();
         self.found_for = words;
+        self.stays_on(kept, cx);
+    }
+
+    fn stays_on(&mut self, row: Option<Row>, cx: &mut Context<Self>) {
         let rows = self.rows(cx);
-        let there = kept.and_then(|row| rows.iter().position(|it| *it == row));
+        let there = row.and_then(|row| rows.iter().position(|it| *it == row));
         self.at = there.unwrap_or(0);
         cx.notify();
     }
@@ -165,6 +224,7 @@ impl FolderSearch {
         rows(
             self.now.is_some(),
             &self.recent,
+            &self.known,
             &self.found,
             &self.words(cx),
             !self.store.read(cx).is_elsewhere(),
@@ -219,7 +279,13 @@ impl FolderSearch {
             .rounded(px(7.))
             .cursor_pointer()
             .when(ix == self.at, |d| d.bg(p.hover))
-            .hover(|d| d.bg(p.hover))
+            // The pointer and the arrow keys move the same mark.
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if this.at != ix {
+                    this.at = ix;
+                    cx.notify();
+                }
+            }))
             .child(div().w(px(14.)).flex_none().when(is_on, |d| {
                 d.child(Icon::new(IconName::Check).xsmall().text_color(p.red))
             }))
@@ -252,6 +318,14 @@ impl FolderSearch {
     }
 }
 
+/// Without capitals and accents, as the engine compares names.
+fn plain(text: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
+    (text.nfd().filter(|c| !is_combining_mark(*c)))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// A path typed or pasted stands for itself.
 fn is_path(words: &str) -> bool {
     let has_drive =
@@ -262,6 +336,7 @@ fn is_path(words: &str) -> bool {
 fn rows(
     is_menu: bool,
     recent: &[String],
+    known: &[String],
     found: &[String],
     words: &str,
     can_browse: bool,
@@ -273,9 +348,9 @@ fn rows(
             rows.extend(recent.iter().cloned().map(Row::Folder));
         }
     } else {
-        let small = words.to_lowercase();
-        let known = (recent.iter())
-            .filter(|path| is_menu && folder_name(path).to_lowercase().contains(&small));
+        let small = plain(words);
+        let known = (recent.iter().chain(known))
+            .filter(|path| is_menu && plain(folder_name(path)).contains(&small));
         for path in known.chain(found) {
             let row = Row::Folder(path.clone());
             if rows.len() < MOST && !rows.contains(&row) {
@@ -300,7 +375,12 @@ impl Render for FolderSearch {
             _ => None,
         });
         let names: Vec<&str> = folders.collect();
-        let is_nothing = names.is_empty() && self.found_for == words && words.len() >= FEWEST;
+        let is_nothing =
+            names.is_empty() && self.found_for == words && words.chars().count() >= FEWEST;
+        let nothing = is_nothing.then(|| match &self.problem {
+            Some(problem) => problem.clone(),
+            None => "No folders found".into(),
+        });
         let last = rows.len().saturating_sub(1);
         let mut list = v_flex().p(px(5.));
         for (ix, row) in rows.iter().enumerate() {
@@ -338,7 +418,7 @@ impl Render for FolderSearch {
                     .border_color(p.border)
                     .child(Input::new(&self.field).small().appearance(false)),
             )
-            .when(is_nothing, |d| {
+            .when_some(nothing, |d, nothing| {
                 d.child(
                     div()
                         .px(px(14.))
@@ -346,7 +426,7 @@ impl Render for FolderSearch {
                         .pb(px(4.))
                         .text_sm()
                         .text_color(p.muted_foreground)
-                        .child("No folders found"),
+                        .child(nothing),
                 )
             })
             .when(!rows.is_empty(), |d| d.child(list))
@@ -368,38 +448,48 @@ mod tests {
     #[test]
     fn a_new_chats_menu_has_no_folder_the_last_ones_and_the_panel() {
         let recent = all(&["/h/site", "/h/app"]);
-        let shown = rows(true, &recent, &[], "", true);
+        // The projects' folders aren't in the way: they are found by name.
+        let known = all(&["/h/papers"]);
+        let shown = rows(true, &recent, &known, &[], "", true);
         assert_eq!(
             shown,
             [Row::None, folder("/h/site"), folder("/h/app"), Row::Browse]
         );
         // On another computer there is no panel to open.
-        assert_eq!(rows(true, &[], &[], "", false), [Row::None]);
+        assert_eq!(rows(true, &[], &[], &[], "", false), [Row::None]);
     }
 
     #[test]
     fn words_find_what_was_used_first_and_each_once() {
         let recent = all(&["/h/Site", "/h/app"]);
         let found = all(&["/h/old/site", "/h/Site", "/h/website"]);
-        let shown = rows(true, &recent, &found, "site", true);
+        let known = all(&["/h/Site", "/h/new/SITE"]);
+        let shown = rows(true, &recent, &known, &found, "site", true);
         let folders = [
             folder("/h/Site"),
+            folder("/h/new/SITE"),
             folder("/h/old/site"),
             folder("/h/website"),
         ];
-        assert_eq!(shown[..3], folders);
-        assert_eq!(shown[3..], [Row::Browse]);
+        assert_eq!(shown[..4], folders);
+        assert_eq!(shown[4..], [Row::Browse]);
         let many: Vec<String> = (0..20).map(|n| format!("/h/{n}/site")).collect();
-        assert_eq!(rows(true, &recent, &many, "site", true).len(), MOST + 1);
+        assert_eq!(
+            rows(true, &recent, &[], &many, "site", true).len(),
+            MOST + 1
+        );
+        let cafe = all(&["/h/Café"]);
+        let shown = rows(true, &cafe, &[], &[], "cafe", false);
+        assert_eq!(shown, [folder("/h/Café")]);
     }
 
     #[test]
     fn outside_of_a_menu_there_is_only_what_is_found() {
         let recent = all(&["/h/site"]);
-        assert!(rows(false, &recent, &[], "", true).is_empty());
+        assert!(rows(false, &recent, &[], &[], "", true).is_empty());
         let found = all(&["/there/site"]);
         assert_eq!(
-            rows(false, &recent, &found, "site", true),
+            rows(false, &recent, &recent, &found, "site", true),
             [folder("/there/site")]
         );
     }

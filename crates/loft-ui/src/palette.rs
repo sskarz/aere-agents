@@ -411,12 +411,15 @@ fn build(
     let mut groups = Vec::new();
 
     // Threads, most recent first (the workspace keeps that order).
-    let threads: Vec<Entry> = store
-        .workspace
-        .threads
-        .iter()
+    // Those of projects that were put away come last.
+    let away = store.away();
+    let (put_away, open): (Vec<_>, Vec<_>) = (store.workspace.threads.iter())
         .filter(|t| t.status != ThreadStatus::Archived)
         .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
+        .partition(|t| away.contains(&t.project_id));
+    let threads: Vec<Entry> = open
+        .into_iter()
+        .chain(put_away)
         .map(|t| {
             let project = store
                 .workspace
