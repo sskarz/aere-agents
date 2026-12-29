@@ -519,6 +519,16 @@ pub trait Harness: Send + Sync + 'static {
     ) -> anyhow::Result<Offered> {
         Ok(Offered::default())
     }
+    /// What the agent's program says of the plugin marketplaces the person
+    /// has in it, in its own words (`aere_market::Own`). `None`: nothing, or
+    /// there is no such program here. Blocking.
+    fn marketplaces(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
     /// Whether what pays goes by the model (OpenCode's come from several),
     /// so that a session can't say it for all of them.
     fn pays_by_model(&self) -> bool {

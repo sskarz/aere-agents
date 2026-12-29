@@ -23,6 +23,8 @@ use std::time::Duration;
 
 mod artifacts;
 mod given;
+#[cfg(unix)]
+mod market;
 mod models;
 mod notes;
 mod plans;

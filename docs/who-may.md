@@ -60,6 +60,8 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - asks before it uses one as it does for any other server's tools: its own program does that, in its own way, and the engine isn't asked.
 - adds, changes, tries and signs in to none.
 
+**A plugin from the marketplace** (`crates/aere-kit`, `crates/aere-market`) is fetched when the person opens its card, and nothing in it runs. The card says what would: its tools' programs and addresses, its scripts, what it may do without asking. Each list in it is written again as it was read here, so that an agent can't find more in it than the person saw. Adding it is the yes to all of that, for this project alone; another version of it is shown and asked about in the same way. Its servers are the project's tools like any other. Claude Code gets a read-only copy of the rest; other agents get the skills in it, and what those would run by themselves is asked about in the chat.
+
 A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
 
 A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
@@ -179,13 +181,20 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
 | `project_context` | no | yes | An agent was given what is on when it started. Without terminals, a browser sees of a tool only which program it runs or which site it is at |
-| `change_project_context` | no | limits | Folders and skills only from where projects are kept. Adding or changing a tool: only with terminals |
+| `change_project_context` | no | limits | Folders and skills only from where projects are kept. Adding or changing a tool, or a plugin's keys: only with terminals |
 | `check_tool_draft` | no | terminal | It starts the program, or asks the address |
 | `check_project_tool` | no | terminal | The same |
 | `stop_tool_check` | no | yes | |
 | `start_tool_sign_in` | no | no | Its page comes back to this computer |
 | `finish_tool_sign_in` | no | no | |
 | `stop_tool_sign_in` | no | yes | |
+| `find_plugins` | no | terminal | It has this computer read the marketplaces, and its agents' programs say which they have |
+| `look_at_plugin` | no | terminal | It fetches the plugin. Nothing in it runs |
+| `stop_looking_at_plugin` | no | yes | |
+| `add_plugin` | no | terminal | Its tools and scripts run here |
+| `plugin_icon` | no | yes | Only a picture that a card, or a plugin of the project, names |
+| `add_marketplace` | no | terminal | It reads a repository on GitHub |
+| `remove_marketplace`, `restore_marketplace` | no | yes | |
 | `list_notes` | no | yes | An agent has its `memory` tool |
 | `read_note` | no | yes | |
 | `save_note` | no | yes | As the person's |

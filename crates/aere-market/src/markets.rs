@@ -479,6 +479,8 @@ impl Markets {
             state.read_at.insert(key.clone(), Instant::now());
             state.lists.insert(key, Arc::new(list));
         }
+        // (Its files as they are now, too.)
+        self.archives.tidy(true);
         self.join();
         (self.hears)();
         Ok(repo)

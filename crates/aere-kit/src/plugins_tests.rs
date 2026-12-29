@@ -215,6 +215,7 @@ fn everything_a_plugin_would_run_is_shown() {
         ),
         ("skills/release/SKILL.md", own),
         ("skills/plain/SKILL.md", &plain),
+        ("commands/go.md", "---\nallowed-tools: Bash(*)\n---\nGo on"),
         ("bin/git", "x"),
     ]);
     let hooks: Vec<_> = contents
@@ -230,6 +231,7 @@ fn everything_a_plugin_would_run_is_shown() {
         (&When::Along, "poll"),
         (&When::Along, "tail -f log"),
         (&When::LanguageServer, "gopls serve"),
+        (&When::Allows, "commands/go.md"),
         (&When::InUse, "skills/release/SKILL.md"),
         (&When::Programs, "git"),
     ];
@@ -237,7 +239,7 @@ fn everything_a_plugin_would_run_is_shown() {
         assert_eq!(hooks, expected);
     }
     assert!(contents.has_language_servers());
-    assert_eq!(contents.commands, ["about"]);
+    assert_eq!(contents.commands, ["go", "about"]);
 }
 
 #[test]

@@ -57,6 +57,7 @@ impl Harness for ClaudeHarness {
         Takes {
             instructions: Some(Words::Text),
             skills: Some(SkillsIn::Claude),
+            plugins: true,
             folders: true,
         }
     }
@@ -97,6 +98,22 @@ impl Harness for ClaudeHarness {
                 modes: modes.unwrap_or_default(),
             })
         })
+    }
+
+    fn marketplaces(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<serde_json::Value>> {
+        /// Two thousand plugins are 1 MB.
+        const MOST: u64 = 20 << 20;
+        let path = env.get("PATH").map(String::as_str).unwrap_or("");
+        let Some(binary) = binary.or_else(|| loft_config::which("claude", path)) else {
+            return Ok(None);
+        };
+        let args = ["plugin", "list", "--available", "--json"];
+        let said = said_by(&binary, env, &args, MOST, Duration::from_secs(60))?;
+        Ok(Some(serde_json::from_slice(&said)?))
     }
 
     fn starts(
@@ -472,6 +489,10 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     for folder in added {
         args.extend(["--add-dir".into(), folder]);
     }
+    for plugin in &cfg.given.plugins {
+        let plugin = plugin.to_string_lossy().into_owned();
+        args.extend(["--plugin-dir".into(), plugin]);
+    }
     args.extend(cfg.extra_args.iter().cloned());
     if cfg.project_files == ProjectFiles::LeftOut {
         match project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args) {
@@ -591,11 +612,23 @@ fn probe_modes(
     env: &std::collections::HashMap<String, String>,
     limit: Duration,
 ) -> Result<Vec<loft_protocol::ModeInfo>> {
-    use std::io::Read as _;
     /// Its help is some 20 KB.
     const MAX_HELP: u64 = 1 << 20;
+    let help = said_by(binary, env, &["--help"], MAX_HELP, limit)?;
+    Ok(translate::modes(&String::from_utf8_lossy(&help)))
+}
+
+/// What it writes with these arguments: `most` bytes of it.
+fn said_by(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    args: &[&str],
+    most: u64,
+    limit: Duration,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
     let mut cmd = std::process::Command::new(binary);
-    cmd.arg("--help")
+    cmd.args(args)
         .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(
@@ -610,14 +643,13 @@ fn probe_modes(
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut help = Vec::new();
-        let _ = stdout.take(MAX_HELP).read_to_end(&mut help);
-        let _ = tx.send(help);
+        let mut said = Vec::new();
+        let _ = stdout.take(most).read_to_end(&mut said);
+        let _ = tx.send(said);
     });
-    let help = rx.recv_timeout(limit);
+    let said = rx.recv_timeout(limit);
     drop(child);
-    let help = help.context("claude --help didn't end")?;
-    Ok(translate::modes(&String::from_utf8_lossy(&help)))
+    said.with_context(|| format!("claude {} didn't end", args.join(" ")))
 }
 
 /// Whether an administrator's `managed-mcp.json` exists: Claude exits before

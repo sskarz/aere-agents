@@ -51,6 +51,7 @@ impl Harness for CodexHarness {
         Takes {
             instructions: Some(Words::Text),
             skills: Some(SkillsIn::Agents),
+            plugins: false,
             folders: true,
         }
     }
@@ -96,6 +97,24 @@ impl Harness for CodexHarness {
             serde_json::json!({ "cwds": [cwd] }),
         )?;
         Ok(translate::codex_commands(&translate::skills_from(&reply)))
+    }
+
+    fn marketplaces(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<serde_json::Value>> {
+        let path = env.get("PATH").map(String::as_str).unwrap_or("");
+        let Some(binary) = binary.or_else(|| loft_config::which("codex", path)) else {
+            return Ok(None);
+        };
+        // (Else it asks OpenAI's server too, slowly.)
+        let calls = [(
+            "plugin/list",
+            serde_json::json!({"marketplaceKinds": ["local"]}),
+        )];
+        let mut answers = app_server_calls_within(&binary, env, &calls, MARKETS_WAIT)?.into_iter();
+        answers.next().context("no answer")?.map(Some)
     }
 
     fn plan_limits(
@@ -439,6 +458,18 @@ fn app_server_calls(
     env: &std::collections::HashMap<String, String>,
     calls: &[(&str, serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
+    app_server_calls_within(binary, env, calls, Duration::from_secs(15))
+}
+
+/// How long the list of its plugins may take: it reads each one's files.
+const MARKETS_WAIT: Duration = Duration::from_secs(30);
+
+fn app_server_calls_within(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    calls: &[(&str, serde_json::Value)],
+    within: Duration,
+) -> Result<Vec<Result<serde_json::Value>>> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
@@ -454,7 +485,7 @@ fn app_server_calls(
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
     let rx = answers(stdout);
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + within;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());

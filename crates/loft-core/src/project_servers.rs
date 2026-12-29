@@ -12,7 +12,7 @@
 
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal, lock};
-use aere_kit::{Draft, Found, Keys, Kit, Refusal, Tool};
+use aere_kit::{Draft, Found, Held, Keys, Kit, Refusal, Tool};
 use aere_servers::check::{self, Checked};
 use aere_servers::sign_in::{self, Account, Refused};
 use aere_servers::{Ask, Heard, Hooks, Launch, Problem, Renew, Renewal, Server, Stop, Wanted};
@@ -78,6 +78,8 @@ struct SignIn {
 /// One of a project's tools, open for one agent.
 pub struct OpenTool {
     server: Server,
+    /// The files it runs from, if it came with a plugin.
+    _files: Option<Held>,
     /// Where it stands among the open ones.
     place: Option<(Weak<Core>, Uuid, u64)>,
 }
@@ -203,6 +205,11 @@ fn shown_found(checked: Checked) -> ToolFound {
     }
 }
 
+/// Whether they start the same thing.
+fn is_same(tool: &Tool, other: &Tool) -> bool {
+    (&tool.target, &tool.plugin) == (&other.target, &other.plugin)
+}
+
 /// Its headers don't say themselves who asks.
 fn may_sign_in(tool: &Tool) -> bool {
     let mut names = tool.key_names.iter();
@@ -243,6 +250,7 @@ impl Core {
                 is_waiting,
                 at,
             },
+            plugin: tool.plugin.map(|part| part.id),
             name: tool.name,
             target: tool.target,
             key_names: tool.key_names,
@@ -276,6 +284,26 @@ impl Core {
             .collect()
     }
 
+    /// What starts it, with its keys, and the files it runs from: a copy of
+    /// the plugin it came with, which stays for as long as this is kept.
+    fn launch(
+        &self,
+        kit: &Kit,
+        project: &ProjectId,
+        tool: &Tool,
+        keys: &Keys,
+        env: &HashMap<String, String>,
+    ) -> Result<(Launch, Option<Held>), Refusal> {
+        let part = tool.plugin.as_ref().filter(|_| !tool.is_web());
+        let files = match part {
+            None => None,
+            Some(part) => Some(self.plugin_copy(kit, project, &part.id)?),
+        };
+        let (places, held) = files.unzip();
+        let launch = tool.launch(keys, places.as_ref(), path_in(env))?;
+        Ok((launch, held))
+    }
+
     // -- for an agent -------------------------------------------------------
 
     /// One of the project's tools, for the agent of `thread`. Never none: one
@@ -283,6 +311,7 @@ impl Core {
     pub fn open_tool(self: &Arc<Self>, thread: &ThreadId, id: &str, heard: Heed) -> OpenTool {
         let without = |server| OpenTool {
             server,
+            _files: None,
             place: None,
         };
         let hooks = |heard| Hooks {
@@ -306,21 +335,22 @@ impl Core {
         let env = self.tool_env();
         let keys = kit.keys_of(tool.id);
         let ready = keys
-            .and_then(|keys| tool.launch(&keys, path_in(&env)))
+            .and_then(|keys| self.launch(&kit, &project, &tool, &keys, &env))
             .map_err(|why| Problem {
                 why: why.0,
                 sign_in: None,
                 is_open: false,
             });
-        let ready = ready.and_then(|launch| {
+        let ready = ready.and_then(|(launch, files)| {
             let signed_in = self.signed_in(&kit, &project, &tool, launch);
-            signed_in.map_err(|why| Problem {
+            let signed_in = signed_in.map_err(|why| Problem {
                 sign_in: refused_as(&why).sign_in,
                 why: why.to_string(),
                 is_open: false,
-            })
+            });
+            signed_in.map(|(launch, renew)| (launch, renew, files))
         });
-        let (launch, renew) = match ready {
+        let (launch, renew, files) = match ready {
             Ok(ready) => ready,
             Err(problem) => {
                 let why = format!("{} couldn’t start: {}", tool.name, problem.why);
@@ -343,7 +373,7 @@ impl Core {
         let is_mended = Arc::new(is_mended);
         let failed = is_mended.clone();
         let (name, id) = (tool.name.clone(), tool.id);
-        let (again, was) = (kit.clone(), tool.target.clone());
+        let (again, was) = (kit.clone(), tool.clone());
         let is_signed_in = renew.as_ref().is_some_and(|renew| renew.is_signed_in);
         let core = Arc::downgrade(self);
         let hears = move |what: Heard| {
@@ -379,13 +409,14 @@ impl Core {
         // nobody else ends it.)
         let is_still = again.tool(id).is_ok_and(|tool| {
             let is_in = tool.sign_in.as_ref().is_some_and(|sign_in| sign_in.is_done);
-            tool.is_on && tool.target == was && (is_in || !is_signed_in)
+            tool.is_on && is_same(&tool, &was) && (is_in || !is_signed_in)
         });
         if !is_still {
             self.close_tool(id);
         }
         OpenTool {
             server,
+            _files: files,
             place: Some((Arc::downgrade(self), id, number)),
         }
     }
@@ -456,11 +487,21 @@ impl Core {
         tool: &Tool,
         launch: Launch,
     ) -> Result<(Launch, Option<Renew>), Refused> {
-        let Launch::Web { url, headers } = launch else {
+        let Launch::Web {
+            url,
+            headers,
+            secrets,
+        } = launch
+        else {
             return Ok((launch, None));
         };
+        let web = |headers| Launch::Web {
+            url: url.clone(),
+            headers,
+            secrets,
+        };
         if !may_sign_in(tool) {
-            return Ok((Launch::Web { url, headers }, None));
+            return Ok((web(headers), None));
         }
         let account = self.account(kit, project, tool, &url, None)?;
         let with = move |headers: &std::collections::BTreeMap<String, String>,
@@ -469,15 +510,12 @@ impl Core {
             headers.insert("Authorization".into(), account.header());
             headers
         };
-        let launch = Launch::Web {
-            url: url.clone(),
-            headers: match &account {
-                Some(account) => with(&headers, account),
-                None => headers.clone(),
-            },
-        };
+        let launch = web(match &account {
+            Some(account) => with(&headers, account),
+            None => headers.clone(),
+        });
         let (core, kit) = (Arc::downgrade(self), kit.clone());
-        let (project, id, target) = (project.clone(), tool.id, tool.target.clone());
+        let (project, was) = (project.clone(), tool.clone());
         let is_signed_in = account.is_some();
         let used = Mutex::new(account.map(|account| account.header()));
         let ask = move |what| {
@@ -488,9 +526,9 @@ impl Core {
             // (One that is only being typed isn't there, or somewhere else, with a sign-in of its own that is none of this one's.)
             let now = kit
                 .tools()
-                .map(|tools| tools.into_iter().find(|tool| tool.id == id));
+                .map(|tools| tools.into_iter().find(|tool| tool.id == was.id));
             let now = match now {
-                Ok(now) => now.filter(|tool| tool.target == target),
+                Ok(now) => now.filter(|tool| is_same(tool, &was)),
                 Err(why) => return Renewal::Later(why.0),
             };
             let Some(now) = now else {
@@ -656,7 +694,7 @@ impl Core {
                 let failed = |why: Refusal| Refused::Failed(why.0);
                 let tool = kit.tool(id).map_err(failed)?;
                 let keys = kit.keys_of(id).map_err(failed)?;
-                let launch = tool.launch(&keys, None).map_err(failed)?;
+                let launch = tool.launch(&keys, None, None).map_err(failed)?;
                 let Launch::Web { url, .. } = launch else {
                     return Err(Refused::Failed("It runs here: there is no page.".into()));
                 };
@@ -762,8 +800,8 @@ impl Core {
         stop: &Stop,
     ) -> Checked {
         let env = self.tool_env();
-        let launch = match tool.launch(keys, path_in(&env)) {
-            Ok(launch) => launch,
+        let (launch, _files) = match self.launch(kit, project, tool, keys, &env) {
+            Ok(ready) => ready,
             Err(why) => return Checked::problem(why.0),
         };
         match self.signed_in(kit, project, tool, launch) {
@@ -903,22 +941,37 @@ impl Core {
         let Some(taken) = taken.await? else {
             return Ok(());
         };
-        self.stop_check(project, id);
-        self.close_tool(id);
+        self.end_tools(project, [id]);
         if let Some(gone) = &taken.gone {
             self.end_sign_in(gone);
         }
-        let core = Arc::downgrade(self);
-        let time = *self.servers.put_back.get().unwrap_or(&PUT_BACK);
-        tokio::spawn(async move {
-            tokio::time::sleep(time).await;
-            if let Some(kept) = kit.let_go(taken.time)
-                && let Some(core) = core.upgrade()
-            {
+        self.after_put_back(move |core| {
+            if let Some(kept) = kit.let_go(taken.time) {
                 core.end_sign_in(&kept);
             }
         });
         Ok(())
+    }
+
+    /// Nobody goes on with them: they are gone, or turned off.
+    pub(crate) fn end_tools(&self, project: &ProjectId, ids: impl IntoIterator<Item = Uuid>) {
+        for id in ids {
+            self.stop_check(project, id);
+            self.close_tool(id);
+        }
+    }
+
+    /// Does `work` (blocking) once what was just taken out can't be put back
+    /// any more.
+    pub(crate) fn after_put_back(self: &Arc<Self>, work: impl FnOnce(&Arc<Self>) + Send + 'static) {
+        let core = Arc::downgrade(self);
+        let time = *self.servers.put_back.get().unwrap_or(&PUT_BACK);
+        tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            if let Some(core) = core.upgrade() {
+                _ = tokio::task::spawn_blocking(move || work(&core)).await;
+            }
+        });
     }
 
     pub(crate) async fn sign_out_of_tool(&self, project: &ProjectId, id: &str) -> CoreResult<()> {

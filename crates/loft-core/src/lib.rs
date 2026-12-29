@@ -30,6 +30,7 @@ mod ports;
 mod project_artifacts;
 mod project_context;
 mod project_files;
+mod project_market;
 mod project_models;
 mod project_notes;
 mod project_servers;
@@ -276,6 +277,9 @@ pub struct CoreOptions {
     /// Asks services about the person's own keys, and OpenCode's service
     /// about its accounts. `None`: nobody is asked (tests).
     pub web: Option<Arc<dyn asks::Web>>,
+    /// The way to the plugin marketplaces and what is in them. `None`:
+    /// there is no marketplace.
+    pub market_web: Option<Arc<dyn aere_market::Web>>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -326,6 +330,7 @@ impl Default for CoreOptions {
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             web: None,
+            market_web: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -341,6 +346,8 @@ pub struct Core {
     projects: projects::Projects,
     /// Where the things are that the person gave each project.
     places: Option<project_context::Places>,
+    /// The marketplace, once somebody opened it.
+    shop: std::sync::OnceLock<project_market::Shop>,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
     /// Threads that are being opened again. Held while a coordinator's open
@@ -627,6 +634,7 @@ impl Core {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
+            shop: Default::default(),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
             earlier: Default::default(),
@@ -2479,6 +2487,24 @@ impl Core {
                 project_id,
                 tool_id,
             } => self.stop_tool_sign_in(&project_id, &tool_id),
+            Request::FindPlugins { project_id, search } => {
+                self.find_plugins(&project_id, search).await
+            }
+            Request::LookAtPlugin {
+                project_id,
+                look,
+                at,
+            } => self.look_at_plugin(&project_id, look, at).await,
+            Request::StopLookingAtPlugin { look } => Ok(self.stop_looking(&look)),
+            Request::AddPlugin {
+                project_id,
+                look,
+                keys,
+            } => self.add_plugin(&project_id, look, keys).await,
+            Request::PluginIcon { project_id, logo } => self.plugin_icon(&project_id, logo).await,
+            Request::AddMarketplace { repo } => self.add_marketplace(repo).await,
+            Request::RemoveMarketplace { repo } => self.remove_marketplace(repo).await,
+            Request::RestoreMarketplace { repo } => self.restore_marketplace(repo).await,
             Request::StartPlanned {
                 project_id,
                 card,

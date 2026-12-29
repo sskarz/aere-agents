@@ -1289,6 +1289,50 @@ pub enum Request {
         project_id: ProjectId,
         tool_id: String,
     },
+    /// What the marketplaces have for a project. It is answered at once with
+    /// what is known; what is due is read then, and
+    /// `Event::MarketplacesChanged` says that there is more
+    /// (`Response::PluginsFound`).
+    FindPlugins {
+        project_id: ProjectId,
+        search: PluginSearch,
+    },
+    /// Fetches a plugin, and says what is in it (`Response::PluginLook`).
+    /// `look`: a number of the app's own, for `StopLookingAtPlugin`.
+    /// `Conflict`: why it can't be had.
+    LookAtPlugin {
+        project_id: ProjectId,
+        look: String,
+        at: PluginAt,
+    },
+    /// Nobody looks any more: what was fetched goes.
+    StopLookingAtPlugin {
+        look: String,
+    },
+    /// Adds what the person looked at, or puts it in the place of the
+    /// version the project has (`Response::PluginAdded`).
+    AddPlugin {
+        project_id: ProjectId,
+        look: String,
+        keys: Vec<ToolKey>,
+    },
+    /// The picture that a marketplace or a project's plugin names
+    /// (`Response::PluginIcon`).
+    PluginIcon {
+        project_id: ProjectId,
+        logo: String,
+    },
+    /// Another marketplace: a repository on GitHub, for every project.
+    AddMarketplace {
+        repo: String,
+    },
+    /// The last one can be put back. Its plugins stay in the projects.
+    RemoveMarketplace {
+        repo: String,
+    },
+    RestoreMarketplace {
+        repo: String,
+    },
     /// What a project's agents made, the newest change first; of the "Chats"
     /// project, what those chats made (`Response::Artifacts`).
     ListArtifacts {
@@ -1772,6 +1816,25 @@ pub enum Response {
     ToolSignInPage {
         url: String,
     },
+    PluginsFound {
+        found: PluginsFound,
+    },
+    PluginLook {
+        look: Box<PluginLook>,
+    },
+    PluginAdded {
+        plugin_id: String,
+        context: ProjectContext,
+    },
+    /// A PNG or an SVG. `None`: there is none to be had.
+    PluginIcon {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Bytes>,
+    },
+    MarketplaceAdded {
+        /// "owner/name"
+        repo: String,
+    },
     ProjectContext {
         context: ProjectContext,
     },
@@ -2022,6 +2085,9 @@ pub enum Event {
     ProjectContextChanged {
         project_id: ProjectId,
     },
+    /// The marketplaces have something `Request::FindPlugins` didn't answer
+    /// before, or stopped having it. Whoever shows them asks again.
+    MarketplacesChanged,
     /// This agent's models, or what pays for them, are no longer what
     /// `Request::ListModels` last answered. Whoever shows them asks again.
     ModelsChanged {
@@ -2050,6 +2116,7 @@ impl Event {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::ProjectContextChanged { .. }
+            | Event::MarketplacesChanged
             | Event::ModelsChanged { .. }
             | Event::ArtifactsChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
@@ -2078,6 +2145,7 @@ impl Event {
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
                 | Event::ProjectContextChanged { .. }
+                | Event::MarketplacesChanged
                 | Event::ModelsChanged { .. }
                 | Event::ArtifactsChanged { .. }
         )

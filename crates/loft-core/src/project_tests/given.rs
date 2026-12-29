@@ -42,6 +42,7 @@ impl Harness for Taker {
 pub(super) const ALL: Takes = Takes {
     instructions: Some(Words::File),
     skills: Some(SkillsIn::Agents),
+    plugins: false,
     folders: true,
 };
 
@@ -55,9 +56,10 @@ pub(super) struct Place {
 /// The copies for agents can't be written, and so not taken away either.
 impl Drop for Place {
     fn drop(&mut self) {
-        let skills = loft_config::Paths::new(self.dir.path().join("aere")).skills_dir();
+        let paths = loft_config::Paths::new(self.dir.path().join("aere"));
+        let (skills, data) = (paths.skills_dir(), paths.plugin_data_dir());
         let project = uuid::Uuid::parse_str(self.project.as_str()).unwrap();
-        _ = aere_kit::Copies::new(skills).forget(project);
+        _ = aere_kit::Copies::new(skills, data).forget(project);
     }
 }
 
@@ -104,7 +106,7 @@ impl Place {
         }
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         let path = self.dir.path().join(name);
         let path = loft_config::canonicalize(&path).unwrap_or(path);
         path.to_string_lossy().into_owned()
@@ -141,7 +143,7 @@ impl Place {
         self.gives(ContextChange::TurnSkill { id, is_on }).await;
     }
 
-    async fn send(&self, thread: &ThreadId) {
+    pub(super) async fn send(&self, thread: &ThreadId) {
         let send = Request::SendMessage {
             thread_id: thread.clone(),
             text: "go".into(),
@@ -151,7 +153,11 @@ impl Place {
     }
 
     /// Answers what is asked before the agent starts. The files it is about.
-    async fn answers(&mut self, thread: &ThreadId, decision: DecisionKind) -> Vec<String> {
+    pub(super) async fn answers(
+        &mut self,
+        thread: &ThreadId,
+        decision: DecisionKind,
+    ) -> Vec<String> {
         let waits = |t: &Thread, _: &[_]| t.status == ThreadStatus::WaitingApproval;
         wait_for(&self.core, thread, waits).await;
         assert!(self.sessions.try_recv().is_err(), "it didn't wait");
@@ -177,7 +183,7 @@ impl Place {
         self.started().await
     }
 
-    async fn started(&mut self) -> (SessionConfig, SessionEnds) {
+    pub(super) async fn started(&mut self) -> (SessionConfig, SessionEnds) {
         let started = tokio::time::timeout(HUNG, self.sessions.recv()).await;
         started.unwrap().unwrap()
     }
@@ -224,7 +230,7 @@ impl Place {
     }
 }
 
-fn skills_in(cfg: &SessionConfig) -> Vec<String> {
+pub(super) fn skills_in(cfg: &SessionConfig) -> Vec<String> {
     let Some(skills) = &cfg.given.skills else {
         return Vec::new();
     };

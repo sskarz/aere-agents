@@ -782,13 +782,28 @@ impl Core {
                 | ContextChange::TurnTool { .. }
                 | ContextChange::RemoveTool { .. }
                 | ContextChange::RestoreTool { .. }
-                | ContextChange::SignOutOfTool { .. } => Ok(()),
+                | ContextChange::SignOutOfTool { .. }
+                | ContextChange::TurnPlugin { .. }
+                | ContextChange::RemovePlugin { .. }
+                | ContextChange::RestorePlugin { .. } => Ok(()),
                 // It runs on this computer, outside any sandbox, or has
                 // this computer ask an address.
-                ContextChange::SaveTool { .. } => tools(policy),
+                ContextChange::SaveTool { .. } | ContextChange::SavePluginKeys { .. } => {
+                    tools(policy)
+                }
             },
             Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
-            Request::StopToolCheck { .. } | Request::StopToolSignIn { .. } => Ok(()),
+            // The same: a plugin's tools and scripts run here.
+            Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::AddMarketplace { .. } => tools(policy),
+            Request::StopToolCheck { .. }
+            | Request::StopToolSignIn { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => Ok(()),
             // Its page comes back to this computer, not to the browser's.
             Request::StartToolSignIn { .. } | Request::FinishToolSignIn { .. } => {
                 Err(forbidden("Signing in to a tool"))

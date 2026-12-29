@@ -365,7 +365,15 @@ impl Core {
             | Request::StopToolCheck { .. }
             | Request::StartToolSignIn { .. }
             | Request::FinishToolSignIn { .. }
-            | Request::StopToolSignIn { .. } => {
+            | Request::StopToolSignIn { .. }
+            | Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::AddMarketplace { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => {
                 return Err(not_an_agents("Handling a project's context"));
             }
             // Its own tool for them says who it is.

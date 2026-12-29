@@ -2,7 +2,7 @@
 //! keys go.
 
 use aere_kit::{Contents, When};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn count(number: usize, one: &str) -> String {
     match number {
@@ -129,6 +129,7 @@ pub fn scripts(contents: &Contents) -> Option<String> {
         When::Along | When::Module => "all the time a chat is open",
         When::LanguageServer => "when the agent works on code",
         When::InUse => "while one of its skills or helper agents is used",
+        When::Allows => "without asking you while one of its skills or helper agents is used",
         When::Programs => "when the agent runs a command by one of its names",
         When::Event(event) => match event.as_str() {
             "SessionStart" => "when a chat starts",
@@ -158,6 +159,7 @@ pub fn runs(contents: &Contents) -> Vec<String> {
             When::Module => "Inside Claude Code",
             When::LanguageServer => "Code checking",
             When::InUse => "Scripts of its own, in",
+            When::Allows => "What it may do without asking, in",
             When::Programs => "A command called",
             When::Event(event) => event,
         };
@@ -233,4 +235,45 @@ fn used(contents: &Contents, name: &str) -> String {
         true => String::new(),
         false => format!("Only {} gets it.", list(&Vec::from_iter(users))),
     }
+}
+
+/// Why `keys`, as they were typed, can't be taken, in a sentence. `kept`: the names of those that are there already.
+pub fn refuses(
+    contents: &Contents,
+    keys: &BTreeMap<String, String>,
+    kept: &[String],
+) -> Option<String> {
+    /// (Some are whole certificates.)
+    const LONGEST: usize = 8000;
+    let asked = asked(contents);
+    let title = |name: &str| {
+        let ask = asked.iter().find(|ask| ask.name == name);
+        ask.map_or(name, |ask| &ask.title).to_owned()
+    };
+    let is_told = |name: &str| contents.asks.contains_key(name);
+    let is_missing = |ask: &&Asked| {
+        let is_there = keys.contains_key(&ask.name) || kept.contains(&ask.name);
+        !ask.is_optional && !is_there
+    };
+    if let Some(missing) = asked.iter().find(is_missing) {
+        return Some(match is_told(&missing.name) {
+            true => format!("{} is still empty.", missing.title),
+            false => format!("Paste the key for {}.", missing.name),
+        });
+    }
+    let is_odd = |value: &str| value.len() > LONGEST || value.chars().any(char::is_control);
+    if let Some((name, _)) = keys.iter().find(|(_, value)| is_odd(value)) {
+        let what = match is_told(name) {
+            true => title(name),
+            false => format!("The key for {name}"),
+        };
+        return Some(format!(
+            "{what} has a line break or another hidden character in it. Paste it again."
+        ));
+    }
+    let bad = keys.keys().find(|name| !contents.is_address(keys, name))?;
+    Some(format!(
+        "{} isn’t an address Aere can use. Look at how its maker writes it.",
+        title(bad)
+    ))
 }

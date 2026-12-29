@@ -7,7 +7,7 @@
 
 use crate::project_files::Answers;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal};
-use aere_kit::{Copies, Held, Kit, Kits, Layout, Refusal, Removed};
+use aere_kit::{Copies, Held, Kit, Kits, Layout, Place, Refusal, Removed};
 use loft_harness::given::{Given, Instructions, Skills, SkillsIn, Words, goes_without};
 use loft_harness::{Brought, Harness};
 use loft_protocol::{
@@ -33,7 +33,7 @@ impl Places {
     pub(crate) fn of(paths: &loft_config::Paths) -> Self {
         Self {
             kits: Kits::new(paths.kits_dir()),
-            copies: Copies::new(paths.skills_dir()),
+            copies: Copies::new(paths.skills_dir(), paths.plugin_data_dir()),
         }
     }
 }
@@ -200,18 +200,60 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
     for skill in skills.into_iter().filter(|skill| skill.is_on) {
         match skill.problem {
             Some(why) => or_say(Refusal(format!("{} was left out. {why}", skill.name))),
-            None => on.push((skill.id, skill.folder)),
+            None => on.push((skill.id, Place::Own(skill.folder))),
         }
     }
     let layout = takes.skills.map(|skills| match skills {
         SkillsIn::Claude => Layout::Claude,
         SkillsIn::Agents => Layout::Agents,
     });
+    let plugins = kit.plugins().unwrap_or_else(|why| {
+        or_say(why);
+        Vec::new()
+    });
+    // What a plugin runs by itself, the person saw before they added it.
+    let mut has_skills = !on.is_empty();
+    for plugin in plugins.into_iter().filter(|plugin| plugin.is_on) {
+        let skills = &plugin.contents.skills;
+        has_skills |= !skills.is_empty();
+        let is_for_it = match takes.plugins {
+            true => plugin.contents.has_files(),
+            false => layout.is_some() && !skills.is_empty(),
+        };
+        if !is_for_it {
+            continue;
+        }
+        let (places, held) = match copies.plugin(project, kit, &plugin) {
+            Ok(copy) => copy,
+            Err(why) => {
+                or_say(Refusal(format!("{} was left out. {why}", plugin.name)));
+                continue;
+            }
+        };
+        gives.held.push(held);
+        if takes.plugins {
+            gives.given.plugins.push(places.root);
+            continue;
+        }
+        // Of two called the same, the project's own, then the first plugin's.
+        for skill in skills {
+            if on.iter().all(|(id, _)| *id != skill.id) {
+                let folder = match &*skill.path {
+                    "" => places.root.clone(),
+                    path => places.root.join(path),
+                };
+                let places = places.clone();
+                on.push((skill.id.clone(), Place::Plugin { folder, places }));
+            }
+        }
+    }
+    gives.without.plugins = gives.given.plugins.clone();
     match layout {
+        None if has_skills => without.push("skills"),
         _ if on.is_empty() => {}
-        None => without.push("skills"),
+        None => {}
         Some(layout) => {
-            let mut give = |on: &[(String, PathBuf)]| {
+            let mut give = |on: &[(String, Place)]| {
                 let made = copies.skills(project, on, layout)?;
                 let left_out = made.left_out.into_iter();
                 let left_out = left_out.map(|(name, why)| format!("{name} was left out. {why}"));
@@ -330,6 +372,30 @@ impl Core {
         there.map(|folder| folder.path).collect()
     }
 
+    /// The files of one of its plugins, for what starts from them.
+    pub(crate) fn plugin_copy(
+        &self,
+        kit: &Kit,
+        project: &ProjectId,
+        plugin: &str,
+    ) -> Result<(aere_servers::recipe::Places, Held), Refusal> {
+        let gone = || Refusal("The plugin it came with is gone.".into());
+        let places = self.places.as_ref().ok_or_else(gone)?;
+        let plugin = kit.plugin(plugin).map_err(|_| gone())?;
+        let project = of(project).map_err(|why| Refusal(why.message))?;
+        places.copies.plugin(project, kit, &plugin)
+    }
+
+    /// What the programs of a plugin saved goes, once nobody has it.
+    pub(crate) fn drop_plugin_data(&self, project: &ProjectId, kit: &Kit) {
+        let Some((places, id)) = self.places.as_ref().zip(of(project).ok()) else {
+            return;
+        };
+        if let Err(err) = places.copies.drop_data(id, kit) {
+            tracing::warn!(%err, "what a plugin saved stays");
+        }
+    }
+
     /// What the person gave the project.
     pub(crate) fn kit_of(&self, project: &ProjectId) -> CoreResult<Kit> {
         if self.is_chats(&self.project(project)?) {
@@ -393,6 +459,10 @@ impl Core {
                 or_say(why);
                 Vec::new()
             });
+            let plugins = kit.plugins().unwrap_or_else(|why| {
+                or_say(why);
+                Vec::new()
+            });
             // (The folders and which skills are off stand in one file.)
             problems.dedup();
             Ok(ProjectContext {
@@ -400,6 +470,7 @@ impl Core {
                 folders: folders.collect(),
                 skills: skills.collect(),
                 tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
+                plugins: core.shown_plugins(plugins),
                 problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });
@@ -423,11 +494,25 @@ impl Core {
             ContextChange::Instructions { .. }
                 | ContextChange::RemoveSkill { .. }
                 | ContextChange::TurnSkill { is_on: false, .. }
+                | ContextChange::RemovePlugin { .. }
+                | ContextChange::TurnPlugin { is_on: false, .. }
         );
         self.change_context(&of, change).await?;
+        self.context_changed(&of, takes_away).await?;
+        self.project_context(project).await
+    }
+
+    /// Something was saved. `takes_away`: agents aren't given some of it any
+    /// more.
+    pub(crate) async fn context_changed(
+        self: &Arc<Self>,
+        of: &Project,
+        takes_away: bool,
+    ) -> CoreResult<()> {
+        let project = &of.id;
         if self.project(project).is_err() {
             // It was removed while this was being saved.
-            self.forget_context(&of).await?;
+            self.forget_context(of).await?;
             return Err(ErrorBody::new(ErrorCode::NotFound, "the project is gone"));
         }
         if takes_away && let Some(places) = &self.places {
@@ -440,7 +525,7 @@ impl Core {
         self.commit(vec![Event::ProjectContextChanged {
             project_id: project.clone(),
         }])?;
-        self.project_context(project).await
+        Ok(())
     }
 
     async fn change_context(
@@ -458,6 +543,13 @@ impl Core {
             ContextChange::RemoveTool { id } => return self.remove_tool(project, &id).await,
             ContextChange::SignOutOfTool { id } => {
                 return self.sign_out_of_tool(project, &id).await;
+            }
+            ContextChange::TurnPlugin { id, is_on } => {
+                return self.turn_plugin(project, id, is_on).await;
+            }
+            ContextChange::RemovePlugin { id } => return self.remove_plugin(project, id).await,
+            ContextChange::SavePluginKeys { id, keys } => {
+                return self.save_plugin_keys(project, id, keys).await;
             }
             _ => {}
         }
@@ -485,14 +577,17 @@ impl Core {
             ContextChange::RestoreSkill { id } => kit.put_back(&Removed(id)),
             ContextChange::TurnTool { id, is_on } => kit.turn_tool(tool(&id)?, is_on).map(|_| ()),
             ContextChange::RestoreTool { id } => kit.put_tool_back(tool(&id)?),
+            ContextChange::RestorePlugin { id } => kit.put_plugin_back(&id),
             ContextChange::SaveTool { .. }
             | ContextChange::RemoveTool { .. }
-            | ContextChange::SignOutOfTool { .. } => Ok(()),
+            | ContextChange::SignOutOfTool { .. }
+            | ContextChange::TurnPlugin { .. }
+            | ContextChange::RemovePlugin { .. }
+            | ContextChange::SavePluginKeys { .. } => Ok(()),
         });
         done.await?;
         if let Some(id) = is_turned_off.and_then(|id| Uuid::parse_str(&id).ok()) {
-            self.stop_check(project, id);
-            self.close_tool(id);
+            self.end_tools(project, [id]);
         }
         Ok(())
     }
@@ -514,7 +609,9 @@ impl Core {
     pub(crate) fn tidy_copies(&self) {
         let now = std::time::SystemTime::now();
         let Some(places) = &self.places else { return };
-        let done = places.copies.tidy(now).and(places.kits.tidy(now));
+        let done = (places.copies.tidy(now))
+            .and(places.kits.tidy(now))
+            .and(places.copies.tidy_data(&places.kits));
         if let Err(err) = done {
             tracing::warn!(%err, "old copies of skills stay");
         }

@@ -86,6 +86,8 @@ pub enum When {
     LanguageServer,
     /// A skill, command or helper agent with scripts of its own.
     InUse,
+    /// One that says which tools it may use without a question.
+    Allows,
     /// Programs that an agent's commands find before the computer's own of that name (`bin`).
     Programs,
 }
@@ -465,9 +467,14 @@ impl Reader<'_> {
             {
                 continue;
             }
-            let mut top = lines.take_while(|line| !line.starts_with("---"));
-            if top.any(says_hooks) {
+            let top = lines.take_while(|line| !line.starts_with("---"));
+            let top: Vec<&str> = top.collect();
+            let says = |key: &&str| top.iter().any(|line| says(line, key));
+            if says(&"hooks") {
                 add(&mut found, When::InUse, path.to_owned());
+            }
+            if ALLOWS.iter().any(says) {
+                add(&mut found, When::Allows, path.to_owned());
             }
         }
         found
@@ -731,9 +738,18 @@ fn runs(hook: &Map<String, Value>) -> String {
         .join(" ")
 }
 
+/// What gives a skill, a command or a helper agent more than the chat has.
+const ALLOWS: [&str; 5] = [
+    "allowed-tools",
+    "allowed_tools",
+    "allowedTools",
+    "permissionMode",
+    "mcpServers",
+];
+
 /// `hooks:` among the lines above a text, however it is written.
-fn says_hooks(line: &str) -> bool {
-    line.match_indices("hooks").any(|(at, word)| {
+fn says(line: &str, key: &str) -> bool {
+    line.match_indices(key).any(|(at, word)| {
         let before = line[..at].chars().next_back();
         let rest = line[at + word.len()..].trim_start_matches(['"', '\'']);
         before.is_none_or(|c| c.is_whitespace() || "{,\"'".contains(c))

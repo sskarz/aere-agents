@@ -183,6 +183,7 @@ impl ThreadModel {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::ProjectContextChanged { .. }
+            | Event::MarketplacesChanged
             | Event::ModelsChanged { .. }
             | Event::ArtifactsChanged { .. } => return false,
         }

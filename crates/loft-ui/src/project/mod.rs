@@ -8,9 +8,13 @@ pub(crate) mod cards;
 mod comments;
 pub(crate) mod context;
 pub(crate) mod given;
+pub(crate) mod market;
 pub(crate) mod notebook;
 mod notes;
 mod plan;
+mod plugin_card;
+mod plugin_pictures;
+pub(crate) mod plugins;
 pub(crate) mod threads;
 pub(crate) mod tools;
 

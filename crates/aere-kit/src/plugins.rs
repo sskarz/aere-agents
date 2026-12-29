@@ -65,6 +65,16 @@ impl Market {
         }
     }
 
+    /// The agent it belongs to ("claude", "codex", "antigravity"). `None`: one the person added here.
+    pub fn agent(&self) -> Option<&str> {
+        match self.0.as_str() {
+            Self::DIRECTORY => Some(Self::CLAUDE),
+            other => {
+                Some(other.split(':').next().unwrap_or(other)).filter(|name| *name != "github")
+            }
+        }
+    }
+
     /// One of the lists that the agents' makers choose themselves.
     pub fn is_chosen(&self) -> bool {
         [Self::CLAUDE, Self::CODEX, Self::ANTIGRAVITY].contains(&self.0.as_str())
