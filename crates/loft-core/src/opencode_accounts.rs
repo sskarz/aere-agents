@@ -85,6 +85,8 @@ impl Service {
             .env_clear()
             .envs(env)
             .env_remove("OPENCODE_SERVER_USERNAME")
+            // (Whichever it reads: the person's own would shut Aere out.)
+            .env("OPENCODE_PASSWORD", password.expose())
             .env("OPENCODE_SERVER_PASSWORD", password.expose())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

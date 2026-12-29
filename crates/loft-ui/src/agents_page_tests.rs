@@ -399,21 +399,29 @@ fn a_key_is_checked_then_kept_and_never_stays_in_the_window(cx: &mut TestAppCont
 fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
     let (mut app, said, view) = page(cx);
     changed(&said);
-    app.picks("keys-add", 1);
-    app.waits(400);
-    app.cx.simulate_input("sk-ant-made-up");
-    said.borrow_mut().to_changes = vec![has(vec![anthropic(KeyCheck::Works)])];
-    crate::items::built::is_on_its_way();
-    app.clicks("keys-add-it");
-    crate::items::built::but_no_more();
-    assert_eq!(changed(&said).len(), 1);
-    app.cx.simulate_keystrokes("escape");
-    app.draws();
-    assert!(!app.sees("keys-card"));
-    assert_eq!(changed(&said), [KeyChange::Cancel]);
-    crate::items::built::arrives();
-    app.draws();
+    let works = vec![anthropic(KeyCheck::Works)];
+    let mut closes = |app: &mut Shown<'_>, engine_has: Vec<ServiceKey>| {
+        app.picks("keys-add", 1);
+        app.waits(400);
+        app.cx.simulate_input("sk-ant-made-up");
+        said.borrow_mut().to_changes = vec![has(works.clone())];
+        crate::items::built::is_on_its_way();
+        app.clicks("keys-add-it");
+        crate::items::built::but_no_more();
+        assert_eq!(changed(&said).len(), 1);
+        said.borrow_mut().keys.kept = engine_has;
+        app.cx.simulate_keystrokes("escape");
+        app.draws();
+        assert!(!app.sees("keys-card"));
+        assert_eq!(changed(&said), [KeyChange::Cancel]);
+        crate::items::built::arrives();
+        app.draws();
+    };
+    closes(&mut app, Vec::new());
     assert!(!app.sees("keys-menu-Anthropic"), "that answer is over");
+    // It came too late: the key was kept, and the page says so.
+    closes(&mut app, works.clone());
+    assert!(app.sees("keys-menu-Anthropic"));
 
     // And so does another page of Settings.
     app.picks("keys-add", 1);
@@ -447,7 +455,12 @@ fn openrouter_is_connected_in_the_browser(cx: &mut TestAppContext) {
     app.clicks("keys-add-it");
     let all = [KeyChange::Connect, KeyChange::Connected];
     assert_eq!(changed(&said), all);
-    assert_eq!(app.cx.opened_url(), Some(page));
+    // Every account of a Linux computer can read what a browser is started with: there it is a page that leads to this one.
+    let opened = app.cx.opened_url().unwrap();
+    match cfg!(target_os = "linux") {
+        true => assert!(opened.starts_with("file://") && !opened.contains("made=up")),
+        false => assert_eq!(opened, page),
+    }
     assert!(app.sees("OpenRouter Connected: ✓ Works") && !app.sees("keys-card"));
 }
 

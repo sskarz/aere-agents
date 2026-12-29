@@ -11,6 +11,8 @@ struct Services {
     answers: Mutex<VecDeque<Result<(u16, String), NoAnswer>>>,
     /// Method, address, headers and body.
     asked: Mutex<Vec<(String, String, String)>>,
+    /// What answers at an address that ends so, whenever it is asked.
+    at: Mutex<Vec<(&'static str, &'static str)>>,
     /// Runs while one is asked.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -40,6 +42,14 @@ impl Web for Services {
         if let Some(meanwhile) = lock(&self.meanwhile).take() {
             meanwhile();
         }
+        let at = lock(&self.at);
+        if let Some((_, says)) = at.iter().find(|(end, _)| ask.address.ends_with(end)) {
+            return Ok(Answer {
+                status: 200,
+                body: (*says).into(),
+            });
+        }
+        drop(at);
         let answer = lock(&self.answers).pop_front();
         let (status, body) = answer.unwrap_or(Err(NoAnswer::Silence))?;
         Ok(Answer {
@@ -186,6 +196,7 @@ async fn what_a_service_refuses_is_not_kept_and_what_it_cannot_tell_only_if_aske
         lab.services.say(status, "");
         let no = lab.add(KeyService::Anthropic, ANTHROPIC).await.unwrap_err();
         assert!(no.1, "{status}: {no:?}");
+        assert!(!no.0.contains(ANTHROPIC), "{no:?}");
     }
     lab.services.silent();
     let no = lab.add(KeyService::Anthropic, ANTHROPIC).await.unwrap_err();
@@ -234,6 +245,7 @@ async fn what_cannot_be_a_key_is_sent_to_nobody() {
     ] {
         let (said, may) = lab.add(service, text).await.unwrap_err();
         assert!(said.starts_with(why) && !may, "{said}");
+        assert!(text.trim().is_empty() || !said.contains(text.trim()));
     }
     assert!(lab.services.asked().is_empty());
 }
@@ -345,11 +357,26 @@ async fn a_servers_key_never_crosses_a_network_in_the_open() {
         let asked = lab.services.asked();
         assert_eq!(asked[0].1, "authorization: Bearer made-up-0004");
     }
-    // The address is changed and the key left as it is: that is as true.
-    let no = add("http://box.example", None).await.unwrap_err();
-    assert!(no.0.starts_with("This server's saved key"), "{no:?}");
     lab.services.say(200, r#"{"models":[]}"#);
-    add("https://other.example", None).await.unwrap();
+    add("https://box.example", Some(secret.clone()))
+        .await
+        .unwrap();
+    lab.services.asked();
+    // The key is left as it is: it goes where it went before, and nowhere else.
+    for at in [
+        "http://box.example",
+        "https://other.example",
+        "https://box.example:8443",
+    ] {
+        let no = add(at, None).await.unwrap_err();
+        assert!(no.0.starts_with("The saved key is for box.example.") && !no.1);
+    }
+    assert!(lab.services.asked().is_empty());
+    assert_eq!(lab.keys.shown()[0].shown, "https://box.example");
+    lab.services.say(200, r#"{"data":[]}"#);
+    add("https://box.example/v1", None).await.unwrap();
+    let asked = lab.services.asked();
+    assert_eq!(asked[0].1, "authorization: Bearer made-up-0004");
     assert!(lab.keys.shown()[0].has_key);
     // Another kind of server is another server.
     lab.services.say(200, r#"{"models":[]}"#);
@@ -484,6 +511,31 @@ async fn servers_of_this_computer_are_found_by_asking_them() {
         "GET http://127.0.0.1:1234/api/tags",
     ];
     assert_eq!(asked, addresses);
+    // (They are asked at once.)
+    lock(&lab.services.at).push((":11434/api/tags", r#"{"models":[{}]}"#));
+    assert_eq!(lab.keys.found().await, [LocalServer::Ollama]);
+}
+
+/// Whoever looks at the page sees whether it runs. A key isn't sent for that.
+#[tokio::test]
+async fn a_server_that_was_added_is_looked_at_again_unless_it_has_a_key() {
+    let lab = lab();
+    for (key, is_asked) in [(None, true), (Some(key("made-up-0004")), false)] {
+        let server = LocalServer::Other;
+        lab.services.say(200, r#"{"models":[{}]}"#);
+        let added = lab
+            .keys
+            .add_server(server, "https://box.example", key.as_ref(), false);
+        added.await.unwrap();
+        lab.services.asked();
+        lab.keys.looks_at_server().await;
+        assert_eq!(!lab.services.asked().is_empty(), is_asked);
+        let check = match is_asked {
+            true => KeyCheck::NotRunning,
+            false => KeyCheck::Models(1),
+        };
+        assert_eq!(lab.keys.shown()[0].check, check);
+    }
 }
 
 #[test]
@@ -493,6 +545,48 @@ fn a_file_that_makes_no_sense_is_no_keys() {
     std::fs::write(&file, "{").unwrap();
     assert!(Keys::new(Some(file), None).shown().is_empty());
 }
+
+#[tokio::test]
+async fn what_a_newer_one_kept_is_still_there_after_a_change() {
+    let lab = lab();
+    std::fs::create_dir_all(lab.file().parent().unwrap()).unwrap();
+    std::fs::write(lab.file(), r#"{"of_tomorrow":{"key":"made-up-0005"}}"#).unwrap();
+    let keys = Keys::new(Some(lab.file()), Some(lab.services.clone()));
+    assert!(keys.shown().is_empty());
+    lab.services.say(200, "{}");
+    let anthropic = key(ANTHROPIC);
+    keys.add(KeyService::Anthropic, &anthropic, false)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(lab.file()).unwrap();
+    assert!(text.contains("of_tomorrow") && text.contains("made-up-0005"));
+    let again = Keys::new(Some(lab.file()), None);
+    assert_eq!(again.shown().len(), 1);
+}
+
+/// Nothing is written over a file that can't be read, and what can't be saved isn't used either.
+#[tokio::test]
+async fn a_key_that_cannot_be_saved_is_said_and_not_kept() {
+    let anthropic = key(ANTHROPIC);
+    // A folder in the file's place, and a file in the folder's.
+    for is_folder in [true, false] {
+        let lab = lab();
+        let folder = lab.file().parent().unwrap().to_owned();
+        match is_folder {
+            true => std::fs::create_dir_all(lab.file()).unwrap(),
+            false => std::fs::write(folder, "").unwrap(),
+        }
+        let keys = Keys::new(Some(lab.file()), Some(lab.services.clone()));
+        lab.services.say(200, "{}");
+        let no = keys.add(KeyService::Anthropic, &anthropic, false).await;
+        let no = no.unwrap_err();
+        assert_eq!(no.0, "The key couldn't be saved on this computer.");
+        assert!(keys.shown().is_empty());
+        assert!(keys.for_opencode(&HashMap::new()).is_empty());
+    }
+}
+
+mod given;
 
 /// The browser, sent back by OpenRouter.
 async fn visit(page: &str, with: &str) -> String {
@@ -521,6 +615,14 @@ async fn openrouter_is_connected_in_the_browser() {
     let page = lab.keys.connect().await.unwrap();
     assert!(page.starts_with("https://openrouter.ai/auth?callback_url="));
     assert!(page.contains("&limit=10&") && page.contains("&code_challenge_method=S256&"));
+    let of_page = |name: &str| {
+        let page = Url::parse(&page).unwrap();
+        let mut pairs = page.query_pairs().into_owned();
+        pairs.find(|(one, _)| one == name).unwrap().1
+    };
+    let ends = chrono::DateTime::parse_from_rfc3339(&of_page("expires_at")).unwrap();
+    let days = (ends.to_utc() - chrono::Utc::now()).num_hours();
+    assert!((29 * 24..=30 * 24).contains(&days), "{days}");
     // Somebody else, who doesn't know the way.
     assert!(
         visit(&page, "x?code=stolen")
@@ -542,6 +644,10 @@ async fn openrouter_is_connected_in_the_browser() {
     // The word is the one the page was asked with, and wasn't in it.
     let word = body["code_verifier"].as_str().unwrap();
     assert!(!page.contains(word) && !asked[0].2.contains(word));
+    use base64::Engine as _;
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(word);
+    let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+    assert_eq!(of_page("code_challenge"), hash);
     assert_eq!(asked[1].0, "GET https://openrouter.ai/api/v1/key");
 }
 
@@ -610,7 +716,7 @@ async fn a_crowd_at_the_door_does_not_keep_the_browser_out() {
     let back = back.query_pairs().next().unwrap().1.into_owned();
     let port = Url::parse(&back).unwrap().port().unwrap();
     let mut crowd = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..openrouter::MOST_CALLERS + 8 {
         let one = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
         crowd.push(one.unwrap());
     }

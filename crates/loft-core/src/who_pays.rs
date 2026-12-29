@@ -260,14 +260,21 @@ impl Core {
         }
     }
 
-    /// A key that the person gave the agent in Settings isn't their shell's.
+    /// A key that the person gave the agent in Settings, or Aere for it, isn't
+    /// their shell's.
     pub(crate) fn with_source(&self, harness: &HarnessId, pay: Pay) -> Pay {
         let config = harness_config(&self.config(), harness);
         match &pay.variable {
-            Some(name) if config.env.contains_key(name) => Pay {
-                variable: None,
-                ..pay.saved_in("Aere")
-            },
+            Some(name)
+                if config.env.contains_key(name)
+                    || harness.as_str() == HarnessId::OPENCODE
+                        && self.keys.gives(name, &self.env()) =>
+            {
+                Pay {
+                    variable: None,
+                    ..pay.saved_in("Aere")
+                }
+            }
             _ => pay,
         }
     }
