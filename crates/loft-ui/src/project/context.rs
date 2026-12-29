@@ -4,7 +4,7 @@
 //!
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
-use super::given::{Given, folder_name, last_part, letter, pick_folder};
+use super::given::{Given, drawing, folder_name, last_part, pick_folder};
 use super::notes::{NoteEvent, NoteForm};
 use super::plugins::Kit;
 use super::tools::{self, Act};
@@ -19,7 +19,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder as _, px, size,
@@ -1022,7 +1022,7 @@ impl ContextView {
             let name = name.clone();
             tile.debug_selector(move || format!("skill {name}"))
         };
-        let picture = letter(&name, 50., p);
+        let picture = drawing(IconName::BookOpen, 50., p);
         let is_bad = problem.is_some();
         let is_elsewhere = self.store.read(cx).is_elsewhere();
         let (view, opens, of, said) =
@@ -1085,9 +1085,15 @@ impl ContextView {
         #[cfg(all(test, feature = "test-support"))]
         let tile = tile.debug_selector(|| "marketplace tile".into());
         let store = Icon::new(IconName::Store).size(px(25.));
-        let picture = super::given::tile(50., p).child(store);
+        // (Drawn with the pen: it is a place to go to, not something the project has.)
+        let picture = (div().relative().size(px(50.)).flex())
+            .items_center()
+            .justify_center()
+            .child(crate::ink::sheet(p.foreground, p))
+            .child(div().relative().child(store));
         let name = "Marketplace".to_owned();
         Self::tile(tile, picture, name, true, None, false, p)
+            .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, window, cx| this.open_market(window, cx)))
             .into_any_element()
     }
@@ -1108,6 +1114,7 @@ impl ContextView {
             .pt(px(6.))
             .gap(px(8.))
             .items_center()
+            .font_weight(FontWeight::MEDIUM)
             .rounded(px(aere_ink::Corners::Row.radius()))
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))

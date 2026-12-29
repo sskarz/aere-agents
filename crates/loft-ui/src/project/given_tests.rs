@@ -274,15 +274,13 @@ fn what_couldnt_be_had_back_can_be_tried_for_as_long_again(cx: &mut TestAppConte
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &["/w/House"], &["Letters"]));
     for (page, name) in [
-        (Page::Folders, "remove House"),
+        (Page::Folders, "options House"),
         (Page::Tools, "options Letters"),
     ] {
         app.sets_up(page);
         app.clicks(name);
-        if page == Page::Tools {
-            app.cx.simulate_keystrokes("up enter");
-            app.draws();
-        }
+        app.cx.simulate_keystrokes("up enter");
+        app.draws();
         app.waits(6_000);
         engine.borrow_mut().is_away = true;
         app.clicks("undo removal");
@@ -523,7 +521,9 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
     assert!(has("Letters") && app.sees("options Letters") && !app.sees("undo removal"));
     app.clicks("page Folders");
     app.plays(1_000);
-    app.clicks("remove House");
+    app.clicks("options House");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
     assert!(engine.borrow().context.folders.is_empty());
     app.clicks("undo removal");
     assert_eq!(engine.borrow().context.folders.len(), 1);

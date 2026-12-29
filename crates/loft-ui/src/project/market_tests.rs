@@ -567,3 +567,14 @@ fn picking_a_kind_is_done_with_what_was_typed(cx: &mut TestAppContext) {
     app.hears_that(Event::MarketplacesChanged);
     assert_eq!(searches(&engine).len(), 1);
 }
+
+/// As on the Mac: one card at a time.
+#[gpui::test]
+fn from_the_settings_the_marketplace_comes_in_their_place(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(Default::default());
+    app.sets_up(Page::Tools);
+    app.clicks("marketplace");
+    app.plays(1_000);
+    assert!(app.sees("market") && !app.is_set_up());
+}

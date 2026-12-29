@@ -11,7 +11,7 @@ use crate::theme::Palette;
 use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, EntityId, Global,
     Hsla, IntoElement as _, ParentElement as _, RenderImage, SharedString, Styled as _, WeakEntity,
-    div, img, px, rgb,
+    div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use loft_protocol::{ErrorBody, ProjectId, Request, Response};
 use std::collections::{HashMap, VecDeque};
@@ -224,13 +224,11 @@ pub(crate) fn picture(
         false => side * 0.66,
     };
     let is_new = small.since.elapsed() < COMES_IN;
-    let drawn = img(small.image)
-        .size(px(inner))
-        .rounded(px(if small.fills_tile {
-            side * 0.24 - 1.
-        } else {
-            0.
-        }));
+    let drawn = img(small.image).size(px(inner));
+    let drawn = match small.fills_tile {
+        true => drawn.rounded(px(side * 0.24 - 1.)).bg(gpui_kit::white()),
+        false => drawn,
+    };
     let drawn = match is_new && !cx.reduce_motion() {
         true => {
             let id = SharedString::from(format!("picture-{}", logo.unwrap_or_default()));
@@ -241,6 +239,8 @@ pub(crate) fn picture(
         false => drawn.into_any_element(),
     };
     tile(side, p)
+        // (The white would be seen round its corners on a dark page.)
+        .when(small.fills_tile, |d| d.bg(gpui_kit::transparent_black()))
         .overflow_hidden()
         .child(div().flex_none().child(drawn))
 }

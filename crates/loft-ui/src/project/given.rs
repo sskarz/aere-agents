@@ -17,7 +17,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Global, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
     div, prelude::FluentBuilder as _, px,
 };
@@ -782,7 +782,7 @@ impl GivenView {
         let (view, of) = (cx.weak_entity(), kit.clone());
         let more = more
             .cursor_pointer()
-            .icon(IconName::Ellipsis)
+            .icon(IconName::ChevronDown)
             .ghost()
             .xsmall()
             .tooltip("Options")
@@ -798,7 +798,7 @@ impl GivenView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(look.name))
+                    .child(called(look.name))
                     .child(
                         div()
                             .text_sm()
@@ -814,8 +814,8 @@ impl GivenView {
                     ),
             )
             .children(sign_in)
-            .child(more)
             .child(switch)
+            .child(more)
             .into_any_element()
     }
 
@@ -861,17 +861,18 @@ impl GivenView {
         };
         let (view, of, said) = (cx.weak_entity(), skill.clone(), name.clone());
         line()
-            .child(letter(&name, 32., p))
+            .child(drawing(IconName::BookOpen, 32., p))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(name))
+                    .child(called(name))
                     .child(under.text_sm()),
             )
+            .child(switch)
             .child(
                 more.cursor_pointer()
-                    .icon(IconName::Ellipsis)
+                    .icon(IconName::ChevronDown)
                     .ghost()
                     .xsmall()
                     .tooltip("Options")
@@ -887,7 +888,6 @@ impl GivenView {
                         })
                     }),
             )
-            .child(switch)
             .into_any_element()
     }
 
@@ -901,27 +901,24 @@ impl GivenView {
         let name: SharedString = folder_name(&folder.path).into();
         let place = crate::workspace::tilde_path_str(&folder.path);
         let place = crate::command_text::words_on_a_line(&place, WORDS_CHARACTERS);
-        let remove = Button::new(("remove-folder", ix));
+        let more = Button::new(("folder-options", ix));
         #[cfg(all(test, feature = "test-support"))]
-        let remove = {
+        let more = {
             let name = name.clone();
-            remove.debug_selector(move || format!("remove {name}"))
+            more.debug_selector(move || format!("options {name}"))
         };
-        let (path, said) = (folder.path.clone(), name.clone());
+        let (view, path, said) = (cx.weak_entity(), folder.path.clone(), name.clone());
+        let is_here = folder.is_there && !self.store.read(cx).is_elsewhere();
         line()
             .child(Icon::new(IconName::Folder).size(px(18.)).flex_none())
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(name))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .child(place),
-                    ),
+                v_flex().flex_1().min_w_0().child(called(name)).child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .text_color(p.muted_foreground)
+                        .child(place),
+                ),
             )
             .when(!folder.is_there, |d| {
                 d.child(
@@ -933,17 +930,32 @@ impl GivenView {
                 )
             })
             .child(
-                remove
-                    .cursor_pointer()
-                    .icon(IconName::Trash)
+                more.cursor_pointer()
+                    .icon(IconName::ChevronDown)
                     .ghost()
                     .xsmall()
-                    .tooltip("Remove from the project")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let change = ContextChange::RemoveFolder { path: path.clone() };
-                        let back = ContextChange::RestoreFolder { path: path.clone() };
-                        this.remove(change, back, (Part::Folders, ix, said.clone()), cx);
-                    })),
+                    .tooltip("Options")
+                    .dropdown_menu(move |menu, _, _| {
+                        let (view, path, said) = (view.clone(), path.clone(), said.clone());
+                        let shown = PathBuf::from(&path);
+                        let show = PopupMenuItem::new(crate::workspace::projects::SHOW_IN)
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, _, cx| cx.reveal_path(&shown));
+                        let remove = PopupMenuItem::new("Remove from Project")
+                            .icon(IconName::Trash)
+                            .on_click(move |_, _, cx| {
+                                let change = ContextChange::RemoveFolder { path: path.clone() };
+                                let back = ContextChange::RestoreFolder { path: path.clone() };
+                                let place = (Part::Folders, ix, said.clone());
+                                _ = view.update(cx, |this, cx| {
+                                    this.remove(change, back, place, cx);
+                                });
+                            });
+                        match is_here {
+                            true => menu.item(show).separator().item(remove),
+                            false => menu.item(remove),
+                        }
+                    }),
             )
             .into_any_element()
     }
@@ -1002,6 +1014,11 @@ fn said_on_a_line(problem: &str) -> String {
     crate::command_text::words_on_a_line(problem, WORDS_CHARACTERS)
 }
 
+/// What something in a list is called.
+fn called(name: impl IntoElement) -> gpui_kit::Div {
+    div().truncate().font_weight(FontWeight::MEDIUM).child(name)
+}
+
 fn line() -> gpui_kit::Div {
     h_flex()
         .py(px(10.))
@@ -1022,16 +1039,17 @@ fn grouped(count: usize) -> String {
     digits.collect()
 }
 
-/// What stands for something that has no picture. White on a dark window too, as the pictures' tiles are.
-pub(crate) fn letter(name: &str, side: f32, p: &Palette) -> gpui_kit::Div {
-    let first = name.chars().find(|c| c.is_alphanumeric());
-    let first: String = first
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default();
-    tile(side, p).child(crate::ink::title(side * 0.44).child(first))
+/// What stands for something that has no picture of its own: a tool, a skill.
+pub(crate) fn drawing(icon: IconName, side: f32, p: &Palette) -> gpui_kit::Div {
+    let icon = Icon::new(icon).size(px(side * 0.5));
+    tile(side, p)
+        .border_color(gpui_kit::transparent_black())
+        .bg(p.muted)
+        .text_color(p.foreground)
+        .child(icon)
 }
 
-/// What such a picture is on.
+/// What a picture is on. White on a dark window too: many are black.
 pub(crate) fn tile(side: f32, p: &Palette) -> gpui_kit::Div {
     div()
         .flex_none()

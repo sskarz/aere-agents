@@ -11,7 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -145,7 +145,7 @@ impl Look {
 
 /// What stands for a tool, which has no picture.
 pub(crate) fn plug(side: f32, p: &Palette) -> gpui_kit::Div {
-    super::given::tile(side, p).child(Icon::new(IconName::Plug).size(px(side * 0.5)))
+    super::given::drawing(IconName::Plug, side, p)
 }
 
 // -- what can be done with one ------------------------------------------------
