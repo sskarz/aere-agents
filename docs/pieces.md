@@ -329,7 +329,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
 
-- After aere-browser's pull request 460 is merged. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
+- As aere-browser has it since its pull request 460 (`4f525c09`; `docs/features/own-api-keys.md`, `RemoteAgentSettings`, `RemoteSettingChange`, `RemoteKeys`, `RemoteNextAgent`, the flags in `RemoteProjects`); each part is offered only when it is announced. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
 ### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
@@ -365,6 +365,31 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Owed:** from the first folded note until a turn of the coordinator's told the person, over a restart too; a turn that failed keeps it owed without asking again at once. When the last thread ends with nothing said, the newest folded answer unfolds, without another turn; only when there is none is the coordinator woken.
 - After 10 minutes with some still at work one note, not while the person is away. A failure, or a thread that is stuck, is told at once. Away and all done: one notification.
 - **Done when** the cases of `testThePersonHearsOnceWhenTheWorkIsDone`, `testAStuckThreadIsToldAtOnce`, `testAwayModeCatchesUpOnceAndQuestionsStillNotify`, `ProjectNoteLineUnitTests` and `PhoneChatRowsTests` have their like here.
+
+### 46. The rest of a project's Context tab: `crates/loft-ui/src/project`, `crates/aere-kit`, `loft-core/src/project_context.rs`, `crates/loft-harness*`
+
+What today's app has on its main (read at `4f525c0`) and this one lacks, after 16 and 32. By the same thread, on top of the join of 31 and 32.
+
+- **Spec:** `docs/features/project-tools.md` ("The agents' own tools"), `project-memory.md`; `Agents/Projects/Kit/ProjectSharedTools`, `ProjectSharedToolViews`, `ProjectToolViews`, `Memory/ProjectMemoryViews`, `MemoryNoteEditing`, `ProjectMarketCard`, `ProjectPluginCard`, `ProjectContextView` (`ProjectFolderRowView`); `ProjectSharedToolsUnitTests`, `AgentPaneE2ETests+ProjectInstructions`.
+- **A note's menu,** on right-click and with the keys: Open, Put Back an Earlier Version (the newest ten, each with who saved it and when it was replaced), Show in Finder or its folder, Rename…, Delete Note. A rename keeps what an agent changed meanwhile, and the index's line follows (`aere-notes` does that already). Show only on the computer that has the file.
+- **The agents' own tools, for one project:** "From your agents" under Tools and skills in the project's settings, read when it is opened, from the agents' own settings, without starting a server. A switch for each: off, this project's chats start without it, and nothing is written into an agent's settings. How each agent leaves one out is in the spec's table; Antigravity can't, and its row says so. What isn't there any more is forgotten.
+- **Move Here,** from "Your Own Tool…", and **Move Back to …** in the tool's menu, with Undo: the only thing in a project that changes an agent's settings, and only by that press. Tried first; saved in the project before it is taken out there, so that it is always in at least one place; what the agent's settings say afterwards counts, not how its command ended; one at a time; never over a server that has taken the name since. What can't move says why.
+- **Look:** a plugin's card takes the marketplace's place, and Back leads to it as it was left (search, page, how far it was scrolled); the selected page in a project's settings has the ink outline.
+- **Folders,** in the project's settings: each one of git has a pop-up, "Own copy per thread" or "Work right in it", also in its menu; one that isn't of git, or that threads work right in, says "Threads share this folder". It counts for new threads, those that exist keep where they work. A folder that is gone says "Can't find this folder" and has "Locate…", which puts another in its place and keeps the mode where that one is of git. The new place goes through `Core::picked` like any folder, and a yes to the old one's files is none to the new one's (`Core::works_on`).
+- **Not:** what agents bring along as skills and plugins, and the switches for those: 38, which puts them into the same "From your agents" that this piece makes for their tools. Where the keys are kept: 18.
+- **Differs from today's app on purpose:** today a key stands on the command line of an agent's `mcp add` while a tool moves back. Here nothing secret goes on a command line, where other accounts could read it. A tool with a key goes back another way, or stays and says why.
+- **Reviews:** security, by two reviewers who don't see each other's findings: this reads and changes the agents' own settings. No key from them in a log, an answer to a client or an argument; whether a phone or an agent may ask for any of it (`docs/who-may.md`: no).
+- **Done when** the spec's cases have their like here with stand-in agents, moving there and back leaves an agent's settings as they were, a move that is cut off at each step leaves the tool in at least one place, and `real_agents` shows that Claude Code, Codex and OpenCode start a project's chat without a tool that is off, and another chat with it.
+
+### 47. Folders in any chat: `crates/loft-ui/src/workspace`, `loft-core/src/named_projects.rs`, `allowed_here.rs`, `crates/loft-harness*`
+
+Asked for on 2026-12-29, for today's apps and this one. A chat gets more folders at any time, through the plus button: Files, Images (it was Photos), Folder with their number on it.
+
+- **The menu:** Folder swaps it in place: the chat's folders on top, ticked, then recent and found ones, "Open a Folder…". A ticked one opens its page: own copy or the files themselves, show it, add it to the project, remove it. The folder a chat began in can't be removed. In a window on another computer, that computer's folders.
+- **Nothing about folders stands under the box,** for a new chat neither.
+- **Never while a turn runs:** Claude Code and Antigravity end the turn when their folders change. The folder is held, its row dashed, until the turn is over. Nothing is told to the agent.
+- **This chat's only:** "Always allow" and what else was allowed for the project's folders doesn't reach into it. What it brings (hooks, tool servers) is asked about like a project's.
+- An agent is asked what it can (`sessionCapabilities`), never known by its name. Codex keeps a folder it was once given until it is sent a shorter list.
 
 ## What today's Mac app still needs
 

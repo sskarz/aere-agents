@@ -1022,6 +1022,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// What a fork was told of the chat it is from: the item before all its
+    /// others. No other item is read.
+    pub fn context_summary(&self, thread: &ThreadId) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json_extract(data, '$.body.text') FROM items
+             WHERE thread_id = ?1 AND ordinal = 0
+               AND json_extract(data, '$.body.kind') = 'context_summary'",
+        )?;
+        let text = stmt.query_row([thread.as_str()], |row| row.get(0));
+        Ok(text.optional()?)
+    }
+
     pub fn items_count(&self, thread: &ThreadId) -> Result<usize> {
         let mut stmt = self
             .conn

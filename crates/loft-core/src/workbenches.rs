@@ -190,12 +190,20 @@ pub(crate) struct Beside {
 }
 
 /// So much of it is looked through.
-const MAX_BESIDE: u32 = 50_000;
+const MAX_BESIDE: u32 = if cfg!(test) { 300 } else { 50_000 };
+
+/// Whether the `.git` at `at` is one of a worktree, or of a repository that has
+/// some: it knows only of those.
+pub(crate) fn has_worktrees(at: &Path, is_dir: bool) -> bool {
+    !is_dir || at.join("worktrees").exists()
+}
 
 /// (No link is followed.)
 pub(crate) fn look_beside(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Result<Beside> {
     let mut look = find_loose(bench, parts)?;
-    look.sort_unstable();
+    // (Whatever order the system lists them in. The last one is looked at
+    // first: .git comes before what there can be a lot of.)
+    look.sort_unstable_by(|a, b| b.cmp(a));
     let mut found = Beside::default();
     let mut mark = Sha256::new();
     let mut seen = 0;
@@ -208,8 +216,7 @@ pub(crate) fn look_beside(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Res
         let is = at.symlink_metadata()?;
         let is_dir = is.is_dir();
         if at.file_name().is_some_and(|name| name == ".git") {
-            // (A repository of its own knows only the worktrees it has.)
-            let is_known = !is_dir || at.join("worktrees").exists();
+            let is_known = has_worktrees(&at, is_dir);
             found.is_known_to_git |= is_known;
             mark.update(format!("{:?} {is_known}\n", at.strip_prefix(bench)));
             // What git writes there anew with whatever it is told to keep.
@@ -222,8 +229,7 @@ pub(crate) fn look_beside(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Res
         } else if is_dir {
             let there = std::fs::read_dir(&at)?.map(|entry| Ok(entry?.path()));
             let mut there = there.collect::<std::io::Result<Vec<_>>>()?;
-            // (Whatever order the system lists them in.)
-            there.sort_unstable();
+            there.sort_unstable_by(|a, b| b.cmp(a));
             look.append(&mut there);
         } else {
             found.files += 1;
