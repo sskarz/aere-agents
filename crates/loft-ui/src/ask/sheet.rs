@@ -18,7 +18,7 @@ use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, Div, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Rems,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative, rems, rgb,
 };
 use loft_protocol::{DecisionKind, Question, RequestId, RequestKind};
@@ -173,12 +173,7 @@ struct Stands {
 }
 
 /// The raised face of a row. `group`: what it rises with when the pointer is on it.
-fn face(
-    group: Option<SharedString>,
-    stands: Stands,
-    paint: Paint,
-    p: &Palette,
-) -> gpui_kit::Stateful<Div> {
+fn face(group: Option<SharedString>, stands: Stands, paint: Paint, p: &Palette) -> Stateful<Div> {
     let lip = move |drop: f32| vec![BoxShadow::new(px(0.), px(drop), paint.lip)];
     let ink = p.foreground;
     let is_dark_edge = stands.is_marked || stands.is_picked;
@@ -210,9 +205,16 @@ fn face(
 }
 
 /// The key cap at the left of a row.
-fn key_cap(group: Option<SharedString>, is_filled: bool, paint: Paint, p: &Palette) -> Div {
+fn key_cap(
+    group: Option<SharedString>,
+    is_filled: bool,
+    paint: Paint,
+    p: &Palette,
+) -> Stateful<Div> {
     let (ink, on_ink) = (p.foreground, p.background);
     div()
+        // Without one the pointer wouldn't colour the number.
+        .id("key")
         .flex_none()
         .size(px(KEY_SIDE))
         .flex()
@@ -268,7 +270,7 @@ fn tick_box(group: SharedString, is_ticked: bool, is_marked: bool, p: &Palette) 
 }
 
 /// One of the arrows beside "1 of 3".
-fn arrow_button(icon: IconName, is_enabled: bool, p: &Palette) -> gpui_kit::Stateful<Div> {
+fn arrow_button(icon: IconName, is_enabled: bool, p: &Palette) -> Stateful<Div> {
     let ink = p.foreground;
     let name = match icon {
         IconName::ChevronLeft => "back",
@@ -295,7 +297,7 @@ pub(super) fn quiet_button(
     id: impl Into<SharedString>,
     words: &'static str,
     p: &Palette,
-) -> gpui_kit::Stateful<Div> {
+) -> Stateful<Div> {
     let (ink, soft) = (p.foreground, Paint::of(p).picked);
     div()
         .id(id.into())
@@ -686,9 +688,10 @@ impl AskForm {
         let group = SharedString::from(place.clone());
         let is_lit = stands.is_marked;
         let key = match question.multi_select {
-            true => tick_box(group.clone(), stands.is_picked, is_lit, p),
+            true => tick_box(group.clone(), stands.is_picked, is_lit, p).into_any_element(),
             false => key_cap(Some(group.clone()), is_lit || stands.is_picked, paint, p)
-                .child(format!("{}", option + 1)),
+                .child(format!("{}", option + 1))
+                .into_any_element(),
         };
         let words = v_flex()
             .flex_1()

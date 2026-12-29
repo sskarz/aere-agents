@@ -79,7 +79,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 |---|---|---|---|
 | Steps of an answer under one grey line that opens | **Has it** since pull request 27 (`aere-steps`, `ui/items.rs`) | – | no |
 | While working: playful phrases ("Sharpening pencils…") with what it does in plain words beside it (`Pane/UI/AgentPaneWorkingWords.swift`) | **Has it** since piece 28 (`crates/aere-steps/src/playful.rs`) | – | no |
-| Pictures from the web, video and audio with a player in answers, under safe rules (`chat-media.md`) | **Differs**: only pictures on the computer and those from tools; local videos; nothing from the web, on purpose (`docs` security rules, `ui/pictures.rs`). Needs a decision, not only work | medium | yes |
+| Pictures from the web, video and audio with a player in answers, under safe rules (`chat-media.md`) | **Has it** since piece 28, by the same rules (`ui/media.rs`, `loft-core/src/chat_media.rs`, `docs/network.md`). Left: a video or sound from the web opens in the browser instead of playing in the chat; one on the computer plays in the chat on a Mac only; HEIC and AVIF aren't drawn; pictures an ACP agent sends as such, not named in its words, aren't shown | small | no |
 | Press a picture to see it large | **Has it** (`ui/image_preview.rs`) | – | no |
 | Threads and pull requests named in an answer become marks with their state (`Pane/UI/AereInlineRefs.swift`) | **Has it** since piece 28 (`ui/named.rs`, `loft-core/src/named_pulls.rs`) | – | no |
 | Code boxes with colours and Copy; tables, lists | **Has it** (`ui/text.rs`) | – | no |

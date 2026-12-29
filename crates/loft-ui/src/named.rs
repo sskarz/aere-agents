@@ -570,7 +570,7 @@ pub(crate) fn see(
     let numbers = numbers(there, &model.thread.project_id);
     let of = (text.len(), there.pulls.revision, numbers.len());
     if made.is_none_or(|made| made.of != of) {
-        let text = crate::items::sized_images(text);
+        let text = crate::media::set_apart(text);
         let new = if may_name(&text) {
             let new = linked(
                 &text,
