@@ -228,6 +228,11 @@ struct Told {
     takes: Takes,
     /// The chats it was asked to delete.
     asked: Vec<String>,
+    /// So many it deletes before it stops answering.
+    most: Option<usize>,
+    /// It doesn't get past this one.
+    stuck_at: Option<String>,
+    deleted: Vec<String>,
     /// The chats it was started to go on from in a new one.
     forked: Vec<String>,
 }
@@ -261,7 +266,13 @@ impl Harness for Agent {
         let mut told = lock(&self.0);
         told.asked.extend_from_slice(ids);
         match told.takes {
-            Takes::Deletes => Ok(Some(ids.iter().map(|_| Ok(())).collect())),
+            Takes::Deletes => {
+                let stops = |id: &&String| told.stuck_at.as_ref() != Some(id);
+                let most = told.most.unwrap_or(usize::MAX);
+                let done: Vec<_> = (ids.iter().take_while(stops).take(most).cloned()).collect();
+                told.deleted.extend_from_slice(&done);
+                Ok(Some(done.iter().map(|_| Ok(())).collect()))
+            }
             Takes::Cant => Ok(None),
             Takes::DoesntStart => anyhow::bail!("no such program"),
             Takes::Refuses => Ok(Some(vec![Err(anyhow::anyhow!("no\nway"))])),
@@ -780,10 +791,113 @@ async fn an_agent_that_doesnt_start_is_asked_three_times() {
     assert!(news.try_recv().is_err(), "once");
     assert_eq!(
         said,
-        "Fake couldn't start to delete its own copy, so it keeps it."
+        "Fake couldn't start to delete its own copy of a chat you deleted, so it keeps it."
     );
     core.spawn_deletions().await.unwrap();
     assert_eq!(machine.asked().len(), 3);
+}
+
+/// What is owed to `core`'s agent: its chats, and in how many runs of the
+/// daemon it didn't start.
+fn owed(core: &Core) -> Vec<(String, u32)> {
+    core.deleting_saved(|saved| {
+        let owed = saved.owed.iter();
+        (
+            owed.map(|one| (one.chat.clone(), one.failed_starts))
+                .collect(),
+            false,
+        )
+    })
+}
+
+fn owe(core: &Core, chats: &[&str], keepers: &[HarnessId]) {
+    let chat = |chat: &&str| (HarnessId::FAKE.to_owned(), (*chat).to_owned());
+    core.owe(chats.iter().map(chat), keepers);
+}
+
+/// It is slow, or has a chat that it can't get past.
+#[tokio::test]
+async fn every_chat_is_struck_out_only_with_its_own_answer() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    lock(&machine.told).most = Some(2);
+    owe(&core, &["a", "b", "c", "d", "e"], &[]);
+    assert_eq!(core.ask_agents(Asks::Now).await, None);
+    assert_eq!(lock(&machine.told).deleted, ["a", "b", "c", "d", "e"]);
+    assert_eq!(owed(&core), []);
+
+    let deletes = |stuck: &str| {
+        let mut told = lock(&machine.told);
+        told.deleted.clear();
+        told.stuck_at = Some(stuck.to_owned());
+    };
+    deletes("a");
+    owe(&core, &["a", "b", "c", "d"], &[]);
+    let (said, _) = core.ask_agents(Asks::Now).await.unwrap();
+    assert!(said.contains("couldn't start to delete its own copy."));
+    assert_eq!(lock(&machine.told).deleted, ["b", "c", "d"]);
+    assert_eq!(owed(&core), [("a".to_owned(), 1)]);
+    deletes("");
+    assert_eq!(core.ask_agents(Asks::Now).await, None);
+    assert_eq!(owed(&core), []);
+
+    // One that says nothing at all isn't asked for ever.
+    lock(&machine.told).most = Some(0);
+    owe(&core, &["x", "y", "z"], &[]);
+    assert!(core.ask_agents(Asks::Now).await.is_some());
+    let left = [
+        ("z".to_owned(), 1),
+        ("x".to_owned(), 1),
+        ("y".to_owned(), 1),
+    ];
+    assert_eq!(owed(&core), left);
+}
+
+/// However many chats are deleted in between.
+#[tokio::test]
+async fn an_agent_that_doesnt_start_has_failed_once_for_each_run() {
+    let machine = Machine::new();
+    machine.takes(Takes::DoesntStart);
+    for run in 1..=3 {
+        let core = machine.start(FOREVER);
+        let mut said = Vec::new();
+        said.extend(core.ask_agents(Asks::Again).await);
+        for n in 0..10 {
+            if run == 1 {
+                owe(&core, &[&format!("chat-{n}")], &[]);
+            }
+            said.extend(core.ask_agents(Asks::Now).await);
+        }
+        let owed = owed(&core);
+        assert!(owed.iter().all(|(_, failed)| *failed == run), "{owed:?}");
+        assert_eq!(owed.len(), if run < 3 { 10 } else { 0 });
+        // (In between the person knows it already.)
+        assert_eq!(said.len(), if run == 2 { 0 } else { 1 }, "{said:?}");
+        if run == 2 {
+            continue;
+        }
+        let is_over = said[0].0.ends_with("so it keeps it.");
+        assert_eq!(is_over, run == 3, "{said:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_the_person_was_told_isnt_said_with_another_chat() {
+    let machine = Machine::new();
+    machine.takes(Takes::DoesntStart);
+    let core = machine.start(FOREVER);
+    let fake = HarnessId(HarnessId::FAKE.into());
+    owe(&core, &["told"], std::slice::from_ref(&fake));
+    assert!(core.ask_agents(Asks::Now).await.is_some());
+    machine.takes(Takes::Cant);
+    // (With a chat of another agent.)
+    assert_eq!(core.ask_agents(Asks::Now).await, None);
+    assert_eq!(owed(&core), []);
+    owe(&core, &["told"], std::slice::from_ref(&fake));
+    owe(&core, &["not told"], &[]);
+    let said = core.ask_agents(Asks::Again).await.unwrap().0;
+    let keeps = "Fake can't delete chats, so it keeps its own copy of a chat you deleted.";
+    assert_eq!(said, keeps);
 }
 
 /// A chat that was taken over from another has the same one.
@@ -800,11 +914,11 @@ async fn an_agents_own_chat_stays_while_another_goes_on_with_it() {
     core.save_thread(&same).unwrap();
     delete(&core, chat(&id), true).await;
     ends(&core, &project).await;
-    core.ask_agents(&[], Asks::Now).await;
+    core.ask_agents(Asks::Now).await;
     assert!(machine.asked().is_empty());
     delete(&core, chat(&other), true).await;
     ends(&core, &project).await;
-    core.ask_agents(&[], Asks::Now).await;
+    core.ask_agents(Asks::Now).await;
     let shared = same.native_session_id.unwrap();
     assert!(machine.asked().contains(&shared));
 }
@@ -1619,7 +1733,7 @@ async fn a_fork_goes_on_from_a_chat_that_is_gone() {
         lock(&machine.told).forked,
         [session.clone(), session.clone()]
     );
-    core.ask_agents(&[], Asks::Now).await;
+    core.ask_agents(Asks::Now).await;
     assert!(machine.asked().is_empty(), "the third may still begin");
 
     // Also in the next daemon.
@@ -1659,7 +1773,7 @@ async fn what_an_agent_says_once_a_fork_has_begun_is_told() {
         let fork = fork(&core, &id).await;
         delete(&core, chat(&id), true).await;
         ends(&core, &project).await;
-        core.ask_agents(&[], Asks::Now).await;
+        core.ask_agents(Asks::Now).await;
         machine.takes(takes);
         write(&core, &fork.id, "And then?").await;
         until("it is kept for a window", || {
@@ -1732,7 +1846,7 @@ async fn what_only_a_deleted_fork_would_have_read_goes_too() {
     assert!(look.keepers.is_empty() && !look.loses.asks());
     delete(&core, chat(&id), true).await;
     ends(&core, &project).await;
-    core.ask_agents(&[], Asks::Now).await;
+    core.ask_agents(Asks::Now).await;
     assert!(machine.asked().is_empty());
     delete(&core, chat(&fork.id), true).await;
     ends(&core, &project).await;
@@ -1762,7 +1876,7 @@ async fn of_several_that_go_at_once_the_agents_delete_every_copy() {
     }
     let fake = HarnessId(HarnessId::FAKE.into());
     until("both are on their way", || core.owed_by(&fake).len() == 2).await;
-    core.ask_agents(&[], Asks::Now).await;
+    core.ask_agents(Asks::Now).await;
     assert!(machine.asked().is_empty(), "they are still there");
     drop(last);
     until("the agent is asked", || machine.asked().len() == 2).await;
@@ -2012,22 +2126,104 @@ async fn an_old_chat_that_leaves_the_archive_in_time_stays() {
             .unwrap();
     }
     let last = core.deleting.last.lock().await;
-    let looks = tokio::spawn({
-        let core = core.clone();
-        async move { core.delete_expired_archived().await }
-    });
+    let mut looks = Box::pin(core.delete_expired_archived());
+    waits(&mut looks).await;
     let old = core.with_store(|s| s.threads()).unwrap();
-    let is_stopped = |id| lock(&core.threads).get(id).is_none();
-    until("the first one is on its way", || is_stopped(&old[0].id)).await;
     let stays = old[1].id.clone();
     let mut returns = Box::pin(core.unarchive_thread(&stays));
     waits(&mut returns).await;
     drop(last);
-    returns.await.unwrap();
-    assert_eq!(looks.await.unwrap(), 1);
+    let (gone, back) = tokio::join!(looks, returns);
+    back.unwrap();
+    assert_eq!(gone, 1);
     let there = core.load_thread(&stays).unwrap();
     assert_eq!(there.status, ThreadStatus::Idle);
     assert!(Path::new(&there.cwd).exists());
+}
+
+/// While the hourly look deletes an old chat, which takes its time.
+#[tokio::test]
+async fn an_old_chat_that_goes_by_itself_is_out_of_sight_first() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    core.config
+        .write()
+        .unwrap()
+        .threads
+        .delete_archived_after_days = 7;
+    let project = machine.project(&core).await;
+    let old = async |file: &str| {
+        let id = machine.in_copy(&core, &project, file).await;
+        let mut thread = core.load_thread(&id).unwrap();
+        thread.status = ThreadStatus::Archived;
+        thread.updated_at_ms = 1;
+        core.commit(vec![Event::ThreadUpdated {
+            thread: thread.clone(),
+        }])
+        .unwrap();
+        thread
+    };
+    let look = || {
+        let core = core.clone();
+        tokio::spawn(async move { core.delete_expired_archived().await })
+    };
+    let gone = old("").await;
+    let session = gone.native_session_id.clone().unwrap();
+    let making = core.worktree_lock.lock().await;
+    let looks = look();
+    until("it is out of sight", || !listed(&core).contains(&gone.id)).await;
+    // Nobody is told that this can be taken back, or that it was sent.
+    let what = chat(&gone.id);
+    let takes = Request::LookAtDelete { what };
+    let err = core.handle(takes).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let message = Request::SendMessage {
+        thread_id: gone.id.clone(),
+        text: "Wait".into(),
+        attachments: Vec::new(),
+    };
+    let err = core.handle(message).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    drop(making);
+    assert_eq!(looks.await.unwrap(), 1);
+    assert!(!is_stored(&core, &gone.id));
+    // It isn't offered as one of its agent's own, which keeps its copy.
+    assert!(core.is_deleted_chat(&gone.harness, &session).unwrap());
+    assert!(machine.asked().is_empty() && owed(&core).is_empty());
+
+    // A message got in at the last moment.
+    let stays = old("one.txt").await;
+    let making = core.worktree_lock.lock().await;
+    let looks = look();
+    until("it is out of sight", || !listed(&core).contains(&stays.id)).await;
+    let mut wanted = stays.clone();
+    wanted.status = ThreadStatus::Running;
+    wanted.updated_at_ms = i64::MAX;
+    core.commit(vec![Event::ThreadUpdated { thread: wanted }])
+        .unwrap();
+    drop(making);
+    assert_eq!(looks.await.unwrap(), 0);
+    assert!(listed(&core).contains(&stays.id));
+    let there = core.load_thread(&stays.id).unwrap();
+    assert_eq!(there.status, ThreadStatus::Idle, "nobody works in it");
+    assert!(copy_of(&core, &stays.id).join("one.txt").exists());
+    assert!(
+        !core
+            .is_deleted_chat(&stays.harness, &stays.native_session_id.unwrap())
+            .unwrap()
+    );
+
+    // The person was faster, and takes it back.
+    let back = old("two.txt").await;
+    let deletion = delete(&core, chat(&back.id), true).await;
+    assert_eq!(look().await.unwrap(), 0);
+    undo(&core, &deletion).await.unwrap();
+    assert!(copy_of(&core, &back.id).join("two.txt").exists());
+    // Or is just about to be.
+    let begins = core.deleting.begins.lock().await;
+    assert_eq!(look().await.unwrap(), 0);
+    drop(begins);
+    assert_eq!(look().await.unwrap(), 1);
 }
 
 /// Two windows take it out of the archive, and its agent is at work already

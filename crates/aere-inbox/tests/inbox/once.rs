@@ -774,7 +774,7 @@ fn a_notification_says_what_it_is_about_however_long_the_words() {
     desk.hear(Event::Left);
     desk.report_as(1, &"No key. ".repeat(50), Outlook::Stuck);
     desk.ask_leave(1, "p", "execute");
-    let ends = ["\u{2026} is stuck", "\u{2026} needs you"];
+    let ends = ["\u{2026} is stuck", "your approval"];
     for (title, body) in desk.notices.values() {
         assert!(ends.iter().any(|end| title.ends_with(end)), "{title}");
         assert!(title.chars().count() <= 60 && body.chars().count() <= 100);

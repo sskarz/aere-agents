@@ -20,7 +20,7 @@ pub(crate) use web::{is_in_front, watch};
 
 /// So long a title and what stands under it may be.
 const TITLE: usize = 60;
-const BODY: usize = 100;
+const BODY: usize = 120;
 
 /// Where a press leads.
 #[derive(Debug, Clone, PartialEq, Eq)]

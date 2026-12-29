@@ -70,7 +70,7 @@ mod talk;
 mod text;
 mod thread;
 
-pub use ask::{Chat, NOT_ALL, Press, Reply, Settled, Wants, ask_person_answer};
+pub use ask::{Chat, NOT_ALL, Notice, Press, Reply, Settled, Wants, ask_person_answer};
 pub use away::{AwayLine, AwayPart, Piece, Standing, time_away};
 pub use forward::NotForwarded;
 pub use inbox::{
