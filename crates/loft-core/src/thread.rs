@@ -997,9 +997,14 @@ impl ThreadActor {
             ThreadCmd::Kick { reply } => {
                 self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
-                // They may have put it away while this was on its way.
-                let res = if is_busy || projects::is_put_away(&self.thread) {
+                let res = if is_busy {
                     Ok(Response::Ok)
+                } else if projects::is_put_away(&self.thread) {
+                    // While this was on its way.
+                    Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "the thread was put away",
+                    ))
                 } else {
                     self.send_first_queued()
                 };

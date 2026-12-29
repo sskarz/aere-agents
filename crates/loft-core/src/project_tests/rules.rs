@@ -1825,6 +1825,30 @@ async fn words_that_come_too_late_wake_nothing_after_a_restart_either() {
     assert_eq!(lead.turns(&asks).len(), 1);
 }
 
+/// They answer while it works, then stop it.
+#[tokio::test]
+async fn an_answer_to_what_was_stopped_since_waits_after_a_restart_too() {
+    let lead = Lead::new(toil).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+    let (_key, agent) = crate::tests::agent_of(lead.core(), &thread);
+    let ask = json!({ "question": "Oak or pine?" });
+    let asked = call(lead.core(), &agent, "ask_person", ask).await;
+    assert!(!asked.is_error, "{}", asked.text);
+    let words = CardPress::Words { text: "Oak".into() };
+    assert!(lead.press(&thread, words).await);
+    until("it waits", || lead.waiting(&thread).len() == 1).await;
+    let stop = Request::Interrupt {
+        thread_id: thread.clone(),
+    };
+    lead.core().handle(stop).await.unwrap();
+    until("it is stopped", || lead.is_free(&thread)).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 1);
+    assert_eq!(lead.turns(&thread).len(), 1);
+}
+
 #[tokio::test]
 async fn words_that_come_too_late_wait_for_a_program_that_doesnt_start() {
     let lead = Lead::new(obey).await;
