@@ -379,6 +379,7 @@ impl Core {
         agents: Vec<HarnessId>,
         seen: String,
     ) -> CoreResult<Response> {
+        self.check_not_archived(&self.project(project)?)?;
         let of = project.clone();
         let work = move |core: &Arc<Self>, kit: &Kit| {
             let is_it = |tool: &Shared| {

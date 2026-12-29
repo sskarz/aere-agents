@@ -780,3 +780,34 @@ async fn a_move_goes_on_without_whoever_asked() {
     let tools = place.context().await.tools;
     assert_eq!((tools.len(), &*tools[0].name), (1, "One"));
 }
+
+/// What came from an agent goes back to it, and nothing more comes.
+#[tokio::test]
+async fn a_project_that_is_put_away_takes_no_agents_tool() {
+    let [claude] = agents([HarnessId::CLAUDE]);
+    let place = place(std::slice::from_ref(&claude)).await;
+    claude.has(place.works("GitHub"));
+    claude.has(place.works("Maps"));
+    let all = || ids([HarnessId::CLAUDE]);
+    let (moved, _) = place.moves("Maps", all()).await.unwrap();
+    let put_away = Request::ArchiveProject {
+        project_id: place.project.clone(),
+        archived: true,
+    };
+    place.core.handle(put_away).await.unwrap();
+    let refused = place.moves("GitHub", all()).await.unwrap_err();
+    assert_eq!(refused.message, crate::named_projects::ARCHIVED);
+    place.turns("GitHub", all(), false).await;
+    let on = Request::ChangeProjectContext {
+        project_id: place.project.clone(),
+        change: ContextChange::TurnAgentsTool {
+            name: "GitHub".into(),
+            agents: all(),
+            is_on: true,
+        },
+    };
+    let refused = place.core.handle(on).await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.message, crate::named_projects::ARCHIVED);
+    place.moves_back(&moved).await.unwrap();
+    assert_eq!(place.has(&claude).await, (0, 2));
+}
