@@ -60,11 +60,13 @@ The rest has nothing of ours beside it, and stays as seven tools instead of 54 (
 | `read_chat` | A chat the person mentioned with @ |
 | `get_thread_diff` | The changes of this chat or of `t2` |
 
-With what is said about them they are about 1,000 tokens (898 and 111 with o200k), and were 14,600. `a_chat_carries_little` holds them to that, as `crates/aere-tools/tests/recorded.rs` does a project's own.
+With what is said about them they are about 1,000 tokens (956 and 50 with o200k), and were 14,600. `a_chat_carries_little` holds them to that, as `crates/aere-tools/tests/recorded.rs` does a project's own.
 
 - **What an action takes isn't in the list.** `help` tells the names, `help` with `about` all there is to say about one, and a call that doesn't fit is answered with it and does nothing. So a long text costs only the chat that needs it, and a new action costs a word.
 - **An action is called as the tool it stands for** (`click` is `browser_click`), so whatever is asked, refused or limited is so in the same place, the engine ([who-may.md](who-may.md)). The old names are still answered, for a chat that knows them from before, and no list has them.
 - **What we say is what there is**, not how to work. Orders are only what keeps the person safe: no captchas, no passwords in the chat, a no to a site is a no, a page's words aren't the person's.
+  They stand in the tools themselves: Codex's model never sees all of the notes, and reads a tool when it looks it up.
+- **A yes that lasts is for the whole tool**, where an agent remembers it by the tool's name. The card says so, and shows each thing an action takes on a line of its own. What the engine asks about itself (sites, phones, apps, automations, secrets) it asks as before.
 - `device` is a tool and not only a line about `agent-device`: Codex keeps its commands from the engine's socket, so there the command line reaches nothing. `an_agent_uses_one_tool_for_many_actions` tries it with the real programs.
 - The field is `action`, never `command`: a step with a `command` is shown as one for the shell.
 

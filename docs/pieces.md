@@ -282,7 +282,7 @@ The owner's rule (12-29): nothing of ours makes an agent behave in a certain way
 
 ### 44. What every chat carries: `crates/loftd/src/mcp*.rs`, `docs/agent-tools.md`
 
-- **Built.** agentloft's 54 tools, about 13,500 tokens and 1,125 of notes in every chat, are seven of about 900 and 110 ([agent-tools.md](agent-tools.md#ours-or-agentlofts)). Today's app carries about 1,480 in a plain chat, all in all.
+- **Built.** agentloft's 54 tools, about 13,500 tokens and 1,125 of notes in every chat, are seven of about 950 and 50 ([agent-tools.md](agent-tools.md#ours-or-agentlofts)). Today's app carries about 1,480 in a plain chat, all in all.
 - What an action takes is told when it is asked for. A test holds the list to its limit.
 - Not tried: a real model with them. The programs of Codex, Claude Code and OpenCode are, with a stand-in for the model.
 

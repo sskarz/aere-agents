@@ -1127,6 +1127,10 @@ async fn an_agent_uses_one_tool_for_many_actions() {
                 turn.heard,
                 turn.shown
             );
+            // What keeps the person safe is with the tools from the start.
+            // (Codex's model looks tools up, and reads it with them then.)
+            let is_told = turn.told.contains("Never solve a captcha");
+            assert!(is_told || name.as_str() == "codex", "{name}");
             // Before the first help, nothing had told it what a tap takes.
             let knew = turn.told.contains("hold_ms");
             assert_eq!(knew, std::mem::replace(&mut was_told, true), "{name}");
@@ -1136,6 +1140,7 @@ async fn an_agent_uses_one_tool_for_many_actions() {
     }
 }
 
+/// A file as OpenCode's tools are told it: `filePath` until version 2.
 fn at(path: &str) -> Value {
     json!({ "filePath": path, "path": path })
 }

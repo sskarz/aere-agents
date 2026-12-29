@@ -263,6 +263,20 @@ fn a_step_of_every_kind_and_agent() {
         ),
         (
             Kind::Mcp,
+            "mcp__agentloft__secret",
+            "",
+            json!({"label": "Key", "delete": " "}),
+            "Asking for a secret",
+        ),
+        (
+            Kind::Mcp,
+            "mcp__agentloft__secret",
+            "",
+            json!({"delete": "/tmp/a"}),
+            "Deleting a secret",
+        ),
+        (
+            Kind::Mcp,
             "mcp__agentloft__wait_for_threads",
             "",
             none(),

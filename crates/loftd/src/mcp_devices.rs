@@ -163,7 +163,7 @@ pub(crate) fn actions() -> Vec<Value> {
     vec![
         tool(
             "device_list",
-            "List the iOS simulators and Android emulators on this computer (and Android phones plugged in): id, name, OS, state (stopped, booting, running), screen size, how a foldable is folded, and whether an agent is using it. When a platform can't run here, says what is missing.",
+            "List the iOS simulators and Android emulators on this computer, and Android phones plugged in (`physical`; the person is asked before one is used): id, name, OS, state (stopped, booting, running), screen size, how a foldable is folded, and whether an agent is using it. When a platform can't run here, says what is missing.",
             json!({}),
             &[],
         ),
@@ -175,7 +175,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_screenshot",
-            "The device's screen as an image, scaled so its longer side is at most 1000 pixels. The answer gives the picture's size: tap, swipe, pinch and gesture take points in its pixels.",
+            "The device's screen as an image, scaled so its longer side is at most 1000 pixels. The answer gives the picture's size: tap, swipe, pinch and gesture take points in its pixels. In a shell, `agent-device screenshot <id>` saves it as a file.",
             with_id(json!({})),
             &["id"],
         ),
@@ -214,7 +214,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_gesture",
-            "Move one to five fingers at once along paths (screenshot pixels), for what the other tools don't do: a two-finger turn, a three-finger swipe, a drag along a curve. Each finger is a list of [x, y] points it passes through, evenly over duration_ms: all go down together at their first point and lift together at their last. A finger with one point holds still.",
+            "Move one to five fingers at once along paths (screenshot pixels), for what the other actions don't do: a two-finger turn, a three-finger swipe, a drag along a curve. Each finger is a list of [x, y] points it passes through, evenly over duration_ms: all go down together at their first point and lift together at their last. A finger with one point holds still.",
             with_id(json!({
                 "fingers": {
                     "type": "array",
@@ -252,7 +252,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_app",
-            "Manage apps on a running device. install: a built app at an absolute path on this computer (an .app folder for an iOS simulator, an .apk for Android). launch, terminate, uninstall: by bundle id (iOS) or package name (Android). open_url: a web address or an app's own link.",
+            "Manage apps on a running device. install: a built app at an absolute path on this computer (an .app folder for an iOS simulator, an .apk for Android). launch, terminate, uninstall: by bundle id (iOS) or package name (Android). open_url: a web address or an app's own link. The person is asked before an app is installed or removed.",
             with_id(json!({
                 "action": { "type": "string", "enum": ["install", "launch", "terminate", "uninstall", "open_url"] },
                 "path": { "type": "string", "description": "For install." },
@@ -299,7 +299,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_permission",
-            "Grant or revoke one of an app's permissions, without its prompt. permission is the platform's own name: on iOS photos, camera, location, contacts, microphone, calendar, reminders, all…; on Android android.permission.CAMERA (or just CAMERA).",
+            "Grant or revoke one of an app's permissions, without its prompt; the person is asked first. permission is the platform's own name: on iOS photos, camera, location, contacts, microphone, calendar, reminders, all…; on Android android.permission.CAMERA (or just CAMERA).",
             with_id(json!({
                 "app": { "type": "string", "description": "Bundle id (iOS) or package name (Android)." },
                 "permission": { "type": "string" },
@@ -320,7 +320,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_shutdown",
-            "Shut a device down.",
+            "Shut a device down. Only one you booted: the person may be using another.",
             with_id(json!({})),
             &["id"],
         ),
@@ -465,8 +465,7 @@ async fn boot(ctx: &Ctx<'_>, id: &DeviceId) -> Result<Outcome, String> {
     };
     match ctx.request(request).await? {
         Response::Device { device } => {
-            let mut v = describe(&device, ctx.thread);
-            v["next"] = json!("It is running. Take a screenshot to see its screen.");
+            let v = describe(&device, ctx.thread);
             Ok(Outcome::Data(v))
         }
         other => Err(unexpected(other)),
@@ -703,7 +702,7 @@ fn duration(args: &Value, default: u64) -> u64 {
         .clamp(50, 10_000)
 }
 
-const DONE: &str = "Done. Take a new screenshot to see the result.";
+const DONE: &str = "Done. Your latest screenshot is from before this.";
 
 async fn tap(ctx: &Ctx<'_>, id: &DeviceId, args: &Value) -> Result<Outcome, String> {
     let size = picture_size(ctx, id).await?;
@@ -1181,9 +1180,7 @@ async fn push(ctx: &Ctx<'_>, id: &DeviceId, args: &Value) -> Result<Outcome, Str
     let app = need(args, "app")?;
     let payload = push_payload(args)?;
     set_one(ctx, id, DeviceSetting::Push { app, payload }).await?;
-    Ok(Outcome::Done(
-        "Sent. Take a screenshot to see the notification.".into(),
-    ))
+    Ok(Outcome::Done("Sent.".into()))
 }
 
 #[cfg(test)]

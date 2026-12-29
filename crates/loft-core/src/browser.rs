@@ -459,11 +459,11 @@ impl Core {
                      to keep waiting.",
             Some(HandoffOutcome::Continued) => match kind {
                 HandoffKind::Handoff => {
-                    "The user is done. The page has probably changed: read it again before acting."
+                    "The user is done. The page has probably changed since you read it."
                 }
                 HandoffKind::Demonstrate => {
-                    "The user has finished showing you. Repeat the steps with the browser tools, \
-                     taking refs from a new snapshot."
+                    "The user has finished showing you. Refs from before \
+                     may be out of date."
                 }
             },
             Some(HandoffOutcome::Closed) => "The tab closed before the user was done.",

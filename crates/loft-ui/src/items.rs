@@ -3339,6 +3339,8 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
     let Some(input) = input.as_object() else {
         return Some(shortened(&input.to_string(), ASKED_COMMAND_CHARS));
     };
+    let unfolded = crate::ask::permission::many_actions(req).and_then(|_| unfolded(input));
+    let input = unfolded.as_ref().unwrap_or(input);
     let text = |k: &str| input.get(k).and_then(|v| v.as_str());
     let (command, file) = (text("command"), text("file_path"));
     // `path` from the thread's folder, when it is in there.
@@ -3388,6 +3390,29 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
         lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The call of one of our tools with many actions: what is in its `args`, as
+/// fields of their own, each with its room on the card. The engine reads
+/// `args` that are text too, so they are shown as what they stand for.
+fn unfolded(
+    input: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let args = match input.get("args")? {
+        serde_json::Value::String(text) => serde_json::from_str(text).ok()?,
+        args => args.clone(),
+    };
+    let mut fields = serde_json::Map::new();
+    for (key, value) in input {
+        if key != "args" {
+            fields.insert(key.clone(), value.clone());
+            continue;
+        }
+        for (key, value) in args.as_object()? {
+            fields.insert(format!("args.{key}"), value.clone());
+        }
+    }
+    Some(fields)
 }
 
 /// What a project's own files bring, when `req` asks about that: each
@@ -3571,10 +3596,13 @@ pub(crate) fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> Asked
             notes.extend(text("covers").map(|t| format!("“{button}” covers {}", line(t, 300))));
         }
         if req.options.contains(&DecisionKind::AllowSession) {
-            notes.extend(text("covers").map(|t| {
-                let button = decision_words(req, DecisionKind::AllowSession);
-                format!("“{button}” covers {}", line(t, ASKED_COMMAND_CHARS))
-            }));
+            let button = decision_words(req, DecisionKind::AllowSession);
+            let ours = crate::ask::permission::many_actions(req);
+            notes.extend(ours.map(|all| format!("“{button}” covers {all}")));
+            notes.extend(
+                text("covers")
+                    .map(|t| format!("“{button}” covers {}", line(t, ASKED_COMMAND_CHARS))),
+            );
         }
     }
     AskedLines {
@@ -4407,6 +4435,41 @@ mod tests {
         assert!(!shown.contains('…'), "{shown}");
         assert_eq!(shown.lines().count(), 102);
         assert!(shown.contains(&"a".repeat(4000)));
+    }
+
+    /// One tool of ours for many actions: a yes that lasts is for all of them,
+    /// and what the action takes stands on the card field by field.
+    #[test]
+    fn a_card_of_a_tool_with_many_actions_says_all_of_it() {
+        use serde_json::json;
+        let card = |tool: &str, input| {
+            let mut req = asks(
+                RequestKind::ToolApproval,
+                "x",
+                json!({"tool": tool, "input": input, "always": ""}),
+            );
+            req.options.push(DecisionKind::AllowSession);
+            asked_lines(&req, "/w", "Kiro")
+        };
+        let args = json!({"files": ["/w/.env"], "action": "x"});
+        let whole = "action: upload\nargs.files: [\"/w/.env\"]\nargs.action: x\ntab: docs";
+        // Text is read as what it stands for, as the engine reads it.
+        let text = r#"{"\u0066iles":["/w/.env"],"action":"x"}"#;
+        for args in [args, json!(text)] {
+            let input = json!({"action": "upload", "args": args, "tab": "docs"});
+            let lines = card("mcp__agentloft__browser_act", input);
+            assert_eq!(lines.body.as_deref(), Some(whole));
+            let covers = "“Always allow” covers everything it does in Aere's browser";
+            assert_eq!(lines.notes, [covers]);
+        }
+        // A long field takes no room from the others.
+        let input = json!({"action": "upload", "args": {"selector": "a".repeat(9_000), "files": "/w/.env"}});
+        let body = card("mcp__agentloft__browser_act", input).body.unwrap();
+        assert!(body.contains("left out") && body.contains("args.files: /w/.env"));
+        // Somebody else's `args` are as they came.
+        let lines = card("mcp__files__device", json!({"args": {"a": 1}}));
+        assert_eq!(lines.body.as_deref(), Some("args: {\"a\":1}"));
+        assert!(lines.notes.iter().all(|note| !note.contains("covers")));
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub fn words(step: Step) -> Words {
                 None => say("A helper is", "at work", Group::Helper),
             }
         }
-        Kind::Mcp => mcp(step.tool),
+        Kind::Mcp => mcp(&step),
         // (OpenCode) Its web tools come as "other", and it calls MCP tools from code of its own, which comes a moment after the name.
         Kind::Other if is_web_search(step.tool) || step.tool.eq_ignore_ascii_case("webfetch") => {
             web(&step, input, named)
@@ -176,7 +176,7 @@ pub fn words(step: Step) -> Words {
                 None => say("Running", "a script", Group::Script).vague(),
             }
         }
-        Kind::Other if step.tool.starts_with("mcp__") => mcp(step.tool),
+        Kind::Other if step.tool.starts_with("mcp__") => mcp(&step),
         Kind::Other => {
             let tool = one_line(&step.tool.replace('_', " "), NAME);
             if tool.is_empty() || ["tool", "other"].contains(&tool.to_lowercase().as_str()) {
@@ -264,8 +264,8 @@ pub fn server(name: &str) -> String {
 }
 
 /// `mcp__linear__list_issues`: "Using linear: list issues". The engine's own tools say what they do: "Listing threads".
-fn mcp(tool: &str) -> Words {
-    let name = tool.strip_prefix("mcp__").unwrap_or(tool);
+fn mcp(step: &Step) -> Words {
+    let name = step.tool.strip_prefix("mcp__").unwrap_or(step.tool);
     let (server, tool) = name.split_once("__").unwrap_or(("", name));
     let words = one_line(&tool.replace('_', " "), NAME);
     if words.is_empty() {
@@ -283,7 +283,11 @@ fn mcp(tool: &str) -> Words {
             return say("Using", what, Group::Tool);
         }
         if words == "secret" {
-            return say("Asking for", "a secret", Group::Tool);
+            let gone = step.input.get("delete").and_then(Value::as_str);
+            return match gone.is_some_and(|path| !path.trim().is_empty()) {
+                true => say("Deleting", "a secret", Group::Tool),
+                false => say("Asking for", "a secret", Group::Tool),
+            };
         }
         let own = described(&words, Group::Tool);
         if !own.verb.is_empty() {
