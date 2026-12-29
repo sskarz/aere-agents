@@ -2,7 +2,7 @@
 //! The window's left side: a new chat, projects, every chat outside them. What stands where is worked out in `side_lists.rs`, the rows are
 //! drawn in `side_rows.rs`, their menus are in `side_menus.rs`.
 
-use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight};
+use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
 use super::side_rows::{self, SideRow, side_row, words};
 use super::*;
 
@@ -44,8 +44,11 @@ impl WorkspaceView {
     /// Whoever waits for you, else a new chat.
     pub(super) fn ask_agent(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            let plain = s.chats_projects();
             let threads = s.workspace.threads.iter();
-            let waiting = threads.filter(|t| t.needs_person());
+            let needs =
+                |t: &&loft_protocol::Thread| needs_the_person(t, plain.contains(&t.project_id));
+            let waiting = threads.filter(needs);
             // The one that waits longest.
             let first = waiting
                 .min_by_key(|t| t.updated_at_ms)
@@ -55,6 +58,7 @@ impl WorkspaceView {
                 None => s.new_chat(None, cx),
             }
         });
+        self.uncover(cx);
     }
 
     fn lists<'a>(&self, store: &'a AppStore, plain: &[ProjectId]) -> Lists<'a> {
@@ -443,6 +447,7 @@ impl WorkspaceView {
         });
         let view = cx.entity().downgrade();
         let is_plain = with.plain.contains(&thread.project_id);
+        let needs = needs_the_person(thread, is_plain);
         // A right-click's menu; without one (on a phone) the open row has a button for it.
         let button = (is_open && window.last_input_was_touch() && is_plain).then(|| {
             options_button(
@@ -460,7 +465,7 @@ impl WorkspaceView {
                     true => "Draft".into(),
                     false => side_rows::ago(thread.last_used_ms(), now_ms()).into(),
                 }),
-                needs: usize::from(thread.needs_person()),
+                needs: usize::from(needs),
                 button,
                 is_open,
                 is_faded: is_closed,
@@ -476,7 +481,7 @@ impl WorkspaceView {
         #[cfg(all(test, feature = "test-support"))]
         let side = {
             let title = thread.title.clone();
-            let badge = thread.needs_person().then(|| title.clone());
+            let badge = needs.then(|| title.clone());
             let badge = badge.map(|title| {
                 div()
                     .absolute()

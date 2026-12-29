@@ -6,14 +6,22 @@ use super::AppStore;
 use gpui_kit::Context;
 use loft_protocol::{Request, Thread, ThreadId};
 
+/// So many in one request. (The engine takes no more than 1,000.)
+const AT_ONCE: usize = 500;
+
 impl AppStore {
+    /// Whether the person has this chat before them: it has a pane or stands beside its project's chat, and no page like the inbox stands in its place.
+    fn is_in_sight(&self, id: &ThreadId) -> bool {
+        let has_page = self.inbox_open || self.board_open || self.automations_open;
+        let has_pane = self.pane_at(id).is_some() && !self.is_covered(id);
+        !has_page && (has_pane || self.is_seen(id))
+    }
+
     /// How `thread` stands now.
     pub(super) fn note_unread(&mut self, thread: &Thread, cx: &mut Context<Self>) {
         if !thread.is_unread {
             self.unread.remove(&thread.id);
-        } else if (self.pane_at(&thread.id).is_some() && !self.is_covered(&thread.id))
-            || self.is_seen(&thread.id)
-        {
+        } else if self.is_in_sight(&thread.id) {
             self.see(vec![thread.id.clone()], cx);
         } else {
             self.unread.insert(thread.id.clone());
@@ -27,15 +35,19 @@ impl AppStore {
         self.see_shown(cx);
     }
 
+    /// What is on the screen, and still counts as unread.
+    pub(crate) fn unread_in_sight(&self) -> Vec<ThreadId> {
+        let shown = self.unread.iter().filter(|id| self.is_in_sight(id));
+        shown.cloned().collect()
+    }
+
     /// What is on the screen is seen.
     pub(crate) fn see_shown(&mut self, cx: &mut Context<Self>) {
-        let beside = self.thread_beside().filter(|id| self.is_seen(id));
-        let shown = self.layout.iter().flatten().chain(beside);
-        let shown: Vec<_> = shown
-            .filter(|id| self.unread.contains(id) && !self.is_covered(id))
-            .cloned()
-            .collect();
-        self.see(shown, cx);
+        let shown = self.unread_in_sight();
+        if !shown.is_empty() {
+            self.see(shown, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn see(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
@@ -46,15 +58,10 @@ impl AppStore {
         let threads: Vec<_> = (threads.into_iter())
             .filter(|id| self.workspace.thread(id).is_some_and(|t| t.is_unread))
             .collect();
-        if !threads.is_empty() {
+        for some in threads.chunks(AT_ONCE) {
+            let thread_ids = some.to_vec();
             // Not heard, it says so again with the next news of them.
-            self.request_result(
-                Request::MarkSeen {
-                    thread_ids: threads,
-                },
-                cx,
-                |_, _, _| {},
-            );
+            self.request_result(Request::MarkSeen { thread_ids }, cx, |_, _, _| {});
         }
     }
 }

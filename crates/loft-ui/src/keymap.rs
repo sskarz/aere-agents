@@ -4,12 +4,11 @@
 //! turn one off). Applied at startup and again whenever the file changes.
 
 use crate::workspace::{
-    AddProject, ApproveOnce, ApproveSession, AskAgent, Back, CloseInnermost, CloseWindow,
-    DenyRequest, FindInThread, FocusSearch, Interrupt, NewChat, NewTab, NewThread, NewWindow,
-    OpenBoard, OpenBtw, OpenContextInspector, OpenInbox, OpenIssues, OpenPalette,
-    OpenPromptLibrary, OpenSettings, Quit, ReopenChat, SearchProject, ShowBrowser, ShowChanges,
-    ShowFiles, SteerMessage, TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal,
-    ToggleTheme,
+    AddProject, ApproveOnce, AskAgent, Back, CloseInnermost, CloseWindow, FindInThread,
+    FocusSearch, Interrupt, NewChat, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw,
+    OpenContextInspector, OpenInbox, OpenIssues, OpenPalette, OpenPromptLibrary, OpenSettings,
+    Quit, ReopenChat, SearchProject, ShowBrowser, ShowChanges, ShowFiles, SteerMessage,
+    TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
 };
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 use std::collections::BTreeMap;
@@ -257,27 +256,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ),
     shortcut!(
         "approve",
-        "Approve",
+        // (No key says yes or no to an agent that asks for permission.)
+        "Send the answers",
         "Conversation",
         "secondary-enter",
         WORKSPACE,
         ApproveOnce
-    ),
-    shortcut!(
-        "approve_session",
-        "Approve for the session",
-        "Conversation",
-        "secondary-shift-enter",
-        WORKSPACE,
-        ApproveSession
-    ),
-    shortcut!(
-        "deny",
-        "Deny",
-        "Conversation",
-        "secondary-shift-backspace",
-        WORKSPACE,
-        DenyRequest
     ),
     shortcut!(
         "toggle_sidebar",
@@ -659,6 +643,54 @@ mod tests {
         } else {
             assert_eq!(display("secondary-shift-n"), "Ctrl+Shift+N");
             assert_eq!(display("secondary-enter"), "Ctrl+Enter");
+        }
+    }
+
+    /// ⌘S shows and hides the left side, but saves where a file is changed.
+    #[test]
+    fn a_file_keeps_its_own_save() {
+        use gpui_kit::{Action as _, KeyContext, Keymap, Keystroke, NoAction};
+        let side = SHORTCUTS.iter().find(|s| s.id == "toggle_sidebar").unwrap();
+        let keys = if crate::host::is_mac() {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        };
+        assert_eq!(normalize(side.default_keys()), keys);
+        let of_app = KeyBinding::new(keys, crate::workspace::ToggleSidebar, Some("Workspace"));
+        let mut keymap = Keymap::new(vec![of_app]);
+        keymap.add_bindings(crate::panel::viewer::key_bindings());
+        let press = [Keystroke::parse(keys).unwrap()];
+        let first = |contexts: &[&str]| {
+            let contexts: Vec<_> = (contexts.iter())
+                .map(|c| KeyContext::parse(c).unwrap())
+                .collect();
+            let (found, _) = keymap.bindings_for_input(&press, &contexts);
+            found.first().map(|b| b.action().name())
+        };
+        let shows = Some(crate::workspace::ToggleSidebar.name());
+        assert_eq!(first(&["Workspace", "Input"]), shows);
+        let in_a_file = first(&["Workspace", "FileEditor", "Input"]);
+        assert!(
+            in_a_file.is_none() || in_a_file == Some(NoAction.name()),
+            "{in_a_file:?}"
+        );
+    }
+
+    /// Whatever the app has a key for with Ctrl, a shell that wants it gets it.
+    #[test]
+    fn a_shell_keeps_its_keys() {
+        for s in SHORTCUTS {
+            let keys = s.default_in(false);
+            let Some(key) = keys.strip_prefix("secondary-") else {
+                continue;
+            };
+            let is_shells =
+                key.len() == 1 && key.chars().all(|c| c.is_ascii_lowercase() || c == '[');
+            if is_shells {
+                let keys = format!("ctrl-{key}");
+                assert!(loft_terminal::keeps(&keys), "{}: {keys}", s.id);
+            }
         }
     }
 

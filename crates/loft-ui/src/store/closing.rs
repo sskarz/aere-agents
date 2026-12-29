@@ -3,7 +3,7 @@
 
 use super::{AppStore, StoreEvent, is_blank};
 use gpui_kit::Context;
-use loft_protocol::{ErrorCode, ProjectId, Request, Response, Thread, ThreadId, ThreadStatus};
+use loft_protocol::{ErrorCode, ProjectId, Request, Response, ThreadId, ThreadStatus};
 use std::path::Path;
 
 /// So many closed chats a window can open again, the last one first.
@@ -65,23 +65,44 @@ impl AppStore {
             (workspace.thread(id)).is_some_and(|t| t.status == ThreadStatus::Archived)
         };
         if let Some(id) = self.closed.take(is_closed) {
-            self.unarchive_thread(id, cx);
+            self.open_again(id, true, cx);
         }
     }
 
     pub fn unarchive_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.open_again(thread_id, false, cx);
+    }
+
+    fn open_again(&mut self, thread_id: ThreadId, is_last: bool, cx: &mut Context<Self>) {
         let body = Request::UnarchiveThread {
             thread_id: thread_id.clone(),
         };
         self.request_result(body, cx, move |store, result, cx| match result {
             Ok(Response::Thread { .. } | Response::Ok) => store.select_thread(thread_id, cx),
             Ok(_) => {}
-            Err(err) => store.notify_result(Err(err), cx),
+            Err(err) => {
+                if is_last {
+                    // The next try is for this one again.
+                    store.closed.note(&thread_id);
+                }
+                store.notify_result(Err(err), cx);
+            }
         });
     }
 
-    /// `thread` is closed or gone: where it was, another one is.
+    /// `thread` is closed: where it was, another one is.
     pub(super) fn show_another(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
+        let next = self.after(thread_id);
+        self.show_instead(thread_id, next, cx);
+    }
+
+    /// `thread` is closed or gone: where it was, `next` is, or else a new chat.
+    pub(super) fn show_instead(
+        &mut self,
+        thread_id: &ThreadId,
+        next: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.selected.as_ref() != Some(thread_id) {
             // Shown beside the one with the focus: just that pane goes.
             if self.take_pane(thread_id).is_some() {
@@ -89,7 +110,6 @@ impl AppStore {
             }
             return;
         }
-        let next = self.after(thread_id);
         self.take_pane(thread_id);
         // (The panes that are left stay, one of them with the focus.)
         self.selected = self.panes().first().cloned();
@@ -102,28 +122,34 @@ impl AppStore {
         cx.notify();
     }
 
-    /// After a chat comes the one used last, after a project's thread the project's page: never one for the other.
-    fn after(&self, thread_id: &ThreadId) -> Option<ThreadId> {
+    /// After a project's thread comes the project's page. After a chat comes its neighbour among those that were opened in this window, and
+    /// without one a new chat, not one from the list that nobody asked for.
+    pub(super) fn after(&self, thread_id: &ThreadId) -> Option<ThreadId> {
         let project = &self.workspace.thread(thread_id)?.project_id;
-        if let Some(coordinator) = self.coordinator(project)
-            && &coordinator.id != thread_id
-        {
-            return Some(coordinator.id.clone());
+        let plain = self.chats_projects();
+        if !plain.contains(project) {
+            let own = self.coordinator(project)?;
+            return (&own.id != thread_id).then(|| own.id.clone());
         }
-        self.last_chat(Some(thread_id))
+        let is_one = |id: &&ThreadId| {
+            (self.workspace.thread(id)).is_some_and(|t| {
+                plain.contains(&t.project_id)
+                    && t.status != ThreadStatus::Archived
+                    && !is_blank(t, &self.set_aside)
+            })
+        };
+        let place = self.opened.iter().position(|id| id == thread_id);
+        let (before, behind) = self.opened.split_at(place.unwrap_or(self.opened.len()));
+        let mut behind = behind.iter().filter(|id| *id != thread_id);
+        let next = behind.find(is_one);
+        next.or_else(|| before.iter().rev().find(is_one)).cloned()
     }
 
-    /// The chat outside projects that was used last.
-    pub fn last_chat(&self, but: Option<&ThreadId>) -> Option<ThreadId> {
-        let plain = self.chats_projects();
-        let is_one = |t: &&Thread| {
-            Some(&t.id) != but
-                && t.status != ThreadStatus::Archived
-                && !is_blank(t, &self.set_aside)
-                && plain.contains(&t.project_id)
-        };
-        let chats = self.workspace.threads.iter().filter(is_one);
-        chats.max_by_key(|t| t.last_used_ms()).map(|t| t.id.clone())
+    /// `id` is one of those that were opened here, in the order in which they were first.
+    pub(super) fn note_opened(&mut self, id: &ThreadId) {
+        if !self.opened.contains(id) {
+            self.opened.push(id.clone());
+        }
     }
 
     /// What the chats outside projects are filed under. (It looks at the disk once, for however many projects.)

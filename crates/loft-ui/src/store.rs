@@ -1083,6 +1083,10 @@ pub struct AppStore {
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
     set_aside: HashSet<ThreadId>,
+    /// The chats that were opened in this window (`store/closing.rs`).
+    opened: Vec<ThreadId>,
+    /// The chats' folder as it really is, once it is known.
+    chats_really: std::cell::OnceCell<std::path::PathBuf>,
     runtime: crate::host::Runtime,
     paths: Paths,
     /// The SSH host whose Agentloft this window shows; `None` for this
@@ -1336,6 +1340,8 @@ impl AppStore {
             agent_setups: Default::default(),
             machines: Default::default(),
             set_aside: set_aside.into_iter().collect(),
+            opened: Vec::new(),
+            chats_really: Default::default(),
             automations_open: false,
             requests_on_screen: Default::default(),
             request_tops_seen: Default::default(),
@@ -2315,6 +2321,11 @@ impl AppStore {
                             }),
                         _ => false,
                     };
+                    // What comes in its place is known only as long as it is there.
+                    let next = match &event.event {
+                        Event::ThreadDeleted { thread_id } => self.after(thread_id),
+                        _ => None,
+                    };
                     if self.workspace.apply_event(&event) {
                         if matches!(
                             event.event,
@@ -2344,7 +2355,7 @@ impl AppStore {
                         }
                         // Deleted (here or from another window or agent).
                         if let Event::ThreadDeleted { thread_id } = &event.event {
-                            self.forget_thread(thread_id, cx);
+                            self.forget_thread(thread_id, next, cx);
                         }
                         cx.notify();
                     }
@@ -2612,7 +2623,12 @@ impl AppStore {
             .cloned()
             .collect();
         for id in gone {
-            self.forget_thread(&id, cx);
+            // (With none left, whoever called shows the one used last.)
+            if self.selected.as_ref() == Some(&id) {
+                self.take_pane(&id);
+                self.selected = self.panes().first().cloned();
+            }
+            self.forget_thread(&id, None, cx);
         }
         self.ws_ready = true;
         let Some(client) = &self.client else {
@@ -2642,6 +2658,7 @@ impl AppStore {
         self.inbox_open = false;
         self.board_open = false;
         self.ensure_thread(&id, cx);
+        self.note_opened(&id);
         self.see(vec![id.clone()], cx);
         // Into a pane: its own if open, else a new one when asked (beside
         // the focused one while columns fit, else under it), else the
@@ -3206,12 +3223,16 @@ impl AppStore {
     /// Its folder, as it is called and as it really is.
     fn chats_dirs(&self) -> [std::path::PathBuf; 2] {
         let dir = self.daemon_paths().chats_dir();
-        let canonical = if self.remote.is_some() {
-            dir.clone()
-        } else {
-            loft_config::canonicalize(&dir).unwrap_or(dir.clone())
-        };
-        [dir, canonical]
+        if self.remote.is_some() {
+            return [dir.clone(), dir];
+        }
+        // (This is asked for with every frame: the disk is looked at once, when the folder is there.)
+        let known = self.chats_really.get().cloned();
+        let really = known.or_else(|| {
+            let really = loft_config::canonicalize(&dir).ok()?;
+            Some(self.chats_really.get_or_init(|| really).clone())
+        });
+        [dir.clone(), really.unwrap_or(dir)]
     }
 
     /// A chat: a thread without a project (an unsent one is reused).
@@ -3928,7 +3949,9 @@ impl AppStore {
         };
         self.request_result(body, cx, move |store, result, cx| match result {
             Ok(_) => {
-                store.forget_thread(&thread_id, cx);
+                // (Unless the word that it is gone came first.)
+                let next = store.after(&thread_id);
+                store.forget_thread(&thread_id, next, cx);
                 store.notify_result(Ok("Thread deleted".into()), cx);
             }
             Err(err) => store.notify_result(Err(err), cx),
@@ -3937,8 +3960,14 @@ impl AppStore {
 
     /// A thread is gone for good: close its pane and drop what we held for
     /// it, so nothing asks the daemon about it again.
-    fn forget_thread(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        self.show_another(thread_id, cx);
+    fn forget_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        next: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_instead(thread_id, next, cx);
+        self.opened.retain(|id| id != thread_id);
         self.threads.remove(thread_id);
         self.unread.remove(thread_id);
         self.unsent.remove(thread_id);

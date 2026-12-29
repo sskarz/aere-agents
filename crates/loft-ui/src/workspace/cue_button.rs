@@ -36,6 +36,10 @@ pub(crate) struct CueButton {
     _told: Subscription,
 }
 
+fn is_at_work(thread: &loft_protocol::Thread) -> bool {
+    thread.status == ThreadStatus::Running || thread.is_waiting()
+}
+
 struct Drawn {
     at: f64,
     inks: Inks,
@@ -82,13 +86,10 @@ impl CueButton {
         let (mut waiting, mut finished) = (0, false);
         let mut at_work = HashSet::new();
         for thread in &store.workspace.threads {
-            // (A chat outside projects says itself that it failed.)
-            let needs = match plain.contains(&thread.project_id) {
-                true => thread.needs_person(),
-                false => needs_the_person(thread),
-            };
+            let needs = needs_the_person(thread, plain.contains(&thread.project_id));
             waiting += usize::from(needs);
-            if thread.status == ThreadStatus::Running {
+            // (What it left running in the background is work too.)
+            if is_at_work(thread) {
                 at_work.insert(thread.id.clone());
             } else if self.at_work.contains(&thread.id) {
                 if thread.status == ThreadStatus::WaitingApproval {
@@ -105,7 +106,7 @@ impl CueButton {
                 }
             }
         }
-        let works = (store.workspace.threads.iter()).any(|t| t.status == ThreadStatus::Running);
+        let works = store.workspace.threads.iter().any(is_at_work);
         let agents = match (waiting, works) {
             (1.., _) => Agents::Ask,
             (0, true) => Agents::Work,
