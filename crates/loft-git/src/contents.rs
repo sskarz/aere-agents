@@ -315,6 +315,10 @@ fn path_in(file: &Path, word: &str) -> Option<PathBuf> {
 /// what the repository says. Whoever works in a worktree can write into its
 /// `.git` that it is another one, and git would believe it.
 fn own_folder(repo: &Path, dir: &Path, until: Instant) -> Option<PathBuf> {
+    // (Nor is a link that somebody put in its place.)
+    if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
     let git_file = dir.join(".git");
     let own = path_in(&git_file, "gitdir: ")?;
     let shared = ["rev-parse", "--path-format=absolute", "--git-common-dir"];

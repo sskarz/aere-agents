@@ -362,13 +362,19 @@ pub fn uncommitted(dir: &Path) -> Result<Vec<String>> {
 /// [`sweep_aside`]. When the rename can't be done (a file held open on
 /// Windows), git removes it the usual way.
 pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    remove_beside(repo, path, path, force)
+}
+
+/// The same for a worktree in the folder `holder`: it waits beside that one to
+/// be deleted, so that nobody finds it in there.
+pub fn remove_beside(repo: &Path, path: &Path, holder: &Path, force: bool) -> Result<()> {
     if !force && path.exists() && is_dirty(path)? {
         bail!(
             "{} has changes or untracked files; commit or remove them first",
             path.display()
         );
     }
-    match aside_of(path) {
+    match aside_of(holder) {
         Some(aside) if std::fs::rename(path, &aside).is_ok() => {
             // It is gone: a repository that can't be told (its disk isn't
             // there) finds out by itself.

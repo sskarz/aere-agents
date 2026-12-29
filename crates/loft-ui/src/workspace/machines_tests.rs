@@ -7,13 +7,13 @@ use loft_protocol::{Machine, MachineAct, MachineFolder, MachineFolders};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const MINI: &str = "mini-key";
+pub(super) const MINI: &str = "mini-key";
 
-fn there(chat: &str) -> ThreadId {
+pub(super) fn there(chat: &str) -> ThreadId {
     ThreadId::there(MINI, chat)
 }
 
-fn row(name: &str, more: Value) -> Value {
+pub(super) fn row(name: &str, more: Value) -> Value {
     let mut row = json!({
         "id": name, "title": name, "agent": "fake", "agent_name": "Fake", "group": "idle", "line": "Idle", "at_ms": 1,
     });
@@ -23,7 +23,7 @@ fn row(name: &str, more: Value) -> Value {
     row
 }
 
-fn machine(more: Value) -> Machine {
+pub(super) fn machine(more: Value) -> Machine {
     let mut machine = json!({
         "id": MINI, "name": "Mac mini", "kind": "macMini", "state": {"kind": "on"},
         "agents": [{"kind": "fake", "name": "Fake"}], "projects": [], "chats": [],
@@ -87,7 +87,7 @@ impl Shown<'_> {
         answers
     }
 
-    fn hears_machines(&mut self, machines: Vec<Machine>) {
+    pub(super) fn hears_machines(&mut self, machines: Vec<Machine>) {
         self.store
             .update(self.cx, |store, cx| store.hears_of_machines(machines, cx));
         self.draws();

@@ -802,6 +802,15 @@ impl Core {
     /// thread works on ([`Core::works_on`]).
     pub(crate) fn setup_approved(&self, works_on: &str, cmd: &str) -> bool {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
+        approved.get(works_on).is_some_and(|c| c == cmd)
+    }
+
+    /// `approved` with what was saved.
+    fn saved_setups<'a>(
+        &self,
+        approved: &'a mut HashMap<String, String>,
+    ) -> &'a mut HashMap<String, String> {
         if approved.is_empty()
             && let Some(file) = self.setup_approvals_file()
             && let Ok(text) = std::fs::read_to_string(file)
@@ -809,20 +818,25 @@ impl Core {
         {
             *approved = saved;
         }
-        approved.get(works_on).is_some_and(|c| c == cmd)
+        approved
+    }
+
+    fn save_setups(&self, approved: &HashMap<String, String>) {
+        if let Some(file) = self.setup_approvals_file()
+            && let Ok(json) = serde_json::to_vec_pretty(approved)
+            && let Err(err) = loft_config::replace_private(&file, &json)
+        {
+            tracing::warn!(%err, "couldn't save the setup commands' approvals");
+        }
     }
 
     /// Remember that the user allowed `cmd` as the setup there (until the
     /// project's config names another command).
     pub(crate) fn approve_setup(&self, works_on: &str, cmd: &str) {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
         approved.insert(works_on.to_owned(), cmd.to_owned());
-        if let Some(file) = self.setup_approvals_file()
-            && let Ok(json) = serde_json::to_vec_pretty(&*approved)
-            && let Err(err) = loft_config::replace_private(&file, &json)
-        {
-            tracing::warn!(%err, "couldn't save the setup command's approval");
-        }
+        self.save_setups(approved);
     }
 
     pub(crate) fn take_pending_note(&self, thread: &ThreadId) -> Option<(String, String)> {
