@@ -326,7 +326,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 38. Each agent's plugins and skills: `crates/loft-ui/src/settings`, `crates/loft-harness*`
 
-- After the Mac has tried it with the real agents. One tab for each agent, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
+- The Mac has it since aere-browser's pull request 463. One tab for each agent, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
 - The spec is `docs/features/agent-plugins.md` in aere-browser.
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
@@ -396,6 +396,14 @@ Asked for on 2026-12-29, for today's apps and this one. A chat gets more folders
 - **Never while a turn runs:** Claude Code and Antigravity end the turn when their folders change. The folder is held, its row dashed, until the turn is over. Nothing is told to the agent.
 - **This chat's only:** "Always allow" and what else was allowed for the project's folders doesn't reach into it. What it brings (hooks, tool servers) is asked about like a project's.
 - An agent is asked what it can (`sessionCapabilities`), never known by its name. Codex keeps a folder it was once given until it is sent a shorter list.
+
+### 48. Cards and their buttons: `crates/loft-ui`
+
+As today's apps have them since aere-browser's pull request 475; the owner picked them from mockups. The rules: `docs/design/cards-and-buttons.md` there.
+
+- The outline and the checker shadow belong to the card only. One main action, filled with ink, bottom right; other answers in a soft tint; extras bare, at the far left, as icon and word; Stop is the same red ring everywhere; closing is an x at the top right.
+- Many or long choices, such as an agent's permission question, are numbered rows with the agent's own words. On a card with a picture the buttons lie on the picture, shown when it is pointed at or reached by the keyboard. Copy answers on itself: "Copied".
+- One set of styles in one place, for cards, sheets, settings and notices. What guards a press (`just_came::guard`, `claims_press`) and the keys stay as they are.
 
 ## What today's Mac app still needs
 
