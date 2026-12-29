@@ -1849,6 +1849,62 @@ async fn an_answer_to_what_was_stopped_since_waits_after_a_restart_too() {
     assert_eq!(lead.turns(&thread).len(), 1);
 }
 
+/// Nor do the coordinator's words bring it on.
+#[tokio::test]
+async fn an_agent_does_not_send_what_the_person_said_before_they_stopped_it() {
+    let lead = Lead::new(toil).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+    let (_key, agent) = crate::tests::agent_of(lead.core(), &thread);
+    let ask = json!({ "question": "Oak or pine?" });
+    let asked = call(lead.core(), &agent, "ask_person", ask).await;
+    assert!(!asked.is_error, "{}", asked.text);
+    let more = json!({ "thread": "t1", "text": "More." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    let words = CardPress::Words { text: "Oak".into() };
+    assert!(lead.press(&thread, words).await);
+    until("both wait", || lead.waiting(&thread).len() == 2).await;
+    let stop = Request::Interrupt {
+        thread_id: thread.clone(),
+    };
+    lead.core().handle(stop).await.unwrap();
+    until("it is stopped", || lead.is_free(&thread)).await;
+    let more = json!({ "thread": "t1", "text": "And more." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    assert_eq!(lead.waiting(&thread).len(), 3);
+    // The answer isn't the first in line.
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 3);
+    assert_eq!(lead.turns(&thread).len(), 1);
+}
+
+/// It is put away while its program starts: that is no failure.
+#[tokio::test]
+async fn a_thread_put_away_while_it_starts_is_neither_begun_nor_deleted() {
+    let lead = Lead::new(toil).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+    let more = json!({ "thread": "t1", "text": "More." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    let stop = Request::Interrupt {
+        thread_id: thread.clone(),
+    };
+    lead.core().handle(stop).await.unwrap();
+    until("it is stopped", || lead.is_free(&thread)).await;
+    let away = Request::ArchiveThread {
+        thread_id: thread.clone(),
+        force: true,
+    };
+    lead.core().handle(away).await.unwrap();
+    lead.core().begin_waiting(&thread).await.unwrap();
+    assert_eq!(lead.waiting(&thread).len(), 1);
+    assert_eq!(lead.turns(&thread).len(), 1);
+}
+
 #[tokio::test]
 async fn words_that_come_too_late_wait_for_a_program_that_doesnt_start() {
     let lead = Lead::new(obey).await;

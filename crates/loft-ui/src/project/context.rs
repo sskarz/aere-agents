@@ -970,7 +970,7 @@ impl ContextView {
         };
         let picture = letter(&name, 50., p);
         let is_bad = problem.is_some();
-        self.tile(tile, picture, name, skill.is_on, problem, is_bad, p)
+        Self::tile(tile, picture, name, skill.is_on, problem, is_bad, p)
             .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
             .into_any_element()
     }
@@ -988,7 +988,7 @@ impl ContextView {
         let (view, opens, of) = (cx.weak_entity(), tool.clone(), tool.clone());
         let is_told = is_bad || look.sign_in == tools::SignIn::Waiting;
         let tip = is_told.then_some(look.line);
-        self.tile(
+        Self::tile(
             tile,
             tools::plug(50., p),
             look.name,
@@ -1012,7 +1012,6 @@ impl ContextView {
     }
 
     fn tile(
-        &self,
         tile: gpui_kit::Stateful<gpui_kit::Div>,
         picture: gpui_kit::Div,
         name: String,

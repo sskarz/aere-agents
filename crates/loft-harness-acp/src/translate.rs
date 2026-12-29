@@ -1653,7 +1653,13 @@ impl Translator {
                     self.awaiting_models = true;
                     return vec![];
                 }
-                self.session_ready(offered_models(result))
+                let mut out = self.session_ready(offered_models(result));
+                if self.is_antigravity
+                    && let Some(pay) = crate::pay::antigravity(result)
+                {
+                    out.push(Out::Event(HarnessEvent::Pays(Some(pay))));
+                }
+                out
             }
             Pending::Prompt => self.finish_prompt(result),
             Pending::Compact => {
@@ -4049,6 +4055,21 @@ fn mode_level(id: &str, agent: &str) -> (Option<PermissionMode>, bool) {
     }
 }
 
+/// The longest name of whom models come from.
+const MAX_GROUP: usize = 60;
+
+/// Whom a model comes from by its name: "OpenCode Go / GLM 5.3", or
+/// "OpenCode Go/GLM 5.3" where its id has two parts as well.
+fn group_of(model: &loft_protocol::ModelInfo) -> Option<String> {
+    let name = &model.display_name;
+    let (group, rest) = name
+        .split_once(" / ")
+        .or_else(|| name.split_once('/').filter(|_| model.id.contains('/')))?;
+    let group = line(group, MAX_GROUP + 1);
+    let is_name = !group.is_empty() && group.chars().count() <= MAX_GROUP;
+    (is_name && !rest.trim().is_empty()).then_some(group)
+}
+
 /// The models a session offers: a `configOptions` model select (flat or
 /// grouped options) or the legacy `models.availableModels` list.
 pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
@@ -4085,6 +4106,10 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
             {
                 if let Some(id) = o.get("value").and_then(Value::as_str) {
                     let mut model = info(id, o.get("name").and_then(Value::as_str), current);
+                    let own = inner.and_then(|_| opt.get("name")).and_then(Value::as_str);
+                    let own = own.map(|own| line(own, MAX_GROUP));
+                    let own = own.filter(|own| !own.is_empty());
+                    model.group = own.or_else(|| group_of(&model));
                     if let Some(kiro) = o.pointer("/_meta/kiro")
                         && kiro["hasEffort"].as_bool() == Some(true)
                         && let Some(levels) = kiro["effortLevels"].as_array()
@@ -4548,11 +4573,66 @@ mod tests {
         let default: Vec<_> = models.iter().filter(|m| m.is_default).collect();
         assert_eq!(default.len(), 1);
         assert_eq!(default[0].id, "opencode/iceman-free");
+        assert_eq!(default[0].group.as_deref(), Some("opencode"));
         let legacy = json!({"models": {"currentModelId": "b", "availableModels": [
             {"modelId": "a", "name": "Model A"}, {"modelId": "b", "name": "Model B"}]}});
         let models = offered_models(&legacy);
         assert_eq!(models[1].display_name, "Model B");
         assert!(models[1].is_default && !models[0].is_default);
+    }
+
+    /// Whom models come from is an agent's own words: one short line.
+    #[test]
+    fn models_say_whom_they_come_from() {
+        let group = |id: &str, name: &str| {
+            let model = loft_protocol::ModelInfo {
+                id: id.into(),
+                display_name: name.into(),
+                ..Default::default()
+            };
+            group_of(&model)
+        };
+        assert_eq!(group("go/m", "Go / M").as_deref(), Some("Go"));
+        assert_eq!(group("go/m", "Go/M").as_deref(), Some("Go"));
+        assert_eq!(group("m", "Fast/Cheap"), None);
+        assert_eq!(group("go/m", "a\u{202e}b\n c / M").as_deref(), Some("ab c"));
+        assert_eq!(group("go/m", "\u{200b} / M"), None);
+        assert_eq!(group("go/m", &format!("{} / M", "a".repeat(61))), None);
+        let grouped = |name: &str| {
+            let options = json!([{"name": name, "options": [{"value": "a", "name": "A"}]}]);
+            let all = json!({"configOptions": [{"id": "model", "options": options}]});
+            offered_models(&all).remove(0).group
+        };
+        assert_eq!(grouped("My\u{1b} models").as_deref(), Some("My models"));
+        assert_eq!(grouped(&"a".repeat(999)).unwrap().len(), MAX_GROUP);
+        assert_eq!(grouped("\n"), None);
+    }
+
+    #[test]
+    fn antigravitys_session_says_the_plan() {
+        let pays = |is_antigravity: bool, meta: Value| -> Vec<Option<loft_protocol::Pay>> {
+            let mut t = translator(None);
+            t.is_antigravity = is_antigravity;
+            t.initialize();
+            t.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#,
+            );
+            let ready =
+                json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "S", "_meta": meta}});
+            let out = t.on_line(&ready.to_string());
+            let all = events(&out).into_iter();
+            let all = all.filter_map(|event| match event {
+                HarnessEvent::Pays(pay) => Some(pay.clone()),
+                _ => None,
+            });
+            all.collect()
+        };
+        let tier = json!({"antigravity": {"tier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}});
+        let said = pays(true, tier.clone());
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].as_ref().unwrap().name, "AI Pro");
+        assert_eq!(pays(true, json!({})), []);
+        assert_eq!(pays(false, tier), []);
     }
 
     #[test]

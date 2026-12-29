@@ -3125,6 +3125,84 @@ async fn a_message_after_idle_compacts_first() {
     assert_eq!(replies, ["echo: /compact"]);
 }
 
+/// Stop was pressed as the compaction ended, before the agent heard of it.
+#[tokio::test]
+async fn stop_in_a_compaction_holds_the_message_too() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = loft_config::Config::default();
+    config.threads.compact_when_idle = true;
+    config.threads.compact_idle_minutes = 0;
+    config.threads.compact_min_tokens = 1_000;
+    let (tx, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(HandedHarness(tx))],
+        CoreOptions {
+            config,
+            ..Default::default()
+        },
+    );
+    let id = new_thread(&core, dir.path()).await.id;
+    let send = |text: &str| Request::SendMessage {
+        thread_id: id.clone(),
+        text: text.into(),
+        attachments: vec![],
+    };
+    let ended = || HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    };
+    core.handle(send("first")).await.unwrap();
+    let mut ends = sessions.recv().await.unwrap();
+    ends.emit(HarnessEvent::SessionReady {
+        models: vec![],
+        native_session_id: "s".into(),
+        model: None,
+        slash_commands: vec![],
+    });
+    ends.emit(HarnessEvent::TurnStarted);
+    ends.emit(HarnessEvent::ContextUsed(loft_protocol::ContextUse {
+        tokens: 1_234,
+        window: None,
+    }));
+    ends.emit(ended());
+    wait_for(&core, &id, turn_done).await;
+
+    core.handle(send("second")).await.unwrap();
+    let mut told = Vec::new();
+    while !matches!(told.last(), Some(text) if text == "/compact") {
+        if let SessionCommand::StartTurn(turn) = ends.commands.recv().await.unwrap() {
+            told.push(turn.text);
+        }
+    }
+    let stop = Request::Interrupt {
+        thread_id: id.clone(),
+    };
+    core.handle(stop).await.unwrap();
+    ends.emit(ended());
+    wait_for(&core, &id, |_, turns| {
+        turns.len() == 2 && turns[1].status == TurnStatus::Interrupted
+    })
+    .await;
+    while let Ok(command) = ends.commands.try_recv() {
+        assert!(!matches!(command, SessionCommand::StartTurn(_)));
+    }
+    // The next one goes out as ever.
+    core.handle(send("third")).await.unwrap();
+    while told.last().is_none_or(|text| text != "third") {
+        if let SessionCommand::StartTurn(turn) = ends.commands.recv().await.unwrap() {
+            told.push(turn.text);
+            ends.emit(ended());
+        }
+    }
+    wait_for(&core, &id, |_, turns| {
+        turns.len() == 3 && turns[2].status == TurnStatus::Completed
+    })
+    .await;
+}
+
 /// Subagents launched in the background stay "in progress" from their
 /// launch until they finish: through the end of the turn, and between
 /// their steps, when nothing of theirs is running.
@@ -8879,7 +8957,10 @@ impl Harness for HandedHarness {
         HarnessId(HarnessId::FAKE.into())
     }
     fn capabilities(&self) -> loft_harness::Capabilities {
-        Default::default()
+        loft_harness::Capabilities {
+            compact: true,
+            ..Default::default()
+        }
     }
     fn open_session(
         &self,

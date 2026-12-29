@@ -3,6 +3,8 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod held;
+mod pay;
 mod project_files;
 pub mod translate;
 
@@ -280,22 +282,11 @@ async fn run(
             }
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
-                    Some(SessionCommand::StartTurn(input)) => {
-                        let images: Vec<String> = input
-                            .images
-                            .iter()
-                            .map(|i| i.path.to_string_lossy().into_owned())
-                            .collect();
-                        t.start_turn_with_handoff(&input.text, &images, input.handoff)
+                    Some(SessionCommand::StartTurn(mut input)) => {
+                        let handoff = input.handoff.take();
+                        t.start_turn_with_handoff(message(input), handoff)
                     }
-                    Some(SessionCommand::Steer(input)) => {
-                        let images: Vec<String> = input
-                            .images
-                            .iter()
-                            .map(|i| i.path.to_string_lossy().into_owned())
-                            .collect();
-                        t.steer_with(&input.text, &images)
-                    }
+                    Some(SessionCommand::Steer(input)) => t.steer(message(input)),
                     Some(SessionCommand::Interrupt) => t.interrupt(),
                     Some(SessionCommand::StopSubagent(_)) => vec![],
                     Some(SessionCommand::Query { reply, .. }) => {
@@ -321,6 +312,15 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+fn message(input: loft_harness::TurnInput) -> translate::Message {
+    let path = |image: loft_harness::ImageInput| image.path.to_string_lossy().into_owned();
+    translate::Message {
+        text: input.text,
+        images: input.images.into_iter().map(path).collect(),
+        allowed: input.allowed,
     }
 }
 
@@ -366,15 +366,22 @@ fn probe_models(
         &[
             ("model/list", serde_json::json!({})),
             ("permissionProfile/list", serde_json::json!({})),
+            ("account/read", serde_json::json!({})),
         ],
     )?
     .into_iter();
-    let models = translate::models(&answers.next().context("no answer")??);
+    let mut models = translate::models(&answers.next().context("no answer")??);
     // One too old to list them is told of the usual ones another way.
     let modes = match answers.next() {
         Some(Ok(list)) => translate::modes(&list),
         _ => translate::usual_modes(),
     };
+    if let Some(Ok(account)) = answers.next() {
+        let pay = pay::read(&account, None);
+        for model in &mut models {
+            model.pay.clone_from(&pay);
+        }
+    }
     Ok(Offered { models, modes })
 }
 
@@ -442,7 +449,12 @@ fn app_server_calls(
         let mut answers = Vec::new();
         for (id, (method, params)) in (2..).zip(calls) {
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
-            let mut reply = wait_for(id)?;
+            let mut reply = match wait_for(id) {
+                Ok(reply) => reply,
+                // What it did say counts.
+                Err(_) if !answers.is_empty() => break,
+                Err(err) => return Err(err),
+            };
             answers.push(match reply.get("error") {
                 Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
                 None => Ok(reply["result"].take()),
@@ -901,11 +913,24 @@ mod tests {
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go".into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         });
         session.commands.send(start).unwrap();
         was_told(&log, &[r#""permissions":"another""#]).await;
+        // What the person allowed goes ahead of the message that follows.
+        let yes = serde_json::json!({ "threadId": "T", "event": { "id": "R" } });
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go ahead".into(),
+            images: Vec::new(),
+            allowed: vec![yes],
+            handoff: None,
+            name_for: None,
+        });
+        session.commands.send(start).unwrap();
+        let order = [r#""thread/approveGuardianDeniedAction""#, r#""go ahead""#];
+        was_told(&log, &order).await;
         let _ = session.commands.send(SessionCommand::Shutdown);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -937,6 +962,7 @@ done
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go".into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         });
@@ -1037,6 +1063,10 @@ done
                     r#""permissionProfile/list""#,
                     r#"{"id":3,"error":{"code":-32600,"message":"unknown"}}"#,
                 ),
+                (
+                    r#""account/read""#,
+                    r#"{"id":4,"error":{"code":-32600,"message":"unknown"}}"#,
+                ),
             ],
             &dir.join("told"),
         );
@@ -1046,6 +1076,51 @@ done
         assert_eq!(offered.models[0].id, "m");
         assert_eq!(offered.modes, translate::usual_modes());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What pays stands on its models. One that ends before it says so still
+    /// gives them.
+    #[cfg(unix)]
+    #[test]
+    fn its_models_say_what_pays() {
+        use loft_protocol::Pay;
+        let account = |account: &str| {
+            format!(
+                r#"echo '{{"id":4,"result":{{"account":{account},"requiresOpenaiAuth":true}}}}'"#
+            )
+        };
+        for (answer, pay) in [
+            (
+                account(r#"{"type":"chatgpt","planType":"plus"}"#),
+                Pay::plan("plus"),
+            ),
+            (
+                account(r#"{"type":"apiKey"}"#),
+                Some(Pay::api_key().saved_in("Codex")),
+            ),
+            (account("null"), None),
+            ("exit 1".to_owned(), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("codex");
+            let script = format!(
+                r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+    *'"model/list"'*) echo '{{"id":2,"result":{{"data":[{{"id":"m"}},{{"id":"n"}}]}}}}' ;;
+    *'"permissionProfile/list"'*) echo '{{"id":3,"result":{{"data":[]}}}}' ;;
+    *'"account/read"'*) {answer} ;;
+  esac
+done
+"#
+            );
+            loft_config::write_program(&binary, script).unwrap();
+            let env = [("PATH".into(), "/usr/bin:/bin".into())].into();
+            let offered = CodexHarness.list_models(&env, Some(binary)).unwrap();
+            let pays: Vec<_> = offered.models.into_iter().map(|m| m.pay).collect();
+            assert_eq!(pays, [pay.clone(), pay]);
+        }
     }
 
     /// What it says, or that it couldn't: that is no plan with nothing used.

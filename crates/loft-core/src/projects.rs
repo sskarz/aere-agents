@@ -288,6 +288,19 @@ pub(crate) fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
 }
 
+/// Whether something in `line` is the person's: what they typed, and what they
+/// answered before they stopped the last of `turns`.
+fn has_persons(turns: &[Turn], line: &[QueuedMessage]) -> bool {
+    let last = turns.last();
+    let stopped = last.filter(|turn| Rest::after(turn) == Some(Rest::Stopped));
+    let end = stopped.and_then(|turn| turn.ended_at_ms);
+    line.iter().any(|m| match m.from {
+        None => true,
+        Some(MessageFrom::Answer) => end >= Some(m.queued_at_ms),
+        Some(_) => false,
+    })
+}
+
 fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
     let turns = store.turns(coordinator)?;
     let last = turns.last().and_then(Rest::after);
@@ -342,6 +355,8 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates) => Sender::Update,
         Some(MessageFrom::Answer) => Sender::Picked,
+        // Their yes, in words.
+        Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
         Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
         Some(MessageFrom::OtherProject { name }) => Sender::OtherProject(name.clone()),
@@ -422,6 +437,9 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     let command = command.filter(|_| is_shell);
     let (title, is_call) = (&request.title, request.kind == RequestKind::ToolApproval);
     let mut tool = match (command, name.map(|n| n.strip_prefix("mcp__").unwrap_or(n))) {
+        // Why its reviewer refused it stands in the thread, so that is where
+        // it can be allowed.
+        (Some(command), _) if request.is_held() => format!("Held back: {command}"),
         (Some(command), _) => format!("Run: {command}"),
         // The title can be a description that anyone wrote.
         (None, Some(name)) if is_call && !is_name(title, name) => format!("{name}: {title}"),
@@ -644,7 +662,7 @@ impl Home {
             chat,
             request: id,
             wants,
-            holds_turn: !is_ask_person(request),
+            holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
     }
@@ -1720,6 +1738,19 @@ impl Core {
             || self.is_stopped_coordinator(&thread.id))
     }
 
+    /// Whether something of the person's is in `line`, the thread's queue: then
+    /// all of it waits for them, no turn being one that completed.
+    pub(crate) fn has_persons(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
+        let turns = self.with_store(|s| s.turns(id))?;
+        Ok(has_persons(&turns, line))
+    }
+
+    /// When the thread's last turn ended.
+    pub(crate) fn last_end(&self, id: &ThreadId) -> CoreResult<Option<i64>> {
+        let last = self.with_store(|s| Ok(s.turns(id)?.pop()))?;
+        Ok(last.and_then(|turn| turn.ended_at_ms))
+    }
+
     /// The person stopped chat `id` while nothing ran in it: what is in line
     /// waits for them, as after a turn that they stop.
     pub(crate) fn line_stopped(&self, id: &ThreadId) {
@@ -2372,7 +2403,10 @@ impl Core {
         // the thread's folder may have been put away since.
         let requests = self.with_store(|s| s.requests(thread))?;
         let mut open = requests.iter().filter(|r| r.status == RequestStatus::Open);
-        if open.any(|r| r.id == request_id && is_ask_person(r))
+        let begins = |r: &RuntimeRequest| {
+            r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
+        };
+        if open.any(|r| r.id == request_id && begins(r))
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.
@@ -2412,7 +2446,7 @@ impl Core {
                 chat,
                 request: id,
                 wants: Wants::Question(question),
-                holds_turn: !is_ask_person(&form.request),
+                holds_turn: !form.request.holds_no_turn(),
             };
             home.forms.insert(id, form);
             home.inbox.hear(now, asked);
@@ -2427,9 +2461,12 @@ impl Core {
         let mut events = Vec::new();
         for turn in cut_off {
             let id = &turn.thread_id;
-            let (thread, items, queue) =
-                self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
+            let (thread, items, queue, requests) = self.with_store(|s| {
+                let (thread, items) = (s.thread(id)?, s.items(id)?);
+                Ok((thread, items, s.queue(id)?, s.requests(id)?))
+            })?;
             let Some(thread) = thread else { continue };
+            let is_untold = crate::thread::held::is_untold(&requests, &turn.id);
             let Some(role) = &thread.role else { continue };
             // What the person put into the turn themselves is theirs.
             let most = |from: &Option<MessageFrom>| turn.most.clone().filter(|_| from.is_some());
@@ -2458,7 +2495,9 @@ impl Core {
                                 text,
                                 attachments,
                                 from,
-                            } => Some(queued(text, attachments, from)),
+                            } if !(is_untold && from == Some(MessageFrom::Allowed)) => {
+                                Some(queued(text, attachments, from))
+                            }
                             _ => None,
                         })
                         .collect(),
@@ -2492,18 +2531,8 @@ impl Core {
                 let turns = s.turns(&id)?;
                 wait = cut_off_wait(&turns);
                 last = turns.last().map(|turn| turn.id.clone());
-                let last = turns.last();
-                let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
-                // They answered it, and stopped it after that.
-                let is_stopped = |m: &QueuedMessage| {
-                    let stopped = turns
-                        .last()
-                        .filter(|t| Rest::after(t) == Some(Rest::Stopped));
-                    m.from == Some(MessageFrom::Answer)
-                        && stopped.is_some_and(|t| t.ended_at_ms >= Some(m.queued_at_ms))
-                };
-                let is_persons = first.is_some_and(|m| m.from.is_none() || is_stopped(&m));
-                Ok(match last {
+                let is_persons = has_persons(&turns, &s.queue(&id)?);
+                Ok(match turns.last() {
                     None => false,
                     Some(turn) if turn.status == TurnStatus::Completed => false,
                     // After a turn that failed or was stopped, what the

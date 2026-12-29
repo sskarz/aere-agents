@@ -168,6 +168,7 @@ fn what_is_asked_goes_whole_or_not_at_all() {
         question: None,
         form: None,
         holds_turn: None,
+        is_held: None,
     });
     let ask = big.fitted().state.ask.unwrap();
     assert!(ask.options.is_empty() && ask.tool.input.is_none() && ask.tool.is_cut == Some(true));

@@ -12,6 +12,7 @@ pub mod door;
 pub mod ids;
 pub mod model;
 pub mod pages;
+pub mod pay;
 pub mod project_models;
 pub mod thread_ref;
 pub mod voice;
@@ -24,6 +25,7 @@ pub use door::*;
 pub use ids::*;
 pub use model::*;
 pub use pages::*;
+pub use pay::*;
 pub use voice::*;
 pub use workbench::*;
 
@@ -1690,6 +1692,11 @@ pub enum Response {
         /// The modes the agent offers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modes: Vec<ModeInfo>,
+        /// Chats where something else pays than for the models of that name
+        /// in `models`: whatever pays there pays for each of them. `None`:
+        /// it isn't known there.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        chats: std::collections::BTreeMap<ThreadId, Option<Pay>>,
     },
     Commands {
         commands: Vec<SlashCommandInfo>,
@@ -1980,6 +1987,11 @@ pub enum Event {
     ProjectContextChanged {
         project_id: ProjectId,
     },
+    /// This agent's models, or what pays for them, are no longer what
+    /// `Request::ListModels` last answered. Whoever shows them asks again.
+    ModelsChanged {
+        harness: HarnessId,
+    },
     /// An artifact of this project, or a comment on one, was made, changed or
     /// deleted.
     ArtifactsChanged {
@@ -2003,6 +2015,7 @@ impl Event {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::ProjectContextChanged { .. }
+            | Event::ModelsChanged { .. }
             | Event::ArtifactsChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
@@ -2030,6 +2043,7 @@ impl Event {
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
                 | Event::ProjectContextChanged { .. }
+                | Event::ModelsChanged { .. }
                 | Event::ArtifactsChanged { .. }
         )
     }

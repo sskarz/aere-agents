@@ -59,7 +59,11 @@ impl Asks {
                 changed
             }
             (None, RequestStatus::Open) => {
-                waiting.push(Waiting::new(request.clone()));
+                // What the agent waits for is shown before what its reviewer held back.
+                let first_held = waiting.iter().position(Waiting::is_held);
+                let place = first_held.filter(|_| !request.is_held());
+                let place = place.unwrap_or(waiting.len());
+                waiting.insert(place, Waiting::new(request.clone()));
                 true
             }
             (Some(place), _) => {
@@ -210,6 +214,10 @@ impl Waiting {
         self.request.kind == RequestKind::Question
     }
 
+    pub fn is_held(&self) -> bool {
+        self.request.is_held()
+    }
+
     /// Nobody can have read it on a device yet: a message sent just before it came was about something else.
     fn just_came(&self, now: Now) -> bool {
         if let Some(turned) = self.turned {
@@ -289,7 +297,8 @@ impl Waiting {
             options: self.options(),
             question: None,
             form: None,
-            holds_turn: self.request.is_ask_person().then_some(false),
+            holds_turn: self.request.holds_no_turn().then_some(false),
+            is_held: self.request.is_held().then_some(true),
         };
         match self.request.kind {
             RequestKind::Question => self.put_question(&mut ask),
@@ -451,10 +460,11 @@ impl Waiting {
             // The engine's own words.
             None => visible(text),
         }));
+        let covers = said("covers").map(line);
         if self.request.options.contains(&DecisionKind::AllowSession) {
-            why.extend(
-                said("covers").map(|text| format!("A yes that lasts covers {}", line(text))),
-            );
+            why.extend(covers.map(|text| format!("A yes that lasts covers {text}")));
+        } else if self.request.is_held() {
+            why.extend(covers.map(|text| format!("A yes covers {text}")));
         }
         if self.request.sets_up_a_browser() {
             why.push("You can allow it on the computer it runs on.".into());
@@ -743,8 +753,15 @@ mod tests {
         let names: Vec<_> = ask.options.iter().map(|one| one.name.as_str()).collect();
         assert_eq!(names, ["Allow", "Always allow", "Deny", "Deny & stop"]);
         request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
-        let why = Waiting::new(request).ask(None).tool.detail;
+        let why = Waiting::new(request.clone()).ask(None).tool.detail;
         assert!(!why.expect("the rest").contains("covers"));
+        // What the agent's reviewer refused.
+        request.detail["held"] = json!({});
+        let why = Waiting::new(request).ask(None).tool.detail;
+        assert!(
+            why.expect("the rest")
+                .ends_with("\nA yes covers every use of Edit")
+        );
     }
 
     #[test]

@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    DecisionKind, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, RequestKind,
-    RuntimeRequest, ThreadRole, ThreadStatus, ToolKind, TurnStatus,
+    DecisionKind, Item, ItemBody, ItemStatus, MAX_HELD_CHARS, MessageFrom, NoticeLevel,
+    RequestKind, RuntimeRequest, ThreadRole, ThreadStatus, ToolKind, TurnStatus,
 };
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
@@ -1398,7 +1398,7 @@ fn written_by(from: &MessageFrom) -> SharedString {
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates => "News from the threads".into(),
-        MessageFrom::Answer => "Your answer".into(),
+        MessageFrom::Answer | MessageFrom::Allowed => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
         MessageFrom::OtherProject { name } => {
@@ -1878,7 +1878,7 @@ fn render_work_step(
         .map(|request| {
             approval_card(
                 request,
-                model.only_open_request().is_some(),
+                model.is_only_request(&request.id),
                 store,
                 p,
                 cwd,
@@ -2725,7 +2725,7 @@ pub(crate) fn render_tool_group(
     for request in open_requests {
         col = col.child(approval_card(
             request,
-            model.only_open_request().is_some(),
+            model.is_only_request(&request.id),
             store,
             p,
             cwd,
@@ -3633,6 +3633,7 @@ pub(crate) fn first_line(text: &str) -> Option<String> {
 const ASKED_FIELD_CHARS: usize = 600;
 const ASKED_COMMAND_CHARS: usize = 6000;
 const ASKED_FIELDS: usize = 20;
+const ASKED_KEY_CHARS: usize = 60;
 
 /// `text` with the characters that hide or reorder what stands around them
 /// spelled out.
@@ -3693,7 +3694,8 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
         };
         let brought: Vec<_> = brought.into_iter().map(shown).collect();
         let fields = brought.iter().map(|(name, what)| (name.as_str(), what));
-        return Some(field_lines(fields.collect(), 3 * ASKED_FIELDS).join("\n"));
+        let most = (3 * ASKED_FIELDS, ASKED_KEY_CHARS, ASKED_FIELD_CHARS);
+        return Some(field_lines(fields.collect(), most).join("\n"));
     }
     let input = req.detail.get("input").filter(|v| !v.is_null())?;
     let Some(input) = input.as_object() else {
@@ -3737,7 +3739,13 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
             _ => !value.is_null(),
         })
         .map(|(key, value)| (key.as_str(), value));
-    lines.extend(field_lines(more.collect(), ASKED_FIELDS));
+    // Nothing of what the agent's reviewer refused is left out.
+    let most = if req.is_held() {
+        (usize::MAX, MAX_HELD_CHARS, MAX_HELD_CHARS)
+    } else {
+        (ASKED_FIELDS, ASKED_KEY_CHARS, ASKED_FIELD_CHARS)
+    };
+    lines.extend(field_lines(more.collect(), most));
     if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
         lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
     }
@@ -3754,8 +3762,12 @@ fn project_files(req: &RuntimeRequest) -> Option<Vec<(&str, &serde_json::Value)>
     named.collect()
 }
 
-/// A line for each of the first `most` fields, and the names of the rest.
-fn field_lines(fields: Vec<(&str, &serde_json::Value)>, most: usize) -> Vec<String> {
+/// A line for each of the first `most` fields, and the names of the rest; of
+/// a name and of what it says at most so many characters.
+fn field_lines(
+    fields: Vec<(&str, &serde_json::Value)>,
+    (most, key_chars, chars): (usize, usize, usize),
+) -> Vec<String> {
     let mut lines = Vec::new();
     for (key, value) in fields.iter().take(most) {
         let value = match value.as_str() {
@@ -3764,8 +3776,8 @@ fn field_lines(fields: Vec<(&str, &serde_json::Value)>, most: usize) -> Vec<Stri
         };
         // Lines after a field's first stand in from it, to be told from the
         // next field.
-        let key = shortened(key, 60).replace('\n', " ⏎ ");
-        let value = shortened(&value, ASKED_FIELD_CHARS);
+        let key = shortened(key, key_chars).replace('\n', " ⏎ ");
+        let value = shortened(&value, chars);
         lines.push(format!("{key}: {}", value.replace('\n', "\n    ")));
     }
     if fields.len() > most {
@@ -3821,6 +3833,8 @@ fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str 
     // Some agents keep a yes for longer than the session.
     if decision == DecisionKind::AllowSession && req.detail.get("always").is_some() {
         "Always allow"
+    } else if decision == DecisionKind::AllowOnce && req.is_held() {
+        "Allow once"
     } else {
         decision.label()
     }
@@ -3859,6 +3873,8 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
         RequestKind::Question => format!("{agent} has a question"),
         RequestKind::Plan => format!("{agent} has a plan"),
         RequestKind::Secret => format!("{agent} requests a secret"),
+        // It went on without: the person may allow it after all.
+        _ if req.is_held() => format!("{agent} held this back"),
         _ if runs => "Run this command?".to_owned(),
         _ if project_files(req).is_some() => "Use this project's settings?".to_owned(),
         RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
@@ -3901,6 +3917,10 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
                 None => shortened(t, ASKED_COMMAND_CHARS),
             }),
         );
+        if req.is_held() {
+            let button = decision_words(req, DecisionKind::AllowOnce);
+            notes.extend(text("covers").map(|t| format!("“{button}” covers {}", line(t, 300))));
+        }
         if req.options.contains(&DecisionKind::AllowSession) {
             notes.extend(text("covers").map(|t| {
                 let button = decision_words(req, DecisionKind::AllowSession);
@@ -4914,6 +4934,22 @@ mod tests {
         assert!(shown(many.into()).ends_with(&format!("\n… and 2 more: {}, {}", left[0], left[1])));
     }
 
+    /// As long as it may be for the person to be asked at all.
+    #[test]
+    fn nothing_of_a_refused_step_is_left_out() {
+        use serde_json::json;
+        let mut input: serde_json::Map<_, _> =
+            (0..100).map(|n| (format!("k{n}"), json!(n))).collect();
+        input.insert("k".repeat(90), json!("x"));
+        input.insert("text".into(), json!("a".repeat(4000)));
+        assert!(json!(input).to_string().len() < MAX_HELD_CHARS);
+        let detail = json!({ "tool": "mcp__mail__send", "input": input, "held": {} });
+        let shown = asked_for(&asks(RequestKind::ToolApproval, "MCP: send", detail), "/w").unwrap();
+        assert!(!shown.contains('…'), "{shown}");
+        assert_eq!(shown.lines().count(), 102);
+        assert!(shown.contains(&"a".repeat(4000)));
+    }
+
     #[test]
     fn a_request_card_names_the_tool_and_what_a_yes_covers() {
         use serde_json::json;
@@ -4955,6 +4991,14 @@ mod tests {
         req.title = "Shell: rm x".into();
         let lines = asked_lines(&req, "/w", "Codex");
         assert_eq!(lines.title, None);
+        // What its reviewer refused: it asks nothing by itself.
+        req.detail["held"] = json!({});
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.headline, "Codex held this back");
+        assert!(lines.notes.is_empty());
+        req.detail["covers"] = json!("any change to these files");
+        let notes = asked_lines(&req, "/w", "Codex").notes;
+        assert_eq!(notes, ["“Allow once” covers any change to these files"]);
         assert_eq!(
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()

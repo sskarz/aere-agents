@@ -47,6 +47,7 @@ mod thread;
 mod titles;
 mod usage;
 mod voice;
+mod who_pays;
 mod workbench;
 mod worktrees;
 
@@ -381,6 +382,7 @@ pub struct Core {
     models_listed: Mutex<std::collections::HashSet<String>>,
     /// When a chat last had to wait for an agent's list (`project_models`).
     models_asked: Mutex<HashMap<String, std::time::Instant>>,
+    who_pays: who_pays::WhoPays,
     /// Slash commands per (harness, folder), with when they were asked.
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
@@ -636,6 +638,7 @@ impl Core {
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
             models_asked: Mutex::default(),
+            who_pays: Default::default(),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
@@ -769,7 +772,10 @@ impl Core {
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<Outgoing> {
-        let items = self.with_store(|s| s.items(thread_id))?;
+        let (items, requests) =
+            self.with_store(|s| Ok((s.items(thread_id)?, s.requests(thread_id)?)))?;
+        let is_untold = thread::held::is_untold(&requests, turn_id);
+        let mut left_out = false;
         let mut by: Option<Option<loft_protocol::MessageFrom>> = None;
         let mut texts = Vec::new();
         let mut images = Vec::new();
@@ -783,6 +789,10 @@ impl Core {
                 from,
             } = item.body
             {
+                if is_untold && from == Some(loft_protocol::MessageFrom::Allowed) {
+                    left_out = true;
+                    continue;
+                }
                 // All of it counts as the first one's. That is no more than
                 // it is, but for what an agent wrote into the person's.
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
@@ -798,6 +808,12 @@ impl Core {
                         .filter(|a| std::path::Path::new(&a.path).is_file()),
                 );
             }
+        }
+        if texts.is_empty() && images.is_empty() && left_out {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "the agent didn't hear what you allowed",
+            ));
         }
         if texts.is_empty() && images.is_empty() {
             return Err(ErrorBody::new(
@@ -822,7 +838,9 @@ impl Core {
             return Ok(false);
         }
         let (thread, requests) = self.with_store(|s| Ok((s.thread(id)?, s.requests(id)?)))?;
-        let is_open = |it: &&loft_protocol::RuntimeRequest| it.status == RequestStatus::Open;
+        // What a reviewer held back is only ever pressed.
+        let is_open =
+            |it: &&loft_protocol::RuntimeRequest| it.status == RequestStatus::Open && !it.is_held();
         let mut open = requests.iter().filter(is_open);
         let (Some(thread), Some(only), None) = (thread, open.next(), open.next()) else {
             return Ok(false);
@@ -1263,9 +1281,14 @@ impl Core {
 
     /// Its program or its account changed, and either may offer other models.
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
-        lock(&self.models).remove(harness.as_str());
+        // (First: who asks it now sees by this that their answer is old.)
+        self.who_pays.forget_agent(harness);
+        let had = lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
         self.forget_status(harness);
+        if had.is_some() {
+            self.models_changed(harness);
+        }
     }
 
     /// The same, but for what may be known of its models.
@@ -1277,22 +1300,47 @@ impl Core {
 
     /// Models a live session reported (ACP agents list theirs at start).
     /// A session's list has no effort levels (ACP reports them only for
-    /// the current model): those `list_models` found are kept.
+    /// the current model): those `list_models` found are kept, and what
+    /// pays, which it doesn't say either. The model it is on is its own, and
+    /// not what a new chat starts with.
     pub(crate) fn set_models(
-        &self,
+        self: &Arc<Self>,
         harness: &HarnessId,
         mut models: Vec<loft_protocol::ModelInfo>,
     ) {
-        let mut all = lock(&self.models);
-        if let Some(known) = all.get(harness.as_str()) {
-            for m in models.iter_mut().filter(|m| m.efforts.is_empty()) {
-                if let Some(k) = known.iter().find(|k| k.id == m.id) {
-                    m.efforts = k.efforts.clone();
+        let changed = {
+            let mut all = lock(&self.models);
+            let known = all.get(harness.as_str()).map_or(&[][..], Vec::as_slice);
+            let by_id: HashMap<&str, _> = known.iter().map(|k| (k.id.as_str(), k)).collect();
+            for m in &mut models {
+                let Some(k) = by_id.get(m.id.as_str()) else {
+                    continue;
+                };
+                if m.efforts.is_empty() {
+                    m.efforts.clone_from(&k.efforts);
                     m.default_effort = m.default_effort.take().or(k.default_effort.clone());
                 }
+                m.pay = m.pay.take().or(k.pay.clone());
             }
+            let usual = known.iter().find(|k| k.is_default).map(|k| &k.id);
+            if let Some(usual) = usual.filter(|_| lock(&self.models_listed).contains(&harness.0))
+                && models.iter().any(|m| m.id == *usual)
+            {
+                for m in &mut models {
+                    m.is_default = m.id == *usual;
+                }
+            }
+            if self.harness(harness).is_some_and(|h| h.pays_by_model()) {
+                self.who_pays.say(harness, &mut models);
+            }
+            let changed = who_pays::look_different(known, &models);
+            all.insert(harness.as_str().to_owned(), models);
+            changed
+        };
+        if changed {
+            self.models_changed(harness);
         }
-        all.insert(harness.as_str().to_owned(), models);
+        self.ask_who_pays(harness, false);
     }
 
     pub(crate) fn set_modes(&self, harness: &HarnessId, modes: Vec<loft_protocol::ModeInfo>) {
@@ -1325,7 +1373,7 @@ impl Core {
     /// list the agent gives, and which agent that is. Refused if it has no
     /// such mode, or isn't the one it was picked for.
     async fn mode_by_id(
-        &self,
+        self: &Arc<Self>,
         thread: &ThreadId,
         id: &str,
         picked_for: Option<&HarnessId>,
@@ -1432,16 +1480,22 @@ impl Core {
         })
     }
 
-    async fn list_models(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
-        let cached = lock(&self.models).get(harness.as_str()).cloned();
-        if !refresh
-            && let Some(models) = &cached
-            && lock(&self.models_listed).contains(harness.as_str())
-        {
-            return Ok(Response::Models {
-                models: models.clone(),
-                modes: self.modes(harness),
-            });
+    async fn list_models(
+        self: &Arc<Self>,
+        harness: &HarnessId,
+        refresh: bool,
+    ) -> CoreResult<Response> {
+        let answer = |models| Response::Models {
+            models,
+            modes: self.modes(harness),
+            chats: self.chats_pay(harness),
+        };
+        let known = || {
+            let models = lock(&self.models).get(harness.as_str()).cloned();
+            models.filter(|_| !refresh && lock(&self.models_listed).contains(harness.as_str()))
+        };
+        if let Some(models) = known() {
+            return Ok(answer(models));
         }
         let h = self.harness(harness).ok_or_else(|| {
             ErrorBody::new(
@@ -1449,14 +1503,57 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             )
         })?;
-        let base_env = self.env_async().await;
-        let hcfg = harness_config(&self.config(), harness);
-        let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&base_env, &hcfg);
-        let models = match tokio::task::spawn_blocking(move || h.list_models(&env, binary))
-            .await
-            .map_err(internal)?
+        // Every window asks at once when an agent's account changed: one of
+        // them asks the agent, and the others take what that one got.
+        let came = std::time::Instant::now();
+        let listing = self.who_pays.listing(harness);
+        let mut last = listing.lock().await;
+        if let Some(models) = known() {
+            return Ok(answer(models));
+        }
+        if let Some(last) = &*last
+            && came <= (if refresh { last.began } else { last.ended })
         {
+            return match (&last.error, self.known_models(harness)) {
+                (Some(err), models) if refresh || models.is_empty() => Err(err.clone()),
+                (_, models) => Ok(answer(models)),
+            };
+        }
+        let began = std::time::Instant::now();
+        let listed = self.list_models_now(harness, h, refresh).await;
+        *last = Some(who_pays::Listing {
+            began,
+            ended: std::time::Instant::now(),
+            error: listed.as_ref().err().cloned(),
+        });
+        drop(last);
+        let models = listed?;
+        self.ask_who_pays(harness, refresh);
+        Ok(answer(models))
+    }
+
+    async fn list_models_now(
+        &self,
+        harness: &HarnessId,
+        h: Arc<dyn Harness>,
+        refresh: bool,
+    ) -> CoreResult<Vec<loft_protocol::ModelInfo>> {
+        let cached = lock(&self.models).get(harness.as_str()).cloned();
+        let pays_by_model = h.pays_by_model();
+        // (Somebody may sign in or out meanwhile: then this is from before.)
+        let mut is_again = false;
+        let (asked, before) = loop {
+            let before = self.who_pays.changed(harness);
+            let (env, binary) = self.asked_with(harness).await;
+            let h = h.clone();
+            let asked = tokio::task::spawn_blocking(move || h.list_models(&env, binary));
+            let asked = asked.await.map_err(internal)?;
+            if self.who_pays.changed(harness) == before || is_again {
+                break (asked, before);
+            }
+            is_again = true;
+        };
+        let mut models = match asked {
             Ok(offered) => {
                 self.set_modes(harness, offered.modes);
                 offered.models
@@ -1464,27 +1561,41 @@ impl Core {
             // What a session reported is better than nothing when loading
             // passively; an explicit refresh surfaces the error.
             Err(_) if !refresh && cached.is_some() => {
-                return Ok(Response::Models {
-                    models: cached.unwrap_or_default(),
-                    modes: self.modes(harness),
-                });
+                return Ok(cached.unwrap_or_default());
             }
             Err(e) => return Err(ErrorBody::new(ErrorCode::Harness, format!("{e:#}"))),
         };
         // An empty answer isn't kept: ACP agents report theirs once a
         // session starts.
         if models.is_empty() {
-            return Ok(Response::Models {
-                models: cached.unwrap_or_default(),
-                modes: self.modes(harness),
-            });
+            return Ok(cached.unwrap_or_default());
         }
-        lock(&self.models).insert(harness.as_str().to_owned(), models.clone());
-        lock(&self.models_listed).insert(harness.as_str().to_owned());
-        Ok(Response::Models {
-            models,
-            modes: self.modes(harness),
-        })
+        if pays_by_model {
+            // As it was said last, until it is asked again.
+            self.who_pays.say(harness, &mut models);
+        } else {
+            for m in &mut models {
+                m.pay = (m.pay.take()).map(|pay| self.with_source(harness, pay));
+            }
+        }
+        let (had, is_new) = {
+            let mut all = lock(&self.models);
+            let is_new = self.who_pays.changed(harness) == before;
+            if is_new {
+                lock(&self.models_listed).insert(harness.as_str().to_owned());
+            }
+            (
+                all.insert(harness.as_str().to_owned(), models.clone()),
+                is_new,
+            )
+        };
+        if is_new {
+            self.models_say_who_pays(harness);
+        }
+        if had.is_some_and(|had| who_pays::look_different(&had, &models)) {
+            self.models_changed(harness);
+        }
+        Ok(models)
     }
 
     /// The commands `harness` offers in `cwd` (asked without a session;
@@ -1536,13 +1647,25 @@ impl Core {
         let config = loft_config::Config::load(paths)
             .map_err(|e| ErrorBody::new(ErrorCode::BadRequest, format!("{e:#}")))?;
         self.voice.unload_after_changed(config.voice.unload_after());
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        let before = std::mem::replace(
+            &mut *self.config.write().unwrap_or_else(|e| e.into_inner()),
+            config,
+        );
         self.config_rev.send_modify(|rev| *rev += 1);
-        // Binary paths may have changed.
-        lock(&self.models).clear();
-        lock(&self.models_listed).clear();
         lock(&self.commands).clear();
         lock(&self.harness_status_cache).clear();
+        // Another program, or another key.
+        let config = self.config();
+        let started_with = |config: &loft_config::Config, agent: &HarnessId| {
+            let config = harness_config(config, agent);
+            (config.path, config.env)
+        };
+        for agent in self.harnesses.keys() {
+            let agent = HarnessId(agent.clone());
+            if started_with(&before, &agent) != started_with(&config, &agent) {
+                self.forget_agent(&agent);
+            }
+        }
         tracing::info!("config reloaded");
         Ok(Response::Ok)
     }
@@ -1567,16 +1690,21 @@ impl Core {
     /// login-shell capture finishes after instant daemon boot).
     pub fn update_env(&self, new_env: Arc<HashMap<String, String>>) {
         let new_env = self.setups.login(new_env);
-        let path_changed = {
+        let is_different = {
             let mut guard = self.env.write().unwrap_or_else(|e| e.into_inner());
-            let changed = guard.get("PATH") != new_env.get("PATH");
-            *guard = new_env;
-            changed
+            let before = std::mem::replace(&mut *guard, new_env);
+            let of = |env: &HashMap<String, String>| -> std::collections::BTreeMap<_, _> {
+                let all = env.iter().filter(|(name, _)| who_pays::decides(name));
+                all.map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            };
+            of(&before) != of(&guard)
         };
-        if path_changed {
+        if is_different {
             lock(&self.harness_status_cache).clear();
-            lock(&self.models).clear();
-            lock(&self.models_listed).clear();
+            for agent in self.harnesses.keys() {
+                self.forget_agent(&HarnessId(agent.clone()));
+            }
         }
     }
 
@@ -1617,7 +1745,7 @@ impl Core {
         }
         for mut request in requests {
             // It waits for the person, not for a program that is gone.
-            if projects::is_ask_person(&request) {
+            if request.holds_no_turn() {
                 continue;
             }
             request.status = RequestStatus::Expired;
@@ -1626,6 +1754,17 @@ impl Core {
         let recovered_turns = turns.len();
         let resumed = self.resume_projects(&turns)?;
         for mut turn in turns {
+            let id = &turn.thread_id;
+            let line = resumed.iter().find_map(|event| match event {
+                Event::QueueUpdated { thread_id, queue } if thread_id == id => Some(queue.clone()),
+                _ => None,
+            });
+            let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
+            events.extend(thread::held::cut_off(
+                &turn.id,
+                requests,
+                &line.unwrap_or(before),
+            ));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
             turn.error = Some(projects::RESTARTED.into());
@@ -4433,3 +4572,5 @@ mod project_tests;
 mod tests;
 #[cfg(test)]
 mod who_may_tests;
+#[cfg(test)]
+mod who_pays_tests;
