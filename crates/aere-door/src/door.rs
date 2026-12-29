@@ -73,6 +73,7 @@ pub struct Settings {
 /// Where devices come in. Nobody does until the person opens its page.
 pub struct Door {
     to: mpsc::Sender<Msg>,
+    here: (String, String),
     seats: Seats,
     status: watch::Receiver<DoorStatus>,
     machines: Arc<watch::Sender<Option<Vec<OtherMachine>>>>,
@@ -192,6 +193,7 @@ impl Door {
         engine: Arc<dyn Engine>,
         on_network: watch::Receiver<Vec<Seen>>,
     ) -> Result<Self, KeyProblem> {
+        let here = (settings.name.clone(), settings.machine.kind.clone());
         let identity = Arc::new(KeyStore::open(&settings.folder)?.identity()?);
         let kept = Kept::read(&settings.folder);
         let gate = Gate::new(
@@ -257,6 +259,7 @@ impl Door {
         let task = tokio::spawn(running.run(from, watchers.subscribe()));
         Ok(Self {
             to,
+            here,
             seats,
             status: status_out,
             machines,
@@ -277,6 +280,11 @@ impl Door {
     /// Somebody sees the machines that this one opens: for as long as this is held, there are lines to them.
     pub fn watch(&self) -> Looking {
         Looking::new(&self.watchers, false)
+    }
+
+    /// What this machine tells the others it is called, and what it is.
+    pub fn here(&self) -> &(String, String) {
+        &self.here
     }
 
     /// The machines that this one opens, with their projects and chats. There are lines to them for as long as this is held.

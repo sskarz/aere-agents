@@ -1836,7 +1836,14 @@ pub enum Snapshot {
     /// Comes again whenever something changed.
     Door { status: DoorStatus },
     /// Comes again whenever something changed.
-    Machines { machines: Vec<Machine> },
+    Machines {
+        machines: Vec<Machine>,
+        /// What this computer is called, and what it is, for its own heading beside theirs.
+        #[serde(default)]
+        here: String,
+        #[serde(default)]
+        here_kind: String,
+    },
     /// Beside a thread of another machine's ([`ThreadId::there`]), before it and whenever this changed.
     MachineChat {
         thread_id: ThreadId,

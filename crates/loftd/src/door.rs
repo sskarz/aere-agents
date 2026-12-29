@@ -163,8 +163,13 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
 /// The machines that this one opens, with what is on them, now and whenever
 /// that changes.
 pub(crate) async fn forward_machines(door: Doorway, sub_id: u64, out: Outbox) {
+    let (here, here_kind) = door.as_ref().map(|door| door.here().clone()).unwrap_or_default();
     let send = async |machines| {
-        let snapshot = Snapshot::Machines { machines };
+        let snapshot = Snapshot::Machines {
+            machines,
+            here: here.clone(),
+            here_kind: here_kind.clone(),
+        };
         let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
         sent.await.is_ok()
     };

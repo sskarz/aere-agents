@@ -709,7 +709,8 @@ async fn uses_an_agent_there(here: &mut Env, there: &Env, machine: String) {
         let ClientEvent::Snapshot { snapshot, .. } = event.expect("in time").unwrap() else {
             continue;
         };
-        if let Snapshot::Machines { machines } = snapshot {
+        if let Snapshot::Machines { machines, here, .. } = snapshot {
+            assert!(!here.is_empty());
             assert!(machines.len() == 1 && machines[0].is_on());
             if let Some(project) = machines[0].projects.iter().find(|it| it.name == "Site") {
                 break project.id.clone();
