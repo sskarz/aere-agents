@@ -756,8 +756,8 @@ fn a_projects_notifications_are_muted_and_come_again(cx: &mut TestAppContext) {
         });
         app.draws();
         built::sent();
-        // (From the end: Delete, More, Rename, Archive, Mute.)
-        app.picks_in_menu("project Garden", "up up up up up enter");
+        // (From the end: Delete, Rename, Archive, Mute.)
+        app.picks_in_menu("project Garden", "up up up up enter");
         let sent = built::sent().into_iter().filter_map(|r| match r {
             Request::MuteProject {
                 project_id,
