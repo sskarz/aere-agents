@@ -1345,7 +1345,9 @@ async fn each_tells_its_earlier_chats() {
         let none = tokio::task::block_in_place(|| agent.earlier_chats(&env, None, None)).unwrap();
         assert_eq!((none.chats.len(), none.next), (0, None), "{name}");
 
-        runs(&computer, "echo hello");
+        // (OpenCode stops reading what a command says when it exits, so of one
+        // that is over at once it can miss everything.)
+        runs(&computer, "echo hello; sleep 1");
         let mut cfg = computer.session(None);
         cfg.new_session_id = Some(uuid());
         let mut session = Session::open(agent, cfg);
