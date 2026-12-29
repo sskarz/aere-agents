@@ -64,6 +64,17 @@ In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`a
 
 Tried with Codex 0.180.0.
 
+## OpenCode's helpers
+
+OpenCode (2.6.7 and later) runs its subagents in the background, each in a session of its own, and says what they do in the conversation that began them, marked with `_meta["opencode/child-session"]`. Aere shows that under the call that began the helper (`crates/loft-harness-acp/src/translate/helpers.rs`); of one whose call isn't known only the steps, not its words.
+
+- Aere tells OpenCode, and no other agent, that it takes `opencode/child-session-updates` (in `initialize`, `clientCapabilities._meta`). It is the only way to hear when a helper ends, and what it does once the main answer is over. Without it, all that is marked stops with the answer.
+- It says nothing of a helper from before it was last started, also when that gets more to do. Such a step isn't waited for.
+- Stop ends the main answer only. The helpers work on, and the agent answers once more when they are done, outside any turn and with no word of when that is over.
+- The name of a helper is what a model called it, and is never shown as what the helper asks to do.
+
+Recorded with 2.6.7 and 2.7.0 (npm `@opencode/cli-*`) and a stand-in model: `fixtures/opencode-2.*-helper*.jsonl`.
+
 ## When an agent is ended
 
 An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (10; 0 is never) and comes back with the next message, in the same conversation. It has something to do while
