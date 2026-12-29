@@ -158,14 +158,11 @@ impl Payload {
     }
 
     /// As it is saved outside Aere: what a browser runs is held back there too, as far as a file can say so.
-    pub fn for_browsers(mut self) -> Result<Self, Problem> {
+    pub fn for_browsers(mut self) -> Self {
         for (name, data) in &mut self.files {
-            *data = for_browsers(name, std::mem::take(data)).ok_or_else(|| {
-                let name = shown_name(name);
-                Problem::Refused(format!("{name} isn’t UTF-8 text, so Aere can’t save it."))
-            })?;
+            *data = for_browsers(name, std::mem::take(data));
         }
-        Ok(self)
+        self
     }
 
     /// The same files, one of them with other bytes.

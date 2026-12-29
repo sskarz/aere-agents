@@ -514,7 +514,12 @@ async fn a_line_from_the_text_follows_the_text() {
         ("Before you measure", "# Kelvin\n", "Before you measure"),
         // Somebody wrote that one.
         ("Before you measure", "# Metric\n", "Before you measure"),
+        // More was written while that was saved.
+        ("Metric", "# Imperial\n", "Imperial"),
+        ("Metric", "# Imperial and more\n", "Imperial and more"),
+        // Without a text it goes by its name.
         ("", "", "Units"),
+        ("Units", "# Celsius\n", "Celsius"),
     ] {
         let over = NoteSeen {
             file: file.clone(),

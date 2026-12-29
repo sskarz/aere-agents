@@ -181,6 +181,15 @@ pub fn is_start_line(description: &str, body: &str) -> bool {
     description == start || description == without_quotes(&start)
 }
 
+/// The same for a whole `note`, which goes by its name while it has no text.
+pub(crate) fn came_from(description: &str, note: &str) -> bool {
+    let text = body(note);
+    if !text.trim().is_empty() {
+        return is_start_line(description, &text);
+    }
+    Front::of(note).is_some_and(|front| is_start_line(description, &front.name))
+}
+
 /// `text` on one line, without what can't be seen, cut to `limit` characters.
 pub(crate) fn one_line(text: &str, limit: usize) -> String {
     // A character can be many bytes long, but not in anything a person reads.

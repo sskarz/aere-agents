@@ -13,7 +13,7 @@ use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
 use crate::render::{encoded, view_html};
 use crate::store::Artifacts;
-use crate::svg::{starts, stripped};
+use crate::svg::{alone, as_text, is_no_xml, may_run, starts, stripped};
 use crate::words::is_unseen;
 
 const SCHEME: &str = "aere-artifact";
@@ -288,26 +288,37 @@ fn at_doctype(html: &[u8]) -> (&[u8], &[u8]) {
     html.split_at(doctype_end(html))
 }
 
-/// A page's or a drawing's file for a browser that opens it without Aere: the policy stands in the page, and nothing in the drawing runs.
-/// Another file stays as it is. `None`: a browser would read it otherwise than Aere does.
+/// A file for a browser that opens it without Aere, from a disk: in a page stands the policy, and in a drawing or another page of XML is
+/// nothing that runs. Any other file stays as it is.
 ///
 /// Weaker than in a view: nobody keeps the page from going elsewhere, nor a drawing from loading a picture.
-pub(crate) fn for_browsers(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
-    match mime(name) {
-        "text/html" if is_wide(&data) => None,
-        "text/html" => {
+pub(crate) fn for_browsers(name: &str, data: Vec<u8>) -> Vec<u8> {
+    match extension(name).as_str() {
+        "html" | "htm" | "shtml" | "shtm" => {
+            // (A mark of UTF-16 would overrule what the page says of itself.)
+            let data = if is_wide(&data) {
+                as_text(&data).into_bytes()
+            } else {
+                data
+            };
             // No header says that it is UTF-8, and what a page says of it has to be near its start.
             let charset = b"<meta charset=\"utf-8\">";
             // (`file:`, should a browser not take the files beside the page for its own.)
             let meta = policy_meta(&policy_of("'self' file:", ""));
             let (before, after) = at_doctype(&data);
-            Some([before, charset, meta.as_bytes(), after].concat())
+            [before, charset, meta.as_bytes(), after].concat()
         }
-        "image/svg+xml" => {
-            let kept = stripped(&data);
-            (!kept.is_empty() || data.is_empty()).then_some(kept)
+        "svg" => alone(&as_text(&data)),
+        "xhtml" | "xht" | "xhtm" | "xml" | "xsl" | "xslt" | "rdf" | "rss" | "atom" | "mml" => {
+            // (Mere data stays as it is.)
+            let text = as_text(&data);
+            if data.iter().any(is_no_xml) || may_run(&text) {
+                alone(&text)
+            } else {
+                data
+            }
         }
-        _ => Some(data),
+        _ => data,
     }
 }
 
@@ -710,24 +721,53 @@ mod tests {
 
     #[test]
     fn a_saved_file_has_its_limits_with_it() {
-        let saved = |name: &str, data: &[u8]| {
-            for_browsers(name, data.to_vec()).map(|kept| String::from_utf8(kept).unwrap())
-        };
+        let saved =
+            |name: &str, data: &[u8]| String::from_utf8(for_browsers(name, data.to_vec())).unwrap();
+        let wide =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
         let page = "\u{FEFF}<!doctype html><html><script>a()</script><p>caf\u{e9}";
-        let page = saved("a/B.HTM", page.as_bytes()).unwrap();
-        let held = page.strip_prefix("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=");
-        let held = held.unwrap_or_else(|| panic!("{page}"));
-        let (policy, rest) = held.split_once('>').unwrap();
-        assert!(policy.contains("connect-src 'none'") && !policy.contains("aere-artifact"));
-        assert_eq!(rest, "<html><script>a()</script><p>caf\u{e9}");
+        for (name, page) in [("a/B.HTM", page.into()), ("a.shtml", wide(page))] {
+            let page = saved(name, &page);
+            let held =
+                page.strip_prefix("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=");
+            let held = held.unwrap_or_else(|| panic!("{page}"));
+            let (policy, rest) = held.split_once('>').unwrap();
+            assert!(policy.contains("connect-src 'none'") && !policy.contains("aere-artifact"));
+            assert_eq!(rest, "<html><script>a()</script><p>caf\u{e9}");
+        }
+        assert_eq!(saved("a.js", b"<script>"), "<script>");
+        assert_eq!(saved("a.svg", b""), "");
 
-        let drawing = saved("a.svg", b"<svg onload=\"a()\"><path d=\"M0 0\"/></svg>").unwrap();
-        assert!(drawing.contains("<path d=\"M0 0\"/>") && !drawing.contains("a()"));
-        assert_eq!(saved("a.svg", b"").unwrap(), "");
-        assert_eq!(saved("a.js", b"<script>").unwrap(), "<script>");
-        // Aere shows it as text or not at all, a browser as a page.
-        assert!(saved("a.html", b"\xFF\xFE<\0p\0>\0").is_none());
-        assert!(saved("a.svg", b"<svg>\xE9</svg>").is_none());
+        let drawing = "<?xml version='1.0' encoding='ISO-8859-1'?><svg onload=\"a()\"><path d=\"M0 0\"/>\u{e9}</svg>";
+        let kept = " <svg  ><path d=\"M0 0\"/>\u{e9}</svg>";
+        assert_eq!(saved("a.svg", drawing.as_bytes()), kept);
+        assert_eq!(saved("a.svg", &wide(&format!("\u{FEFF}{drawing}"))), kept);
+        // (Of Latin-1 only the letters are lost.)
+        assert_eq!(
+            saved("a.svg", b"<svg>\xE9<g/></svg>"),
+            "<svg>\u{FFFD}<g/></svg>"
+        );
+        // A browser that goes by what these say of themselves reads a script.
+        for hidden in [
+            "<scr\x1B(Bipt>a()</script>",
+            "<s\0c\0r\0i\0p\0t\0>a()</script>",
+        ] {
+            let page = format!("<?xml version='1.0' encoding='ISO-2022-JP'?><svg>{hidden}</svg>");
+            for name in ["a.svg", "a.xhtml", "a.xml"] {
+                let saved = saved(name, page.as_bytes());
+                assert!(!saved.contains(['\x1B', '\0']), "{saved:?}");
+                assert!(
+                    !saved.contains("2022") && !saved.contains("<script"),
+                    "{saved:?}"
+                );
+            }
+        }
+        let page = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><script>a()</script></html>";
+        assert!(!saved("a.XHT", page.as_bytes()).contains("a()"));
+        let facts = "<?xml version=\"1.0\"?><list one=\"1\"><object>a</object></list>";
+        assert_eq!(saved("a.xml", facts.as_bytes()), facts);
+        let latin = b"<?xml version='1.0' encoding='ISO-8859-1'?><a>\xE9</a>";
+        assert_eq!(for_browsers("a.xml", latin.to_vec()), latin);
     }
 
     #[test]

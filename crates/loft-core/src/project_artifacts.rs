@@ -1340,13 +1340,6 @@ impl Core {
             ArtifactFormat::Png if kind != Kind::Image => Some(Drawing::Png),
             _ => None,
         };
-        let payload = match format {
-            // A browser opens these.
-            ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg => {
-                payload.for_browsers().map_err(for_person)?
-            }
-            _ => payload,
-        };
         let payload = Arc::new(payload);
         let drawn = match drawing {
             None if format == ArtifactFormat::Png => {
@@ -1361,6 +1354,11 @@ impl Core {
             None => None,
         };
         let saved = tokio::task::spawn_blocking(move || {
+            let mut payload = payload;
+            if let ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg = format {
+                // A browser opens these.
+                payload = Arc::new(Arc::unwrap_or_clone(payload).for_browsers());
+            }
             if format == ArtifactFormat::Folder {
                 return aere_artifacts::write_folder(&payload, &to, Uuid::new_v4());
             }

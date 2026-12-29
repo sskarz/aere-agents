@@ -1,7 +1,17 @@
-//! An SVG without what could run in it. It is only ever shown in an `<img>`, which runs nothing: this is the second lock.
+//! An SVG without what could run in it. Aere only ever shows it in an `<img>`, which runs nothing: this is the second lock. One that is saved
+//! has no other.
+
+use std::borrow::Cow;
 
 /// Elements that run a script or hold a page.
-const GONE: [&str; 5] = ["script", "foreignobject", "iframe", "object", "embed"];
+const GONE: [&str; 6] = [
+    "script",
+    "foreignobject",
+    "iframe",
+    "frame",
+    "object",
+    "embed",
+];
 
 /// `svg` without scripts, foreign objects, pages in it and event handlers, whatever their namespace prefix, and without `javascript:` addresses, also
 /// where letters are written as character entities. A space stays for each, so that what stood around it doesn't become one itself. One pass, so that no file can make it slow. (No text: nothing is left of it.)
@@ -72,6 +82,52 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
         at += 1;
     }
     kept
+}
+
+/// The same for a file that a browser opens by itself. No header says there that it is UTF-8, so it says nothing else of itself either; and
+/// no style sheet makes another page of it.
+pub(crate) fn alone(text: &str) -> Vec<u8> {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, inside)) = rest.split_once("<?") {
+        kept.push_str(before);
+        kept.push(' ');
+        rest = inside.split_once("?>").map_or("", |(_, after)| after);
+    }
+    kept.push_str(rest);
+    stripped(kept.as_bytes())
+}
+
+/// The text of a file: UTF-16 where it begins with its mark, else UTF-8. Without the characters that no XML may have: a browser that takes
+/// the file for another encoding reads something else around them.
+pub(crate) fn as_text(data: &[u8]) -> String {
+    let wide = |of: fn([u8; 2]) -> u16| {
+        let units = data[2..].as_chunks().0.iter().copied().map(of);
+        char::decode_utf16(units)
+            .map(|one| one.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+    };
+    let text = match data {
+        [0xFF, 0xFE, ..] => Cow::from(wide(u16::from_le_bytes)),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes).into(),
+        _ => String::from_utf8_lossy(data),
+    };
+    text.strip_prefix('\u{FEFF}')
+        .unwrap_or(&text)
+        .replace(|c| u8::try_from(c).is_ok_and(|byte| is_no_xml(&byte)), "")
+}
+
+/// A character that no XML may have.
+pub(crate) fn is_no_xml(byte: &u8) -> bool {
+    *byte < b' ' && !b"\t\n\r".contains(byte)
+}
+
+/// Whether a file of XML may be a page: whatever runs is in a namespace of the W3C's, or a style sheet makes it. Not so for mere data.
+pub(crate) fn may_run(text: &str) -> bool {
+    let has = |word: &str| (0..text.len()).any(|at| starts(text.as_bytes(), at, word));
+    ["w3.org", "&#", "<!entity", "<?xml-stylesheet"]
+        .into_iter()
+        .any(has)
 }
 
 /// Whether `word` (lowercase ASCII) stands at `at`, in any case.
@@ -366,6 +422,21 @@ mod tests {
     }
 
     #[test]
+    fn one_that_is_opened_by_itself_says_nothing_of_itself() {
+        let alone = |svg: &str| String::from_utf8(alone(svg)).unwrap();
+        for (svg, left) in [
+            ("<?xml version='1.0' encoding='x'?>\n<svg/>", " \n<svg/>"),
+            ("<?xml-stylesheet href='#a'?><svg/><?a", " <svg/> "),
+            ("<svg><scr<?a?>ipt/></svg>", "<svg><scr ipt/></svg>"),
+            ("<svg>\u{e9}?></svg>", "<svg>\u{e9}?></svg>"),
+        ] {
+            assert_eq!(alone(svg), left);
+        }
+        let hidden = alone("<!-- <?a --><![CDATA[ ?> --> <script>a()</script> ]]>");
+        assert!(!hidden.contains("a()"), "{hidden}");
+    }
+
+    #[test]
     fn an_ordinary_drawing_is_left_alone() {
         let plain = "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"><text>a &amp; b &#106; java ünï on = it</text><use xlink:href=\"#a\"/></svg>";
         assert_eq!(text(plain), plain);
@@ -420,7 +491,7 @@ mod tests {
             text("<!DOCTYPE svg [<!ATTLIST svg onload CDATA \"a('>')\">]><svg/>"),
             "<!DOCTYPE svg [ ]><svg/>"
         );
-        for name in ["iframe", "object", "EMBED"] {
+        for name in ["iframe", "Frame", "frameset", "object", "EMBED"] {
             let page = format!(
                 "<svg><h:{name} srcdoc=\"&lt;script>a()\"/><h:{name} src='x'>a</h:{name}><rect/></svg>"
             );
