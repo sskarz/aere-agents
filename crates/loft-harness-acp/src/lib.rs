@@ -1987,6 +1987,55 @@ read -r line
         }
     }
 
+    /// What the person gave the project reaches OpenCode, where it reads its
+    /// settings, and another agent isn't told that way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_opencode() {
+        for harness in [AcpHarness::opencode(), AcpHarness::copilot()] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = loft_config::canonicalize(temp.path()).unwrap();
+            let (log, binary) = (dir.join("has"), dir.join(&harness.binary_name));
+            let script = format!(
+                "#!/bin/sh\nprintf '%s' \"${}\" > '{log}.part'\nmv '{log}.part' '{log}'\ncat > /dev/null\n",
+                given::OPENCODE_CONFIG,
+                log = log.display(),
+            );
+            loft_config::write_program(&binary, script).unwrap();
+            let mut c = cfg(Vec::new());
+            c.cwd = dir.clone();
+            c.binary = Some(binary);
+            c.env = Arc::new(HashMap::from([(
+                "PATH".to_owned(),
+                std::env::var("PATH").unwrap(),
+            )]));
+            c.given.folders = vec!["/docs".into()];
+            c.given.instructions = Some(loft_harness::given::Instructions {
+                text: "Say quokka.".into(),
+                file: Some("/copy/instructions.md".into()),
+            });
+            c.given.skills = Some(loft_harness::given::Skills {
+                root: "/copy".into(),
+                folder: "/copy/.agents/skills".into(),
+            });
+            let session = harness.open_session(c).unwrap();
+            let mut has = None;
+            for _ in 0..3000 {
+                has = std::fs::read_to_string(&log).ok();
+                if has.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let has = has.unwrap();
+            let is_opencode = harness.id == HarnessId::OPENCODE;
+            for given in ["/copy/instructions.md", "/copy/.agents/skills", "/docs/*"] {
+                assert_eq!(has.contains(given), is_opencode, "{given}: {has}");
+            }
+            let _ = session.commands.send(SessionCommand::Shutdown);
+        }
+    }
+
     /// The picked mode, and each one picked later, reach the program, and a
     /// message waits for them.
     #[cfg(unix)]

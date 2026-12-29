@@ -72,6 +72,12 @@ impl Drop for GivenNow {
     }
 }
 
+/// Stands for a project's instructions.
+pub(crate) fn print_of(text: &str) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(text))
+}
+
 /// Who it is for.
 struct For<'a> {
     harness: &'a dyn Harness,

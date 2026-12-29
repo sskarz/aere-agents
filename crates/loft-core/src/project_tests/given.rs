@@ -52,6 +52,15 @@ struct Place {
     sessions: mpsc::UnboundedReceiver<(SessionConfig, SessionEnds)>,
 }
 
+/// The copies for agents can't be written, and so not taken away either.
+impl Drop for Place {
+    fn drop(&mut self) {
+        let skills = loft_config::Paths::new(self.dir.path().join("aere")).skills_dir();
+        let project = uuid::Uuid::parse_str(self.project.as_str()).unwrap();
+        _ = aere_kit::Copies::new(skills).forget(project);
+    }
+}
+
 impl Place {
     async fn new(takes: Takes) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -443,6 +452,68 @@ async fn an_agent_that_starts_again_gets_what_there_is_now() {
         .await;
     place.gives(ContextChange::RemoveSkill { id }).await;
     assert!(!copy.exists());
+}
+
+/// Claude Code and Codex keep the words a conversation began with.
+#[tokio::test]
+async fn a_conversation_hears_that_the_instructions_changed() {
+    let mut place = Place::new(Takes {
+        instructions: Some(Words::Text),
+        ..ALL
+    })
+    .await;
+    let thread = place.thread().await;
+    let texts = ["", "Be brief", "Be brief", "Be long", ""];
+    let mut heard = Vec::new();
+    for (n, text) in texts.iter().enumerate() {
+        let over = texts[n.saturating_sub(1)].to_owned();
+        let text = (*text).to_owned();
+        place
+            .gives(ContextChange::Instructions { text, over })
+            .await;
+        let (_, mut ends) = place.starts(&thread).await;
+        ends.events.send(HarnessEvent::SessionReady {
+            native_session_id: "s".into(),
+            model: None,
+            slash_commands: vec![],
+            models: vec![],
+        });
+        loop {
+            let sent = tokio::time::timeout(HUNG, ends.commands.recv()).await;
+            if let Some(SessionCommand::StartTurn(turn)) = sent.unwrap() {
+                heard.push(turn.text);
+                break;
+            }
+        }
+        place.ends(&thread, &ends).await;
+    }
+    let is_told = |text: &str| {
+        let note = text.strip_suffix("\n\ngo");
+        assert!(note.is_some() || text == "go", "{text}");
+        note.map(str::to_owned)
+    };
+    let notes: Vec<_> = heard.iter().map(|text| is_told(text)).collect();
+    assert_eq!((&notes[0], &notes[2]), (&None, &None), "{heard:?}");
+    let note = |n: usize| notes[n].as_deref().unwrap();
+    for (n, now) in [(1, "Be brief"), (3, "Be long")] {
+        let all = format!(" none from before:]\n{now}\n[Agentloft: that is all of them.]");
+        assert!(note(n).ends_with(&all), "{heard:?}");
+    }
+    assert!(note(4).contains("took this project's instructions away"));
+
+    // One that begins has them from the start.
+    let (text, over) = ("Be brief".into(), String::new());
+    place
+        .gives(ContextChange::Instructions { text, over })
+        .await;
+    let new = place.thread().await;
+    let (cfg, mut ends) = place.starts(&new).await;
+    assert_eq!(cfg.given.instructions.unwrap().text, "Be brief");
+    let sent = tokio::time::timeout(HUNG, ends.commands.recv()).await;
+    let Some(SessionCommand::StartTurn(turn)) = sent.unwrap() else {
+        panic!("no message")
+    };
+    assert_eq!(turn.text, "go");
 }
 
 #[tokio::test]

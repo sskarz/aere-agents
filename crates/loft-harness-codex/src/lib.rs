@@ -976,6 +976,45 @@ done
         assert!(refused.contains("no such field"), "{refused}");
     }
 
+    /// What the person gave the project reaches the program, and none of it
+    /// as an argument.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_the_program() {
+        use loft_harness::given::{Instructions, Skills};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (log, binary) = (dir.join("told"), dir.join("codex"));
+        let answers = [
+            (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+            (
+                r#""thread/start""#,
+                r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+            ),
+        ];
+        let script = loft_harness::fake::recorder(&answers, &log);
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.given.instructions = Some(Instructions {
+            text: "Say quokka.".into(),
+            file: None,
+        });
+        c.given.skills = Some(Skills {
+            root: "/copy".into(),
+            folder: "/copy/.agents/skills".into(),
+        });
+        let session = CodexHarness.open_session(c).unwrap();
+        let parts = [r#""thread/start""#, "Say quokka."];
+        loft_harness::fake::was_told(&log, &parts).await;
+        let told = std::fs::read_to_string(&log).unwrap();
+        let (args, said) = told.split_once('\n').unwrap();
+        assert!(!args.contains("quokka"), "{args}");
+        assert!(said.contains("/copy/.agents/skills"), "{said}");
+        let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
     /// One too old to list its profiles still gives its models, and what
     /// every Codex can do.
     #[cfg(unix)]

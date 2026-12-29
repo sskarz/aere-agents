@@ -341,6 +341,10 @@ pub struct HarnessSessionState {
     /// the ones `ListModels` answers with (OpenCode's differ by project).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<crate::ModeInfo>,
+    /// Which of the project's instructions this conversation has, for a
+    /// harness that keeps the ones it began with: a hash of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl Thread {

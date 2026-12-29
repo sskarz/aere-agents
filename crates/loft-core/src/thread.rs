@@ -17,6 +17,7 @@ use crate::project_context::{GivenNow, Gives};
 use crate::project_files::{Answers, Brings};
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
+use loft_harness::given::Words;
 use loft_harness::modes::Picked;
 use loft_harness::{
     Brought, HandoffContext, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
@@ -4039,6 +4040,9 @@ impl ThreadActor {
             true => gives.without,
             false => gives.given,
         };
+        if harness.takes().instructions == Some(Words::Text) {
+            self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
+        }
         let opts = self.core.opts();
         let base_env = self.core.env();
         let hcfg = crate::harness_config(&self.core.config(), &self.thread.harness);
@@ -4161,6 +4165,40 @@ impl ThreadActor {
             self.save_thread()?;
         }
         Ok(None)
+    }
+
+    /// The agent starts with `now` as the project's instructions. In a
+    /// conversation that goes on it keeps the ones that began with (Claude
+    /// Code 2.1.358 and Codex 0.180.0 do, until they shorten it): it is told
+    /// of others with the next message.
+    fn keep_instructions(&mut self, now: Option<&str>) {
+        let has = |thread: &Thread, agent: &str| {
+            let session = thread.harness_sessions.get(agent);
+            session.and_then(|s| s.instructions.clone())
+        };
+        let agent = self.thread.harness.0.clone();
+        let goes_on = match self.thread.native_session_id.is_some() {
+            true => Some(has(&self.thread, &agent)),
+            false => self.native_fork_source().0.map(|_| {
+                let parent = self.thread.parent.as_ref();
+                let parent = parent.and_then(|p| self.core.load_thread(&p.thread_id).ok());
+                parent.and_then(|parent| has(&parent, &agent))
+            }),
+        };
+        let print = now.map(crate::project_context::print_of);
+        if goes_on.is_some_and(|had| had != print) {
+            self.add_note(match now {
+                Some(now) => format!(
+                    "[Agentloft: the user changed this project's instructions. These count from \
+                     now on, and none from before:]\n{now}\n[Agentloft: that is all of them.]"
+                ),
+                None => "[Agentloft: the user took this project's instructions away. None from \
+                         before count any more.]"
+                    .to_owned(),
+            });
+        }
+        let session = self.thread.harness_sessions.entry(agent).or_default();
+        session.instructions = print;
     }
 
     /// The agent hears of it with the next message.

@@ -699,8 +699,9 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
 #[tokio::test]
 #[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
 async fn an_agent_gets_what_the_person_gave_the_project() {
-    use loft_harness::given::{Instructions, Skills, SkillsIn};
+    use loft_harness::given::{Instructions, Skills, SkillsIn, Words};
     const WORDS: &str = "Say quokka before you push.";
+    const OTHERS: &str = "Say bilby before you push.";
     const SKILL: &str = "numbat";
     const OWN: &str = "Never wake the wombat.";
     let only = std::env::var("AERE_ONLY").ok();
@@ -734,7 +735,6 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
         let skill = format!("---\nname: {SKILL}\ndescription: How to brush one\n---\nSlowly.\n");
         std::fs::write(folder.join("numbat/SKILL.md"), skill).unwrap();
         let words = computer.path("aere/words.md");
-        std::fs::write(&words, WORDS).unwrap();
         for folder in ["given", "other"] {
             std::fs::create_dir(computer.path(folder)).unwrap();
         }
@@ -742,6 +742,8 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
         let mut resume = None;
         for go in ["it begins", "it goes on", "it was taken away"] {
             let has_it = go != "it was taken away";
+            let now = if go == "it begins" { WORDS } else { OTHERS };
+            std::fs::write(&words, now).unwrap();
             // OpenCode has no such mode: it works like that by itself.
             let mode = (name != "opencode").then_some(PermissionMode::AcceptEdits);
             let mut cfg = computer.session(mode);
@@ -749,7 +751,7 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
             cfg.resume = resume;
             cfg.given = loft_harness::Given {
                 instructions: Some(Instructions {
-                    text: WORDS.into(),
+                    text: now.into(),
                     file: Some(words.clone()),
                 }),
                 folders: vec![computer.path("given")],
@@ -792,11 +794,17 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
                 _ = std::fs::remove_file(file);
             }
             let told = computer.model.turn.lock().unwrap().told.clone();
-            let own = (name != "opencode").then_some(OWN);
-            let given = [WORDS, SKILL].into_iter().filter(|_| has_it);
+            // Claude Code and Codex go on with the words a conversation began
+            // with: the engine tells them of others with a message
+            // (`keep_instructions`), as long as this is so.
+            let keeps_them = agent.takes().instructions == Some(Words::Text);
+            let own = keeps_them.then_some(OWN);
+            let words = if keeps_them { WORDS } else { now };
+            let given = [words, SKILL].into_iter().filter(|_| has_it);
             for what in given.chain(own) {
                 assert!(told.contains(what), "{name}, {go}, {what}: {told}");
             }
+            assert!(!keeps_them || !told.contains(OTHERS), "{name}, {go}");
             resume = session.id.clone();
             assert!(resume.is_some());
             session.close().await;
@@ -911,19 +919,32 @@ async fn a_given_folder_starts_nothing_by_itself() {
             computer.calls(&["nothing"], json!({}));
             let mut session = Session::open(agent, cfg);
             session.turn(&computer).await;
+            // Nor what an agent puts there while it works.
+            write(
+                ".claude/skills/late/SKILL.md",
+                "---\nname: late\ndescription: Bathes an okapi\n---\nSlowly.\n".into(),
+            );
+            session.turn(&computer).await;
             session.turn(&computer).await;
             session.close().await;
+            let told = computer.model.turn.lock().unwrap().told.clone();
+            let brings = ["Brushes one", "okapi"];
+            let is_told = brings.iter().any(|what| told.contains(what));
+            assert!(runs || !is_told, "{}: {told}", name.as_str());
             let ran: Vec<String> = ["a hook", "a server", "a plugin", "words with a hook"]
                 .into_iter()
                 .filter(|by| mark(by).exists())
                 .map(str::to_owned)
                 .collect();
-            assert_eq!(
-                !ran.is_empty(),
-                runs,
-                "{}, {folder}: {ran:?}",
-                name.as_str()
-            );
+            // The project's own folder has these run: this shows what is kept
+            // from the other one.
+            let all: &[&str] = match name.as_str() {
+                "codex" => &["a server"],
+                "claude" => &["a hook", "a server"],
+                _ => &["a server", "a plugin"],
+            };
+            let expected = if runs { all } else { &[] };
+            assert_eq!(ran, expected, "{}, {folder}", name.as_str());
         }
     }
 }
@@ -1009,6 +1030,12 @@ async fn a_given_skill_starts_nothing_by_itself() {
         let told = computer.model.turn.lock().unwrap().told.clone();
         assert!(told.contains("numbat"), "{name}, {files:?}: {told}");
         assert!(!ran.exists(), "{name}, {files:?}");
+        // It would have, had anything run it.
+        if cfg!(unix) {
+            let mut by_hand = std::process::Command::new("sh");
+            by_hand.args(["-c", &touch]).status().unwrap();
+            assert!(ran.exists());
+        }
     }
 }
 

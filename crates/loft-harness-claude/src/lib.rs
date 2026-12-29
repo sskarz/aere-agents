@@ -1343,6 +1343,47 @@ esac; done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// What the person gave the project reaches the program: the words where
+    /// only it reads them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_the_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (log, binary) = (dir.join("told"), dir.join("claude"));
+        let script = loft_harness::fake::recorder(&[], &log);
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.given = loft_harness::Given {
+            instructions: Some(loft_harness::given::Instructions {
+                text: "Say quokka.".into(),
+                file: None,
+            }),
+            folders: vec!["/docs".into()],
+            skills: Some(loft_harness::given::Skills {
+                root: "/copy".into(),
+                folder: "/copy/.claude/skills".into(),
+            }),
+        };
+        let session = ClaudeHarness.open_session(c).unwrap();
+        loft_harness::fake::was_told(&log, &[r#""initialize""#]).await;
+        let told = std::fs::read_to_string(&log).unwrap();
+        let (args, said) = told.split_once('\n').unwrap();
+        assert!(args.contains("--add-dir /copy"), "{args}");
+        assert!(
+            args.contains(r#""additionalDirectories":["/docs"]"#),
+            "{args}"
+        );
+        assert!(!args.contains("quokka"), "{args}");
+        let first = said.lines().next().unwrap();
+        let first: serde_json::Value = serde_json::from_str(first).unwrap();
+        let words = &first["request"]["appendSystemPrompt"];
+        assert_eq!(words, "Say quokka.", "{first}");
+        let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
     #[cfg(unix)]
     #[test]
     fn plan_limits_probe_skips_behaviors_and_reads_rate_limits() {
