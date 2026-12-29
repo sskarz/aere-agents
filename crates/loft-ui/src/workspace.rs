@@ -5787,25 +5787,9 @@ impl WorkspaceView {
                                     )
                                     .children(self.dictation_preview(&thread_id, p))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    // In a narrow column the
-                                                    // model's name gives way,
-                                                    // never the send button.
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .relative()
-                                                    .child(self.sees_the_box(false))
-                                                    .child(self.add_button(&thread_id, p, cx))
-                                                    .child(choices),
-                                            )
-                                            .child(
+                                        div().relative().child(self.sees_the_box(false)).child(
+                                            choices.bar(
+                                                self.add_button(&thread_id, p, cx),
                                                 h_flex()
                                                     .flex_none()
                                                     .gap_2()
@@ -5823,8 +5807,10 @@ impl WorkspaceView {
                                                     .children(
                                                         self.dictation_controls(&thread_id, p, cx),
                                                     )
-                                                    .child(action),
+                                                    .child(action)
+                                                    .into_any_element(),
                                             ),
+                                        ),
                                     )
                                     // Nothing goes on in a project that was put away. (What still
                                     // runs there can be stopped: its button is in the corner.)
@@ -7110,8 +7096,10 @@ fn round_button(
     p: &Palette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
+    let button = div().id(id);
+    #[cfg(all(test, feature = "test-support"))]
+    let button = button.debug_selector(|| id.into());
+    button
         .flex_none()
         .size(px(34.))
         .rounded_full()
