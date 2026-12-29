@@ -10,7 +10,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ask::Ask;
 use crate::forward::Forwards;
-use crate::note::{self, MAX_NOTES, Made, Note};
+use crate::note::{self, MAX_NOTES, MAX_REPORT_NOTES, Made, Note};
+use crate::talk::allowance;
 use crate::text::{quoted, single_line};
 use crate::thread::{self, Left, News, Thread, Turn, WORDS};
 use crate::{
@@ -26,15 +27,20 @@ pub const QUIET: Duration = Duration::from_secs(5);
 pub const MAX_WAIT_FOR_ITS_OWN: Duration = Duration::from_secs(20);
 /// While other threads work, notes wait for them at most this long.
 pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(20);
-/// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever.
+/// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever. Or more,
+/// when they are about many threads (`allowance`).
 pub const MAX_WITHOUT_PERSON: u32 = 6;
-/// Threads that a coordinator starts with nothing from the person between them: each costs them something.
-pub const MAX_STARTS_WITHOUT_PERSON: u32 = 24;
+/// Threads that work side by side and are done this close together count once towards that, as when what they say goes as one message.
+pub const SAME_ROUND: Duration = Duration::from_secs(120);
+/// What stands in the coordinator's chat once that many went.
+pub const THEY_WAIT: &str =
+    "The agents went on by themselves for a while. What the threads say now waits until you write.";
 /// Kept while nobody has written to the coordinator. More than that: the oldest go.
-pub const MAX_CARDS: usize = 60;
+pub const MAX_CARDS: usize = 400;
 /// An absence shorter than this needs no line.
 pub const MIN_AWAY: Duration = Duration::from_secs(60);
-pub const MAX_REPORTS: usize = 20;
+/// More are only kept when each is its thread's latest.
+pub const MAX_REPORTS: usize = 100;
 pub const REPORT_CHARACTERS: usize = 2_000;
 pub const REPORTS_PER_MINUTE: usize = 3;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -45,9 +51,9 @@ const MAX_ASKS: usize = 32;
 const MAX_ASKS_IN_ALL: usize = 100;
 /// Of a chat that has no more than this waiting, an ask gets its card however many there are.
 const ALWAYS_ASKS: usize = 2;
-const MAX_ASKS_AT_ALL: usize = 2 * MAX_ASKS_IN_ALL;
+const MAX_ASKS_AT_ALL: usize = 8 * MAX_ASKS_IN_ALL;
 const ASKS_PER_MINUTE: usize = 30;
-const MAX_NEWS: usize = 200;
+const MAX_NEWS: usize = 1_000;
 const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 
 const DIGEST: &str = "digest";
@@ -210,6 +216,8 @@ pub enum Do {
     Show(Shown),
     /// Send the coordinator a message from [`crate::Source::ThreadUpdates`].
     Tell(String),
+    /// Put a line of Aere's own at the end of the coordinator's chat: for the person, not for its agent.
+    Say { id: Id, text: String },
     /// Give an agent the person's answer.
     Answer {
         chat: Chat,
@@ -234,6 +242,7 @@ impl fmt::Debug for Do {
         match self {
             Self::Show(card) => write!(f, "Show {}", card.id()),
             Self::Tell(text) => write!(f, "Tell, {} bytes", text.len()),
+            Self::Say { id, .. } => write!(f, "Say {id}"),
             Self::Answer { chat, reply, .. } => write!(f, "Answer {chat:?}: {reply:?}"),
             Self::Resolve(thread) => write!(f, "Resolve {thread}"),
             Self::Notify { key, .. } => write!(f, "Notify {}", key.escape_debug()),
@@ -346,11 +355,17 @@ struct Kept {
     is_muted: bool,
     /// The person wrote to the coordinator once: there is a chat for cards.
     has_chat: bool,
-    /// Messages to the coordinator since the person last wrote.
+    /// Messages to the coordinator since the person last wrote. Those that went with the one before aren't counted ([`Round`]).
     told: u32,
-    /// Threads that the coordinator started since then.
+    /// The threads there was something to say about since then.
     #[serde(default)]
-    started: u32,
+    heard_of: BTreeSet<Id>,
+    /// Those the coordinator started since then while it answered a note or a thread, and not the person.
+    #[serde(default)]
+    started_alone: BTreeSet<Id>,
+    /// Its chat says that notes wait for the person.
+    #[serde(default)]
+    said_they_wait: bool,
     /// Of the newest step.
     number: u64,
     #[serde(serialize_with = "without_secrets")]
@@ -411,6 +426,23 @@ impl Away {
     }
 }
 
+/// The newest message that was counted.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+struct Round {
+    since: Duration,
+    /// The threads that were at work beside it, and weren't heard of since: nothing the coordinator did after it made what they say.
+    still_at_work: BTreeSet<Id>,
+}
+
+/// What was counted before the message that is on its way.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+struct Counted {
+    told: u32,
+    round: Option<Round>,
+}
+
 /// Where ids and the marks around threads' words come from: random bytes that nobody can guess.
 pub type Chance = Box<dyn FnMut() -> [u8; 16] + Send>;
 
@@ -443,6 +475,9 @@ pub struct Before {
     asked_at: BTreeMap<Chat, Vec<Duration>>,
     last_artifact: Option<(Id, ArtifactCard)>,
     away_line: Option<Id>,
+    is_by_itself: bool,
+    round: Option<Round>,
+    counted: Option<Counted>,
 }
 
 /// The inbox of one project's coordinator. The crate's page says how to use it.
@@ -460,6 +495,10 @@ pub struct Inbox {
     last_artifact: Option<(Id, ArtifactCard)>,
     /// The newest line about an absence, since the engine started: after a restart it is old news.
     away_line: Option<Id>,
+    /// The newest message to the coordinator was a note or a thread's, not the person's.
+    is_by_itself: bool,
+    round: Option<Round>,
+    counted: Option<Counted>,
 }
 
 impl Inbox {
@@ -487,6 +526,9 @@ impl Inbox {
             asked_at: BTreeMap::new(),
             last_artifact: None,
             away_line: None,
+            is_by_itself: false,
+            round: None,
+            counted: None,
         }
     }
 
@@ -560,6 +602,9 @@ impl Inbox {
             asked_at: self.asked_at.clone(),
             last_artifact: self.last_artifact.clone(),
             away_line: self.away_line,
+            is_by_itself: self.is_by_itself,
+            round: self.round.clone(),
+            counted: self.counted.clone(),
         }
     }
 
@@ -575,6 +620,9 @@ impl Inbox {
             asked_at,
             last_artifact,
             away_line,
+            is_by_itself,
+            round,
+            counted,
         } = before;
         self.kept = kept;
         self.is_unsaved = is_unsaved;
@@ -585,11 +633,14 @@ impl Inbox {
         self.asked_at = asked_at;
         self.last_artifact = last_artifact;
         self.away_line = away_line;
+        self.is_by_itself = is_by_itself;
+        self.round = round;
+        self.counted = counted;
     }
 
-    /// Whether the coordinator may start one more thread before the person writes.
-    pub fn may_start(&self) -> bool {
-        self.kept.started < MAX_STARTS_WITHOUT_PERSON
+    /// Whether the coordinator started the thread while it answered a note or a thread's question, with nothing from the person since.
+    pub fn was_started_alone(&self, thread: Id) -> bool {
+        self.kept.started_alone.contains(&thread)
     }
 
     /// The next thing to do. `None` also while there is something to save: only what is written down may be done.
@@ -603,6 +654,7 @@ impl Inbox {
             && matches!(step.what, Do::Tell(_))
         {
             self.kept.telling = None;
+            self.counted = None;
             self.is_free = false;
         }
         self.pass(now);
@@ -624,7 +676,11 @@ impl Inbox {
                 let left_out = left_out.into_iter();
                 let left_out = left_out.filter(|id| kept.threads.contains_key(id));
                 kept.left_out.extend(left_out);
-                self.kept.told = self.kept.told.saturating_sub(1);
+                match self.counted.take() {
+                    Some(Counted { told, round }) => (self.kept.told, self.round) = (told, round),
+                    // The person wrote meanwhile, or Aere restarted.
+                    None => self.kept.told = self.kept.told.saturating_sub(1),
+                }
                 self.is_free = false;
                 self.fit_notes();
             }
@@ -684,8 +740,9 @@ impl Inbox {
             Event::PersonWrote(chat) => self.person_wrote(chat),
             Event::ThreadWrote => self.something_came(),
             Event::OtherProjectWrote => {
-                self.kept.told = 0;
+                self.start_counting();
                 self.something_came();
+                self.is_by_itself = false;
             }
             Event::CoordinatorRead(reports) => {
                 let is_news = |note: &Note| note.report.is_none_or(|one| !reports.contains(&one));
@@ -783,6 +840,7 @@ impl Inbox {
 
     /// Whatever is due by `now`.
     fn pass(&mut self, now: Duration) {
+        (self.round).take_if(|round| now.saturating_sub(round.since) >= SAME_ROUND);
         let due: Vec<_> = self
             .kept
             .threads
@@ -797,7 +855,14 @@ impl Inbox {
             }
         }
         if self.tells_at().is_some_and(|at| at <= now) {
-            self.tell();
+            if self.may_go_on() {
+                self.tell(now);
+            } else {
+                self.kept.said_they_wait = true;
+                let id = self.id();
+                let text = THEY_WAIT.to_owned();
+                self.step(Do::Say { id, text });
+            }
         }
     }
 
@@ -826,22 +891,35 @@ impl Inbox {
 
     fn person_wrote(&mut self, chat: Chat) {
         self.is_unsaved = true;
-        self.kept.told = 0;
-        self.kept.started = 0;
+        self.start_counting();
         match chat {
             Chat::Thread(thread) => self.forwards.wrote_to(thread),
             Chat::Coordinator => {
                 self.forwards.wrote_to_coordinator();
                 // What the person wrote goes first.
                 self.is_free = false;
+                self.is_by_itself = false;
                 self.last_artifact = None;
                 self.chat_began();
             }
         }
     }
 
+    /// Notes may go again. What there is now is part of what the person wants.
+    fn start_counting(&mut self) {
+        let kept = &mut *self.kept;
+        kept.told = 0;
+        kept.said_they_wait = false;
+        kept.started_alone.clear();
+        let notes = kept.notes.iter().filter(|note| note.artifact.is_none());
+        kept.heard_of = notes.map(|note| note.thread).collect();
+        self.round = None;
+        self.counted = None;
+    }
+
     /// Something that the person didn't write goes to the coordinator.
     fn something_came(&mut self) {
+        self.is_by_itself = true;
         self.forwards.something_came_after();
         self.last_artifact = None;
     }
@@ -1094,7 +1172,9 @@ impl Inbox {
         self.is_unsaved = true;
         let ask = self.kept.asks.remove(index);
         // Its agent goes on with the answer.
-        self.is_free &= ask.chat != Chat::Coordinator;
+        if ask.chat == Chat::Coordinator {
+            (self.is_free, self.is_by_itself) = (false, false);
+        }
         let said = ask.said(&reply);
         self.step(Do::Answer {
             chat: ask.chat,
@@ -1156,8 +1236,8 @@ impl Inbox {
             thread.about = about;
             return;
         }
-        if about.origin == note::Origin::Coordinator {
-            self.kept.started = self.kept.started.saturating_add(1);
+        if about.origin == note::Origin::Coordinator && self.is_by_itself {
+            self.kept.started_alone.insert(id);
         }
         let kind = CardKind::ThreadStarted {
             thread: id,
@@ -1218,7 +1298,7 @@ impl Inbox {
             at,
             is_read,
         });
-        keep_newest(&mut self.kept.reports, MAX_REPORTS);
+        self.fit_reports();
         self.show_kind(CardKind::Report {
             thread: Some(id),
             from: about.label(),
@@ -1228,6 +1308,23 @@ impl Inbox {
         self.news(id, News::Reported);
         self.pass(now);
         Reported::Taken
+    }
+
+    /// The oldest go, but never a thread's latest one.
+    fn fit_reports(&mut self) {
+        let reports = &mut self.kept.reports;
+        let mut over = reports.len().saturating_sub(MAX_REPORTS);
+        if over == 0 {
+            return;
+        }
+        let latest: BTreeMap<Id, u64> = (reports.iter())
+            .map(|report| (report.thread, report.number))
+            .collect();
+        reports.retain(|report| {
+            let goes = over > 0 && latest.get(&report.thread) != Some(&report.number);
+            over -= usize::from(goes);
+            !goes
+        });
     }
 
     /// The last ones, the newest last.
@@ -1570,6 +1667,7 @@ impl Inbox {
             artifact: None,
             at: Some(now),
         });
+        self.kept.heard_of.insert(id);
         self.fit_notes();
     }
 
@@ -1577,7 +1675,12 @@ impl Inbox {
     /// hidden threads, then what is
     /// older than another note about the same thread, so that no thread takes the others' places. The oldest of those.
     fn fit_notes(&mut self) {
-        while self.kept.notes.len() + usize::from(self.leaves_out()) > MAX_NOTES {
+        loop {
+            let count = self.kept.notes.len() + usize::from(self.leaves_out());
+            let has_artifact = || self.kept.notes.iter().any(|note| note.artifact.is_some());
+            if count <= MAX_NOTES || count <= MAX_REPORT_NOTES && !has_artifact() {
+                return;
+            }
             let notes = &self.kept.notes;
             let place = |(at, note): &(usize, &Note)| {
                 let mut later = notes.iter().skip(at + 1);
@@ -1637,7 +1740,7 @@ impl Inbox {
         if !self.kept.has_chat
             || !self.is_free
             || self.kept.telling.is_some()
-            || self.kept.told >= MAX_WITHOUT_PERSON
+            || self.kept.said_they_wait && !self.may_go_on()
             || asks.iter().any(|ask| ask.chat == Chat::Coordinator)
         {
             return None;
@@ -1674,7 +1777,57 @@ impl Inbox {
         Some(waits.fold(first + GATHERS, Duration::max))
     }
 
-    fn tell(&mut self) {
+    /// Whether one more message may go before the person writes.
+    fn may_go_on(&self) -> bool {
+        let Kept {
+            heard_of,
+            started_alone,
+            ..
+        } = &*self.kept;
+        let most = allowance(MAX_WITHOUT_PERSON as usize, heard_of, started_alone);
+        (self.kept.told as usize) < most || self.goes_with_the_last().is_some()
+    }
+
+    /// The threads that the waiting notes are about, when all of them were at work beside the newest message that was counted.
+    fn goes_with_the_last(&self) -> Option<BTreeSet<Id>> {
+        let round = self.round.as_ref()?;
+        let about = self.waiting_threads();
+        (!about.is_empty() && about.is_subset(&round.still_at_work)).then_some(about)
+    }
+
+    fn waiting_threads(&self) -> BTreeSet<Id> {
+        let notes = self.kept.notes.iter();
+        let notes = notes.filter(|note| note.artifact.is_none() && !self.is_hidden(note.thread));
+        notes.map(|note| note.thread).collect()
+    }
+
+    /// One more message goes: it counts, unless it only says what else came of the work that the one before was about.
+    fn count(&mut self, now: Duration) {
+        self.counted = Some(Counted {
+            told: self.kept.told,
+            round: self.round.clone(),
+        });
+        if let Some(about) = self.goes_with_the_last() {
+            // Each only once: what it says next may be about what the coordinator told it.
+            if let Some(round) = &mut self.round {
+                round.still_at_work.retain(|thread| !about.contains(thread));
+            }
+            return;
+        }
+        let about = self.waiting_threads();
+        let threads = self.kept.threads.iter();
+        let at_work = threads.filter(|(id, thread)| {
+            thread.is_at_work() && !thread.is_hidden && !about.contains(id) && !self.is_asking(**id)
+        });
+        self.round = Some(Round {
+            since: now,
+            still_at_work: at_work.map(|(id, _)| *id).collect(),
+        });
+        self.kept.told += 1;
+    }
+
+    fn tell(&mut self, now: Duration) {
+        self.count(now);
         let notes = std::mem::take(&mut self.kept.notes);
         let (held, going): (Vec<_>, Vec<_>) = notes
             .into_iter()
@@ -1688,7 +1841,6 @@ impl Inbox {
         let lines: Vec<&str> = going.iter().map(|note| note.line.as_str()).collect();
         let text = note::message(&lines, !left_out.is_empty(), (self.chance)());
         self.kept.telling = Some((going, left_out));
-        self.kept.told += 1;
         self.is_free = false;
         self.something_came();
         self.step(Do::Tell(text));
@@ -1801,6 +1953,7 @@ mod tests {
             (inbox.is_unsaved, inbox.is_free, inbox.is_chat_on_screen),
             (&inbox.away, inbox.away_line, last),
             (&inbox.forwards, &inbox.asked_at),
+            (inbox.is_by_itself, &inbox.round, &inbox.counted),
         );
         format!("{kept} {rest:?}")
     }

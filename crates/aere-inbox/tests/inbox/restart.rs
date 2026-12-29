@@ -2,13 +2,10 @@
 
 use std::time::Duration;
 
-use aere_inbox::{
-    About, Chat, Event, Inbox, MAX_STARTS_WITHOUT_PERSON, Origin, Press, Reply, Reported, TurnEnd,
-    Typed, Unreadable, Wants,
-};
+use aere_inbox::{Chat, Event, Inbox, Press, Reply, Reported, TurnEnd, Typed, Unreadable, Wants};
 use aere_wire::Question;
 
-use crate::desk::{Desk, about, chance, id, lines, named};
+use crate::desk::{Desk, chance, id, lines, named};
 
 fn open(saved: &[u8]) -> Result<Inbox, Unreadable> {
     Inbox::open(Duration::from_secs(1), saved, 0, &[], chance(9))
@@ -437,33 +434,6 @@ fn a_question_outlives_a_program_that_failed() {
     });
     assert!(!desk.press(thread, "b", Press::Skip));
     assert!(desk.press(thread, "a", Press::Skip));
-}
-
-/// So many threads one after the other with nobody there, then the person is asked.
-#[test]
-fn threads_are_started_only_so_long_without_the_person() {
-    let mut desk = Desk::with_threads(0);
-    let mine = |desk: &mut Desk, number| {
-        let about = About {
-            origin: Origin::Person,
-            ..about(number, "Their own")
-        };
-        let thread = id(number);
-        desk.hear(Event::ThreadStarted { thread, about });
-    };
-    for number in 1..=MAX_STARTS_WITHOUT_PERSON {
-        assert!(desk.inbox.may_start(), "{number}");
-        desk.start(number);
-        mine(&mut desk, 1_000 + number);
-        if number % 5 == 0 {
-            desk.restart();
-        }
-    }
-    assert!(!desk.inbox.may_start());
-    desk.restart();
-    assert!(!desk.inbox.may_start());
-    desk.person_wrote();
-    assert!(desk.inbox.may_start());
 }
 
 /// What was heard for a write that failed is forgotten, all of it.

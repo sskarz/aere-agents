@@ -76,6 +76,8 @@ pub struct Desk {
     pub shown: Vec<Shown>,
     /// What the coordinator's agent was told.
     pub told: Vec<String>,
+    /// The lines of Aere's own in that chat, each once.
+    pub said: BTreeMap<Id, String>,
     pub answers: Vec<(Chat, String, Reply)>,
     pub resolved: Vec<Id>,
     /// Title and body, by key.
@@ -93,6 +95,7 @@ impl Desk {
             now: Duration::from_secs(1_000),
             shown: Vec::new(),
             told: Vec::new(),
+            said: BTreeMap::new(),
             answers: Vec::new(),
             resolved: Vec::new(),
             notices: BTreeMap::new(),
@@ -142,6 +145,9 @@ impl Desk {
                     None => self.shown.push(card),
                 },
                 Do::Tell(text) => self.told.push(text),
+                Do::Say { id, text } => {
+                    self.said.insert(id, text);
+                }
                 Do::Answer {
                     chat,
                     request,

@@ -617,14 +617,14 @@ fn what_is_not_offered_can_not_be_allowed_for_good() {
 }
 
 #[test]
-fn no_more_than_200_questions_have_a_card_however_many_threads_ask() {
-    let mut desk = Desk::with_threads(120);
-    for number in 1..=120 {
+fn no_more_than_800_questions_have_a_card_however_many_threads_ask() {
+    let mut desk = Desk::with_threads(420);
+    for number in 1..=420 {
         for name in ["a", "b"] {
             desk.ask(thread(number), &format!("{name}{number}"), which_day());
         }
     }
-    assert_eq!(desk.shown.len(), 120 + 200);
+    assert_eq!(desk.shown.len(), 420 + 800);
 }
 
 #[test]

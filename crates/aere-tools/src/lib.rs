@@ -154,25 +154,21 @@ impl ArtifactKind {
 
 /// Every limit an agent meets. "Characters" are counted as people count them, unless it says otherwise.
 pub mod limits {
-    /// Threads of a project at once.
-    pub const THREADS: usize = 6;
     pub const THREAD_TITLE: usize = 60;
     /// A message, a question to the coordinator, a report or a thread's task.
     pub const MESSAGE: usize = 8_000;
-    /// Messages one agent sends in a minute.
+    /// Messages one agent sends to the same other one in a minute.
     pub const MESSAGES_A_MINUTE: usize = 3;
     pub const REPORTS_A_MINUTE: usize = 3;
-    /// Messages between agents since the person last wrote.
-    pub const EXCHANGES: usize = 6;
-    /// Messages that wait for one chat.
+    /// Messages of one sender that wait for one chat.
     pub const QUEUED: usize = 5;
-    /// Threads in one plan.
-    pub const PLANNED_THREADS: usize = 6;
+    /// Threads in one plan: the person reads through it.
+    pub const PLANNED_THREADS: usize = 40;
     /// Unicode scalars: the plan's card shows the whole task.
     pub const PLANNED_TASK: usize = 1_000;
     pub const PLANNED_TITLE: usize = 80;
-    /// Reports kept, and shown by one call.
-    pub const REPORTS: usize = 20;
+    /// Reports shown by one call.
+    pub const REPORTS: usize = 100;
 
     /// Questions of one chat that wait for the person.
     pub const QUESTIONS: usize = 3;

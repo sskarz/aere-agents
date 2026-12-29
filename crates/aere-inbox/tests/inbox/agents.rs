@@ -46,7 +46,7 @@ fn an_agent_gets_more_separation_than_the_project_asks_for_and_never_less() {
 fn thread(chat: u32, project: u32) -> Sender {
     Sender {
         chat: id(chat),
-        project: id(project),
+        side: id(project),
         is_coordinator: false,
     }
 }
@@ -99,23 +99,22 @@ fn the_same_message_goes_once() {
 }
 
 #[test]
-fn three_messages_a_minute_from_a_chat_and_to_a_chat() {
+fn three_messages_a_minute_from_a_chat_to_each_other_one() {
     let mut talk = Talk::default();
-    for to in 2..5 {
-        assert_eq!(
-            talk.send(SECOND * to, coordinator(1, 100), id(to), None, "Hi"),
-            Ok(())
-        );
-    }
     let mut send = |second, from, to| {
         let text = format!("Hi at {second}");
         talk.send(SECOND * second, coordinator(from, 100), id(to), None, &text)
     };
-    assert_eq!(send(61, 1, 9), Err(Unsent::TooFast));
-    assert_eq!(send(62, 1, 9), Ok(()), "the first is a minute ago");
-    assert_eq!(send(63, 10, 9), Ok(()));
-    assert_eq!(send(64, 11, 9), Ok(()));
-    assert_eq!(send(65, 12, 9), Err(Unsent::TooFastForIt));
+    for second in 1..=3 {
+        assert_eq!(send(second, 1, 9), Ok(()));
+    }
+    assert_eq!(send(4, 1, 9), Err(Unsent::TooFast));
+    for to in 10..50 {
+        assert_eq!(send(5, 1, to), Ok(()), "all of its threads in one turn");
+        assert_eq!(send(5, to, 1), Ok(()), "and each of them writes to it");
+    }
+    assert_eq!(send(60, 1, 9), Err(Unsent::TooFast));
+    assert_eq!(send(61, 1, 9), Ok(()), "the first is a minute ago");
 }
 
 #[test]
@@ -143,38 +142,99 @@ fn threads_stop_after_six_messages_without_the_person() {
     assert_eq!(slowly.send(thread(3, 100), id(1), None), Ok(()));
 }
 
+/// Two messages for each that takes part. A thread that the coordinator started by itself adds to that only up to a point: one that
+/// answers every question with a new thread would never stop.
 #[test]
-fn two_projects_stop_after_six_messages_both_ways_together() {
+fn threads_that_take_part_may_write_twice_each() {
+    let mut slowly = Slowly::new();
+    let sent = |slowly: &mut Slowly, threads: std::ops::Range<u32>| {
+        let mut count = 0;
+        for _ in 0..3 {
+            for number in threads.clone() {
+                count += usize::from(slowly.send(thread(number, 100), id(1), None).is_ok());
+            }
+        }
+        count
+    };
+    assert_eq!(sent(&mut slowly, 10..50), 80);
+    assert_eq!(slowly.talk.exchanges(id(100)), 80);
+    assert_eq!(slowly.talk.exchanges(id(200)), 0);
+
+    slowly.talk.person_wrote(id(100));
+    for number in 10..50 {
+        slowly.talk.started_alone(id(100), id(number));
+    }
+    assert_eq!(sent(&mut slowly, 10..50), 40);
+    slowly.talk.other_side_wrote(id(100));
+    assert_eq!(
+        sent(&mut slowly, 10..50),
+        40,
+        "they are part of what it asked for"
+    );
+}
+
+#[test]
+fn two_sides_stop_after_twenty_messages_both_ways_together() {
     let (one, two) = (coordinator(1, 100), coordinator(2, 200));
     let mut slowly = Slowly::new();
-    for _ in 0..3 {
+    for _ in 0..Talk::MAX_ACROSS / 2 {
         assert_eq!(slowly.send(one, id(2), Some(id(200))), Ok(()));
         assert_eq!(slowly.send(two, id(1), Some(id(100))), Ok(()));
     }
-    assert_eq!(
-        slowly.send(one, id(2), Some(id(200))),
-        Err(Unsent::WaitsForPerson)
-    );
-    assert_eq!(
-        slowly.send(two, id(1), Some(id(100))),
-        Err(Unsent::WaitsForPerson)
-    );
+    let full = Err(Unsent::AcrossFull);
+    assert_eq!(slowly.send(one, id(2), Some(id(200))), full);
+    assert_eq!(slowly.send(two, id(1), Some(id(100))), full);
     assert_eq!(
         slowly.send(one, id(3), Some(id(300))),
         Ok(()),
         "a third one"
     );
     slowly.talk.person_wrote(id(300));
-    assert_eq!(
-        slowly.send(one, id(2), Some(id(200))),
-        Err(Unsent::WaitsForPerson)
-    );
+    assert_eq!(slowly.send(one, id(2), Some(id(200))), full);
     slowly.talk.person_wrote(id(200));
     assert_eq!(
         slowly.send(one, id(2), Some(id(200))),
         Ok(()),
         "in either of them"
     );
+}
+
+#[test]
+fn one_side_stops_after_sixty_messages_with_all_others() {
+    let mut slowly = Slowly::new();
+    let one = coordinator(1, 100);
+    for other in 0..4 {
+        for _ in 0..Talk::MAX_ACROSS_IN_ALL / 8 {
+            let to = id(200 + other);
+            assert_eq!(slowly.send(one, to, Some(to)), Ok(()));
+            // A chat outside projects is a side of its own.
+            let back = coordinator(200 + other, 200 + other);
+            assert_eq!(slowly.send(back, id(1), Some(id(100))), Ok(()));
+        }
+    }
+    for _ in 0..4 {
+        let to = id(300);
+        assert_eq!(slowly.send(one, to, Some(to)), Ok(()));
+    }
+    let to = id(301);
+    let full = Err(Unsent::AcrossInAllFull);
+    assert_eq!(slowly.send(one, to, Some(to)), full);
+    let other = coordinator(5, 500);
+    assert_eq!(slowly.send(other, to, Some(to)), Ok(()), "not its side");
+    slowly.talk.person_wrote(id(100));
+    assert_eq!(slowly.send(one, to, Some(to)), Ok(()));
+}
+
+#[test]
+fn what_goes_to_another_side_is_not_counted_in_the_project() {
+    let mut slowly = Slowly::new();
+    for _ in 0..Talk::MAX_EXCHANGES {
+        assert_eq!(slowly.send(thread(3, 100), id(2), Some(id(200))), Ok(()));
+        assert_eq!(slowly.send(thread(3, 100), id(1), None), Ok(()));
+    }
+    let more = slowly.send(thread(3, 100), id(1), None);
+    assert_eq!(more, Err(Unsent::WaitsForPerson));
+    assert_eq!(slowly.send(thread(3, 100), id(2), Some(id(200))), Ok(()));
 }
 
 #[test]

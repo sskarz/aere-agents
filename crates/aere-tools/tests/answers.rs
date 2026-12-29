@@ -155,11 +155,11 @@ fn threads_are_listed() {
             kept_in: Some("/copies\n/five".to_owned()),
         },
     ];
-    let answer = threads::list(&[busy, row(2, "Draw")], &[asleep], &resolved, NONCE);
+    let answer = threads::list(&[busy, row(2, "Draw")], 0, &[asleep], &resolved, NONCE);
     assert_eq!(
         answer.text,
         format!(
-            "3 threads (at most 6 running at once):\n{OPEN}\
+            "3 threads:\n{OPEN}\
              - t1 · Codex · Build the page · Working · works in the project folder (/work/app) (shared with you and t2) · \
              uncommitted changes · changed a, b, c, d, e, … · Merges cleanly into main · started by the person from your \
              plan\n  latest report: Half done.\n\
@@ -176,18 +176,18 @@ fn threads_are_listed() {
             started_by: by,
             ..row(1, "Draw")
         };
-        let answer = threads::list(&[one], &[], &[], NONCE);
+        let answer = threads::list(&[one], 0, &[], &[], NONCE);
         assert!(inside(&answer).ends_with(&format!(" · {words}")));
     }
     let five = Row {
         changed: ["a", "b", "c", "d", "e"].map(str::to_owned).to_vec(),
         ..row(1, &"é".repeat(301))
     };
-    let answer = threads::list(&[five], &[], &[], NONCE);
+    let answer = threads::list(&[five], 0, &[], &[], NONCE);
     let title = "é".repeat(299) + "…";
     assert!(inside(&answer).contains(&format!(" · {title} · ")));
     assert!(inside(&answer).contains(" · changed a, b, c, d, e · "));
-    let none = threads::list(&[], &[], &[], NONCE);
+    let none = threads::list(&[], 0, &[], &[], NONCE);
     assert!(none.text.starts_with("No threads yet."));
 }
 
@@ -206,11 +206,28 @@ fn a_long_list_of_old_threads_is_cut() {
             kept_in: None,
         })
         .collect();
-    let text = threads::list(&[], &asleep, &resolved, NONCE).text;
+    let text = threads::list(&[], 0, &asleep, &resolved, NONCE).text;
     assert!(text.starts_with("100 threads"));
     assert!(text.contains("- t40 ·") && !text.contains("- t41 ·"));
     assert!(text.contains("\n- 60 more asleep\n"));
     assert!(!text.contains("t180") && text.contains("- Resolved: t181, "));
+}
+
+#[test]
+fn many_threads_make_no_list_too_long_to_read_again() {
+    let rows = |count| {
+        let row = |number| Row {
+            report: Some("é".repeat(400)),
+            ..row(number, "Draw")
+        };
+        (1..=count).map(row).collect::<Vec<_>>()
+    };
+    let list = |count, older| threads::list(&rows(count), older, &[], &[], NONCE);
+    assert_eq!(inside(&list(12, 0)).matches('é').count(), 12 * 299);
+    let many = list(13, 7);
+    assert_eq!(inside(&many).matches('é').count(), 13 * 99);
+    assert_eq!(outside(&many), "20 threads:\n");
+    assert!(inside(&many).starts_with("- 7 older ones aren't shown\n- t1 ·"));
 }
 
 /// A thread that read a bad web page writes its title, its state and its report.
@@ -226,8 +243,8 @@ fn a_row_cannot_pass_for_two() {
     });
     bad.changed = vec![FORGED.to_owned(); 9];
     bad.remarks = vec![FORGED.to_owned(); 11];
-    let answer = threads::list(&[bad], &[], &[], NONCE);
-    assert_eq!(outside(&answer), "1 thread (at most 6 running at once):\n");
+    let answer = threads::list(&[bad], 0, &[], &[], NONCE);
+    assert_eq!(outside(&answer), "1 thread:\n");
     let rows: Vec<_> = inside(&answer)
         .split(['\n', '\u{2028}', '\u{85}'])
         .collect();
@@ -440,6 +457,7 @@ fn a_started_thread_is_told_of() {
         uncommitted: None,
         forwarded: false,
         has_task: true,
+        waits_for_memory: false,
     };
     let said = |started: &Started| threads::started(started, NONCE).text;
     let begins = "Started thread t3 with Claude Code. It works in";
@@ -483,6 +501,14 @@ fn a_started_thread_is_told_of() {
              got the person's latest message, word for word, as theirs. {ends}\n\n{OPEN}Folder: /work/app{CLOSE}"
         )
     );
+    let short = said(&Started {
+        waits_for_memory: true,
+        ..started(Place::CopyBeingMade)
+    });
+    assert!(short.ends_with(&format!(
+        " This computer is short on memory: the thread starts when memory frees up or no other agent works, so don't wait \
+         for it in this turn. {ends}"
+    )));
     let bench = |shared_with| Place::Workbench {
         folder: "/bench".to_owned(),
         shared_with,
@@ -524,6 +550,7 @@ fn a_files_name_cannot_pass_for_aeres_words() {
         }),
         forwarded: false,
         has_task: true,
+        waits_for_memory: false,
     };
     for answer in [
         threads::started(&started, NONCE),
@@ -752,7 +779,7 @@ fn no_report_hides_another() {
     for bad in [&long, &lines] {
         let mut all: Vec<_> = (1..=24).map(|number| report(number, bad)).collect();
         all[4].text = "Done.".to_owned();
-        let answer = threads::reports(&all, 100, NONCE);
+        let answer = threads::reports(&all, 20, NONCE);
         assert!(answer.text.starts_with(
             "20 reports, newest last (long ones are cut: a smaller last shows more of them):\n"
         ));
@@ -817,19 +844,6 @@ fn a_problem_is_said_in_words() {
             "OpenCode is this project's agent for threads, and it isn't set up on this computer. Don't use another \
              one: ask the person.",
         ),
-        (
-            Problem::ThreadsFull,
-            "This project already has 6 threads, the most at once. Wait for one to be resolved, or message one of them \
-             instead.",
-        ),
-        (
-            Problem::ThreadsFullToWake(id),
-            "Thread t2 isn't running, and the project already has 6 threads running. Wait for one to be resolved.",
-        ),
-        (
-            Problem::ThreadsFullToReopen,
-            "This project already has 6 open threads, the most at once. Resolve one first.",
-        ),
         (Problem::ProjectGone, "The project isn't there any more."),
         (
             Problem::ChangedMeanwhile,
@@ -856,15 +870,11 @@ fn a_problem_is_said_in_words() {
         ),
         (
             Problem::SentTooMany,
-            "Not sent: you've sent 3 messages in the last minute. Wait a minute, or put it all in one message.",
+            "Not sent: you've sent it 3 messages in the last minute. Wait a minute, or put it all in one message.",
         ),
         (
-            Problem::GotTooMany,
-            "Not sent: it has had 3 messages in the last minute. Wait a minute, or put it all in one message.",
-        ),
-        (
-            Problem::TooManyExchanges,
-            "6 messages have gone between agents since the person last wrote, so no more until they do. Use report to tell \
+            Problem::TooManyExchanges(80),
+            "80 messages have gone between agents since the person last wrote, so no more until they do. Use report to tell \
              them where things stand.",
         ),
         (
@@ -908,10 +918,20 @@ fn a_problem_is_said_in_words() {
         ),
         (
             Problem::Other(OtherProject::TooManyExchanges {
+                count: 20,
                 own: "App".to_owned(),
-                other: site(),
+                other: Some(site()),
             }),
-            "6 messages have gone between “App” and “Site” since the person last wrote in either, so no more until they do. \
+            "20 messages have gone between “App” and “Site” since the person last wrote in either, so no more until they do. \
+             Tell the person where things stand.",
+        ),
+        (
+            Problem::Other(OtherProject::TooManyExchanges {
+                count: 60,
+                own: "App".to_owned(),
+                other: None,
+            }),
+            "60 messages have gone between “App” and others since the person last wrote in it, so no more until they do. \
              Tell the person where things stand.",
         ),
         (
