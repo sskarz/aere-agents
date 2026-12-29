@@ -130,20 +130,23 @@ fn files_kept(takes: &Takes) -> Option<String> {
     })
 }
 
-/// The files in chats' own folders, and whether there are more than that.
-pub fn files_of<'a>(all: impl IntoIterator<Item = &'a Loses>) -> (u32, bool) {
-    let add =
-        |(files, has_more), loses: &Loses| (files + loses.files, has_more | loses.has_more_files);
-    all.into_iter().fold((0, false), add)
+/// The files in chats' own folders that go with them.
+pub fn files_of<'a>(all: impl IntoIterator<Item = &'a Loses>) -> u32 {
+    let go = all.into_iter().filter(|loses| !loses.has_more_files);
+    go.map(|loses| loses.files).sum()
 }
 
-/// Those go with a chat that is deleted.
-fn files_go(loses: &Loses) -> Option<String> {
-    match files_of([loses]) {
-        (0, _) => None,
-        (1, false) => Some("Its file is deleted with it.".into()),
-        (n, false) => Some(format!("Its {n} files are deleted with it.")),
-        (n, true) => Some(format!("Its files, more than {n}, are deleted with it.")),
+/// What becomes of the files in a chat's own folder.
+fn its_files(takes: &Takes) -> Option<String> {
+    let (loses, place) = (&takes.loses, &takes.kept_in);
+    match loses.files {
+        0 if loses.has_more_files => Some(format!("Its files are kept in {place}.")),
+        n if loses.has_more_files => {
+            Some(format!("Its files, more than {n}, are kept in {place}."))
+        }
+        0 => None,
+        1 => Some("Its file is deleted with it.".into()),
+        n => Some(format!("Its {n} files are deleted with it.")),
     }
 }
 
@@ -171,7 +174,7 @@ pub fn question(going: &[Going]) -> String {
     said.extend(loss(called, &takes.loses));
     match called {
         Called::Chat { .. } => {
-            said.extend(files_go(&takes.loses));
+            said.extend(its_files(takes));
             said.extend(own_copies(&takes.keepers));
         }
         Called::Thread { .. } => {
@@ -207,12 +210,20 @@ fn question_of_several(going: &[Going]) -> String {
     }
     said.extend(starts_over(sum(|l| l.unsaved)));
     match files_of(going.iter().map(|one| &one.takes.loses)) {
-        (0, _) => {}
-        (1, false) => said.push("Their file is deleted with them.".into()),
-        (n, false) => said.push(format!("Their {n} files are deleted with them.")),
-        (n, true) => said.push(format!(
-            "Their files, more than {n}, are deleted with them."
-        )),
+        0 => {}
+        1 => said.push("Their file is deleted with them.".into()),
+        n => said.push(format!("Their {n} files are deleted with them.")),
+    }
+    let kept = || (going.iter().map(|one| &one.takes)).filter(|takes| takes.loses.has_more_files);
+    if let Some(first) = kept().next() {
+        let (n, place) = (
+            kept().map(|takes| takes.loses.files).sum::<u32>(),
+            &first.kept_in,
+        );
+        said.push(match n {
+            0 => format!("Other files are kept in {place}."),
+            n => format!("More than {n} files are kept in {place}."),
+        });
     }
     said.join(" ")
 }
@@ -265,7 +276,7 @@ impl Line {
 /// `files`: those that go too.
 pub fn line(
     called: &[Called],
-    files: (u32, bool),
+    files: u32,
     copies_kept: u32,
     keepers: &[HarnessId],
     deleters: &[HarnessId],
@@ -275,7 +286,7 @@ pub fn line(
     let mut line = match called {
         [Called::Chat { title, .. }] => {
             let title = title.trim();
-            let most = if kept.is_some() || files.0 > 0 {
+            let most = if kept.is_some() || files > 0 {
                 ON_FULL_LINE
             } else {
                 ON_LINE
@@ -303,11 +314,10 @@ pub fn line(
     };
     let its = if called.len() == 1 { "its " } else { "" };
     match files {
-        (0, _) => {}
-        (1, false) if called.len() > 1 => line.after.push_str(" and 1 file"),
-        (1, false) => line.after.push_str(" and its file"),
-        (n, false) => line.after.push_str(&format!(" and {its}{n} files")),
-        (n, true) => (line.after).push_str(&format!(" and more than {n} files")),
+        0 => {}
+        1 if called.len() > 1 => line.after.push_str(" and 1 file"),
+        1 => line.after.push_str(" and its file"),
+        n => line.after.push_str(&format!(" and {its}{n} files")),
     }
     if copies_kept > 0 {
         let copies = some(copies_kept, "copy", "copies");
@@ -552,11 +562,11 @@ mod tests {
     fn the_line_says_what_went_and_what_stays() {
         let codex = [HarnessId("codex".into())];
         let whole = |called: &[Called], copies, keepers: &[_]| {
-            line(called, (0, false), copies, keepers, &[]).whole()
+            line(called, 0, copies, keepers, &[]).whole()
         };
         assert_eq!(whole(&[chat("Fix export")], 0, &[]), "Deleted “Fix export”");
         assert_eq!(
-            line(&[chat("Fix export")], (0, false), 0, &[], &[]).struck,
+            line(&[chat("Fix export")], 0, 0, &[], &[]).struck,
             "Fix export"
         );
         assert_eq!(
@@ -579,7 +589,7 @@ mod tests {
         let [codex, opencode] = ["codex", "opencode"].map(|id| HarnessId(id.into()));
         let one = [codex.clone()];
         let whole = |called: &[Called], copies, deleters: &[_]| {
-            line(called, (0, false), copies, &[], deleters).whole()
+            line(called, 0, copies, &[], deleters).whole()
         };
         assert_eq!(
             whole(&[chat("Fix export")], 0, &one),
@@ -606,7 +616,7 @@ mod tests {
             "Deleted t3 · 1 copy kept. Codex deletes its own chat too."
         );
         // What stays is what counts.
-        let both = line(&[chat("a")], (0, false), 0, &one, &one).whole();
+        let both = line(&[chat("a")], 0, 0, &one, &one).whole();
         assert_eq!(both, "Deleted “a”. Codex keeps its own copy.");
     }
 
@@ -632,9 +642,24 @@ mod tests {
             asked(files(1, false)),
             "Delete “a”? Its file is deleted with it."
         );
+        let mut many = files(50_000, true);
+        many.kept_in = "~/.aere/kept".into();
         assert_eq!(
-            asked(files(50_000, true)),
-            "Delete “a”? Its files, more than 50000, are deleted with it."
+            asked(many.clone()),
+            "Delete “a”? Its files, more than 50000, are kept in ~/.aere/kept."
+        );
+        many.loses.files = 0;
+        assert_eq!(
+            asked(many.clone()),
+            "Delete “a”? Its files are kept in ~/.aere/kept."
+        );
+        many.loses.files = 50_000;
+        assert_eq!(files_of([&many.loses, &files(2, false).loses]), 2);
+        let some = [going(chat("a"), many), going(chat("b"), files(2, false))];
+        assert_eq!(
+            question(&some),
+            "Delete 2 chats? Their 2 files are deleted with them. More than 50000 files are \
+             kept in ~/.aere/kept."
         );
         let two = [one, going(chat("b"), files(1, false))];
         assert_eq!(
@@ -644,25 +669,18 @@ mod tests {
         let whole =
             |called: &[Called], files, keepers: &[_]| line(called, files, 0, keepers, &[]).whole();
         let fix = [chat("Fix export")];
+        assert_eq!(whole(&fix, 1, &[]), "Deleted “Fix export” and its file");
         assert_eq!(
-            whole(&fix, (1, false), &[]),
-            "Deleted “Fix export” and its file"
-        );
-        assert_eq!(
-            whole(&fix, (3, false), &codex),
+            whole(&fix, 3, &codex),
             "Deleted “Fix export” and its 3 files. Codex keeps its own copy."
         );
         assert_eq!(
-            whole(&fix, (9, true), &[]),
-            "Deleted “Fix export” and more than 9 files"
-        );
-        assert_eq!(
-            line(&fix, (3, false), 0, &[], &codex).whole(),
+            line(&fix, 3, 0, &[], &codex).whole(),
             "Deleted “Fix export” and its 3 files. Codex deletes its own copy too."
         );
         let both = [chat("a"), chat("b")];
-        assert_eq!(whole(&both, (1, false), &[]), "Deleted 2 chats and 1 file");
-        assert_eq!(whole(&both, (4, false), &[]), "Deleted 2 chats and 4 files");
+        assert_eq!(whole(&both, 1, &[]), "Deleted 2 chats and 1 file");
+        assert_eq!(whole(&both, 4, &[]), "Deleted 2 chats and 4 files");
     }
 
     #[test]

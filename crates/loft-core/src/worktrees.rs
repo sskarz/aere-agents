@@ -5,17 +5,17 @@
 //! base (`crate::cleanup`), and made again by the next message.
 
 use crate::deleting::Copies;
+use crate::forks::native_parent;
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ForkKind, ForkSource, ItemBody, ItemStatus, ProjectId,
-    RequestStatus, Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus,
-    WorktreeBase,
+    ErrorBody, ErrorCode, Event, ForkSource, ItemBody, ItemStatus, ProjectId, RequestStatus,
+    Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnId, TurnStatus, WorktreeBase,
 };
 use loft_store::now_ms;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -425,15 +425,22 @@ impl Core {
         if thread.status != ThreadStatus::Archived {
             return Ok(Response::Thread { thread });
         }
-        // (Deleting it waits for this too.)
+        // It doesn't go for good meanwhile.
+        let _last = self.deleting.last.lock().await;
+        thread = self.load_thread(id)?;
         let making = match thread.workspace {
-            ThreadWorkspace::Worktree { .. } => {
+            ThreadWorkspace::Worktree { .. } | ThreadWorkspace::Workbench { .. } => {
                 let making = self.worktree_lock.lock().await;
+                // (That can take a while.)
                 thread = self.load_thread(id)?;
                 Some(making)
             }
             _ => None,
         };
+        // Another window was faster.
+        if thread.status != ThreadStatus::Archived {
+            return Ok(Response::Thread { thread });
+        }
         if let ThreadWorkspace::Worktree { path, branch, base } = &thread.workspace
             && !Path::new(path).exists()
         {
@@ -461,13 +468,12 @@ impl Core {
                 };
             }
         }
-        drop(making);
         if let ThreadWorkspace::Workbench { path, parts } = thread.workspace.clone()
             && !Path::new(&path).exists()
         {
-            let _guard = self.worktree_lock.lock().await;
             Box::pin(self.bench_again(&mut thread, path, parts)).await?;
         }
+        drop(making);
         thread.status = self.status_at_rest(&thread)?;
         thread.updated_at_ms = now_ms();
         self.save_thread(&thread)?;
@@ -671,20 +677,36 @@ impl Core {
         id: &ThreadId,
         copies: &mut Copies,
     ) -> CoreResult<()> {
-        let there = |core: &Self| {
-            core.with_store(|s| s.thread_even_aside(id))?
-                .ok_or_else(not_found)
-        };
-        there(self)?;
+        self.thread_even_aside(id)?;
         self.stop_thread_actor(id).await?;
-        self.keep_for_forks_of(id).await;
+        self.keep_sources_of(id).await;
         // From here on it has no actor that would write it anew.
         let _last = self.deleting.last.lock().await;
-        let mut thread = there(self)?;
+        self.delete_stopped(id, copies, |_| true).await.map(drop)
+    }
+
+    fn thread_even_aside(&self, id: &ThreadId) -> CoreResult<Thread> {
+        self.with_store(|s| s.thread_even_aside(id))?
+            .ok_or_else(not_found)
+    }
+
+    /// Thread `id`, which nobody works on any more, goes, if `goes` still says
+    /// so: whether it did. `last` is held.
+    async fn delete_stopped(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        copies: &mut Copies,
+        goes: impl Fn(&Thread) -> bool,
+    ) -> CoreResult<bool> {
+        let mut thread = self.thread_even_aside(id)?;
         if thread.workspace != ThreadWorkspace::Local {
             // Its folders may be on their way: they go with it.
             drop(self.worktree_lock.lock().await);
-            thread = there(self)?;
+            thread = self.thread_even_aside(id)?;
+        }
+        if !goes(&thread) {
+            self.sites.stays(id);
+            return Ok(false);
         }
         self.commit(self.end_what_ran(id)?)?;
         let project = self.with_store(|s| s.project_even_aside(&thread.project_id))?;
@@ -780,6 +802,7 @@ impl Core {
             Ok(())
         })
         .await;
+        self.tell_forks_of(id).await;
         self.commit(vec![Event::ThreadDeleted {
             thread_id: id.clone(),
         }])?;
@@ -788,31 +811,57 @@ impl Core {
         self.media.thread_deleted(id);
         self.who_pays.forget_chat(id);
         self.browser_thread_deleted(id);
-        Ok(())
+        Ok(true)
     }
 
-    /// The chat `id` goes for good: its forks keep what they need of it.
-    async fn keep_for_forks_of(self: &Arc<Self>, id: &ThreadId) {
-        let is_from = |t: &Thread| {
-            (t.parent.as_ref()).is_some_and(|p| p.thread_id == *id && p.kind == ForkKind::Native)
+    /// The chat `id` goes for good: for an agent that wasn't there, its forks
+    /// keep what was said in it. (`last` is held: none of them goes meanwhile.)
+    async fn tell_forks_of(self: &Arc<Self>, id: &ThreadId) {
+        let core = self.clone();
+        let of = id.clone();
+        let tell = move || {
+            let all = core.with_store(|s| s.threads_and_aside())?;
+            let told = needed(&all, |t| core.deleting.goes_too(t));
+            let mut said: HashMap<Option<&TurnId>, Option<String>> = HashMap::new();
+            for fork in all.iter().filter(|t| told.contains(&t.id)) {
+                let Some(from) = native_parent(fork).filter(|p| p.thread_id == of) else {
+                    continue;
+                };
+                if core.with_store(|s| s.context_summary(&fork.id))?.is_some() {
+                    continue;
+                }
+                let text = match said.entry(from.turn_id.as_ref()) {
+                    Entry::Occupied(there) => there.into_mut(),
+                    Entry::Vacant(new) => new.insert(core.inherited(fork, true)?),
+                };
+                if let Some(text) = text.clone() {
+                    core.add_summary(&fork.id, text)?;
+                }
+            }
+            CoreResult::Ok(())
         };
+        let told = tokio::task::spawn_blocking(tell).await;
+        if let Err(err) = told.map_err(internal).flatten() {
+            tracing::warn!(thread = %id, err = %err.message, "its forks don't know what was said in it");
+        }
+    }
+
+    /// The chat `id` goes for good: for the agent that was there, its forks
+    /// that haven't begun keep where they go on from.
+    async fn keep_sources_of(self: &Arc<Self>, id: &ThreadId) {
+        let is_from = |t: &Thread| native_parent(t).is_some_and(|p| p.thread_id == *id);
         let all = self.with_store(|s| s.threads_and_aside());
         for fork in all.unwrap_or_default().into_iter().filter(is_from) {
             if self.deleting.goes_too(&fork) {
                 continue;
             }
-            if let Err(err) = self.keep_for(&fork).await {
+            if let Err(err) = self.keep_source_of(&fork).await {
                 tracing::warn!(thread = %fork.id, err = %err.message, "it doesn't know what it was forked from");
             }
         }
     }
 
-    async fn keep_for(self: &Arc<Self>, fork: &Thread) -> CoreResult<()> {
-        // For an agent that wasn't there.
-        if let Some(item) = self.summary_to_add(fork, true)? {
-            self.commit(vec![Event::ItemUpserted { item }])?;
-        }
-        // For the one that was, if it hasn't begun.
+    async fn keep_source_of(self: &Arc<Self>, fork: &Thread) -> CoreResult<()> {
         let Some(source) = self.source_to_keep(fork) else {
             return Ok(());
         };
@@ -881,11 +930,13 @@ impl Core {
             return 0;
         }
         let cutoff = now_ms() - i64::from(days) * 24 * 60 * 60 * 1000;
+        // Archiving stamps `updated_at_ms`.
+        let is_expired =
+            |t: &Thread| t.status == ThreadStatus::Archived && t.updated_at_ms < cutoff;
         let expired: Vec<(ThreadId, ProjectId)> = match self.with_store(|s| s.threads()) {
             Ok(threads) => threads
                 .into_iter()
-                // Archiving stamps `updated_at_ms`.
-                .filter(|t| t.status == ThreadStatus::Archived && t.updated_at_ms < cutoff)
+                .filter(is_expired)
                 .map(|t| (t.id, t.project_id))
                 .collect(),
             Err(_) => return 0,
@@ -901,10 +952,18 @@ impl Core {
                         new.insert(its)
                     }
                 };
-                self.delete_thread_with(&id, copies).await
+                // Those before it took their time: it may be out of the
+                // archive, and stays so.
+                if !is_expired(&self.load_thread(&id)?) {
+                    return Ok(false);
+                }
+                self.stop_thread_actor(&id).await?;
+                self.keep_sources_of(&id).await;
+                let _last = self.deleting.last.lock().await;
+                self.delete_stopped(&id, copies, is_expired).await
             };
             match goes.await {
-                Ok(()) => deleted += 1,
+                Ok(is_gone) => deleted += usize::from(is_gone),
                 Err(err) => {
                     tracing::warn!(thread = %id.as_str(), err = %err.message, "couldn't delete expired archived thread")
                 }
@@ -912,7 +971,7 @@ impl Core {
         }
         // Where the files are that nobody was asked about.
         for copies in copies.values() {
-            self.say_to_a_window(copies.notice());
+            self.say_settled(None, copies.notice());
         }
         if deleted > 0 {
             tracing::info!(deleted, days, "deleted expired archived threads");
@@ -951,6 +1010,24 @@ impl Core {
             }
         })
     }
+}
+
+/// Who of `all` is told what was said in the chat it is from, when that goes:
+/// every native fork that stays, and those between it and that chat, from
+/// which it gets that in turn when they go themselves.
+fn needed(all: &[Thread], goes: impl Fn(&Thread) -> bool) -> HashSet<&ThreadId> {
+    let by_id: HashMap<_, _> = all.iter().map(|t| (&t.id, t)).collect();
+    let mut needed = HashSet::new();
+    for stays in all.iter().filter(|t| !goes(t)) {
+        let mut next = Some(stays);
+        while let Some(fork) = next
+            && let Some(parent) = native_parent(fork)
+            && needed.insert(&fork.id)
+        {
+            next = by_id.get(&parent.thread_id).copied();
+        }
+    }
+    needed
 }
 
 /// Whether the folder `thread` works in has its name, and none of `others`
