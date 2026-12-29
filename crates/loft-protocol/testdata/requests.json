@@ -99,6 +99,7 @@
     {"op": "resume_at_reset", "thread_id": "$THREAD", "on": true},
     {"op": "hand_off", "thread_id": "$THREAD", "to": "fake"},
     {"op": "interrupt", "thread_id": "$THREAD"},
+    {"op": "stop_work", "thread_id": "$THREAD"},
     {"op": "stop_subagent", "thread_id": "$THREAD", "item_id": "00000000-0000-4000-8000-000000000000"},
     {"op": "respond_request", "thread_id": "$THREAD", "request_id": "00000000-0000-4000-8000-000000000000", "decision": "allow_once"},
     {"op": "list_threads", "from": "$THREAD"},

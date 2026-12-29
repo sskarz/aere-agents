@@ -14,13 +14,16 @@ const AGAIN: &str = include_str!("../../../fixtures/opencode-2.7.0-helper-goes-o
 
 /// What the thread shows: each row with how it is, its steps under it.
 #[derive(Default)]
-struct Shown {
+pub(in crate::translate) struct Shown {
     rows: Vec<Row>,
-    waits_for: Vec<Vec<String>>,
-    asked: Vec<(String, String)>,
+    pub(in crate::translate) waits_for: Vec<Vec<String>>,
+    pub(in crate::translate) asked: Vec<(String, String)>,
+    /// How each turn is, or ended.
+    pub(in crate::translate) turns: Vec<TurnStatus>,
+    pub(in crate::translate) notices: Vec<String>,
 }
 
-struct Row {
+pub(in crate::translate) struct Row {
     id: String,
     parent: Option<String>,
     text: String,
@@ -30,7 +33,7 @@ struct Row {
 }
 
 impl Shown {
-    fn hears(&mut self, out: &[Out]) {
+    pub(in crate::translate) fn hears(&mut self, out: &[Out]) {
         for event in out.iter().filter_map(|out| match out {
             Out::Event(event) => Some(event.clone()),
             _ => None,
@@ -91,6 +94,16 @@ impl Shown {
                     }
                 }
                 HarnessEvent::BackgroundTasks(tasks) => self.waits_for.push(tasks),
+                HarnessEvent::TurnStarted => {
+                    if self.turns.last() != Some(&TurnStatus::Running) {
+                        self.turns.push(TurnStatus::Running);
+                    }
+                }
+                HarnessEvent::TurnCompleted { status, .. } => {
+                    assert_eq!(self.turns.pop(), Some(TurnStatus::Running));
+                    self.turns.push(status);
+                }
+                HarnessEvent::Notice { text, .. } => self.notices.push(text),
                 HarnessEvent::RequestOpened {
                     title,
                     related_item,
@@ -101,9 +114,15 @@ impl Shown {
         }
     }
 
-    fn row(&mut self, id: &str) -> &mut Row {
+    pub(in crate::translate) fn row(&mut self, id: &str) -> &mut Row {
         let found = self.rows.iter_mut().find(|row| row.id == id);
         found.unwrap_or_else(|| panic!("no row {id}"))
+    }
+
+    /// The call whose row says this.
+    pub(in crate::translate) fn row_of(&self, text: &str) -> String {
+        let row = self.rows.iter().find(|row| row.text == text);
+        row.unwrap_or_else(|| panic!("no row {text}")).id.clone()
     }
 
     /// Those under `parent`, what is under them moved in.
@@ -121,12 +140,12 @@ impl Shown {
         lines
     }
 
-    fn all(&self) -> Vec<String> {
+    pub(in crate::translate) fn all(&self) -> Vec<String> {
         self.under(None, 0)
     }
 }
 
-fn opencode() -> Translator {
+pub(in crate::translate) fn opencode() -> Translator {
     let cwd = "/work/project".into();
     let mut t = Translator::new("OpenCode", cwd, None, None, None, vec![]);
     t.id = HarnessId::OPENCODE.into();
@@ -134,7 +153,12 @@ fn opencode() -> Translator {
 }
 
 /// Says each line of `recording` until `stop` is in one, that one too.
-fn says(t: &mut Translator, shown: &mut Shown, lines: &mut std::str::Lines, stop: &str) {
+pub(in crate::translate) fn says(
+    t: &mut Translator,
+    shown: &mut Shown,
+    lines: &mut std::str::Lines,
+    stop: &str,
+) {
     for line in lines.by_ref() {
         let out = t.on_line(line);
         shown.hears(&out);
@@ -150,7 +174,7 @@ fn says(t: &mut Translator, shown: &mut Shown, lines: &mut std::str::Lines, stop
     assert!(stop.is_empty(), "{stop} wasn't said");
 }
 
-fn begins() -> (Translator, Shown) {
+pub(in crate::translate) fn begins() -> (Translator, Shown) {
     let mut t = opencode();
     let asks = t.initialize();
     assert_eq!(
@@ -256,11 +280,13 @@ fn a_helper_with_more_to_do_is_told_under_the_newer_step() {
     assert_eq!(waited, ["Read the notes", "Once more"]);
 }
 
-/// OpenCode stops only its own answer.
+/// One without `session/close` stops only its own answer.
 #[test]
 fn a_helper_works_on_after_a_stop() {
     let (mut t, mut shown) = begins();
-    let mut lines = STOP.lines();
+    let cannot_close = STOP.replace(r#""close":{},"#, "");
+    assert_ne!(cannot_close, STOP);
+    let mut lines = cannot_close.lines();
     says(&mut t, &mut shown, &mut lines, r#""text":"here ""#);
     shown.hears(&t.interrupt());
     says(&mut t, &mut shown, &mut lines, r#""stopReason""#);
@@ -363,7 +389,7 @@ fn a_helper_without_a_step_says_nothing_in_the_answer() {
 }
 
 /// `opencode/session/child_update` as OpenCode says it.
-fn status(t: &mut Translator, status: &str, more: Value) -> Vec<Out> {
+pub(in crate::translate) fn status(t: &mut Translator, status: &str, more: Value) -> Vec<Out> {
     let mut params = json!({ "rootSessionId": "S", "childSessionId": "C", "depth": 1,
         "parentSessionId": "S", "title": "Look", "type": "status", "status": status });
     params
@@ -373,11 +399,11 @@ fn status(t: &mut Translator, status: &str, more: Value) -> Vec<Out> {
     t.on_value(&json!({ "jsonrpc": "2.0", "method": SAYS, "params": params }))
 }
 
-fn update(u: Value) -> Value {
+pub(in crate::translate) fn update(u: Value) -> Value {
     json!({ "method": "session/update", "params": { "sessionId": "S", "update": u } })
 }
 
-fn call(t: &mut Translator, id: &str, input: Value) -> Vec<Out> {
+pub(in crate::translate) fn call(t: &mut Translator, id: &str, input: Value) -> Vec<Out> {
     let mut out = t.on_value(&update(
         json!({ "sessionUpdate": "tool_call", "toolCallId": id,
         "name": "subagent", "kind": "think", "title": "subagent", "status": "in_progress",
@@ -392,9 +418,10 @@ fn call(t: &mut Translator, id: &str, input: Value) -> Vec<Out> {
 }
 
 /// A turn runs in the session `S`.
-fn at_work() -> (Translator, Shown) {
+pub(in crate::translate) fn at_work() -> (Translator, Shown) {
     let (mut t, mut shown) = begins();
-    let can = json!({ "_meta": { "opencode/child-session-updates": true } });
+    let can = json!({ "_meta": { "opencode/child-session-updates": true },
+        "sessionCapabilities": { "close": {}, "resume": {} } });
     for (id, result) in [
         (1, json!({ "agentCapabilities": can })),
         (2, json!({ "sessionId": "S" })),
@@ -405,7 +432,7 @@ fn at_work() -> (Translator, Shown) {
     (t, shown)
 }
 
-fn its(kind: &str, more: Value) -> Value {
+pub(in crate::translate) fn its(kind: &str, more: Value) -> Value {
     let mut u = json!({ "sessionUpdate": kind,
         "_meta": { "opencode/child-session": { "id": "C", "parentID": "S", "title": "Look" } } });
     let more = more.as_object().unwrap().clone();
@@ -510,7 +537,7 @@ fn a_helper_nothing_is_told_of_isnt_waited_for() {
     assert!(shown.waits_for.is_empty());
 }
 
-fn asks(call: Value) -> Value {
+pub(in crate::translate) fn asks(call: Value) -> Value {
     let mut call = call;
     call["_meta"] =
         json!({ "opencode/child-session": { "id": "C", "parentID": "S", "title": "Look" } });
@@ -547,7 +574,7 @@ fn a_helpers_name_isnt_what_it_asks_for() {
     );
 }
 
-fn sent(out: &[Out]) -> Vec<&Value> {
+pub(in crate::translate) fn sent(out: &[Out]) -> Vec<&Value> {
     let sent = out.iter().filter_map(|out| match out {
         Out::Send(v) => Some(v),
         _ => None,
@@ -570,8 +597,15 @@ fn what_a_helper_no_longer_asks_is_taken_back() {
     shown.hears(&out);
     let back = |id| json!({ "method": "$/cancel_request", "params": { "requestId": id } });
     assert!(t.on_value(&back(8)).is_empty());
-    assert!(matches!(&t.on_value(&back(9))[..],
-        [Out::Event(HarnessEvent::RequestResolved { native_id })] if Some(native_id) == asked));
+    let out = t.on_value(&back(9));
+    assert!(out.iter().any(|out| matches!(out,
+        Out::Event(HarnessEvent::RequestResolved { native_id }) if Some(native_id) == asked)));
+    // It is answered all the same.
+    let nothing = json!({ "outcome": { "outcome": "cancelled" } });
+    assert_eq!(
+        sent(&out),
+        [&json!({ "jsonrpc": "2.0", "id": 9, "result": nothing })]
+    );
     shown.hears(&status(&mut t, "interrupted", json!({})));
     assert_eq!(shown.all(), ["Agent: Look ✗", "  Shell: make ✗"]);
 }

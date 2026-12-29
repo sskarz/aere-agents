@@ -68,9 +68,8 @@ impl Core {
         let Some(last) = a.last_thread_id.as_ref().filter(|_| a.spec.reuse_thread) else {
             return Ok(None);
         };
-        Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
-            t.status != ThreadStatus::Archived
-                && t.project_id == a.spec.project_id
+        Ok(self.now_in(last)?.filter(|t| {
+            t.project_id == a.spec.project_id
                 && !(self.writer_of(a, &t.harness)).is_some_and(|by| agent_limits::has_more(t, &by))
         }))
     }

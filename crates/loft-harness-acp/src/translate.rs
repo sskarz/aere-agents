@@ -7,6 +7,7 @@
 //! 1.15) and were checked against OpenCode 2.2.5's real output. Parsing is
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
+mod by_itself;
 mod earlier;
 mod helpers;
 pub use earlier::Replay;
@@ -65,6 +66,9 @@ enum Pending {
         to: String,
     },
     Setting,
+    /// `session/close` of this helper, or of the conversation itself.
+    CloseHelper(String),
+    CloseSession,
 }
 
 /// A select-style session setting (model or mode) the agent advertised.
@@ -220,6 +224,8 @@ struct OpenRequest {
     kind: OpenRequestKind,
     /// The call it is about.
     step: Option<String>,
+    /// The session of the helper that asks; empty: of one that isn't named.
+    helper: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +302,8 @@ pub struct Translator {
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
     resume_session: bool,
+    /// `session/close` ends what a session does (`by_itself`).
+    can_close: bool,
     /// It works in more folders than one.
     takes_folders: bool,
     /// Antigravity takes words beside its own (`systemPrompt.append`).
@@ -406,7 +414,7 @@ pub struct Translator {
     /// running, say): they'd end with the agent's process.
     left_running: HashSet<String>,
 
-    // -- Antigravity background work & autonomous wakeups --
+    // -- background work, and what an agent does by itself --
     /// Non-daemon tool calls still `in_progress` after `end_turn`.
     background_tools: HashMap<String, ToolState>,
     /// Arrival order of `background_tools`.
@@ -423,13 +431,23 @@ pub struct Translator {
     steps_since_subagent: usize,
     /// Last `BackgroundTasks` list emitted, to avoid redundant updates.
     last_waiting: Vec<String>,
-    /// Unsolicited turn started by Antigravity with no `session/prompt` open.
+    /// Unsolicited turn started by the agent with no `session/prompt` open.
     autonomous_turn: bool,
     /// An assistant reply chunk arrived since the last tool/thought in the
     /// autonomous turn.
     autonomous_spoke: bool,
     /// Ready to finish the autonomous turn after a short quiet window.
     autonomous_settle: bool,
+    /// How often it said something in such a turn.
+    said_by_itself: u64,
+    /// The person stopped it, and its helpers have to end first.
+    stopping: bool,
+    /// The conversation was closed for that, and isn't open again.
+    closing: bool,
+    /// Counts what a stop has asked for.
+    stop_steps: u64,
+    /// It didn't stop: its process is to end.
+    is_lost: bool,
     /// The agent's helpers, by their sessions.
     helpers: BTreeMap<String, Helper>,
     /// The agent tells when a helper ends.
@@ -678,7 +696,7 @@ impl Translator {
     }
 
     fn ready_for_prompts(&self) -> Option<String> {
-        (self.settings_in_flight == 0 && !self.awaiting_models)
+        (self.settings_in_flight == 0 && !self.awaiting_models && !self.stopping)
             .then(|| self.session_id.clone())
             .flatten()
     }
@@ -793,20 +811,6 @@ impl Translator {
 
     pub(crate) fn startup_failed(&self) -> bool {
         self.fatal.is_some()
-    }
-
-    pub(crate) fn needs_autonomous_settle(&self) -> bool {
-        self.autonomous_turn
-            && self.autonomous_settle
-            && self.active_prompt.is_none()
-            && self.approvals.is_empty()
-    }
-
-    pub(crate) fn finish_autonomous_turn(&mut self) -> Vec<Out> {
-        if !self.needs_autonomous_settle() {
-            return vec![];
-        }
-        self.end_turn(TurnStatus::Completed, None)
     }
 
     /// `agy` 1.5.14 returned `end_turn` before subagents finished; 1.5.16+
@@ -929,6 +933,9 @@ impl Translator {
                 return out;
             }
             if !self.is_antigravity {
+                // Its answer to that may take a while.
+                self.said_by_itself += 1;
+                self.autonomous_spoke = false;
                 return self.steering(text, images, &session);
             }
             self.autonomous_turn = false;
@@ -993,7 +1000,7 @@ impl Translator {
         self.start_turn_with(&text, images)
     }
 
-    pub fn interrupt(&mut self) -> Vec<Out> {
+    fn stop_answer(&mut self) -> Vec<Out> {
         if self.active_prompt.is_none() {
             if self.autonomous_turn {
                 let Some(session) = self.session_id.clone() else {
@@ -1049,17 +1056,24 @@ impl Translator {
     /// The agent wants no answer to its request any more: a helper that asked
     /// was stopped, say.
     fn withdrawn(&mut self, id: &Value) -> Vec<Out> {
-        let resolved = self.approvals.withdraw(&id_string(id)).map(|native_id| {
-            // (The core has no more to say to it.)
-            Out::Event(HarnessEvent::RequestResolved { native_id })
-        });
-        resolved.into_iter().collect()
+        let withdrawn = self.approvals.withdraw(&id_string(id)).into_iter();
+        withdrawn
+            .flat_map(|(native_id, open)| {
+                // It still has to be answered.
+                let resolved = Out::Event(HarnessEvent::RequestResolved { native_id });
+                [Self::cancelled(open), resolved]
+            })
+            .collect()
     }
 
     fn cancel_approvals(&mut self) -> Vec<Out> {
+        self.cancel_those(|_| true)
+    }
+
+    fn cancel_those(&mut self, which: impl Fn(&OpenRequest) -> bool) -> Vec<Out> {
         let mut out = Vec::new();
         let mut steps = Vec::new();
-        for (native_id, mut open) in self.approvals.take_all() {
+        for (native_id, mut open) in self.approvals.take_those(which) {
             steps.extend(open.step.take());
             out.push(Self::cancelled(open));
             out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
@@ -1685,6 +1699,7 @@ impl Translator {
                     .pointer("/sessionCapabilities/additionalDirectories")
                     .is_some_and(Value::is_object);
                 self.hear_of_helpers(caps);
+                self.hear_of_closing(caps);
                 self.takes_words = self.is_antigravity
                     && caps.pointer("/_meta/antigravity/systemPrompt/append")
                         == Some(&Value::Bool(true));
@@ -1727,6 +1742,7 @@ impl Translator {
             }
             Pending::NewSession | Pending::LoadSession | Pending::ResumeSession => {
                 self.replaying = false;
+                self.closing = false;
                 let session = match kind {
                     Pending::NewSession => result
                         .get("sessionId")
@@ -1764,6 +1780,8 @@ impl Translator {
                 out
             }
             Pending::Prompt => self.finish_prompt(result),
+            Pending::CloseHelper(session) => self.helper_closed(&session),
+            Pending::CloseSession => self.open_again(),
             Pending::Compact => {
                 let mut out = vec![Self::notice(NoticeLevel::Info, "Compacted conversation.")];
                 out.extend(self.end_turn(TurnStatus::Completed, None));
@@ -1841,6 +1859,8 @@ impl Translator {
             .to_owned();
         let code = err.get("code").and_then(Value::as_i64);
         match kind {
+            // Another process may well open it.
+            Pending::LoadSession | Pending::ResumeSession if self.closing => self.end_process(),
             // A lost/unknown session: start fresh rather than failing forever.
             Pending::LoadSession | Pending::ResumeSession => {
                 self.replaying = false;
@@ -1893,6 +1913,8 @@ impl Translator {
                 vec![]
             }
             Pending::Steering(text, images) => self.not_steered(text, images),
+            Pending::CloseHelper(session) => self.helper_closed(&session),
+            Pending::CloseSession => self.open_again(),
             Pending::Steer => vec![Self::notice(
                 NoticeLevel::Warning,
                 format!("{} couldn't steer the turn: {msg}", self.agent),
@@ -2013,6 +2035,8 @@ impl Translator {
         let (status, error) = match stop {
             _ if self.interrupted && stop != "end_turn" => (TurnStatus::Interrupted, None),
             "cancelled" => (TurnStatus::Interrupted, None),
+            // It ended while its helpers were being stopped.
+            _ if self.stopping => (TurnStatus::Interrupted, None),
             "refusal" => (
                 TurnStatus::Failed,
                 Some(format!("{} refused to continue.", self.agent)),
@@ -2084,8 +2108,16 @@ impl Translator {
         let silent = silent.filter(|helper| !(goes_on && helper.is_open));
         let streams: Vec<_> = silent.filter_map(|helper| helper.stream.take()).collect();
         out.extend(streams.into_iter().map(OpenStream::ends));
-        // Whoever still waits hears no, and so does its step.
-        out.extend(self.cancel_approvals());
+        // Whoever still waits hears no, and so does its step. A helper that
+        // works on still has its question.
+        let at_work: HashSet<String> = std::iter::once(String::new())
+            .chain(self.helpers.keys().cloned())
+            .filter(|helper| goes_on && self.is_at_work(helper))
+            .collect();
+        out.extend(self.cancel_those(|open| {
+            let helper = open.helper.as_ref();
+            helper.is_none_or(|helper| !at_work.contains(helper))
+        }));
         let held = !self.left_running.is_empty();
         // Tool calls the agent never ran (still pending) or never finished.
         let item_status = match status {
@@ -2107,7 +2139,8 @@ impl Translator {
                 go_on.push((id, tool));
                 continue;
             }
-            if tool.refused || helper.is_some() {
+            self.gets_no_more(&tool);
+            if tool.refused || tool.helper.is_some() {
                 self.retire(&id);
             } else if status == TurnStatus::Completed
                 && tool.started
@@ -2352,22 +2385,19 @@ impl Translator {
                 return self.background_tool_update(id, u);
             }
         }
-        if self.is_antigravity && self.active_prompt.is_none() && !self.autonomous_turn {
-            let wakes = match update_kind {
-                Some("agent_message_chunk" | "agent_thought_chunk") => {
-                    !content_text(u.get("content").unwrap_or(&Value::Null)).is_empty()
-                }
-                Some("tool_call" | "tool_call_update" | "plan") => true,
-                _ => false,
-            };
-            if wakes {
-                out.extend(self.begin_autonomous_turn());
+        if self.wakes(u, update_kind) {
+            if self.stopping {
+                return out; // the first helper that ended woke it
             }
+            out.extend(self.begin_autonomous_turn());
         }
+        // (Whether it is a helper that says it, the turn is none of its.)
+        let is_its_turn = self.autonomous_turn && helpers::of(u).is_none();
+        self.said_by_itself += u64::from(is_its_turn);
         match update_kind {
             Some("agent_message_chunk") => {
                 let text = content_text(u.get("content").unwrap_or(&Value::Null));
-                if !text.is_empty() && self.autonomous_turn {
+                if !text.is_empty() && is_its_turn {
                     self.autonomous_spoke = true;
                     self.autonomous_settle = false;
                 }
@@ -2375,21 +2405,21 @@ impl Translator {
             }
             Some("agent_thought_chunk") => {
                 let text = content_text(u.get("content").unwrap_or(&Value::Null));
-                if !text.is_empty() && self.autonomous_turn {
+                if !text.is_empty() && is_its_turn {
                     self.autonomous_spoke = false;
                     self.autonomous_settle = false;
                 }
                 out.extend(self.chunk(u, DeltaChannel::Reasoning));
             }
             Some("tool_call") | Some("tool_call_update") => {
-                if self.autonomous_turn {
+                if is_its_turn {
                     self.autonomous_spoke = false;
                     self.autonomous_settle = false;
                 }
                 out.extend(self.tool_update(u));
             }
             Some("plan") => {
-                if self.autonomous_turn {
+                if is_its_turn {
                     self.autonomous_settle = false;
                 }
                 out.extend(self.plan(u));
@@ -2845,6 +2875,15 @@ impl Translator {
 
     fn on_agent_request(&mut self, method: &str, id: Value, p: &Value) -> Vec<Out> {
         match method {
+            "session/request_permission"
+                if self.is_stopped(helpers::of(&p["toolCall"]).as_deref()) =>
+            {
+                let result = json!({ "outcome": { "outcome": "cancelled" } });
+                vec![Out::Send(Self::reply(id, result))]
+            }
+            "elicitation/create" if self.is_stopped(None) => {
+                vec![Out::Send(Self::reply(id, json!({ "action": "cancel" })))]
+            }
             "session/request_permission" => self.permission(id, p),
             "elicitation/create" => self.elicitation(id, p),
             _ => {
@@ -2866,9 +2905,15 @@ impl Translator {
         rpc_id: Value,
         kind: OpenRequestKind,
         step: Option<String>,
+        helper: Option<String>,
     ) -> Result<String, Vec<Out>> {
         let id = id_string(&rpc_id);
-        let new = OpenRequest { rpc_id, kind, step };
+        let new = OpenRequest {
+            rpc_id,
+            kind,
+            step,
+            helper,
+        };
         self.approvals.add(&id, new).map_err(|refused| {
             let mut out = Vec::new();
             let mut steps = vec![refused.new.step.clone()];
@@ -2916,7 +2961,11 @@ impl Translator {
             .map(str::to_owned);
         // (OpenCode doesn't say which of its helpers asks, only leaves the
         // step out. The answer goes on meanwhile.)
-        if tool_id.is_some() || self.helpers.is_empty() {
+        let helper = match &tool_id {
+            Some(id) => self.tools.get(id).and_then(|tool| tool.helper.clone()),
+            None => (!self.helpers.is_empty()).then(String::new),
+        };
+        if helper.is_none() {
             out.extend(self.close_stream());
         }
         if let Some(id) = &tool_id
@@ -2936,14 +2985,14 @@ impl Translator {
         } else {
             format!("{}: {}", self.agent, one_line(first, 200))
         };
-        let native_id =
-            match self.open_request(rpc_id, OpenRequestKind::Elicitation { fields }, None) {
-                Ok(id) => id,
-                Err(refused) => {
-                    out.extend(refused);
-                    return out;
-                }
-            };
+        let kind = OpenRequestKind::Elicitation { fields };
+        let native_id = match self.open_request(rpc_id, kind, None, helper) {
+            Ok(id) => id,
+            Err(refused) => {
+                out.extend(refused);
+                return out;
+            }
+        };
         out.push(Out::Event(HarnessEvent::RequestOpened {
             native_id,
             kind: RequestKind::Question,
@@ -3184,6 +3233,7 @@ impl Translator {
             rpc_id,
             OpenRequestKind::Permission { options },
             tool_id.clone(),
+            helpers::of(call),
         ) {
             Ok(id) => id,
             Err(refused) => {
@@ -8008,14 +8058,14 @@ mod tests {
         // Unsolicited reply opens an autonomous turn and arms settle after `usage_update`.
         let wake_msg = t.on_line(lines.next().unwrap());
         assert!(matches!(events(&wake_msg)[0], HarnessEvent::TurnStarted));
-        assert!(!t.needs_autonomous_settle());
+        assert!(t.settles().is_none());
 
         let wake_usage = t.on_line(lines.next().unwrap());
         assert!(events(&wake_usage).iter().any(|e| matches!(
             e,
             HarnessEvent::ContextUsed(ContextUse { tokens: 9780, .. })
         )));
-        assert!(t.needs_autonomous_settle());
+        assert!(t.settles().is_some());
 
         let settled = t.finish_autonomous_turn();
         assert!(matches!(
@@ -8025,7 +8075,7 @@ mod tests {
                 ..
             }]
         ));
-        assert!(!t.needs_autonomous_settle());
+        assert!(t.settles().is_none());
     }
 
     #[test]
@@ -8074,13 +8124,13 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, HarnessEvent::TurnStarted))
         );
-        assert!(!t.needs_autonomous_settle());
+        assert!(t.settles().is_none());
 
         // Tool finishes, reply streams, `usage_update` arms settle.
         for _ in 0..3 {
             t.on_line(lines.next().unwrap());
         }
-        assert!(t.needs_autonomous_settle());
+        assert!(t.settles().is_some());
         let settled = t.finish_autonomous_turn();
         assert!(matches!(
             events(&settled)[..],
@@ -8167,13 +8217,13 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, HarnessEvent::TurnStarted))
         );
-        assert!(!t.needs_autonomous_settle());
+        assert!(t.settles().is_none());
 
         // Tool completes, reply arrives, usage_update arms settle.
         for _ in 0..3 {
             t.on_line(lines.next().unwrap());
         }
-        assert!(t.needs_autonomous_settle());
+        assert!(t.settles().is_some());
         let settled = t.finish_autonomous_turn();
         assert!(matches!(
             events(&settled)[..],
@@ -8196,11 +8246,11 @@ mod tests {
         t.on_line(&update(
             json!({"sessionUpdate": "usage_update", "used": 1000, "size": 1048576}),
         ));
-        assert!(t.needs_autonomous_settle());
+        assert!(t.settles().is_some());
 
         let steered = t.steer_with("keep going", Vec::new());
         assert_eq!(sends(&steered)[0]["method"], "session/prompt");
-        assert!(!t.needs_autonomous_settle());
+        assert!(t.settles().is_none());
         let done = t.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
         assert!(matches!(
             events(&done)[..],

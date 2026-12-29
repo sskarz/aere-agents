@@ -20,6 +20,7 @@ mod cleanup;
 mod context;
 mod deleting;
 mod device_role;
+mod device_settings;
 mod device_shelf;
 pub mod devices;
 mod earlier_chats;
@@ -81,6 +82,7 @@ use loft_protocol::{
 use loft_store::{Store, now_ms};
 pub use projects::{AppHere, ChatSeen};
 pub use remote::RemotePolicy;
+pub use settings::has_settings;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -337,6 +339,7 @@ pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
+pub use device_settings::{DeviceKey, DeviceUsual};
 pub use pages::Installed;
 pub use turns::TurnRules;
 
@@ -661,7 +664,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A turn of its runs.
+/// A turn of its runs, or it waits for the person.
 fn is_at_work(thread: &Thread) -> bool {
     matches!(
         thread.status,
@@ -2868,7 +2871,7 @@ impl Core {
                     .await?;
                 // It was stopped for that, and its threads as with any stop.
                 if stopped.try_recv().is_ok() {
-                    self.stop_below(&thread_id).await?;
+                    self.stop_below(&thread_id, false).await?;
                 }
                 Ok(sent)
             }
@@ -2876,7 +2879,8 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::ResumeAtReset { on, reply })
                     .await
             }
-            Request::Interrupt { thread_id } => self.interrupt(&thread_id).await,
+            Request::Interrupt { thread_id } => self.interrupt(&thread_id, false).await,
+            Request::StopWork { thread_id } => self.interrupt(&thread_id, true).await,
             Request::AgentInfo { thread_id, kind } => {
                 let _ = self.env_async().await;
                 self.thread_call(&thread_id, |reply| ThreadCmd::AgentInfo { kind, reply })
@@ -3324,7 +3328,8 @@ impl Core {
                 share_workspace,
                 at_turn,
             } => {
-                self.fork_thread(&thread_id, harness, share_workspace, at_turn)
+                let id = ThreadId::new();
+                self.fork_thread(id, &thread_id, harness, share_workspace, at_turn)
                     .await
             }
             Request::ReloadConfig => self.reload_config(),
@@ -4151,15 +4156,22 @@ impl Core {
     /// Stop a thread's running turn, and the turns of the threads its agent
     /// started (and theirs): stopping an orchestrator stops its workers.
     /// Not the ones it started as threads of their own (`detached`).
-    pub(crate) async fn interrupt(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<Response> {
+    /// `background`: where no turn runs, what works on without one
+    /// (`Request::StopWork`).
+    pub(crate) async fn interrupt(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        background: bool,
+    ) -> CoreResult<Response> {
         let own = self
             .thread_call(thread_id, |reply| ThreadCmd::Interrupt {
                 by_person: true,
+                background,
                 reply,
             })
             .await;
         // Nothing of its own to stop, but something it started was.
-        if self.stop_below(thread_id).await? {
+        if self.stop_below(thread_id, background).await? {
             Ok(Response::Ok)
         } else {
             own
@@ -4167,7 +4179,11 @@ impl Core {
     }
 
     /// Stop the turns of the threads its agent started, and theirs. Whether any ran.
-    async fn stop_below(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<bool> {
+    async fn stop_below(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        background: bool,
+    ) -> CoreResult<bool> {
         let threads = self.with_store(|s| s.threads())?;
         let mut stopped = false;
         let mut parents = vec![thread_id.clone()];
@@ -4180,10 +4196,16 @@ impl Core {
                 })
             }) {
                 parents.push(child.id.clone());
-                if is_at_work(child) || child.starts_again || self.plan_use.is_changing(&child.id) {
+                let works_on = background && !child.waiting_on.is_empty();
+                if is_at_work(child)
+                    || works_on
+                    || child.starts_again
+                    || self.plan_use.is_changing(&child.id)
+                {
                     stopped |= self
                         .thread_call(&child.id, |reply| ThreadCmd::Interrupt {
                             by_person: false,
+                            background,
                             reply,
                         })
                         .await

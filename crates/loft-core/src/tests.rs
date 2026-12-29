@@ -2,6 +2,7 @@
 use super::*;
 use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
+use loft_protocol::waits;
 use loft_protocol::{
     DecisionKind, ItemBody, MessageFrom, PermissionMode, QueuedMessage, RequestStatus, Snapshot,
     ThreadWorkspace,
@@ -4682,6 +4683,7 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
             open[0].detail["covers"],
             "bank.example in this chat, until Aere stops"
         );
+        assert_eq!(open[0].detail[waits::DOES], waits::OPENS_SITE);
         assert_eq!(
             open[0].options,
             [
@@ -4709,10 +4711,14 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
 
     // Also when the answer comes between two turns.
     let (late, ()) = tokio::join!(
-        gate.ask(bank.clone(), false),
+        gate.ask(bank.clone(), true),
         answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
     );
     late.unwrap();
+    // (A notification says that it sends something there.)
+    let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+    let sends = |r: &&loft_protocol::RuntimeRequest| r.detail[waits::DOES] == waits::SENDS_FORM;
+    assert_eq!(requests.iter().filter(sends).count(), 1);
     f.core
         .handle(Request::SendMessage {
             thread_id: thread.id.clone(),
@@ -6581,6 +6587,53 @@ async fn automation_reuse_thread_appends_turns_to_same_thread() {
     assert_eq!(turns.len(), 2);
 }
 
+/// Outside projects another agent goes on in a chat of its own, which takes the place of the one before.
+#[tokio::test]
+async fn an_automation_goes_on_in_the_chat_that_took_over() {
+    let f = fixture();
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = Request::CreateChat {
+        harness: harness.clone(),
+        folder: None,
+        own_copy: false,
+    };
+    let Ok(Response::Thread { thread: chat }) = f.core.handle(chat).await else {
+        panic!("no chat");
+    };
+    let spec = serde_json::json!({
+        "name": "Check", "prompt": "check", "project_id": chat.project_id, "harness": harness,
+        "schedule": { "kind": "interval", "minutes": 60 }, "enabled": false, "worktree": false,
+        "reuse_thread": true,
+    });
+    let save = Request::SaveAutomation {
+        id: None,
+        spec: serde_json::from_value(spec).unwrap(),
+        from: None,
+    };
+    let Ok(Response::Automation { automation }) = f.core.handle(save).await else {
+        panic!("no automation");
+    };
+    let runs_in = async || {
+        let id = automation.id.clone();
+        let ran = f.core.handle(Request::RunAutomation { id }).await;
+        let Ok(Response::Thread { thread }) = ran else {
+            panic!("{ran:?}");
+        };
+        wait_for(&f.core, &thread.id, turn_done).await;
+        thread.id
+    };
+    let first = runs_in().await;
+    let next = ThreadId::new();
+    let fork = f
+        .core
+        .fork_thread(next.clone(), &first, None, true, None)
+        .await;
+    fork.unwrap();
+    assert_eq!(runs_in().await, first);
+    f.core.device_went_on(&first, &next).await.unwrap();
+    assert_eq!(runs_in().await, next);
+}
+
 #[tokio::test]
 async fn prompts_save_list_and_delete_round_trip() {
     use loft_protocol::PromptScope;
@@ -7265,6 +7318,7 @@ impl Harness for PlayedHarness {
     fn capabilities(&self) -> loft_harness::Capabilities {
         loft_harness::Capabilities {
             native_fork: true,
+            stops_background: self.0 == HarnessId::OPENCODE,
             ..Default::default()
         }
     }
@@ -7464,6 +7518,7 @@ impl Played {
             vec![
                 Arc::new(PlayedHarness(HarnessId::CODEX, tx.clone())),
                 Arc::new(PlayedHarness(HarnessId::CLAUDE, tx.clone())),
+                Arc::new(PlayedHarness(HarnessId::OPENCODE, tx.clone())),
             ],
             opts,
         )
@@ -9691,4 +9746,214 @@ fn an_agent_that_does_not_stop_is_ended() {
     };
     let signal = ended.expect("still running").signal();
     assert_eq!(signal, Some(loft_harness::process::SIGKILL));
+}
+
+/// What a subagent in the background says of itself: its call `a`, its step
+/// `a:1`, and that it is waited for.
+fn a_subagent_at_work() -> Vec<loft_harness::HarnessEvent> {
+    use loft_harness::HarnessEvent;
+    let step = |id: &str, tool: &str, tool_kind, parent: Option<&str>| HarnessEvent::ItemStarted {
+        native_id: id.into(),
+        body: ItemBody::ToolCall {
+            tool: tool.into(),
+            tool_kind,
+            title: "Look".into(),
+            input: serde_json::json!({}),
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        },
+        parent: parent.map(str::to_owned),
+    };
+    vec![
+        step("a", "Agent", loft_protocol::ToolKind::Subagent, None),
+        HarnessEvent::ToolOutput {
+            native_id: "a".into(),
+            result: loft_harness::ToolResult {
+                output: "Async agent launched".into(),
+                ..Default::default()
+            },
+        },
+        step("a:1", "Shell", loft_protocol::ToolKind::Command, Some("a")),
+        HarnessEvent::BackgroundTasks(vec!["Look".into()]),
+    ]
+}
+
+fn asks_about(native: &str, step: Option<&str>) -> loft_harness::HarnessEvent {
+    use loft_protocol::{DecisionKind, RequestKind};
+    loft_harness::HarnessEvent::RequestOpened {
+        native_id: native.into(),
+        kind: match step {
+            Some(_) => RequestKind::ToolApproval,
+            None => RequestKind::Question,
+        },
+        title: native.into(),
+        detail: serde_json::json!({ "questions": [] }),
+        options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+        related_item: step.map(str::to_owned),
+    }
+}
+
+/// The open requests, by their titles.
+fn asked_now(p: &Played) -> Vec<(String, loft_protocol::RequestId)> {
+    let requests = p.core.with_store(|s| s.requests(&p.thread.id)).unwrap();
+    let open = requests
+        .into_iter()
+        .filter(|r| r.status == RequestStatus::Open);
+    open.map(|r| (r.title, r.id)).collect()
+}
+
+fn names(asked: &[(String, loft_protocol::RequestId)]) -> Vec<&str> {
+    asked.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn what_a_subagent_asked_outlives_the_answer_and_the_next_message() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("first").await;
+    let mut agent = p.session().await;
+    agent.ready("S");
+    let mut says = a_subagent_at_work();
+    says.push(HarnessEvent::ItemStarted {
+        native_id: "own".into(),
+        body: ItemBody::AssistantMessage {
+            text: String::new(),
+        },
+        parent: None,
+    });
+    says.extend([
+        asks_about("its", Some("a:1")),
+        asks_about("which", None),
+        asks_about("own", Some("own")),
+    ]);
+    agent.turn(says).await;
+    p.until(|_, turns| turns[0].status == TurnStatus::Completed)
+        .await;
+    assert_eq!(p.now().status, ThreadStatus::WaitingApproval);
+    assert_eq!(names(&asked_now(&p)), ["its", "which"]);
+    // An agent that still waits for the other hears no.
+    let SessionCommand::Respond {
+        native_request_id,
+        decision,
+        ..
+    } = agent.command().await
+    else {
+        panic!("not an answer")
+    };
+    let no = loft_protocol::DecisionKind::Deny;
+    assert_eq!((&*native_request_id, decision), ("own", no));
+
+    // Still there while the next is answered, and after.
+    p.send("second").await;
+    let SessionCommand::StartTurn(_) = agent.command().await else {
+        panic!("not a message")
+    };
+    agent.says(vec![HarnessEvent::TurnStarted]);
+    p.until(|t, turns| turns.len() == 2 && t.status == ThreadStatus::WaitingApproval)
+        .await;
+    agent.says(vec![completed()]);
+    p.until(|_, turns| turns[1].status == TurnStatus::Completed)
+        .await;
+    let asked = asked_now(&p);
+    assert_eq!(names(&asked), ["its", "which"]);
+    for (native, id) in asked {
+        let answer = Request::RespondRequest {
+            thread_id: p.thread.id.clone(),
+            request_id: id,
+            decision: loft_protocol::DecisionKind::AllowOnce,
+            reply: None,
+        };
+        p.core.handle(answer).await.unwrap();
+        let SessionCommand::Respond {
+            native_request_id, ..
+        } = agent.command().await
+        else {
+            panic!("not an answer")
+        };
+        assert_eq!(native_request_id, native);
+    }
+    assert!(p.now().is_waiting() && p.now().status == ThreadStatus::Idle);
+
+    // A turn of the agent's own begins with a card open, too.
+    agent.says(vec![
+        asks_about("again", Some("a:1")),
+        HarnessEvent::TurnStarted,
+    ]);
+    p.until(|_, turns| turns.len() == 3).await;
+    assert_eq!(p.now().status, ThreadStatus::WaitingApproval);
+    // Stopped, nobody waits for an answer.
+    agent.says(vec![HarnessEvent::TurnCompleted {
+        status: TurnStatus::Interrupted,
+        usage: None,
+        error: None,
+    }]);
+    p.until(|_, turns| turns[2].status == TurnStatus::Interrupted)
+        .await;
+    assert!(asked_now(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_ends_what_works_on_alone() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    for (agent, stops) in [(HarnessId::OPENCODE, true), (HarnessId::CLAUDE, false)] {
+        let mut p = Played::new(NEVER, |_| {}).await;
+        p.run_with(agent).await;
+        p.send("first").await;
+        let mut first = p.session().await;
+        first.ready("S");
+        first.turn(a_subagent_at_work()).await;
+        p.until(turn_done).await;
+        // A stop meant for the answer, which just ended, comes too late.
+        let thread_id = p.thread.id.clone();
+        let late = p.core.handle(Request::Interrupt { thread_id }).await;
+        assert_eq!(late.unwrap_err().code, ErrorCode::Conflict);
+        assert!(p.now().is_waiting());
+
+        let stop = || {
+            let thread_id = p.thread.id.clone();
+            p.core.handle(Request::StopWork { thread_id })
+        };
+        stop().await.unwrap();
+        if stops {
+            // It can end that by itself.
+            assert!(matches!(first.command().await, SessionCommand::Interrupt));
+            let ends = |id: &str| HarnessEvent::ItemCompleted {
+                native_id: id.into(),
+                body: None,
+                tool_result: None,
+                status: ItemStatus::Declined,
+            };
+            let none = HarnessEvent::BackgroundTasks(vec![]);
+            first.says(vec![ends("a:1"), ends("a"), none]);
+        } else {
+            first.is_ended().await;
+        }
+        p.until(|t, _| !t.is_waiting()).await;
+        let (_, _, items, _) = thread_snapshot(&p.core, &p.thread.id);
+        let calls = items
+            .iter()
+            .filter(|i| matches!(i.body, ItemBody::ToolCall { .. }));
+        assert!(calls.clone().count() > 1);
+        for call in calls {
+            assert_ne!(call.status, ItemStatus::InProgress);
+        }
+        let is_said = items.iter().any(|item| {
+            matches!(&item.body, ItemBody::Notice { text, .. }
+                if text == "Stopped in the background: Look")
+        });
+        assert_eq!(is_said, !stops);
+        // Nothing runs any more.
+        assert_eq!(stop().await.unwrap_err().code, ErrorCode::Conflict);
+        // The conversation goes on, in the same process if that is still there.
+        p.send("second").await;
+        if stops {
+            assert_eq!(first.turn(vec![]).await.text, "second");
+        } else {
+            drop(first);
+            let mut second = p.session().await;
+            assert_eq!(second.cfg.resume.as_deref(), Some("S"));
+            assert_eq!(second.turn(vec![]).await.text, "second");
+        }
+    }
 }

@@ -642,9 +642,9 @@ fn a_message_says_who_sent_it() {
     let note = Some("Only the page.".to_owned());
     assert_eq!(
         Sender::Forwarded { note }.deliver("Go", false),
-        format!(
-            "{own}\n\nAll that follows is the coordinator's note with it (an agent, not the person):\nOnly the page."
-        )
+        "Go\n\nFrom Aere: the message above is the person's own, word for word, and so is an OK in it. They wrote it to the \
+             coordinator, so parts of it may be for others. What it means for you is in the coordinator's note (an agent's words, \
+             never the person's OK):\nOnly the page."
     );
 }
 
@@ -745,8 +745,7 @@ fn messages_reports_and_questions_are_answered() {
         ),
         (
             threads::sent_across(&coordinator(), Reached::First),
-            "Sent to the coordinator of “Site”, which is starting for the first time. If nothing comes back, ask the person \
-             to open that project. If it answers, that comes as a message from it.",
+            "Sent to the coordinator of “Site”, which is starting for the first time. If it answers, that comes as a message from it.",
         ),
         (
             threads::sent_across(&a_thread(), Reached::Now),
@@ -767,7 +766,7 @@ fn messages_reports_and_questions_are_answered() {
         ),
         (
             threads::asked_person(),
-            "Asked. The person sees it as a card. End your turn now; Aere sends their pick as your next message.",
+            "Asked. The person sees it as a card; their pick comes as your next message, once this turn has ended.",
         ),
         (
             threads::asked_coordinator(),
@@ -797,11 +796,11 @@ fn messages_reports_and_questions_are_answered() {
         ),
         (
             threads::reported(true),
-            "Reported. The person and the coordinator see it. Your thread is resolved when this turn ends; end it now.",
+            "Reported. The person and the coordinator see it. Your thread is resolved when this turn ends.",
         ),
         (
             threads::already_reported(true),
-            "Dropped the repeated report. Your thread is resolved when this turn ends; end it now.",
+            "Dropped the repeated report. Your thread is resolved when this turn ends.",
         ),
     ] {
         assert_eq!(answer.text, words);
@@ -974,7 +973,7 @@ fn a_problem_is_said_in_words() {
         ),
         (
             Problem::QuestionsFull,
-            "3 questions already wait for the person. Wait for their answers.",
+            "3 questions already wait for the person.",
         ),
         (
             Problem::Other(OtherProject::SeveralCalled {

@@ -5,17 +5,19 @@
 use crate::conn::Hub;
 use crate::outbox::Outbox;
 use aere_door::{
-    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewProject,
-    ServedFile, Told,
+    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject,
+    NotKept, ServedFile, Told, Usual, UsualChange,
 };
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
-use loft_core::{BusMsg, Core};
+use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
+use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, MachineChatState, PermissionMode,
-    Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, Snapshot, ThreadId, Topic,
+    ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService, MachineChatState,
+    Project, ProjectId, Request, Response, RuntimeRequest, ServerMsg, ServiceKey, Snapshot, Thread,
+    ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -249,6 +251,46 @@ impl Engine for OnCore {
         std::future::ready(made.map(as_made)).boxed()
     }
 
+    fn goes_on(
+        &self,
+        id: ThreadId,
+        from: ThreadId,
+        agent: HarnessId,
+    ) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>> {
+        async move {
+            let made = self.core.device_goes_on(id, &from, agent).await;
+            made.map(as_made)
+        }
+        .boxed()
+    }
+
+    fn goes_back(
+        &self,
+        before: Thread,
+        had: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let thread = before.id.clone();
+            let back = self.core.device_goes_back(before, had).await;
+            if let Err(err) = &back {
+                tracing::warn!(%thread, err = %err.message, "a thread keeps the agent that didn't get its message");
+            }
+            back
+        }
+        .boxed()
+    }
+
+    fn went_on(&self, from: ThreadId, to: ThreadId) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let went = self.core.device_went_on(&from, &to).await;
+            if let Err(err) = &went {
+                tracing::warn!(thread = %from, err = %err.message, "a chat that another one goes on with stays open");
+            }
+            went
+        }
+        .boxed()
+    }
+
     fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
         let made = (self.core).device_project(new.id, &new.name, new.folder, new.icon);
         std::future::ready(made.map(as_made)).boxed()
@@ -263,13 +305,17 @@ impl Engine for OnCore {
     }
 
     fn follow(&self) -> BoxStream<'static, Change> {
-        let both = (self.core.subscribe(), self.core.config_changes());
-        futures::stream::unfold(both, |(mut bus, mut settings)| async move {
+        let core = &self.core;
+        let all = (core.subscribe(), core.config_changes(), core.key_changes());
+        futures::stream::unfold(all, |(mut bus, mut settings, mut keys)| async move {
             loop {
                 let told = tokio::select! {
                     told = bus.recv() => told,
                     Ok(()) = settings.changed() => {
-                        return Some((Change::Settings, (bus, settings)));
+                        return Some((Change::Settings, (bus, settings, keys)));
+                    }
+                    Ok(()) = keys.changed() => {
+                        return Some((Change::Settings, (bus, settings, keys)));
                     }
                 };
                 let change = match told {
@@ -280,7 +326,7 @@ impl Engine for OnCore {
                     Err(broadcast::error::RecvError::Lagged(_)) => Change::Missed,
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
-                return Some((change, (bus, settings)));
+                return Some((change, (bus, settings, keys)));
             }
         })
         .boxed()
@@ -290,8 +336,89 @@ impl Engine for OnCore {
         self.core.harness_ids()
     }
 
-    fn usual_mode(&self, agent: &HarnessId) -> Option<PermissionMode> {
-        self.core.default_mode(agent)
+    fn has_usual(&self, agent: &HarnessId) -> bool {
+        loft_core::has_settings(agent)
+    }
+
+    fn usual(&self, agent: &HarnessId) -> Usual {
+        let (model, effort) = self.core.device_usual(agent);
+        Usual {
+            model,
+            effort,
+            mode: self.core.default_mode(agent),
+        }
+    }
+
+    fn set_usual(
+        &self,
+        agent: HarnessId,
+        change: UsualChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        let usual = match change {
+            UsualChange::Model(model) => DeviceUsual::Model(model),
+            UsualChange::Effort(effort) => DeviceUsual::Effort(effort),
+            UsualChange::Mode(mode) => DeviceUsual::Mode(mode),
+        };
+        std::future::ready(self.core.set_device_usual(&agent, usual)).boxed()
+    }
+
+    fn answers_projects(&self) -> bool {
+        self.core.answers_projects()
+    }
+
+    fn set_answers_projects(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        std::future::ready(self.core.set_answers_projects(on)).boxed()
+    }
+
+    fn keys(&self) -> Vec<ServiceKey> {
+        self.core.device_keys()
+    }
+
+    fn put_key(&self, key: NewKey, anyway: bool) -> BoxFuture<'_, Result<(), NotKept>> {
+        let key = match key {
+            NewKey::Key(service, key) => DeviceKey::Key(service, key),
+            NewKey::Server(server, address, key) => DeviceKey::Server(server, address, key),
+        };
+        async move {
+            let kept = self.core.put_device_key(key, anyway).await;
+            kept.map_err(|(why, may_insist)| NotKept { why, may_insist })
+        }
+        .boxed()
+    }
+
+    fn remove_key(&self, service: KeyService) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        self.core.remove_device_key(service).boxed()
+    }
+
+    fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {
+        async move { self.core.device_instructions(&project).await }.boxed()
+    }
+
+    fn instruct(
+        &self,
+        project: ProjectId,
+        text: String,
+        over: String,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let done = self.core.set_device_instructions(&project, text, over);
+            done.await
+        }
+        .boxed()
+    }
+
+    fn pick_model(
+        &self,
+        project: ProjectId,
+        seat: Seat,
+        agent: HarnessId,
+        model: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let done = self.core.pick_device_model(&project, seat, &agent, model);
+            done.await
+        }
+        .boxed()
     }
 
     fn is_chats(&self, project: &Project) -> bool {

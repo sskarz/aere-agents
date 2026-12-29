@@ -70,3 +70,26 @@
 {"changeNote":{"_1":{"delete":{"file":"style.md","owner":"AB12CD34-0000-4000-8000-000000000009"}},"id":"p23"}}
 {"changeNote":{"_1":{"putBack":{"file":"style.md","owner":"AB12CD34-0000-4000-8000-000000000009"}},"id":"p23"}}
 {"changeNote":{"_1":{"remember":{"_0":false}},"id":"p23"}}
+{"settings":{"_0":true}}
+{"settings":{"_0":false}}
+{"changeSetting":{"_1":{"usual":{"agent":"claude","option":"model","value":"opus"}},"id":"p24"}}
+{"changeSetting":{"_1":{"usual":{"agent":"claude","option":"mode"}},"id":"p24"}}
+{"changeSetting":{"_1":{"usual":{"agent":"claude","option":"mode","value":"aere.full-access"}},"id":"p24"}}
+{"changeSetting":{"_1":{"usual":{"agent":"claude","isSure":true,"option":"mode","value":"aere.full-access"}},"id":"p24"}}
+{"changeSetting":{"_1":{"answersProjects":{"_0":true}},"id":"p24"}}
+{"changeKey":{"_1":{"put":{"agent":"opencode","key":"made-up-and-no-key","service":"openrouter"}},"id":"p25"}}
+{"changeKey":{"_1":{"put":{"address":"http://127.0.0.1:9","agent":"opencode","isSure":true,"service":"local"}},"id":"p25"}}
+{"changeKey":{"_1":{"remove":{"agent":"opencode","service":"openrouter"}},"id":"p25"}}
+{"send":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p26","next":{"agent":"codex","isSure":true,"picks":{"mode":"aere.full-access","model":"opus"}},"project":"AB12CD34-0000-4000-8000-000000000002","text":"Go on"}}
+{"send":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p26","next":{"agent":"codex","picks":{"mode":"aere.full-access"}},"project":"AB12CD34-0000-4000-8000-000000000002","text":"Go on"}}
+{"send":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p26","next":{"agent":"opencode","picks":{}},"project":"AB12CD34-0000-4000-8000-000000000002","text":"Go on"}}
+{"option":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p27","isSure":true,"option":"mode","value":"aere.full-access"}}
+{"option":{"chat":"AB12CD34-0000-4000-8000-000000000001","id":"p27","option":"mode","value":"aere.full-access"}}
+{"newChat":{"agent":"claude","chat":"AB12CD34-0000-4000-8000-00000000000C","id":"p28","setup":{"isSure":true,"picks":{"mode":"aere.full-access"}},"text":"Hi"}}
+{"newChat":{"agent":"claude","chat":"AB12CD34-0000-4000-8000-00000000000C","id":"p28","setup":{"picks":{"mode":"aere.full-access"}},"text":"Hi"}}
+{"newChat":{"agent":"codex","chat":"AB12CD34-0000-4000-8000-00000000000C","id":"p28","setup":{"goesOnFrom":"AB12CD34-0000-4000-8000-000000000008","picks":{}},"text":"Go on"}}
+{"project":{"_1":{"makeFolder":{"path":"~/code/new"}},"id":"p29"}}
+{"project":{"_1":{"makeFolder":{"path":"~/.ssh/new"}},"id":"p29"}}
+{"project":{"_1":{"instruct":{"_1":"Be brief","before":"Be kind","project":"AB12CD34-0000-4000-8000-000000000002"}},"id":"p29"}}
+{"project":{"_1":{"model":{"option":"thread.claude","project":"AB12CD34-0000-4000-8000-000000000002","value":"opus"}},"id":"p29"}}
+{"project":{"_1":{"model":{"option":"coordinator.claude","project":"AB12CD34-0000-4000-8000-000000000002","value":""}},"id":"p29"}}

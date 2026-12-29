@@ -217,6 +217,7 @@ impl Core {
                 turn_id: None,
                 kind: ForkKind::Spawned,
                 detached,
+                took_over: false,
                 source: None,
             }),
             slash_commands: Vec::new(),
@@ -378,8 +379,10 @@ impl Core {
         Ok(items)
     }
 
+    /// `id`: the fork's.
     pub(crate) async fn fork_thread(
         self: &Arc<Self>,
+        id: ThreadId,
         parent_id: &ThreadId,
         harness: Option<HarnessId>,
         share_workspace: bool,
@@ -475,7 +478,6 @@ impl Core {
             ))
         };
 
-        let id = ThreadId::new();
         // (First, so that no worktree is left behind when this can't be done.)
         let added = self.fork_added(&parent, &id).await?;
         let (cwd, workspace) = if share_workspace {
@@ -521,6 +523,7 @@ impl Core {
                     ForkKind::Handoff
                 },
                 detached: false,
+                took_over: false,
                 source: source.map(Box::new),
             }),
             slash_commands: if same {

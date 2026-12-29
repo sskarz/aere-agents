@@ -45,6 +45,7 @@ impl Harness for ClaudeHarness {
         Capabilities {
             client_session_id: true,
             steer: true,
+            stops_background: false,
             live_model_switch: true,
             live_mode_switch: true,
             // `apply_flag_settings` can't express `max`; restart instead.

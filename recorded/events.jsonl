@@ -54,3 +54,8 @@
 {"event":{"artifact":{"_1":{"state":"gone"},"id":"p10"}},"n":54}
 {"event":{"artifact":{"_1":{"state":"missing"},"id":"p10"}},"n":55}
 {"event":{"artifact":{"_1":{"state":"later"},"id":"p10"}},"n":56}
+{"event":{"settings":{"_0":{"agents":[{"keepsOwnMode":true,"keys":{"profile":"Work","services":[{"id":"openrouter","isOnlyThere":true,"name":"OpenRouter","problem":"Refused","shown":"sk-or-…a1b2"},{"id":"local","isAddress":true,"name":"Your own server"}]},"kind":"opencode","name":"OpenCode","options":[{"choices":[{"group":"Claude","line":"Best","name":"Opus","onlyThere":true,"value":"opus"},{"name":"Haiku","value":"haiku"}],"id":"model","kind":"model","name":"Model","value":"opus"},{"choices":[{"name":"Manual","value":"default"},{"name":"Bypass","onlyThere":true,"value":"free"}],"id":"mode","kind":"mode","name":"Permissions","usual":"free","value":"default"}]},{"keys":{"isSignIn":true,"services":[{"endsSignIn":"ChatGPT","id":"openai","name":"OpenAI"}]},"kind":"codex","name":"Codex","options":[]}],"answersProjects":true}}},"n":57}
+{"event":{"settings":{"_0":{"agents":[],"answersProjects":false}}},"n":58}
+{"event":{"keyChanged":{"_1":{"mayInsist":true,"problem":"Not checked"},"id":"p25"}},"n":59}
+{"event":{"keyChanged":{"_1":{},"id":"p25"}},"n":60}
+{"event":{"projects":{"_0":{"makesFolders":true,"projects":[{"coordinatorModels":{"claude":"opus"},"folderLine":"","id":"AB12CD34-0000-4000-8000-000000000002","name":"Aere","needsYou":0,"threadAgent":"codex","threads":[]}],"switchesProjectAgents":true,"takesFreeModes":true,"takesSettings":true}}},"n":61}

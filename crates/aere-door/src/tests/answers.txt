@@ -13,7 +13,7 @@ move: p5 done // Mac: RemoteHostActions.swift, perform .move
 register: p6: A setup link can't be used for that machine yet. // Ours: no setup links yet
 folders: p7 folders code recent Some(1) // Mac: RemoteHostProjects.swift, folders
 folders: p7 folders app,other recent None // Mac: RemoteHostProjects.swift, folders
-projectSettings: p8 settings false // Ours: no settings of a project until piece 12, and the list says so
+projectSettings: p8 "Be kind" of 4000 coordinator.claude= thread.claude= thread.codex= // Mac: RemoteHostProjectSettings.swift, look
 media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a chat it doesn't watch
 media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a chat it doesn't watch
 media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a chat it doesn't watch
@@ -43,11 +43,11 @@ project: p20: That folder is a project already: App. // Mac: RemoteHostProjects.
 project: p20: A project needs a name. // Mac: RemoteHostProjects.swift, add
 project: p20 done | {"op":"rename_project","project_id":"ab12cd34-0000-4000-8000-000000000002","name":"B"} // Mac: RemoteHostProjects.swift, change .rename
 project: p20 done | {"op":"remove_project","project_id":"ab12cd34-0000-4000-8000-000000000002"} // Mac: RemoteHostProjects.swift, change .remove
-project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder
+project: p20 done // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder
 project: p20 done | {"op":"mute_project","project_id":"ab12cd34-0000-4000-8000-000000000002","is_muted":true} // Mac: RemoteHostProjectSettings.swift, .mute
 project: p20 done | {"op":"archive_project","project_id":"ab12cd34-0000-4000-8000-000000000002","archived":true} // Mac: RemoteHostProjects.swift, change .archive
-project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
-project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
+project: p20 done // Mac: RemoteHostProjectSettings.swift, change .instruct, with what stands there already
+project: p20: That model isn’t offered any more. // Mac: RemoteHostProjectSettings.swift, change .model, of one that isn't offered
 project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .lookForAgents
 edit: p21 done | {"op":"rename_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001","title":"New"} // Mac: RemoteHostEdits.swift, make .rename
 edit: p21 done | {"op":"set_thread_resolved","thread_id":"ab12cd34-0000-4000-8000-000000000001","resolved":true} // Mac: RemoteHostEdits.swift, make .resolve
@@ -70,3 +70,26 @@ changeNote: p23: What it belongs to isn’t open on that machine any more. // Ma
 changeNote: p23 done // Mac: RemoteHostNotes.swift, change .delete, of a note that isn't there
 changeNote: p23: That note isn’t there any more. // Mac: RemoteHostNotes.swift, change .putBack, of what isn't open there
 changeNote: p23 done // Mac: RemoteHostNotes.swift, change .remember
+settings: settings claude model=sonnet thought_level=default mode=default, codex model=sonnet thought_level=default mode=default, false // Mac: RemoteHostConnection.swift, take .settings
+settings: // Mac: RemoteHostConnection.swift, take .settings
+changeSetting: p24 done | claude begins with Model(Some("opus")) // Mac: RemoteHostSettings.swift, change .usual
+changeSetting: p24 done | claude begins with Mode(None) // Mac: RemoteHostSettings.swift, change .usual, as the agent's own settings say
+changeSetting: p24: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostSettings.swift, change .usual, without the warning
+changeSetting: p24 done | claude begins with Mode(Some(FullAccess)) // Mac: RemoteHostSettings.swift, change .usual, with it
+changeSetting: p24 done | projects answer each other: true // Mac: RemoteHostSettings.swift, change .answersProjects
+changeKey: p25 key None None | Key(OpenRouter, [REDACTED]), anyway: false // Mac: RemoteHostKeys.swift, change .put
+changeKey: p25 key None None | Server(Other, "http://127.0.0.1:9", None), anyway: true // Mac: RemoteHostKeys.swift, change .put, of a server
+changeKey: p25 key None None | no key of OpenRouter // Mac: RemoteHostKeys.swift, change .remove
+send: p26 done | {"op":"set_thread_harness","thread_id":"ab12cd34-0000-4000-8000-000000000001","harness":"codex","model":"opus"} | {"op":"set_permission_mode","thread_id":"ab12cd34-0000-4000-8000-000000000001","mode":"full-access","agent":"codex"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Go on"} // Mac: RemoteHostActions.swift, send, with another agent
+send: p26: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostActions.swift, send, with another agent, without the warning
+send: p26: OpenCode isn’t set up on that machine any more. // Mac: RemoteHostActions.swift, send, with an agent that isn't there
+option: p27 done | {"op":"set_permission_mode","thread_id":"ab12cd34-0000-4000-8000-000000000001","mode":"full-access","agent":"claude"} // Mac: RemoteHostOptions.swift, pick, with the warning
+option: p27: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostOptions.swift, pick, without the warning
+newChat: p28 done | {"op":"set_permission_mode","thread_id":"ab12cd34-0000-4000-8000-00000000000c","mode":"full-access","agent":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi"} // Mac: RemoteHostProjects.swift, newChat, with the warning
+newChat: p28: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, newChat, without the warning
+newChat: p28 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Go on"} | codex goes on from ab12cd34-0000-4000-8000-000000000008 | ab12cd34-0000-4000-8000-000000000008 went on as ab12cd34-0000-4000-8000-00000000000c // Mac: RemoteHostProjects.swift, newChat, that goes on from another agent's chat
+project: p29 done // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder
+project: p29: Pick that folder on that machine itself. // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder, in one it isn't offered
+project: p29 done | instructions: Be brief // Mac: RemoteHostProjectSettings.swift, change .instruct
+project: p29 done | Threads of claude: Some("opus") // Mac: RemoteHostProjectSettings.swift, change .model
+project: p29 done // Mac: RemoteHostProjectSettings.swift, change .model, as it is already

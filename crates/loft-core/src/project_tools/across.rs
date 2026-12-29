@@ -17,7 +17,7 @@ use aere_tools::answer::threads::{self as words, OtherProject, Peer, Problem, Re
 use aere_tools::{ChatAddress, Refusal, limits};
 use aere_wire::CardKind;
 use loft_protocol::{
-    Event, HarnessId, ItemBody, MessageFrom, Project, Thread, ThreadId, ThreadRole, ThreadStatus,
+    Event, HarnessId, ItemBody, MessageFrom, Project, Thread, ThreadId, ThreadRole,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -323,8 +323,7 @@ impl Core {
             _ => return Err(refused(OtherProject::NeverWrote)),
         };
         // By its id: its project may have another name by now.
-        let there = self.load_thread(&id).ok();
-        let there = there.filter(|thread| thread.status != ThreadStatus::Archived);
+        let there = self.now_in(&id).map_err(trouble)?;
         let there = there.and_then(|to| Some((self.project(&to.project_id).ok()?, to)));
         let Some((project, to)) = there else {
             return Err(refused(is_gone));

@@ -798,6 +798,38 @@ async fn an_agent_that_doesnt_start_is_asked_three_times() {
     assert_eq!(machine.asked().len(), 3);
 }
 
+/// Aere was closed before the time for Undo was over.
+#[tokio::test]
+async fn the_first_failed_start_is_told_of_in_the_next_run_too() {
+    let machine = Machine::new();
+    machine.takes(Takes::DoesntStart);
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    delete(&core, chat(&id), true).await;
+    core.shutdown().await;
+    drop(core);
+    assert!(machine.asked().is_empty());
+
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    core.spawn_deletions().await.unwrap();
+    let (_, said) = settled(&mut news).await;
+    assert_eq!(
+        said,
+        "Fake couldn't start to delete its own copy of a chat you deleted. Aere asks it again \
+         the next time you open Aere."
+    );
+    core.shutdown().await;
+    drop(core);
+
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    core.spawn_deletions().await.unwrap();
+    assert_eq!(machine.asked().len(), 2);
+    assert!(news.try_recv().is_err(), "nothing new to say");
+}
+
 /// What is owed to `core`'s agent: its chats, and in how many runs of the
 /// daemon it didn't start.
 fn owed(core: &Core) -> Vec<(String, u32)> {

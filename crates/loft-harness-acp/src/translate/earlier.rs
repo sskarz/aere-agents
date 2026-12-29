@@ -2,7 +2,9 @@
 //! What was said in an earlier chat, from what an agent tells while it loads
 //! it (`session/load`): the same updates as in a turn, all at once.
 
-use super::{ToolState, content_text, mcp_tool_name, str_at, tool_body, tool_images, tool_output};
+use super::{
+    ToolState, content_text, helpers, mcp_tool_name, str_at, tool_body, tool_images, tool_output,
+};
 use loft_harness::earlier::{Past, Said, when};
 use loft_harness::{ToolImage, ToolResult};
 use loft_protocol::{HarnessId, ItemBody, ItemStatus};
@@ -66,6 +68,9 @@ impl Replay {
             return;
         }
         let update = &params["update"];
+        if helpers::of(update).is_some() {
+            return; // no part of what was said here
+        }
         let at = when(update.pointer("/_meta/timestamp").unwrap_or(&Value::Null));
         match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") => self.chunk(Who::Person, update, at),
@@ -245,6 +250,19 @@ mod tests {
         assert!(said[0].by_person());
         assert_eq!(said[1].result.as_ref().unwrap().output, "hi there\n");
         assert_eq!(said[1].status, ItemStatus::Completed);
+    }
+
+    /// (OpenCode 2.7.0 leaves them out.)
+    #[test]
+    fn what_a_helper_said_is_no_part_of_the_answer() {
+        let mut its = says("agent_message_chunk", json!("m1"), "Reading");
+        its["_meta"] = json!({ "opencode/child-session": { "id": "c", "title": "Read" } });
+        let said = told(&[
+            says("agent_message_chunk", json!("m1"), "All "),
+            its,
+            says("agent_message_chunk", json!("m1"), "done"),
+        ]);
+        assert_eq!(said.iter().map(text).collect::<Vec<_>>(), ["All done"]);
     }
 
     #[test]

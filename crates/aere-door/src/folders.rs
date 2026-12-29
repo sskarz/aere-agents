@@ -122,9 +122,31 @@ fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
-/// `None`: done.
-pub(crate) fn make(path: &str, home: &Path) -> Option<String> {
-    let place = whole(path, home);
+/// `None`: done. A phone makes one only in the folders it is offered there, and none that it wouldn't be.
+pub(crate) fn make(path: &str, home: &Path, is_phone: bool) -> Option<String> {
+    let mut place = whole(path, home);
+    if is_phone {
+        let (Some(within), Some(name)) = (place.parent(), place.file_name()) else {
+            return Some(NOT_OFFERED.into());
+        };
+        // Where that really is.
+        let within = if within == home {
+            Some(home.to_owned())
+        } else {
+            within.to_str().and_then(|it| offered(it, home, &[]))
+        };
+        let Some(within) = within else {
+            return Some(NOT_OFFERED.into());
+        };
+        let is_library = within == home && is_library(&place);
+        let is_line = name
+            .to_str()
+            .is_some_and(|name| !name.contains(char::is_control));
+        if is_library || is_kept_back(name) || !is_line {
+            return Some("A folder can\u{2019}t have that name.".into());
+        }
+        place = within.join(name);
+    }
     if is_on_the_network(&place) {
         return Some(NOT_OFFERED.into());
     }
@@ -132,7 +154,8 @@ pub(crate) fn make(path: &str, home: &Path) -> Option<String> {
     if !place.parent().is_some_and(Path::is_dir) {
         return Some("The folder it goes into isn\u{2019}t there any more.".into());
     }
-    if name.is_empty() || name.len() > 200 || name.starts_with('.') {
+    let is_other = cfg!(windows) && is_another_on_windows(name);
+    if name.is_empty() || name.len() > 200 || name.starts_with('.') || is_other {
         return Some("A folder can\u{2019}t have that name.".into());
     }
     if place.symlink_metadata().is_ok() {
@@ -141,6 +164,11 @@ pub(crate) fn make(path: &str, home: &Path) -> Option<String> {
     let made = std::fs::create_dir(&place);
     made.err()
         .map(|_| format!("{name} couldn\u{2019}t be made there."))
+}
+
+/// Windows makes something else of it: it drops dots and spaces at the end, and what is after a colon isn't part of a folder's name.
+fn is_another_on_windows(name: &str) -> bool {
+    name.ends_with(['.', ' ']) || name.contains(':')
 }
 
 /// The folder that somebody at another machine typed.
@@ -286,8 +314,9 @@ mod tests {
                 let look = look(Some(path), home.path(), &[], is_phone);
                 assert_eq!(look.problem.as_deref(), Some(NOT_OFFERED), "{path}");
                 assert_eq!(typed(path, home.path(), &[], is_phone), None, "{path}");
+                let made = make(path, home.path(), is_phone);
+                assert_eq!(made.as_deref(), Some(NOT_OFFERED));
             }
-            assert_eq!(make(path, home.path()).as_deref(), Some(NOT_OFFERED));
         }
     }
 
@@ -351,7 +380,7 @@ mod tests {
     #[test]
     fn a_new_folder_goes_into_one_that_is_there() {
         let home = home();
-        let make = |path: &str| make(path, home.path());
+        let make = |path: &str| make(path, home.path(), false);
         assert_eq!(make("~/code/new"), None);
         assert!(home.path().join("code/new").is_dir());
         assert_eq!(
@@ -361,5 +390,71 @@ mod tests {
         assert!(make("~/gone/new").is_some_and(|why| why.starts_with("The folder it goes into")));
         assert!(make("~/.new").is_some_and(|why| why.starts_with("A folder can")));
         assert!(make(&"x".repeat(201)).is_some_and(|why| why.starts_with("A folder can")));
+    }
+
+    #[test]
+    fn windows_makes_no_folder_by_another_name() {
+        for name in ["Library.", "Library ", "a:b"] {
+            assert!(is_another_on_windows(name), "{name}");
+        }
+        assert!(!is_another_on_windows("My app 1.2"));
+    }
+
+    #[test]
+    fn a_phone_makes_folders_only_in_those_it_is_offered() {
+        let home = home();
+        let elsewhere = tempfile::tempdir().expect("a folder");
+        let make = |path: &str| make(path, home.path(), true);
+        for path in ["~/new", "~/code/new", "~/code/app/new", "b/new"] {
+            assert_eq!(make(path), None, "{path}");
+            assert!(home.path().join(path.trim_start_matches("~/")).is_dir());
+        }
+        let out = elsewhere.path().join("new");
+        for path in [
+            "",
+            "~",
+            "/",
+            "~/.ssh/new",
+            "~/Library/new",
+            "~/Library/Mail/new",
+            "~/Paint.app/new",
+            "~/gone/new",
+            "~/code/../.ssh/new",
+            "~/../new",
+            out.to_str().expect("text"),
+        ] {
+            assert_eq!(make(path).as_deref(), Some(NOT_OFFERED), "{path:?}");
+        }
+        assert!(!out.exists() && !home.path().join(".ssh/new").exists());
+        for path in [
+            "~/.new",
+            "~/code/New.app",
+            "~/AppData",
+            "~/a\nb",
+            "~/a\u{7}b",
+        ] {
+            let why = make(path).expect("no such name");
+            assert!(why.starts_with("A folder can"), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_phones_folder_is_made_where_a_link_leads_to() {
+        let home = home();
+        let elsewhere = tempfile::tempdir().expect("a folder");
+        let link = |to: &Path, name: &str| {
+            std::os::unix::fs::symlink(to, home.path().join(name)).expect("a link");
+        };
+        link(elsewhere.path(), "out");
+        link(&home.path().join(".ssh"), "keys");
+        link(&home.path().join("code"), "work");
+        for path in ["~/out/new", "~/keys/new"] {
+            let made = make(path, home.path(), true);
+            assert_eq!(made.as_deref(), Some(NOT_OFFERED), "{path}");
+        }
+        assert!(!elsewhere.path().join("new").exists());
+        assert_eq!(make("~/work/new", home.path(), true), None);
+        assert!(home.path().join("code/new").is_dir());
     }
 }

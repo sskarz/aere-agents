@@ -29,10 +29,14 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
               "options": [{ "label": "a" }, { "label": "b" }] },
         ] });
         let asks = request("ask-1", RequestKind::Question, detail);
-        state.requests.push(asks);
+        // Another agent goes on only with a chat at rest.
+        let is_at_rest = line.contains("\"next\"");
+        if !is_at_rest {
+            state.requests.push(asks);
+        }
         let mut chat: Thread = thread(CHAT, super::fake::PROJECT);
         chat = numbered(chat, line.contains("reopen"));
-        if !chat.is_resolved() {
+        if !chat.is_resolved() && !is_at_rest {
             chat.status = ThreadStatus::WaitingApproval;
         }
         state.threads[0] = chat;
@@ -45,7 +49,10 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
             most: None,
             is_held: false,
         };
-        state.queues.push((ThreadId(CHAT.into()), vec![waits]));
+        if !is_at_rest {
+            state.queues.push((ThreadId(CHAT.into()), vec![waits]));
+        }
+        state.instructions = "Be kind".into();
         assert_eq!(PLAIN, EARLIER);
     }
     let conn = room.phone().await;
@@ -80,7 +87,33 @@ fn words(event: &Event) -> String {
             let recent = folders.recent.as_ref().map(Vec::len);
             format!("{id} folders {} recent {recent:?}", names.join(","))
         }
-        Event::ProjectSettings { id, settings } => format!("{id} settings {}", settings.is_some()),
+        Event::ProjectSettings { id, settings } => match settings {
+            Some(all) => {
+                let models = all
+                    .models
+                    .iter()
+                    .map(|one| format!("{}={}", one.id, one.value));
+                let models = models.collect::<Vec<_>>().join(" ");
+                format!("{id} {:?} of {} {models}", all.instructions, all.most)
+            }
+            None => format!("{id} no settings"),
+        },
+        Event::Settings { settings } => {
+            let agents = settings.agents.iter().map(|one| {
+                let options = one
+                    .options
+                    .iter()
+                    .map(|it| format!("{}={}", it.id, it.value));
+                let keys = if one.keys.is_some() { " keys" } else { "" };
+                let options = options.collect::<Vec<_>>().join(" ");
+                format!("{} {options}{keys}", one.kind)
+            });
+            let agents = agents.collect::<Vec<_>>().join(", ");
+            format!("settings {agents}, {}", settings.answers_projects)
+        }
+        Event::KeyChanged { id, answer } => {
+            format!("{id} key {:?} {:?}", answer.problem, answer.may_insist)
+        }
         Event::Media { id, media } => format!("{id} media {:?}", media.state),
         Event::Artifact { id, artifact } => format!("{id} artifact {:?}", artifact.state),
         Event::Notes { notes } => format!("notes {}", notes.is_on),
@@ -104,7 +137,7 @@ fn told(request: &Request, places: &[String]) -> String {
     }
 }
 
-/// The answers stand in answers.txt, one line for each, with where the Mac app has the same (at cd617f7) or why this is another one.
+/// The answers stand in answers.txt, one line for each, with where the Mac app has the same (at cd617f7, the settings at 4f525c09) or why this is another one.
 #[tokio::test]
 async fn every_line_is_answered_as_the_mac_answers_it() {
     let lines = lines();
@@ -133,6 +166,7 @@ async fn every_line_is_answered_as_the_mac_answers_it() {
         let places = [folder.trim_matches('"').to_owned(), device];
         let asked = room.engine.told();
         said.extend(asked.iter().map(|asked| told(asked, &places)));
+        said.append(&mut room.engine.state().did);
         assert!(room.ended.is_empty(), "{line}");
         let name = line.split('"').nth(1).expect("its name");
         found.push(format!("{name}: {}", said.join(" | ")));

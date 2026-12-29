@@ -40,6 +40,7 @@ impl Harness for CodexHarness {
         Capabilities {
             client_session_id: false,
             steer: true,
+            stops_background: false,
             live_model_switch: true,
             live_mode_switch: true,
             live_effort_switch: true,

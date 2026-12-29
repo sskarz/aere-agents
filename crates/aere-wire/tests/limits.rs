@@ -2,9 +2,9 @@
 
 use aere_wire::{
     Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange,
-    FilePart, Greeting, Held, Id, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, OptionChoice,
-    PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream, Tool, clipped, line,
-    may_open, phone_may_pick, read, read_from_stranger,
+    FilePart, Greeting, Held, Id, KeyChange, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName,
+    OptionChoice, OwnKey, PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream,
+    Tool, clipped, line, may_open, phone_may_pick, read, read_from_stranger,
 };
 use serde_json::json;
 
@@ -594,6 +594,7 @@ fn a_request_beyond_the_limits_is_seen() {
         chat: None,
         text,
         files: Some(files),
+        next: None,
     };
     assert!(send(&a(100), a(100_000), (0..10).map(|_| Id::new()).collect()).is_within_limits());
     assert!(!send(&a(101), a(1), vec![]).is_within_limits());
@@ -723,6 +724,21 @@ fn a_request_beyond_the_limits_is_seen() {
         );
     }
 
+    let key = |press: &str, key: String, address: String| Request::ChangeKey {
+        id: press.into(),
+        change: KeyChange::Put {
+            agent: "opencode".into(),
+            service: "local".into(),
+            key: Some(OwnKey::new(key)),
+            address: Some(address),
+            is_sure: None,
+        },
+    };
+    assert!(key(&a(100), a(4_096), a(4_096)).is_within_limits());
+    for (press, typed, address) in [(101, 1, 1), (1, 4_097, 1), (1, 1, 4_097)] {
+        assert!(!key(&a(press), a(typed), a(address)).is_within_limits());
+    }
+
     let port = |message| Request::Port { stream: 1, message }.is_within_limits();
     assert!(port(PortMessage::Open { port: 3_000 }) && !port(PortMessage::Open { port: 22 }));
     assert!(
@@ -784,8 +800,13 @@ fn a_phone_picks_only_what_it_may() {
     )
     .unwrap();
     assert_eq!(
-        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option)),
+        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option, false)),
         [true, false, true, false, false]
+    );
+    // Its person was warned.
+    assert_eq!(
+        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option, true)),
+        [true, true, true, true, false]
     );
 }
 

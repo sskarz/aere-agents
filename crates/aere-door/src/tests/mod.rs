@@ -8,4 +8,5 @@ mod projects;
 mod reach;
 mod recorded;
 mod room;
+mod settings;
 mod shelf;

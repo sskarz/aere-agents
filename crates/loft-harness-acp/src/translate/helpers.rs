@@ -8,6 +8,7 @@
 //! it uses notifications of their own (`SAYS`), which also tell when a helper
 //! begins and ends, however long after the answer.
 
+use super::by_itself::Stop;
 use super::{OpenStream, Out, ToolState, Translator, one_line, str_at, tool_body, tool_output};
 use loft_harness::{HarnessEvent, ToolResult};
 use loft_protocol::{HarnessId, ItemBody, ItemStatus, ToolKind};
@@ -25,11 +26,18 @@ pub(super) const RECEIPT: &str = "Async agent launched";
 #[derive(Debug, Default)]
 pub(super) struct Helper {
     /// The call that gave it its work.
-    step: Option<String>,
-    name: String,
+    pub(super) step: Option<String>,
+    pub(super) name: String,
+    /// The session it works for: the agent's own, or another helper's.
+    pub(super) parent: Option<String>,
+    /// The agent said that it works. (One that waits for its own helper
+    /// doesn't, until that ends.)
+    pub(super) is_running: bool,
+    /// It has to end (`by_itself`).
+    pub(super) stop: Option<Stop>,
     /// The agent said something of it by `SAYS`, so its end will be told
     /// too. Of one from before it was last started it says nothing more.
-    is_told: bool,
+    pub(super) is_told: bool,
     /// It is at work, and its end will be told: its step is open.
     pub(super) is_open: bool,
     /// A call that gives it more to do has begun and not ended.
@@ -38,6 +46,17 @@ pub(super) struct Helper {
     ended: Option<(ItemStatus, Option<String>)>,
     /// What it is saying now.
     pub(super) stream: Option<OpenStream>,
+}
+
+impl Helper {
+    /// Whether the call `step` gave it its work.
+    pub(super) fn is(&self, step: &str) -> bool {
+        self.step.as_deref() == Some(step)
+    }
+
+    pub(super) fn works(&self) -> bool {
+        self.is_open || self.is_running
+    }
 }
 
 /// The session of the helper that `u` comes from; `None`: the agent itself.
@@ -95,6 +114,14 @@ impl Translator {
     /// The call that gave this helper its work, once that is known.
     pub(super) fn step_of(&self, helper: &str) -> Option<String> {
         self.helpers.get(helper)?.step.clone()
+    }
+
+    /// Whether this helper is; empty: any of them.
+    pub(super) fn is_at_work(&self, helper: &str) -> bool {
+        match helper {
+            "" => self.helpers.values().any(Helper::works),
+            one => self.helpers.get(one).is_some_and(Helper::works),
+        }
     }
 
     /// The helpers whose end is waited for.
@@ -157,6 +184,9 @@ impl Translator {
     /// it is.
     pub(super) fn on_helper(&mut self, p: &Value) -> Vec<Out> {
         let session = str_at(p, "childSessionId");
+        if self.closing {
+            return self.close_latecomer(session, p);
+        }
         if self.replaying
             || session.is_empty()
             || self.session_id.as_deref() != p.get("rootSessionId").and_then(Value::as_str)
@@ -173,6 +203,31 @@ impl Translator {
         }
         let helper = self.helpers.entry(session.clone()).or_default();
         helper.is_told = true;
+        if let Some(parent) = p.get("parentSessionId").and_then(Value::as_str) {
+            helper.parent = Some(parent.to_owned());
+        }
+        match (p.get("status").and_then(Value::as_str), helper.stop) {
+            (Some("created" | "running"), stop) => {
+                helper.is_running = true;
+                // Woken by the end of its own helper, maybe after it was asked.
+                helper.stop = stop.map(|_| Stop::Waits);
+            }
+            (Some("completed" | "interrupted" | "failed"), stop) => {
+                helper.is_running = false;
+                helper.stop = stop.filter(|stop| *stop == Stop::Waits);
+            }
+            _ => {}
+        }
+        if self.helpers.get(&session).is_some_and(|h| h.is_running) {
+            self.stop_newcomer(&session);
+        }
+        let mut out = self.helper_is(&session, p);
+        out.extend(self.go_on_stopping());
+        out
+    }
+
+    fn helper_is(&mut self, session: &str, p: &Value) -> Vec<Out> {
+        let helper = self.helpers.entry(session.to_owned()).or_default();
         let status = match p.get("status").and_then(Value::as_str) {
             Some("running") => {
                 helper.ended = None;
@@ -192,10 +247,15 @@ impl Translator {
             _ => return vec![],
         };
         let why = p.pointer("/error/message").and_then(Value::as_str);
-        self.helper_ends(&session, status, why.map(str::to_owned))
+        self.helper_ends(session, status, why.map(str::to_owned))
     }
 
-    fn helper_ends(&mut self, session: &str, status: ItemStatus, why: Option<String>) -> Vec<Out> {
+    pub(super) fn helper_ends(
+        &mut self,
+        session: &str,
+        status: ItemStatus,
+        why: Option<String>,
+    ) -> Vec<Out> {
         let mut out = self.close_stream_of(Some(session));
         let its = |tool: &ToolState| tool.helper.as_deref() == Some(session);
         for id in std::mem::take(&mut self.tool_order) {
@@ -207,8 +267,11 @@ impl Translator {
                 self.tool_order.push(id);
                 continue;
             }
+            if tool.done {
+                continue; // it has said its last
+            }
             self.retire(&id);
-            if tool.started && !tool.done {
+            if tool.started {
                 let how = match (tool.refused, status) {
                     (true, _) => ItemStatus::Declined,
                     (_, ItemStatus::Completed) => ItemStatus::Completed,
@@ -231,6 +294,13 @@ impl Translator {
             }
             _ => helper.ended = Some((status, why)),
         }
+        // Nobody would hear the answers to what it asked.
+        let is_over = self.active_prompt.is_none() && !self.autonomous_turn;
+        let nobody = is_over && !self.is_at_work("");
+        out.extend(self.cancel_those(|open| match open.helper.as_deref() {
+            Some("") => nobody,
+            helper => helper == Some(session),
+        }));
         out.extend(self.sync_background_tasks());
         out
     }
@@ -250,4 +320,4 @@ fn completed(native_id: String, status: ItemStatus, why: Option<String>) -> Out 
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

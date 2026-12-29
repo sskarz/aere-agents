@@ -21,8 +21,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::{
-    DiffScope, ForkKind, ProjectId, Request, Response, ThreadId, ThreadParent, ThreadStatus,
-    ThreadWorkspace,
+    DiffScope, ForkKind, HarnessId, ProjectId, Request, Response, ThreadId, ThreadParent,
+    ThreadStatus, ThreadWorkspace,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -1142,7 +1142,9 @@ impl Render for DetailsCard {
             // The line under what stays put is not part of what scrolls.
             top = top.child(divider(&p));
             lists = lists.child(section("Subagents", &p));
-            let can_stop = harness.as_ref().is_some_and(|h| h.as_str() == "claude");
+            let can_stop = harness
+                .as_ref()
+                .is_some_and(|h| matches!(h.as_str(), HarnessId::CLAUDE | HarnessId::OPENCODE));
             for agent in agents {
                 let Some(thread) = model_state.as_ref() else {
                     break;

@@ -5,7 +5,8 @@ use super::*;
 use crate::project_tools::address;
 use crate::thread::{Outgoing, Room};
 use aere_inbox::Talk;
-use loft_protocol::{Doomed, Loses, ProjectDefaults};
+use loft_protocol::{Doomed, Event, Loses, ProjectDefaults, QueuedMessage};
+use uuid::Uuid;
 
 /// The agent of a chat, as its program calls the tools.
 struct Agent<'a> {
@@ -1097,4 +1098,91 @@ async fn a_busy_coordinator_gets_it_later_and_a_full_one_does_not() {
     // It didn't arrive, so the same may go again.
     went(&it.writes("Site", "Too late").await);
     lead.is_told(&theirs, "Too late").await;
+}
+
+/// A chat that another agent goes on with from the person's phone is another one, and the one before is put away. What is for that one, an
+/// answer or what waits there, goes to the one that took its place, and to no other fork of it.
+#[tokio::test]
+async fn an_answer_finds_the_chat_that_took_over() {
+    let lead = Lead::new(rest).await;
+    let first = lead.chat_outside().await;
+    went(&lead.agent(&first).writes("Work", "Which red?").await);
+    lead.is_told(&lead.chat, "Which red?").await;
+    let mine = lead.agent(&lead.chat);
+    let core = lead.core();
+    let next = async |from: &ThreadId| {
+        let id = ThreadId(Uuid::now_v7().to_string());
+        let hand = Some(HarnessId(HAND.into()));
+        let fork = core.fork_thread(id.clone(), from, hand, true, None).await;
+        fork.unwrap();
+        lead.person(&id, "Go on.").await;
+        lead.rests(&id).await;
+        id
+    };
+    // The person tried something else in one, and closed the other.
+    let tried = next(&first).await;
+    lead.does(Request::ArchiveThread {
+        thread_id: first.clone(),
+        force: false,
+    })
+    .await;
+    let gone = "That chat isn't open any more.";
+    refused(&mine.answers(&first, "Early.").await, gone);
+    assert_eq!(lead.told(&tried).len(), 1);
+    let unarchive = Request::UnarchiveThread {
+        thread_id: first.clone(),
+    };
+    lead.does(unarchive).await;
+
+    let second = next(&first).await;
+    let waits = |id: u64, text: &str, from: Option<MessageFrom>| QueuedMessage {
+        id,
+        text: text.into(),
+        attachments: Vec::new(),
+        queued_at_ms: 1,
+        from,
+        most: None,
+        is_held: false,
+    };
+    let line = vec![
+        waits(901, "One more thing.", Some(MessageFrom::Coordinator)),
+        waits(902, "The person's own.", None),
+    ];
+    // (What runs for it doesn't know of them.)
+    lead.core().stop_thread_actor(&first).await.unwrap();
+    let queued = Event::QueueUpdated {
+        thread_id: first.clone(),
+        queue: line.clone(),
+    };
+    core.commit(vec![queued]).unwrap();
+    // Asked for twice it is done once.
+    for _ in 0..2 {
+        core.device_went_on(&first, &second).await.unwrap();
+        lead.is_told(&second, "One more thing.").await;
+    }
+    let told = lead.told(&second);
+    let more = told.iter().filter(|(text, _)| text == "One more thing.");
+    assert_eq!(more.count(), 1);
+    let left = core.with_store(|s| s.queue(&first)).unwrap();
+    assert_eq!(left, line[1..]);
+    let is_away = |id| core.load_thread(id).unwrap().status == ThreadStatus::Archived;
+    assert!(is_away(&first) && !is_away(&second));
+
+    let third = next(&second).await;
+    core.device_went_on(&second, &third).await.unwrap();
+    went(&mine.answers(&first, "The dark one.").await);
+    lead.is_told(&third, "The dark one.").await;
+    assert_eq!(lead.told(&tried).len(), 1);
+
+    // Only for one that goes on from it.
+    for (from, to) in [(&first, &third), (&third, &tried), (&lead.chat, &third)] {
+        assert!(core.device_went_on(from, to).await.is_err());
+        assert_eq!(is_away(from), from == &first);
+    }
+    lead.does(Request::ArchiveThread {
+        thread_id: third.clone(),
+        force: false,
+    })
+    .await;
+    refused(&mine.answers(&first, "Late.").await, gone);
 }

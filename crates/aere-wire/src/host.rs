@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    AgentCommands, AlertOffer, Artifact, ArtifactItem, Chat, ChatChange, FileState, Folders, Id,
-    Media, Notes, Options, PortMessage, ProjectSettings, Projects, Usage,
+    AgentCommands, AgentSettings, AlertOffer, Artifact, ArtifactItem, Chat, ChatChange, FileState,
+    Folders, Id, KeyAnswer, Media, Notes, Options, PortMessage, ProjectSettings, Projects, Usage,
 };
 
 /// A line from the host. Every line has the next number.
@@ -129,6 +129,17 @@ pub enum Event {
         id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+    },
+    /// (To a phone that asked) How the agents there work.
+    Settings {
+        #[serde(rename = "_0")]
+        settings: AgentSettings,
+    },
+    /// What became of a [`crate::Request::ChangeKey`].
+    KeyChanged {
+        id: String,
+        #[serde(rename = "_1")]
+        answer: KeyAnswer,
     },
     Port {
         stream: i64,

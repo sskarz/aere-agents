@@ -46,6 +46,7 @@ mod notes;
 mod notices;
 mod reach;
 mod seen;
+mod settings;
 mod steps;
 mod tailscale;
 mod text;
@@ -55,7 +56,10 @@ mod work;
 mod tests;
 
 pub use door::{ChatThere, Door, Looking, Machines, PORTS, Seat, Settings, Unsaved};
-pub use engine::{Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewProject, ServedFile};
+pub use engine::{
+    Change, Engine, Made, MadeThing, MadeVersion, NewChat, NewKey, NewProject, NotKept, ServedFile,
+    Usual, UsualChange,
+};
 pub use host::Machine;
 pub use nearby::is_this_machine;
 pub use reach::Told;

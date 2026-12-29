@@ -17,6 +17,7 @@ enum Asked {
     SentNow(Option<u64>),
     TookOut(u64),
     Stopped,
+    StoppedAll,
     Model(Option<String>),
     Renamed(String),
     Mode(Option<String>),
@@ -127,6 +128,7 @@ impl Shown<'_> {
                 Request::SendQueueNow { first, .. } => SentNow(first),
                 Request::Dequeue { id, .. } => TookOut(id),
                 Request::Interrupt { .. } => Stopped,
+                Request::StopWork { .. } => StoppedAll,
                 Request::SetModel { model, .. } => Model(model),
                 Request::RenameThread { title, .. } => Renamed(title),
                 Request::SetPermissionMode { id, .. } => Mode(id),
@@ -480,6 +482,34 @@ fn send_stands_beside_stop_when_there_is_something_to_send(cx: &mut TestAppConte
     assert_eq!(app.asked(), [Stopped]);
     app.ends(CHAT);
     assert!(app.is_shown("send") && !app.is_shown("stop"));
+}
+
+#[gpui::test]
+fn what_works_on_after_the_answer_can_be_stopped(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("opencode", vec![]);
+    app.changes(|thread| thread.waiting_on = vec!["Read the notes".into()]);
+    app.draws();
+    app.clicks("stop");
+    assert_eq!(app.asked(), [Stopped]);
+    // The second press of a double-click isn't for what works on.
+    app.ends(CHAT);
+    assert!(app.is_shown("stop") && !app.is_shown("send"));
+    app.clicks("stop");
+    assert_eq!(app.asked(), []);
+    app.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    app.clicks("stop");
+    assert_eq!(app.asked(), [StoppedAll]);
+    // Escape is for an answer that is being written.
+    app.press_keys("escape");
+    assert_eq!(app.asked(), []);
+    // A message is sent as ever, and begins a turn.
+    app.puts_in("more");
+    assert!(app.is_shown("stop"));
+    app.clicks("send");
+    assert_eq!(app.asked(), [sent("more")]);
 }
 
 #[gpui::test]

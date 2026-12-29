@@ -717,6 +717,7 @@ impl Harness for AcpHarness {
                 self.id.as_str(),
                 HarnessId::ANTIGRAVITY | HarnessId::KIRO | HarnessId::OPENCODE | HarnessId::COPILOT
             ),
+            stops_background: self.id == HarnessId::OPENCODE,
             native_fork: false,
             // Effort is a session config option (`thought_level`) where the
             // agent offers one, set on the live session.
@@ -1189,11 +1190,6 @@ enum RunEnd {
     Eof,
 }
 
-/// Quiet window after an unsolicited Antigravity message + `usage_update`
-/// before closing the autonomous turn (tool calls from the same LLM response
-/// arrive within ~10 ms).
-const AUTONOMOUS_SETTLE: Duration = Duration::from_secs(2);
-
 /// Kiro V3 can advertise models in a config update just after opening a session.
 const MODEL_OPTIONS_WAIT: Duration = Duration::from_secs(3);
 
@@ -1230,7 +1226,12 @@ async fn run(
     if write_json(&stdin, &init, &t).is_err() {
         return RunEnd::Eof;
     }
-    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    // When the turn the agent began by itself is over, if it said no more
+    // than this until then (`Translator::settles`).
+    let mut settle_deadline: Option<(u64, tokio::time::Instant)> = None;
+    // The same for a stop (`Translator::stops`), and when all of it is to be
+    // over.
+    let mut stop_deadline: Option<(u64, tokio::time::Instant, tokio::time::Instant)> = None;
     let mut model_deadline: Option<tokio::time::Instant> = None;
     let mut subagent_deadline: Option<tokio::time::Instant> = None;
     let mut context_waiters: Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>> =
@@ -1257,6 +1258,7 @@ async fn run(
             // While the core is behind, the agent isn't quiet, only not heard.
             () = events.room(), if !events.has_room() => {
                 settle_deadline = None;
+                stop_deadline = None;
                 model_deadline = None;
                 vec![]
             }
@@ -1272,7 +1274,7 @@ async fn run(
                         t.steer_with(&input.text, images)
                     }
                     Some(SessionCommand::Interrupt) => t.interrupt(),
-                    Some(SessionCommand::StopSubagent(_)) => vec![],
+                    Some(SessionCommand::StopSubagent(step)) => t.stop_helper(&step),
                     Some(SessionCommand::Query { kind, reply }) => {
                         if kind == loft_protocol::AgentInfoKind::Usage
                             && let Some(probe) = usage_probe.clone()
@@ -1303,9 +1305,13 @@ async fn run(
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
-            () = sleep_until_opt(settle_deadline), if events.has_room() => {
+            () = sleep_until_opt(settle_deadline.map(|(_, at)| at)), if events.has_room() => {
                 settle_deadline = None;
                 t.finish_autonomous_turn()
+            }
+            () = sleep_until_opt(stop_deadline.map(|(_, at, _)| at)), if events.has_room() => {
+                stop_deadline = None;
+                t.give_up_stopping()
             }
             () = sleep_until_opt(model_deadline), if events.has_room() => t.finish_model_wait(),
             () = sleep_until_opt(subagent_deadline), if events.has_room() => {
@@ -1319,11 +1325,23 @@ async fn run(
                     .collect()
             }
         };
-        settle_deadline = if t.needs_autonomous_settle() {
-            Some(settle_deadline.unwrap_or_else(|| tokio::time::Instant::now() + AUTONOMOUS_SETTLE))
-        } else {
-            None
-        };
+        settle_deadline = t.settles().map(|(said, quiet)| {
+            settle_deadline
+                .filter(|(before, _)| *before == said)
+                .unwrap_or_else(|| (said, tokio::time::Instant::now() + quiet))
+        });
+        stop_deadline = t.stops().map(|(step, wait, all)| {
+            let same = stop_deadline.filter(|(before, ..)| *before == step);
+            same.unwrap_or_else(|| {
+                let now = tokio::time::Instant::now();
+                let end = match (all, stop_deadline) {
+                    (None, _) => now + wait,
+                    (Some(_), Some((.., end))) => end,
+                    (Some(all), None) => now + all,
+                };
+                (step, end.min(now + wait), end)
+            })
+        });
         model_deadline = t.awaiting_models.then(|| {
             model_deadline.unwrap_or_else(|| tokio::time::Instant::now() + MODEL_OPTIONS_WAIT)
         });
@@ -1354,7 +1372,7 @@ async fn run(
                 subagent_deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBAGENT_POLL)
             });
         }
-        if failed_start {
+        if failed_start || t.is_lost() {
             return RunEnd::Shutdown(stdin);
         }
     }
@@ -2128,6 +2146,83 @@ read -r line
         assert_eq!(seen, (2, 2));
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// It never answers that its helper is to end, and nothing else goes on:
+    /// its process does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_that_doesnt_stop_is_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let binary = dir.join("opencode");
+        let says = |method: &str, params: &str| {
+            format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params}}}"#)
+        };
+        let step = |update: &str| {
+            let params = format!(r#"{{"sessionId":"S","update":{update}}}"#);
+            says("session/update", &params)
+        };
+        let helper = says(
+            "opencode/session/child_update",
+            r#"{"rootSessionId":"S","childSessionId":"C","parentSessionId":"S","type":"status","status":"created"}"#,
+        );
+        let lines = [
+            r#"read -r request"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"_meta":{"opencode/child-session-updates":true},"sessionCapabilities":{"close":{},"resume":{}}}}}"#,
+            r#"read -r request"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#,
+            r#"read -r request"#,
+            &helper,
+            &step(
+                r#"{"sessionUpdate":"tool_call","toolCallId":"a","name":"subagent","kind":"think","title":"subagent","status":"in_progress","rawInput":{"description":"Look"}}"#,
+            ),
+            &step(
+                r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"metadata":{"sessionID":"C","status":"running"}}}"#,
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+        ];
+        let mut script = String::from("#!/bin/sh\n");
+        for line in lines {
+            script.push_str(&match line.starts_with('{') {
+                true => format!("printf '%s\\n' '{line}'\n"),
+                false => format!("{line}\n"),
+            });
+        }
+        // Until its input ends.
+        script.push_str("while read -r request; do :; done\n");
+        loft_config::write_program(&binary, script).unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir;
+        config.binary = Some(binary);
+        let mut session = AcpHarness::opencode().open_session(config).unwrap();
+        let text = "Look".into();
+        let input = loft_harness::TurnInput {
+            text,
+            images: Vec::new(),
+            allowed: Vec::new(),
+            handoff: None,
+            name_for: None,
+        };
+        session
+            .commands
+            .send(SessionCommand::StartTurn(input))
+            .unwrap();
+        let mut waits_for = Vec::new();
+        let over = async {
+            while let Some(event) = session.events.recv().await {
+                match event {
+                    HarnessEvent::BackgroundTasks(names) => waits_for = names,
+                    HarnessEvent::TurnCompleted { .. } => {
+                        session.commands.send(SessionCommand::Interrupt).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, over).await.expect("it ends");
+        assert_eq!(waits_for, ["Look"]);
     }
 
     /// The agent as the engine starts it, with our own tools allowed.
