@@ -29,21 +29,6 @@ use crate::mcp::{json_result, text_result, tool};
 /// The longest side of a screenshot given to the model.
 const MAX_SIDE: u32 = 1000;
 
-/// What the server's instructions say about devices.
-pub const INSTRUCTIONS: &str = "Devices: the `device_*` tools use the iOS simulators and \
-Android emulators on this computer, which the user watches in Agentloft's Device panel. \
-`device_list` shows them and `device_boot` starts one and waits until it runs. Work in a loop: \
-inspect with `device_screenshot`, act with `device_tap`, `device_swipe`, `device_pinch`, \
-`device_gesture` (several fingers), `device_type`, `device_press` or `device_app`, then take a \
-new screenshot to verify, since an action that returned proves nothing. Points are pixels of \
-your latest screenshot of that device. `device_settings` reads a device's settings and \
-`device_set` changes them (appearance, text size, contrast, reduce motion, screen reader, \
-accessibility frames, network, orientation, location); `device_fold` folds a foldable; \
-`device_permission` grants or revokes an app's permission and `device_push` sends it a test \
-notification. The user is asked before you use a phone of theirs, or install or remove an app or \
-change its permissions on any device, and the call waits for their answer. The same things are available in your shell as `agent-device` (`agent-device \
-help`).";
-
 /// The size of the last screenshot of each device given to one thread's
 /// agent, through the tools or the command line: what its points are in.
 /// A file in the daemon's run folder, since each `agent-device` is a
@@ -159,7 +144,7 @@ impl Shot {
 }
 
 fn id_property() -> Value {
-    json!({ "type": "string", "description": "The device's id from device_list, e.g. \"ios:<UDID>\" or \"android:<AVD name>\"." })
+    json!({ "type": "string", "description": "The device's id, as `list` gives it, e.g. \"ios:<UDID>\" or \"android:<AVD name>\"." })
 }
 
 /// `properties` with the device's `id` added.
@@ -170,7 +155,9 @@ fn with_id(mut properties: Value) -> Value {
     properties
 }
 
-pub fn tools() -> Vec<Value> {
+/// Every action on a device, under the name of a tool of its own (as
+/// [`crate::mcp::browser_actions`]).
+pub(crate) fn actions() -> Vec<Value> {
     let point = |what: &str| json!({ "type": "number", "description": what });
     let on_off = |what: &str| json!({ "type": "boolean", "description": what });
     vec![
@@ -182,19 +169,19 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_boot",
-            "Start a device (headless; the user sees it in Agentloft's Device panel) and wait until it runs, up to 3 minutes. Does nothing to one that already runs. Then take a device_screenshot.",
+            "Start a device (headless; the user sees it in Agentloft's Device panel) and wait until it runs, up to 3 minutes. Does nothing to one that already runs.",
             with_id(json!({})),
             &["id"],
         ),
         tool(
             "device_screenshot",
-            "The device's screen as an image, scaled so its longer side is at most 1000 pixels. The answer gives the picture's size: device_tap, device_swipe, device_pinch and device_gesture take points in its pixels. Take a new one after acting, to see what happened.",
+            "The device's screen as an image, scaled so its longer side is at most 1000 pixels. The answer gives the picture's size: tap, swipe, pinch and gesture take points in its pixels.",
             with_id(json!({})),
             &["id"],
         ),
         tool(
             "device_tap",
-            "Tap the screen at x, y (pixels of your latest device_screenshot of this device, 0,0 top left). hold_ms holds the finger down: a long press is about 800.",
+            "Tap the screen at x, y (pixels of your latest screenshot of this device, 0,0 top left). hold_ms holds the finger down: a long press is about 800.",
             with_id(json!({
                 "x": point("From the left, in screenshot pixels."),
                 "y": point("From the top, in screenshot pixels."),
@@ -276,7 +263,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_fold",
-            "Fold or unfold a foldable (device_list shows a `fold` for one): a posture, or the hinge's angle. Folded shut, the screen is the cover screen, of another size: take a new device_screenshot before tapping.",
+            "Fold or unfold a foldable (`list` shows a `fold` for one): a posture, or the hinge's angle. Folded shut, the screen is the cover screen, of another size, and points are in the next screenshot's pixels.",
             with_id(json!({
                 "posture": { "type": "string", "enum": ["closed", "half_opened", "opened", "flipped", "tent"], "description": "closed: shut; half_opened: a laptop on a table or an open book; opened: flat. flipped and tent are for fold-outs." },
                 "hinge": { "type": "number", "minimum": 0, "maximum": 360, "description": "Instead of a posture: degrees, 0 shut and 180 flat." }
@@ -333,7 +320,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_shutdown",
-            "Shut a device down. Only for devices you booted and no longer need.",
+            "Shut a device down.",
             with_id(json!({})),
             &["id"],
         ),
@@ -569,11 +556,11 @@ async fn shot_result(shot: Shot) -> Value {
             Err(e) => return text_result(e.to_string(), true),
         };
     let about = if (w, h) == (sw, sh) {
-        format!("{id}: {w}x{h} pixels. device_tap and device_swipe take points in these pixels.")
+        format!("{id}: {w}x{h} pixels. tap and swipe take points in these pixels.")
     } else {
         format!(
-            "{id}: {w}x{h} pixels (the screen is {sw}x{sh}, scaled down). device_tap and \
-             device_swipe take points in this picture's pixels."
+            "{id}: {w}x{h} pixels (the screen is {sw}x{sh}, scaled down). tap and \
+             swipe take points in this picture's pixels."
         )
     };
     json!({
@@ -1352,8 +1339,8 @@ mod tests {
     }
 
     #[test]
-    fn device_tools_are_listed_without_a_tab() {
-        let tools = crate::mcp::tools();
+    fn device_actions_have_no_tab() {
+        let tools = actions();
         for name in [
             "device_list",
             "device_boot",

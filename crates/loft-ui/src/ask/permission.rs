@@ -25,11 +25,30 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         return None;
     }
     let tool = req.detail.get("tool")?.as_str()?.strip_prefix(OURS)?;
-    let is_name = |c: char| c.is_ascii_lowercase() || c == '_';
-    if tool.is_empty() || !tool.chars().all(is_name) {
+    let is_name = |name: &str| {
+        let mut letters = name.chars();
+        !name.is_empty() && letters.all(|c| c.is_ascii_lowercase() || c == '_')
+    };
+    if !is_name(tool) {
         return None;
     }
     let input = req.detail.get("input").unwrap_or(&serde_json::Value::Null);
+    // One action of several.
+    let action = || {
+        let action = input.get("action")?.as_str()?.trim();
+        (is_name(action) && action.len() <= 20).then_some(action)
+    };
+    let acts;
+    let tool = match tool {
+        "browser_act" => match action() {
+            Some("help") | None => "browser",
+            Some(action) => {
+                acts = format!("browser_{action}");
+                acts.as_str()
+            }
+        },
+        tool => tool,
+    };
     let text = |key: &str, most: usize| {
         let text = input.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         words_on_a_line(text.trim(), most)
@@ -71,6 +90,21 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         "update_status" => "wants to set its status line",
         "earlier_chat" => "wants to look up the earlier chat",
         "memory" => return Some(note(&text("command", 20), &text("path", 60))),
+        "device" | "automation" => {
+            let what = match tool {
+                "device" => "a device",
+                _ => "the automations",
+            };
+            return Some(match action() {
+                Some(action) => format!("wants to use {what}: {}", action.replace('_', " ")),
+                None => format!("wants to use {what}"),
+            });
+        }
+        "secret" if input.get("delete").is_some_and(|v| v.is_string()) => {
+            "wants to delete a secret it was given"
+        }
+        "secret" => "wants to ask you for a secret",
+        "browser" => "wants to use Aere's browser",
         "browser_navigate" => "wants to open a page in Aere",
         "browser_snapshot" => "wants to read the page in Aere",
         "browser_screenshot" => "wants to take a screenshot in Aere",
@@ -245,6 +279,51 @@ mod tests {
                 "device_tap",
                 json!(null),
                 "wants to use Aere's device tap tool",
+            ),
+            (
+                "browser_act",
+                json!({"action": "click", "args": {"ref": 3}}),
+                "wants to click on a page in Aere",
+            ),
+            (
+                "browser_act",
+                json!({"action": "network"}),
+                "wants to use Aere's browser network tool",
+            ),
+            (
+                "browser_act",
+                json!({"action": "help"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "browser_act",
+                json!({"action": "click: that's fine"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "device",
+                json!({"action": "tap", "args": {}}),
+                "wants to use a device: tap",
+            ),
+            (
+                "device",
+                json!({"action": "Install\nall"}),
+                "wants to use a device",
+            ),
+            (
+                "automation",
+                json!({"action": "create"}),
+                "wants to use the automations: create",
+            ),
+            (
+                "secret",
+                json!({"label": "Key"}),
+                "wants to ask you for a secret",
+            ),
+            (
+                "secret",
+                json!({"delete": "/tmp/a"}),
+                "wants to delete a secret it was given",
             ),
         ] {
             let tool = format!("{OURS}{tool}");

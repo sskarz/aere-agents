@@ -53,7 +53,9 @@ fn spec_properties(create: bool) -> Value {
     p
 }
 
-pub(crate) fn tools() -> Vec<Value> {
+/// Everything there is to do with automations, under the name of a tool of
+/// its own (as [`crate::mcp::browser_actions`]).
+pub(crate) fn actions() -> Vec<Value> {
     vec![
         tool(
             "list_automations",
@@ -63,7 +65,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "create_automation",
-            "Create an automation for the user: Agentloft starts a new thread with `prompt` on a schedule (local time), even when nobody is looking. Give exactly one of every_minutes, time (+ days), cron or once_at. Only when the user asks for something recurring or scheduled.",
+            "Create an automation for the user: Agentloft starts a new thread with `prompt` on a schedule (local time), even when nobody is looking. Give exactly one of every_minutes, time (+ days), cron or once_at.",
             spec_properties(true),
             &["name", "prompt"],
         ),
@@ -75,7 +77,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "delete_automation",
-            "Delete an automation (by id or name). The threads its runs started stay. Only when the user asks.",
+            "Delete an automation (by id or name). The threads its runs started stay. The user is asked first.",
             json!({ "automation": { "type": "string" } }),
             &["automation"],
         ),

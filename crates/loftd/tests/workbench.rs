@@ -664,8 +664,30 @@ impl Bridge {
         serde_json::from_str(&reply).unwrap()
     }
 
-    /// Call a tool; its result.
+    /// Call a tool as agents are offered it (`device_tap` is an action of
+    /// `device`); its result.
     async fn tool(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let automation = || {
+            let one = name.strip_suffix("_automation");
+            one.or_else(|| name.strip_suffix("_automations"))
+        };
+        let (tool, action) = if name == "browser_execute" {
+            return self.by_name(name, arguments).await;
+        } else if let Some(action) = name.strip_prefix("browser_") {
+            ("browser_act", action)
+        } else if let Some(action) = name.strip_prefix("device_") {
+            ("device", action)
+        } else if let Some(action) = automation() {
+            ("automation", action)
+        } else {
+            return self.by_name(name, arguments).await;
+        };
+        let call = serde_json::json!({ "action": action, "args": arguments });
+        self.by_name(tool, call).await
+    }
+
+    /// Call the tool with this very name; its result.
+    async fn by_name(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
         let reply = self
             .rpc(serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
             .await;
@@ -731,7 +753,33 @@ async fn agents_drive_the_browser_through_the_mcp_bridge() {
     let list = bridge
         .rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
         .await;
-    assert!(list["result"]["tools"].as_array().unwrap().len() >= 12);
+    // Few, and of the browser only these: an agent carries them in every
+    // request.
+    let listed = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names[..7],
+        [
+            "browser_execute",
+            "browser_act",
+            "device",
+            "automation",
+            "secret",
+            "read_chat",
+            "get_thread_diff"
+        ]
+    );
+    let old = |name: &&str| name.starts_with("browser_") || name.starts_with("device_");
+    assert_eq!(
+        names.iter().filter(|name| old(name)).count(),
+        2,
+        "{names:?}"
+    );
+    // What they take is told when asked for.
+    let help = bridge.by_name("device", serde_json::json!({})).await;
+    assert_eq!(help["isError"], false, "{help}");
+    let help = help["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(help.contains("\ntap {x, y, hold_ms?, id}\n"), "{help}");
     let nav = bridge
         .tool(
             "browser_navigate",
@@ -806,8 +854,15 @@ async fn agents_use_devices_through_the_mcp_bridge() {
     failed(&tap, "boot it first");
     failed(
         &bridge.tool("device_tap", json!({"x": 1, "y": 1})).await,
+        "tap needs `id`",
+    );
+    // An agent that knows it by its old name gets the same answers.
+    failed(
+        &bridge.by_name("device_tap", json!({"x": 1, "y": 1})).await,
         "id is required",
     );
+    let tap = json!({"id": id, "x": 10, "y": 10});
+    failed(&bridge.by_name("device_tap", tap).await, "boot it first");
 
     // Booting waits until it runs, and the thread's windows are told an
     // agent is using it.
@@ -1161,7 +1216,7 @@ async fn agents_pinch_fold_and_change_settings_through_the_mcp_bridge() {
                 json!({"id": id, "appearance": "light", "volume": 3}),
             )
             .await,
-        "Unknown setting `volume`",
+        "set takes no `volume`",
     );
     failed(
         &bridge

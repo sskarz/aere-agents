@@ -272,11 +272,18 @@ fn mcp(tool: &str) -> Words {
         return say("Using", "a tool", Group::Tool).vague();
     }
     if server == "agentloft" {
-        if words.starts_with("browser ") {
-            return say("Using", "the browser", Group::Tool);
+        let first = words.split(' ').next();
+        let what = match first {
+            Some("browser") => Some("the browser"),
+            Some("device") => Some("a device"),
+            Some("automation") => Some("the automations"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            return say("Using", what, Group::Tool);
         }
-        if words.starts_with("device ") {
-            return say("Using", "a device", Group::Tool);
+        if words == "secret" {
+            return say("Asking for", "a secret", Group::Tool);
         }
         let own = described(&words, Group::Tool);
         if !own.verb.is_empty() {
