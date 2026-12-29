@@ -384,6 +384,8 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Differs from today's app on purpose:** today a key stands on the command line of an agent's `mcp add` while a tool moves back. Here nothing secret goes on a command line, where other accounts could read it. A tool with a key goes back another way, or stays and says why.
 - **Reviews:** security, by two reviewers who don't see each other's findings: this reads and changes the agents' own settings. No key from them in a log, an answer to a client or an argument; whether a phone or an agent may ask for any of it (`docs/who-may.md`: no).
 - **Done when** the spec's cases have their like here with stand-in agents, moving there and back leaves an agent's settings as they were, a move that is cut off at each step leaves the tool in at least one place, and `real_agents` shows that Claude Code, Codex and OpenCode start a project's chat without a tool that is off, and another chat with it.
+- A project that is deleted from a phone or another machine (`RemoveProject`, no Undo) stays while it has a tool that moved into it from an agent's settings, or while its tools can't be read: "It has a tool that moved into it from your agents. Delete the project on its own computer." The sheet on its own computer names what can't be read, too.
+- A tool that is turned off or on for one project, moved into it or moved back reaches its open chats: each starts its agent again, with the same conversation, as soon as that has nothing under way. Until then the row says "Off in this project once 2 chats are done" (`ProjectContext::agents_tools_still`).
 
 ### 47. Folders in any chat: `crates/loft-ui/src/workspace`, `loft-core/src/named_projects.rs`, `allowed_here.rs`, `crates/loft-harness*`
 
@@ -406,6 +408,7 @@ What this app has first and today's Mac app should have too, so that the two sta
 - **A tool that a permission rule or a hook names stays** (piece 46). In a project its tools are called otherwise, so a rule like `mcp__github__delete` or a hook for `mcp__github__.*` in Claude Code's, or `github_*` in OpenCode's settings would count for nothing. The Rust app says so in the place of Move Here.
 - **What goes with a deleted project** (piece 46). A tool that moved here is nowhere else any more. The Rust app's question before deleting a project says "2 tools that moved here from your agents"; the Mac's doesn't.
 - **A tool Claude Code can't leave out** (piece 46). One with a space or a dot in its name, or any when Claude Code is started with a settings file of the person's. The Rust app says "can't be turned off for one project". The Mac offers the switch for every name (whether it then works there was not tried).
+- **A project's tools when it is deleted from a phone, and a tool turned off while a chat is open.** Read the Mac's code first: whether a project deleted from the iPhone takes moved tools along unsaid, and whether an open chat keeps a tool that was turned off. (piece 46; not looked at here.)
 
 ## To try when the two are compared
 
