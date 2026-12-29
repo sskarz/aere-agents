@@ -66,7 +66,7 @@ impl Choosing {
 }
 
 /// Who makes an agent, for the person who lets it read a chat.
-fn maker(agent: &str) -> Option<&'static str> {
+pub(crate) fn maker(agent: &str) -> Option<&'static str> {
     Some(match agent {
         HarnessId::CLAUDE => "Anthropic",
         HarnessId::CODEX => "OpenAI",
@@ -76,14 +76,6 @@ fn maker(agent: &str) -> Option<&'static str> {
         HarnessId::OPENCODE => "your provider",
         _ => return None,
     })
-}
-
-/// What picking `agent` (called `name`) means for the chat.
-pub(crate) fn reads(agent: &str, name: &str) -> String {
-    match maker(agent) {
-        Some(maker) => format!("{name} reads this chat · {maker}"),
-        None => format!("{name} reads this chat"),
-    }
 }
 
 /// The start of a turn without what the engine said in the person's place, to
@@ -438,12 +430,6 @@ mod tests {
         assert_eq!(c.goes_on(), None);
         c.closed();
         assert_eq!(c.goes_on(), Some(HarnessId::claude()));
-    }
-
-    #[test]
-    fn the_list_says_who_reads_the_chat_and_who_makes_it() {
-        assert_eq!(reads(CODEX, "Codex"), "Codex reads this chat · OpenAI");
-        assert_eq!(reads("my-own", "Mine"), "Mine reads this chat");
     }
 
     #[test]

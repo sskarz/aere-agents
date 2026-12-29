@@ -188,9 +188,9 @@ pub fn no_more_than(is: &ModeInfo, wanted: &ModeInfo) -> bool {
 /// it.
 pub fn level_name(level: PermissionMode) -> &'static str {
     match level {
-        PermissionMode::ReadOnly => "Read-only",
-        PermissionMode::AskAll => "Ask before acting",
-        PermissionMode::AcceptEdits => "Auto-accept edits",
+        PermissionMode::ReadOnly => "Plan",
+        PermissionMode::AskAll => "Manual",
+        PermissionMode::AcceptEdits => "Accept edits",
         PermissionMode::Auto => "Auto",
         PermissionMode::FullAccess => "Full access",
     }

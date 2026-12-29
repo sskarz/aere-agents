@@ -1576,6 +1576,49 @@ fn antigravity_usage_body(info: &Value, p: &Palette) -> (String, Vec<AnyElement>
     (String::new(), body)
 }
 
+/// How much of one of an agent's limits is used.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Limit {
+    pub name: String,
+    /// 0 to 1.
+    pub used: f32,
+    pub is_reached: bool,
+    pub resets: Option<String>,
+}
+
+/// The limits in the same report that [`plan_limits`] draws, for the chat's own card. Never more than fit in it.
+pub(crate) fn limits(info: &Value) -> Vec<Limit> {
+    const MOST: usize = 8;
+    let limit = |name: String, used: f64, resets| {
+        let used = if used.is_finite() { used } else { 0. };
+        Limit {
+            name: crate::command_text::line(&name, 60),
+            used: (used / 100.).clamp(0., 1.) as f32,
+            is_reached: used >= 100.,
+            resets,
+        }
+    };
+    let claude = arr(info, "/rate_limits/limits").into_iter().map(|l| {
+        let resets = text(l, "resets_at").and_then(reset_time);
+        limit(limit_label(l), num(l, "percent"), resets)
+    });
+    let codex = (info.pointer("/rateLimits/rateLimits")).unwrap_or(&Value::Null);
+    let codex = ["primary", "secondary"].iter().filter_map(|k| {
+        let w = codex.get(*k).filter(|w| !w.is_null())?;
+        let resets = w.get("resetsAt").and_then(Value::as_i64);
+        let name = window_label(num(w, "windowDurationMins"));
+        Some(limit(
+            name,
+            num(w, "usedPercent"),
+            resets.and_then(reset_unix),
+        ))
+    });
+    let antigravity = antigravity_buckets(info).into_iter();
+    let antigravity =
+        antigravity.map(|b| limit(b.label, 100. - f64::from(b.remaining_pct), b.reset));
+    claude.chain(codex).chain(antigravity).take(MOST).collect()
+}
+
 /// An agent's plan and its limits, from its `/usage` report (Claude Code,
 /// Antigravity) or its `/status` report (Codex): the plan's name, then a row
 /// per limit (shown as remaining quota, decreasing from 100% to 0%).
@@ -1708,5 +1751,42 @@ mod tests {
             "agentloft · browser_click"
         );
         assert_eq!(tool_name("Bash"), "Bash");
+    }
+
+    /// Each agent's report in its own shape, one list of limits out of them.
+    #[test]
+    fn limits_come_from_every_agents_report() {
+        use serde_json::json;
+        let said = |info: Value| {
+            let all = limits(&info).into_iter();
+            let all = all.map(|l| format!("{} {:.2} {}", l.name, l.used, l.is_reached));
+            all.collect::<Vec<_>>()
+        };
+        let claude = json!({ "rate_limits": { "limits": [
+            { "kind": "session_all", "group": "session", "percent": 31, "resets_at": "2020-01-01T00:00:00Z" },
+            { "kind": "weekly_all", "group": "weekly", "percent": 100 },
+        ] } });
+        let wanted = [
+            "Current session · all models 0.31 false",
+            "Weekly · all models 1.00 true",
+        ];
+        assert_eq!(said(claude.clone()), wanted);
+        assert!(limits(&claude)[0].resets.is_some());
+        let codex = json!({ "rateLimits": { "rateLimits": {
+            "primary": { "usedPercent": 12.5, "windowDurationMins": 300 }, "secondary": null,
+        } } });
+        assert_eq!(said(codex), ["5-hour limit 0.12 false"]);
+        let antigravity = json!({ "command": { "data": { "groups": [
+            { "name": "Mine", "buckets": [{ "id": "x", "window": "weekly", "remaining_fraction": 0.25 }] },
+        ] } } });
+        assert_eq!(said(antigravity), ["Mine · Weekly 0.75 false"]);
+        assert!(said(json!({})).is_empty());
+        let many: Vec<_> = (0..50)
+            .map(|_| json!({ "group": "weekly", "percent": 1 }))
+            .collect();
+        assert_eq!(
+            limits(&json!({ "rate_limits": { "limits": many } })).len(),
+            8
+        );
     }
 }
