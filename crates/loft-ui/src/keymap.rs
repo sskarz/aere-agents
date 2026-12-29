@@ -4,12 +4,11 @@
 //! turn one off). Applied at startup and again whenever the file changes.
 
 use crate::workspace::{
-    AddProject, ApproveOnce, ApproveSession, AskAgent, Back, CloseInnermost, CloseWindow,
-    DenyRequest, FindInThread, FocusSearch, Interrupt, NewChat, NewTab, NewThread, NewWindow,
-    OpenBoard, OpenBtw, OpenContextInspector, OpenInbox, OpenIssues, OpenPalette,
-    OpenPromptLibrary, OpenSettings, Quit, ReopenChat, SearchProject, ShowBrowser, ShowChanges,
-    ShowFiles, SteerMessage, TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal,
-    ToggleTheme,
+    AddProject, ApproveOnce, AskAgent, Back, CloseInnermost, CloseWindow, FindInThread,
+    FocusSearch, Interrupt, NewChat, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw,
+    OpenContextInspector, OpenInbox, OpenIssues, OpenPalette, OpenPromptLibrary, OpenSettings,
+    Quit, ReopenChat, SearchProject, ShowBrowser, ShowChanges, ShowFiles, SteerMessage,
+    TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
 };
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 use std::collections::BTreeMap;
@@ -257,27 +256,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ),
     shortcut!(
         "approve",
-        "Approve",
+        // (No key says yes or no to an agent that asks for permission.)
+        "Send the answers",
         "Conversation",
         "secondary-enter",
         WORKSPACE,
         ApproveOnce
-    ),
-    shortcut!(
-        "approve_session",
-        "Approve for the session",
-        "Conversation",
-        "secondary-shift-enter",
-        WORKSPACE,
-        ApproveSession
-    ),
-    shortcut!(
-        "deny",
-        "Deny",
-        "Conversation",
-        "secondary-shift-backspace",
-        WORKSPACE,
-        DenyRequest
     ),
     shortcut!(
         "toggle_sidebar",

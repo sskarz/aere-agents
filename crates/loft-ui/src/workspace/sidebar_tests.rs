@@ -188,6 +188,18 @@ impl Shown<'_> {
         self.store.read_with(self.cx, unread)
     }
 
+    /// Until nothing of Cue at the foot goes on any more.
+    fn cue_rests(&mut self) -> (aere_cue::Face, String) {
+        for _ in 0..200 {
+            let (face, goes_on, hint) = self.cue_button();
+            if !goes_on {
+                return (face, hint);
+            }
+            self.waits(50);
+        }
+        panic!("he never rests");
+    }
+
     fn cue_button(&self) -> (aere_cue::Face, bool, String) {
         self.cx.read(|cx| self.view.read(cx).cue_button_shows(cx))
     }
@@ -196,10 +208,15 @@ impl Shown<'_> {
 #[gpui::test]
 fn the_lists_stand_as_in_todays_app(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    app.stands(
-        &["Garden", "House"],
-        &[("old", 1), ("new", 9), ("middle", 5)],
-    );
+    let mut threads: Vec<_> = [("old", 1), ("new", 9), ("middle", 5)]
+        .map(|(name, at)| plain(name, json!({"used_at_ms": at})))
+        .into();
+    threads.push(member(
+        COORDINATOR,
+        "Coordinator",
+        json!({"project_id": "Garden", "role": {"kind": "coordinator"}}),
+    ));
+    app.stands_with(&["Garden", "House"], threads);
     let order = [
         "new chat",
         "project Garden",
@@ -215,6 +232,15 @@ fn the_lists_stand_as_in_todays_app(cx: &mut TestAppContext) {
     assert_eq!((step(1, 2), step(3, 4), step(4, 5)), (34., 34., 34.));
     assert_eq!(
         app.cx.debug_bounds("chat new").unwrap().size.height,
+        px(32.)
+    );
+    // Under the open one is a breath more, as today.
+    app.opens(COORDINATOR);
+    app.waits(1_000);
+    assert!(app.sees("options"));
+    assert_eq!(app.top_of("project House"), tops[2] + 4.);
+    assert_eq!(
+        app.cx.debug_bounds("project Garden").unwrap().size.height,
         px(32.)
     );
     assert!(
@@ -443,9 +469,15 @@ fn a_menus_last_two_are_close_and_delete(cx: &mut TestAppContext) {
     app.cx.simulate_mouse_down(at, right, Modifiers::default());
     app.cx.simulate_mouse_up(at, right, Modifiers::default());
     app.draws();
+    // What a row says under the pointer doesn't come over its menu.
+    app.waits(2_000);
+    assert_eq!(built::take(&id("sidebar"), "hint"), 0);
     app.presses_keys("up up enter", &engine);
     assert!(!app.sees("chat b") && app.sees("chat a"));
     assert_eq!(app.open(), "a", "it wasn't the one shown");
+    app.hovers("new chat");
+    app.waits(2_000);
+    assert_eq!(built::take(&id("sidebar"), "hint"), 1);
 }
 
 #[gpui::test]
@@ -649,9 +681,8 @@ fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.stands(&["Garden"], &[("a", 1), ("b", 9)]);
     app.opens("a");
-    app.plays(4_000);
-    let (face, goes_on, hint) = app.cue_button();
-    assert_eq!((face.eyes, face.mark, goes_on), (Eyes::Open, None, false));
+    let (face, hint) = app.cue_rests();
+    assert_eq!((face.eyes, face.mark), (Eyes::Open, None));
     assert!(hint.starts_with("Ask an agent ("), "{hint}");
 
     let becomes = |app: &mut Shown, name: &str, status: ThreadStatus| {
@@ -665,10 +696,26 @@ fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
     // Done, he is happy for a moment, and then nothing goes on any more.
     becomes(&mut app, "b", ThreadStatus::Idle);
     assert_eq!(app.cue_button().0.eyes, Eyes::Happy);
-    app.plays(6_000);
-    let (face, goes_on, _) = app.cue_button();
-    assert_eq!((face.eyes, goes_on), (Eyes::Open, false));
+    assert_eq!(app.cue_rests().0.eyes, Eyes::Open);
 
+    becomes(&mut app, "b", ThreadStatus::WaitingApproval);
+    assert!(app.sees("b waits"));
+    let (face, hint) = app.cue_rests();
+    assert_eq!(face.mark, Some(Mark::Bang));
+    assert_eq!(hint, "1 waiting for you");
+    app.clicks("cue button");
+    assert_eq!(app.open(), "b", "to the one that waits");
+    becomes(&mut app, "b", ThreadStatus::Idle);
+    app.clicks("cue button");
+    app.hears_all(&engine);
+    assert_eq!(app.open(), "new 1");
+}
+
+#[gpui::test]
+fn cue_counts_what_runs_on_and_not_a_chat_that_failed(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.stands(&["Garden"], &[("a", 1), ("b", 9)]);
+    app.opens("a");
     // What it left running is work, and its end is one.
     let runs_on = |app: &mut Shown, on: Vec<String>| {
         engine.borrow_mut().change(&id("b"), |t| t.waiting_on = on);
@@ -679,7 +726,7 @@ fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
     assert_eq!(app.cue_button().0.tilt, -2.);
     runs_on(&mut app, vec![]);
     assert_eq!(app.cue_button().0.eyes, Eyes::Happy);
-    app.plays(6_000);
+    app.cue_rests();
 
     // A chat that failed says so itself.
     engine.borrow_mut().change(&id("b"), |t| {
@@ -688,20 +735,4 @@ fn cue_shows_what_all_agents_do(cx: &mut TestAppContext) {
     app.hears_all(&engine);
     assert!(app.cue_button().2.starts_with("Ask an agent"));
     assert!(!app.sees("b waits"));
-    engine
-        .borrow_mut()
-        .change(&id("b"), |t| t.waits_for_person = false);
-
-    becomes(&mut app, "b", ThreadStatus::WaitingApproval);
-    assert!(app.sees("b waits"));
-    app.plays(4_000);
-    let (face, goes_on, hint) = app.cue_button();
-    assert_eq!((face.mark, goes_on), (Some(Mark::Bang), false));
-    assert_eq!(hint, "1 waiting for you");
-    app.clicks("cue button");
-    assert_eq!(app.open(), "b", "to the one that waits");
-    becomes(&mut app, "b", ThreadStatus::Idle);
-    app.clicks("cue button");
-    app.hears_all(&engine);
-    assert_eq!(app.open(), "new 1");
 }

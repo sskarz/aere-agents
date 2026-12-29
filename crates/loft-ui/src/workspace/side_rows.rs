@@ -95,6 +95,11 @@ pub(super) fn badge(needs: usize, p: &Palette) -> Option<Div> {
     })
 }
 
+thread_local! {
+    /// Where a row's menu was asked for last.
+    static ASKED_AT: std::cell::Cell<Option<gpui_kit::Point<gpui_kit::Pixels>>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn side_row(row: SideRow, p: &Palette) -> Stateful<Div> {
     let SideRow {
         id,
@@ -187,7 +192,16 @@ pub(super) fn side_row(row: SideRow, p: &Palette) -> Stateful<Div> {
         .when(!has_button, |d| {
             // (A button has words of its own.)
             d.when_some(hint, |d, hint| {
-                d.tooltip(move |window, cx| {
+                d.on_mouse_down(gpui_kit::MouseButton::Right, |e, _, _| {
+                    ASKED_AT.set(Some(e.position));
+                })
+                .tooltip(move |window, cx| {
+                    // It would stand over the menu that was asked for here.
+                    if ASKED_AT.get() == Some(window.mouse_position()) {
+                        return cx.new(|_| gpui_kit::EmptyView).into();
+                    }
+                    #[cfg(all(test, feature = "test-support"))]
+                    crate::items::built::one(&"sidebar".to_owned().into(), "hint");
                     gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
                 })
             })

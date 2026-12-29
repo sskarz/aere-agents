@@ -40,7 +40,7 @@ Goal: visual quality on par with Codex and Claude Desktop, plus appearance custo
 - [x] Design tokens: refined neutral palettes for light and dark, radii, elevation; follows the system appearance
 - [x] Appearance settings in `config.toml` `[ui]`: theme, accent, UI and mono fonts, sizes, density, content width; live reload (verified)
 - [x] Integrated title bar (transparent, traffic lights inset), breadcrumb header
-- [x] Sidebar: search, project groups, thread rows with relative time, running spinner and approve badge, collapsible (⌘B)
+- [x] Sidebar: search, project groups, thread rows with relative time, running spinner and approve badge, collapsible (⌘S)
 - [x] Conversation column: centered max width, prose replies, user bubbles, grouped tool activity that expands on click, turn footers
 - [~] Floating composer card: model and mode chips, round send/stop button (attachments M1)
 - [~] Approval card as a first-class prompt with the exact command (keyboard shortcuts pending)
