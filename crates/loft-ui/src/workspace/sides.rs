@@ -26,7 +26,7 @@ pub(crate) struct Sides {
     /// The window has no room for both.
     pub cramped: bool,
     /// Chats whose panel the person closed: nothing opens it there unasked.
-    closed_in: HashSet<ThreadId>,
+    pub closed_in: HashSet<ThreadId>,
     /// The page that shows is of another kind than the one before.
     pub turned: bool,
 }

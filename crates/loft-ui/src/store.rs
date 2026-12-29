@@ -1201,6 +1201,8 @@ pub struct AppStore {
     pub browser: loft_config::BrowserConfig,
     /// `[threads]` in the settings (compacting idle threads), kept current.
     pub threads_config: loft_config::ThreadsConfig,
+    /// The agent that is asked for a name of each new chat (`[titles]` in the settings); "thread" is the chat's own.
+    pub names_come_from: Option<String>,
     /// `[worktrees]` in the settings (cleaning up merged worktrees), kept
     /// current.
     pub worktrees_config: loft_config::WorktreeConfig,
@@ -1370,6 +1372,7 @@ impl AppStore {
             prompts_loading: Default::default(),
             browser: Default::default(),
             threads_config: Default::default(),
+            names_come_from: None,
             worktrees_config: Default::default(),
             voice: Default::default(),
             hidden_models: HashMap::new(),
@@ -1756,6 +1759,7 @@ impl AppStore {
         };
         self.browser = config.browser.clone();
         self.threads_config = config.threads.clone();
+        self.names_come_from = (config.titles.generate).then(|| config.titles.agent.clone());
         self.worktrees_config = config.worktrees.clone();
         self.voice = config.voice.clone();
         self.disabled_agents.clear();
@@ -4219,25 +4223,6 @@ impl AppStore {
             return;
         }
         self.threads_config.compact_when_idle = on;
-        self.request(Request::ReloadConfig, cx, |_, _, _| {});
-        cx.notify();
-    }
-
-    /// New threads of `agent`, one of our own, start in `mode` (`None`: as it
-    /// works by itself).
-    pub fn set_usual_mode(
-        &mut self,
-        agent: &HarnessId,
-        mode: Option<loft_protocol::PermissionMode>,
-        cx: &mut Context<Self>,
-    ) {
-        let key = ["harness", agent.as_str(), "default_permission_mode"];
-        let value = usual_mode_setting(mode);
-        if let Err(err) = crate::host::write_setting(&self.paths, &key, value) {
-            self.fail(format!("Couldn't save: {err:#}"), cx);
-            return;
-        }
-        self.usual_modes.insert(agent.as_str().to_owned(), mode);
         self.request(Request::ReloadConfig, cx, |_, _, _| {});
         cx.notify();
     }

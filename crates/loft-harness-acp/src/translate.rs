@@ -6297,7 +6297,7 @@ mod tests {
         assert!(matches!(events(&out)[..], [HarnessEvent::Notice { .. }]));
         let out = t.start_turn("go");
         assert_eq!(prompts(&out), 0);
-        assert!(failed(&out).unwrap().contains("“Read-only”"));
+        assert!(failed(&out).unwrap().contains("“Plan”"));
 
         // The one that was picked by its id is gone.
         let mut t = translator(Some("S"));

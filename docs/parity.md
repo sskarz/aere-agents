@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 40 | 0 |
-| Differs | 43 | 30 |
-| Missing | 31 | 20 |
+| Has it | 47 | 0 |
+| Differs | 39 | 26 |
+| Missing | 28 | 18 |
 | In work | 4 | 4 |
-| **All** | **118** | **54** |
+| **All** | **118** | **48** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -42,14 +42,14 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| New chat page: "What should we work on?", wide box in the middle (`Pane/UI/AgentPaneNewChat.swift`) | **Has it** (`ui/workspace.rs`, `hero`); the box's grey words differ ("Ask a question, or describe a job…" today) | small | no |
-| "Recent": the last five chats with their state, under the box | **Missing** | small | yes |
-| Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Differs**: one button (logo, model, effort) that opens one window with agents as tabs, models, an effort ladder and the mode (`ui/model_picker.rs`) | medium | yes |
-| Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Differs**: "Read-only (plan)", "Ask before acting", "Auto-accept edits", "Auto", "Full access", "The agent's own default" (`mode_label` in `ui/workspace.rs`) | small | yes |
+| New chat page: "What should we work on?", wide box in the middle (`Pane/UI/AgentPaneNewChat.swift`) | **Has it** (`hero` in `ui/workspace/new_chat.rs`, `composer_placeholder` in `ui/workspace.rs`) | – | no |
+| "Recent": the last five chats with their state, under the box | **Has it** (`ui/workspace/new_chat.rs`) | – | no |
+| Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Has it** (`choices` in `ui/workspace/new_chat.rs`, lists and widths in `ui/model_picker.rs`) | – | no |
+| Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Has it** (`mode_label` in `ui/workspace.rs`, `mode_line` in `ui/model_picker.rs`); an agent's own names go first | – | no |
 | Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Differs**: a button picks "No folder" or a project, plus a worktree and base branch picker; a chat outside projects can't get just any folder (`ui/new_in.rs`, `ui/branch_picker.rs`) | medium | yes |
-| Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Differs**: "project › title" with the underline, place, pull request, project actions; usage is a button in the message box; no history, + or × | medium | yes |
-| A name being found shows a pen, then writes itself in | **Missing** | small | no |
-| Double-click the name in the header to rename | **Missing** there (the title is text to select); the sidebar can | small | yes |
+| Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Has it** (`ui/workspace/header.rs`), with place, pull request and actions for a project's threads. The history's clock comes with its list, in piece 29 | – | no |
+| A name being found shows a pen, then writes itself in | **Has it** (`ui/workspace/header.rs`), where agents are asked for titles | – | no |
+| Double-click the name in the header to rename | **Has it** (`rename_in` in `ui/workspace/header.rs`) | – | no |
 | Names: person's first, then the agent's, then the Mac's own model, then the first words | **Differs**: no on-device model; an agent can be asked for a title (`loft-core/src/titles.rs`) | small | no |
 | Unsent words are kept per chat | **Has it**, also after a restart | – | no |
 | Close a chat (⌘W): gone from sight, not deleted | **Has it** (`ui/store/closing.rs`), and ⇧⌘T opens the last closed one again | – | no |
@@ -166,7 +166,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
 | "New chats start in": one mode for all agents | **Differs**: per agent | small | yes |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
-| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Differs**: button in the message box, card (`ui/usage_card.rs`), limits also in Settings ▸ Usage | small | yes |
+| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`) | – | no |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |

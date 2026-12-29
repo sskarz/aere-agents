@@ -993,5 +993,7 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
 #[path = "usage_tests.rs"]
 mod usage;
 
+#[path = "header_tests.rs"]
+mod header;
 #[path = "pay_tests.rs"]
 mod pay;
