@@ -268,6 +268,13 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Whom it comes from, where the agent offers those of several
+    /// ("OpenCode Go"). `display_name` may start with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// What pays for it, if that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pay: Option<crate::Pay>,
 }
 
 /// A mode an agent offers for how much it may do, as the agent itself lists

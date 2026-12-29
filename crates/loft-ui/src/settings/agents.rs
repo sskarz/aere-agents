@@ -921,6 +921,28 @@ impl SettingsView {
             seg.into_any_element()
         };
 
+        // Permissions: the modes as in the menu under a message.
+        let usual_mode = h.default_permission_mode.as_ref();
+        let usual_mode = usual_mode.unwrap_or(&self.config.threads.start_in);
+        let usual_mode: Option<loft_protocol::PermissionMode> =
+            serde_json::from_value(serde_json::json!(usual_mode)).ok();
+        let permissions = {
+            let view = cx.weak_entity();
+            crate::mode_menu::usual(
+                &self.store,
+                &HarnessId(id.into()),
+                usual_mode,
+                p,
+                move |mode, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let key = this.agent_key("default_permission_mode");
+                        this.write(&key, crate::store::usual_mode_setting(mode), true, cx);
+                    });
+                },
+                cx,
+            )
+        };
+
         // Environment rows.
         let mut env = v_flex().gap_1p5();
         for (ix, (k, v)) in self.agents.env.iter().enumerate() {
@@ -1135,6 +1157,7 @@ impl SettingsView {
                         p,
                     ))
                     .child(stacked("Reasoning effort", "", effort_ctl, p))
+                    .child(stacked("New chats start in", "", permissions, p))
             })
             // Where the agent's binary lives, its arguments and environment
             // are the desktop app's to set: a browser session isn't allowed
