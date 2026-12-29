@@ -1231,7 +1231,10 @@ fn what_a_plugin_brings_is_said_in_words() {
                 "Acme key",
                 "Only mcp.acme.com gets it. Its maker says: “Create one in Settings.”"
             ),
-            ("OTHER", "Only a program of its own gets it. You can leave it empty."),
+            (
+                "OTHER",
+                "Only a program of its own gets it. You can leave it empty."
+            ),
             ("MY_HOST", "Its tools are there."),
         ]
     );

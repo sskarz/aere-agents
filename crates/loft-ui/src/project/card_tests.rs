@@ -31,7 +31,7 @@ impl Shown<'_> {
         seen
     }
 
-    fn is_set_up(&mut self) -> bool {
+    pub(super) fn is_set_up(&mut self) -> bool {
         self.sees("project settings")
     }
 

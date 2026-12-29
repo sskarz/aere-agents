@@ -832,6 +832,22 @@ impl ContextView {
         (self.given).update(cx, |given, cx| given.change(change, cx, says(store)));
     }
 
+    fn take_out_instructions(&mut self, cx: &mut Context<Self>) {
+        let given = self.given.read(cx).context.as_ref();
+        let Some(text) = given.map(|given| given.instructions.clone()) else {
+            return;
+        };
+        let change = ContextChange::Instructions {
+            text: String::new(),
+            over: text.clone(),
+        };
+        let back = ContextChange::Instructions {
+            text,
+            over: String::new(),
+        };
+        self.take_out(change, back, "the project’s instructions".into(), None, cx);
+    }
+
     fn take_out_folder(&mut self, path: String, cx: &mut Context<Self>) {
         let mut listed = self.rows.iter().filter_map(Row::key);
         let at = listed.position(|key| key == (false, &*path));
@@ -921,10 +937,12 @@ impl ContextView {
             let lines: Vec<_> = lines.take(SHEET_LINES).collect();
             lines.join("\n").chars().take(SHEET_CHARACTERS).collect()
         });
+        let has_words = !words.is_empty();
         let words = match words.is_empty() {
             true => super::given::HINT.to_owned(),
             false => crate::command_text::words(&words),
         };
+        let view = cx.weak_entity();
         let desk = div().id("instructions");
         #[cfg(all(test, feature = "test-support"))]
         let desk = desk.debug_selector(|| "instructions".into());
@@ -974,7 +992,22 @@ impl ContextView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         let (store, project) = (this.store.clone(), this.project.clone());
                         project_card::write_instructions(store, project, window, cx);
-                    })),
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        let (opens, deletes) = (view.clone(), view.clone());
+                        let item = PopupMenuItem::new("Open Project Settings…");
+                        let item = item.icon(IconName::Settings);
+                        let menu = menu.item(item.on_click(move |_, window, cx| {
+                            _ = opens.update(cx, |this, cx| this.edit(Page::General, window, cx));
+                        }));
+                        if !has_words {
+                            return menu;
+                        }
+                        let item = PopupMenuItem::new("Delete Instructions").icon(IconName::Trash);
+                        menu.separator().item(item.on_click(move |_, _, cx| {
+                            _ = deletes.update(cx, Self::take_out_instructions);
+                        }))
+                    }),
             )
             .into_any_element()
     }
@@ -991,8 +1024,30 @@ impl ContextView {
         };
         let picture = letter(&name, 50., p);
         let is_bad = problem.is_some();
+        let is_elsewhere = self.store.read(cx).is_elsewhere();
+        let (view, opens, of, said) =
+            (cx.weak_entity(), skill.clone(), skill.clone(), name.clone());
         Self::tile(tile, picture, name, skill.is_on, problem, is_bad, p)
-            .on_click(cx.listener(|this, _, window, cx| this.edit(Page::Tools, window, cx)))
+            // (What is wrong with it is said where it is changed.)
+            .on_click(
+                cx.listener(move |this, _, window, cx| match is_bad || is_elsewhere {
+                    true => this.edit(Page::Tools, window, cx),
+                    false => super::given::open_skill(&opens, cx),
+                }),
+            )
+            .context_menu(move |menu, _, _| {
+                let (view, said) = (view.clone(), said.clone());
+                super::given::skill_menu(menu, &of, is_elsewhere, move |change, back, cx| {
+                    _ = view.update(cx, |this, cx| match back {
+                        Some(back) => this.take_out(change, back, said.clone(), None, cx),
+                        None => {
+                            let store = this.store.clone();
+                            this.given
+                                .update(cx, |given, cx| given.change(change, cx, says(store)));
+                        }
+                    });
+                })
+            })
             .into_any_element()
     }
 

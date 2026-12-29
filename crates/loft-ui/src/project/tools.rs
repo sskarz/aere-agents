@@ -182,13 +182,11 @@ pub(crate) fn sign_in_items(
     item: &impl Fn(&'static str, IconName, Act) -> PopupMenuItem,
 ) -> PopupMenu {
     match is {
-        SignIn::Wanted | SignIn::WantsMore if !is_elsewhere => {
-            menu.item(item("Sign In…", IconName::User, Act::SignIn))
-        }
-        SignIn::Done if !is_elsewhere => {
+        SignIn::Wanted if !is_elsewhere => menu.item(item("Sign In…", IconName::User, Act::SignIn)),
+        SignIn::WantsMore | SignIn::Done if !is_elsewhere => {
             menu.item(item("Sign In Again…", IconName::User, Act::SignIn))
         }
-        SignIn::Waiting => menu.item(item("Stop Signing In", IconName::X, Act::StopSignIn)),
+        SignIn::Waiting => menu.item(item("Cancel Sign-In", IconName::X, Act::StopSignIn)),
         _ => menu,
     }
 }
@@ -212,7 +210,7 @@ pub(crate) fn menu(
     let words = if tool.is_on { "Turn Off" } else { "Turn On" };
     menu.item(item(words, IconName::Power, Act::Turn(!tool.is_on)))
         .separator()
-        .item(item("Remove", IconName::Trash, Act::Remove))
+        .item(item("Remove from Project", IconName::Trash, Act::Remove))
 }
 
 pub(crate) fn says(message: String, cx: &mut Context<AppStore>) {

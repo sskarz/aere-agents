@@ -211,7 +211,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `add_plugin` | no | terminal | Its tools and scripts run here |
 | `plugin_icon` | no | yes | Only a picture that a card, or a plugin of the project, names |
 | `add_marketplace` | no | terminal | It reads a repository on GitHub |
-| `remove_marketplace`, `restore_marketplace` | no | yes | |
+| `remove_marketplace` | no | yes | |
+| `restore_marketplace` | no | yes | |
 | `list_notes` | no | yes | An agent has its `memory` tool |
 | `read_note` | no | yes | |
 | `save_note` | no | yes | As the person's |

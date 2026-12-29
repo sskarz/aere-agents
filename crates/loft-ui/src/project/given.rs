@@ -13,7 +13,7 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -836,9 +836,8 @@ impl GivenView {
                 crate::command_text::words_on_a_line(&skill.description, WORDS_CHARACTERS),
             ),
         };
-        let (id, turns) = (skill.id.clone(), skill.id.clone());
-        let path = PathBuf::from(&skill.path);
-        let is_here = !self.store.read(cx).is_elsewhere();
+        let is_elsewhere = self.store.read(cx).is_elsewhere();
+        let turns = skill.id.clone();
         let switch = Switch::new(("skill", ix))
             .cursor_pointer()
             .small()
@@ -851,16 +850,16 @@ impl GivenView {
                 this.change(Part::Skills, change, cx, |_, _, _| {});
             }));
         let switch = div().child(switch);
-        let remove = Button::new(("remove-skill", ix));
+        let more = Button::new(("skill-options", ix));
         #[cfg(all(test, feature = "test-support"))]
-        let (switch, remove) = {
-            let (turn, gone) = (format!("turn {name}"), format!("remove {name}"));
+        let (switch, more) = {
+            let (turn, options) = (format!("turn {name}"), format!("options {name}"));
             (
                 switch.debug_selector(move || turn),
-                remove.debug_selector(move || gone),
+                more.debug_selector(move || options),
             )
         };
-        let said = name.clone();
+        let (view, of, said) = (cx.weak_entity(), skill.clone(), name.clone());
         line()
             .child(letter(&name, 32., p))
             .child(
@@ -870,29 +869,23 @@ impl GivenView {
                     .child(div().truncate().child(name))
                     .child(under.text_sm()),
             )
-            .when(is_here, |d| {
-                d.child(
-                    Button::new(("show-skill", ix))
-                        .cursor_pointer()
-                        .icon(IconName::FolderOpen)
-                        .ghost()
-                        .xsmall()
-                        .tooltip("Show its files")
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                )
-            })
             .child(
-                remove
-                    .cursor_pointer()
-                    .icon(IconName::Trash)
+                more.cursor_pointer()
+                    .icon(IconName::Ellipsis)
                     .ghost()
                     .xsmall()
-                    .tooltip("Remove")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let change = ContextChange::RemoveSkill { id: id.clone() };
-                        let back = ContextChange::RestoreSkill { id: id.clone() };
-                        this.remove(change, back, (Part::Skills, ix, said.clone()), cx);
-                    })),
+                    .tooltip("Options")
+                    .dropdown_menu(move |menu, _, _| {
+                        let (view, said) = (view.clone(), said.clone());
+                        skill_menu(menu, &of, is_elsewhere, move |change, back, cx| {
+                            _ = view.update(cx, |this, cx| match back {
+                                Some(back) => {
+                                    this.remove(change, back, (Part::Skills, ix, said.clone()), cx);
+                                }
+                                None => this.change(Part::Skills, change, cx, |_, _, _| {}),
+                            });
+                        })
+                    }),
             )
             .child(switch)
             .into_any_element()
@@ -954,6 +947,55 @@ impl GivenView {
             )
             .into_any_element()
     }
+}
+
+/// The text of a skill, in the program the person has for such files.
+pub(crate) fn open_skill(skill: &ProjectSkill, cx: &mut App) {
+    cx.open_with_system(&PathBuf::from(&skill.path).join("SKILL.md"));
+}
+
+/// The menu of a skill, in a list or on its picture. `changes`: with what brings it back, when it takes the skill out.
+pub(crate) fn skill_menu(
+    menu: PopupMenu,
+    skill: &ProjectSkill,
+    is_elsewhere: bool,
+    changes: impl Fn(ContextChange, Option<ContextChange>, &mut App) + 'static,
+) -> PopupMenu {
+    let changes = Rc::new(changes);
+    let id = || skill.id.clone();
+    let item = |words: &'static str, icon, change: ContextChange, back: Option<ContextChange>| {
+        let changes = changes.clone();
+        let item = PopupMenuItem::new(words).icon(icon);
+        item.on_click(move |_, _, cx| changes(change.clone(), back.clone(), cx))
+    };
+    let menu = match is_elsewhere {
+        true => menu,
+        false => {
+            let (opens, path) = (skill.clone(), PathBuf::from(&skill.path));
+            let open = PopupMenuItem::new("Open").icon(IconName::FileText);
+            let show =
+                PopupMenuItem::new(crate::workspace::projects::SHOW_IN).icon(IconName::FolderOpen);
+            menu.item(open.on_click(move |_, _, cx| open_skill(&opens, cx)))
+                .item(show.on_click(move |_, _, cx| cx.reveal_path(&path)))
+        }
+    };
+    let turn = ContextChange::TurnSkill {
+        id: id(),
+        is_on: !skill.is_on,
+    };
+    let words = if skill.is_on { "Turn Off" } else { "Turn On" };
+    let (gone, back) = (
+        ContextChange::RemoveSkill { id: id() },
+        ContextChange::RestoreSkill { id: id() },
+    );
+    menu.item(item(words, IconName::Power, turn, None))
+        .separator()
+        .item(item(
+            "Remove from Project",
+            IconName::Trash,
+            gone,
+            Some(back),
+        ))
 }
 
 fn said_on_a_line(problem: &str) -> String {

@@ -91,7 +91,7 @@ mod leaving;
 pub(crate) mod machines;
 mod message_box;
 mod new_chat;
-mod projects;
+pub(crate) mod projects;
 pub(crate) use projects::folders_of;
 mod side_lists;
 mod side_menus;
