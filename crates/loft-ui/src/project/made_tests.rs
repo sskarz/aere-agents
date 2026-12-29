@@ -11,6 +11,8 @@ use std::{cell::RefCell, rc::Rc};
 
 #[path = "given_tests.rs"]
 mod given_tests;
+#[path = "models_tests.rs"]
+mod models_tests;
 
 /// How the store knows the workspace it follows.
 const WORKSPACE: u64 = 9;

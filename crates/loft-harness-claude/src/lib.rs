@@ -186,7 +186,7 @@ impl Harness for ClaudeHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let mut t = Translator::new();
-        t.instructions = cfg.given.instructions.as_ref().map(|i| i.text.clone());
+        t.instructions = instructions(&cfg);
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
@@ -458,6 +458,37 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         args.extend(without);
     }
     args
+}
+
+/// The project's instructions, after what the person adds to every chat by
+/// an argument of their own: Claude Code takes one or the other.
+fn instructions(cfg: &SessionConfig) -> Option<String> {
+    const TEXT: &str = "--append-system-prompt";
+    const FILE: &str = "--append-system-prompt-file";
+    let ours = &cfg.given.instructions.as_ref()?.text;
+    let mut theirs = None;
+    let mut args = cfg.extra_args.iter();
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if name != TEXT && name != FILE {
+            continue;
+        }
+        let Some(value) = value.or_else(|| args.next().map(String::as_str)) else {
+            break;
+        };
+        // (It doesn't start with a file it can't read.)
+        theirs = match name {
+            TEXT => Some(value.to_owned()),
+            _ => std::fs::read_to_string(cfg.cwd.join(value)).ok(),
+        };
+    }
+    Some(match theirs {
+        Some(theirs) => format!("{theirs}\n\n{ours}"),
+        None => ours.clone(),
+    })
 }
 
 /// The rule that keeps Claude Code out of a folder, in every mode: its file
@@ -861,6 +892,49 @@ mod tests {
         assert!(has(&c, &["--plugin-dir", "/copy/.claude"]));
         c.given.skills = None;
         assert!(!has(&c, &["--plugin-dir"]));
+    }
+
+    /// Every account on the computer can read a program's arguments.
+    #[test]
+    fn the_projects_words_are_not_in_the_arguments() {
+        let mut c = cfg();
+        c.given.instructions = Some(loft_harness::given::Instructions {
+            text: "Say quokka.".into(),
+            file: Some("/words.md".into()),
+        });
+        assert_eq!(build_args(&c), build_args(&cfg()));
+    }
+
+    #[test]
+    fn the_projects_words_come_after_the_persons_own() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("mine.md"), "From a file.").unwrap();
+        let said = |args: &[&str], ours: Option<&str>| {
+            let mut c = cfg();
+            c.cwd = folder.path().into();
+            c.extra_args = args.iter().map(|arg| (*arg).to_owned()).collect();
+            c.given.instructions = ours.map(|text| loft_harness::given::Instructions {
+                text: text.into(),
+                file: None,
+            });
+            instructions(&c)
+        };
+        let ours = Some("Ours.");
+        for (args, text) in [
+            (&["--verbose"][..], "Ours."),
+            (&["--append-system-prompt", "Mine."], "Mine.\n\nOurs."),
+            (&["--append-system-prompt=a=b", "--verbose"], "a=b\n\nOurs."),
+            (
+                &["--append-system-prompt-file", "mine.md"],
+                "From a file.\n\nOurs.",
+            ),
+            (&["--append-system-prompt-file=none.md"], "Ours."),
+            (&["--append-system-prompt"], "Ours."),
+        ] {
+            assert_eq!(said(args, ours).as_deref(), Some(text), "{args:?}");
+        }
+        // Without ours, theirs stays the program's own business.
+        assert_eq!(said(&["--append-system-prompt", "Mine."], None), None);
     }
 
     #[test]

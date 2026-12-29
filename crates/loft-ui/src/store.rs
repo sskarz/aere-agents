@@ -1162,7 +1162,7 @@ pub struct AppStore {
     /// The modes each harness offers, from the same answers.
     pub modes: HashMap<HarnessId, Vec<loft_protocol::ModeInfo>>,
     /// Why the last `ListModels` for a harness failed.
-    model_errors: HashMap<HarnessId, String>,
+    pub(crate) model_errors: HashMap<HarnessId, String>,
     /// Harnesses with an in-flight `ListModels` request (value = generation).
     models_loading: HashMap<HarnessId, u64>,
     models_req_gen: u64,
@@ -1704,6 +1704,16 @@ impl AppStore {
     }
 
     /// All available built-in agents plus any installed custom `[[harness.acp]]` agents.
+    pub fn harness_name(&self, harness: &HarnessId) -> String {
+        let id = harness.as_str();
+        let custom = self.custom_acp.iter().find(|c| c.id.trim() == id);
+        match custom.map(|custom| custom.name.trim()) {
+            Some("") => id.to_owned(),
+            Some(name) => name.to_owned(),
+            None => crate::workspace::harness_name(harness).to_owned(),
+        }
+    }
+
     pub fn available_harnesses_all(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
             .available_harnesses()

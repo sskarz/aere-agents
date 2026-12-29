@@ -27,6 +27,7 @@ mod ports;
 mod project_artifacts;
 mod project_context;
 mod project_files;
+mod project_models;
 mod project_notes;
 mod project_tools;
 mod projects;
@@ -2198,16 +2199,7 @@ impl Core {
             Request::SetProjectDefaults {
                 project_id,
                 defaults,
-            } => {
-                let mut project = self
-                    .with_store(|s| s.project(&project_id))?
-                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-                project.defaults = defaults;
-                self.commit(vec![Event::ProjectUpdated {
-                    project: project.clone(),
-                }])?;
-                Ok(Response::Project { project })
-            }
+            } => self.set_project_defaults(&project_id, defaults).await,
             Request::CloneProject {
                 parent,
                 source,
@@ -2814,14 +2806,7 @@ impl Core {
                 thread_id,
                 model,
                 agent,
-            } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel {
-                    model,
-                    agent,
-                    reply,
-                })
-                .await
-            }
+            } => self.set_model(&thread_id, model, agent).await,
             Request::SetEffort {
                 thread_id,
                 effort,
@@ -2839,15 +2824,7 @@ impl Core {
                 harness,
                 model,
                 effort,
-            } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetHarness {
-                    harness,
-                    model,
-                    effort,
-                    reply,
-                })
-                .await
-            }
+            } => self.set_agent(&thread_id, harness, model, effort).await,
             Request::SetThreadWorkspace {
                 thread_id,
                 worktree,
@@ -3409,7 +3386,10 @@ impl Core {
         title: Option<String>,
     ) -> CoreResult<Response> {
         let project = self.project(&project_id)?;
-        let harness = self.projects_harness(&project, harness);
+        let harness = match self.is_chats(&project) {
+            true => self.projects_harness(&project, harness),
+            false => self.threads_agent(&project, harness),
+        };
         self.create_in(ThreadId::new(), &project, harness, title)
             .map(|thread| Response::Thread { thread })
     }
@@ -3424,6 +3404,7 @@ impl Core {
     ) -> CoreResult<Thread> {
         let mut thread = self.new_thread(id, project, harness, title)?;
         thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+        self.seat_new(project, &mut thread);
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
@@ -3463,6 +3444,8 @@ impl Core {
                 continue;
             };
             thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+            // From before a project had a say in it.
+            thread.own_model = thread.model.is_some();
             if thread.role.is_some() {
                 self.commit(vec![Event::ThreadUpdated { thread }])?;
             }
@@ -3537,6 +3520,7 @@ impl Core {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         })
     }
 

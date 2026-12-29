@@ -1772,7 +1772,6 @@ impl Core {
                 "chats outside projects have no coordinator",
             ));
         }
-        let harness = self.projects_harness(&project, harness);
         let mut thread = self.new_thread(
             ThreadId::new(),
             &project,
@@ -1780,6 +1779,7 @@ impl Core {
             Some("Coordinator".to_owned()),
         )?;
         thread.role = Some(ThreadRole::Coordinator);
+        self.seat_new(&project, &mut thread);
         // It works right in the project's folder: it does next to nothing
         // there itself.
         thread.workspace = loft_protocol::ThreadWorkspace::Local;

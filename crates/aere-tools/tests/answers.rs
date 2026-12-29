@@ -813,6 +813,11 @@ fn a_problem_is_said_in_words() {
             "codex isn't set up on this computer. Pick another agent, or ask the person to set it up in Aere.",
         ),
         (
+            Problem::OwnAgentNotSetUp(Agent::OpenCode),
+            "OpenCode is this project's agent for threads, and it isn't set up on this computer. Don't use another \
+             one: ask the person.",
+        ),
+        (
             Problem::ThreadsFull,
             "This project already has 6 threads, the most at once. Wait for one to be resolved, or message one of them \
              instead.",

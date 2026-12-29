@@ -12,6 +12,7 @@ pub mod door;
 pub mod ids;
 pub mod model;
 pub mod pages;
+pub mod project_models;
 pub mod thread_ref;
 pub mod voice;
 pub mod workbench;

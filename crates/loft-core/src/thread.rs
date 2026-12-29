@@ -293,6 +293,8 @@ pub(crate) enum ThreadCmd {
     },
     SetModel {
         model: Option<String>,
+        /// As in [`Thread::own_model`].
+        own_model: bool,
         /// The agent it was picked for.
         agent: Option<HarnessId>,
         reply: Reply,
@@ -1275,6 +1277,7 @@ impl ThreadActor {
             }
             ThreadCmd::SetModel {
                 model,
+                own_model,
                 agent,
                 reply,
             } => {
@@ -1290,6 +1293,7 @@ impl ThreadActor {
                     self.look_is_moot();
                 }
                 self.thread.model = model.clone();
+                self.thread.own_model = own_model;
                 if self.session_matches_harness()
                     && let Some(s) = &self.session
                 {
@@ -2271,6 +2275,11 @@ impl ThreadActor {
         }
         if harness == self.thread.harness {
             let mut changed = false;
+            // (A coordinator's is the project's.)
+            if model.is_some() && self.thread.number().is_some() && !self.thread.own_model {
+                self.thread.own_model = true;
+                changed = true;
+            }
             if model.is_some() && self.thread.model != model {
                 self.session_model = None;
                 self.thread.model = model;
@@ -2324,6 +2333,7 @@ impl ThreadActor {
                 entry.last_seen_ordinal = max_terminal;
             }
             entry.model = self.thread.model.clone();
+            entry.own_model = self.thread.own_model;
             entry.effort = self.thread.effort.clone();
             // The mode is the thread's: it may be taken back while another
             // agent runs.
@@ -2332,6 +2342,18 @@ impl ThreadActor {
 
         let (default_model, _, default_effort) = self.core.defaults_for(&self.thread, &harness);
         let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
+        let had = saved.as_ref().filter(|s| s.model.is_some());
+        self.thread.own_model = match (&self.thread.role, &model, had) {
+            (None, ..) => false,
+            // A coordinator's is the project's.
+            (_, Some(_), _) => !self.thread.is_coordinator(),
+            (_, None, Some(had)) => had.own_model,
+            // The person's own for that agent, unless the project has one.
+            (_, None, None) => {
+                let picked = self.core.picked_for(&self.thread, &harness);
+                picked.is_none() && default_model.is_some()
+            }
+        };
 
         self.thread.harness = harness;
         self.thread.native_session_id = saved.as_ref().and_then(|s| s.native_session_id.clone());
@@ -3946,6 +3968,7 @@ impl ThreadActor {
         let Some(harness) = self.core.harness(&self.thread.harness) else {
             return;
         };
+        self.core.know_models_for(&self.thread).await;
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
         let project = self.thread.project_id.clone();
         let find = move || {
@@ -4004,6 +4027,13 @@ impl ThreadActor {
             None => return Ok(Some(brings)),
         };
         self.files_by_mode = by_mode;
+        if !self.thread.own_model
+            && let Some(model) = self.core.projects_model(&self.thread)
+            && self.thread.model.as_ref() != Some(&model)
+        {
+            self.thread.model = Some(model);
+            self.save_thread()?;
+        }
         let given = match project_files {
             ProjectFiles::LeftOut => gives.without,
             _ => gives.given,

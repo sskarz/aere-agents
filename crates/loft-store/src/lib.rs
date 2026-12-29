@@ -1443,6 +1443,7 @@ mod tests {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         }
     }
 

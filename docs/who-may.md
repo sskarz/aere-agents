@@ -129,6 +129,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 - A program an agent starts reads what the person can read: a script that opens the file isn't held back by any of this.
 - The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
 - The agents' browser uploads nothing from it, and opens nothing in it below full access.
+- The copies of a project's skills that its agents are given lie in `<home>/skills`, not in it: another project's agent can read them there while a chat uses them.
 - A chat that goes on with another agent (`threads.when_low`, or by hand) keeps out of the folder only as far as that agent can be told: what holds for Claude Code no longer does once Codex has the chat.
 - A question asked on the side (a title, a suggestion) runs without this.
 - A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.

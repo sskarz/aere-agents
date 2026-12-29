@@ -6,7 +6,7 @@ use crate::agent_limits::{has_more, one_line, thread_level, writer};
 use crate::projects::{MAX_PLANS, Plan, plan_body, plan_on};
 use crate::thread::{Outgoing, ThreadCmd};
 use crate::{CoreResult, internal};
-use aere_tools::answer::threads::{self as words, Problem};
+use aere_tools::answer::threads as words;
 use aere_tools::{Planned, Refusal, limits};
 use aere_wire::PlanStep;
 use loft_protocol::{
@@ -25,19 +25,20 @@ pub(crate) struct Card {
 
 impl Core {
     pub(super) async fn propose(self: &Arc<Self>, caller: &Caller, planned: Vec<Planned>) -> Done {
-        let is_set_up = |one: &&Planned| !self.is_set_up(&HarnessId(one.agent.name().to_owned()));
-        if let Some(one) = planned.iter().find(is_set_up) {
-            return Err(Problem::AgentNotSetUp(one.agent).into());
-        }
         let count = planned.len();
-        let step = |one: Planned| PlanStep {
-            agent: one.agent.name().to_owned(),
-            title: one_line(&plain(&one.title), limits::PLANNED_TITLE),
-            task: plain(&one.task),
-            started: None,
+        // The card shows which agent it is, and keeps it when the project's
+        // changes before the press.
+        let step = |one: Planned| {
+            Ok(PlanStep {
+                agent: self.agent_there(caller, one.agent)?.0,
+                title: one_line(&plain(&one.title), limits::PLANNED_TITLE),
+                task: plain(&one.task),
+                started: None,
+            })
         };
+        let steps: Result<_, Refusal> = planned.into_iter().map(step).collect();
         let plan = Plan {
-            steps: planned.into_iter().map(step).collect(),
+            steps: steps?,
             by: writer(&caller.me),
         };
         let shown = self.thread_call(&caller.me.id, |reply| ThreadCmd::PlanCard { plan, reply });

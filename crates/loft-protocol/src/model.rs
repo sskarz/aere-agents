@@ -24,7 +24,8 @@ pub struct Project {
 /// A project's own defaults for new threads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectDefaults {
-    /// The agent new threads use.
+    /// The agent new threads use. In a project with a coordinator, unset is
+    /// the coordinator's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<HarnessId>,
     /// Its model (for `agent`).
@@ -35,6 +36,13 @@ pub struct ProjectDefaults {
     /// `Some(true)`: a new worktree each; `Some(false)`: the checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
+    /// What the coordinator runs on, for each agent it was picked for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coordinator: BTreeMap<String, String>,
+    /// The models that were picked for threads with other agents than
+    /// `agent`: for a thread that is asked for with one of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, String>,
 }
 
 impl ProjectDefaults {
@@ -155,6 +163,10 @@ pub struct Thread {
     /// Working directory the agent runs in (repo root or worktree).
     pub cwd: String,
     pub model: Option<String>,
+    /// The model was picked for this chat alone: it doesn't follow what its
+    /// project has for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_model: bool,
     /// How much its agent may do. `None` = whatever the agent has by itself.
     /// With a `mode_id` whose level isn't known, the least there is.
     pub permission_mode: Option<PermissionMode>,
@@ -301,6 +313,9 @@ pub enum StartedBy {
 /// Per-harness session state kept across cross-harness handoffs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessSessionState {
+    /// As in [`Thread::own_model`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_model: bool,
     /// Provider's native session id for this harness on this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
@@ -414,6 +429,7 @@ impl Thread {
             harness_sessions,
             role,
             doing,
+            own_model,
         } = self;
         Thread {
             id: id.clone(),
@@ -452,6 +468,7 @@ impl Thread {
             harness_sessions: harness_sessions.clone(),
             role: *role,
             doing: doing.clone(),
+            own_model: *own_model,
         }
     }
 }

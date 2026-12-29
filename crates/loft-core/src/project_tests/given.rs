@@ -328,7 +328,7 @@ async fn an_agent_that_starts_again_gets_what_there_is_now() {
     .await;
     place.gives_all().await;
     let thread = place.thread().await;
-    let (cfg, ends) = place.starts(&thread).await;
+    let (cfg, mut ends) = place.starts(&thread).await;
     let copy = cfg.given.skills.unwrap().root;
     let folder_unsaid = |place: &Place| {
         place
@@ -344,6 +344,9 @@ async fn an_agent_that_starts_again_gets_what_there_is_now() {
         slash_commands: vec![],
         models: vec![],
     });
+    // It keeps nothing of a conversation without a message.
+    let sent = tokio::time::timeout(HUNG, ends.commands.recv()).await;
+    assert!(sent.unwrap().is_some());
     let over = "Be brief".to_owned();
     let text = "Be long".to_owned();
     place
@@ -355,15 +358,21 @@ async fn an_agent_that_starts_again_gets_what_there_is_now() {
         .await;
     assert!(copy.exists(), "it runs with that");
 
+    ends.events.send(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        error: None,
+        usage: None,
+    });
     ends.events.send(HarnessEvent::Exited {
         code: Some(0),
         stderr_tail: String::new(),
     });
-    let over = |t: &Thread, _: &[_]| matches!(t.status, ThreadStatus::Idle | ThreadStatus::Error);
+    let over = |t: &Thread, _: &[_]| t.status == ThreadStatus::Idle;
     wait_for(&place.core, &thread, over).await;
     let (cfg, _ends) = place.starts(&thread).await;
     assert_eq!(cfg.given.instructions.unwrap().text, "Be long");
     assert!(cfg.given.skills.is_none());
+    assert_eq!(cfg.resume.as_deref(), Some("s"));
     assert_eq!(folder_unsaid(&place), 1);
     // Nothing of it is left to be read once nobody has it.
     place

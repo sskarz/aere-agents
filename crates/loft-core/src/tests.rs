@@ -2619,6 +2619,7 @@ async fn project_defaults_shape_new_threads() {
                 model: Some("fast".into()),
                 effort: Some("low".into()),
                 worktree: Some(false),
+                ..Default::default()
             },
         })
         .await

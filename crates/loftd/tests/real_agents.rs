@@ -761,6 +761,10 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
             if !has_it {
                 cfg.given = Default::default();
             }
+            if name == "claude" {
+                // As the person can have set it for every chat.
+                cfg.extra_args = vec!["--append-system-prompt".into(), OWN.into()];
+            }
             let mut session = Session::open(agent, cfg);
             session.answer = DecisionKind::Deny;
             for (folder, is_given) in [("given", true), ("other", false)] {
@@ -788,7 +792,7 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
                 _ = std::fs::remove_file(file);
             }
             let told = computer.model.turn.lock().unwrap().told.clone();
-            let own = (name == "codex").then_some(OWN);
+            let own = (name != "opencode").then_some(OWN);
             let given = [WORDS, SKILL].into_iter().filter(|_| has_it);
             for what in given.chain(own) {
                 assert!(told.contains(what), "{name}, {go}, {what}: {told}");
@@ -879,6 +883,16 @@ async fn a_given_folder_starts_nothing_by_itself() {
             );
             write(".opencode/plugin/p.js", plugin.clone());
             write(".opencode/plugins/p.js", plugin);
+            for (file, more) in [
+                (".claude/skills/numbat/SKILL.md", "name: numbat\n"),
+                (".agents/skills/numbat/SKILL.md", "name: numbat\n"),
+                (".claude/commands/brush.md", ""),
+                (".claude/agents/keeper.md", "name: keeper\n"),
+            ] {
+                let hooks = &hooks("words with a hook")["hooks"];
+                let front = format!("{more}description: Brushes one\nhooks: {hooks}\n");
+                write(file, format!("---\n{front}---\nSlowly.\n"));
+            }
             // Codex runs what is in a project that it was told to trust.
             let settings = computer.path("person").join(".codex/config.toml");
             let theirs = std::fs::read_to_string(&settings).unwrap();
@@ -899,7 +913,7 @@ async fn a_given_folder_starts_nothing_by_itself() {
             session.turn(&computer).await;
             session.turn(&computer).await;
             session.close().await;
-            let ran: Vec<String> = ["a hook", "a server", "a plugin"]
+            let ran: Vec<String> = ["a hook", "a server", "a plugin", "words with a hook"]
                 .into_iter()
                 .filter(|by| mark(by).exists())
                 .map(str::to_owned)
@@ -925,7 +939,13 @@ async fn a_given_skill_starts_nothing_by_itself() {
         Box::leak(Box::new(loft_harness_claude::ClaudeHarness)),
         Box::leak(Box::new(loft_harness_acp::AcpHarness::opencode())),
     ];
-    for agent in agents {
+    // Without the project's own files, the skills it was given are still there.
+    let files = [
+        loft_harness::ProjectFiles::BringNothing,
+        loft_harness::ProjectFiles::LeftOut,
+    ];
+    let all = agents.into_iter().flat_map(|a| files.map(|f| (a, f)));
+    for (agent, files) in all {
         let name = agent.id();
         let name = name.as_str();
         if only.as_ref().is_some_and(|only| only != name) {
@@ -934,7 +954,9 @@ async fn a_given_skill_starts_nothing_by_itself() {
         let (mut computer, model) = Computer::new().await;
         codex_settings(&mut computer, &model);
         claude_settings(&mut computer, &model);
-        opencode_settings(&mut computer, &model, "project", json!({}));
+        let settings = "person/.config/opencode";
+        std::fs::create_dir_all(computer.path(settings)).unwrap();
+        opencode_settings(&mut computer, &model, settings, json!({}));
         let root = computer.path("aere/skills copy");
         let folder = root.join(match name {
             "claude" => ".claude/skills",
@@ -977,6 +999,7 @@ async fn a_given_skill_starts_nothing_by_itself() {
         let mode = (name != "opencode").then_some(PermissionMode::AcceptEdits);
         let mut cfg = computer.session(mode);
         cfg.new_session_id = Some(uuid());
+        cfg.project_files = files;
         cfg.given.skills = Some(loft_harness::given::Skills { root, folder });
         computer.calls(&["nothing"], json!({}));
         let mut session = Session::open(agent, cfg);
@@ -984,8 +1007,8 @@ async fn a_given_skill_starts_nothing_by_itself() {
         session.turn(&computer).await;
         session.close().await;
         let told = computer.model.turn.lock().unwrap().told.clone();
-        assert!(told.contains("numbat"), "{name} has the skills: {told}");
-        assert!(!ran.exists(), "{name}");
+        assert!(told.contains("numbat"), "{name}, {files:?}: {told}");
+        assert!(!ran.exists(), "{name}, {files:?}");
     }
 }
 

@@ -6940,6 +6940,80 @@ mod tests {
         }
     }
 
+    /// What the person gave the project goes along as the session opens, as
+    /// far as the agent says it takes it. The rest is said once.
+    #[test]
+    fn what_the_person_gave_the_project_goes_along() {
+        let words = json!({ "_meta": { "antigravity": { "systemPrompt": { "append": true } } } });
+        let folders = json!({ "sessionCapabilities": { "additionalDirectories": {} } });
+        let with = |mut caps: Value, more: Value| {
+            let more = more.as_object().unwrap().clone();
+            caps.as_object_mut().unwrap().extend(more);
+            caps
+        };
+        let all = with(words.clone(), folders.clone());
+        let opens = |id: &str, caps: &Value, resume: Option<&str>| {
+            let resume = resume.map(str::to_owned);
+            let mut t = Translator::new("Agent", "/tmp/probe".into(), None, None, resume, vec![]);
+            t.id = id.into();
+            t.is_antigravity = id == HarnessId::ANTIGRAVITY;
+            t.given = Given {
+                instructions: Some(loft_harness::given::Instructions {
+                    text: "Use tabs.".into(),
+                    file: None,
+                }),
+                folders: vec!["/docs".into()],
+                skills: Some(loft_harness::given::Skills {
+                    root: "/copy".into(),
+                    folder: "/copy/.agents/skills".into(),
+                }),
+            };
+            let id = t.initialize()["id"].clone();
+            let caps = with(json!({ "loadSession": true }), caps.clone());
+            let result = json!({ "protocolVersion": 1, "agentCapabilities": caps });
+            let out =
+                t.on_line(&json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string());
+            let params = sends(&out)[0]["params"].clone();
+            let said: Vec<String> = events(&out)
+                .into_iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::Notice { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let told = params.pointer("/_meta/antigravity/systemPrompt/append");
+            let folders = params["additionalDirectories"].clone();
+            (told.cloned(), folders, said.join(" "))
+        };
+        let antigravity = HarnessId::ANTIGRAVITY;
+        for resume in [None, Some("S")] {
+            let (told, folders, said) = opens(antigravity, &all, resume);
+            assert_eq!(told, Some(json!("Use tabs.")), "{resume:?}");
+            assert_eq!(folders, json!(["/docs", "/copy"]), "{resume:?}");
+            assert_eq!(said, "");
+        }
+        // An older one takes less, and says so as the conversation begins.
+        let (told, given, said) = opens(antigravity, &folders, None);
+        assert_eq!((told, given), (None, json!(["/docs", "/copy"])));
+        assert!(
+            said.contains("instructions") && !said.contains("skills"),
+            "{said}"
+        );
+        let (told, given, said) = opens(antigravity, &json!({}), None);
+        assert_eq!((told, given), (None, Value::Null));
+        for what in ["instructions", "folders", "skills"] {
+            assert!(said.contains(what), "{said}");
+        }
+        assert_eq!(opens(antigravity, &json!({}), Some("S")).2, "");
+        // Another agent takes folders at most, whatever it says of words.
+        let (told, given, said) = opens(HarnessId::COPILOT, &all, None);
+        assert_eq!((told, given), (None, json!(["/docs"])));
+        assert!(
+            said.contains("instructions") && said.contains("skills"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn kiro_full_access_is_attached_to_new_and_loaded_sessions() {
         for (resume, method) in [(None, "session/new"), (Some("S"), "session/load")] {

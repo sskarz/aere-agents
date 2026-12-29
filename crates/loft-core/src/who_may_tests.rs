@@ -444,6 +444,7 @@ async fn a_browser_elsewhere_may_do_what_the_page_says() {
     limited.sort_unstable();
     let mut tried: Vec<&str> = too_far.iter().map(op).collect();
     tried.sort_unstable();
+    tried.dedup();
     assert_eq!(tried, limited);
 }
 

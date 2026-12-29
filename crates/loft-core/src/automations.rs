@@ -322,7 +322,7 @@ impl Core {
             (project.root_path.clone(), ThreadWorkspace::Local)
         };
         let now = now_ms();
-        let thread = Thread {
+        let mut thread = Thread {
             id: id.clone(),
             project_id: project.id.clone(),
             title: a.spec.name.clone(),
@@ -376,7 +376,11 @@ impl Core {
                 },
             )?,
             doing: None,
+            own_model: a.spec.model.is_some(),
         };
+        if !thread.own_model {
+            self.seat_new(&project, &mut thread);
+        }
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
@@ -410,7 +414,8 @@ impl Core {
                 Err(bad(format!("unknown agent `{h}`")))
             };
         }
-        [project.defaults.agent.clone(), Some(HarnessId::claude())]
+        let own = self.threads_agent(project, HarnessId::claude());
+        [Some(own), Some(HarnessId::claude())]
             .into_iter()
             .flatten()
             .find(|h| self.harness(h).is_some())

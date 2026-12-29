@@ -1962,7 +1962,9 @@ impl Host {
             if let Some((wish, project)) = begins {
                 // Another one is only taken when the first is known not to be there.
                 let wish = wish.map(HarnessId);
-                let first = wish.or_else(|| self.usual_agents(project).next());
+                let is_new_chat = matches!(next, Some(Asked::NewChat { .. }));
+                let of_threads = || self.agent_of_threads(project.filter(|_| is_new_chat));
+                let first = wish.or_else(of_threads).or_else(|| self.last_agent());
                 if !first.is_some_and(|kind| self.is_ready(kind.as_str())) {
                     return;
                 }
@@ -2054,7 +2056,7 @@ impl Host {
                 };
                 let agent = match self.coordinator(project) {
                     Some(thread) => Some(thread.harness.clone()),
-                    None => self.agent_for(None, Some(project)),
+                    None => self.any_agent(),
                 };
                 let Some(agent) = agent else {
                     return Begun::no(NO_AGENT);
@@ -2125,6 +2127,16 @@ impl Host {
                     (None, Some(folder)) => Place::Folder(self.typed(folder, is_phone)),
                     (None, None) => Place::Nowhere,
                 };
+                let picked = match agent {
+                    None => self.picked_for_threads(project),
+                    Some(_) => None,
+                };
+                if let Some(picked) = picked.filter(|kind| !self.is_ready(kind.as_str())) {
+                    let name = agent_name(picked.as_str());
+                    return Begun::no(&format!(
+                        "{name} is this project\u{2019}s agent for threads, and it isn\u{2019}t set up on that machine. Pick another one."
+                    ));
+                }
                 let Some(agent) = self.agent_for(agent, project) else {
                     return Begun::no(NO_AGENT);
                 };
@@ -2362,17 +2374,25 @@ impl Host {
             .coordinator(&self.work.project(&engine_id(project))?.id)
     }
 
-    /// The one that was asked for, if it is there; without a wish the project's own, then the one used last.
+    /// The one that was asked for, if it is there; without a wish the one of the project's threads, then the one used last.
     fn agent_for(&self, wish: Option<String>, project: Option<Id>) -> Option<HarnessId> {
         if let Some(wish) = wish {
             return self.is_ready(&wish).then_some(HarnessId(wish));
         }
-        let mut usual = self.usual_agents(project);
-        usual.find(|kind| self.is_ready(kind.as_str())).or_else(|| {
-            let mut kinds = self.agents.keys();
-            let kind = kinds.find(|kind| self.is_ready(kind));
-            kind.cloned().map(HarnessId)
-        })
+        let of_threads = self.agent_of_threads(project);
+        let of_threads = of_threads.filter(|kind| self.is_ready(kind.as_str()));
+        of_threads.or_else(|| self.any_agent())
+    }
+
+    /// The one used last, if it is there, else any.
+    fn any_agent(&self) -> Option<HarnessId> {
+        let last = self.last_agent();
+        last.filter(|kind| self.is_ready(kind.as_str()))
+            .or_else(|| {
+                let mut kinds = self.agents.keys();
+                let kind = kinds.find(|kind| self.is_ready(kind));
+                kind.cloned().map(HarnessId)
+            })
     }
 
     fn is_ready(&self, kind: &str) -> bool {
@@ -2380,12 +2400,21 @@ impl Host {
         agent.is_some_and(|agent| agent.is_installed)
     }
 
-    /// The project's own, then the one used last.
-    fn usual_agents(&self, project: Option<Id>) -> impl Iterator<Item = HarnessId> + use<> {
-        let project = project.and_then(|project| self.work.project(&engine_id(project)));
-        let own = project.and_then(|project| project.defaults.agent.clone());
+    fn last_agent(&self) -> Option<HarnessId> {
         let last = self.work.threads.values().max_by_key(|it| it.created_at_ms);
-        own.into_iter().chain(last.map(|it| it.harness.clone()))
+        last.map(|it| it.harness.clone())
+    }
+
+    /// What the person picked for the project's threads. Another one never does their work unasked.
+    fn picked_for_threads(&self, project: Option<Id>) -> Option<HarnessId> {
+        let project = self.work.project(&engine_id(project?))?;
+        project.defaults.agent.clone()
+    }
+
+    /// That, or the coordinator's.
+    fn agent_of_threads(&self, project: Option<Id>) -> Option<HarnessId> {
+        let coordinator = || self.coordinator(project?).map(|it| it.harness.clone());
+        self.picked_for_threads(project).or_else(coordinator)
     }
 
     fn change_project(&mut self, change: ProjectChange, is_phone: bool, now: Now) -> Begun {

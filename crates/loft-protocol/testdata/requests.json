@@ -183,6 +183,7 @@
   ],
   "too_far": [
     {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_folder", "path": "$OUTSIDE"}},
+    {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_skill", "path": "$OUTSIDE"}},
     {"op": "add_project", "path": "$OUTSIDE"},
     {"op": "create_project", "parent": "$OUTSIDE", "name": "x"},
     {"op": "clone_project", "parent": "$OUTSIDE", "source": "x"},

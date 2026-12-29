@@ -8,7 +8,7 @@ use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
 use loft_protocol::{
-    CardPress, DecisionKind, DiffScope, HarnessId, ItemBody, ItemStatus, MessageFrom,
+    CardPress, DecisionKind, DiffScope, HarnessId, ItemBody, ItemStatus, MessageFrom, ModelInfo,
     PermissionMode, ProjectId, Request, Response, Thread, ThreadId, ThreadStatus, ToolKind,
     TurnStatus,
 };
@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod artifacts;
 mod given;
+mod models;
 mod notes;
 mod plans;
 mod rules;
@@ -129,6 +130,11 @@ struct Log {
     found: Vec<bool>,
     /// What the person decided, by what the agent asked.
     decided: HashMap<String, DecisionKind>,
+    /// The models each agent has.
+    offers: HashMap<&'static str, Vec<ModelInfo>>,
+    /// The agents that were started, each with its model, and the models
+    /// they were given while they ran.
+    ran_on: Vec<(&'static str, Option<String>)>,
 }
 
 type Doing<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -264,6 +270,18 @@ impl Harness for StandIn {
         }
     }
 
+    fn list_models(
+        &self,
+        _: &HashMap<String, String>,
+        _: Option<PathBuf>,
+    ) -> anyhow::Result<loft_harness::Offered> {
+        let models = crate::lock(&self.log).offers.get(self.id).cloned();
+        Ok(loft_harness::Offered {
+            models: models.unwrap_or_default(),
+            modes: Vec::new(),
+        })
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
         {
             let mut log = crate::lock(&self.log);
@@ -271,6 +289,7 @@ impl Harness for StandIn {
             anyhow::ensure!(!log.is_broken, "no such program");
             let found = log.looks_for.iter().all(|file| file.is_file());
             log.found.push(found);
+            log.ran_on.push((self.id, cfg.model.clone()));
         }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
@@ -283,7 +302,7 @@ impl Harness for StandIn {
             log: self.log.clone(),
             events: ends.events.clone(),
         };
-        tokio::spawn(run(ends, working, self.script));
+        tokio::spawn(run(self.id, ends, working, self.script));
         Ok(handle)
     }
 }
@@ -293,7 +312,7 @@ const FAILS: &str = "It broke.";
 /// Returned by a script that has ended its turn itself.
 const ENDED: &str = "Ended.";
 
-async fn run(mut ends: SessionEnds, working: Working, script: Script) {
+async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: Script) {
     working.live().await;
     ends.emit(HarnessEvent::SessionReady {
         models: vec![],
@@ -303,8 +322,12 @@ async fn run(mut ends: SessionEnds, working: Working, script: Script) {
     });
     while let Some(command) = ends.commands.recv().await {
         let SessionCommand::StartTurn(input) = command else {
-            if matches!(command, SessionCommand::Shutdown) {
-                break;
+            match command {
+                SessionCommand::Shutdown => break,
+                SessionCommand::SetModel(model) => {
+                    crate::lock(&working.log).ran_on.push((id, model));
+                }
+                _ => {}
             }
             continue;
         };

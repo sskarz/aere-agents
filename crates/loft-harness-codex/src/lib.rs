@@ -729,6 +729,17 @@ mod tests {
         assert_eq!(trust(ProjectFiles::BringNothing, None), None);
     }
 
+    /// Every account on the computer can read a program's arguments.
+    #[test]
+    fn the_projects_words_are_not_in_the_arguments() {
+        let mut c = cfg();
+        c.given.instructions = Some(loft_harness::given::Instructions {
+            text: "Say quokka.".into(),
+            file: Some("/words.md".into()),
+        });
+        assert!(!build_args(&c).iter().any(|a| a.contains("quokka")));
+    }
+
     #[test]
     fn mcp_servers_become_config_overrides() {
         let mut cfg = cfg();

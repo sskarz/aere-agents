@@ -23,6 +23,7 @@ pub(crate) mod agents;
 mod appearance;
 mod browser;
 pub(crate) mod machines;
+mod project_models;
 mod projects;
 mod shortcuts;
 mod ssh;
