@@ -788,3 +788,6 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
 
 #[path = "usage_tests.rs"]
 mod usage;
+
+#[path = "pay_tests.rs"]
+mod pay;

@@ -12,7 +12,7 @@ use aere_wire::{
     Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP, START_ALL,
 };
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo, Pay,
     PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread,
     ThreadId, ThreadStatus, Topic, TurnStatus,
 };
@@ -446,7 +446,8 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
         _ => agent.models.is_empty(),
     };
     if start.picks.iter().any(is_unknown) {
-        (agent.models, agent.modes) = offers(&*engine, start.agent.clone()).await;
+        let offers = offers(&*engine, start.agent.clone()).await;
+        (agent.models, agent.modes) = (offers.models, offers.modes);
     }
     let usual = engine.usual_mode(&start.agent);
     let offered = agent.options(&start.agent, None, usual);
@@ -630,13 +631,26 @@ pub(crate) async fn take_part(
 }
 
 /// The models and modes of an agent.
-pub(crate) async fn offers(
-    engine: &dyn Engine,
-    harness: HarnessId,
-) -> (Vec<ModelInfo>, Vec<ModeInfo>) {
+#[derive(Default)]
+pub(crate) struct Offers {
+    pub models: Vec<ModelInfo>,
+    pub modes: Vec<ModeInfo>,
+    /// Chats that something else pays for than those models say.
+    pub chats: BTreeMap<ThreadId, Option<Pay>>,
+}
+
+pub(crate) async fn offers(engine: &dyn Engine, harness: HarnessId) -> Offers {
     let refresh = false;
     match engine.ask(Request::ListModels { harness, refresh }).await {
-        Ok(Response::Models { models, modes }) => (models, modes),
+        Ok(Response::Models {
+            models,
+            modes,
+            chats,
+        }) => Offers {
+            models,
+            modes,
+            chats,
+        },
         _ => Default::default(),
     }
 }

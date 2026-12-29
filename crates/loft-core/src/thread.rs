@@ -4284,6 +4284,12 @@ impl ThreadActor {
                     self.save_thread()?;
                 }
             }
+            HarnessEvent::Pays(pay) => {
+                if self.session_matches_harness() {
+                    let agent = &self.thread.harness;
+                    self.core.session_pays(&self.thread.id, agent, pay);
+                }
+            }
             HarnessEvent::BackgroundTasks(tasks) => {
                 if self.thread.waiting_on != tasks {
                     self.thread.waiting_on = tasks;

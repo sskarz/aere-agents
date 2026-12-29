@@ -18,8 +18,8 @@ use aere_wire::{
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::{
-    ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ModeInfo, ModelInfo, ProjectId,
-    Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
+    ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ProjectId, Request, Response,
+    RuntimeRequest, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
 };
 
 use crate::agents::{self, Agent};
@@ -28,7 +28,9 @@ use crate::asks::{Answer, NOT_WAITING};
 use crate::chat::{LiveChat, engine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
-use crate::jobs::{self, GONE, Message, NO_AGENT, NO_PROJECT, Place, Problem, Start, Typed};
+use crate::jobs::{
+    self, GONE, Message, NO_AGENT, NO_PROJECT, Offers, Place, Problem, Start, Typed,
+};
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
 use crate::text::{agent_name, one_line};
@@ -127,11 +129,7 @@ pub(crate) enum Done {
         event: Event,
     },
     Status(HarnessId, Option<HarnessStatus>),
-    Offers(
-        HarnessId,
-        (Vec<ModelInfo>, Vec<ModeInfo>),
-        Vec<SlashCommandInfo>,
-    ),
+    Offers(HarnessId, Offers, Option<Vec<SlashCommandInfo>>),
     Limits(HarnessId, Option<serde_json::Value>),
     Notes(u64, Looked<Note>),
     Artifacts(u64, Looked<ArtifactItem>),
@@ -840,6 +838,7 @@ impl Host {
                 artifacts::lock(&self.served).forget(artifact.into());
                 self.say_artifact_changed(Some(artifact));
             }
+            EngineEvent::ModelsChanged { harness } => self.look_at_models(harness),
             _ => {}
         }
         if !self.work.hear(envelope, &*self.engine, is_watched) {
@@ -909,17 +908,25 @@ impl Host {
                 self.list_at.get_or_insert(now.steady);
                 self.next_presses(now);
             }
-            Done::Offers(kind, (models, modes), commands) => {
+            Done::Offers(kind, offers, commands) => {
+                let Offers {
+                    models,
+                    modes,
+                    chats,
+                } = offers;
                 if let Some(agent) = self.agents.get_mut(kind.as_str()) {
-                    agent.is_coming = false;
+                    if commands.is_some() {
+                        agent.is_coming = false;
+                    }
                     // One that couldn't say it now said it before.
                     if !models.is_empty() {
                         agent.models = models;
+                        agent.pays = chats;
                     }
                     if !modes.is_empty() {
                         agent.modes = modes;
                     }
-                    if !commands.is_empty() {
+                    if let Some(commands) = commands.filter(|commands| !commands.is_empty()) {
                         agent.commands = commands;
                     }
                 }
@@ -1634,7 +1641,21 @@ impl Host {
                 Ok(Response::Commands { commands }) => commands,
                 _ => Vec::new(),
             };
-            Done::Offers(kind, offers, commands)
+            Done::Offers(kind, offers, Some(commands))
+        };
+        self.out.push(Out::Start(job.boxed()));
+    }
+
+    /// They, or what pays for them, changed. (Those of an agent nobody looked at yet are asked for then.)
+    fn look_at_models(&mut self, kind: &HarnessId) {
+        let is_known = |agent: &Agent| !agent.models.is_empty() || agent.is_coming;
+        if !self.agents.get(kind.as_str()).is_some_and(is_known) {
+            return;
+        }
+        let (kind, engine) = (kind.clone(), self.engine.clone());
+        let job = async move {
+            let offers = jobs::offers(&*engine, kind.clone()).await;
+            Done::Offers(kind, offers, None)
         };
         self.out.push(Out::Start(job.boxed()));
     }

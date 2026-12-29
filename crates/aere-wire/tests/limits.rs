@@ -2,9 +2,9 @@
 
 use aere_wire::{
     Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange,
-    FilePart, Greeting, Held, Id, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, PickOption,
-    PortMessage, Question, QueueEdit, Request, Step, Stream, Tool, clipped, line, may_open,
-    phone_may_pick, read, read_from_stranger,
+    FilePart, Greeting, Held, Id, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, OptionChoice,
+    PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream, Tool, clipped, line,
+    may_open, phone_may_pick, read, read_from_stranger,
 };
 use serde_json::json;
 
@@ -785,4 +785,20 @@ fn a_phone_picks_only_what_it_may() {
         ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option)),
         [true, false, true, false, false]
     );
+}
+
+/// As the Mac's `RemoteOption.Choice` says it.
+#[test]
+fn a_model_says_what_pays_for_it() {
+    let said = json!({"value": "glm", "name": "GLM", "group": "OpenCode Go",
+        "pay": {"kind": "key", "name": "API key", "source": "From your shell"}});
+    let read: OptionChoice = serde_json::from_value(said.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), said);
+    // Neither an older one, that says nothing, nor a newer one, with a kind of its own, breaks the line.
+    let old: OptionChoice = serde_json::from_value(json!({"value": "a", "name": "A"})).unwrap();
+    assert_eq!(old.pay, None);
+    let new =
+        json!({"value": "a", "name": "A", "pay": {"kind": "gift", "name": "Gift", "until": 1}});
+    let new: OptionChoice = serde_json::from_value(new).unwrap();
+    assert_eq!(new.pay.unwrap().kind, "gift");
 }

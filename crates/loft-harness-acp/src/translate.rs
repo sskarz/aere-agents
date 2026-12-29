@@ -1580,7 +1580,13 @@ impl Translator {
                     self.awaiting_models = true;
                     return vec![];
                 }
-                self.session_ready(offered_models(result))
+                let mut out = self.session_ready(offered_models(result));
+                if self.is_antigravity
+                    && let Some(pay) = crate::pay::antigravity(result)
+                {
+                    out.push(Out::Event(HarnessEvent::Pays(Some(pay))));
+                }
+                out
             }
             Pending::Prompt => self.finish_prompt(result),
             Pending::Compact => {
@@ -3976,6 +3982,17 @@ fn mode_level(id: &str, agent: &str) -> (Option<PermissionMode>, bool) {
     }
 }
 
+/// Whom a model comes from by its name: "OpenCode Go / GLM 5.3", or
+/// "OpenCode Go/GLM 5.3" where its id has two parts as well.
+fn group_of(model: &loft_protocol::ModelInfo) -> Option<&str> {
+    let name = &model.display_name;
+    let (group, rest) = name
+        .split_once(" / ")
+        .or_else(|| name.split_once('/').filter(|_| model.id.contains('/')))?;
+    let is_name = !group.trim().is_empty() && group.chars().count() <= 60;
+    (is_name && !rest.trim().is_empty()).then(|| group.trim())
+}
+
 /// The models a session offers: a `configOptions` model select (flat or
 /// grouped options) or the legacy `models.availableModels` list.
 pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
@@ -4012,6 +4029,8 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
             {
                 if let Some(id) = o.get("value").and_then(Value::as_str) {
                     let mut model = info(id, o.get("name").and_then(Value::as_str), current);
+                    let own = inner.and_then(|_| opt.get("name")).and_then(Value::as_str);
+                    model.group = own.or_else(|| group_of(&model)).map(str::to_owned);
                     if let Some(kiro) = o.pointer("/_meta/kiro")
                         && kiro["hasEffort"].as_bool() == Some(true)
                         && let Some(levels) = kiro["effortLevels"].as_array()

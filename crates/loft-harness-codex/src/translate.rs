@@ -68,6 +68,8 @@ enum Pending {
     TurnStart,
     /// The skills Codex has (`skills/list`).
     Skills,
+    /// The account it works with (`account/read`).
+    Account,
     /// `/goal <objective>`: Codex starts working toward it by itself.
     GoalStart,
     /// The model, effort and mode, ahead of a request that starts work.
@@ -162,6 +164,8 @@ pub struct Translator {
     /// Session settings applied at thread start / per turn.
     pub cwd: String,
     pub model: Option<String>,
+    /// Where the thread's models come from, as Codex names it.
+    provider: Option<String>,
     /// Reasoning effort, sent with every `turn/start`.
     pub effort: Option<String>,
     pub mode: Option<PermissionMode>,
@@ -744,6 +748,11 @@ impl Translator {
                 "capabilities": { "experimentalApi": true },
             }),
         )
+    }
+
+    /// Who pays: it only looks at what it knows, nothing goes out.
+    fn ask_account(&mut self) -> Out {
+        Out::Send(self.request(Pending::Account, "account/read", json!({})))
     }
 
     /// Put the picked model and mode into what opens a thread.
@@ -1833,7 +1842,9 @@ impl Translator {
                 | Pending::LetGo
                 | Pending::Terminals
                 | Pending::GoalShow
-                | Pending::GoalSay(_) => vec![],
+                | Pending::GoalSay(_)
+                // (An older Codex doesn't know the question.)
+                | Pending::Account => vec![],
                 Pending::Other | Pending::Query { .. } => vec![Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
                     text: format!("Codex: {msg}"),
@@ -1878,6 +1889,9 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
+                let provider = result.get("modelProvider").and_then(Value::as_str);
+                self.provider = provider.map(str::to_owned);
+                out.push(self.ask_account());
                 while let Some((text, images, handoff)) = self.queued.pop_front() {
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
@@ -1901,6 +1915,10 @@ impl Translator {
                 vec![Out::Event(HarnessEvent::CommandsAvailable(codex_commands(
                     &list,
                 )))]
+            }
+            Pending::Account => {
+                let pay = crate::pay::read(result, self.provider.as_deref());
+                vec![Out::Event(HarnessEvent::Pays(pay))]
             }
             Pending::TurnStart => {
                 if let Some(mode) = mode {
@@ -2079,6 +2097,7 @@ impl Translator {
                 }
                 delta(p, DeltaChannel::Output)
             }
+            "account/updated" if self.thread_id.is_some() => vec![self.ask_account()],
             "account/rateLimits/updated" => {
                 self.rate_limits = p.get("rateLimits").cloned();
                 vec![]

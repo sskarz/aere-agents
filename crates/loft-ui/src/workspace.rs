@@ -5315,17 +5315,21 @@ impl WorkspaceView {
             .unwrap_or_default();
         // The model in use: the chosen one (by alias or resolved id), else
         // the agent's default.
-        let model_name = match model.thread.model.clone() {
-            Some(m) => known_models
-                .iter()
-                .find(|k| k.id == m || k.resolved_id.as_deref() == Some(m.as_str()))
-                .map(|k| k.display_name.clone())
-                .unwrap_or_else(|| pretty_model(&m)),
-            None => known_models
-                .iter()
-                .find(|k| k.is_default)
-                .map(|k| k.display_name.clone())
-                .unwrap_or_else(|| harness_name(&model.thread.harness).into()),
+        let used = known_models.iter().find(|k| {
+            let chosen = model.thread.model.as_deref();
+            crate::model_picker::is_current(k, chosen)
+        });
+        let full_name = match (used, &model.thread.model) {
+            (Some(used), _) => used.display_name.clone(),
+            (None, Some(chosen)) => pretty_model(chosen),
+            (None, None) => harness_name(&model.thread.harness).into(),
+        };
+        let pay = self.store.read(cx).pay_of(&model.thread).cloned();
+        // What pays says more than whom it comes from, which the tooltip
+        // and the list say.
+        let model_name = match used.filter(|_| pay.is_some()) {
+            Some(used) => used.short_name().to_owned(),
+            None => full_name.clone(),
         };
         let effort_name = model
             .thread
@@ -5864,7 +5868,7 @@ impl WorkspaceView {
                                                     .child(self.model_picker_button(
                                                         &thread_id,
                                                         &harness,
-                                                        model_name,
+                                                        (model_name, full_name, pay),
                                                         effort_name,
                                                         current_mode,
                                                         roomy,
@@ -6274,7 +6278,7 @@ impl WorkspaceView {
         &mut self,
         thread_id: &ThreadId,
         harness: &HarnessId,
-        model_name: String,
+        (model_name, full_name, pay): (String, String, Option<loft_protocol::Pay>),
         effort_name: Option<String>,
         mode: Option<(Option<loft_protocol::PermissionMode>, SharedString)>,
         roomy: bool,
@@ -6288,9 +6292,35 @@ impl WorkspaceView {
         let focus = picker.read(cx).search_focus(cx);
         let open = self.picker_open && self.rendering_focused;
         let agent = harness_name(harness);
+        let place = format!("chat {}", thread_id.as_str());
+        let tag = pay.as_ref().map(|pay| crate::pay::tag(&place, pay, p));
+        let tip = crate::pay::tip(&full_name, pay.as_ref());
+        // The model with what pays for it, which is always whole: the name
+        // gives way.
+        let least = px(5. * model_name.chars().count().min(8) as f32);
+        let model = h_flex()
+            .min_w_0()
+            .gap(px(7.))
+            .child(
+                div()
+                    .min_w(least)
+                    .truncate()
+                    .text_color(p.foreground)
+                    .child(if model_name == agent {
+                        agent.to_owned()
+                    } else {
+                        model_name.clone()
+                    }),
+            )
+            .children(tag)
+            .into_any_element();
+        let (first, then) = if roomy && model_name != agent {
+            let agent = div().flex_none().text_color(p.foreground).child(agent);
+            (agent.into_any_element(), Some(model))
+        } else {
+            (model, None)
+        };
         let words = [
-            (roomy || model_name == agent).then(|| (agent.to_owned(), p.foreground)),
-            (model_name != agent).then_some((model_name, p.foreground)),
             // The permission mode, when one is chosen.
             mode.map(|(level, name)| {
                 let full = level == Some(loft_protocol::PermissionMode::FullAccess);
@@ -6303,32 +6333,35 @@ impl WorkspaceView {
             .cursor_pointer()
             .ghost()
             .small()
+            // (A button by itself never gives way.)
+            .flex_shrink_1()
+            .min_w_0()
+            .tooltip(tip)
             .child(
                 h_flex()
+                    .min_w_0()
                     .gap(px(14.))
                     .items_center()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(
                         h_flex()
+                            .min_w_0()
                             .gap(px(7.))
                             .items_center()
-                            .child(crate::brand::agent_logo(harness.as_str(), px(16.), p))
-                            .children(
-                                words
-                                    .iter()
-                                    .flatten()
-                                    .take(1)
-                                    .cloned()
-                                    .map(|(word, color)| div().text_color(color).child(word)),
-                            ),
+                            .child(div().flex_none().child(crate::brand::agent_logo(
+                                harness.as_str(),
+                                px(16.),
+                                p,
+                            )))
+                            .child(first),
                     )
+                    .children(then)
                     .children(
                         words
                             .into_iter()
                             .flatten()
-                            .skip(1)
-                            .map(|(word, color)| div().text_color(color).child(word)),
+                            .map(|(word, color)| div().flex_none().text_color(color).child(word)),
                     )
                     .child(
                         Icon::new(if open {
@@ -6340,6 +6373,8 @@ impl WorkspaceView {
                         .text_color(p.muted_foreground),
                     ),
             );
+        #[cfg(all(test, feature = "test-support"))]
+        let trigger = trigger.debug_selector(|| "model-picker".into());
         Popover::new("model-picker-popover")
             .anchor(gpui_kit::Anchor::BottomLeft)
             .offset(px(8.))
@@ -6359,6 +6394,7 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }))
+            .trigger_style(gpui_kit::StyleRefinement::default().flex().min_w_0())
             .trigger(trigger)
             .content(move |_, _, _| picker.clone())
             .into_any_element()

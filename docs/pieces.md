@@ -159,7 +159,7 @@ The usage card then says what the Mac app's and the iPhone app's say (**Spec:** 
 
 **Done when** each agent's recorded lines give these numbers, one that reports nothing shows nothing, and the engine asks nobody for prices.
 
-**Built.** Each agent's own counts: `loft-harness/src/counts.rs` and its harness. The card: `loft-ui/src/usage_card.rs`. For phones: `wire_use` in `aere-door/src/agents.rs`. Still to do: compare with pull request 439 once it is merged.
+**Built.** Each agent's own counts: `loft-harness/src/counts.rs` and its harness. The card: `loft-ui/src/usage_card.rs`. For phones: `wire_use` in `aere-door/src/agents.rs`. The same fields as pull request 439, which is merged.
 
 ### 20. Open chats take an agent's new version: `loft-core/src/agent_versions.rs`, `thread/new_version.rs`
 
@@ -176,6 +176,8 @@ Asked for on 2026-12-27, for every agent: whether a chat runs on a plan or on an
 **Rules:** no part of a key is ever read into the app, shown or logged. No prices.
 
 **Done when** each agent's recorded answers give the right tag for a plan, a key and neither, and a chat that moves to another model or agent shows the new one's.
+
+**Built.** How each agent is read is in [agents.md](agents.md#what-pays-for-a-chat). What pays: `loft-protocol/src/pay.rs`, and `pay.rs` in each harness; for each chat, `loft-core/src/who_pays.rs`; the tag and the headings, `loft-ui/src/pay.rs`; for phones, `ModelPay` in `aere-wire`, as [pull request 449](https://github.com/sskarz/aere-browser/pull/449) of aere-browser has it (not merged yet). Not tried: real accounts, Antigravity.
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 

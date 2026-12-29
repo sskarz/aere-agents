@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod pay;
 mod project_files;
 pub mod translate;
 
@@ -338,15 +339,22 @@ fn probe_models(
         &[
             ("model/list", serde_json::json!({})),
             ("permissionProfile/list", serde_json::json!({})),
+            ("account/read", serde_json::json!({})),
         ],
     )?
     .into_iter();
-    let models = translate::models(&answers.next().context("no answer")??);
+    let mut models = translate::models(&answers.next().context("no answer")??);
     // One too old to list them is told of the usual ones another way.
     let modes = match answers.next() {
         Some(Ok(list)) => translate::modes(&list),
         _ => translate::usual_modes(),
     };
+    if let Some(Ok(account)) = answers.next() {
+        let pay = pay::read(&account, None);
+        for model in &mut models {
+            model.pay.clone_from(&pay);
+        }
+    }
     Ok(Offered { models, modes })
 }
 
@@ -414,7 +422,12 @@ fn app_server_calls(
         let mut answers = Vec::new();
         for (id, (method, params)) in (2..).zip(calls) {
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
-            let mut reply = wait_for(id)?;
+            let mut reply = match wait_for(id) {
+                Ok(reply) => reply,
+                // What it did say counts.
+                Err(_) if !answers.is_empty() => break,
+                Err(err) => return Err(err),
+            };
             answers.push(match reply.get("error") {
                 Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
                 None => Ok(reply["result"].take()),
@@ -955,6 +968,10 @@ done
                 (
                     r#""permissionProfile/list""#,
                     r#"{"id":3,"error":{"code":-32600,"message":"unknown"}}"#,
+                ),
+                (
+                    r#""account/read""#,
+                    r#"{"id":4,"error":{"code":-32600,"message":"unknown"}}"#,
                 ),
             ],
             &dir.join("told"),

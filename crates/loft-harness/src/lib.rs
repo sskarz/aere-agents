@@ -254,6 +254,10 @@ pub enum HarnessEvent {
     },
     /// The turn ends without its message having reached the agent.
     Unsent,
+    /// What pays for this session, whichever of its models it uses: `None`
+    /// where the agent can tell but doesn't know. Agents that say it of each
+    /// model instead do so in `Harness::say_who_pays`.
+    Pays(Option<loft_protocol::Pay>),
     /// The modes the agent offers in this session.
     ModesAvailable(Vec<loft_protocol::ModeInfo>),
     /// The agent works in the mode `now`, and not in the one it was `asked`
@@ -468,6 +472,21 @@ pub trait Harness: Send + Sync + 'static {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<Offered> {
         Ok(Offered::default())
+    }
+    /// Whether what pays goes by the model (OpenCode's come from several),
+    /// so that a session can't say it for all of them.
+    fn pays_by_model(&self) -> bool {
+        false
+    }
+    /// Put what pays on each of `models`, which a session listed, for an
+    /// agent where it goes by the model. Blocking (starts the CLI briefly).
+    fn say_who_pays(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _models: &mut [loft_protocol::ModelInfo],
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
     /// Slash commands and skills for `cwd`, without a session. Blocking
     /// (may start the CLI briefly). Empty = they come with the session.
