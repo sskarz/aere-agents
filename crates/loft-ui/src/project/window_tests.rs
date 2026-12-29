@@ -2,7 +2,9 @@
 //! A project's page in the whole window: its coordinator's chat, the cards in it, its threads beside it, and its row in the sidebar.
 //! What takes work is counted, not timed.
 
+mod beside_tests;
 mod made_tests;
+mod page_tests;
 
 use super::*;
 use loft_protocol::{
@@ -196,6 +198,7 @@ fn a_projects_row_opens_its_page_with_its_threads_beside_it(cx: &mut TestAppCont
     let mut app = Shown::new(cx);
     app.has_project(3, vec![helper(json!({"status": "running"}))]);
     app.gets("plain", 3);
+    app.gets(HELPER, 3);
     app.opens("plain");
     app.plays(1_000);
     assert!(app.sees("project Garden"));
@@ -212,9 +215,10 @@ fn a_projects_row_opens_its_page_with_its_threads_beside_it(cx: &mut TestAppCont
     assert!(shown.size.width > px(300.), "{shown:?}");
     assert!(shown.right() <= px(1200.), "{shown:?}");
 
+    // A thread opens over the list, beside the coordinator's chat.
     app.clicks("project thread Fix it");
-    assert_eq!(app.selected(), Some(id(HELPER)));
-    assert!(!app.sees("project thread Fix it"));
+    assert_eq!(app.selected(), Some(id(COORDINATOR)));
+    assert!(app.sees("chat beside") && !app.sees("project thread Fix it"));
 }
 
 #[gpui::test]
@@ -272,7 +276,7 @@ fn only_the_threads_on_the_screen_are_built_however_many_there_are(cx: &mut Test
             member(
                 &format!("t{n}"),
                 &format!("Thread {n}"),
-                json!({"updated_at_ms": n}),
+                json!({"updated_at_ms": n, "status": "running"}),
             )
         });
         threads.collect::<Vec<_>>()
@@ -529,7 +533,8 @@ fn a_card_that_shows_only_a_part_cant_say_yes(cx: &mut TestAppContext) {
     app.waits(1_000);
     app.clicks("card View");
     assert_eq!(app.presses(), []);
-    assert_eq!(app.selected(), Some(id(HELPER)));
+    assert_eq!(app.selected(), Some(id(COORDINATOR)));
+    assert_eq!(app.beside(), Some(id(HELPER)), "beside its card");
 }
 
 #[gpui::test]
@@ -575,38 +580,27 @@ fn what_was_typed_stays_when_the_page_comes_back(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_thread_is_resolved_from_its_line_and_waits_behind_done(cx: &mut TestAppContext) {
+fn a_resolved_thread_waits_behind_its_heading(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    let running = || json!({"status": "running"});
     app.has_project(
         3,
-        vec![helper(json!({})), member("other", "Other", json!({}))],
+        vec![helper(running()), member("other", "Other", running())],
     );
     app.opens(COORDINATOR);
-    built::sent();
     app.plays(1_000);
-    app.hovers("project thread Fix it");
-    app.clicks("resolve Fix it");
-    assert_eq!(
-        app.selected(),
-        Some(id(COORDINATOR)),
-        "the press was for the button alone"
-    );
-    let sent = built::sent();
-    let resolves = Request::SetThreadResolved {
-        thread_id: id(HELPER),
-        resolved: true,
-    };
-    assert!(sent.contains(&resolves), "{sent:?}");
-
-    let role =
-        json!({"kind": "thread", "number": 1, "started_by": "coordinator", "resolved": true});
     app.hears_of(HELPER, |t| {
-        t.role = Some(serde_json::from_value(role).unwrap())
+        t.status = ThreadStatus::Idle;
+        let role =
+            json!({"kind": "thread", "number": 1, "started_by": "coordinator", "resolved": true});
+        t.role = Some(serde_json::from_value(role).unwrap());
     });
     app.leaves_the_list();
     assert!(!app.sees("project thread Fix it") && app.sees("project thread Other"));
-    app.clicks("done");
+    app.clicks("heading Resolved · 1");
     assert!(app.sees("project thread Fix it"));
+    app.clicks("heading Resolved · 1");
+    assert!(!app.sees("project thread Fix it"));
 }
 
 #[gpui::test]
@@ -709,7 +703,7 @@ fn the_list_says_what_a_threads_cards_say(cx: &mut TestAppContext) {
     app.has_project(3, vec![helper(json!({}))]);
     app.opens(COORDINATOR);
     app.plays(1_000);
-    let asks = "status Has a question";
+    let asks = "status Needs you · Which one?";
     assert!(!app.sees(asks));
     app.gets_card(question());
     assert!(app.sees(asks));
@@ -886,7 +880,7 @@ fn no_row_moves_under_the_pointer_whatever_happens(cx: &mut TestAppContext) {
     app.draws();
     assert_eq!(places(&mut app, &THREE), before);
     // They say so where they stand.
-    assert!(app.sees("status Waits for your answer") && app.sees("status Working"));
+    assert!(app.sees("status Needs you") && app.sees("status Working…"));
     // One that is gone leaves its place, and a new one comes below.
     app.store.update(app.cx, |store, cx| {
         store.workspace.threads.retain(|t| t.id != id("one"));
@@ -907,48 +901,6 @@ fn no_row_moves_under_the_pointer_whatever_happens(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_double_click_resolves_one_thread(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    app.has_project(3, three());
-    app.opens(COORDINATOR);
-    app.plays(1_000);
-    app.hovers(THREE[0]);
-    let at = app.hovers("resolve One");
-    built::sent();
-    for click_count in [1, 2] {
-        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
-        app.cx.simulate_event(gpui::MouseDownEvent {
-            position: at,
-            modifiers,
-            button,
-            click_count,
-            first_mouse: false,
-        });
-        app.cx.simulate_event(gpui::MouseUpEvent {
-            position: at,
-            modifiers,
-            button,
-            click_count,
-        });
-        let role = json!({"kind": "thread", "number": 1, "started_by": "person", "resolved": true});
-        app.hears_of("one", |t| {
-            t.role = Some(serde_json::from_value(role).unwrap())
-        });
-        app.draws();
-    }
-    // (By now it is resolved, and the button is still the same.)
-    let sent = built::sent();
-    let resolved: Vec<_> = (sent.iter())
-        .filter(|r| matches!(r, Request::SetThreadResolved { .. }))
-        .collect();
-    let one = Request::SetThreadResolved {
-        thread_id: id("one"),
-        resolved: true,
-    };
-    assert_eq!(resolved, [&one]);
-}
-
-#[gpui::test]
 fn the_list_is_in_order_when_it_comes_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_project(3, three());
@@ -957,13 +909,12 @@ fn the_list_is_in_order_when_it_comes_back(cx: &mut TestAppContext) {
     app.plays(1_000);
     // The pointer is over the list as it goes from the screen.
     app.clicks(THREE[0]);
-    assert_eq!(app.selected(), Some(id("one")));
-    assert!(!app.sees(THREE[0]));
+    assert!(app.sees("chat beside") && !app.sees(THREE[0]));
     let away = gpui::point(px(5.), px(5.));
     (app.cx).simulate_mouse_move(away, None, gpui::Modifiers::default());
     app.draws();
     app.hears_of("three", |t| t.status = ThreadStatus::WaitingApproval);
-    app.opens(COORDINATOR);
+    app.clicks("back-to-the-threads");
     app.plays(1_000);
     let tops: Vec<_> = (places(&mut app, &THREE).into_iter())
         .map(|b| b.unwrap().top())
@@ -983,7 +934,7 @@ fn a_thread_with_something_that_waits_stands_where_it_is_seen(cx: &mut TestAppCo
     assert!(!app.sees("1 in Garden"));
     app.hears_of(HELPER, |t| t.waits_for_person = true);
     app.draws();
-    assert!(app.sees("status Waits for you"));
+    assert!(app.sees("status Needs you"));
     assert!(app.sees("1 in Garden"), "in the sidebar too");
 }
 

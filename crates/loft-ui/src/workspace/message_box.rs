@@ -143,6 +143,8 @@ pub(super) struct Says<'a> {
     pub sends_immediately: bool,
     /// The name of the chat's project.
     pub project: Option<String>,
+    /// It is the thread that stands beside its project's chat.
+    pub is_beside: bool,
 }
 
 /// What the empty box says.
@@ -152,6 +154,7 @@ pub(super) fn placeholder(model: &ThreadModel, says: Says) -> String {
         asks_in_words,
         sends_immediately,
         project,
+        is_beside,
     } = says;
     let thread = &model.thread;
     let name = harness_name(&thread.harness);
@@ -181,6 +184,9 @@ pub(super) fn placeholder(model: &ThreadModel, says: Says) -> String {
             Some(name) => format!("Ask a question, or describe a job for {name}…"),
             None => "Ask a question, or describe a job…".to_owned(),
         };
+    }
+    if is_beside {
+        return "Reply in thread…".to_owned();
     }
     format!("Ask {name}…")
 }
@@ -685,9 +691,12 @@ impl WorkspaceView {
     pub(super) fn stop_from_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.store.read(cx).selected.clone();
         let has_keys = !self.focus.is_focused(window);
-        // (Threads picked together in the sidebar are let go first.)
-        // (So does an artifact that is open close first.)
-        let is_covered = self.innermost(cx) == super::leaving::Innermost::Artifact;
+        // (Threads picked together in the sidebar are let go first. So does what lies over the chat close first, or beside it on a
+        // project's page.)
+        let is_covered = matches!(
+            self.innermost(cx),
+            super::leaving::Innermost::Artifact | super::leaving::Innermost::Beside
+        ) || self.sides.is_out() && self.panel.read(cx).maximized;
         let is_elses = has_keys || is_covered || !self.multi.is_empty();
         if is_elses || !id.is_some_and(|id| self.escape_stops(&id, window, cx)) {
             cx.propagate();

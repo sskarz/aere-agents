@@ -39,6 +39,8 @@ aere-inbox.workspace = true
 aere-wire.workspace = true
 # The address on a link an agent wrote, as a browser reads it.
 url.workspace = true
+# Searching a project's threads: "export" finds "Éxport".
+unicode-normalization.workspace = true
 uuid.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true

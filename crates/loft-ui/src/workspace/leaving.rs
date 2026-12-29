@@ -13,6 +13,8 @@ pub(super) enum Innermost {
     /// Settings-like pages in the conversation's place.
     Page,
     Artifact,
+    /// A thread beside its project's chat: the list comes back.
+    Beside,
     /// Back to the page of its project.
     Thread(ProjectId),
     /// The project's page: a chat comes.
@@ -37,6 +39,9 @@ impl WorkspaceView {
             && matches!(self.panel.read(cx).active_tab(cx), Some(Tab::Artifact(_)))
         {
             return Innermost::Artifact;
+        }
+        if self.sides.is_out() && self.beside(cx).is_some() {
+            return Innermost::Beside;
         }
         if thread.is_coordinator() {
             return Innermost::Project;
@@ -73,6 +78,7 @@ impl WorkspaceView {
             Innermost::Artifact => {
                 self.panel.update(cx, |panel, cx| panel.close_shown(cx));
             }
+            Innermost::Beside => self.leave_beside(window, cx),
             Innermost::Thread(project) => {
                 self.store.update(cx, |s, cx| s.open_project(project, cx));
             }
@@ -101,15 +107,19 @@ impl WorkspaceView {
     }
 
     /// Esc: an artifact closes first, then it goes back.
-    pub(super) fn escape(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.innermost(cx) == Innermost::Artifact {
             return self.panel.update(cx, |panel, cx| panel.close_shown(cx));
         }
-        self.go_back(cx)
+        self.go_back(window, cx)
     }
 
-    /// ⌘[ in a project's thread: its project's page. Whether there was anywhere to go back to.
-    pub(super) fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+    /// ⌘[ in a project's thread: its project's page, or there its list. Whether there was anywhere to go back to.
+    pub(super) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.innermost(cx) == Innermost::Beside {
+            self.leave_beside(window, cx);
+            return true;
+        }
         let store = self.store.read(cx);
         let shown = store.selected.as_ref();
         let thread = shown.and_then(|id| store.workspace.thread(id));
@@ -131,6 +141,11 @@ impl WorkspaceView {
             return cx.propagate();
         }
         self.toggle_panel(cx);
+        // The next time it stands beside the chat again.
+        if !self.sides.is_out() {
+            self.panel
+                .update(cx, |panel, cx| panel.set_maximized(false, cx));
+        }
         cx.notify();
     }
 
@@ -139,7 +154,6 @@ impl WorkspaceView {
         if self.store.read(cx).project_shown().is_none() {
             return cx.propagate();
         }
-        // (Not `show_tab`, which puts away what shows already.)
-        self.open_tab(Tab::Threads, window, cx);
+        self.search_threads(window, cx);
     }
 }

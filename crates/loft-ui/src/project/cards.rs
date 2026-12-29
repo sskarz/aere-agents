@@ -596,7 +596,7 @@ fn away_line(
                     store.update(cx, |s, cx| {
                         // One that was deleted since has nothing to show.
                         if s.workspace.thread(&id).is_some() {
-                            s.select_thread(id, cx);
+                            s.open_beside(id, cx);
                         }
                     });
                 }

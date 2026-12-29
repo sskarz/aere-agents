@@ -823,6 +823,10 @@ pub enum StoreEvent {
     Unsent { thread_id: ThreadId },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
+    /// A thread opened in the panel beside its project's coordinator.
+    OpenedBeside,
+    /// The person is done with the one that is open there.
+    DoneBeside,
     /// Open a terminal and run a command (e.g. 1-click agent CLI login).
     RunCommand(String),
     /// A computer of the person's own wants to come in, and no page for that
@@ -1111,6 +1115,8 @@ pub struct AppStore {
     /// Threads with something in them that nobody has seen, but those on this
     /// window's screen (`store/unread.rs`).
     pub unread: std::collections::HashSet<ThreadId>,
+    /// The threads open beside their project's coordinator.
+    pub(crate) beside: crate::project::thread_panel::Beside,
     /// What this window closed, to open it again.
     closed: closing::Closed,
     /// Inbox items explicitly marked read: thread id -> attention stamp at the
@@ -1306,6 +1312,7 @@ impl AppStore {
             unsent: HashMap::new(),
             forking: false,
             unread: Default::default(),
+            beside: Default::default(),
             closed: Default::default(),
             inbox_read,
             models: HashMap::new(),
@@ -2658,6 +2665,9 @@ impl AppStore {
             }
         }
         self.next_in_new_pane = false;
+        if self.selected.as_ref() != Some(&id) {
+            self.beside_was_left();
+        }
         self.selected = Some(id);
         cx.notify();
     }
@@ -3516,10 +3526,15 @@ impl AppStore {
             return;
         }
         let request = Request::SetThreadResolved {
-            thread_id,
+            thread_id: thread_id.clone(),
             resolved,
         };
-        self.request(request, cx, |_, _, _| {});
+        self.request(request, cx, move |store, _, cx| {
+            // Done with it: the list is there again. (One that its agent resolves while it is read stays.)
+            if resolved && store.thread_beside() == Some(&thread_id) {
+                cx.emit(StoreEvent::DoneBeside);
+            }
+        });
     }
 
     /// Another window may have set some aside meanwhile.

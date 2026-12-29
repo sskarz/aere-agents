@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 63 | 0 |
-| Differs | 32 | 20 |
-| Missing | 22 | 14 |
+| Has it | 75 | 0 |
+| Differs | 25 | 13 |
+| Missing | 17 | 11 |
 | In work | 1 | 1 |
-| **All** | **118** | **35** |
+| **All** | **118** | **25** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -33,7 +33,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Has it** (`ui/workspace/side_menus.rs`): agentloft's own entries are under "More". "Show Files" outside a Mac | – | no |
 | Double-click a row to rename it | **Has it** (`start_rename`) | – | no |
 | Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Has it** (`ui/workspace/cue_button.rs`, `aere-cue/src/peek.rs`), at the foot of the sidebar. His hello when a pane opens is left out: here it is always open | – | no |
-| Search Threads ⌥⌘F in a project: title, report, task, agent, PR, branch, artifacts (`Projects/ProjectThreadsPanel.swift`) | **Differs**: one search over all titles and messages in the sidebar, ⇧⌘F; none in the panel; no artifacts, branch or PR | medium | yes |
+| Search Threads ⌥⌘F in a project: title, report, task, agent, PR, branch, artifacts (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/project/search.rs`, `ui/project/list.rs`) | – | no |
 | Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘K palette with threads, messages, commands and settings; no artifacts, no "@agent …" (`ui/palette.rs`) | small | no |
 | Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Has it** (`ui/keymap.rs`, `ui/workspace/leaving.rs`). No keys are given twice | – | no |
 | Shortcuts can be changed in settings | **Has it** (`ui/settings/shortcuts.rs`) | – | no |
@@ -112,17 +112,17 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Differs**: a project **is** one folder. "New" makes a git repository; or a local folder, a git address, GitHub (`ui/folder_picker.rs`, `loft-protocol` `Project.root_path`) | large | yes |
 | Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Missing**: favicon, initials or a picture (`ui/project_icon.rs`) | medium | yes |
 | Several folders in one project (`project-spaces.md`) | **In work**: extra folders on the Context tab; the first one is still a must | medium | yes |
-| Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Missing**: badge and name only | small | yes |
-| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Differs**: Threads, Artifacts and Context are tabs in one strip with Files, Changes, Terminal, Browser, Device (`ui/panel/mod.rs`) | medium | yes |
-| Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Differs**: a tab of its own | small | yes |
-| New thread card: the job, the agent, Start | **Differs**: "New Thread" opens an empty chat | medium | yes |
-| A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Differs**: it takes the coordinator's place, or a pane of its own | medium | yes |
-| Thread groups: Needs you, Ready for review, Working, Idle, Resolved | **Differs**: Needs you, Ready for you, Working, Idle, Done (`ui/project/threads.rs`) | small | yes |
-| Filter threads by new, PR, artifact, agent | **Missing** | small | yes |
-| "Show more" after six threads in a group | **Missing**: only Done is folded | small | no |
-| A thread's row: status line, PR, branch, artifacts, pictures, logo, time | **Differs**: title, status, PR, logo; the agent's own status line is **in work** | medium | yes |
-| Arrows, Return and ⌫ in the thread list (`Projects/ProjectThreadsKeyboard.swift`) | **Missing** | small | no |
-| Words for a project without threads | **Missing**: the tab is blank | small | yes |
+| Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Has it** (`ui/project/header.rs`). Starting a new coordinator chat, muting and archiving join its menu with the pieces that bring them | – | no |
+| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/panel/mod.rs`, `ui/workspace/sides.rs`). Files, Changes, Terminal, Browser and Device open from a right-click on its +. In a narrow window it takes the chat's place instead of lying over it | – | no |
+| Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Has it** (`ui/project/shelf.rs`) | – | no |
+| New thread card: the job, the agent, Start | **Has it** (`ui/project/new_thread.rs`) | – | no |
+| A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Has it** (`ui/project/thread_panel.rs`) | – | no |
+| Thread groups: Needs you, Ready for review, Working, Idle, Resolved | **Has it** (`ui/project/list.rs`) | – | no |
+| Filter threads by new, PR, artifact, agent | **Has it** (`ui/project/threads.rs`) | – | no |
+| "Show more" after six threads in a group | **Has it** (`ui/project/list.rs`) | – | no |
+| A thread's row: status line, PR, branch, artifacts, pictures, logo, time | **Has it** (`ui/project/thread_row.rs`) | – | no |
+| Arrows, Return and ⌫ in the thread list (`Projects/ProjectThreadsKeyboard.swift`) | **Has it** (`ui/project/threads.rs`) | – | no |
+| Words for a project without threads | **Has it** (`ui/project/thread_row.rs`) | – | no |
 | Lines when agents pass notes ("Asked t3…", "t3 reported back") | **Has it**, other wording (`ui/project/cards.rs`) | small | no |
 | A paper note flies between chat and thread (`Projects/ProjectNoteFlight.swift`) | **Missing** | small | no |
 | Plan card for several threads (`project-lead.md`) | Has it (`ui/project/plan.rs`) | small | no |

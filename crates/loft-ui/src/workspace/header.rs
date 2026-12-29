@@ -307,8 +307,11 @@ impl WorkspaceView {
             self.header.comes_to(&thread.id);
         }
         // An open list goes with its chat, and doesn't come back with it.
-        let shown = &self.store.read(cx).selected;
-        if (self.picker_open.as_ref()).is_some_and(|(of, _)| Some(of) != shown.as_ref()) {
+        let store = self.store.read(cx);
+        let is_shown = |of: &ThreadId| {
+            store.selected.as_ref() == Some(of) || store.thread_beside() == Some(of)
+        };
+        if (self.picker_open.as_ref()).is_some_and(|(of, _)| !is_shown(of)) {
             self.picker_open = None;
         }
         // One that hasn't begun has no name yet.
@@ -316,6 +319,8 @@ impl WorkspaceView {
             |t: &loft_protocol::Thread| t.is_started() || t.parent.is_some() || t.is_coordinator();
         let is_named = title.as_ref().is_some_and(|(_, thread)| has_name(thread));
         let is_coordinator = title.as_ref().is_some_and(|(_, t)| t.is_coordinator());
+        let needs_you = (is_coordinator).then(|| self.needs_you_pill(p, window, cx));
+        let needs_you = needs_you.flatten();
         let tools = title
             .as_ref()
             .map(|(_, thread)| self.header_tools(thread, narrow, p, window, cx));
@@ -349,7 +354,8 @@ impl WorkspaceView {
             })
             .children(name.into_iter().flatten())
             .child(self.room_beside_the_name(window))
-            .when(!self.sidebar_open, |d| {
+            .children(needs_you)
+            .when(!self.sidebar_open && !is_coordinator, |d| {
                 d.children(self.others_waiting(p, cx))
             })
             .children(actions)
@@ -400,7 +406,7 @@ impl WorkspaceView {
         if thread.is_coordinator() {
             self.header.shown = None;
             self.header.name_width.set(0.);
-            return vec![project_name(&project, p)];
+            return vec![self.project_name(&project, p, cx)];
         }
         let is_chat = self.store.read(cx).is_chats(&project);
         // A chat outside every project has no folder to speak of.
@@ -785,7 +791,6 @@ impl WorkspaceView {
     /// The name the panel's width is kept by.
     pub(super) fn side_name(&self) -> &'static str {
         match self.header.aside {
-            _ if self.sides.on_project => "project-workbench",
             Some(_) => "workbench-aside",
             None => "workbench",
         }

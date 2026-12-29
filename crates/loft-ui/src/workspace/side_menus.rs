@@ -152,12 +152,13 @@ pub(super) fn pin_pane_and_id(
     menu.item(pin).item(pane).item(copy)
 }
 
-/// A project: its ··· button's, and a right-click's.
-pub(super) fn project_menu(
+/// A project: its ··· button's, a right-click's, and the one behind the name over its page. `rename` is for where the name stands.
+pub(crate) fn project_menu(
     project: &loft_protocol::Project,
     is_open: bool,
     store: &Entity<AppStore>,
     view: WeakEntity<WorkspaceView>,
+    rename: fn(&mut WorkspaceView, ProjectId, &mut Window, &mut Context<WorkspaceView>),
 ) -> impl Fn(PopupMenu, &mut Window, &mut MenuCx) -> PopupMenu + 'static {
     let (store, id, name) = (store.clone(), project.id.clone(), project.name.clone());
     move |menu, window, cx| {
@@ -173,12 +174,22 @@ pub(super) fn project_menu(
                 crate::settings::open_project(store.clone(), id.clone(), cx)
             }
         };
+        let folders = {
+            let (view, id) = (view.clone(), id.clone());
+            move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                _ = view.update(cx, |view, cx| {
+                    view.store
+                        .update(cx, |s, cx| s.open_project(id.clone(), cx));
+                    view.open_tab(Tab::Context, window, cx);
+                });
+            }
+        };
         let rename = {
             let (view, id) = (view.clone(), id.clone());
             move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
                 let (view, id) = (view.clone(), id.clone());
                 window.defer(cx, move |window, cx| {
-                    _ = view.update(cx, |view, cx| view.start_project_rename(id, window, cx));
+                    _ = view.update(cx, |view, cx| rename(view, id, window, cx));
                 });
             }
         };
@@ -208,7 +219,9 @@ pub(super) fn project_menu(
         let mut menu = menu
             .item(PopupMenuItem::new("Open Project").on_click(open))
             .separator()
-            .item(PopupMenuItem::new("Project Settings…").on_click(settings))
+            .item(PopupMenuItem::new("Project Settings…").on_click(settings.clone()))
+            .item(PopupMenuItem::new("Change Icon…").on_click(settings))
+            .item(PopupMenuItem::new("Folders…").on_click(folders))
             .item(PopupMenuItem::new("Rename…").on_click(rename))
             .submenu("More", window, cx, more)
             .separator();

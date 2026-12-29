@@ -10,9 +10,11 @@ use loft_protocol::{Request, Thread, ThreadId};
 const AT_ONCE: usize = 500;
 
 impl AppStore {
-    /// Whether the person has this chat before them: it has a pane, and no page like the inbox stands in its place.
+    /// Whether the person has this chat before them: it has a pane or stands beside its project's chat, and no page like the inbox stands in its place.
     fn is_in_sight(&self, id: &ThreadId) -> bool {
-        !(self.inbox_open || self.board_open || self.automations_open) && self.pane_at(id).is_some()
+        let has_page = self.inbox_open || self.board_open || self.automations_open;
+        let has_pane = self.pane_at(id).is_some() && !self.is_covered(id);
+        !has_page && (has_pane || self.is_seen(id))
     }
 
     /// How `thread` stands now.
@@ -48,7 +50,7 @@ impl AppStore {
         }
     }
 
-    pub(super) fn see(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
+    pub(crate) fn see(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
         for id in &threads {
             self.unread.remove(id);
         }

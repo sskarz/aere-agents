@@ -361,8 +361,11 @@ impl WorkspaceView {
     /// A project: a click opens its page, a second one renames it.
     fn project_row(&self, of: &OfProject, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let project = of.project;
-        let menu =
-            || side_menus::project_menu(project, of.is_open, &self.store, cx.entity().downgrade());
+        let menu = || {
+            let view = cx.entity().downgrade();
+            let rename = WorkspaceView::start_project_rename;
+            side_menus::project_menu(project, of.is_open, &self.store, view, rename)
+        };
         let options = of.is_open.then(|| {
             options_button(
                 "project",
@@ -807,23 +810,6 @@ fn options_button(
 /// costs no more to show than any other.
 pub(crate) fn working(p: &Palette) -> AnyElement {
     ink::mark(&aere_ink::WORKING, p.muted_foreground)
-}
-
-pub(crate) fn failed(p: &Palette) -> AnyElement {
-    Icon::new(IconName::CircleAlert)
-        .small()
-        .text_color(p.danger)
-        .into_any_element()
-}
-
-/// Something in it you haven't seen.
-pub(crate) fn fresh(p: &Palette) -> AnyElement {
-    div()
-        .flex_none()
-        .size(px(8.))
-        .rounded_full()
-        .bg(p.info)
-        .into_any_element()
 }
 
 /// A line of a message that matched the sidebar search, the match marked.

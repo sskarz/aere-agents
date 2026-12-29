@@ -100,6 +100,12 @@ struct SavedWindow {
     /// Each thread's Device tabs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     device_tabs: Vec<(ThreadId, Vec<DeviceTab>)>,
+    /// How wide the person made the panel beside a project's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_panel: Option<f32>,
+    /// The projects whose artifacts the person folded away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folded_shelves: Vec<loft_protocol::ProjectId>,
 }
 
 /// Remember each window's threads and panes for next time.
@@ -127,6 +133,8 @@ pub fn save_session(cx: &mut App) {
                 .iter()
                 .map(|(t, d)| (t.clone(), d.clone()))
                 .collect(),
+            project_panel: store.beside.width,
+            folded_shelves: store.folded_shelves(),
         });
     }
     if let Ok(json) = serde_json::to_vec_pretty(&saved) {
@@ -162,6 +170,7 @@ pub fn restore(cx: &mut App) {
         Vec<Vec<ThreadId>>,
         Option<String>,
         std::collections::HashMap<ThreadId, Vec<DeviceTab>>,
+        (Option<f32>, Vec<loft_protocol::ProjectId>),
     )> = Vec::new();
     for w in saved {
         let devices = crate::panel::device_tabs::from_session(w.devices, w.device_tabs);
@@ -173,7 +182,7 @@ pub fn restore(cx: &mut App) {
             layout.extend(w.thread.clone().map(|t| vec![t]));
         }
         match windows.iter_mut().find(|(g, ..)| *g == w.group) {
-            Some((_, _, existing, _, existing_devices)) => {
+            Some((_, _, existing, _, existing_devices, _)) => {
                 for (thread, tabs) in devices {
                     existing_devices.entry(thread).or_insert(tabs);
                 }
@@ -187,10 +196,13 @@ pub fn restore(cx: &mut App) {
                     }
                 }
             }
-            None => windows.push((w.group, w.thread, layout, w.remote, devices)),
+            None => {
+                let page = (w.project_panel, w.folded_shelves);
+                windows.push((w.group, w.thread, layout, w.remote, devices, page));
+            }
         }
     }
-    for (_, thread, layout, remote, devices) in windows {
+    for (_, thread, layout, remote, devices, (project_panel, folded_shelves)) in windows {
         if let Some(handle) = open_on(thread.clone(), remote, cx)
             && let Some(env) = cx.try_global::<AppEnv>()
             && let Some(store) = env
@@ -205,6 +217,8 @@ pub fn restore(cx: &mut App) {
                 }
                 s.layout = layout;
                 s.device_tabs.extend(devices);
+                s.beside.width = project_panel.filter(|width| width.is_finite());
+                s.beside.folded_shelves = folded_shelves.into_iter().collect();
                 if let Some(t) = &thread
                     && s.pane_at(t).is_none()
                 {

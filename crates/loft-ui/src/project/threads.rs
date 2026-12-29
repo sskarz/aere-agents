@@ -1,378 +1,254 @@
 // Changed for Aere Agents: new here.
-//! The Threads tab of a project's page: what its threads want, what they do, and those that are done.
+//! The Threads tab of a project's page: a search over its threads and artifacts, the artifacts on a shelf, and under it the threads by what they
+//! need. A press opens a thread in the list's place (`thread_panel.rs`). What a row says is in `list.rs`, how it is drawn in `thread_row.rs`.
 //!
 //! A project may have hundreds of them. Only the rows on the screen are built; the list is made again when a thread or a card changes, not while
 //! an agent writes, and is drawn again only when it reads otherwise.
 
-use super::cards::{Asks, Wants};
+use super::artifacts::ArtifactsView;
+use super::list::{Group, Index, Look, Read, Row, Word, is_listed, words};
+use super::search::{Filter, Query};
+use super::shelf::Shelf;
+use super::thread_row::{PADDING, Shape, time_stands_for};
 use crate::press::ClaimsPress as _;
-use crate::store::{AppStore, ThreadState};
+use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
-use crate::workspace::DraggedThread;
-use aere_wire::CardKind;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, v_virtual_list};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Icon, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EntityId, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px, size,
+    AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, NoAction,
+    ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
+    div, prelude::FluentBuilder as _, px, size,
 };
-use loft_protocol::{ItemBody, ProjectId, PullRequest, Thread, ThreadId, ThreadStatus};
-use serde::Deserialize as _;
+use loft_protocol::{ArtifactId, HarnessId, ProjectId, Request, Response, ThreadId};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
+use web_time::Instant;
 
-const HEADING_HEIGHT: f32 = 42.;
-const THREAD_HEIGHT: f32 = 54.;
-const DONE_HEIGHT: f32 = 42.;
-/// A title and a status, at the longest.
-const TITLE_CHARACTERS: usize = 200;
-const STATUS_CHARACTERS: usize = 300;
+/// While the panel fills the page, the list is a column in its middle.
+pub(crate) const COLUMN: f32 = 800.;
+/// A row that came under the keys by itself takes so long to be seen.
+const SEEN: Duration = Duration::from_millis(700);
+/// So long nothing was typed before it is looked for.
+const PAUSE: Duration = Duration::from_millis(120);
+/// The engine looks through what threads were told: so many answers.
+const TOLD: u32 = 200;
+/// The keys of the list are its own there.
+pub(crate) const KEY_CONTEXT: &str = "ProjectThreads";
 
-/// In the order they stand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
-    NeedsYou,
-    Ready,
-    Working,
-    Idle,
-    /// Behind a line that says how many.
-    Done,
+/// Tab is one of the list's keys: without these it would go to the next button first.
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
+    let tab = |keys| KeyBinding::new(keys, NoAction, Some(KEY_CONTEXT));
+    vec![tab("tab"), tab("shift-tab")]
 }
 
-impl Group {
-    const SHOWN: [Self; 4] = [Self::NeedsYou, Self::Ready, Self::Working, Self::Idle];
-
-    fn of(thread: &Thread, unread: bool, word: Option<&Word>) -> Self {
-        let has_open_pull_request = (thread.pull_request.as_ref()).is_some_and(|pr| pr.is_open());
-        match thread.status {
-            ThreadStatus::Archived => Self::Done,
-            _ if thread.needs_person() => Self::NeedsYou,
-            // A tool of its agent asks, which goes on meanwhile.
-            _ if word.is_some_and(|word| word.wants.is_some()) => Self::NeedsYou,
-            ThreadStatus::Running => Self::Working,
-            _ if thread.is_waiting() => Self::Working,
-            // It goes on by itself.
-            _ if thread.limit.is_some_and(|limit| limit.resume) => Self::Working,
-            _ if thread.is_resolved() => Self::Done,
-            ThreadStatus::Error => Self::NeedsYou,
-            _ if unread || has_open_pull_request => Self::Ready,
-            _ => Self::Idle,
-        }
-    }
-
-    fn heading(self) -> &'static str {
-        match self {
-            Self::NeedsYou => "Needs you",
-            Self::Ready => "Ready for you",
-            Self::Working => "Working",
-            Self::Idle => "Idle",
-            Self::Done => "Done",
-        }
-    }
+pub(crate) enum ListEvent {
+    /// The person is done here: back to the message box.
+    Leave,
+    /// "New thread".
+    AskForThread,
+    /// It gets another name, over its chat.
+    Rename(ThreadId),
 }
 
-/// What the cards in the coordinator's chat say of a thread.
-#[derive(Clone, Default, PartialEq)]
-struct Word {
-    /// What it waits for.
-    wants: Option<&'static str>,
-    /// The first line of its latest report, or how it ended.
-    said: Option<String>,
-}
-
-/// A thread's row.
+/// What the keyboard is on.
 #[derive(Clone, Debug, PartialEq)]
-struct Line {
-    id: ThreadId,
-    title: String,
-    harness: String,
-    group: Group,
-    status: String,
-    /// Nobody sent it yet: there is nothing to be done with.
-    is_draft: bool,
-    failed: bool,
-    unread: bool,
-    /// What its button does: reopen it, or resolve it. Under the pointer it goes on doing what it did.
-    reopens: bool,
-    pull_request: Option<PullRequest>,
+pub(super) enum Target {
+    Thread(ThreadId),
+    Artifact(ArtifactId),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Row {
-    Heading(Group),
-    Thread(Box<Line>),
-    /// So many are done. Press it for them.
-    Done(usize),
-    /// A thread stood here that is gone, and the pointer is still over the list.
-    Gone,
-}
-
-impl Row {
-    fn height(&self) -> f32 {
+impl Target {
+    #[cfg(all(test, feature = "test-support"))]
+    pub fn name(&self) -> String {
         match self {
-            Self::Heading(_) => HEADING_HEIGHT,
-            Self::Thread(_) | Self::Gone => THREAD_HEIGHT,
-            Self::Done(_) => DONE_HEIGHT,
+            Self::Thread(id) => id.0.clone(),
+            Self::Artifact(id) => id.0.clone(),
         }
     }
 }
 
-fn first_line(text: &str) -> Option<String> {
-    let line = crate::items::first_line(text)?;
-    Some(crate::command_text::words_on_a_line(
-        &line,
-        STATUS_CHARACTERS,
-    ))
+/// A key of the list, for what it is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Press {
+    Up,
+    Down,
+    Left,
+    Right,
+    Open,
+    Rename,
+    Delete,
+    ToSearch,
+    Leave,
 }
 
-/// The second line of a row.
-fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
-    let said = || word.and_then(|word| word.said.clone());
-    match (group, thread.status) {
-        (Group::NeedsYou, ThreadStatus::Error) if thread.limit.is_some() => {
-            "Stopped at its usage limit".into()
-        }
-        (Group::NeedsYou, ThreadStatus::Error) => "Stopped with an error".into(),
-        (Group::NeedsYou, _) => match (&thread.handover, word.and_then(|word| word.wants)) {
-            (Some(what), _) => {
-                let what = crate::command_text::words_on_a_line(what, STATUS_CHARACTERS);
-                format!("Needs you in the browser: {what}")
-            }
-            (None, Some(wants)) => wants.into(),
-            (None, None) if thread.status == ThreadStatus::WaitingApproval => {
-                "Waits for your answer".into()
-            }
-            (None, None) => "Waits for you".into(),
-        },
-        (Group::Working, ThreadStatus::Running) => (thread.doing.as_ref())
-            .and_then(|doing| first_line(&doing.text))
-            .unwrap_or_else(|| "Working".into()),
-        (Group::Working, _) if thread.limit.is_some() => "Goes on when its limit resets".into(),
-        (Group::Working, _) => match thread.waiting_on.first() {
-            Some(what) => {
-                let what = crate::command_text::words_on_a_line(what, STATUS_CHARACTERS);
-                format!("Waiting for {what}")
-            }
-            None => "Working".into(),
-        },
-        (Group::Idle, _) if !thread.is_started() => "Draft".into(),
-        (Group::Ready, _) => said().unwrap_or_else(|| "Ready for you to look at".into()),
-        _ => said().unwrap_or_default(),
+fn press(event: &KeyDownEvent, cx: &App) -> Option<Press> {
+    let held = event.keystroke.modifiers;
+    let is_plain = !held.modified();
+    let has_only_secondary = held.secondary(cx) && held.number_of_modifiers() == 1;
+    match event.keystroke.key.as_str() {
+        "escape" => Some(Press::Leave),
+        "tab" => Some(Press::ToSearch),
+        "down" if has_only_secondary => Some(Press::Open),
+        "backspace" | "delete" if is_plain || has_only_secondary => Some(Press::Delete),
+        _ if !is_plain => None,
+        "up" => Some(Press::Up),
+        "down" => Some(Press::Down),
+        "left" => Some(Press::Left),
+        "right" => Some(Press::Right),
+        "enter" => Some(Press::Rename),
+        _ => None,
     }
-}
-
-/// What the list is made from.
-struct Read<'a> {
-    threads: Vec<(Group, &'a Thread)>,
-    unread: &'a HashSet<ThreadId>,
-    words: &'a HashMap<ThreadId, Word>,
-    shows_done: bool,
-}
-
-impl<'a> Read<'a> {
-    fn new(
-        threads: impl Iterator<Item = &'a Thread>,
-        unread: &'a HashSet<ThreadId>,
-        words: &'a HashMap<ThreadId, Word>,
-        shows_done: bool,
-    ) -> Self {
-        let mut threads: Vec<(Group, &Thread)> = threads
-            .filter(|t| !t.is_coordinator())
-            // One that nobody ever wrote to or in is no thread yet.
-            .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
-            .map(|t| {
-                let group = Group::of(t, unread.contains(&t.id), words.get(&t.id));
-                (group, t)
-            })
-            .collect();
-        // The newest first, and among the idle ones what was only begun.
-        threads.sort_by_key(|(group, t)| {
-            let newest = std::cmp::Reverse(t.updated_at_ms);
-            (*group, t.is_started(), newest)
-        });
-        Self {
-            threads,
-            unread,
-            words,
-            shows_done,
-        }
-    }
-
-    fn done(&self) -> usize {
-        let done = self
-            .threads
-            .iter()
-            .filter(|(group, _)| *group == Group::Done);
-        done.count()
-    }
-
-    fn line(&self, group: Group, thread: &Thread) -> Line {
-        // An unsent draft names a new thread until it has a real title.
-        let title = match thread.draft_text() {
-            Some(draft) if !thread.is_started() && thread.title == "New thread" => {
-                draft.lines().next().unwrap_or(draft)
-            }
-            _ => thread.title.as_str(),
-        };
-        Line {
-            id: thread.id.clone(),
-            title: crate::command_text::words_on_a_line(title.trim(), TITLE_CHARACTERS),
-            harness: thread.harness.as_str().to_owned(),
-            group,
-            reopens: group == Group::Done,
-            status: status(thread, group, self.words.get(&thread.id)),
-            is_draft: group == Group::Idle && !thread.is_started(),
-            failed: thread.status == ThreadStatus::Error,
-            unread: self.unread.contains(&thread.id),
-            pull_request: thread.pull_request.clone(),
-        }
-    }
-
-    fn rows(&self) -> Vec<Row> {
-        self.under_headings(&self.threads)
-    }
-
-    fn under_headings(&self, threads: &[(Group, &Thread)]) -> Vec<Row> {
-        let is_done = |group: Group| group == Group::Done;
-        let done = threads.iter().filter(|(group, _)| is_done(*group)).count();
-        // Alone, they aren't kept behind a line.
-        let shows_done = self.shows_done || done == threads.len();
-        let mut rows = Vec::with_capacity(threads.len() + Group::SHOWN.len());
-        let mut last = None;
-        for (group, thread) in threads {
-            if last != Some(*group) {
-                last = Some(*group);
-                rows.push(match is_done(*group) {
-                    true => Row::Done(done),
-                    false => Row::Heading(*group),
-                });
-            }
-            if is_done(*group) && !shows_done {
-                break;
-            }
-            rows.push(Row::Thread(Box::new(self.line(*group, thread))));
-        }
-        rows
-    }
-
-    /// While the pointer is over the list, all of `before` stays where it stands, or a press would get the wrong thread: only words and marks
-    /// change. What is new comes below.
-    fn held(&self, before: &[Row]) -> Vec<Row> {
-        let mut left: HashMap<&ThreadId, (Group, &Thread)> = self
-            .threads
-            .iter()
-            .map(|(g, t)| (&t.id, (*g, *t)))
-            .collect();
-        let mut rows = Vec::with_capacity(before.len());
-        for row in before {
-            rows.push(match row {
-                Row::Thread(line) => match left.remove(&line.id) {
-                    Some((group, thread)) => Row::Thread(Box::new(Line {
-                        reopens: line.reopens,
-                        ..self.line(group, thread)
-                    })),
-                    None => Row::Gone,
-                },
-                Row::Done(_) => Row::Done(self.done()),
-                Row::Heading(_) | Row::Gone => row.clone(),
-            });
-        }
-        let new: Vec<_> = (self.threads.iter())
-            .filter(|(group, t)| *group != Group::Done && left.contains_key(&t.id))
-            .copied()
-            .collect();
-        // Below, nothing has to keep its place.
-        while matches!(rows.last(), Some(Row::Gone | Row::Heading(_))) {
-            rows.pop();
-        }
-        let last = rows.iter().rev().find(|row| !matches!(row, Row::Thread(_)));
-        let mut new = self.under_headings(&new);
-        if last.is_some() && last == new.first() {
-            new.remove(0);
-        }
-        rows.extend(new);
-        rows
-    }
-}
-
-/// The cards in the coordinator's chat, the latest of each thread counting.
-fn words(state: &ThreadState) -> HashMap<ThreadId, Word> {
-    let mut words: HashMap<ThreadId, Word> = HashMap::new();
-    let Some(model) = state.model.as_ref() else {
-        return words;
-    };
-    for item in &model.items {
-        let ItemBody::Card { card, .. } = &item.body else {
-            continue;
-        };
-        if let Some(asks) = Asks::read(card) {
-            let word = words.entry(asks.thread).or_default();
-            if asks.answer.is_none() {
-                word.wants = Some(Wants::words(&asks.wants));
-            }
-            continue;
-        }
-        let (thread, said) = match CardKind::deserialize(&card["kind"]) {
-            Ok(CardKind::Report {
-                thread: Some(thread),
-                text,
-                ..
-            }) => (thread, first_line(&text)),
-            Ok(CardKind::Ended {
-                thread: Some(thread),
-                text,
-                how,
-                ..
-            }) => (thread, first_line(&text).or_else(|| first_line(&how))),
-            _ => continue,
-        };
-        let thread = ThreadId(uuid::Uuid::from(thread).to_string());
-        words.entry(thread).or_default().said = said;
-    }
-    words
 }
 
 pub(crate) struct ThreadsView {
-    store: Entity<AppStore>,
-    project: ProjectId,
-    rows: Vec<Row>,
+    pub(super) store: Entity<AppStore>,
+    pub(super) project: ProjectId,
+    /// What the project's agents made, and the pictures of it.
+    pub(super) made: Entity<ArtifactsView>,
+    /// How many each thread made.
+    counts: HashMap<ThreadId, usize>,
+    pub(super) rows: Vec<Row>,
+    /// As high as each row is, from the top on.
+    pub(super) shapes: Vec<Shape>,
     sizes: Rc<Vec<Size<Pixels>>>,
+    /// So many of `shapes` stay as they are: the pointer is over the rows.
+    held: usize,
+    is_measured: bool,
+    /// As wide as it was drawn last.
+    pub(super) width: Rc<Cell<f32>>,
+    measured_width: f32,
+    scroll: VirtualListScrollHandle,
+    /// The threads that wait for the person.
+    waiting: Vec<ThreadId>,
     words: HashMap<ThreadId, Word>,
     /// The coordinator's chat, how often its cards had changed when `words` were read, and the watch on it.
     chat: Option<(EntityId, usize, Subscription)>,
-    shows_done: bool,
+    pub(super) look: Look,
+    index: Index,
+    pub(crate) search: Entity<InputState>,
+    /// What was typed is looked for in a moment.
+    typed: Option<Task<()>>,
+    pub(super) shelf: Shelf,
+    /// All of the artifacts, in the list's place.
+    shows_grid: bool,
     /// Whether the pointer is over the list. It is there while the list is drawn: gone from the screen, the list hears nothing of the pointer.
     pointer: WeakEntity<bool>,
-    /// The thread that gets another name, and its field.
-    renaming: Option<(ThreadId, Entity<InputState>, Subscription)>,
-    /// The one whose ··· menu is open.
-    menu: Option<ThreadId>,
-    _store: Subscription,
+    /// Another project's page shows.
+    is_away: bool,
+    /// The filter's menu is open, over the list.
+    has_menu: bool,
+    pub(super) keys: FocusHandle,
+    /// What the keys are for, and where it stood.
+    pub(super) pointed: Option<Target>,
+    place: (usize, usize),
+    /// When the keys went to another row by themselves, because theirs was gone.
+    slipped: Option<Instant>,
+    /// Until one of the times shown reads otherwise.
+    clock: Option<Task<()>>,
+    _subs: [Subscription; 3],
 }
 
+impl EventEmitter<ListEvent> for ThreadsView {}
+
 impl ThreadsView {
-    pub fn new(store: Entity<AppStore>, project: ProjectId, cx: &mut Context<Self>) -> Self {
-        let watch = cx.observe(&store, |this, _, cx| this.read_again(cx));
+    pub fn new(
+        store: Entity<AppStore>,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let made = cx.new(|cx| ArtifactsView::new(store.clone(), project.clone(), cx));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads and artifacts"));
+        let subs = [
+            cx.observe(&store, |this, store, cx| {
+                // It is read again once its page is back.
+                let Some(shown) = store.read(cx).project_shown() else {
+                    return;
+                };
+                let is_away = *shown != this.project;
+                let was_away = std::mem::replace(&mut this.is_away, is_away);
+                match is_away {
+                    false => this.read_again(cx),
+                    // Another project's page: this one starts anew.
+                    true if !was_away => this.start_over(cx),
+                    true => {}
+                }
+            }),
+            cx.observe(&made, |this, _, cx| {
+                this.count(cx);
+                // (A picture may have come, or turned out to be none.)
+                this.is_measured = false;
+                this.list(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&search, |this, _, event, cx| match event {
+                InputEvent::Change => this.type_on(cx),
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
+            }),
+        ];
         let mut this = Self {
             store,
             project,
+            made,
+            counts: HashMap::new(),
             rows: Vec::new(),
+            shapes: Vec::new(),
             sizes: Rc::default(),
+            held: 0,
+            is_measured: false,
+            width: Rc::default(),
+            measured_width: 0.,
+            scroll: VirtualListScrollHandle::new(),
+            waiting: Vec::new(),
             words: HashMap::new(),
             chat: None,
-            shows_done: false,
+            look: Look::default(),
+            index: Index::new(),
+            search,
+            typed: None,
+            shelf: Shelf::default(),
+            shows_grid: false,
             pointer: WeakEntity::new_invalid(),
-            renaming: None,
-            menu: None,
-            _store: watch,
+            is_away: false,
+            has_menu: false,
+            keys: cx.focus_handle(),
+            pointed: None,
+            place: (0, 0),
+            slipped: None,
+            clock: None,
+            _subs: subs,
         };
+        this.shelf.is_folded = this.store.read(cx).has_folded_shelf(&this.project);
         this.read_again(cx);
         this
+    }
+
+    // -- what is listed ---------------------------------------------------------
+
+    /// No filter, nothing folded or shown whole, and no artifacts in the list's place.
+    fn start_over(&mut self, cx: &mut Context<Self>) {
+        let query = std::mem::take(&mut self.look.query);
+        let told = std::mem::take(&mut self.look.told);
+        self.look = Look {
+            query,
+            told,
+            ..Look::default()
+        };
+        self.shelf.made_by = None;
+        self.shows_grid = false;
+        self.pointed = None;
+        self.is_measured = false;
+        cx.notify();
     }
 
     fn read_again(&mut self, cx: &mut Context<Self>) {
@@ -409,319 +285,658 @@ impl ThreadsView {
         self.list(cx);
     }
 
-    fn list(&mut self, cx: &mut Context<Self>) {
-        // A menu lies over the list, and hangs on its row.
-        let is_busy = self.menu.is_some() || self.renaming.is_some();
-        let pointer = self.pointer.upgrade();
-        let is_held = pointer.is_some_and(|p| is_busy || *p.read(cx));
-        self.list_again(is_held && !self.rows.is_empty(), cx);
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn artifacts(&self) -> Entity<ArtifactsView> {
+        self.made.clone()
     }
 
-    fn list_again(&mut self, is_held: bool, cx: &mut Context<Self>) {
-        let store = self.store.read(cx);
-        let threads = (store.workspace.threads.iter()).filter(|t| t.project_id == self.project);
-        let read = Read::new(threads, &store.unread, &self.words, self.shows_done);
-        let rows = match is_held {
-            true => read.held(&self.rows),
-            false => read.rows(),
-        };
-        if rows != self.rows {
-            self.sizes = Rc::new(rows.iter().map(|r| size(px(0.), px(r.height()))).collect());
-            self.rows = rows;
+    pub(crate) fn waiting(&self) -> &[ThreadId] {
+        &self.waiting
+    }
+
+    fn count(&mut self, cx: &App) {
+        self.counts.clear();
+        for artifact in self.made.read(cx).all() {
+            *self.counts.entry(artifact.thread_id.clone()).or_default() += 1;
+        }
+    }
+
+    pub(super) fn list(&mut self, cx: &mut Context<Self>) {
+        let pointer = self.pointer.upgrade();
+        let is_held = pointer.is_some_and(|p| self.has_menu || *p.read(cx));
+        let was_held = self.held > 0;
+        if self.read_rows(is_held && !self.rows.is_empty(), cx) || (was_held && !is_held) {
+            // (What was held may lie otherwise now.)
+            self.is_measured = false;
             cx.notify();
         }
     }
 
-    fn start_rename(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.store.read(cx).workspace.thread(&id);
-        let title = title.map(|t| t.title.clone()).unwrap_or_default();
-        let end = title.len();
-        let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx);
-            input.set_value(title, window, cx);
-            input
-        });
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.set_selected_range(0..end, cx);
-        });
-        let watch = cx.subscribe(&input, |this, _, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.finish_rename(true, cx);
-            }
-        });
-        self.renaming = Some((id, input, watch));
+    /// The person asked for something else: it is drawn again whatever comes of it.
+    pub(super) fn list_again(&mut self, is_held: bool, cx: &mut Context<Self>) {
+        self.read_rows(is_held, cx);
+        self.is_measured = false;
         cx.notify();
     }
 
-    fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
-        let Some((id, input, _)) = self.renaming.take() else {
+    /// Whether the rows read otherwise now.
+    fn read_rows(&mut self, is_held: bool, cx: &mut Context<Self>) -> bool {
+        let all = self.made.read(cx).all();
+        // The last of them went: back to the list.
+        self.shows_grid &= !all.is_empty();
+        self.shelf.list(all, &self.look.query, is_held);
+        let shows = !self.shelf.items.is_empty() && self.look.filter == Filter::Everything;
+        self.look.has_shelf = shows;
+        let store = self.store.read(cx);
+        let threads = (store.workspace.threads.iter()).filter(|t| t.project_id == self.project);
+        let read = Read::new(
+            threads,
+            &store.unread,
+            &self.words,
+            &self.counts,
+            &self.look,
+        );
+        let rows = match is_held {
+            true => read.held(&self.rows),
+            false => read.rows(&mut self.index),
+        };
+        self.waiting = read.waiting();
+        self.held = if is_held { self.rows.len() } else { 0 };
+        let is_new = rows != self.rows;
+        if is_new {
+            self.rows = rows;
+            self.clock = None;
+        }
+        is_new
+    }
+
+    /// How high each row is. A width or a font is only known where it is drawn.
+    fn measure(&mut self, window: &Window, cx: &App) {
+        let width = self.width.get();
+        let is_same_width = self.measured_width == width;
+        if std::mem::replace(&mut self.is_measured, true) && is_same_width {
+            return;
+        }
+        self.measured_width = width;
+        let made = self.made.read(cx);
+        let mut pictures: HashMap<&ThreadId, Vec<ArtifactId>> = HashMap::new();
+        for artifact in made.all() {
+            if made.may_have_picture(&artifact.id) {
+                let of = pictures.entry(&artifact.thread_id).or_default();
+                of.push(artifact.id.clone());
+            }
+        }
+        let shelf = self.shelf.height(&self.look.query);
+        let shapes: Vec<Shape> = (self.rows.iter().enumerate())
+            .map(|(ix, row)| {
+                let before = self.shapes.get(ix).filter(|_| ix < self.held);
+                match (before, row) {
+                    // Nothing moves under the pointer.
+                    (Some(before), _) if is_same_width || matches!(row, Row::Gone) => {
+                        before.clone()
+                    }
+                    (_, Row::Thread(line)) => {
+                        let own = pictures.get(&line.id).map_or(&[][..], Vec::as_slice);
+                        Shape::of(row, shelf, own, width, window)
+                    }
+                    _ => Shape::of(row, shelf, &[], width, window),
+                }
+            })
+            .collect();
+        if shapes != self.shapes || self.sizes.len() != shapes.len() {
+            let sizes = shapes.iter().map(|shape| size(px(0.), px(shape.height)));
+            self.sizes = Rc::new(sizes.collect());
+            self.shapes = shapes;
+        }
+    }
+
+    // -- what the person does with it -------------------------------------------
+
+    pub(super) fn open(&mut self, id: ThreadId, beside: bool, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| match beside {
+            true => s.open_pane(id, cx),
+            false => s.open_beside(id, cx),
+        });
+    }
+
+    pub(super) fn ask_for_a_thread(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(ListEvent::AskForThread);
+    }
+
+    pub(super) fn fold(&mut self, group: Group, cx: &mut Context<Self>) {
+        let is_folded = self.rows.iter().any(
+            |row| matches!(row, Row::Heading { group: g, is_folded: true, .. } if *g == group),
+        );
+        if is_folded {
+            self.look.folded.remove(&group);
+        } else {
+            self.look.folded.insert(group);
+        }
+        self.look.chose_resolved |= group == Group::Resolved;
+        // Asked for, so everything may take its place.
+        self.list_again(false, cx);
+    }
+
+    pub(super) fn show_whole(&mut self, group: Group, cx: &mut Context<Self>) {
+        self.look.whole.insert(group);
+        self.list_again(false, cx);
+    }
+
+    pub(super) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.look.filter = filter;
+        self.to_the_top();
+        self.list_again(false, cx);
+    }
+
+    pub(super) fn to_the_top(&self) {
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(crate) fn show_grid(&mut self, shows: bool, cx: &mut Context<Self>) {
+        self.shows_grid = shows;
+        self.pointed = None;
+        if shows {
+            self.shelf.made_by = None;
+            self.list_again(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// The group's threads, whatever hid them.
+    pub(crate) fn reveal(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+        self.shows_grid = false;
+        self.look.filter = Filter::Everything;
+        self.look.folded.remove(&group);
+        self.set_search("", window, cx);
+        let at = (self.rows.iter())
+            .position(|row| matches!(row, Row::Heading { group: g, .. } if *g == group));
+        if let Some(at) = at {
+            self.scroll.scroll_to_item(at, ScrollStrategy::Top);
+        }
+    }
+
+    // -- the search -------------------------------------------------------------
+
+    fn type_on(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.search.read(cx).value().trim().is_empty() {
+            self.look_for("", cx);
+            return;
+        }
+        self.typed = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            _ = this.update(cx, |this, cx| {
+                let typed = this.search.read(cx).value();
+                this.look_for(&typed, cx);
+            });
+        }));
+    }
+
+    fn look_for(&mut self, typed: &str, cx: &mut Context<Self>) {
+        self.typed = None;
+        let query = Query::new(typed);
+        if query == self.look.query {
+            return;
+        }
+        self.look.query = query.clone();
+        self.look.told = HashSet::new();
+        self.shelf.to_the_start();
+        self.made.update(cx, |made, cx| made.look_for(&query, cx));
+        self.list_again(false, cx);
+        if query.is_empty() {
+            return;
+        }
+        // What a thread was told only the engine knows.
+        let request = Request::SearchThreads {
+            query: query.typed.clone(),
+            limit: TOLD,
+        };
+        let store = self.store.clone();
+        request_in(&store, request, cx, move |this, answer, cx| {
+            if let Ok(Response::SearchHits { hits }) = answer
+                && this.look.query == query
+            {
+                let told = hits.into_iter().filter(|hit| hit.from_user);
+                this.look.told = told.map(|hit| hit.thread_id).collect();
+                this.list(cx);
+            }
+        });
+    }
+
+    /// At once, without the moment's wait.
+    fn set_search(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let words = SharedString::from(words.to_owned());
+        self.search
+            .update(cx, |s, cx| s.set_value(words.clone(), window, cx));
+        self.look_for(&words, cx);
+        self.list_again(false, cx);
+    }
+
+    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_search("", window, cx);
+        self.search.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// The field, with what is in it selected.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_selected_range(0..s.value().len(), cx);
+        });
+    }
+
+    /// Esc: what is typed goes, then the field.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).value().is_empty() {
+            cx.emit(ListEvent::Leave);
+        } else {
+            self.clear_search(window, cx);
+        }
+    }
+
+    /// Return in the field: what stands first.
+    fn open_first(&mut self, cx: &mut Context<Self>) {
+        // (Return may come before the moment is over.)
+        let typed = self.search.read(cx).value();
+        self.look_for(&typed, cx);
+        if self.look.query.is_empty() {
+            return;
+        }
+        let threads = |this: &Self| {
+            this.rows.iter().find_map(|row| match row {
+                Row::Thread(line) => Some(Target::Thread(line.id.clone())),
+                _ => None,
+            })
+        };
+        let first = match self.shows_grid {
+            true => (self.made.read(cx).lines().first()).map(|l| Target::Artifact(l[0].clone())),
+            false => threads(self).or_else(|| {
+                let first = self.shelf.items.first();
+                first.map(|id| Target::Artifact(id.clone()))
+            }),
+        };
+        if let Some(first) = first {
+            self.open_target(first, cx);
+        }
+    }
+
+    fn open_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        match target {
+            Target::Thread(id) => self.open(id, false, cx),
+            Target::Artifact(artifact_id) => self.store.update(cx, |_, cx| {
+                cx.emit(StoreEvent::OpenArtifact { artifact_id })
+            }),
+        }
+    }
+
+    // -- the keyboard -----------------------------------------------------------
+
+    /// What the arrows go through, line by line: a thread is one, and so are the shelf's cards.
+    fn lines(&self, cx: &App) -> Vec<Vec<Target>> {
+        let cards = |ids: &[ArtifactId]| ids.iter().cloned().map(Target::Artifact).collect();
+        if self.shows_grid {
+            let lines = self.made.read(cx).lines();
+            return lines.iter().map(|line| cards(line)).collect();
+        }
+        let line = |row: &Row| match row {
+            Row::Thread(line) => Some(vec![Target::Thread(line.id.clone())]),
+            Row::Shelf if self.shelf.shows_cards(&self.look.query) => {
+                Some(cards(&self.shelf.items)).filter(|cards: &Vec<_>| !cards.is_empty())
+            }
+            _ => None,
+        };
+        self.rows.iter().filter_map(line).collect()
+    }
+
+    fn point_at(&mut self, place: (usize, usize), lines: &[Vec<Target>], cx: &mut Context<Self>) {
+        let Some(line) = lines.get(place.0.min(lines.len().saturating_sub(1))) else {
+            self.pointed = None;
+            return cx.notify();
+        };
+        let column = place.1.min(line.len() - 1);
+        self.place = (place.0.min(lines.len() - 1), column);
+        self.pointed = line.get(column).cloned();
+        // Into view.
+        if self.shows_grid {
+            self.made.read(cx).reveal(self.place.0);
+            self.made.update(cx, |_, cx| cx.notify());
+        } else {
+            let at = self.rows.iter().position(|row| match (row, &self.pointed) {
+                (Row::Thread(line), Some(Target::Thread(id))) => line.id == *id,
+                (Row::Shelf, Some(Target::Artifact(_))) => true,
+                _ => false,
+            });
+            if let Some(at) = at {
+                self.scroll.scroll_to_item(at, ScrollStrategy::Top);
+            }
+            if let Some(Target::Artifact(id)) = &self.pointed {
+                self.shelf.reveal(id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The list was made again: the keys stay with what they were for, or go to what took its place.
+    fn follow_pointed(&mut self, cx: &mut Context<Self>) {
+        let Some(pointed) = &self.pointed else {
             return;
         };
-        let title = input.read(cx).value().trim().to_owned();
-        self.store.update(cx, |s, cx| {
-            let is_new = s.workspace.thread(&id).is_some_and(|t| t.title != title);
-            if save && !title.is_empty() && is_new {
-                s.rename_thread(id, title, cx);
-            }
+        let lines = self.lines(cx);
+        let same = lines.iter().enumerate().find_map(|(at, line)| {
+            let column = line.iter().position(|target| target == pointed)?;
+            Some((at, column))
         });
-        self.list(cx);
-        cx.notify();
-    }
-
-    fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        match &self.rows[ix] {
-            Row::Gone => div().into_any_element(),
-            Row::Heading(group) => h_flex()
-                .size_full()
-                .px(px(9.))
-                .pt(px(8.))
-                .items_center()
-                .when(*group == Group::NeedsYou, |d| d.text_color(p.red))
-                .child(crate::ink::title(17.).child(group.heading()))
-                .into_any_element(),
-            Row::Done(count) => {
-                let is_open = matches!(self.rows.get(ix + 1), Some(Row::Thread(line)) if line.group == Group::Done);
-                let line = h_flex()
-                    .id("done")
-                    .h(px(34.))
-                    .mt(px(8.))
-                    .px(px(9.))
-                    .gap_1()
-                    .items_center()
-                    .rounded(px(aere_ink::Corners::Row.radius()))
-                    .text_sm()
-                    .text_color(p.muted_foreground)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .child(format!("{count} done"))
-                    .child(crate::items::chevron(is_open))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.shows_done = !this.shows_done;
-                        // Asked for, so everything may take its place.
-                        this.list_again(false, cx);
-                    }));
-                #[cfg(all(test, feature = "test-support"))]
-                let line = line.debug_selector(|| "done".into());
-                line.into_any_element()
+        match same {
+            Some(place) => self.place = place,
+            None => {
+                self.point_at(self.place, &lines, cx);
+                self.slipped = Some(cx.background_executor().now());
             }
-            Row::Thread(line) => self.thread(line, touch, p, cx),
         }
     }
 
-    fn thread(&self, line: &Line, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        #[cfg(all(test, feature = "test-support"))]
-        crate::items::built::one(&line.id, "line");
-        let id = line.id.clone();
-        let mark = match line.group {
-            _ if line.failed => Some(crate::workspace::sidebar::failed(p)),
-            Group::NeedsYou => Some(crate::ink::needs_you(p)),
-            Group::Working => Some(crate::workspace::sidebar::working(p)),
-            _ => line.unread.then(|| crate::workspace::sidebar::fresh(p)),
-        };
-        let field = (self.renaming.as_ref()).filter(|(of, ..)| *of == id);
-        let field = field.map(|(_, input, _)| input.clone());
-        let is_editing = field.is_some();
-        let title = match field {
-            Some(input) => div()
-                .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.finish_rename(false, cx);
-                    }
-                }))
-                .id("rename")
-                .claims_press()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .h(px(22.))
-                .ml(px(-6.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(p.accent.opacity(0.8))
-                .bg(p.background)
-                .child(Input::new(&input).appearance(false).small().text_sm())
-                .into_any_element(),
-            None => div()
-                .truncate()
-                .when(line.unread || line.group == Group::NeedsYou, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD)
-                })
-                .child(line.title.clone())
-                .into_any_element(),
-        };
-        let asks = line.group == Group::NeedsYou;
-        let status = (!line.status.is_empty()).then(|| {
-            let status = div();
-            #[cfg(all(test, feature = "test-support"))]
-            let status = {
-                let words = line.status.clone();
-                status.debug_selector(move || format!("status {words}"))
-            };
-            status
-                .truncate()
-                .text_sm()
-                .text_color(if asks { p.red } else { p.muted_foreground })
-                .child(line.status.clone())
-        });
-        let store = self.store.read(cx);
-        let menu = (store.workspace.thread(&id)).map(|thread| {
-            let view = cx.weak_entity();
-            crate::workspace::thread_menu_items(thread, &self.store, move |id, window, cx| {
-                _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
-            })
-        });
-        let pull_request = (line.pull_request.as_ref())
-            .map(|pr| crate::pull_request::badge(pr, id.clone(), self.store.clone(), p));
-        let row = h_flex()
-            .id(SharedString::from(format!("project-thread-{id}")))
-            .group("project-thread")
-            .size_full()
-            .px(px(9.))
-            .gap(px(11.))
-            .items_center()
-            .rounded(px(aere_ink::Corners::Row.radius()))
-            .cursor_pointer()
-            .hover(|d| d.bg(p.hover));
-        #[cfg(all(test, feature = "test-support"))]
-        let row = {
-            let title = line.title.clone();
-            row.debug_selector(move || format!("project thread {title}"))
-        };
-        let row = row
-            .child(
-                div()
-                    .flex_none()
-                    .child(crate::brand::agent_logo(&line.harness, px(18.), p)),
-            )
-            .child(v_flex().flex_1().min_w_0().child(title).children(status))
-            .children(pull_request)
-            .child(self.end(line, mark, touch, p, cx))
-            .on_click({
-                let id = id.clone();
-                cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
-                    let id = id.clone();
-                    let beside = e.modifiers().secondary(cx);
-                    this.store.update(cx, |s, cx| {
-                        if beside {
-                            s.open_pane(id, cx);
-                        } else {
-                            s.select_thread(id, cx);
-                        }
-                    });
-                })
-            })
-            .when(!is_editing, |d| {
-                let dragged = DraggedThread {
-                    id: line.id.clone(),
-                    title: line.title.clone(),
-                };
-                d.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-            });
-        match menu {
-            Some(menu) => row.context_menu(menu).into_any_element(),
-            None => row.into_any_element(),
+    /// Down from the search field. False: nothing is listed.
+    fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let lines = self.lines(cx);
+        if lines.is_empty() {
+            return false;
         }
+        self.keys.focus(window, cx);
+        self.point_at((0, 0), &lines, cx);
+        true
     }
 
-    /// The row's end: how the thread stands, and under the pointer what can be done with it.
-    fn end(
-        &self,
-        line: &Line,
-        mark: Option<AnyElement>,
-        touch: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = line.id.clone();
-        let is_open = self.menu.as_ref() == Some(&id);
-        let shown = is_open || touch;
-        let thread = self.store.read(cx).workspace.thread(&id);
-        let view = cx.weak_entity();
-        let menu = thread.map(|thread| {
-            let renames = view.clone();
-            let items =
-                crate::workspace::thread_menu_items(thread, &self.store, move |id, window, cx| {
-                    _ = renames.update(cx, |view, cx| view.start_rename(id, window, cx));
-                });
-            Button::new(SharedString::from(format!("project-thread-menu-{id}")))
-                .cursor_pointer()
-                .icon(IconName::Ellipsis)
-                .ghost()
-                .xsmall()
-                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, items)
-                .on_open_change(move |open, _, cx| {
-                    let menu = open.then(|| id.clone());
-                    _ = view.update(cx, |view, cx| {
-                        view.menu = menu;
-                        view.list(cx);
-                        cx.notify();
-                    });
-                })
-        });
-        let id = line.id.clone();
-        let is_done = line.reopens;
-        let (icon, tip) = match is_done {
-            true => (IconName::RotateCcw, "Reopen"),
-            false => (IconName::Check, "Resolve"),
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.keys.is_focused(window) {
+            return;
+        }
+        let Some(press) = press(event, cx) else {
+            return;
         };
-        let resolve = Button::new(SharedString::from(format!("project-thread-done-{id}")))
-            .cursor_pointer()
-            .icon(Icon::new(icon))
-            .ghost()
-            .xsmall()
-            .tooltip(tip)
-            .on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
-                cx.stop_propagation();
-                // The second press of a double-click would take it back.
-                if e.click_count() > 1 {
-                    return;
+        cx.stop_propagation();
+        let is_step = matches!(press, Press::Up | Press::Down | Press::Left | Press::Right);
+        // Held down, ⌫ never empties a list.
+        if event.is_held && !is_step {
+            return;
+        }
+        self.follow_pointed(cx);
+        // It was meant for a row that is gone, not for the one that stands there since a moment.
+        let now = cx.background_executor().now();
+        let is_new = (self.slipped).is_some_and(|then| now.duration_since(then) < SEEN);
+        if is_new && matches!(press, Press::Open | Press::Rename | Press::Delete) {
+            return;
+        }
+        let (line, column) = self.place;
+        let Some(pointed) = self.pointed.clone() else {
+            if press == Press::Leave {
+                cx.emit(ListEvent::Leave);
+            } else {
+                self.focus_search(window, cx);
+            }
+            return;
+        };
+        match press {
+            Press::Leave => cx.emit(ListEvent::Leave),
+            Press::ToSearch => self.focus_search(window, cx),
+            Press::Up if line == 0 => self.focus_search(window, cx),
+            Press::Up => self.point_at((line - 1, column), &self.lines(cx), cx),
+            Press::Down => {
+                // On the last one before "Show more" it goes on.
+                if let Some(group) = self.more_after(&pointed) {
+                    self.show_whole(group, cx);
                 }
-                let id = id.clone();
-                this.store.update(cx, |s, cx| s.set_done(id, !is_done, cx));
-            }));
+                let lines = self.lines(cx);
+                if line + 1 < lines.len() {
+                    self.point_at((line + 1, column), &lines, cx);
+                }
+            }
+            Press::Left if column > 0 => self.point_at((line, column - 1), &self.lines(cx), cx),
+            Press::Left => {}
+            Press::Right => {
+                let lines = self.lines(cx);
+                if column + 1 < lines[line].len() {
+                    self.point_at((line, column + 1), &lines, cx);
+                }
+            }
+            Press::Open => self.open_target(pointed, cx),
+            Press::Rename => match pointed {
+                Target::Thread(id) => cx.emit(ListEvent::Rename(id)),
+                target => self.open_target(target, cx),
+            },
+            Press::Delete => match pointed {
+                Target::Thread(id) => {
+                    let title = self.store.read(cx).workspace.thread(&id);
+                    if let Some(title) = title.map(|t| super::thread_row::one_line(&t.title)) {
+                        let store = self.store.clone();
+                        crate::workspace::confirm_delete(store, id, title, window, cx);
+                    }
+                }
+                Target::Artifact(id) => self.made.update(cx, |made, cx| made.delete(id, cx)),
+            },
+        }
+    }
+
+    /// The group whose "Show more" stands right under `target`.
+    fn more_after(&self, target: &Target) -> Option<Group> {
+        let is_it = |row: &Row| matches!((row, target), (Row::Thread(line), Target::Thread(id)) if line.id == *id);
+        let at = self.rows.iter().position(is_it)?;
+        match self.rows.get(at + 1)? {
+            Row::More { group, .. } => Some(*group),
+            _ => None,
+        }
+    }
+
+    // -- drawing ----------------------------------------------------------------
+
+    fn search_box(&self, p: &Palette, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let field = self.search.read(cx);
+        let is_empty = field.value().is_empty();
+        let is_focused = field.focus_handle(cx).is_focused(window);
+        let hint = crate::keymap::hint("search_threads", cx);
+        let clear = div().id("clear-search");
         #[cfg(all(test, feature = "test-support"))]
-        let resolve = {
-            let title = line.title.clone();
-            resolve.debug_selector(move || format!("resolve {title}"))
-        };
-        // A draft is written, or thrown away; there is nothing to be done with.
-        let can_resolve = is_done || !line.is_draft;
-        div()
-            .relative()
+        let clear = clear.debug_selector(|| "clear search".into());
+        let clear = clear
+            .size(px(22.))
             .flex_none()
-            .h(px(20.))
-            .min_w(px(if touch { 70. } else { 18. }))
-            .when(is_open, |d| d.min_w(px(46.)))
-            .group_hover("project-thread", |d| d.min_w(px(46.)))
             .flex()
             .items_center()
-            .when(!touch, |d| d.justify_end())
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(p.muted_foreground)
+            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .child(Icon::new(IconName::X).size(px(14.)))
+            .claims_press()
+            .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx)));
+        let place = div().id("search-box");
+        #[cfg(all(test, feature = "test-support"))]
+        let place = place.debug_selector(|| "search threads".into());
+        place
+            .key_context(super::KEY_CONTEXT)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(38.))
+            .pl(px(13.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .rounded(px(11.))
+            .bg(p.muted)
+            .when(is_focused, |d| {
+                d.child(crate::ink::outline(aere_ink::Corners::Card, p.foreground))
+            })
+            .child(
+                Icon::new(IconName::Search)
+                    .size(px(16.))
+                    .flex_none()
+                    .text_color(p.muted_foreground),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search)
+                        .appearance(false)
+                        .text_size(px(14.5)),
+                ),
+            )
+            .when(!is_empty, |d| d.child(clear))
+            .when(is_empty && !hint.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .pr(px(2.))
+                        .text_size(px(12.5))
+                        .text_color(p.muted_foreground)
+                        .child(hint),
+                )
+            })
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                this.escape(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                cx.stop_propagation();
+                this.enter_list(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Enter, _, cx| {
+                cx.stop_propagation();
+                this.open_first(cx);
+            }))
+            .into_any_element()
+    }
+
+    /// The agents that have a thread here, by name.
+    fn agents(&self, cx: &App) -> Vec<(String, String)> {
+        let threads = self.store.read(cx).workspace.threads.iter();
+        let here = threads.filter(|t| t.project_id == self.project && is_listed(t));
+        let ids: HashSet<&HarnessId> = here.map(|t| &t.harness).collect();
+        let named = ids.into_iter().map(|id| {
+            let name = crate::workspace::harness_name(id).to_owned();
+            (name, id.as_str().to_owned())
+        });
+        let mut agents: Vec<_> = named.collect();
+        agents.sort();
+        agents
+    }
+
+    fn filter_button(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let is_on = self.look.filter != Filter::Everything;
+        let color = if is_on { p.red } else { p.muted_foreground };
+        let agents = self.agents(cx);
+        let chosen = self.look.filter.clone();
+        let view = cx.weak_entity();
+        let watch = view.clone();
+        let button = Button::new("filter-threads");
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(|| "filter threads".into());
+        button
+            .cursor_pointer()
+            .ghost()
+            .size(px(34.))
+            .p_0()
+            .rounded(px(10.))
+            .when(is_on, |b| b.bg(p.muted))
+            .tooltip("Filter threads")
+            .child(crate::ink::mark(&aere_ink::FEWER, color))
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let item = |name: String, filter: Filter| {
+                    let view = view.clone();
+                    PopupMenuItem::new(name)
+                        .checked(chosen == filter)
+                        .on_click(move |_, _, cx| {
+                            let filter = filter.clone();
+                            _ = view.update(cx, |view, cx| view.set_filter(filter, cx));
+                        })
+                };
+                let mut menu = menu
+                    .item(item("Everything".into(), Filter::Everything))
+                    .separator()
+                    .item(item("New Since You Looked".into(), Filter::Unread))
+                    .item(item("With a Pull Request".into(), Filter::PullRequest))
+                    .item(item("With an Artifact".into(), Filter::Artifact));
+                if agents.len() > 1 {
+                    menu = menu.separator();
+                    for (name, id) in &agents {
+                        menu = menu.item(item(name.clone(), Filter::Agent(id.clone())));
+                    }
+                }
+                menu
+            })
+            .on_open_change(move |open, _, cx| {
+                let open = *open;
+                _ = watch.update(cx, |view, cx| {
+                    view.has_menu = open;
+                    view.list(cx);
+                });
+            })
+            .into_any_element()
+    }
+
+    /// Over the whole of the artifacts: the way back, and how many there are.
+    fn grid_bar(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let back = div().id("back-to-threads");
+        #[cfg(all(test, feature = "test-support"))]
+        let back = back.debug_selector(|| "back to threads".into());
+        let count = self.made.read(cx).listed();
+        let words = match count {
+            1 => "1 artifact".to_owned(),
+            count => format!("{count} artifacts"),
+        };
+        div()
+            .h(px(28.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                back.h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(14.))
+                    .text_color(p.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(p.foreground))
+                    .child(
+                        Icon::new(IconName::ArrowLeft)
+                            .size(px(15.))
+                            .text_color(p.foreground),
+                    )
+                    .child("Threads")
+                    .on_click(cx.listener(|this, _, _, cx| this.show_grid(false, cx))),
+            )
             .child(
                 div()
-                    .when(is_open, |d| d.invisible())
-                    .when(!shown, |d| {
-                        d.group_hover("project-thread", |d| d.invisible())
-                    })
-                    .children(mark),
-            )
-            .child(
-                h_flex()
-                    .id("tools")
-                    .absolute()
-                    .right_0()
-                    .h_full()
-                    .gap(px(2.))
-                    .items_center()
-                    .when(!shown, |d| {
-                        d.invisible().group_hover("project-thread", |d| d.visible())
-                    })
-                    .claims_press()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .text_size(px(13.))
                     .text_color(p.muted_foreground)
-                    .when(can_resolve, |d| d.child(resolve))
-                    .children(menu),
+                    .child(words),
             )
             .into_any_element()
+    }
+
+    /// The times in the rows are drawn again when they read otherwise.
+    fn watch_the_clock(&mut self, cx: &mut Context<Self>) {
+        if self.clock.is_some() {
+            return;
+        }
+        let threads = self.rows.iter().filter_map(|row| match row {
+            Row::Thread(line) => Some(line.changed_at_ms),
+            _ => None,
+        });
+        let made = self.made.read(cx).all().iter().map(|a| a.updated_at_ms);
+        let made = made.filter(|_| self.look.has_shelf);
+        let now = chrono::Utc::now().timestamp_millis();
+        self.clock = time_stands_for(threads.chain(made), now).map(|stands| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(stands).await;
+                _ = this.update(cx, |this, cx| {
+                    this.clock = None;
+                    cx.notify();
+                });
+            })
+        });
     }
 }
 
@@ -732,220 +947,116 @@ impl Render for ThreadsView {
         let pointer = window.use_keyed_state("pointer", cx, |_, _| false);
         if pointer.downgrade() != self.pointer {
             self.pointer = pointer.downgrade();
-            self.menu = None;
+            self.has_menu = false;
             self.list_again(false, cx);
         }
+        self.measure(window, cx);
+        self.follow_pointed(cx);
+        self.watch_the_clock(cx);
+        let undo = self.made.update(cx, |made, cx| made.undo_bar(&p, cx));
+        let shows_grid = self.shows_grid;
+        let undo = undo.filter(|_| !shows_grid);
+        let top = div()
+            .flex_none()
+            .px(px(PADDING))
+            .pt(px(12.))
+            .pb(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(shows_grid, |d| d.child(self.grid_bar(&p, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    // (Its mark ends where the rows do.)
+                    .when(!shows_grid, |d| d.mr(px(-6.)))
+                    .child(self.search_box(&p, window, cx))
+                    .when(!shows_grid, |d| d.child(self.filter_button(&p, cx))),
+            );
+        let (width, id) = (self.width.clone(), cx.entity_id());
         let list = div()
             .id("project-threads-list")
-            .size_full()
-            .px(px(11.))
-            .bg(p.background)
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.keys)
+            .on_key_down(cx.listener(Self::on_key))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
                 _ = this.pointer.update(cx, |pointer, _| *pointer = *is_over);
                 this.list(cx);
-            }));
-        if self.rows.is_empty() {
-            return list;
-        }
-        list.child(
-            v_virtual_list(
-                cx.entity(),
-                "project-threads",
-                self.sizes.clone(),
-                |this, range, window, cx| {
-                    let p = Palette::of(cx);
-                    let touch = window.last_input_was_touch();
-                    range
-                        .filter(|ix| *ix < this.rows.len())
-                        .map(|ix| this.row(ix, touch, &p, cx))
-                        .collect::<Vec<_>>()
-                },
-            )
-            .size_full(),
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn thread(id: &str, more: serde_json::Value) -> Thread {
-        let mut thread = json!({
-            "id": id, "project_id": "p", "title": id, "harness": "fake", "model": null, "cwd": "/", "status": "idle",
-            "created_at_ms": 0, "updated_at_ms": 0, "started_at_ms": 1,
-            "role": {"kind": "thread", "number": 1, "started_by": "coordinator"},
-        });
-        for (key, value) in more.as_object().unwrap() {
-            thread[key] = value.clone();
-        }
-        serde_json::from_value(thread).unwrap()
-    }
-
-    fn said(rows: &[Row]) -> Vec<String> {
-        let words = rows.iter().map(|row| match row {
-            Row::Heading(group) => format!("# {}", group.heading()),
-            Row::Thread(line) => format!("{}: {}", line.id, line.status),
-            Row::Done(count) => format!("{count} done"),
-            Row::Gone => "gone".into(),
-        });
-        words.collect()
-    }
-
-    fn done() -> serde_json::Value {
-        json!({"role": {"kind": "thread", "number": 1, "started_by": "person", "resolved": true}})
-    }
-
-    #[test]
-    fn what_needs_the_person_comes_first_and_what_is_done_waits_behind_a_line() {
-        let threads = [
-            thread("idle", json!({})),
-            thread("old", json!({"status": "running", "updated_at_ms": 1})),
-            thread("new", json!({"status": "running", "updated_at_ms": 2})),
-            thread("asks", json!({"status": "waiting_approval"})),
-            thread("broke", json!({"status": "error", "updated_at_ms": 3})),
-            thread("seen", json!({"updated_at_ms": 4})),
-            thread("resolved", done()),
-            thread("away", json!({"status": "archived"})),
-            thread("chat", json!({"role": {"kind": "coordinator"}})),
-            thread("blank", json!({"started_at_ms": null})),
-        ];
-        let unread = HashSet::from([ThreadId::from("seen".to_owned())]);
-        let words = HashMap::from([(
-            ThreadId::from("asks".to_owned()),
-            Word {
-                wants: Some("Has a question"),
-                said: None,
-            },
-        )]);
-        let list =
-            |shows_done| said(&Read::new(threads.iter(), &unread, &words, shows_done).rows());
-        let folded = [
-            "# Needs you",
-            "broke: Stopped with an error",
-            "asks: Has a question",
-            "# Ready for you",
-            "seen: Ready for you to look at",
-            "# Working",
-            "new: Working",
-            "old: Working",
-            "# Idle",
-            "idle: ",
-            "2 done",
-        ];
-        assert_eq!(list(false), folded);
-        assert_eq!(list(true)[..11], folded);
-        assert_eq!(list(true).len(), 13);
-    }
-
-    #[test]
-    fn done_threads_show_when_there_are_no_others() {
-        let threads = [thread("a", done())];
-        let (unread, words) = Default::default();
-        let list = Read::new(threads.iter(), &unread, &words, false).rows();
-        assert_eq!(said(&list), ["1 done", "a: "]);
-    }
-
-    #[test]
-    fn a_thread_that_goes_on_by_itself_needs_nobody() {
-        let of = |more| Group::of(&thread("a", more), false, None);
-        let stopped = json!({"status": "error", "limit": {}});
-        assert_eq!(of(stopped), Group::NeedsYou);
-        let goes_on = json!({"status": "error", "limit": {"resume": true}});
-        assert_eq!(of(goes_on), Group::Working);
-        assert_eq!(of(json!({"waiting_on": ["tests"]})), Group::Working);
-    }
-
-    #[test]
-    fn a_resolved_thread_that_asks_still_needs_the_person() {
-        let mut asks = done();
-        asks["status"] = json!("waiting_approval");
-        assert_eq!(Group::of(&thread("a", asks), true, None), Group::NeedsYou);
-    }
-
-    #[test]
-    fn a_thread_with_an_open_card_needs_the_person_while_it_works_and_when_it_is_done() {
-        let asks = Word {
-            wants: Some("Has a question"),
-            said: None,
-        };
-        for more in [json!({"status": "running"}), done(), json!({})] {
-            assert_eq!(
-                Group::of(&thread("a", more), false, Some(&asks)),
-                Group::NeedsYou
+            }))
+            .child(
+                canvas(
+                    move |area, _, cx| {
+                        let new = f32::from(area.size.width);
+                        if width.replace(new) != new {
+                            cx.notify(id);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             );
+        // How it lies isn't known before it was drawn once.
+        if self.width.get() == 0. {
+            window.request_animation_frame();
         }
-        let said = Word::default();
-        let works = thread("a", json!({"status": "running"}));
-        assert_eq!(Group::of(&works, false, Some(&said)), Group::Working);
-    }
-
-    #[test]
-    fn a_done_thread_stays_where_the_pointer_is_and_unfolding_shows_the_others() {
-        let (unread, words) = Default::default();
-        let list = |threads: &[Thread], shows_done, before: Option<&[Row]>| {
-            let read = Read::new(threads.iter(), &unread, &words, shows_done);
-            before.map_or_else(|| read.rows(), |before| read.held(before))
+        let is_none = shows_grid && !self.look.query.is_empty() && self.made.read(cx).listed() == 0;
+        let list = if is_none {
+            let place = div();
+            #[cfg(all(test, feature = "test-support"))]
+            let place = place.debug_selector(|| "no artifact matches".into());
+            let words = super::thread_row::nothing_matches(&self.look.query.typed);
+            let place = place.px(px(PADDING)).pt(px(18.)).text_size(px(13.));
+            list.child(place.text_color(p.muted_foreground).child(words))
+        } else if shows_grid {
+            list.child(self.made.clone())
+        } else if self.width.get() > 0. {
+            list.child(
+                v_virtual_list(
+                    cx.entity(),
+                    "project-threads",
+                    self.sizes.clone(),
+                    |this, range, window, cx| {
+                        let p = Palette::of(cx);
+                        let shown =
+                            range.start.min(this.shapes.len())..range.end.min(this.shapes.len());
+                        for shape in &this.shapes[shown.clone()] {
+                            for id in shape.pictures() {
+                                this.made.update(cx, |made, cx| made.want_picture(id, cx));
+                            }
+                        }
+                        shown
+                            .map(|ix| this.row(ix, &p, window, cx))
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(&self.scroll)
+                .size_full(),
+            )
+        } else {
+            list
         };
-        let mut threads = [
-            thread("a", json!({"updated_at_ms": 2})),
-            thread("b", json!({"updated_at_ms": 1})),
-            thread("z", done()),
-        ];
-        let before = list(&threads, false, None);
-        assert_eq!(said(&before), ["# Idle", "a: ", "b: ", "1 done"]);
-        threads[0] = thread("a", done());
-        let held = list(&threads, false, Some(&before));
-        assert_eq!(said(&held), ["# Idle", "a: ", "b: ", "2 done"]);
-        let Row::Thread(line) = &held[1] else {
-            panic!("a thread")
-        };
-        assert_eq!(line.group, Group::Done);
-        let shown = list(&threads, true, None);
-        assert_eq!(said(&shown), ["# Idle", "b: ", "2 done", "a: ", "z: "]);
-        assert_eq!(list(&threads, true, Some(&shown)), shown);
-    }
-
-    #[test]
-    fn a_thread_that_works_says_what_it_is_at() {
-        let doing = json!({"text": "Runs the\u{202e} tests", "since_ms": 1});
-        let line = |status: &str| {
-            let thread = thread("a", json!({"status": status, "doing": doing}));
-            status_of(&thread)
-        };
-        assert_eq!(line("running"), "Runs the\\u{202e} tests");
-        // What it said while it worked is old then.
-        assert_eq!(line("waiting_approval"), "Waits for your answer");
-        assert_eq!(line("error"), "Stopped with an error");
-        assert_eq!(line("idle"), "");
-    }
-
-    fn status_of(thread: &Thread) -> String {
-        status(thread, Group::of(thread, false, None), None)
-    }
-
-    #[test]
-    fn emoji_in_a_name_are_what_they_are() {
-        let threads = [thread("a", json!({"title": "✔️ Check"}))];
-        let (unread, words) = Default::default();
-        let list = Read::new(threads.iter(), &unread, &words, false).rows();
-        let Row::Thread(line) = &list[1] else {
-            panic!("a thread")
-        };
-        assert_eq!(line.title, "✔️ Check");
-    }
-
-    #[test]
-    fn an_agents_words_stay_on_their_line() {
-        let more = json!({"title": "A\u{202e}\nb", "waiting_on": ["one\ntwo"]});
-        let threads = [thread("a", more)];
-        let (unread, words) = Default::default();
-        let list = Read::new(threads.iter(), &unread, &words, false).rows();
-        let Row::Thread(line) = &list[1] else {
-            panic!("a thread");
-        };
-        assert_eq!(line.title, "A\\u{202e} b");
-        assert_eq!(line.status, "Waiting for one two");
+        div()
+            .size_full()
+            .flex()
+            .justify_center()
+            .bg(p.background)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(COLUMN))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(top)
+                    .children(undo)
+                    .child(list),
+            )
     }
 }
