@@ -3,6 +3,7 @@
 
 use crate::ids::*;
 use crate::is_false;
+use crate::project_shape::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -10,13 +11,24 @@ use std::collections::BTreeMap;
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
+    /// Where it works: its first folder, or the one Aere made for it while
+    /// it has none. Read [`Project::folders`] for what the person gave it.
     pub root_path: String,
     pub created_at_ms: i64,
+    /// The folders the person gave it: none, one or several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<WorkFolder>,
+    /// Its icon, unless it has a picture (`icon`).
+    #[serde(default)]
+    pub stamp: Stamp,
+    /// Put away: it stays readable, and nothing new begins in it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_archived: bool,
     /// What new threads in this project start with (unset = the global
     /// defaults).
     #[serde(default, skip_serializing_if = "ProjectDefaults::is_empty")]
     pub defaults: ProjectDefaults,
-    /// An image chosen as its icon (else its favicon, else initials).
+    /// A picture chosen as its icon, instead of its stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
 }
@@ -155,6 +167,11 @@ pub struct Thread {
     pub harness: HarnessId,
     /// Working directory the agent runs in (repo root or worktree).
     pub cwd: String,
+    /// The folder it works in or has its copy of, as it was when the thread
+    /// was made. `None`: its project's (threads from before), or a folder
+    /// Aere made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub model: Option<String>,
     /// How much its agent may do. `None` = whatever the agent has by itself.
     /// With a `mode_id` whose level isn't known, the least there is.
@@ -213,6 +230,14 @@ pub struct Thread {
     /// so it goes by what the thread was last written with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_person: bool,
+    /// When something was last done in it: a turn began or ended, or the
+    /// person wrote. The store sees to it, as to what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+    /// Its agent finished, and nobody has looked at it since
+    /// (`Request::MarkSeen`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unread: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +284,10 @@ pub struct Thread {
     /// What the agent of a project's thread last said it is at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<Doing>,
+    /// When the person last stopped it while no turn ran, but it was about to
+    /// go on. (A turn that they stop says so itself.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at_ms: Option<i64>,
 }
 
 /// `Thread::doing`.
@@ -350,6 +379,12 @@ impl Thread {
         self.started_at_ms.is_some() || self.native_session_id.is_some()
     }
 
+    /// When it was last used, for a list that has the newest first. Looking
+    /// at it or renaming it is no use of it.
+    pub fn last_used_ms(&self) -> i64 {
+        (self.used_at_ms).map_or(self.created_at_ms, |at| at.max(self.created_at_ms))
+    }
+
     pub fn is_coordinator(&self) -> bool {
         self.role == Some(ThreadRole::Coordinator)
     }
@@ -384,6 +419,7 @@ impl Thread {
             title,
             harness,
             cwd,
+            folder,
             model,
             permission_mode,
             mode_id,
@@ -403,6 +439,8 @@ impl Thread {
             waiting_on,
             starts_again,
             waits_for_person,
+            used_at_ms,
+            is_unread,
             limit,
             low,
             ran_low,
@@ -415,6 +453,7 @@ impl Thread {
             harness_sessions,
             role,
             doing,
+            stopped_at_ms,
         } = self;
         Thread {
             id: id.clone(),
@@ -422,6 +461,7 @@ impl Thread {
             title: title.clone(),
             harness: harness.clone(),
             cwd: cwd.clone(),
+            folder: folder.clone(),
             model: model.clone(),
             permission_mode: *permission_mode,
             mode_id: mode_id.clone(),
@@ -441,6 +481,8 @@ impl Thread {
             waiting_on: waiting_on.clone(),
             starts_again: *starts_again,
             waits_for_person: *waits_for_person,
+            used_at_ms: *used_at_ms,
+            is_unread: *is_unread,
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
@@ -453,6 +495,7 @@ impl Thread {
             harness_sessions: harness_sessions.clone(),
             role: *role,
             doing: doing.clone(),
+            stopped_at_ms: *stopped_at_ms,
         }
     }
 }
@@ -834,6 +877,36 @@ pub enum ThreadWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tip: Option<String>,
     },
+    /// A project with several folders: when the first message is sent, a
+    /// folder is made that holds them all.
+    NewWorkbench { parts: Vec<WorkFolder> },
+    /// A folder with an entry for each of the project's folders: a copy of
+    /// it, or a link to it.
+    Workbench {
+        path: String,
+        parts: Vec<WorkbenchPart>,
+    },
+}
+
+/// One entry of a workbench.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkbenchPart {
+    /// What it is called there.
+    pub name: String,
+    /// The project's folder it stands for.
+    pub folder: String,
+    /// It is a copy (a git worktree); else a link to the folder itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<PartCopy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartCopy {
+    /// The repository it is a copy of: the folder, or one it lies in.
+    pub repo: String,
+    pub branch: String,
+    /// Branch (or commit) it was created from.
+    pub base: String,
 }
 
 /// Where a new worktree starts: a branch, as the local copy has it or (with
@@ -850,6 +923,10 @@ pub struct WorktreeBase {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeLeftover {
     pub project_id: ProjectId,
+    /// The repository it is of: a project can have several, and chats
+    /// outside projects have theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// The worktree's folder, if it still has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -891,6 +968,18 @@ pub struct RemoteBranch {
 }
 
 impl ThreadWorkspace {
+    /// It works in a copy of its own, or in one that is yet to be made.
+    pub fn is_apart(&self) -> bool {
+        match self {
+            ThreadWorkspace::Local => false,
+            ThreadWorkspace::NewWorktree { .. }
+            | ThreadWorkspace::Worktree { .. }
+            | ThreadWorkspace::Released { .. } => true,
+            ThreadWorkspace::NewWorkbench { parts } => parts.iter().any(|f| f.own_copy && f.is_git),
+            ThreadWorkspace::Workbench { parts, .. } => parts.iter().any(|p| p.copy.is_some()),
+        }
+    }
+
     pub fn is_new_worktree(&self) -> bool {
         matches!(self, ThreadWorkspace::NewWorktree { .. })
     }

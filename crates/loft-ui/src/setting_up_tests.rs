@@ -250,6 +250,9 @@ fn some_project() -> loft_protocol::Project {
         created_at_ms: 0,
         defaults: Default::default(),
         icon: None,
+        folders: Vec::new(),
+        stamp: Default::default(),
+        is_archived: false,
     }
 }
 
@@ -281,7 +284,7 @@ fn the_first_chat_is_with_the_usual_agent_if_it_can_answer(cx: &mut TestAppConte
     let usual = |app: &mut Shown| {
         app.clicks("first-start");
         let begun = asked(&engine);
-        let [Request::CreateChat { harness }] = &begun[..] else {
+        let [Request::CreateChat { harness, .. }] = &begun[..] else {
             panic!("{begun:?}");
         };
         harness.clone()

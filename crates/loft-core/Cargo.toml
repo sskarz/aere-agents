@@ -48,6 +48,7 @@ subtle = "2"
 # What the person allowed of a project's files (project_files.rs).
 sha2 = "0.10"
 base64.workspace = true
+unicode-normalization.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Agents' capture tools (pages/capture): screenshots with labels and diffs,
 # and recordings kept at one size. Agents also look at artifacts that are

@@ -165,7 +165,7 @@ async fn whoever_saw_an_old_card_starts_nothing_twice() {
     // The person gave it more since: what waits says what it had.
     lead.mode(&lead.chat, PermissionMode::FullAccess).await;
     let now = core.load_thread(&lead.chat).unwrap();
-    let created = |at| core.create_planned(&project, &now, &seen, at, false);
+    let created = |at| core.create_planned(&project, &now, &seen, at);
     let thread = created(1).unwrap().unwrap();
     assert!(created(1).unwrap().is_none());
     assert_eq!(lead.threads().len(), 1);

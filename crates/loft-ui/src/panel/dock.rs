@@ -111,6 +111,7 @@ impl WorkbenchPanel {
         thread_id: &ThreadId,
         name: &str,
         command: String,
+        folder: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -153,7 +154,7 @@ impl WorkbenchPanel {
                 pane
             }
         };
-        pane.update(cx, |pane, cx| pane.run(command, cx));
+        pane.update(cx, |pane, cx| pane.run(command, folder, cx));
         cx.notify();
     }
 

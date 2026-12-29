@@ -552,9 +552,14 @@ impl ThreadActor {
         true
     }
 
+    /// Nothing is to go on here, so nobody takes over.
+    fn rests(&self) -> bool {
+        self.thread.is_resolved() || self.core.is_put_away(&self.thread)
+    }
+
     fn look_at_usage(&mut self) {
         self.look_is_moot();
-        if self.thread.is_resolved() {
+        if self.rests() {
             #[cfg(test)]
             self.core.plan_use.looked();
             return;
@@ -640,7 +645,7 @@ impl ThreadActor {
     }
 
     fn act_on(&mut self, low: bool, found: Found) -> CoreResult<()> {
-        if self.thread.status == ThreadStatus::Archived || self.thread.is_resolved() {
+        if self.thread.status == ThreadStatus::Archived || self.rests() {
             return Ok(());
         }
         if low && let Some(to) = self.pick(&found) {
@@ -755,7 +760,8 @@ impl ThreadActor {
         // the new agent hears of the thread.
         self.thread.ran_low = by_itself;
         // What the person stopped goes on only by their word.
-        let may_go_on = before.limit.is_some() || !by_itself;
+        let may_go_on =
+            !by_itself || before.limit.is_some() && !self.core.is_stopped(&self.thread.id);
         if may_go_on && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
         }

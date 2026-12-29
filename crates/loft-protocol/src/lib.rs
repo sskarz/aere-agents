@@ -14,6 +14,7 @@ pub mod ids;
 pub mod model;
 pub mod pages;
 pub mod pay;
+pub mod project_shape;
 pub mod thread_ref;
 pub mod voice;
 pub mod workbench;
@@ -27,6 +28,7 @@ pub use ids::*;
 pub use model::*;
 pub use pages::*;
 pub use pay::*;
+pub use project_shape::*;
 pub use voice::*;
 pub use workbench::*;
 
@@ -181,7 +183,46 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
-    /// A project's icon: an image file, or `None` for automatic (answers
+    /// A new project: a name is all it takes. Without folders its threads
+    /// work in a folder of their own that Aere makes. Another project may
+    /// have the same folders. No `icon`: a star. Answers
+    /// `Response::Project`.
+    NewProject {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folders: Vec<PickedFolder>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<NewIcon>,
+    },
+    /// Change a project's name, folders or icon; what is left out stays as
+    /// it is. Threads that have begun stay where they work. Answers
+    /// `Response::Project`.
+    EditProject {
+        project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folders: Option<Vec<PickedFolder>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<NewIcon>,
+    },
+    /// Put a project away, or bring it back. Nothing of it is lost; nothing
+    /// new begins in it meanwhile. Answers `Response::Project`.
+    ArchiveProject {
+        project_id: ProjectId,
+        archived: bool,
+    },
+    /// What a folder is that the person may pick (`Response::Folders`: the
+    /// folder, or none if it isn't there).
+    LookAtFolder {
+        path: String,
+    },
+    /// Folders in the person's home with `name` in theirs, the best match
+    /// first (`Response::Folders`).
+    FindFolders {
+        name: String,
+    },
+    /// A project's icon: an image file, or `None` for its stamp (answers
     /// `Response::Project`).
     SetProjectIcon {
         project_id: ProjectId,
@@ -222,10 +263,24 @@ pub enum Request {
         github: bool,
     },
     /// A thread without a project (a chat): kept in the built-in "Chats"
-    /// project, working in an empty folder of its own. Answers
+    /// project, working in an empty folder of its own, or in `folder`: right
+    /// in it, or (`own_copy`, git only) in a copy of its own. Answers
     /// `Response::Thread`.
     CreateChat {
         harness: HarnessId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        own_copy: bool,
+    },
+    /// Another folder for a chat outside projects that hasn't begun, or none
+    /// (answers `Response::Thread`).
+    SetChatFolder {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        own_copy: bool,
     },
     /// The agent's own earlier chats, the ones from its terminal too, the
     /// newest first. `after`: the `next` of the page before. Answers
@@ -472,6 +527,11 @@ pub enum Request {
         thread_id: ThreadId,
         text: String,
     },
+    /// The person looked at these threads: they have nothing new
+    /// (`Thread::is_unread`).
+    MarkSeen {
+        thread_ids: Vec<ThreadId>,
+    },
     /// Bring an archived thread back (its worktree is re-created from the
     /// kept branch).
     UnarchiveThread {
@@ -606,6 +666,9 @@ pub enum Request {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        /// In this one of the folders that the thread works on together.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     TerminalInput {
         id: TerminalId,
@@ -911,9 +974,12 @@ pub enum Request {
     },
     /// The commands a project runs often (`[[actions]]` in its
     /// `.agentloft/config.toml`), read from the file as it is now. Answers
-    /// `Response::Actions`: none when it has no such file.
+    /// `Response::Actions`: none when it has no such file. For a thread,
+    /// those of the folders it works on.
     ProjectActions {
         project_id: ProjectId,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
     },
     // -- web access (ADR-0016); local clients only -------------------------
     /// Web access as it stands: listening or not, the pairing link, and the
@@ -1371,14 +1437,13 @@ pub enum Request {
         check: Option<String>,
     },
     /// The person was shown these commands of a project's checks or actions
-    /// and allowed them, to the letter, from now on.
+    /// and allowed them, to the letter, from now on: for the folders that
+    /// `thread_id` works on, else for the project's own.
     AllowCommands {
         project_id: ProjectId,
-        commands: Vec<String>,
-        /// The chat whose checks they are. Outside projects each folder has
-        /// its own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         thread_id: Option<ThreadId>,
+        commands: Vec<String>,
     },
 }
 
@@ -1598,6 +1663,9 @@ pub enum Response {
     },
     EarlierChats {
         page: EarlierPage,
+    },
+    Folders {
+        folders: Vec<FoundFolder>,
     },
     DirListing {
         entries: Vec<DirEntry>,

@@ -510,6 +510,11 @@ impl Play {
         }
     }
 
+    /// How much of him shows once he is where he goes.
+    pub fn rises_to(&self) -> f32 {
+        self.up.target
+    }
+
     /// He is under the edge, at once.
     pub fn hide(&mut self) {
         self.up.set(UNDER);
@@ -658,7 +663,7 @@ impl Play {
         }
         body.go_as(Part::Tilt, face.tilt + self.lean, Feel::Hop);
         body.go_as(Part::Bend, face.bend, Feel::Bend);
-        body.go_as(Part::Squash, 1., Feel::Squash);
+        body.go_as(Part::Squash, face.squash, Feel::Squash);
         body.go(Part::Ear, 0.);
         body.show(face.eyes);
         if let Some(mark) = face.mark {

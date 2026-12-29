@@ -504,7 +504,11 @@ async fn chats_of_every_kind(f: &Fixture) -> [ThreadId; 3] {
             project_id: thread.project_id,
             harness: harness.clone(),
         },
-        Request::CreateChat { harness },
+        Request::CreateChat {
+            harness,
+            folder: None,
+            own_copy: false,
+        },
     ] {
         let Response::Thread { thread } = f.core.handle(ask).await.unwrap() else {
             panic!()
@@ -1063,6 +1067,64 @@ async fn recovery_after_crash_interrupts_running_turns() {
     assert_eq!(thread_after.native_session_id, session_before);
 }
 
+/// What nobody has seen stays so over a restart, until it is seen.
+#[tokio::test]
+async fn an_unread_chat_is_unread_after_a_restart() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let before = thread_snapshot(&f.core, &thread.id).0;
+    assert_eq!((before.is_unread, before.used_at_ms), (false, None));
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, |t, turns| {
+        turn_done(t, turns) && t.is_unread
+    })
+    .await;
+    let used = thread_snapshot(&f.core, &thread.id).0.used_at_ms;
+    assert!(used.is_some());
+
+    let core2 = Core::new(
+        Store::open(&f.db).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions::default(),
+    );
+    core2.recover().unwrap();
+    let listed = |core: &Core| {
+        let Snapshot::Workspace { threads, .. } = core.snapshot(&Topic::Workspace).unwrap() else {
+            panic!()
+        };
+        let is_it = |t: &&Thread| t.id == thread.id;
+        let it = threads.iter().find(is_it).unwrap();
+        (it.is_unread, it.used_at_ms)
+    };
+    assert_eq!(listed(&core2), (true, used));
+
+    // Seen in one window, every window hears it. A chat that is gone is no reason to refuse.
+    let mut bus = core2.subscribe();
+    let seen = Request::MarkSeen {
+        thread_ids: vec![ThreadId::new(), thread.id.clone()],
+    };
+    core2.handle(seen.clone()).await.unwrap();
+    let Ok(BusMsg::Event(heard)) = bus.try_recv() else {
+        panic!("nothing was said")
+    };
+    let Event::ThreadUpdated { thread: heard } = &heard.event else {
+        panic!("{heard:?}")
+    };
+    assert!(heard.id == thread.id && !heard.is_unread);
+    // (Reading it is no use of it.)
+    assert_eq!(listed(&core2), (false, used));
+    // Seen already: nothing more to say.
+    core2.handle(seen).await.unwrap();
+    assert!(bus.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn unknown_harness_and_missing_thread_are_errors() {
     let f = fixture();
@@ -1088,6 +1150,12 @@ async fn unknown_harness_and_missing_thread_are_errors() {
 pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
+        // Not what this computer's git is set to, such as signing every commit.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .output()
@@ -1799,6 +1867,7 @@ async fn config_reload_applies_to_new_threads() {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
     let paths = scratch_paths(dir.path());
     let config = paths.config_file();
     let core = Core::new(
@@ -2586,6 +2655,8 @@ async fn chats_get_a_folder_of_their_own_in_one_project() {
             match core
                 .handle(Request::CreateChat {
                     harness: HarnessId(HarnessId::FAKE.into()),
+                    folder: None,
+                    own_copy: false,
                 })
                 .await
                 .unwrap()
@@ -3961,7 +4032,9 @@ async fn a_suggested_next_message_lasts_until_the_next_turn() {
     );
     std::fs::write(&config, "[threads]\nsuggest_next = true\n").unwrap();
     core.handle(Request::ReloadConfig).await.unwrap();
-    let thread = new_thread(&core, dir.path()).await;
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let thread = new_thread(&core, &project).await;
     let send = |text: &str| Request::SendMessage {
         thread_id: thread.id.clone(),
         text: text.into(),
@@ -4276,6 +4349,7 @@ async fn agents_read_only_threads_in_their_scope() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             chats_dir: dir.path().join("chats"),
+            scratch_dir: dir.path().join("scratch"),
             paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
@@ -6434,6 +6508,7 @@ async fn prompts_save_list_and_delete_round_trip() {
         CoreOptions {
             paths: Some(Paths::new(&home)),
             chats_dir: home.join("chats"),
+            scratch_dir: home.join("scratch"),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -6598,8 +6673,8 @@ pub(crate) async fn verify_asks(
 async fn allow(core: &Arc<Core>, project: &ProjectId, commands: &[&str]) {
     core.handle(Request::AllowCommands {
         project_id: project.clone(),
-        commands: commands.iter().map(|&c| c.to_owned()).collect(),
         thread_id: None,
+        commands: commands.iter().map(|&c| c.to_owned()).collect(),
     })
     .await
     .unwrap();
@@ -6685,6 +6760,7 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
     let allowed = async || {
         let request = Request::ProjectActions {
             project_id: project.clone(),
+            thread_id: None,
         };
         let Response::Actions { actions } = core.handle(request).await.unwrap() else {
             panic!("expected the actions");
@@ -6697,8 +6773,8 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
 
     let nowhere = Request::AllowCommands {
         project_id: ProjectId::new(),
-        commands: vec!["npm test".into()],
         thread_id: None,
+        commands: vec!["npm test".into()],
     };
     let err = core.handle(nowhere).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
@@ -6746,8 +6822,8 @@ async fn verify_checks_and_hunk_patch() {
     f.core
         .handle(Request::AllowCommands {
             project_id: thread.project_id.clone(),
+            thread_id: Some(thread.id.clone()),
             commands: checks.into_iter().map(|c| c.command).collect(),
-            thread_id: None,
         })
         .await
         .unwrap();

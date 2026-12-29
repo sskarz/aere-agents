@@ -90,12 +90,16 @@ impl Render for BoardPage {
             .workspace
             .projects
             .iter()
-            .filter(|pr| !store.is_chats(pr))
+            .filter(|pr| !store.is_chats(pr) && !pr.is_archived)
             .map(|pr| (pr.id.clone(), pr.name.clone()))
             .collect();
 
         let mut cols: [Vec<(Thread, String, bool)>; 4] = Default::default();
+        let away = store.away();
         for thread in &store.workspace.threads {
+            if away.contains(&thread.project_id) {
+                continue;
+            }
             if let Some(filter) = &self.project_filter
                 && &thread.project_id != filter
             {
@@ -469,6 +473,7 @@ pub(crate) mod tests {
             title: "t".into(),
             harness: HarnessId::claude(),
             cwd: "/tmp".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,
@@ -486,12 +491,15 @@ pub(crate) mod tests {
             started_at_ms: None,
             draft: None,
             waiting_on: Vec::new(),
+            stopped_at_ms: None,
             limit: None,
             low: None,
             ran_low: false,
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,

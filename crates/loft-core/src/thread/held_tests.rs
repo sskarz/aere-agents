@@ -128,7 +128,14 @@ impl Room {
     /// Another chat, outside projects.
     async fn chat(mut self) -> Self {
         let harness = HarnessId(HarnessId::FAKE.into());
-        let new = self.core.handle(Request::CreateChat { harness }).await;
+        let new = self
+            .core
+            .handle(Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            })
+            .await;
         let Ok(Response::Thread { thread }) = new else {
             panic!("{new:?}")
         };
@@ -379,10 +386,13 @@ async fn a_yes_in_a_running_turn_waits_for_its_end() {
     let room = Room::new().await;
     room.at_work("held:push held:pull").await;
     room.allow(0).await;
+    let first = room.line()[0].queued_at_ms;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     room.allow(1).await;
-    // One message speaks for both.
+    // One message speaks for both, as new as the second.
     let line = room.line();
     assert_eq!(line.len(), 1, "{line:?}");
+    assert!(line[0].queued_at_ms > first);
     assert_eq!(line[0].from, Some(MessageFrom::Allowed));
     room.done(2).await;
     let heard = room.heard();
@@ -898,4 +908,32 @@ async fn what_is_typed_answers_the_question_and_never_the_card() {
     room.done(2).await;
     assert_eq!(room.heard(), "", "nothing was allowed");
     assert_eq!(room.open(), []);
+}
+
+#[tokio::test]
+async fn a_yes_in_an_archived_project_puts_no_agent_to_work() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    room.done(1).await;
+    let held = room.open().remove(0);
+    let project_id = thread_snapshot(&room.core, &room.id).0.project_id;
+    let archive = |archived| Request::ArchiveProject {
+        project_id: project_id.clone(),
+        archived,
+    };
+    room.ask(archive(true)).await;
+    assert!(room.answer(&held.id, DecisionKind::AllowOnce).await);
+    assert_eq!(thread_snapshot(&room.core, &room.id).1.len(), 1);
+    assert_eq!(room.line().len(), 1, "it waits there");
+    room.ask(archive(false)).await;
+    // It goes with what they write next.
+    let next = Request::SendMessage {
+        thread_id: room.id.clone(),
+        text: "and now".into(),
+        attachments: vec![],
+    };
+    room.ask(next).await;
+    room.done(3).await;
+    assert_eq!(room.line(), []);
+    assert!(room.heard().contains("push"));
 }

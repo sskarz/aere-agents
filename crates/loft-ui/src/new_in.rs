@@ -1,7 +1,8 @@
 // Changed for Aere Agents.
 //! "New thread in…": pick where a new thread goes — the current project,
 //! no project (a chat), a pinned or any other project — or add a project
-//! (new, local folder, git URL, GitHub) and start there.
+//! (only a name, a local folder, a new repository, git URL, GitHub) and
+//! start there.
 
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
@@ -37,6 +38,9 @@ enum Target {
 /// Ways to add a project.
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
+    /// A name is all it takes: the New project sheet.
+    Named,
+    /// A new repository in a folder of its own.
     New,
     Folder,
     Url,
@@ -80,18 +84,8 @@ impl Row {
     }
 }
 
-/// Open the picker. Called from the workspace's own handlers, so it reads
+/// Open the picker, taking what is typed in the chat `from` along to the new one. Called from the workspace's own handlers, so it reads
 /// the store, not the view.
-pub fn open(
-    view: Entity<WorkspaceView>,
-    store: &Entity<crate::store::AppStore>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    open_at(Step::Projects, None, view, store, window, cx)
-}
-
-/// The same, taking what is typed in the chat `from` along to the new one.
 pub fn open_moving(
     from: loft_protocol::ThreadId,
     view: Entity<WorkspaceView>,
@@ -188,6 +182,10 @@ fn open_at(
                             view.update(cx, |v, cx| v.add_project(from, window, cx));
                         });
                     }
+                    Target::Source(Source::Named) => {
+                        window.close_dialog(cx);
+                        view.update(cx, |v, cx| v.new_project(vec![], from, window, cx));
+                    }
                     Target::Source(src) => go(Step::Enter(src), window, cx),
                     Target::TogglePublish => {
                         publish.update(cx, |p, _| *p = !*p);
@@ -195,12 +193,13 @@ fn open_at(
                     }
                     Target::Submit(src, text) => {
                         window.close_dialog(cx);
+                        if src == Source::Folder {
+                            let folders = vec![text];
+                            return view
+                                .update(cx, |v, cx| v.new_project(folders, from, window, cx));
+                        }
                         let parent = store.read(cx).projects_parent();
                         let request = match src {
-                            Source::Folder => Request::AddProject {
-                                path: text,
-                                name: None,
-                            },
                             Source::New => Request::CreateProject {
                                 parent: Some(
                                     store
@@ -242,7 +241,7 @@ fn open_at(
             .placeholder(match current {
                 Step::Projects => "New thread in…",
                 Step::Sources => "Add a project from…",
-                Step::Enter(Source::New) => "Name of the new project",
+                Step::Enter(Source::New) => "Name of the new repository",
                 Step::Enter(Source::GitHub) => "owner/repo",
                 Step::Enter(Source::Folder) => "Path of a folder there (~/code/app)",
                 Step::Enter(_) => "Git URL (https or ssh)",
@@ -391,10 +390,10 @@ fn rows(
         Step::Sources => {
             let mut rows = vec![
                 Row::plain(
-                    Target::Source(Source::New),
+                    Target::Source(Source::Named),
                     "New project",
-                    "Start a new git repository from a name",
-                    IconName::FolderGit2,
+                    "",
+                    IconName::Plus,
                 ),
                 if let Some(host) = store.read(cx).remote() {
                     Row::plain(
@@ -411,6 +410,12 @@ fn rows(
                         IconName::FolderPlus,
                     )
                 },
+                Row::plain(
+                    Target::Source(Source::New),
+                    "New repository",
+                    "Start a new git repository from a name",
+                    IconName::FolderGit2,
+                ),
                 Row::plain(
                     Target::Source(Source::Url),
                     "Git URL",
@@ -449,7 +454,7 @@ fn rows(
                 Row::plain(
                     Target::Submit(Source::Folder, text.to_owned()),
                     &format!("Add {text}"),
-                    &format!("On {host}, then a new thread there"),
+                    &format!("On {host}"),
                     IconName::FolderPlus,
                 )
             }]
@@ -462,7 +467,7 @@ fn rows(
             let mut rows = vec![if text.is_empty() {
                 Row::plain(
                     Target::Source(Source::New),
-                    "Type a name for the project",
+                    "Type a name for the repository",
                     &format!("Goes in {dir}"),
                     IconName::Info,
                 )
@@ -553,7 +558,7 @@ fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
         .workspace
         .projects
         .iter()
-        .filter(|p| !store.is_chats(p))
+        .filter(|p| !store.is_chats(p) && !p.is_archived)
         .collect();
     projects.sort_by_key(|p| {
         (
@@ -566,16 +571,16 @@ fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
     let mut n = 0;
     for p in projects {
         let is_current = Some(&p.id) == current.as_ref();
-        let path = crate::workspace::tilde_path_str(&p.root_path);
+        let place = crate::workspace::folders_of(p);
         n += 1;
         rows.push(Row {
             target: Target::Project(p.id.clone()),
             name: p.name.clone(),
-            detail: Some(if is_current {
-                format!("Current · {path}")
-            } else {
-                path
-            }),
+            detail: match (is_current, place.is_empty()) {
+                (true, true) => Some("Current".to_owned()),
+                (true, false) => Some(format!("Current · {place}")),
+                (false, is_nowhere) => (!is_nowhere).then_some(place),
+            },
             shortcut: (n <= 9).then(|| project_keys(n)),
             icon: None,
             pinned: Some(pinned.contains(&p.id)),
@@ -593,7 +598,7 @@ fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
     rows.push(Row::plain(
         Target::Sources,
         "Add project…",
-        "New, local folder, git URL or GitHub",
+        "New, a folder, git URL or GitHub",
         IconName::Plus,
     ));
     rows
@@ -625,7 +630,7 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
     let badge: AnyElement = match (&row.target, row.icon) {
         (Target::Project(_), _) => match &row.project {
             Some(project) => crate::project_icon::badge(project, 22., &p),
-            None => crate::project_icon::initials_badge(&row.name, 22., &p),
+            None => div().into_any_element(),
         },
         (_, Some(icon)) => gpui_kit::component::Icon::new(icon)
             .text_color(p.muted_foreground)

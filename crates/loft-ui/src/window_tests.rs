@@ -8,6 +8,8 @@
 
 #[path = "project/window_tests.rs"]
 mod project;
+#[path = "workspace/sidebar_tests.rs"]
+mod sidebar;
 
 use super::*;
 use crate::items::built;
@@ -230,6 +232,12 @@ impl<'a> Shown<'a> {
             let turn = model.turns.last_mut().unwrap();
             (turn.status, turn.ended_at_ms) = (loft_protocol::TurnStatus::Completed, Some(2_000));
             model.items.last_mut().unwrap().status = loft_protocol::ItemStatus::Completed;
+            cx.notify();
+        });
+        self.store.update(self.cx, |store, cx| {
+            let mut threads = store.workspace.threads.iter_mut();
+            let thread = threads.find(|t| t.id == id(name)).unwrap();
+            thread.status = loft_protocol::ThreadStatus::Idle;
             cx.notify();
         });
         self.draws();
@@ -869,6 +877,8 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     });
 }
 
+#[path = "workspace/projects_tests.rs"]
+mod projects;
 #[path = "setting_up_tests.rs"]
 mod setting_up;
 

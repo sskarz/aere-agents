@@ -80,6 +80,17 @@ impl Projects {
         self.changed_chats = (!changed.is_empty()).then_some(changed);
     }
 
+    /// Leaves out the icons that a phone which was told `had` has already.
+    pub fn leave_out_icons(&mut self, had: Option<&Self>) {
+        let Some(had) = had else { return };
+        for project in &mut self.projects {
+            let mut before = had.projects.iter();
+            if before.any(|one| one.id == project.id && one.icon == project.icon) {
+                project.icon = None;
+            }
+        }
+    }
+
     /// The chats after this was said to one that had `known`.
     pub fn chats_after(&self, known: Option<&[Thread]>) -> Option<Vec<Thread>> {
         if let Some(chats) = &self.chats {

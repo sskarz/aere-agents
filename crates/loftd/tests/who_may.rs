@@ -485,7 +485,16 @@ async fn an_agents_note_is_kept_and_the_app_hears_of_it() {
     let (app, mut heard) = env.app().await;
     app.subscribe(Topic::Workspace);
     let harness = HarnessId(HarnessId::FAKE.into());
-    let chat = ask(&app, Request::CreateChat { harness }).await.unwrap();
+    let chat = ask(
+        &app,
+        Request::CreateChat {
+            harness,
+            folder: None,
+            own_copy: false,
+        },
+    )
+    .await
+    .unwrap();
     let Response::Thread { thread } = chat else {
         panic!("{chat:?}");
     };

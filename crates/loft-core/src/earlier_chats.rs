@@ -301,7 +301,7 @@ impl Core {
         if chat.own_folder && (!folder.exists() || is_in_temp()) {
             loft_config::private_dir(&folder).ok()?;
         }
-        folder.is_dir().then_some(folder)
+        (folder.is_dir() && !self.is_the_engines_own(&folder)).then_some(folder)
     }
 
     /// Where chats' own folders are made, by us or by today's app.
@@ -404,6 +404,12 @@ impl Core {
         }
         let own = Path::new(&project.root_path).join(thread.id.as_str());
         let cwd = match folder.filter(|_| is_there) {
+            // As if the person had picked it: a link put in its place later
+            // leads nowhere. (What nobody can pick is only where it runs.)
+            Some(folder) if !chat.own_folder => {
+                thread.folder = self.picked(&folder.to_string_lossy()).ok();
+                thread.folder.as_ref().map_or(folder, PathBuf::from)
+            }
             Some(folder) => folder,
             None => {
                 std::fs::create_dir_all(&own).map_err(internal)?;

@@ -505,6 +505,40 @@ async fn a_folder_that_is_gone() {
     }
 }
 
+/// It is in the folder it ran in as if the person had picked that one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_keeps_the_folder_it_ran_in() {
+    let bench = Bench::new(Keeper::default());
+    let site = bench.keeps("site", "Site", "site");
+    let link = bench.dir.join("link");
+    std::os::unix::fs::symlink(&site, &link).unwrap();
+    bench.keeps("link", "Link", "link");
+    let id = uuid::Uuid::new_v4();
+    bench.keeps("own", "Own", &format!("chats/{id}"));
+    bench.keeps("private", "Private", "home/private/kept");
+    let next = bench.page(None).await.next;
+    bench.page(next.as_deref()).await;
+    let its = Some(site.to_string_lossy().into_owned());
+    let mut threads = Vec::new();
+    for id in ["site", "link"] {
+        let thread = bench.open(id).await.unwrap();
+        assert_eq!((&thread.folder, &Some(thread.cwd.clone())), (&its, &its));
+        threads.push(thread);
+    }
+    assert_eq!(bench.open("own").await.unwrap().folder, None);
+    // Where the keys are, no agent works.
+    let private = bench.open("private").await.unwrap();
+    assert_eq!(private.folder, None);
+    assert!(Path::new(&private.cwd).starts_with(bench.dir.join("chats")));
+    // Another folder in its place isn't the one that was opened.
+    std::fs::rename(&site, bench.dir.join("moved")).unwrap();
+    std::os::unix::fs::symlink(bench.dir.join("home"), &site).unwrap();
+    for thread in &threads {
+        assert!(bench.core.check_place(thread).is_err());
+    }
+}
+
 #[tokio::test]
 async fn a_chat_that_cant_go_on_elsewhere_is_a_new_one() {
     let bench = Bench::new(Keeper {

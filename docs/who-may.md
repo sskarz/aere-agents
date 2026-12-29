@@ -90,6 +90,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `set_thread_resolved` | |
 | `rename_project` | |
 | `remove_project` | Its files stay |
+| `archive_project` | |
 | `probe_harness` | |
 | `list_models` | |
 | `list_commands` | |
@@ -160,6 +161,11 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_project` | no | limits | The same |
 | `clone_project` | no | limits | The same |
 | `rename_project` | no | yes | |
+| `new_project` | no | limits | Folders only where new projects go in, or that are worked in already |
+| `edit_project` | no | limits | The same, and those it has |
+| `archive_project` | no | yes | |
+| `look_at_folder` | no | limits | As for `new_project` |
+| `find_folders` | no | no | Looking through this computer's folders |
 | `remove_project` | no | yes | |
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
@@ -205,7 +211,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `create_chat` | no | yes | |
+| `create_chat` | no | limits | Its folder as for `new_project` |
+| `set_chat_folder` | no | limits | The same |
 | `earlier_chats` | no | no | An agent's own chats, also from its terminal: they are from anywhere on this computer |
 | `open_earlier_chat` | no | no | Only one that was listed, in the folder the agent says it ran in |
 | `rename_earlier_chat` | no | no | |
@@ -237,6 +244,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `search_threads` | no | yes | |
 | `rename_thread` | no | yes | |
 | `set_draft` | no | yes | |
+| `mark_seen` | no | yes | |
 | `set_permission_mode` | no | yes | |
 | `set_model` | no | yes | |
 | `set_effort` | no | yes | |
@@ -296,7 +304,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
-| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions. In a chat outside projects only for its folder |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions, for the folders its `thread_id` works on (none: the project's first). Another folder of the project asks again |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |

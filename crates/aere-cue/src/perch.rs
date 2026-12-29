@@ -76,7 +76,7 @@ pub struct Seen {
 }
 
 impl Seen {
-    const STILL: Seen = Seen {
+    pub(crate) const STILL: Seen = Seen {
         eyes: at(0., 0.),
         lids: 1.,
         written: 1.,

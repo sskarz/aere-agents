@@ -62,16 +62,33 @@ actions!(
         SteerMessage,
         ConnectToComputer,
         /// Find text in the conversation (`workspace/find.rs`).
-        FindInThread
+        FindInThread,
+        /// Close the innermost thing, open it again, go back (`workspace/leaving.rs`).
+        CloseInnermost,
+        ReopenChat,
+        Back,
+        CloseWindow,
+        ToggleProjectPanel,
+        SearchProject,
+        /// Whoever waits for you, else a new chat (Cue in the sidebar).
+        AskAgent
     ]
 );
 
 // The composer's recall, thread context and quoting (`workspace/compose.rs`).
 mod compose;
+mod cue_button;
 mod device_card;
 mod dictation;
 mod find;
 mod handoff;
+mod leaving;
+mod projects;
+pub(crate) use projects::{Opens, folders_of};
+mod side_lists;
+mod side_menus;
+mod side_rows;
+pub(crate) use side_rows::spaced;
 pub(crate) mod sidebar;
 mod sides;
 pub use compose::QuoteSelection;
@@ -112,13 +129,17 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::action("Quit Agentloft", Quit),
         ]),
         Menu::new("File").items([
-            MenuItem::action("New Thread", NewThread),
             MenuItem::action("New Chat", NewChat),
+            MenuItem::action("New Thread", NewThread),
             MenuItem::action("New Pane", NewTab),
             MenuItem::action("New Window", NewWindow),
             MenuItem::action("Connect to Another Computer…", ConnectToComputer),
             MenuItem::separator(),
             MenuItem::action("Add Project…", AddProject),
+            MenuItem::separator(),
+            MenuItem::action("Close", CloseInnermost),
+            MenuItem::action("Reopen Closed Chat", ReopenChat),
+            MenuItem::action("Close Window", CloseWindow),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -149,6 +170,13 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
         ]),
         Menu::new("Agent").items([MenuItem::action("Stop Turn", Interrupt)]),
     ]
+}
+
+/// What can be renamed in its row in the sidebar.
+#[derive(Clone, Debug, PartialEq)]
+enum Named {
+    Chat(ThreadId),
+    Project(ProjectId),
 }
 
 pub struct WorkspaceView {
@@ -209,20 +237,17 @@ pub struct WorkspaceView {
     pub(crate) runs_when_open: Option<(Option<ThreadId>, String)>,
     /// The empty chat whose box got the keys when it came up.
     ready_to_type: Option<ThreadId>,
-    /// The sidebar lists archived threads too.
-    show_archived: bool,
-    /// The sidebar shows the chats idle for over 12 hours too.
-    show_older: bool,
-    /// The sidebar thread whose ··· menu is open.
-    row_menu: Option<ThreadId>,
+    side_scroll: gpui_kit::ScrollHandle,
+    /// How far down the sidebar's list its chats begin, as last laid out.
+    chats_at: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// The chat whose row the sidebar scrolls to.
+    reveals: Option<ThreadId>,
     /// Sidebar threads picked together (shift-click), in sidebar order.
     multi: Vec<ThreadId>,
     /// Where a shift-click range starts: the last thread clicked.
     anchor: Option<ThreadId>,
-    /// The sidebar's thread rows as last drawn, top to bottom.
-    visible_rows: Vec<ThreadId>,
-    /// The sidebar thread being renamed in place, and its field.
-    renaming: Option<(ThreadId, Entity<InputState>, Subscription)>,
+    /// What is being renamed in its row in the sidebar, and its field.
+    renaming: Option<(Named, Entity<InputState>, Subscription)>,
     /// Threads whose messages match the sidebar search, and the search
     /// those answer.
     search_hits: HashMap<ThreadId, loft_protocol::SearchHit>,
@@ -235,6 +260,7 @@ pub struct WorkspaceView {
     /// Open the folder browser on the next render (asked for without a
     /// window at hand).
     pending_add_project: bool,
+    projects: projects::Projects,
     /// The floating mini browser, shown when an agent drives the browser
     /// while the panel isn't showing it.
     browser_preview: bool,
@@ -317,6 +343,8 @@ pub struct WorkspaceView {
     details_inset: f32,
     /// Cue, in the chat that has the focus.
     pub(crate) cue: Entity<crate::cue::CueView>,
+    /// Cue at the foot of the sidebar.
+    cue_button: Entity<cue_button::CueButton>,
     /// The card floats over the conversation (one pane) rather than
     /// docking as a column. Apart from the inset, which may be zero while
     /// it floats: the card's own width must not change the room measured.
@@ -471,6 +499,10 @@ impl WorkspaceView {
                 just_came.borrow_mut().typed(now);
             }),
         ];
+        let cue_button = {
+            let (store, view) = (store.clone(), cx.weak_entity());
+            cx.new(|cx| cue_button::CueButton::new(store, view, cx))
+        };
         let usage_card = {
             let store = store.clone();
             cx.new(|_| crate::usage_card::UsageCard::new(store))
@@ -481,8 +513,11 @@ impl WorkspaceView {
         };
         // (Whether it is open, and has a menu open, is said to the popover.)
         cx.observe(&earlier_chats, |_, _, cx| cx.notify()).detach();
+        // The app's keys work from the start, before anything is clicked.
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
-            focus: cx.focus_handle(),
+            focus,
             store,
             automations_page: None,
             inbox_page: None,
@@ -509,12 +544,11 @@ impl WorkspaceView {
             runs_when_open: None,
             ready_to_type: None,
             tucked: None,
-            show_archived: false,
-            show_older: false,
-            row_menu: None,
+            side_scroll: Default::default(),
+            chats_at: Default::default(),
+            reveals: None,
             multi: Vec::new(),
             anchor: None,
-            visible_rows: Vec::new(),
             renaming: None,
             search_hits: HashMap::new(),
             search_seq: 0,
@@ -522,6 +556,7 @@ impl WorkspaceView {
             completion_seq: 0,
             composing: Default::default(),
             pending_add_project: false,
+            projects: Default::default(),
             browser_preview: false,
             browser_preview_page: None,
             handoffs: Default::default(),
@@ -568,6 +603,7 @@ impl WorkspaceView {
                 let p = Palette::of(cx);
                 cx.new(|cx| crate::cue::CueView::new(&p, cx))
             },
+            cue_button,
             details_float: false,
             details_card: None,
             details_room: Default::default(),
@@ -575,6 +611,12 @@ impl WorkspaceView {
             dev_tab: take_dev_tab(),
             _subs: subs,
         }
+    }
+
+    /// What Cue's button shows, whether anything of him goes on, and its words.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn cue_button_shows(&self, cx: &App) -> (aere_cue::Face, bool, String) {
+        self.cue_button.read(cx).shown(cx)
     }
 
     fn update_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -659,6 +701,7 @@ impl WorkspaceView {
                 if *error {
                     // (The chat for it couldn't be made.)
                     self.runs_when_open = None;
+                    self.opens_nothing_more(cx);
                 }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
@@ -866,7 +909,7 @@ impl WorkspaceView {
             && meant.map_or(is_new, |meant| meant == id)
         {
             self.panel.update(cx, |p, cx| {
-                p.run_action(&id, "Sign in", command, window, cx)
+                p.run_action(&id, "Sign in", command, None, window, cx)
             });
         }
     }
@@ -916,6 +959,23 @@ impl WorkspaceView {
                 if let Some(id) = found.map(|p| p.id.clone()) {
                     self.store.update(cx, |s, cx| s.open_project(id, cx));
                 }
+            }
+            // `newproject[:<folder>]`: the New project sheet.
+            Some(("newproject", folder)) => {
+                self.new_project(vec![folder.to_owned()], None, window, cx);
+            }
+            None if dev == "newproject" => self.new_project(vec![], None, window, cx),
+            // `projecticon:<name>`: its page, with what its icon is picked from.
+            Some(("projecticon", name)) => {
+                let store = self.store.read(cx);
+                let found = store.workspace.projects.iter().find(|p| p.name == name);
+                if let Some(id) = found.map(|p| p.id.clone()) {
+                    self.change_icon(id, cx);
+                }
+            }
+            // `newchat`: a chat outside projects.
+            None if dev == "newchat" => {
+                (self.store).update(cx, |store, cx| store.new_chat(None, cx));
             }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
             // (`right_option`…), through AppKit like the keyboard's.
@@ -1843,7 +1903,6 @@ impl WorkspaceView {
                     self.store.update(cx, |s, cx| s.set_done(t, true, cx));
                 }
                 "palette" => crate::palette::open(cx.entity(), &self.store, window, cx),
-                "archived" => self.show_archived = true,
                 "rename" => self.start_rename(thread_id.clone(), window, cx),
                 "undo" => {
                     let last = thread
@@ -2586,7 +2645,11 @@ impl WorkspaceView {
             });
             self.observed.insert(id.clone(), sub);
         }
-        let placeholder_now = thread.read(cx).model.as_ref().map(composer_placeholder);
+        let is_put_away = self.store.read(cx).is_put_away(&id);
+        let placeholder_now = (thread.read(cx).model.as_ref()).map(|model| match is_put_away {
+            true => "This project is archived. Unarchive it to carry on.".into(),
+            false => composer_placeholder(model),
+        });
         if let Some(c) = self.composers.get(&id).cloned() {
             // Keep the placeholder in sync: a suggestion came or went, or
             // the agent changed.
@@ -2731,7 +2794,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
         steer: bool,
     ) {
-        if self.submit_while_dictating(thread_id, window, cx, steer) {
+        // (What was typed before its project was put away stays.)
+        if self.store.read(cx).is_put_away(thread_id)
+            || self.waits_for_its_folder(thread_id, steer, cx)
+            || self.submit_while_dictating(thread_id, window, cx, steer)
+        {
             return;
         }
         let typed = composer.read(cx).value().trim().to_owned();
@@ -3700,18 +3767,11 @@ impl WorkspaceView {
         let store = self.store.clone();
         let picker = cx.new(|cx| FolderPicker::new(store, window, cx));
         let sub = cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
-            if let FolderPickerEvent::Pick(path) = event {
-                let path = path.to_string_lossy().into_owned();
-                let from = from.clone();
-                this.store.update(cx, |s, cx| match from {
-                    None => s.add_project(path, cx),
-                    from => {
-                        let request = loft_protocol::Request::AddProject { path, name: None };
-                        s.make_project(request, from, cx)
-                    }
-                });
-            }
             window.close_dialog(cx);
+            if let FolderPickerEvent::Pick(path) = event {
+                let folders = vec![path.to_string_lossy().into_owned()];
+                this.new_project(folders, from.clone(), window, cx);
+            }
         });
         self._subs.push(sub);
         let focus = picker.read(cx).focus_handle(cx);
@@ -4142,7 +4202,16 @@ impl WorkspaceView {
                     .thread(selected)
                     .map(|t| t.project_id.clone())
             })
-            .or_else(|| store.workspace.projects.first().map(|p| p.id.clone()));
+            .or_else(|| {
+                let mut open = store.workspace.projects.iter().filter(|p| !p.is_archived);
+                open.next().map(|p| p.id.clone())
+            });
+        let away = (project.as_ref()).and_then(|id| store.project(id).filter(|p| p.is_archived));
+        if let Some(away) = away {
+            let words = format!("{} is archived. Unarchive it to start a thread.", away.name);
+            self.store.update(cx, |s, cx| s.fail(words, cx));
+            return;
+        }
         match project {
             Some(id) => self.store.update(cx, |s, cx| s.new_thread(id, from, cx)),
             // No window here: open the folder browser on the next render.
@@ -4515,17 +4584,42 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.renaming.as_ref().is_some_and(|(r, _, _)| *r == id) {
-            return;
-        }
         // A coordinator is called what its project is.
         let thread = self.store.read(cx).workspace.thread(&id);
         let Some(thread) = thread.filter(|t| !t.is_coordinator()) else {
             return;
         };
         let title = thread.title.clone();
-        // An older one shows.
-        self.show_older = true;
+        // It may be far down.
+        self.reveals = Some(id.clone());
+        self.rename_in_place(Named::Chat(id), title, window, cx);
+    }
+
+    /// The same for a project, in its row.
+    pub(crate) fn start_project_rename(
+        &mut self,
+        id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut projects = self.store.read(cx).workspace.projects.iter();
+        if let Some(name) = projects.find(|p| p.id == id).map(|p| p.name.clone()) {
+            self.rename_in_place(Named::Project(id), name, window, cx);
+        }
+    }
+
+    fn rename_in_place(
+        &mut self,
+        id: Named,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.renaming.as_ref().is_some_and(|(r, _, _)| *r == id) {
+            return;
+        }
+        // (One that was begun elsewhere is kept.)
+        self.finish_rename(true, cx);
         self.sidebar_open = true;
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx);
@@ -4572,17 +4666,20 @@ impl WorkspaceView {
             return;
         };
         let title = input.read(cx).value().trim().to_owned();
-        let old = self
-            .store
-            .read(cx)
-            .workspace
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.title.clone());
-        if save && !title.is_empty() && old.as_deref() != Some(title.as_str()) {
-            self.store
-                .update(cx, |s, cx| s.rename_thread(id, title, cx));
+        if save && !title.is_empty() {
+            self.store.update(cx, |s, cx| match id {
+                Named::Chat(id) => {
+                    if s.workspace.thread(&id).is_some_and(|t| t.title != title) {
+                        s.rename_thread(id, title, cx);
+                    }
+                }
+                Named::Project(id) => {
+                    let mut projects = s.workspace.projects.iter();
+                    if projects.any(|p| p.id == id && p.name != title) {
+                        s.rename_project(id, title, cx);
+                    }
+                }
+            });
         }
         cx.notify();
     }
@@ -4594,9 +4691,10 @@ impl WorkspaceView {
             .anchor
             .clone()
             .or_else(|| self.store.read(cx).selected.clone());
-        let at = |t: &ThreadId| self.visible_rows.iter().position(|r| r == t);
+        let rows = self.side_order(cx);
+        let at = |t: &ThreadId| rows.iter().position(|r| r == t);
         self.multi = match (from.as_ref().and_then(at), at(&id)) {
-            (Some(a), Some(b)) => self.visible_rows[a.min(b)..=a.max(b)].to_vec(),
+            (Some(a), Some(b)) => rows[a.min(b)..=a.max(b)].to_vec(),
             _ => vec![id.clone()],
         };
         // A project keeps its own chat: nothing that is done with several goes for it.
@@ -4873,7 +4971,8 @@ impl WorkspaceView {
                 title.filter(|(_, t)| t.is_started() || t.parent.is_some() || t.is_coordinator()),
                 |d, (project, thread)| {
                     if thread.is_coordinator() {
-                        return d.child(project_name(&project, p));
+                        let icon = self.page_icon(&project, 26., p, cx);
+                        return d.child(project_name(&project, icon, p));
                     }
                     let project = Some(project)
                         .filter(|project| !narrow && !self.store.read(cx).is_chats(project));
@@ -5210,6 +5309,7 @@ impl WorkspaceView {
                 && blank != self.ready_to_type
                 && !window.last_input_was_touch()
                 && !window.has_active_dialog(cx)
+                && !self.store.read(cx).is_put_away(&thread.read(cx).id)
             {
                 composer.update(cx, |c, cx| c.focus(window, cx));
             }
@@ -5219,6 +5319,8 @@ impl WorkspaceView {
         let pending = thread.read(cx).model.as_ref().and_then(|m| {
             (m.items.is_empty()
                 && m.thread.parent.is_none()
+                // (A chat outside projects says where it works on a line of its own.)
+                && m.thread.folder.is_none()
                 && m.thread.workspace.is_new_worktree())
             .then(|| {
                 (
@@ -5244,6 +5346,17 @@ impl WorkspaceView {
             }
             None => None,
         };
+        let chat = (thread.read(cx).model.as_ref()).map(|m| {
+            (
+                m.thread.clone(),
+                !m.items.is_empty() || m.thread.parent.is_some(),
+            )
+        });
+        let folder_line = chat
+            .as_ref()
+            .and_then(|(chat, has_begun)| self.folder_line(chat, *has_begun, p, window, cx));
+        let archived = chat.and_then(|(chat, _)| self.archived_strip(&chat.id, p, cx));
+        let is_put_away = archived.is_some();
         let fork_parent = thread
             .read(cx)
             .model
@@ -5428,7 +5541,7 @@ impl WorkspaceView {
         } else {
             column >= 620.
         };
-        let cue = self.rendering_focused.then(|| {
+        let cue = (self.rendering_focused && !is_put_away).then(|| {
             let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
             let typed = composer.read(cx).value().chars().count();
             let now = chrono::Utc::now().timestamp_millis();
@@ -5555,7 +5668,8 @@ impl WorkspaceView {
         };
 
         let drop_accent = p.accent;
-        let action = if running || model.thread.starts_again {
+        let can_stop = running || model.thread.starts_again;
+        let action = if can_stop {
             let id = thread_id.clone();
             let stop = div().size(px(11.)).rounded(px(2.)).bg(p.background);
             let tip = if stop_hint.is_empty() {
@@ -5590,7 +5704,7 @@ impl WorkspaceView {
         // Under the message box of a chat that hasn't begun: where it works.
         // (A coordinator is always in its project's.)
         let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();
-        let place = (empty && has_place).then(|| {
+        let place = (empty && has_place && folder_line.is_none()).then(|| {
             let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
             let folder = project.clone().unwrap_or_else(|| "No folder".into());
             h_flex()
@@ -5641,6 +5755,7 @@ impl WorkspaceView {
             ))
             // Its edges and corners resize the floating device.
             .on_drag_move(cx.listener(Self::resize_device_card))
+            .children(archived)
             .child(
                 div()
                     .flex_1()
@@ -5748,6 +5863,7 @@ impl WorkspaceView {
                                     .p(px(10.))
                                     .gap_2()
                                     .child(ink::sheet(p.foreground, p))
+                                    .when(is_put_away, |d| d.opacity(0.55))
                                     // While completions show, ↑/↓/⏎/⇥/esc drive them
                                     // instead of the textarea.
                                     // With nothing typed (or a recalled prompt
@@ -5887,6 +6003,7 @@ impl WorkspaceView {
                                             })
                                             .child(
                                                 Textarea::new(&composer)
+                                                    .readonly(is_put_away)
                                                     .appearance(false)
                                                     .text_base(),
                                             )
@@ -5983,8 +6100,17 @@ impl WorkspaceView {
                                                     )
                                                     .child(action),
                                             ),
-                                    ),
+                                    )
+                                    // Nothing goes on in a project that was put away. (What still
+                                    // runs there can be stopped: its button is in the corner.)
+                                    .when(is_put_away, |d| {
+                                        let corner = px(if can_stop { 52. } else { 0. });
+                                        let over = || div().absolute().left_0().occlude();
+                                        d.child(over().top_0().right_0().bottom(corner))
+                                            .child(over().bottom_0().right(corner).h(corner))
+                                    }),
                             )
+                            .children(folder_line)
                             .children(place),
                     ),
             )
@@ -6619,15 +6745,24 @@ pub(crate) fn place_of(
         }
         // Cleaned up; the next message makes a new one.
         ThreadWorkspace::Released { base, .. } => (IconName::GitMerge, Some(format!("In {base}"))),
-        // A chat's own folder has a name only the daemon reads.
+        ThreadWorkspace::NewWorkbench { parts } => {
+            (IconName::Folder, Some(format!("{} folders", parts.len())))
+        }
+        ThreadWorkspace::Workbench { parts, .. } => {
+            (IconName::Folder, Some(format!("{} folders", parts.len())))
+        }
+        // A folder that Aere made has a name only the daemon reads.
         ThreadWorkspace::Local => {
             let mut projects = store.workspace.projects.iter();
-            let in_project = projects.any(|p| p.id == thread.project_id && !store.is_chats(p));
-            let name = std::path::Path::new(&thread.cwd).file_name();
-            let name = name.filter(|_| in_project);
+            let project = projects.find(|p| p.id == thread.project_id);
+            let its_first = project.and_then(|p| p.folders.first());
+            let its_first = its_first
+                .map(|f| &f.path)
+                .filter(|path| **path == thread.cwd);
+            let folder = thread.folder.as_ref().or(its_first);
             (
                 IconName::Folder,
-                name.map(|name| name.to_string_lossy().into_owned()),
+                folder.map(|path| loft_protocol::folder_name(path).to_owned()),
             )
         }
     }
@@ -6648,13 +6783,13 @@ pub(crate) fn mark_of(
 }
 
 /// What a project's page is headed by.
-fn project_name(project: &loft_protocol::Project, p: &Palette) -> AnyElement {
+fn project_name(project: &loft_protocol::Project, icon: AnyElement, p: &Palette) -> AnyElement {
     h_flex()
         .flex_initial()
         .min_w_0()
         .gap(px(9.))
         .items_center()
-        .child(crate::project_icon::badge(project, 26., p))
+        .child(icon)
         .child(
             ink::title(20.)
                 .min_w_0()
@@ -6977,11 +7112,33 @@ impl Render for WorkspaceView {
             .child(div().absolute().size_0().track_focus(&self.focus))
             // Esc lets go of threads picked together in the sidebar.
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" && !this.multi.is_empty() {
+                if e.keystroke.key != "escape" || e.keystroke.modifiers.modified() {
+                    return;
+                }
+                if !this.multi.is_empty() {
                     this.multi.clear();
                     cx.notify();
+                } else if this.go_back(cx) {
+                    cx.stop_propagation();
                 }
             }))
+            .on_action(cx.listener(|this, _: &CloseInnermost, _, cx| this.close_innermost(cx)))
+            .on_action(cx.listener(|this, _: &ReopenChat, _, cx| {
+                this.store.update(cx, |s, cx| s.reopen_chat(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Back, _, cx| {
+                if !this.go_back(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(
+                cx.listener(|this, _: &ToggleProjectPanel, _, cx| this.toggle_project_panel(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SearchProject, window, cx| this.search_project(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &AskAgent, _, cx| this.ask_agent(cx)))
             .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(None, None, cx)))
             .on_action(cx.listener(|this, _: &NewChat, _, cx| {
                 this.store.update(cx, |s, cx| s.new_chat(None, cx))
@@ -7389,129 +7546,6 @@ pub(crate) fn mode_label(mode: Option<loft_protocol::PermissionMode>) -> &'stati
         Some(Auto) => "Auto",
         Some(FullAccess) => "Full access",
     }
-}
-
-/// Forks listed under their parent (ADR-0011), keeping the recency order
-/// among siblings. Returns `(thread, depth)`.
-/// A sidebar row: the thread, how deep it nests, and (if it has threads
-/// under it) whether they're folded, how many, and whether any is busy.
-struct Nested<'a> {
-    thread: &'a loft_protocol::Thread,
-    depth: usize,
-    under: Option<Under>,
-}
-
-#[derive(Clone, Copy)]
-struct Under {
-    folded: bool,
-    count: usize,
-    busy: bool,
-}
-
-/// Forks and spawned threads under their parents (unless detached); a
-/// folded thread's descendants are left out.
-fn nest_forks<'a>(
-    threads: Vec<&'a loft_protocol::Thread>,
-    folded: &std::collections::HashSet<ThreadId>,
-) -> Vec<Nested<'a>> {
-    let present: std::collections::HashSet<&ThreadId> = threads.iter().map(|t| &t.id).collect();
-    let parent_of = |t: &loft_protocol::Thread| {
-        t.parent
-            .as_ref()
-            .filter(|p| !p.detached)
-            .map(|p| &p.thread_id)
-            .filter(|id| present.contains(id))
-            .cloned()
-    };
-    fn descendants<'a>(
-        t: &loft_protocol::Thread,
-        all: &[&'a loft_protocol::Thread],
-        parent_of: &dyn Fn(&loft_protocol::Thread) -> Option<ThreadId>,
-        out: &mut Vec<&'a loft_protocol::Thread>,
-    ) {
-        for child in all.iter().filter(|c| parent_of(c).as_ref() == Some(&t.id)) {
-            out.push(child);
-            descendants(child, all, parent_of, out);
-        }
-    }
-    fn push<'a>(
-        t: &'a loft_protocol::Thread,
-        depth: usize,
-        all: &[&'a loft_protocol::Thread],
-        parent_of: &dyn Fn(&loft_protocol::Thread) -> Option<ThreadId>,
-        folded: &std::collections::HashSet<ThreadId>,
-        out: &mut Vec<Nested<'a>>,
-    ) {
-        let mut below = Vec::new();
-        descendants(t, all, parent_of, &mut below);
-        let is_folded = folded.contains(&t.id);
-        let under = (!below.is_empty()).then(|| Under {
-            folded: is_folded,
-            count: below.len(),
-            busy: below.iter().any(|c| {
-                matches!(
-                    c.status,
-                    ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) || c.is_waiting()
-            }),
-        });
-        out.push(Nested {
-            thread: t,
-            depth,
-            under,
-        });
-        if is_folded {
-            return;
-        }
-        for child in all.iter().filter(|c| parent_of(c).as_ref() == Some(&t.id)) {
-            push(child, depth + 1, all, parent_of, folded, out);
-        }
-    }
-    let mut out = Vec::with_capacity(threads.len());
-    for root in threads.iter().filter(|t| parent_of(t).is_none()) {
-        push(root, 0, &threads, &parent_of, folded, &mut out);
-    }
-    out
-}
-
-/// How long a thread sits idle before the sidebar folds it under "Older".
-const OLDER_AFTER_MS: i64 = 12 * 60 * 60 * 1000;
-
-/// Sidebar rows split into recent and older ones, a top-level thread and
-/// the threads under it kept together. They stay recent while any of them
-/// did something in the last 12 hours, is at work or unread, or is a draft.
-fn split_older<'a>(
-    rows: Vec<Nested<'a>>,
-    unread: &std::collections::HashSet<ThreadId>,
-    now: i64,
-) -> (Vec<Nested<'a>>, Vec<Nested<'a>>) {
-    let live = |r: &Nested| {
-        let t = r.thread;
-        now - t.updated_at_ms < OLDER_AFTER_MS
-            || t.status == ThreadStatus::Running
-            || t.needs_person()
-            || t.is_waiting()
-            || !t.is_started()
-            || unread.contains(&t.id)
-            || r.under.is_some_and(|u| u.busy)
-    };
-    let (mut recent, mut old) = (Vec::new(), Vec::new());
-    let mut family: Vec<Nested<'a>> = Vec::new();
-    let mut flush = |family: &mut Vec<Nested<'a>>| {
-        if family.iter().any(live) {
-            recent.append(family);
-        } else {
-            old.append(family);
-        }
-    };
-    for row in rows {
-        if row.depth == 0 {
-            flush(&mut family);
-        }
-        family.push(row);
-    }
-    flush(&mut family);
-    (recent, old)
 }
 
 fn now_ms() -> i64 {
@@ -8087,48 +8121,7 @@ pub(crate) fn thread_menu_items(
                     }),
             );
         }
-        // Pinned threads sit at the top of the sidebar.
-        let pinned = store.read(cx).pinned_threads.contains(&id);
-        let (s, t) = (store.clone(), id.clone());
-        menu = menu.item(
-            PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
-                .icon(if pinned {
-                    IconName::PinOff
-                } else {
-                    IconName::Pin
-                })
-                .on_click(move |_, _, cx| {
-                    let t = t.clone();
-                    s.update(cx, |s, cx| s.set_threads_pinned(&[t], !pinned, cx));
-                }),
-        );
-        let (s, t) = (store.clone(), id.clone());
-        menu = menu
-            .item(
-                PopupMenuItem::new("Open in New Pane")
-                    .icon(IconName::Columns2)
-                    .on_click(move |_, _, cx| {
-                        let id = t.clone();
-                        s.update(cx, |s, cx| s.open_pane(id, cx));
-                    }),
-            )
-            .item({
-                // For pointing an agent at this thread.
-                let raw = id.0.clone();
-                PopupMenuItem::new("Copy Thread ID")
-                    .icon(IconName::Hash)
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(raw.clone()));
-                        use gpui_kit::component::WindowExt as _;
-                        use gpui_kit::component::notification::{Notification, NotificationType};
-                        window.push_notification(
-                            Notification::new()
-                                .message("Thread ID copied")
-                                .with_type(NotificationType::Success),
-                            cx,
-                        );
-                    })
-            });
+        menu = side_menus::pin_pane_and_id(menu, &store, &id, cx);
         // What follows would end it, or make another of it.
         if is_coordinator {
             return menu;
@@ -8200,7 +8193,7 @@ pub(crate) fn thread_menu_items(
         let (s, t) = (store.clone(), id.clone());
         let (s2, t2, title2) = (store.clone(), id.clone(), title.clone());
         let (words, icon) = match (is_projects, is_done) {
-            (false, _) => ("Archive", IconName::Archive),
+            (false, _) => ("Close Chat", IconName::X),
             (true, false) => ("Resolve", IconName::Check),
             (true, true) => ("Reopen", IconName::RotateCcw),
         };
@@ -8317,8 +8310,8 @@ fn bulk_menu_items(
                 }),
         )
         .item(
-            PopupMenuItem::new(format!("Archive ({n})"))
-                .icon(IconName::Archive)
+            PopupMenuItem::new(format!("Close ({n})"))
+                .icon(IconName::X)
                 .on_click(move |_, _, cx| {
                     for id in &i2 {
                         let id = id.clone();
@@ -8549,9 +8542,9 @@ fn confirm_archive(
         let dialog = dialog.centered();
         let (store, thread_id) = (store.clone(), thread_id.clone());
         dialog
-            .title("Archive thread?")
+            .title("Close this chat?")
             .child(format!(
-                "{reason}. Archiving removes the worktree and discards them; the branch is kept."
+                "{reason}. Closing removes the worktree and discards them; the branch is kept."
             ))
             .footer(
                 DialogFooter::new()
@@ -8564,13 +8557,13 @@ fn confirm_archive(
                             Button::new("ok")
                                 .cursor_pointer()
                                 .danger()
-                                .label("Archive anyway"),
+                                .label("Close anyway"),
                         ),
                     ),
             )
             .on_ok(move |_, _, cx| {
                 let t = thread_id.clone();
-                store.update(cx, |s, cx| s.archive_thread(t, true, cx));
+                store.update(cx, |s, cx| s.close_chat(t, true, cx));
                 true
             })
     });

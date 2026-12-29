@@ -37,6 +37,7 @@ aere-wire.workspace = true
 url.workspace = true
 uuid.workspace = true
 loft-protocol.workspace = true
+unicode-normalization.workspace = true
 loft-view.workspace = true
 loft-client.workspace = true
 loft-config.workspace = true

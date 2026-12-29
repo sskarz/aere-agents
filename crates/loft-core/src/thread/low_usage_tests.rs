@@ -1177,6 +1177,7 @@ async fn whoever_presses_stop_stops_a_switch_too() {
         assert_eq!(status(), if text == "limit" { "error" } else { "idle" });
         assert_eq!(d.sent(), [format!("claude (null): {text}")]);
         assert_eq!(d.thread().harness.as_str(), CLAUDE);
+        assert!(d.thread().stopped_at_ms.is_some());
     }
 }
 
@@ -3304,7 +3305,14 @@ async fn a_plain_chat_goes_on_in_plain_words() {
     for when_low in ["ask", "most_left"] {
         let mut d = desk(when_low, &agents, |c| c.threads.resume_at_reset = true).await;
         let harness = HarnessId(CLAUDE.into());
-        let made = d.ask(Request::CreateChat { harness }).await.unwrap();
+        let made = d
+            .ask(Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            })
+            .await
+            .unwrap();
         let Response::Thread { thread } = made else {
             panic!("{made:?}")
         };
@@ -3394,6 +3402,43 @@ async fn an_agents_own_turn_gets_no_more_rights_at_the_reset() {
     assert_eq!(d.core.resume_due(reset() + 60_000), None);
     d.turns(5).await;
     assert!(d.sent().pop().unwrap().ends_with(CARRY_ON));
+}
+
+/// The person stopped it, and its agent began one more turn by itself: at the
+/// reset nothing goes on that they haven't asked for since.
+#[tokio::test]
+async fn nothing_goes_on_at_the_reset_after_a_stop() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.send("background").await;
+    d.turns(1).await;
+    d.begins(2).await;
+    d.is_through().await;
+    d.stop().await;
+    d.turns(2).await;
+    d.begins(3).await;
+    d.ends_at_limit(3).await;
+    d.until(|t, _| t.limit.is_some()).await;
+    assert!(!d.thread().limit.unwrap().resume);
+    assert!(d.core.is_stopped(&d.thread));
+}
+
+/// Stopped while its agent was about to start again: that is a stop too.
+#[tokio::test]
+async fn a_stop_before_it_starts_again_is_written_down() {
+    let d = desk_waiting(None, NEVER, "ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.starts_again_after("background").await;
+    assert!(!d.core.is_stopped(&d.thread));
+    d.stop().await;
+    assert!(d.core.is_stopped(&d.thread));
+    d.heard("claude: ended").await;
+    d.send("two").await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(2).await;
+    assert_eq!(d.thread().stopped_at_ms, None);
+    assert!(!d.core.is_stopped(&d.thread));
 }
 
 /// What the next agent isn't to be sent without the person holds up nothing
@@ -3765,4 +3810,23 @@ async fn the_person_is_told_which_threads_a_new_coordinator_cant_write_to() {
     );
     d.pick(CLAUDE).await;
     assert_eq!(warned(&d).len(), 1);
+}
+
+#[tokio::test]
+async fn nobody_takes_over_in_an_archived_project() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.send("wait for the limit").await;
+    let project_id = d.thread().project_id;
+    let archive = Request::ArchiveProject {
+        project_id,
+        archived: true,
+    };
+    d.ask(archive).await.unwrap();
+    d.go.notify_one();
+    d.turns(1).await;
+    d.looks(1).await;
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.low), (CLAUDE, None));
+    assert_eq!(d.handoffs().len(), 0);
 }
