@@ -5720,52 +5720,36 @@ impl WorkspaceView {
                                     )
                                     .children(self.dictation_preview(&thread_id, p))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    // In a narrow column the
-                                                    // model's name gives way,
-                                                    // never the send button.
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .child({
-                                                        let id = thread_id.clone();
-                                                        icon_button(
-                                                            "attach",
-                                                            IconName::Plus,
-                                                            p,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.pick_images(id.clone(), cx)
-                                                            }),
-                                                        )
-                                                    })
-                                                    .child(choices),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .flex_none()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .when(roomy && offers_suggestion, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .text_sm()
-                                                                .text_color(p.muted_foreground)
-                                                                .child(crate::keymap::display(
-                                                                    "tab",
-                                                                )),
-                                                        )
-                                                    })
-                                                    .children(
-                                                        self.dictation_controls(&thread_id, p, cx),
+                                        choices.bar(
+                                            {
+                                                let id = thread_id.clone();
+                                                icon_button(
+                                                    "attach",
+                                                    IconName::Plus,
+                                                    p,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.pick_images(id.clone(), cx)
+                                                    }),
+                                                )
+                                            },
+                                            h_flex()
+                                                .flex_none()
+                                                .gap_2()
+                                                .items_center()
+                                                .when(roomy && offers_suggestion, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(p.muted_foreground)
+                                                            .child(crate::keymap::display("tab")),
                                                     )
-                                                    .child(action),
-                                            ),
+                                                })
+                                                .children(
+                                                    self.dictation_controls(&thread_id, p, cx),
+                                                )
+                                                .child(action)
+                                                .into_any_element(),
+                                        ),
                                     ),
                             )
                             .children(place)
@@ -6922,8 +6906,10 @@ fn round_button(
     p: &Palette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
+    let button = div().id(id);
+    #[cfg(all(test, feature = "test-support"))]
+    let button = button.debug_selector(|| id.into());
+    button
         .flex_none()
         .size(px(34.))
         .rounded_full()

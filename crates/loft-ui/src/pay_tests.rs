@@ -277,3 +277,102 @@ fn the_name_gives_way_and_the_tag_stays_whole(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// Of two lines the first has the whole width of the box: nothing stands beside it.
+#[gpui::test]
+fn two_lines_use_the_whole_box(cx: &mut TestAppContext) {
+    let (mut app, _engine) = with_a_chat(cx);
+    is_on(&mut app, "opencode", Some("a/opus"));
+    app.state("chat").update(app.cx, |state, _| {
+        let thread = &mut state.model.as_mut().unwrap().thread;
+        thread.effort = Some("high".into());
+        thread.permission_mode = Some(loft_protocol::PermissionMode::AcceptEdits);
+    });
+    let four = [
+        "choice-agent",
+        "choice-model",
+        "choice-permissions",
+        "choice-thinking",
+    ];
+    let mut lines = 1;
+    let mut reached = 0.;
+    for width in (380..1300).rev().step_by(20) {
+        app.cx.simulate_resize(size(px(width as f32), px(800.)));
+        app.draws();
+        let bounds =
+            |app: &mut Shown, name: &str| app.cx.debug_bounds(name.to_owned().leak()).unwrap();
+        let send = bounds(&mut app, "send");
+        let at: Vec<_> = four.map(|name| bounds(&mut app, name)).into();
+        let last = at[3];
+        assert!(last.right() <= send.left(), "at {width}");
+        assert!(
+            (last.center().y - send.center().y).abs() < px(3.),
+            "at {width}"
+        );
+        let over: Vec<_> = at.iter().filter(|it| it.bottom() <= last.top()).collect();
+        let now = 1 + usize::from(!over.is_empty());
+        assert!(now >= lines, "never fewer lines with less room: {width}");
+        lines = now;
+        if let Some(end) = over.last() {
+            assert!(end.right() <= send.right(), "at {width}");
+            assert_eq!(over[0].left(), at[over.len()].left(), "one under the other");
+            reached = f32::max(reached, f32::from(end.right() - send.left()));
+        }
+    }
+    assert_eq!(lines, 2);
+    assert!(reached > 0., "over the send button too");
+}
+
+/// A long list opens at the model in use, under the heading that says what pays for it, each time.
+#[gpui::test]
+fn the_list_opens_at_the_model_with_its_heading(cx: &mut TestAppContext) {
+    let (mut app, engine) = with_a_chat(cx);
+    let of = |company: &str, many: usize, pay: Pay| {
+        let one = |n| {
+            let id = format!("{company}/{n}");
+            let name = format!("{company} / Model {n}");
+            model(&id, &name, Some(company), Some(pay.clone()))
+        };
+        (0..many).map(one).collect::<Vec<_>>()
+    };
+    let mut all = of("First", 20, Pay::api_key());
+    all.extend(of("Second", 10, Pay::named_plan("Go plan")));
+    all.extend(of("Third", 40, Pay::balance("Balance")));
+    all.extend(of("Fourth", 900, Pay::api_key()));
+    all.extend(of("Fifth", 20, Pay::api_key()));
+    engine.borrow_mut().models.insert("opencode".into(), all);
+    let shows = |app: &mut Shown, name: &str| {
+        let list = app.cx.debug_bounds("picks").unwrap();
+        let row = app.cx.debug_bounds(name.to_owned().leak());
+        row.is_some_and(|row| {
+            row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5)
+        })
+    };
+    for (model, heading, row) in [
+        ("Third/2", "models of Third", "✓ Model 2"),
+        ("Fifth/7", "models of Fifth", "✓ Model 7"),
+        ("Second/8", "models of Second", "✓ Model 8"),
+        ("First/0", "models of First", "✓ Model 0"),
+        // Going back up after it was scrolled down.
+        ("Second/0", "models of Second", "✓ Model 0"),
+    ] {
+        is_on(&mut app, "opencode", Some(model));
+        app.clicks("choice-model");
+        app.draws();
+        assert!(shows(&mut app, row), "{model}");
+        assert!(shows(&mut app, heading), "{model}");
+        app.clicks("choice-model");
+    }
+    // Its heading is too far up: the model alone.
+    is_on(&mut app, "opencode", Some("Third/39"));
+    app.clicks("choice-model");
+    app.draws();
+    assert!(shows(&mut app, "✓ Model 39"));
+    assert!(!shows(&mut app, "models of Third"));
+    // ↓ goes on from there, past what was drawn until now.
+    for _ in 0..60 {
+        app.cx.simulate_keystrokes("down");
+    }
+    app.draws();
+    assert!(shows(&mut app, "Model 59"));
+}

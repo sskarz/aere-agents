@@ -319,16 +319,25 @@ impl Core {
                 let mut models = core.known_models(&harness);
                 let (env, binary) = core.asked_with(&harness).await;
                 let agent = agent.clone();
+                // (One that doesn't answer leaves nothing of last time's:
+                // better no tag than an old one.)
                 let said = tokio::task::spawn_blocking(move || {
                     agent.say_who_pays(&env, binary, &mut models)?;
                     anyhow::Ok(models)
                 })
                 .await;
-                match said {
-                    Ok(Ok(models)) => core.put_pays(&harness, models, before),
-                    Ok(Err(err)) => tracing::warn!(agent = %harness, "who pays: {err:#}"),
-                    Err(err) => tracing::warn!(agent = %harness, "who pays: {err}"),
-                }
+                let said = match said {
+                    Ok(Ok(models)) => Some(models),
+                    Ok(Err(err)) => {
+                        tracing::warn!(agent = %harness, "who pays: {err:#}");
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(agent = %harness, "who pays: {err}");
+                        None
+                    }
+                };
+                core.put_pays(&harness, said, before);
                 if core.asked(&harness) {
                     break;
                 }
@@ -358,13 +367,15 @@ impl Core {
         (agent_env(&env, &config), binary)
     }
 
-    /// `asked_at`: the account it was asked with ([`WhoPays::changed`]). If
+    /// `said`: nothing if it didn't answer. `asked_at`: the account it was asked with ([`WhoPays::changed`]). If
     /// somebody signed in or out meanwhile, whoever lists the models next has
     /// it asked again.
-    fn put_pays(&self, harness: &HarnessId, said: Vec<ModelInfo>, asked_at: u64) {
-        let said = said.into_iter();
-        let said = said.map(|m| (m.id, m.pay.map(|pay| self.with_source(harness, pay))));
-        let said: Vec<_> = said.collect();
+    fn put_pays(&self, harness: &HarnessId, said: Option<Vec<ModelInfo>>, asked_at: u64) {
+        let said = said.map(|said| {
+            let said = said.into_iter();
+            let said = said.map(|m| (m.id, m.pay.map(|pay| self.with_source(harness, pay))));
+            said.collect::<Vec<_>>()
+        });
         let changed = {
             let mut all = lock(&self.models);
             {
@@ -373,7 +384,10 @@ impl Core {
                 if agent.changed != asked_at {
                     return;
                 }
-                agent.by_model.extend(said);
+                match said {
+                    Some(said) => agent.by_model.extend(said),
+                    None => agent.by_model.clear(),
+                }
             }
             let models = all.get_mut(harness.as_str());
             models.is_some_and(|models| {

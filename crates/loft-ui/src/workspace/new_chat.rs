@@ -3,7 +3,7 @@
 
 use super::header::{self, Renames};
 use super::*;
-use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Wide};
+use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicker, Room, Wide};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
@@ -477,7 +477,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The agent, its model, what it may do and how hard it thinks, in as many words as there is room for.
+    /// The agent, its model, what it may do and how hard it thinks, in as many words as there is room for: one line of them or two.
     pub(super) fn choices(
         &mut self,
         thread: &loft_protocol::Thread,
@@ -485,7 +485,7 @@ impl WorkspaceView {
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Choices {
         let picker = self.model_picker_for(&thread.id, window, cx);
         let store = self.store.read(cx);
         let agents = store.available_harnesses_all();
@@ -509,16 +509,21 @@ impl WorkspaceView {
                 }),
             })
             .collect();
-        let measured = picker.read(cx).room.clone();
-        let room = match measured.get() {
-            0. => room,
-            measured => measured,
+        let kept = picker.read(cx).room.clone();
+        let measured = kept.get();
+        let room = if measured.last > 0. {
+            measured
+        } else {
+            Room {
+                last: room,
+                first: room,
+            }
         };
         let plan = model_picker::plan(&wide, room);
         let open = self.picker_open.as_ref();
         let open = open.filter(|(id, _)| self.rendering_focused && *id == thread.id);
         let open = open.map(|(_, menu)| *menu);
-        let lines: Vec<AnyElement> = (plan.lines.iter())
+        let lines = (plan.lines.iter())
             .map(|line| {
                 let line = line.iter().filter_map(|(menu, width)| {
                     let choice = all.iter().find(|choice| choice.menu == *menu)?;
@@ -542,32 +547,75 @@ impl WorkspaceView {
                     .into_any_element()
             })
             .collect();
-        v_flex()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .gap(px(2.))
-            .children(lines)
-            .child(
-                gpui_kit::canvas(
-                    move |bounds, window, _| {
-                        let now = f32::from(bounds.size.width);
-                        if (measured.get() - now).abs() > 0.5 {
-                            measured.set(now);
-                            header::draws_again(window);
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
+        Choices { lines, room: kept }
+    }
+}
+
+/// The four choices as they stand in the bar: one line of them or two.
+pub(super) struct Choices {
+    lines: Vec<AnyElement>,
+    room: Rc<Cell<Room>>,
+}
+
+impl Choices {
+    /// The bar under the message: + (`add`, a square of [`ADD`]) and the choices, and what stands `beside` the last line of them.
+    pub(super) fn bar(mut self, add: AnyElement, beside: AnyElement) -> AnyElement {
+        const AFTER_ADD: f32 = 4.;
+        let measures = |takes: fn(&mut Room, f32)| {
+            let room = self.room.clone();
+            let measure = move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+                                window: &mut Window,
+                                _: &mut App| {
+                let mut now = room.get();
+                takes(&mut now, f32::from(bounds.size.width));
+                if now.is_other(room.get()) {
+                    room.set(now);
+                    header::draws_again(window);
+                }
+            };
+            gpui_kit::canvas(measure, |_, _, _, _| {})
                 .absolute()
                 .top_0()
                 .left_0()
-                .size_full(),
+                .size_full()
+        };
+        let whole = measures(|room, wide| room.first = wide - ADD - AFTER_ADD);
+        let left = measures(|room, wide| room.last = wide);
+        let last = self.lines.pop();
+        let row = || h_flex().gap(px(AFTER_ADD)).items_center();
+        // In a narrow column the model's name gives way, never the send button.
+        let choices = |line: Option<AnyElement>| {
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .children(line)
+        };
+        let (first, before_last) = match self.lines.pop() {
+            Some(first) => (
+                Some(row().child(add).child(choices(Some(first)))),
+                div().flex_none().size(px(ADD)).into_any_element(),
+            ),
+            None => (None, add),
+        };
+        v_flex()
+            .relative()
+            .gap(px(2.))
+            .children(first)
+            .child(
+                row()
+                    .child(before_last)
+                    .child(choices(last).child(left))
+                    .child(div().flex_none().ml(px(4.)).child(beside)),
             )
+            .child(whole)
             .into_any_element()
     }
 }
 
+/// How wide and high the + is.
+pub(super) const ADD: f32 = 30.;
 /// How big the words of a choice are.
 const WORDS: f32 = 13.5;
 
