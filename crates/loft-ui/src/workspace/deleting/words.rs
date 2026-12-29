@@ -130,6 +130,23 @@ fn files_kept(takes: &Takes) -> Option<String> {
     })
 }
 
+/// The files in chats' own folders, and whether there are more than that.
+pub fn files_of<'a>(all: impl IntoIterator<Item = &'a Loses>) -> (u32, bool) {
+    let add =
+        |(files, has_more), loses: &Loses| (files + loses.files, has_more | loses.has_more_files);
+    all.into_iter().fold((0, false), add)
+}
+
+/// Those go with a chat that is deleted.
+fn files_go(loses: &Loses) -> Option<String> {
+    match files_of([loses]) {
+        (0, _) => None,
+        (1, false) => Some("Its file is deleted with it.".into()),
+        (n, false) => Some(format!("Its {n} files are deleted with it.")),
+        (n, true) => Some(format!("Its files, more than {n}, are deleted with it.")),
+    }
+}
+
 /// "Delete t3? … Its artifacts stay.", for what isn't a project.
 pub fn question(going: &[Going]) -> String {
     let [one] = going else {
@@ -153,7 +170,10 @@ pub fn question(going: &[Going]) -> String {
     });
     said.extend(loss(called, &takes.loses));
     match called {
-        Called::Chat { .. } => said.extend(own_copies(&takes.keepers)),
+        Called::Chat { .. } => {
+            said.extend(files_go(&takes.loses));
+            said.extend(own_copies(&takes.keepers));
+        }
         Called::Thread { .. } => {
             said.push("Its artifacts stay.".into());
             said.extend(files_kept(takes));
@@ -186,6 +206,14 @@ fn question_of_several(going: &[Going]) -> String {
         )),
     }
     said.extend(starts_over(sum(|l| l.unsaved)));
+    match files_of(going.iter().map(|one| &one.takes.loses)) {
+        (0, _) => {}
+        (1, false) => said.push("Their file is deleted with them.".into()),
+        (n, false) => said.push(format!("Their {n} files are deleted with them.")),
+        (n, true) => said.push(format!(
+            "Their files, more than {n}, are deleted with them."
+        )),
+    }
     said.join(" ")
 }
 
@@ -234,8 +262,10 @@ impl Line {
 }
 
 /// "Deleted “Fix export”. Codex keeps its own copy.", or that it goes too.
+/// `files`: those that go too.
 pub fn line(
     called: &[Called],
+    files: (u32, bool),
     copies_kept: u32,
     keepers: &[HarnessId],
     deleters: &[HarnessId],
@@ -245,7 +275,7 @@ pub fn line(
     let mut line = match called {
         [Called::Chat { title, .. }] => {
             let title = title.trim();
-            let most = if kept.is_some() {
+            let most = if kept.is_some() || files.0 > 0 {
                 ON_FULL_LINE
             } else {
                 ON_LINE
@@ -271,6 +301,14 @@ pub fn line(
         }
         several => Line::plain(format!("Deleted {} chats", several.len())),
     };
+    let its = if called.len() == 1 { "its " } else { "" };
+    match files {
+        (0, _) => {}
+        (1, false) if called.len() > 1 => line.after.push_str(" and 1 file"),
+        (1, false) => line.after.push_str(" and its file"),
+        (n, false) => line.after.push_str(&format!(" and {its}{n} files")),
+        (n, true) => (line.after).push_str(&format!(" and more than {n} files")),
+    }
     if copies_kept > 0 {
         let copies = some(copies_kept, "copy", "copies");
         line.after.push_str(&format!(" · {copies} kept"));
@@ -344,7 +382,8 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
     });
     let mut keeps = vec![
         "Your folders and everything in them".to_owned(),
-        "Branches the threads made (aere/…) in your repos".into(),
+        // (With its copy one goes whose work is in the project already.)
+        "Branches the threads made (aere/…) in your repos that aren't merged yet".into(),
     ];
     let own = names(&takes.keepers).into_iter();
     keeps.extend(own.map(|agent| format!("{agent}’s own copies of its chats")));
@@ -512,11 +551,12 @@ mod tests {
     #[test]
     fn the_line_says_what_went_and_what_stays() {
         let codex = [HarnessId("codex".into())];
-        let whole =
-            |called: &[Called], copies, keepers: &[_]| line(called, copies, keepers, &[]).whole();
+        let whole = |called: &[Called], copies, keepers: &[_]| {
+            line(called, (0, false), copies, keepers, &[]).whole()
+        };
         assert_eq!(whole(&[chat("Fix export")], 0, &[]), "Deleted “Fix export”");
         assert_eq!(
-            line(&[chat("Fix export")], 0, &[], &[]).struck,
+            line(&[chat("Fix export")], (0, false), 0, &[], &[]).struck,
             "Fix export"
         );
         assert_eq!(
@@ -538,8 +578,9 @@ mod tests {
     fn the_line_says_that_the_agents_own_goes_too() {
         let [codex, opencode] = ["codex", "opencode"].map(|id| HarnessId(id.into()));
         let one = [codex.clone()];
-        let whole =
-            |called: &[Called], copies, deleters: &[_]| line(called, copies, &[], deleters).whole();
+        let whole = |called: &[Called], copies, deleters: &[_]| {
+            line(called, (0, false), copies, &[], deleters).whole()
+        };
         assert_eq!(
             whole(&[chat("Fix export")], 0, &one),
             "Deleted “Fix export”. Codex deletes its own copy too."
@@ -565,8 +606,63 @@ mod tests {
             "Deleted t3 · 1 copy kept. Codex deletes its own chat too."
         );
         // What stays is what counts.
-        let both = line(&[chat("a")], 0, &one, &one).whole();
+        let both = line(&[chat("a")], (0, false), 0, &one, &one).whole();
         assert_eq!(both, "Deleted “a”. Codex keeps its own copy.");
+    }
+
+    #[test]
+    fn files_that_go_with_a_chat_are_counted() {
+        let files = |files, has_more_files| {
+            loses(Loses {
+                files,
+                has_more_files,
+                ..Loses::default()
+            })
+        };
+        let codex = [HarnessId("codex".into())];
+        let mut takes = files(3, false);
+        takes.keepers = codex.to_vec();
+        let one = going(chat("Fix export"), takes);
+        assert_eq!(
+            question(std::slice::from_ref(&one)),
+            "Delete “Fix export”? Its 3 files are deleted with it. Codex keeps its own copy."
+        );
+        let asked = |of| question(&[going(chat("a"), of)]);
+        assert_eq!(
+            asked(files(1, false)),
+            "Delete “a”? Its file is deleted with it."
+        );
+        assert_eq!(
+            asked(files(50_000, true)),
+            "Delete “a”? Its files, more than 50000, are deleted with it."
+        );
+        let two = [one, going(chat("b"), files(1, false))];
+        assert_eq!(
+            question(&two),
+            "Delete 2 chats? Their 4 files are deleted with them."
+        );
+        let whole =
+            |called: &[Called], files, keepers: &[_]| line(called, files, 0, keepers, &[]).whole();
+        let fix = [chat("Fix export")];
+        assert_eq!(
+            whole(&fix, (1, false), &[]),
+            "Deleted “Fix export” and its file"
+        );
+        assert_eq!(
+            whole(&fix, (3, false), &codex),
+            "Deleted “Fix export” and its 3 files. Codex keeps its own copy."
+        );
+        assert_eq!(
+            whole(&fix, (9, true), &[]),
+            "Deleted “Fix export” and more than 9 files"
+        );
+        assert_eq!(
+            line(&fix, (3, false), 0, &[], &codex).whole(),
+            "Deleted “Fix export” and its 3 files. Codex deletes its own copy too."
+        );
+        let both = [chat("a"), chat("b")];
+        assert_eq!(whole(&both, (1, false), &[]), "Deleted 2 chats and 1 file");
+        assert_eq!(whole(&both, (4, false), &[]), "Deleted 2 chats and 4 files");
     }
 
     #[test]
@@ -606,7 +702,7 @@ mod tests {
             sheet.keeps,
             [
                 "Your folders and everything in them",
-                "Branches the threads made (aere/…) in your repos",
+                "Branches the threads made (aere/…) in your repos that aren't merged yet",
                 "Codex’s own copies of its chats",
             ]
         );

@@ -300,6 +300,7 @@ impl Core {
                 }
                 chats.deleted.remove(&key);
             }
+            self.deleting.closes.notify_waiters();
             return self.hides(&key.0, &key.1, false);
         }
         self.listed_chat(&key.0, &key.1)?;
@@ -337,6 +338,7 @@ impl Core {
             _ => return,
         }
         self.stays_hidden(&key.0, &key.1);
+        self.deleting.closes.notify_waiters();
         self.agent_deletes(key.0, key.1).await;
     }
 
@@ -353,6 +355,12 @@ impl Core {
                 push(&mut ours.hidden, id.to_owned());
             }
         })
+    }
+
+    /// Whether Undo can still bring one back.
+    pub(crate) fn has_chats_to_take_back(&self) -> bool {
+        let chats = lock(&self.earlier_chats);
+        chats.deleted.values().any(|fate| *fate != Fate::Goes)
     }
 
     /// The engine stops, and with it Undo: these go now.

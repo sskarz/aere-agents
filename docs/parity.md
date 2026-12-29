@@ -99,7 +99,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Has it** (`loft-core/src/deleting.rs`, `ui/workspace/deleting.rs`), also for several picked rows. The Undo button has no flourish of its own | – | no |
+| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Has it** (`loft-core/src/deleting.rs`, `ui/workspace/deleting.rs`), also for several picked rows. It also names the files in a chat's own folder, which today's app deletes without a word. The Undo button has no flourish of its own | – | no |
 | Delete Project…: exact numbers, keep the copies, Undo (`Projects/ProjectDeleteSheet.swift`) | **Has it** (`ui/workspace/deleting.rs`); it also counts automations, which today's app doesn't have | – | no |
 | Start a New Coordinator Chat | **Has it** (the project's menu) | – | no |
 | Resolve and reopen a thread | **Has it** | – | no |

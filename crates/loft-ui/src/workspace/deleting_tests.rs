@@ -316,6 +316,32 @@ fn a_chat_goes_at_once_and_undo_brings_it_back(cx: &mut TestAppContext) {
     assert!(!app.sees("undo toast"));
 }
 
+/// The files its agent made go with it: the person is told, though nothing else would ask.
+#[gpui::test]
+fn an_idle_chat_with_files_is_asked_about(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 9)]);
+    let files = Loses {
+        files: 2,
+        ..Loses::default()
+    };
+    let takes = Takes {
+        loses: files,
+        ..Takes::default()
+    };
+    engine.borrow_mut().takes.insert("b".into(), takes);
+    app.deletes_chats(&["b"], &engine);
+    let asked = app.question();
+    assert_eq!(
+        asked.as_deref(),
+        Some("Delete “b”? Its 2 files are deleted with it.")
+    );
+    assert!(app.sees("chat b"));
+    app.plays(701);
+    app.answers_with("delete yes", &engine);
+    assert_eq!(app.lines(), ["Deleted “b” and its 2 files [Undo · 8]"]);
+}
+
 #[gpui::test]
 fn the_line_says_when_the_agents_own_copy_goes_too(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);

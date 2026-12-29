@@ -8539,6 +8539,97 @@ async fn a_fork_to_another_agent_may_do_no_more_than_its_thread() {
     assert_eq!(there, (Some(Auto), Some("auto".into()), false));
 }
 
+async fn fork_of(p: &Played) -> Thread {
+    let fork = Request::ForkThread {
+        thread_id: p.thread.id.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    match p.core.handle(fork).await.unwrap() {
+        Response::Forked { thread, .. } => thread,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Where the turn ends that it was forked in, its agent says only later.
+#[tokio::test]
+async fn a_fork_of_a_thread_at_work_goes_on_from_the_end_of_that_turn() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    let at = |marker: &str| HarnessEvent::TurnMarker {
+        native_turn: marker.into(),
+    };
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("first");
+    let SessionCommand::StartTurn(_) = s.command().await else {
+        panic!("not a message")
+    };
+    s.says(vec![HarnessEvent::TurnStarted]);
+    p.until(|t, _| t.native_session_id.is_some()).await;
+    let forks = [fork_of(&p).await, fork_of(&p).await];
+    s.says(vec![at("end"), completed()]);
+    p.until(turn_done).await;
+    p.send("and more").await;
+    s.turn(vec![at("later")]).await;
+    p.until(|_, turns| turns.len() == 2 && turns[1].status.is_terminal())
+        .await;
+
+    // Also once that one is gone.
+    for (fork, is_there) in forks.iter().zip([true, false]) {
+        if !is_there {
+            p.core.delete_thread(&p.thread.id).await.unwrap();
+        }
+        p.core
+            .handle(says(&fork.id, "And then?", None))
+            .await
+            .unwrap();
+        let cfg = p.session().await.cfg;
+        let from = (cfg.fork_from.as_deref(), cfg.fork_at.as_deref());
+        assert_eq!(from, (Some("first"), Some("end")), "{is_there}");
+    }
+}
+
+/// A fork's agent has all of the chat, but another one was never there.
+#[tokio::test]
+async fn a_fork_that_gets_another_agent_first_brings_what_was_said() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("Paint the shed green").await;
+    let mut s = p.session().await;
+    s.ready("first");
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    let fork = fork_of(&p).await;
+    assert_eq!(
+        fork.parent.as_ref().unwrap().kind,
+        loft_protocol::ForkKind::Native
+    );
+    let other = Request::SetThreadHarness {
+        thread_id: fork.id.clone(),
+        harness: HarnessId(HarnessId::CLAUDE.into()),
+        model: None,
+        effort: None,
+    };
+    p.core.handle(other).await.unwrap();
+    let parent = p.core.load_thread(&fork.id).unwrap().parent.unwrap();
+    assert_eq!(
+        (parent.kind, parent.source),
+        (loft_protocol::ForkKind::Handoff, None)
+    );
+    p.core.delete_thread(&p.thread.id).await.unwrap();
+
+    p.core
+        .handle(says(&fork.id, "And the door?", None))
+        .await
+        .unwrap();
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.fork_from, None);
+    let told = s.turn(vec![]).await.text;
+    assert!(told.contains("Paint the shed green"), "{told}");
+    assert!(told.ends_with("And the door?"), "{told}");
+}
+
 /// Full access let the project's files in unasked. An agent that says it
 /// works in less starts again, and the person is asked.
 #[tokio::test]
