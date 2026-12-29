@@ -41,11 +41,6 @@ impl Shown<'_> {
         self.sees("project settings")
     }
 
-    fn keys(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
-        self.settles();
-    }
-
     /// Someone, here or elsewhere, changed the project.
     fn becomes(&mut self, change: impl FnOnce(&mut Vec<loft_protocol::Project>)) {
         self.store.update(self.cx, |store, cx| {
