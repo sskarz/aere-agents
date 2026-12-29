@@ -43,13 +43,44 @@ pub(crate) fn local_time(at: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-fn reset_time(iso: &str) -> Option<String> {
+type Utc = chrono::DateTime<chrono::Utc>;
+
+/// (What an agent says may be any number, and at the end of all days there is no local time.)
+fn unix_at(secs: i64) -> Option<Utc> {
+    const YEAR_9999: i64 = 253_000_000_000;
+    let secs = (0..YEAR_9999).contains(&secs).then_some(secs)?;
+    chrono::DateTime::from_timestamp(secs, 0)
+}
+
+fn reset_at(iso: &str) -> Option<Utc> {
     let at = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
-    Some(local_time(at.with_timezone(&chrono::Utc)))
+    unix_at(at.timestamp())
+}
+
+/// "4 PM", "Sat 4:30 PM" (within the week), "Jan 3, 4 PM". Nothing for what is over.
+fn next_reset(at: Utc, now: chrono::DateTime<chrono::Local>) -> Option<String> {
+    use chrono::Timelike as _;
+    let local = at.with_timezone(&now.timezone());
+    let time = if local.minute() == 0 {
+        "%-I %p"
+    } else {
+        "%-I:%M %p"
+    };
+    let day = match (local.date_naive() - now.date_naive()).num_days() {
+        _ if local <= now => return None,
+        0 => "",
+        1..=6 => "%a ",
+        _ => "%b %-d, ",
+    };
+    Some(local.format(&format!("{day}{time}")).to_string())
+}
+
+fn reset_time(iso: &str) -> Option<String> {
+    reset_at(iso).map(local_time)
 }
 
 fn reset_unix(secs: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp(secs, 0).map(local_time)
+    unix_at(secs).map(local_time)
 }
 
 fn category_color(id: &str, kind: &str, p: &Palette) -> Hsla {
@@ -107,12 +138,19 @@ pub(crate) fn model_name(id: &str) -> String {
     let version: Vec<&str> = parts
         .filter(|p| p.chars().all(|c| c.is_ascii_digit()))
         .collect();
-    let mut name = family[..1].to_uppercase() + &family[1..];
+    let mut name = capital(family);
     if !version.is_empty() {
         name.push(' ');
         name.push_str(&version.join("."));
     }
     name
+}
+
+/// With a capital in front.
+pub(crate) fn capital(word: &str) -> String {
+    let mut rest = word.chars();
+    let first = rest.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(rest.as_str().chars()).collect()
 }
 
 /// A bar filled to `fraction`.
@@ -1446,6 +1484,7 @@ pub(crate) fn render(
 
 struct AntigravityBucket {
     label: String,
+    resets_at: Option<Utc>,
     reset: Option<String>,
     remaining_pct: f32,
     warn: bool,
@@ -1499,12 +1538,13 @@ fn antigravity_group_buckets(
         // Untouched buckets report a rolling placeholder reset `now + window`
         // with no description; hide it until some quota is used.
         let untouched = remaining >= 1. && text(b, "description").is_none();
-        let reset = (!untouched)
-            .then(|| text(b, "reset_time").and_then(reset_time))
+        let resets_at = (!untouched)
+            .then(|| text(b, "reset_time").and_then(reset_at))
             .flatten();
         out.push(AntigravityBucket {
             label,
-            reset,
+            resets_at,
+            reset: resets_at.map(local_time),
             remaining_pct,
             warn: remaining_pct <= 20.,
         });
@@ -1589,6 +1629,10 @@ pub(crate) struct Limit {
 /// The limits in the same report that [`plan_limits`] draws, for the chat's own card. Never more than fit in it.
 pub(crate) fn limits(info: &Value) -> Vec<Limit> {
     const MOST: usize = 8;
+    let now = chrono::Local::now();
+    let next = |at: Option<Utc>| next_reset(at?, now);
+    // One that isn't said is no limit of nothing.
+    let said = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
     let limit = |name: String, used: f64, resets| {
         let used = if used.is_finite() { used } else { 0. };
         Limit {
@@ -1598,24 +1642,27 @@ pub(crate) fn limits(info: &Value) -> Vec<Limit> {
             resets,
         }
     };
-    let claude = arr(info, "/rate_limits/limits").into_iter().map(|l| {
-        let resets = text(l, "resets_at").and_then(reset_time);
-        limit(limit_label(l), num(l, "percent"), resets)
+    let claude = arr(info, "/rate_limits/limits");
+    let claude = claude.into_iter().filter_map(|l| {
+        let resets = next(text(l, "resets_at").and_then(reset_at));
+        Some(limit(limit_label(l), said(l, "percent")?, resets))
     });
     let codex = (info.pointer("/rateLimits/rateLimits")).unwrap_or(&Value::Null);
     let codex = ["primary", "secondary"].iter().filter_map(|k| {
         let w = codex.get(*k).filter(|w| !w.is_null())?;
         let resets = w.get("resetsAt").and_then(Value::as_i64);
-        let name = window_label(num(w, "windowDurationMins"));
-        Some(limit(
-            name,
-            num(w, "usedPercent"),
-            resets.and_then(reset_unix),
-        ))
+        let name = window_label(said(w, "windowDurationMins")?);
+        let resets = next(resets.and_then(unix_at));
+        Some(limit(name, said(w, "usedPercent")?, resets))
     });
     let antigravity = antigravity_buckets(info).into_iter();
-    let antigravity =
-        antigravity.map(|b| limit(b.label, 100. - f64::from(b.remaining_pct), b.reset));
+    let antigravity = antigravity.map(|b| {
+        limit(
+            b.label,
+            100. - f64::from(b.remaining_pct),
+            next(b.resets_at),
+        )
+    });
     claude.chain(codex).chain(antigravity).take(MOST).collect()
 }
 
@@ -1623,7 +1670,6 @@ pub(crate) fn limits(info: &Value) -> Vec<Limit> {
 /// Antigravity) or its `/status` report (Codex): the plan's name, then a row
 /// per limit (shown as remaining quota, decreasing from 100% to 0%).
 pub(crate) fn plan_limits(info: &Value, p: &Palette) -> (Option<String>, Vec<AnyElement>) {
-    let capital = |s: &str| s[..1].to_uppercase() + &s[1..];
     let mut rows = Vec::new();
     // Claude Code.
     let claude = arr(info, "/rate_limits/limits");
@@ -1753,6 +1799,31 @@ mod tests {
         assert_eq!(tool_name("Bash"), "Bash");
     }
 
+    #[test]
+    fn a_reset_is_said_as_short_as_it_can_be() {
+        use chrono::TimeZone as _;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 6, 10, 9, 0, 0)
+            .unwrap();
+        let said = |day, hour, minute| {
+            let at = chrono::Local.with_ymd_and_hms(2026, 6, day, hour, minute, 0);
+            next_reset(at.unwrap().with_timezone(&chrono::Utc), now)
+        };
+        assert_eq!(said(10, 16, 0).as_deref(), Some("4 PM"));
+        assert_eq!(said(13, 16, 30).as_deref(), Some("Sat 4:30 PM"));
+        assert_eq!(said(20, 8, 0).as_deref(), Some("Jun 20, 8 AM"));
+        assert_eq!(said(10, 8, 59), None);
+        assert_eq!(unix_at(i64::MAX), None);
+    }
+
+    #[test]
+    fn a_name_of_nothing_is_no_fall() {
+        for id in ["", "claude-", "-x", "é-1", "ß"] {
+            _ = (model_name(id), crate::workspace::pretty_model(id));
+        }
+        assert_eq!(capital("opus"), "Opus");
+    }
+
     /// Each agent's report in its own shape, one list of limits out of them.
     #[test]
     fn limits_come_from_every_agents_report() {
@@ -1763,7 +1834,7 @@ mod tests {
             all.collect::<Vec<_>>()
         };
         let claude = json!({ "rate_limits": { "limits": [
-            { "kind": "session_all", "group": "session", "percent": 31, "resets_at": "2020-01-01T00:00:00Z" },
+            { "kind": "session_all", "group": "session", "percent": 31, "resets_at": "2100-01-01T00:00:00Z" },
             { "kind": "weekly_all", "group": "weekly", "percent": 100 },
         ] } });
         let wanted = [
@@ -1781,6 +1852,18 @@ mod tests {
         ] } } });
         assert_eq!(said(antigravity), ["Mine · Weekly 0.75 false"]);
         assert!(said(json!({})).is_empty());
+        // What isn't said, or can't be, makes no limit and no fall.
+        let strange = json!({
+            "rate_limits": { "limits": [{ "group": "weekly" }, { "group": "weekly", "percent": "much" },
+                { "group": "weekly", "percent": -5, "resets_at": "2020-01-01T00:00:00Z" }] },
+            "rateLimits": { "rateLimits": {
+                "primary": { "usedPercent": 1e300, "windowDurationMins": 300, "resetsAt": i64::MAX },
+                "secondary": { "usedPercent": 3 },
+            } },
+        });
+        let all = limits(&strange);
+        let all: Vec<_> = all.iter().map(|l| (l.used, l.resets.is_some())).collect();
+        assert_eq!(all, [(0., false), (1., false)]);
         let many: Vec<_> = (0..50)
             .map(|_| json!({ "group": "weekly", "percent": 1 }))
             .collect();

@@ -24,6 +24,8 @@ use loft_protocol::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
+use web_time::Instant;
 
 pub enum PickerEvent {
     Close,
@@ -61,9 +63,16 @@ impl Menu {
     }
 }
 
+/// As many models as are listed at once. The search goes through all there are.
+const MOST: usize = 300;
+/// How much of a name and of what is said of it is shown: they come from the agent.
+const NAME: usize = 80;
+const SAID: usize = 200;
 /// A list this long can be searched.
 const SEARCHED: usize = 12;
 const HIGHEST: f32 = 380.;
+/// A key that is held down comes again sooner than this. (Most systems wait half a second before the first time.)
+const HELD: Duration = Duration::from_millis(550);
 
 pub struct ModelPicker {
     store: Entity<AppStore>,
@@ -74,11 +83,15 @@ pub struct ModelPicker {
     query: String,
     /// The list is long enough to be searched, as it was when it opened: the field never goes from under what is typed.
     is_searched: bool,
-    /// Among the rows that can be picked.
-    highlighted: usize,
+    /// What the keys are on, once the person moved them; until then they are on the choice in use. (By what it does: the rows may change
+    /// under it, and with them who is where.)
+    highlighted: Option<Does>,
     /// What new chats of the agent may do, by the settings, as they were when the list opened.
     new_chats: Option<Option<PermissionMode>>,
     came: Slide,
+    opened: Instant,
+    /// The last ⏎ in the search field.
+    enter: Option<Instant>,
     scroll: ScrollHandle,
     /// The room the four words had when they were drawn last.
     pub(crate) room: Rc<Cell<f32>>,
@@ -159,11 +172,28 @@ impl Pick {
     }
 }
 
+/// Which row the keys are on: the one they were moved to, else the choice in use, else the first there is to choose.
+fn at(rows: &[Row], highlighted: Option<&Does>) -> Option<usize> {
+    let line = |is_it: &dyn Fn(&Pick) -> bool| {
+        rows.iter()
+            .position(|row| matches!(row, Row::Pick(pick) if pick.is_enabled && is_it(pick)))
+    };
+    highlighted
+        .and_then(|does| line(&|pick| pick.does == *does))
+        .or_else(|| line(&|pick| pick.is_on))
+        .or_else(|| line(&|pick| !matches!(pick.does, Does::Update | Does::Refresh)))
+}
+
 impl Snapshot {
     /// The model in use, if the agent lists it.
     fn model(&self) -> Option<&ModelInfo> {
         let mut models = self.models.iter();
         models.find(|m| is_current(m, self.current_model.as_deref()))
+    }
+
+    /// What is picked here is written into the settings, which another computer and an agent of the person's own don't have here.
+    fn is_kept(&self) -> bool {
+        !self.is_remote && agent_config(&Default::default(), &self.harness).is_some()
     }
 
     fn rows(&self, menu: Menu, query: &str, new_chats: Option<Option<PermissionMode>>) -> Vec<Row> {
@@ -215,6 +245,9 @@ impl Snapshot {
         }
         if self.models.is_empty() {
             rows.push(Row::Note(self.models_note.clone().into()));
+            if !self.is_loading {
+                rows.push(self.asks_again());
+            }
             return rows;
         }
         let has = |text: &str| text.to_lowercase().contains(query);
@@ -230,13 +263,15 @@ impl Snapshot {
         }
         // Pinned versions (`claude-opus-5`) after the families' names.
         let mut are_pinned = false;
-        for model in found {
+        for model in found.take(MOST) {
             if model.id.starts_with("claude-") && !are_pinned {
                 are_pinned = true;
                 rows.push(Row::Heading("Earlier versions".into()));
             }
             let is_on = is_current(model, self.current_model.as_deref());
-            let description = model.description.clone().filter(|d| !d.trim().is_empty());
+            let description = model.description.as_deref();
+            let description = description.filter(|d| !d.trim().is_empty());
+            let description = description.map(|d| crate::command_text::line(d, SAID));
             rows.push(Row::Pick(Pick {
                 detail: description
                     .or_else(|| {
@@ -246,7 +281,7 @@ impl Snapshot {
                     })
                     .map(Into::into),
                 ..Pick::new(
-                    model.display_name.clone(),
+                    crate::command_text::line(&model.display_name, NAME),
                     is_on,
                     Does::Model(model.id.clone()),
                 )
@@ -254,7 +289,7 @@ impl Snapshot {
         }
         if query.is_empty() {
             let note = match self.place {
-                Place::Chat if self.is_remote => None,
+                Place::Chat if !self.is_kept() => None,
                 Place::Chat => Some(format!(
                     "Your pick is kept for {}'s next chats.",
                     self.agent
@@ -263,17 +298,21 @@ impl Snapshot {
                 Place::Thread => Some("Only for this thread.".into()),
             };
             rows.extend(note.map(|note| Row::Note(note.into())));
-            let again = if self.is_loading {
-                "Asking for its models…"
-            } else {
-                "Ask for its models again"
-            };
-            rows.push(Row::Pick(Pick {
-                is_enabled: !self.is_loading,
-                ..Pick::new(again, false, Does::Refresh)
-            }));
+            rows.push(self.asks_again());
         }
         rows
+    }
+
+    fn asks_again(&self) -> Row {
+        let again = if self.is_loading {
+            "Asking for its models…"
+        } else {
+            "Ask for its models again"
+        };
+        Row::Pick(Pick {
+            is_enabled: !self.is_loading,
+            ..Pick::new(again, false, Does::Refresh)
+        })
     }
 
     fn mode_rows(&self, new_chats: Option<Option<PermissionMode>>) -> Vec<Row> {
@@ -288,6 +327,12 @@ impl Snapshot {
             let known = mode.level.filter(|_| !mode.at_least);
             let said = mode.description.clone().filter(|d| !d.trim().is_empty());
             let said = said.or_else(|| Some(mode_line(Some(known?)).to_owned()));
+            // That it never asks is said in our own words, whatever it says of itself.
+            let never_asks = mode.level == Some(PermissionMode::FullAccess);
+            let said = match never_asks {
+                true => Some(mode_line(mode.level).to_owned()),
+                false => said,
+            };
             let detail = match (said, known) {
                 (Some(said), Some(_)) => said,
                 (Some(said), None) => format!("{said} (how much it allows isn't known)"),
@@ -295,7 +340,7 @@ impl Snapshot {
             };
             rows.push(Row::Pick(Pick {
                 detail: Some(detail.into()),
-                warns: mode.level == Some(PermissionMode::FullAccess),
+                warns: never_asks,
                 ..Pick::new(
                     mode.shown_name(),
                     picked == Some(mode),
@@ -314,11 +359,12 @@ impl Snapshot {
         }));
         if let Some(level) = new_chats.filter(|_| self.place == Place::Chat) {
             let mode = level.and_then(|_| picked_mode(&self.modes, level, None));
-            let note = match mode {
-                Some(mode) => format!(
-                    "New chats start in {} (Settings ▸ Agents).",
-                    mode.shown_name()
-                ),
+            let name = match mode {
+                Some(mode) => Some(mode.shown_name()),
+                None => level.map(|level| crate::workspace::mode_label(Some(level)).to_owned()),
+            };
+            let note = match name {
+                Some(name) => format!("New chats start in {name} (Settings ▸ Agents)."),
                 None => format!("New chats start as {}'s own settings say.", self.agent),
             };
             rows.push(Row::Note(note.into()));
@@ -350,6 +396,14 @@ impl Snapshot {
 }
 
 /// One plain line under an agent a new chat can be with.
+/// The first one to choose comes into sight with what stands over it.
+fn first_with_its_heading(rows: &[Row], line: usize) -> usize {
+    let is_first = !rows[..line.min(rows.len())]
+        .iter()
+        .any(|row| matches!(row, Row::Pick(_)));
+    if is_first { 0 } else { line }
+}
+
 fn agent_line(id: &str, is_last: bool) -> &'static str {
     match id {
         _ if is_last => "Last used · ready",
@@ -402,7 +456,7 @@ impl ModelPicker {
             cx.subscribe_in(&search, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.query = state.read(cx).value().trim().to_lowercase();
-                    this.highlighted = 0;
+                    this.highlighted = None;
                     this.scroll.scroll_to_item(0);
                     cx.notify();
                 }
@@ -417,9 +471,11 @@ impl ModelPicker {
             search,
             query: String::new(),
             is_searched: false,
-            highlighted: 0,
+            highlighted: None,
             new_chats: None,
             came: Slide::default(),
+            opened: cx.background_executor().now(),
+            enter: None,
             scroll: ScrollHandle::new(),
             room: Rc::default(),
             _subs: subs,
@@ -445,6 +501,7 @@ impl ModelPicker {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.query.clear();
         self.came = Slide::default();
+        (self.opened, self.enter) = (cx.background_executor().now(), None);
         self.came.update(false, window, cx);
         let snap = self.snapshot(cx);
         self.is_searched = menu == Menu::Model && snap.models.len() > SEARCHED;
@@ -456,22 +513,20 @@ impl ModelPicker {
                 Some(serde_json::from_value(serde_json::json!(mode)).ok())
             })
             .flatten();
-        let rows = snap.rows(menu, "", self.new_chats);
-        let mut picks = rows.iter().enumerate().filter(|(_, row)| {
-            let Row::Pick(pick) = row else { return false };
-            pick.is_enabled
-        });
-        let on = picks.clone().position(|(_, row)| {
-            let Row::Pick(pick) = row else { return false };
-            pick.is_on
-        });
-        self.highlighted = on.unwrap_or(0);
-        let line = picks.nth(self.highlighted).map_or(0, |(line, _)| line);
-        self.scroll
-            .scroll_to_item(if self.highlighted == 0 { 0 } else { line });
+        self.highlighted = None;
+        self.shows_the_choice(&snap);
+        // What a press on its word gave the keys to may be the field of the list before.
+        self.list_focus(cx).focus(window, cx);
         let harness = snap.harness.clone();
         self.store.update(cx, |s, cx| s.ensure_models(harness, cx));
         cx.notify();
+    }
+
+    fn shows_the_choice(&self, snap: &Snapshot) {
+        let rows = snap.rows(self.menu, "", self.new_chats);
+        let line = at(&rows, self.highlighted.as_ref()).unwrap_or(0);
+        self.scroll
+            .scroll_to_item(first_with_its_heading(&rows, line));
     }
 
     fn snapshot(&self, cx: &App) -> Snapshot {
@@ -547,21 +602,24 @@ impl ModelPicker {
         let rows = self
             .snapshot(cx)
             .rows(self.menu, &self.query, self.new_chats);
-        let picks: Vec<usize> = (rows.iter().enumerate())
-            .filter(|(_, row)| matches!(row, Row::Pick(pick) if pick.is_enabled))
-            .map(|(line, _)| line)
+        let picks: Vec<(usize, &Pick)> = (rows.iter().enumerate())
+            .filter_map(|(line, row)| match row {
+                Row::Pick(pick) if pick.is_enabled => Some((line, pick)),
+                _ => None,
+            })
             .collect();
+        let now = at(&rows, self.highlighted.as_ref());
+        let now = now.and_then(|now| picks.iter().position(|(line, _)| *line == now));
         if picks.is_empty() {
             return;
         }
-        let at = self.highlighted.min(picks.len() - 1) as isize + delta;
-        self.highlighted = at.rem_euclid(picks.len() as isize) as usize;
-        // The first one comes with its heading.
-        let line = if self.highlighted == 0 {
-            0
-        } else {
-            picks[self.highlighted]
+        let next = match now {
+            Some(now) => (now as isize + delta).rem_euclid(picks.len() as isize) as usize,
+            None => 0,
         };
+        let (line, pick) = picks[next];
+        self.highlighted = Some(pick.does.clone());
+        let line = first_with_its_heading(&rows, line);
         self.scroll.scroll_to_item(line);
         cx.notify();
     }
@@ -570,12 +628,9 @@ impl ModelPicker {
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let snap = self.snapshot(cx);
         let rows = snap.rows(self.menu, &self.query, self.new_chats);
-        let mut picks = rows.into_iter().filter_map(|row| match row {
-            Row::Pick(pick) if pick.is_enabled => Some(pick.does),
-            _ => None,
-        });
-        if let Some(does) = picks.nth(self.highlighted) {
-            self.pick(does, cx);
+        if let Some(Row::Pick(pick)) = at(&rows, self.highlighted.as_ref()).map(|line| &rows[line])
+        {
+            self.pick(pick.does.clone(), cx);
         }
     }
 
@@ -615,7 +670,7 @@ impl ModelPicker {
         let effort = effort.filter(|e| model.efforts.contains(e));
         let effort_changed = effort != snap.current_effort;
         let agent = snap.harness.clone();
-        if snap.place == Place::Chat {
+        if snap.place == Place::Chat && !is_current {
             self.keep("default_model", target.clone(), snap, cx);
             if effort_changed {
                 self.keep("default_effort", None, snap, cx);
@@ -639,8 +694,7 @@ impl ModelPicker {
         snap: &Snapshot,
         cx: &mut Context<Self>,
     ) {
-        // (The settings of another computer aren't here.)
-        if snap.is_remote || agent_config(&Default::default(), &snap.harness).is_none() {
+        if !snap.is_kept() {
             return;
         }
         let key = ["harness", snap.harness.as_str(), what];
@@ -664,20 +718,19 @@ impl ModelPicker {
         });
     }
 
-    /// `line`: which row of the list it is; `at`: which of those that can be picked.
+    /// `is_active`: the keys are on it.
     fn pick_row(
         &self,
         pick: Pick,
-        line: usize,
-        at: usize,
+        is_active: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_active = pick.is_enabled && at == self.highlighted;
         let (title, detail) = (pick.title.clone(), pick.detail.clone());
         let words = detail.clone().filter(|detail| detail.chars().count() > 48);
         let does = pick.does.clone();
-        let row = h_flex().id(("pick", line));
+        // (By what it does: a press that began on another choice, which stood here before, does nothing.)
+        let row = h_flex().id(SharedString::from(format!("pick {does:?}")));
         #[cfg(all(test, feature = "test-support"))]
         let row = row.debug_selector({
             let (title, is_on) = (title.clone(), pick.is_on);
@@ -744,12 +797,13 @@ impl ModelPicker {
             .when(pick.is_enabled, |d| {
                 d.cursor_pointer()
                     .claims_press()
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.highlighted != at {
-                            this.highlighted = at;
+                    .when(!is_active, |d| {
+                        let does = does.clone();
+                        d.on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            this.highlighted = Some(does.clone());
                             cx.notify();
-                        }
-                    }))
+                        }))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(does.clone(), cx)))
             })
             .into_any_element()
@@ -762,12 +816,16 @@ impl Render for ModelPicker {
         let p = Palette::of(cx);
         let snap = self.snapshot(cx);
         let rows = snap.rows(self.menu, &self.query, self.new_chats);
-        let picks = (rows.iter())
-            .filter(|row| matches!(row, Row::Pick(pick) if pick.is_enabled))
-            .count();
-        self.highlighted = self.highlighted.min(picks.saturating_sub(1));
+        // Its models came while the list was open.
+        if self.menu == Menu::Model && !self.is_searched && snap.models.len() > SEARCHED {
+            self.is_searched = true;
+            if self.focus.is_focused(window) {
+                self.list_focus(cx).focus(window, cx);
+            }
+            self.shows_the_choice(&snap);
+        }
+        let on = at(&rows, self.highlighted.as_ref());
         let came = self.came.update(true, window, cx);
-        let mut at = 0;
         let mut list = v_flex()
             .id("picks")
             .min_h_0()
@@ -797,9 +855,7 @@ impl Render for ModelPicker {
                     .child(words)
                     .into_any_element(),
                 Row::Pick(pick) => {
-                    let is_enabled = pick.is_enabled;
-                    let row = self.pick_row(pick, line, at, &p, cx);
-                    at += usize::from(is_enabled);
+                    let row = self.pick_row(pick, on == Some(line), &p, cx);
                     div().flex_none().child(row).into_any_element()
                 }
             });
@@ -834,7 +890,12 @@ impl Render for ModelPicker {
             }))
             .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                 cx.stop_propagation();
-                this.confirm(cx);
+                // (A key held down since before is meant for what was there then.)
+                let now = cx.background_executor().now();
+                let since = this.enter.replace(now).unwrap_or(this.opened);
+                if !this.query.is_empty() || now.saturating_duration_since(since) >= HELD {
+                    this.confirm(cx);
+                }
             }))
             .capture_action(cx.listener(|_, _: &Escape, _, cx| {
                 cx.stop_propagation();
@@ -915,7 +976,7 @@ pub(crate) fn choices(
         .iter()
         .find(|m| is_current(m, thread.model.as_deref()));
     let name = match (model, &thread.model) {
-        (Some(model), _) => model.display_name.clone(),
+        (Some(model), _) => crate::command_text::line(&model.display_name, NAME),
         (None, Some(id)) => crate::workspace::pretty_model(id),
         (None, None) => "Default model".into(),
     };
@@ -928,13 +989,22 @@ pub(crate) fn choices(
     let (level, mode) = mode_of(thread, modes);
     if !modes.is_empty() || level.is_some() {
         let name = mode_name(modes, level, mode).to_string();
-        let known = level.filter(|_| !thread.mode_unsure);
+        // What the agent says it runs in counts, also where nobody picked it.
+        let runs_in = match mode {
+            Some(id) => modes.iter().find(|m| m.id.as_deref() == Some(id)),
+            None => picked_mode(modes, level, None),
+        };
+        let runs_in = runs_in.and_then(|mode| mode.level);
+        let never_asks = [level, runs_in].contains(&Some(PermissionMode::FullAccess));
         let short = match level {
+            _ if never_asks => {
+                crate::workspace::mode_label(Some(PermissionMode::FullAccess)).to_owned()
+            }
             None => "Default".to_owned(),
             Some(_) => short_name(&name),
         };
         all.push(Choice {
-            warns: known == Some(PermissionMode::FullAccess),
+            warns: never_asks,
             ..word(Menu::Permissions, short.clone(), short, name)
         });
     }
@@ -1446,7 +1516,9 @@ mod tests {
         let last = |snap: &Snapshot, new| said(snap.mode_rows(new)).pop().unwrap();
         let own = "(New chats start as Codex's own settings say.)";
         assert_eq!(last(&snap, Some(None)), own);
-        assert_eq!(last(&snap, Some(Some(ReadOnly))), own);
+        // One that Codex hasn't (any more) is said too.
+        let plan = "(New chats start in Plan (Settings ▸ Agents).)";
+        assert_eq!(last(&snap, Some(Some(ReadOnly))), plan);
         // What a thread of a project may do isn't in the settings.
         snap.place = Place::Thread;
         assert!(last(&snap, Some(Some(Auto))).starts_with("The agent's own default"));
@@ -1455,7 +1527,11 @@ mod tests {
     #[test]
     fn models_come_with_what_a_pick_means() {
         let mut snap = snap();
+        let again = "Ask for its models again";
+        assert_eq!(said(snap.model_rows("")), ["MODEL", "(Asking…)", again]);
+        snap.is_loading = true;
         assert_eq!(said(snap.model_rows("")), ["MODEL", "(Asking…)"]);
+        snap.is_loading = false;
         snap.models = vec![model("fable", None, true), model("claude-old", None, false)];
         snap.models[1].description = Some("From before".into());
         let wanted = [
@@ -1497,6 +1573,76 @@ mod tests {
             "✓ Extra high",
         ];
         assert_eq!(said(snap.effort_rows()), wanted);
+    }
+
+    #[test]
+    fn enter_never_lands_on_an_update() {
+        let mut snap = snap();
+        snap.update = true;
+        let on = |snap: &Snapshot, does: Option<&Does>| {
+            let rows = snap.model_rows("");
+            at(&rows, does).map(|line| said(rows)[line].clone())
+        };
+        // Its models aren't known yet: there is only the update and to ask again.
+        assert_eq!(on(&snap, None), None);
+        snap.models = vec![model("one", None, true), model("two", None, false)];
+        snap.current_model = Some("two".into());
+        assert_eq!(on(&snap, None), Some("✓ two".into()));
+        // Another choice of the person's stays, wherever it stands now.
+        let one = Does::Model("one".into());
+        let there = Some("one: The agent's own default".to_owned());
+        assert_eq!(on(&snap, Some(&one)), there);
+        snap.models.insert(0, model("new", None, false));
+        assert_eq!(on(&snap, Some(&one)), there);
+        // One that is gone: back to the one in use.
+        let gone = Does::Model("gone".into());
+        assert_eq!(on(&snap, Some(&gone)), Some("✓ two".into()));
+    }
+
+    #[test]
+    fn a_pick_is_kept_where_the_settings_are() {
+        let mut snap = snap();
+        assert!(snap.is_kept());
+        snap.is_remote = true;
+        assert!(!snap.is_kept());
+        (snap.is_remote, snap.harness) = (false, HarnessId("mine".into()));
+        assert!(!snap.is_kept());
+        snap.models = vec![model("one", None, true)];
+        let rows = said(snap.model_rows(""));
+        assert!(!rows.iter().any(|row| row.contains("is kept")), "{rows:?}");
+    }
+
+    /// Whatever it calls itself, one that never asks says so in the box, in the colour of a warning.
+    #[test]
+    fn full_access_is_seen_in_the_box() {
+        let mut thread = crate::board::tests::thread(loft_protocol::ThreadStatus::Idle);
+        let mode = |name: &str, level| ModeInfo {
+            name: name.into(),
+            id: Some(name.into()),
+            level: Some(level),
+            description: Some("Quite safe, asks a lot".into()),
+            ..Default::default()
+        };
+        let modes = [
+            mode("Careful", PermissionMode::FullAccess),
+            mode("Ask", PermissionMode::AskAll),
+        ];
+        let said = |thread: &loft_protocol::Thread| {
+            let all = choices(thread, "Mine", &[], &modes);
+            let it = all.into_iter().find(|it| it.menu == Menu::Permissions);
+            it.map(|it| (it.short, it.warns)).unwrap()
+        };
+        (thread.permission_mode, thread.mode_id) = (None, Some("Careful".into()));
+        assert_eq!(said(&thread), ("Full access".into(), true));
+        thread.permission_mode = Some(PermissionMode::FullAccess);
+        assert_eq!(said(&thread), ("Full access".into(), true));
+        thread.permission_mode = Some(PermissionMode::AskAll);
+        thread.mode_id = Some("Ask".into());
+        assert_eq!(said(&thread), ("Ask".into(), false));
+        let mut snap = snap();
+        snap.modes = modes.to_vec();
+        let rows = self::said(snap.mode_rows(None));
+        assert!(rows[1].ends_with("never asks"), "{rows:?}");
     }
 
     #[test]

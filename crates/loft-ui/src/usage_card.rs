@@ -236,7 +236,7 @@ pub(crate) fn glance(store: &AppStore, id: &ThreadId, cx: &App) -> Option<Option
 
 /// "42%". Something is never "0%", and never "100%" before it is.
 pub(crate) fn percent(share: f32) -> String {
-    let value = f64::from(share) * 100.;
+    let value = f64::from(share.min(9.99)) * 100.;
     match value {
         v if v > 0. && v < 1. => "<1%".into(),
         v if (99. ..100.).contains(&v) => "99%".into(),
@@ -378,6 +378,8 @@ pub(crate) struct UsageCard {
     pointed: Option<usize>,
     /// What is used of the agent's plan, once it said so.
     limits: Vec<Limit>,
+    /// It answered, be it that there are none.
+    has_answered: bool,
 }
 
 impl UsageCard {
@@ -395,6 +397,7 @@ impl UsageCard {
             days_come: Slide::default(),
             pointed: None,
             limits: Vec::new(),
+            has_answered: false,
         }
     }
 
@@ -411,6 +414,7 @@ impl UsageCard {
         if self.days_of.as_ref() != Some(agent) {
             self.days.clear();
             self.limits.clear();
+            self.has_answered = false;
             self.days_of = Some(agent.clone());
         }
         // Its report about the plan: how much is used, and from one agent what its account used day by day.
@@ -430,6 +434,7 @@ impl UsageCard {
                         if card.days_of == Some(agent) {
                             card.days = DayTokens::in_report(&info);
                             card.limits = crate::info_cards::limits(&info);
+                            card.has_answered = true;
                             cx.notify();
                         }
                     });
@@ -487,7 +492,8 @@ impl UsageCard {
     fn plan(&self, p: &Palette) -> Option<AnyElement> {
         let agent = self.days_of.as_ref()?;
         let lines = v_flex().gap_1().px(px(MARGIN)).pt_2().pb_2p5();
-        if !has_plan(agent) {
+        let has_none = self.has_answered && self.limits.is_empty();
+        if !has_plan(agent) || has_none {
             let agent = crate::workspace::harness_name(agent);
             let note = format!("{agent} doesn't report plan limits.");
             let note = line(div(), &note, "").child(note.clone());
@@ -1073,6 +1079,7 @@ mod tests {
             (0.994, "99%"),
             (0.999, "99%"),
             (1., "100%"),
+            (1e30, "999%"),
         ] {
             assert_eq!(percent(share), said);
         }

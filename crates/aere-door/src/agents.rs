@@ -314,7 +314,7 @@ pub(crate) fn level_value(level: PermissionMode) -> String {
 fn level_name(level: PermissionMode) -> &'static str {
     match level {
         PermissionMode::ReadOnly => "Plan",
-        PermissionMode::AskAll => "Ask",
+        PermissionMode::AskAll => "Manual",
         PermissionMode::AcceptEdits => "Accept edits",
         PermissionMode::Auto => "Auto",
         PermissionMode::FullAccess => "Full access",

@@ -7,6 +7,8 @@ use crate::model_picker::{self, BETWEEN, CHEVRON, Choice, LOGO, Menu, ModelPicke
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::{FocusHandle, Task};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// How wide the box of a new chat is, at the most.
@@ -15,15 +17,22 @@ pub(super) const BOX: f32 = 640.;
 pub(super) const OVER: f32 = 0.38;
 const RECENT: usize = 5;
 const ROW: f32 = 40.;
-/// What stands over and under the last chats: the title with Cue's room, the box, where it works, and the word "Recent".
-const REST: f32 = 370.;
+/// What the last chats have over them besides their rows: some air and the word "Recent".
+const CAPTION: f32 = 48.;
+/// The words over the box with Cue's room, and what stays free at the edges.
+const REST: f32 = 160.;
+/// The box and where it works, before they were drawn once.
+const BOX_HIGH: f32 = 170.;
 
 /// What a new chat's page keeps.
 #[derive(Default)]
 pub(crate) struct NewChat {
     /// The last chats take the keys: ↓ from the empty box.
     keys: Option<FocusHandle>,
-    at: usize,
+    /// The one they are on. (By its name in the engine: another one may come before it.)
+    at: Option<ThreadId>,
+    /// How high the box is that has the focus, with what stands on and under it.
+    high: Rc<Cell<f32>>,
     /// A chat at work says for how long. Drawn once more when the next minute is full.
     minute: Option<Task<()>>,
 }
@@ -33,6 +42,8 @@ struct Recent {
     thread: loft_protocol::Thread,
     title: String,
     state: String,
+    /// So long it is at work, if that is known here.
+    working_ms: Option<i64>,
 }
 
 /// "Working · 4 min", "Ready to review ✓", "Yesterday".
@@ -58,7 +69,10 @@ pub(crate) fn recent_state(
 
 /// "Today", "Yesterday", "3 days ago", "Dec 12".
 fn day(at_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
-    let Some(at) = chrono::DateTime::from_timestamp_millis(at_ms).filter(|_| at_ms > 0) else {
+    let Some(at) = chrono::DateTime::from_timestamp_millis(at_ms)
+        // (Another computer's clock may say anything; at the end of all days there is no local time.)
+        .filter(|_| (1..253_000_000_000_000).contains(&at_ms))
+    else {
         return "Earlier".into();
     };
     let at = at.with_timezone(&now.timezone()).date_naive();
@@ -139,8 +153,9 @@ impl WorkspaceView {
             let turn = (store.threads.get(&thread.id))
                 .and_then(|t| t.read(cx).model.as_ref()?.running_turn())
                 .map(|turn| turn.started_at_ms);
-            let working = turn.map(|since| now.timestamp_millis() - since);
+            let working = turn.map(|since| now.timestamp_millis().saturating_sub(since));
             Recent {
+                working_ms: working.filter(|_| thread.status == ThreadStatus::Running),
                 title: store.title_of(thread),
                 state: recent_state(thread, store.unread.contains(&thread.id), working, now),
                 thread: thread.without_commands(),
@@ -162,7 +177,11 @@ impl WorkspaceView {
         if high <= 0. {
             return RECENT;
         }
-        (((high - REST) / ROW).floor().max(0.) as usize).min(RECENT)
+        let box_high = match self.new_chat.high.get() {
+            0. => BOX_HIGH,
+            measured => measured,
+        };
+        (((high - REST - box_high - CAPTION) / ROW).floor().max(0.) as usize).min(RECENT)
     }
 
     /// "Recent" under the box: the last five chats, each with how it stands.
@@ -175,16 +194,18 @@ impl WorkspaceView {
     ) -> Option<AnyElement> {
         let (mut rows, project) = self.recent(new, cx);
         rows.truncate(self.recent_room(new, cx));
-        self.wakes_with_the_minute(&rows, cx);
+        let is_focused = self.rendering_focused;
+        if is_focused {
+            self.wakes_with_the_minute(&rows, cx);
+        }
         if rows.is_empty() {
             return None;
         }
         let keys = self.new_chat.keys.get_or_insert_with(|| cx.focus_handle());
         let has_keys = keys.is_focused(window);
         let keys = keys.clone();
-        self.new_chat.at = self.new_chat.at.min(rows.len() - 1);
         let caption = project.map_or_else(|| "Recent".into(), |name| format!("Recent in {name}"));
-        let at = self.new_chat.at;
+        let at = self.recent_at(&rows).filter(|_| has_keys && is_focused);
         let list = v_flex()
             .w_full()
             .min_w_0()
@@ -198,7 +219,7 @@ impl WorkspaceView {
                     .text_color(p.muted_foreground)
                     .child(caption),
             )
-            .track_focus(&keys)
+            .when(is_focused, |d| d.track_focus(&keys))
             .on_key_down(cx.listener({
                 let new = new.clone();
                 move |this, e: &gpui_kit::KeyDownEvent, window, cx| {
@@ -208,9 +229,50 @@ impl WorkspaceView {
             .children(
                 rows.into_iter()
                     .enumerate()
-                    .map(|(n, row)| self.recent_row(row, has_keys && n == at, p, cx)),
+                    .map(|(n, row)| self.recent_row(row, at == Some(n), p, cx)),
             );
         Some(list.into_any_element())
+    }
+
+    /// Which row the keys are on.
+    fn recent_at(&self, rows: &[Recent]) -> Option<usize> {
+        let at = self.new_chat.at.as_ref();
+        let at = at.and_then(|at| rows.iter().position(|row| row.thread.id == *at));
+        at.or_else(|| (!rows.is_empty()).then_some(0))
+    }
+
+    /// Goes into what holds the box, to measure it. `rows`: that many of the last chats stand in it too.
+    pub(super) fn measures_the_box(
+        &self,
+        has_recent: bool,
+        new: &ThreadId,
+        cx: &App,
+    ) -> AnyElement {
+        let high = self.new_chat.high.clone();
+        let rows = match has_recent {
+            true => self.recent(new, cx).0.len().min(self.recent_room(new, cx)),
+            false => 0,
+        };
+        let below = if rows > 0 {
+            CAPTION + rows as f32 * ROW
+        } else {
+            0.
+        };
+        gpui_kit::canvas(
+            move |bounds, window, _| {
+                let now = f32::from(bounds.size.height) - below;
+                if (high.get() - now).abs() > 0.5 {
+                    high.set(now);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
     }
 
     fn recent_row(
@@ -224,6 +286,7 @@ impl WorkspaceView {
             thread,
             title,
             state,
+            working_ms: _,
         } = row;
         let id = thread.id.clone();
         let field = self.header.field_of(&id, Renames::Recent);
@@ -305,10 +368,23 @@ impl WorkspaceView {
         let Some(keys) = self.new_chat.keys.clone() else {
             return false;
         };
-        self.new_chat.at = 0;
+        self.new_chat.at = None;
         keys.focus(window, cx);
         cx.notify();
         true
+    }
+
+    /// The keys go on where they were in the list, if it is there.
+    pub(super) fn takes_recent_keys(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let new = self.store.read(cx).selected.clone();
+        let has_list = new.is_some_and(|new| {
+            self.recent_room(&new, cx) > 0 && !self.recent(&new, cx).0.is_empty()
+        });
+        let keys = self.new_chat.keys.clone().filter(|_| has_list);
+        if let Some(keys) = &keys {
+            keys.focus(window, cx);
+        }
+        keys.is_some()
     }
 
     /// As in the sidebar: ↑ and ↓ go along, Space or ⌘↓ opens, Return renames, ⌫ deletes (and asks first).
@@ -330,10 +406,11 @@ impl WorkspaceView {
         }
         let (mut rows, _) = self.recent(new, cx);
         rows.truncate(self.recent_room(new, cx));
-        let at = self.new_chat.at;
-        let Some(row) = rows.get(at) else {
+        let Some(at) = self.recent_at(&rows) else {
             return;
         };
+        let row = &rows[at];
+        let mut goes_to = |at: usize| self.new_chat.at = Some(rows[at].thread.id.clone());
         let id = row.thread.id.clone();
         let is_command = e.keystroke.modifiers.secondary(cx);
         let to_box = |this: &Self, window: &mut Window, cx: &mut Context<Self>| {
@@ -344,9 +421,9 @@ impl WorkspaceView {
         match e.keystroke.key.as_str() {
             "down" if is_command => self.store.update(cx, |s, cx| s.select_thread(id, cx)),
             "space" => self.store.update(cx, |s, cx| s.select_thread(id, cx)),
-            "down" => self.new_chat.at = (at + 1).min(rows.len() - 1),
+            "down" => goes_to((at + 1).min(rows.len() - 1)),
             "up" if at == 0 => to_box(self, window, cx),
-            "up" => self.new_chat.at = at - 1,
+            "up" => goes_to(at - 1),
             "escape" => to_box(self, window, cx),
             "enter" => self.rename_in(id, Renames::Recent, window, cx),
             "backspace" | "delete" => {
@@ -360,15 +437,16 @@ impl WorkspaceView {
 
     /// One look when the next minute of a chat at work is full, and only while such a chat shows.
     fn wakes_with_the_minute(&mut self, rows: &[Recent], cx: &mut Context<Self>) {
-        let is_counting = rows
-            .iter()
-            .any(|row| row.thread.status == ThreadStatus::Running);
-        if !is_counting {
+        const MINUTE: i64 = 60_000;
+        let left = |row: &Recent| Some(MINUTE - row.working_ms?.rem_euclid(MINUTE));
+        let Some(next) = rows.iter().filter_map(left).min() else {
             self.new_chat.minute = None;
-        } else if self.new_chat.minute.is_none() {
+            return;
+        };
+        if self.new_chat.minute.is_none() {
             self.new_chat.minute = Some(cx.spawn(async move |this, cx| {
-                let minute = Duration::from_secs(60);
-                cx.background_executor().timer(minute).await;
+                let next = Duration::from_millis(next as u64);
+                cx.background_executor().timer(next).await;
                 _ = this.update(cx, |this, cx| {
                     this.new_chat.minute = None;
                     cx.notify();
@@ -389,7 +467,7 @@ impl WorkspaceView {
     ) {
         let picker = self.model_picker_for(thread_id, window, cx);
         picker.update(cx, |picker, cx| picker.opens(menu, window, cx));
-        self.picker_open = Some(menu);
+        self.picker_open = Some((thread_id.clone(), menu));
         cx.notify();
     }
 
@@ -425,7 +503,9 @@ impl WorkspaceView {
             measured => measured,
         };
         let plan = model_picker::plan(&wide, room);
-        let open = self.picker_open.filter(|_| self.rendering_focused);
+        let open = self.picker_open.as_ref();
+        let open = open.filter(|(id, _)| self.rendering_focused && *id == thread.id);
+        let open = open.map(|(_, menu)| *menu);
         let lines: Vec<AnyElement> = (plan.lines.iter())
             .map(|line| {
                 let line = line.iter().filter_map(|(menu, width)| {
@@ -556,7 +636,7 @@ fn choice_word(
                 let id = picker.read(cx).thread_id().clone();
                 if *is_open {
                     this.opens_choice(&id, menu, window, cx);
-                } else if this.picker_open == Some(menu) {
+                } else if this.picker_open.as_ref() == Some(&(id.clone(), menu)) {
                     this.picker_open = None;
                     this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
                     cx.notify();

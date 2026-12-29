@@ -36,6 +36,8 @@ pub(crate) enum Renames {
 
 struct Renaming {
     id: ThreadId,
+    /// The name as it was.
+    was: String,
     at: Renames,
     field: Entity<InputState>,
     _sub: Subscription,
@@ -49,17 +51,28 @@ struct Shown {
     is_naming: bool,
 }
 
+/// The panel as it was before the chat moved aside.
+#[derive(Clone, Copy)]
+struct Aside {
+    width: f32,
+    was_out: bool,
+}
+
 /// What the header keeps.
 #[derive(Default)]
 pub(crate) struct Header {
     renaming: Option<Renaming>,
+    /// Where the last field stood.
+    renamed_in: Option<Renames>,
     shown: Option<Shown>,
     /// A new name writes itself in since.
     writes: Option<Instant>,
     /// The chats that were open, the last one last.
     went: Vec<ThreadId>,
-    /// The chat stands narrow beside its panel; so wide was the panel before.
-    aside: Option<f32>,
+    /// The chat stands narrow beside its panel.
+    aside: Option<Aside>,
+    /// Chats the person gave a name while a pen was at work on it.
+    named: std::collections::HashSet<ThreadId>,
     /// It was just moved there: the panel gets the room.
     moves_aside: bool,
     /// How wide the name is drawn.
@@ -145,11 +158,21 @@ pub(super) fn text_width(
     f32::from(line.width).ceil()
 }
 
-/// The chat goes by the first words of its first message, and its agent is asked for a better name.
-fn is_naming(model: &ThreadModel, asks: bool) -> bool {
+/// The chat goes by the first words of its first message, and an agent is asked for a better name (`writes`: by the settings).
+fn is_naming(model: &ThreadModel, writes: Option<&str>) -> bool {
     /// A short message is a good name.
     const SHORT: usize = 5;
-    if !asks || model.running_turn().is_none() || model.turns.len() != 1 {
+    let writer = match writes.map(str::trim) {
+        None => return false,
+        Some("" | "thread") => model.thread.harness.as_str(),
+        Some(other) => other,
+    };
+    // (As in the engine: `titles.rs`.)
+    let can_name = matches!(
+        writer,
+        HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE
+    );
+    if !can_name || model.running_turn().is_none() || model.turns.len() != 1 {
         return false;
     }
     let mut first = None;
@@ -179,9 +202,10 @@ pub(super) fn rename_field(
     let line = div().id("name-field");
     #[cfg(all(test, feature = "test-support"))]
     let line = line.debug_selector(|| "name-field".into());
-    line.flex_1()
+    // (As wide as this wherever there is room: what holds it may be only as wide as what is in it.)
+    line.w(px(420.))
+        .flex_initial()
         .min_w_0()
-        .max_w(px(420.))
         .h(px((size * 1.7).round()))
         .flex()
         .items_center()
@@ -191,10 +215,11 @@ pub(super) fn rename_field(
         .bg(p.background)
         .text_size(px(size.min(16.)))
         .font_weight(FontWeight::MEDIUM)
-        .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+        .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
             if e.keystroke.key == "escape" {
                 cx.stop_propagation();
                 this.ends_rename(false, cx);
+                this.gives_the_keys_back(window, cx);
             }
         }))
         .claims_press()
@@ -261,8 +286,13 @@ impl WorkspaceView {
             (false, true) => 24.,
             (false, false) => 14.,
         };
-        if let Some((_, thread)) = &title {
-            self.header.comes_to(&thread.id);
+        let shown = title.as_ref().map(|(_, thread)| &thread.id);
+        if let Some(shown) = shown {
+            self.header.comes_to(shown);
+        }
+        // An open list goes with its chat, and doesn't come back with it.
+        if (self.picker_open.as_ref()).is_some_and(|(of, _)| Some(of) != shown) {
+            self.picker_open = None;
         }
         // One that hasn't begun has no name yet.
         let has_name =
@@ -360,7 +390,7 @@ impl WorkspaceView {
         let has_place = !is_chat || !matches!(thread.workspace, ThreadWorkspace::Local);
         let pr_badge = (thread.pull_request.as_ref())
             .map(|pr| crate::pull_request::badge(pr, thread.id.clone(), self.store.clone(), p));
-        let project = Some(project).filter(|_| !narrow && !is_chat);
+        let project = (!narrow && !is_chat).then_some(project);
         let name = match self.header.field_of(&thread.id, Renames::Header) {
             Some(field) => rename_field(&field, 16., p, cx),
             None => self.name(&thread, p, window, cx),
@@ -428,12 +458,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.id.clone();
-        let name = thread.title.replace(['\n', '\r'], " ");
+        // (No window shows more of it.)
+        let name: String = thread.title.chars().take(400).collect();
+        let name = name.replace(['\n', '\r'], " ");
         let is_naming = {
             let store = self.store.read(cx);
             let state = store.threads.get(&id);
             let model = state.and_then(|state| state.read(cx).model.as_ref());
-            model.is_some_and(|model| is_naming(model, store.asks_for_names))
+            !self.header.named.contains(&id)
+                && model.is_some_and(|model| is_naming(model, store.names_come_from.as_deref()))
         };
         let shown = Shown {
             id: id.clone(),
@@ -557,9 +590,10 @@ impl WorkspaceView {
     ) -> AnyElement {
         let id = thread.id.clone();
         let usage = self.usage_pill(thread, p, window, cx);
-        // (The way to the earlier chats stands here: piece 29.)
+        // The clock with the earlier chats comes between the ring and the way to the side:
+        // `self.earlier_chats_button(&thread.id, window, cx)` of piece 29.
         let has_side = self.can_go_aside(cx) && !narrow;
-        let is_aside = self.header.aside.is_some();
+        let is_aside = self.is_aside();
         let is_project = thread.is_coordinator();
         h_flex()
             .flex_none()
@@ -633,7 +667,8 @@ impl WorkspaceView {
         let card = self.usage_card.clone();
         let (id, harness) = (thread.id.clone(), thread.harness.clone());
         Some(
-            Popover::new("usage-popover")
+            // (Its own for each chat: open, it goes with the chat it speaks of.)
+            Popover::new(SharedString::from(format!("usage-{}", thread.id.as_str())))
                 .anchor(gpui_kit::Anchor::TopRight)
                 .offset(px(8.))
                 .p_0()
@@ -661,14 +696,34 @@ impl WorkspaceView {
         is_one && !self.sides.on_project && !self.sides.cramped
     }
 
-    /// The chat makes room for what stands beside it, or takes the whole window again.
+    /// Not while the panel is on its way out.
+    fn is_aside(&self) -> bool {
+        self.header.aside.is_some() && self.sides.is_out()
+    }
+
+    /// The chat makes room for what stands beside it, or takes the window again as it was before.
     fn moves_aside(&mut self, cx: &mut Context<Self>) {
-        if self.header.aside.is_some() {
-            self.sides.open = false;
+        if self.is_aside() {
+            match self.header.aside {
+                Some(Aside {
+                    width,
+                    was_out: true,
+                }) => {
+                    self.sides.width.set(width);
+                    self.header.aside = None;
+                }
+                _ => self.toggle_panel(cx),
+            }
         } else {
-            self.header.aside = Some(self.sides.width.get());
+            let was_out = self.sides.is_out();
+            self.header.aside.get_or_insert(Aside {
+                width: self.sides.width.get(),
+                was_out,
+            });
             self.header.moves_aside = true;
-            self.open_panel();
+            if !was_out {
+                self.toggle_panel(cx);
+            }
             self.panel.update(cx, |panel, cx| {
                 if panel.maximized {
                     panel.set_maximized(false, cx);
@@ -678,18 +733,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Before the panel is laid out in `room`: beside a chat that moved aside it takes what the chat leaves. Once the panel is gone,
-    /// however that came, all is as it was before.
+    /// Before the panel is laid out in `room`: beside a chat that moved aside it takes what the chat leaves.
     pub(super) fn sets_aside(&mut self, room: f32) {
-        if self.sides.on_project {
-            return;
-        }
-        if std::mem::take(&mut self.header.moves_aside) {
+        if !self.sides.on_project && std::mem::take(&mut self.header.moves_aside) {
             self.sides.width.set(room - ASIDE);
-        } else if !self.sides.is_out()
-            && let Some(before) = self.header.aside.take()
-        {
-            self.sides.width.set(before);
+        }
+    }
+
+    /// Once the panel is gone, however that came (`amount` of it is still there), it is as wide as before when it comes again.
+    pub(super) fn is_back(&mut self, amount: f32) {
+        let is_gone = amount <= 0. && !self.sides.is_out() && !self.sides.on_project;
+        if is_gone && let Some(before) = self.header.aside.take() {
+            self.sides.width.set(before.width);
         }
     }
 
@@ -779,17 +834,21 @@ impl WorkspaceView {
         };
         let field = cx.new(|cx| {
             let mut field = InputState::new(window, cx);
-            field.set_value(name, window, cx);
+            field.set_value(name.clone(), window, cx);
             field
         });
         field.update(cx, |field, cx| takes_keys(field, window, cx));
-        let sub = cx.subscribe_in(&field, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        let sub = cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => {
                 this.ends_rename(true, cx);
+                this.gives_the_keys_back(window, cx);
             }
+            InputEvent::Blur => this.ends_rename(true, cx),
+            _ => {}
         });
         self.header.renaming = Some(Renaming {
             id,
+            was: name,
             at,
             field: field.clone(),
             _sub: sub,
@@ -810,14 +869,26 @@ impl WorkspaceView {
         let Some(renaming) = self.header.renaming.take() else {
             return;
         };
+        self.header.renamed_in = Some(renaming.at);
         let name = renaming.field.read(cx).value().trim().to_owned();
-        let store = self.store.read(cx);
-        let was = (store.workspace.thread(&renaming.id)).map(|t| t.title.as_str());
-        if keeps && !name.is_empty() && was.is_some_and(|was| was != name) {
+        // (Another name may have come meanwhile: a field that nobody typed in doesn't take it back.)
+        if keeps && !name.is_empty() && name != renaming.was.trim() {
+            self.header.named.insert(renaming.id.clone());
             self.store
                 .update(cx, |s, cx| s.rename_thread(renaming.id, name, cx));
         }
         cx.notify();
+    }
+
+    /// ↩ and Esc in a name: on with the last chats, where it was one of them, else with the message.
+    fn gives_the_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.store.read(cx).selected.clone();
+        if self.header.renamed_in == Some(Renames::Recent) && self.takes_recent_keys(window, cx) {
+            return;
+        }
+        if let Some(composer) = shown.and_then(|shown| self.composers.get(&shown)) {
+            composer.update(cx, |c, cx| c.focus(window, cx));
+        }
     }
 }
 
@@ -883,6 +954,60 @@ mod tests {
             header.written(shown("a", "Five", false), at(720), true),
             there
         );
+    }
+
+    #[test]
+    fn a_pen_is_at_work_until_the_name_comes() {
+        use serde_json::json;
+        let chat = |agent: &str, title: &str, first: &str, more: &[&str], is_running: bool| {
+            let mut thread = crate::board::tests::thread(loft_protocol::ThreadStatus::Running);
+            (thread.harness, thread.title) = (HarnessId(agent.into()), title.into());
+            let turn = json!({
+                "id": "t", "thread_id": "a", "ordinal": 0, "started_at_ms": 1,
+                "status": if is_running { "running" } else { "completed" },
+            });
+            let first = json!({"kind": "user_message", "text": first, "attachments": []});
+            let more = more.iter().map(|kind| json!({"kind": kind, "text": "…"}));
+            let items = std::iter::once(first)
+                .chain(more)
+                .enumerate()
+                .map(|(n, body)| {
+                    json!({
+                        "id": format!("i{n}"), "thread_id": "a", "turn_id": "t", "ordinal": n,
+                        "status": "completed", "body": body, "updated_at_ms": 0,
+                    })
+                });
+            ThreadModel::from_snapshot(loft_protocol::Snapshot::Thread {
+                seq: 1,
+                thread,
+                turns: vec![serde_json::from_value(turn).unwrap()],
+                items: items
+                    .map(|item| serde_json::from_value(item).unwrap())
+                    .collect(),
+                requests: vec![],
+                queue: vec![],
+                older: false,
+                outline: vec![],
+            })
+            .unwrap()
+        };
+        let long = "Plan a garden with tulips and roses by the wall";
+        let cut = "Plan a garden with tulips…";
+        let claude = chat("claude", cut, long, &["reasoning"], true);
+        assert!(is_naming(&claude, Some("")) && is_naming(&claude, Some("thread")));
+        assert!(is_naming(&claude, Some("codex")));
+        // Nobody is asked, or one that is never asked.
+        assert!(!is_naming(&claude, None) && !is_naming(&claude, Some("kiro")));
+        let kiro = chat("kiro", cut, long, &[], true);
+        assert!(!is_naming(&kiro, Some("")) && is_naming(&kiro, Some("claude")));
+        for over in [
+            chat("claude", "Garden plan", long, &[], true),
+            chat("claude", "Plan a garden", "Plan a garden", &[], true),
+            chat("claude", cut, long, &["assistant_message"], true),
+            chat("claude", cut, long, &[], false),
+        ] {
+            assert!(!is_naming(&over, Some("")), "{}", over.thread.title);
+        }
     }
 
     #[test]

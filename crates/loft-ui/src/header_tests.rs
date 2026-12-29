@@ -114,7 +114,8 @@ fn a_double_click_on_the_name_changes_it(cx: &mut TestAppContext) {
     built::sent();
 
     double_clicks(&mut app, "named one");
-    assert!(app.sees("name-field"));
+    let field = app.cx.debug_bounds("name-field").unwrap();
+    assert!(field.size.width > px(300.), "{field:?}");
     app.cx.simulate_input("Tulips");
     app.cx.simulate_keystrokes("escape");
     app.draws();
@@ -231,7 +232,8 @@ fn the_last_chats_open_and_take_keys(cx: &mut TestAppContext) {
     built::sent();
     app.cx.simulate_keystrokes("down enter");
     app.draws();
-    assert!(app.sees("name-field"));
+    let field = app.cx.debug_bounds("name-field").unwrap();
+    assert!(field.size.width > px(300.), "{field:?}");
     app.cx.simulate_input("Tulips");
     app.cx.simulate_keystrokes("enter");
     assert_eq!(renamed(&mut app), [("c7".to_owned(), "Tulips".to_owned())]);
@@ -270,13 +272,8 @@ fn each_choice_opens_its_own_list(cx: &mut TestAppContext) {
     assert!(app.sees("✓ Fake Big") && app.sees("Fake Small"));
     app.clicks("choice-thinking");
     app.draws();
-    if !app.sees("High") {
-        app.clicks("choice-thinking");
-    }
-    assert!(
-        app.sees("High") && !app.sees("Fake Small"),
-        "one list at a time"
-    );
+    assert!(!app.sees("Fake Small"), "one list at a time");
+    assert!(app.sees("High"), "and one press is enough");
     built::sent();
     app.clicks("High");
     assert!(!app.sees("Low"), "a pick closes it");
@@ -287,4 +284,193 @@ fn each_choice_opens_its_own_list(cx: &mut TestAppContext) {
         ),
         "{sent:?}"
     );
+}
+
+/// The agent of these chats has so many models.
+fn has_models(app: &mut Shown, many: usize) {
+    let models: Vec<_> = (0..many)
+        .map(|n| json!({"id": format!("m{n}"), "display_name": format!("Model {n}"), "is_default": n == 0}))
+        .collect();
+    app.store.update(app.cx, |store, cx| {
+        let harness = loft_protocol::HarnessId("fake".into());
+        let models = serde_json::from_value(json!(models)).unwrap();
+        store.models.insert(harness, models);
+        cx.notify();
+    });
+    app.draws();
+}
+
+fn asked_for_models(app: &mut Shown) -> Vec<Option<String>> {
+    app.cx.run_until_parked();
+    let sent = built::sent().into_iter();
+    sent.filter_map(|request| match request {
+        Request::SetModel { model, .. } => Some(model),
+        _ => None,
+    })
+    .collect()
+}
+
+#[gpui::test]
+fn a_long_list_is_searched_as_soon_as_it_opens(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    has_models(&mut app, 30);
+    built::sent();
+    app.clicks("choice-model");
+    app.cx.simulate_input("model 17");
+    app.draws();
+    assert!(app.sees("Model 17") && !app.sees("Model 18"));
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert!(!app.sees("Model 17"), "a pick closes it");
+    assert_eq!(asked_for_models(&mut app), [Some("m17".to_owned())]);
+    assert_eq!(app.message("new"), "", "what was typed stayed in the list");
+
+    // The list after it, which has no field, has the keys itself.
+    app.clicks("choice-model");
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    has_models(&mut app, 3);
+    app.clicks("choice-model");
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    assert_eq!(asked_for_models(&mut app), [Some("m1".to_owned())]);
+}
+
+/// The keys stay on their choice when the rows change under them, and ⏎ never updates an agent by itself.
+#[gpui::test]
+fn the_keys_stay_on_their_choice(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    has_models(&mut app, 3);
+    app.clicks("choice-model");
+    app.cx.simulate_keystrokes("down");
+    built::sent();
+    app.store.update(app.cx, |store, cx| {
+        let harness = loft_protocol::HarnessId("fake".into());
+        let models = store.models.get_mut(&harness).unwrap();
+        let first = json!({"id": "newest", "display_name": "Newest"});
+        models.insert(0, serde_json::from_value(first).unwrap());
+        cx.notify();
+    });
+    app.draws();
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(asked_for_models(&mut app), [Some("m1".to_owned())]);
+}
+
+/// A list speaks of the chat it was opened in.
+#[gpui::test]
+fn another_chat_closes_the_list(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    has_chat(&mut app, "one", 1);
+    has_models(&mut app, 3);
+    app.clicks("choice-model");
+    assert!(app.sees("Model 2"));
+    app.opens("one");
+    assert!(!app.sees("Model 2"));
+    app.opens("new");
+    app.draws();
+    assert!(!app.sees("Model 2"), "it doesn't come back by itself");
+}
+
+/// A name that comes while the field is open isn't taken back by a field nobody typed in.
+#[gpui::test]
+fn a_better_name_that_comes_meanwhile_stays(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    has_chat(&mut app, "one", 1);
+    app.opens("one");
+    double_clicks(&mut app, "named one");
+    built::sent();
+    app.state("one").update(app.cx, |state, cx| {
+        state.model.as_mut().unwrap().thread.title = "Tulips by the wall".into();
+        cx.notify();
+    });
+    app.draws();
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(renamed(&mut app), []);
+    // And on with the message.
+    app.cx.simulate_input("hello");
+    app.draws();
+    assert_eq!(app.message("one"), "hello");
+}
+
+/// ↩ in a name of the last chats leaves the keys there.
+#[gpui::test]
+fn the_keys_go_on_in_the_last_chats(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    for (at, name) in ["a", "b"].into_iter().enumerate() {
+        has_chat(&mut app, name, at as i64 + 1);
+    }
+    app.draws();
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    assert!(app.sees("name-field"));
+    app.cx.simulate_keystrokes("escape down space");
+    app.draws();
+    assert_eq!(selected(&app), "a", "the one under b");
+}
+
+/// The keys are on a chat, not on a place in the list.
+#[gpui::test]
+fn a_chat_that_moves_up_takes_no_keys(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    begins(&mut app);
+    for (at, name) in ["a", "b"].into_iter().enumerate() {
+        has_chat(&mut app, name, at as i64 + 1);
+    }
+    app.draws();
+    app.cx.simulate_keystrokes("down down");
+    app.draws();
+    // Something is said in a third one, which comes first now.
+    has_chat(&mut app, "c", 9);
+    app.draws();
+    app.cx.simulate_keystrokes("space");
+    app.draws();
+    assert_eq!(selected(&app), "a");
+}
+
+/// A panel that was open before is as it was when the chat comes back.
+#[gpui::test]
+fn the_panel_is_as_wide_as_before(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    has_chat(&mut app, "one", 1);
+    app.opens("one");
+    let view = app.view.clone();
+    let width = |app: &mut Shown| app.view.read_with(app.cx, |view, _| view.sides.width.get());
+    let is_out = |app: &mut Shown| app.view.read_with(app.cx, |view, _| view.sides.is_out());
+    let toggles = |app: &mut Shown| {
+        view.update(app.cx, |view, cx| {
+            view.toggle_panel(cx);
+            cx.notify();
+        });
+        app.draws();
+    };
+    let before = width(&mut app);
+    // It was closed.
+    app.clicks("Move to the side");
+    app.draws();
+    assert!(width(&mut app) > before);
+    app.clicks("Open as a tab");
+    app.draws();
+    assert!(!is_out(&mut app));
+    assert_eq!(width(&mut app), before);
+    // It was open.
+    toggles(&mut app);
+    let before = width(&mut app);
+    app.clicks("Move to the side");
+    app.draws();
+    app.clicks("Open as a tab");
+    app.draws();
+    assert!(is_out(&mut app));
+    assert_eq!(width(&mut app), before);
+    // Closed another way.
+    app.clicks("Move to the side");
+    app.draws();
+    toggles(&mut app);
+    assert!(app.sees("Move to the side"));
+    toggles(&mut app);
+    assert_eq!(width(&mut app), before);
 }

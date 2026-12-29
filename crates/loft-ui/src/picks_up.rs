@@ -30,9 +30,8 @@ pub(crate) fn waits(model: &ThreadModel) -> Option<&HarnessId> {
     (last != &model.thread.harness).then_some(last)
 }
 
-/// Another agent is picked for a running chat, in a list where its model and
-/// mode are picked too. It goes on once the list is closed and all of that is
-/// set.
+/// Another agent is picked for a running chat. Its list closes with the pick,
+/// as in the Mac app; the agent goes on once it has been set.
 #[derive(Debug, Default)]
 pub(crate) struct Choosing {
     to: Option<HarnessId>,

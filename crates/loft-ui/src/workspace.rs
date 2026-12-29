@@ -268,7 +268,7 @@ pub struct WorkspaceView {
             gpui_kit::Subscription,
         ),
     >,
-    picker_open: Option<Menu>,
+    picker_open: Option<(ThreadId, Menu)>,
     header: header::Header,
     new_chat: new_chat::NewChat,
     pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
@@ -1759,7 +1759,7 @@ impl WorkspaceView {
                     self.sides.open = false;
                     let picker = self.model_picker_for(&thread_id, window, cx);
                     picker.update(cx, |p, cx| p.opens(Menu::Model, window, cx));
-                    self.picker_open = Some(Menu::Model);
+                    self.picker_open = Some((thread_id.clone(), Menu::Model));
                 }
                 "changes" => self
                     .panel
@@ -2764,7 +2764,7 @@ impl WorkspaceView {
                 "/model" => {
                     let picker = self.model_picker_for(thread_id, window, cx);
                     picker.update(cx, |p, cx| p.opens(Menu::Model, window, cx));
-                    self.picker_open = Some(Menu::Model);
+                    self.picker_open = Some((thread_id.clone(), Menu::Model));
                     true
                 }
                 "/diff" => {
@@ -5405,10 +5405,12 @@ impl WorkspaceView {
             let room = column.min(widest) - 2. * side_pad - 120.;
             self.choices(&about, room, p, window, cx)
         };
-        let recent = match empty && self.rendering_focused {
+        let recent = match empty {
             true => self.recent_list(&thread_id, p, window, cx),
             false => None,
         };
+        let measure = (empty && self.rendering_focused)
+            .then(|| self.measures_the_box(recent.is_some(), &thread_id, cx));
 
         v_flex()
             .relative()
@@ -5496,6 +5498,7 @@ impl WorkspaceView {
                     .justify_center()
                     .child(
                         v_flex()
+                            .relative()
                             .w_full()
                             .min_w_0()
                             // As wide as the words over it.
@@ -5762,7 +5765,8 @@ impl WorkspaceView {
                                     ),
                             )
                             .children(place)
-                            .children(recent),
+                            .children(recent)
+                            .children(measure),
                     ),
             )
             .when(empty, |d| {
@@ -6413,6 +6417,7 @@ impl Render for WorkspaceView {
             self.panel_slide = Slide::default();
         }
         let panel_amount = (self.panel_slide).update(show_panel && !maximized, window, cx);
+        self.is_back(panel_amount);
         let panel_sliding = panel_amount > 0. && panel_amount < 1.;
         // Beside the conversation the panel goes up to the window's edge,
         // and the terminals stand under it.
@@ -8214,7 +8219,7 @@ pub(crate) fn pretty_model(id: &str) -> String {
         return id.to_owned();
     };
     let version: Vec<&str> = parts.take_while(|s| s.len() <= 2).collect();
-    let mut name = family[..1].to_uppercase() + &family[1..];
+    let mut name = crate::info_cards::capital(family);
     if !version.is_empty() {
         name.push(' ');
         name.push_str(&version.join("."));
