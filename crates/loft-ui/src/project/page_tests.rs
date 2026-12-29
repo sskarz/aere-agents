@@ -118,7 +118,11 @@ fn a_thread_opens_beside_the_chat_and_goes_again(cx: &mut TestAppContext) {
     });
     let leaves: [fn(&mut Shown); 5] = [
         |app| app.clicks("back-to-the-threads"),
-        |app| app.keys("escape"),
+        // (While it works, Esc in its box stops it first.)
+        |app| {
+            app.ends("one");
+            app.keys("escape");
+        },
         |app| app.keys("secondary-["),
         |app| app.keys("secondary-w"),
         |app| app.clicks("tab Threads"),
@@ -251,7 +255,7 @@ fn an_agent_that_writes_beside_builds_nothing_of_the_list(cx: &mut TestAppContex
     assert!(rows > 0, "its chat is drawn");
     assert_eq!(built::take(&id("two"), "line"), 0, "the list is hidden");
     // Nobody sees it any more.
-    app.keys("escape");
+    app.keys("secondary-[");
     app.built("one");
     app.writes("one", 5);
     assert_eq!(app.built("one"), [0, 0]);
@@ -396,7 +400,7 @@ fn the_list_is_gone_through_with_the_keys(cx: &mut TestAppContext) {
     app.keys("secondary-down");
     assert_eq!(app.beside(), Some(id("two")));
     // Return is for its name, over its chat.
-    app.keys("escape");
+    app.keys("secondary-[");
     app.clicks("search threads");
     built::sent();
     app.keys("down enter");

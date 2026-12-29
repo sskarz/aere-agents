@@ -741,7 +741,7 @@ fn wanted(wants: &Wants) -> String {
     let own = match wants {
         Wants::Question(question) if question.is_secret => None,
         Wants::Question(question) => plain_line(&question.text),
-        Wants::Permission { tool, kind } if !matches!(kind.as_str(), "plan" | "secret") => {
+        Wants::Permission { tool, kind, .. } if !matches!(kind.as_str(), "plan" | "secret") => {
             let line = tool.lines().find(|line| !line.trim().is_empty());
             line.map(|line| crate::command_text::words_on_a_line(line.trim(), STATUS_CHARACTERS))
         }

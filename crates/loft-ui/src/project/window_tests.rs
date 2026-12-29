@@ -1170,7 +1170,7 @@ fn a_plan_starts_what_the_person_presses(cx: &mut TestAppContext) {
     // What it became is one press away.
     app.waits(4_000);
     app.clicks("started 1");
-    assert_eq!(app.selected(), Some(id(HELPER)));
+    assert_eq!(app.beside(), Some(id(HELPER)));
 }
 
 #[gpui::test]

@@ -52,51 +52,40 @@ fn told(sent: Vec<Request>) -> Vec<(ThreadId, String)> {
     said.collect()
 }
 
+/// No key says yes, wherever the person is.
 #[gpui::test]
-fn a_key_answers_only_the_chat_the_person_is_in(cx: &mut TestAppContext) {
+fn no_key_answers_the_chat_or_the_thread_beside_it(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.shows_project(two());
     app.asks("one", "r1");
     app.asks(COORDINATOR, "r2");
-    app.clicks("project thread One");
-    app.waits(5_000);
-    app.keys("secondary-enter");
-    assert_eq!((app.answered("one"), app.answered(COORDINATOR)), (1, 0));
-    app.hears("one", "r1");
-    app.keys("secondary-enter");
-    assert_eq!(
-        (app.answered("one"), app.answered(COORDINATOR)),
-        (0, 0),
-        "not the other one"
-    );
-    app.clicks_the_chat();
-    app.waits(5_000);
-    app.keys("secondary-enter");
-    assert_eq!((app.answered("one"), app.answered(COORDINATOR)), (0, 1));
-}
-
-#[gpui::test]
-fn a_key_of_the_list_answers_nothing(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    app.shows_project(two());
-    app.asks(COORDINATOR, "r1");
-    app.waits(5_000);
-    app.clicks("search threads");
-    app.keys("down");
-    assert!(app.sees("focus on one"));
-    // One key away from those that open and delete a thread.
-    for keys in [
+    let keys = [
+        "enter",
         "secondary-enter",
         "secondary-shift-enter",
         "secondary-shift-backspace",
-    ] {
-        app.keys(keys);
-        assert_eq!(app.answered(COORDINATOR), 0, "{keys}");
-    }
-    app.keys("escape");
+    ];
+    let answers_nothing = |app: &mut Shown, at: &str| {
+        app.waits(5_000);
+        for keys in keys {
+            app.keys(keys);
+            let answered = (app.answered("one"), app.answered(COORDINATOR));
+            assert_eq!(answered, (0, 0), "{keys} in {at}");
+        }
+    };
+    app.clicks("project thread One");
+    answers_nothing(&mut app, "the thread");
+    app.clicks_the_chat();
+    answers_nothing(&mut app, "the chat");
+    app.clicks("back-to-the-threads");
+    app.clicks("search threads");
+    app.keys("down");
+    // One key away from those that open and delete a thread.
     app.waits(5_000);
-    app.keys("secondary-enter");
-    assert_eq!(app.answered(COORDINATOR), 1, "from the chat it does");
+    for keys in &keys[1..] {
+        app.keys(keys);
+        assert_eq!(app.answered(COORDINATOR), 0, "{keys} in the list");
+    }
 }
 
 #[gpui::test]
@@ -109,6 +98,10 @@ fn a_message_goes_to_the_chat_it_was_typed_in(cx: &mut TestAppContext) {
     app.types_into("Hello");
     app.keys("enter");
     assert_eq!(told(built::sent()), [(id("one"), "Hello".to_owned())]);
+    // It works: the first Esc stops it, and the next one leaves.
+    app.keys("escape");
+    assert_eq!(app.beside(), Some(id("one")));
+    app.ends("one");
     app.keys("escape");
     app.waits(2_000);
     app.types_into("Go on");
@@ -563,7 +556,7 @@ fn in_a_narrow_window_the_panel_lies_over_the_chat(cx: &mut TestAppContext) {
     app.clicks("project thread One");
     app.types_into("Hello");
     assert_eq!(app.message("one"), "Hello");
-    app.keys("escape");
+    app.keys("secondary-[");
     assert!(!app.sees("chat beside") && app.sees("project thread One"));
     // It comes and goes with its key.
     for is_there in [false, true] {

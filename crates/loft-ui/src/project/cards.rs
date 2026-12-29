@@ -439,7 +439,7 @@ fn view_thread(store: &Entity<AppStore>, item: &Item, asks: &Asks, words: &'stat
         .label(words)
         .on_click(move |_, _, cx| {
             let id = id.clone();
-            store.update(cx, |s, cx| s.select_thread(id, cx));
+            store.update(cx, |s, cx| s.open_beside(id, cx));
         })
 }
 

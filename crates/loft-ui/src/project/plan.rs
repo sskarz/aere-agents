@@ -81,7 +81,7 @@ pub(super) fn render(
                     Some(id) => {
                         let store = store.clone();
                         there.cursor_pointer().on_click(move |_, _, cx| {
-                            store.update(cx, |s, cx| s.select_thread(id.clone(), cx));
+                            store.update(cx, |s, cx| s.open_beside(id.clone(), cx));
                         })
                     }
                     None => there.disabled(true),

@@ -257,7 +257,7 @@ impl WorkspaceView {
     }
 
     /// The project's threads that wait for the person.
-    fn waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<ThreadId> {
+    fn waiting_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<ThreadId> {
         let list = self
             .panel
             .update(cx, |panel, cx| panel.threads_list(window, cx));
@@ -271,7 +271,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let count = Some(self.waiting(window, cx).len()).filter(|count| *count > 0)?;
+        let count = Some(self.waiting_threads(window, cx).len()).filter(|count| *count > 0)?;
         let pill = div().id("project-needs-you");
         #[cfg(all(test, feature = "test-support"))]
         let pill = pill.debug_selector(move || format!("needs you {count}"));
@@ -300,7 +300,7 @@ impl WorkspaceView {
     }
 
     fn show_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let waiting = self.waiting(window, cx);
+        let waiting = self.waiting_threads(window, cx);
         if let [one] = waiting.as_slice() {
             let one = one.clone();
             self.store.update(cx, |s, cx| s.open_beside(one, cx));

@@ -45,7 +45,7 @@ impl Shown<'_> {
     }
 
     /// Keys, after there was time to see what is there.
-    fn keys(&mut self, keys: &str) {
+    fn keys_later(&mut self, keys: &str) {
         self.waits(1_000);
         self.cx.simulate_keystrokes(keys);
         self.draws();
@@ -78,8 +78,8 @@ fn a_question_takes_the_place_of_an_empty_message_box(cx: &mut TestAppContext) {
     assert!(app.is_there("own words") && app.is_there("question stop"));
     assert!(!app.is_there("message box"));
     // It has the keys, though the box had them.
-    app.keys("1 enter");
-    app.keys("1 2 enter");
+    app.keys_later("1 enter");
+    app.keys_later("1 2 enter");
     app.hears("chat", "q");
     assert!(app.is_there("message box") && !app.is_there("own words"));
     // And the box has them again.
@@ -96,7 +96,7 @@ fn a_message_that_is_being_written_keeps_its_box(cx: &mut TestAppContext) {
     assert!(app.is_there("message box") && app.is_there("own words"));
     assert!(!app.is_there("question stop"), "the box has its own");
     // Emptied, it stays until the next question comes.
-    app.keys("secondary-a backspace");
+    app.keys_later("secondary-a backspace");
     assert!(app.is_there("message box"));
     app.waits(5_000);
     app.presses_on("choice 0");
@@ -124,20 +124,20 @@ fn the_numbers_and_arrows_only_mark_and_return_picks(cx: &mut TestAppContext) {
     app.told();
     // (Any other key takes the mark away, and a number right after one is typing.)
     for keys in ["2 x", "enter", "down x enter", "2 x 1 enter"] {
-        app.keys(keys);
+        app.keys_later(keys);
         assert_eq!(app.told(), [""; 0], "{keys}");
     }
     // The last is 3; past it is the field.
-    app.keys("down down enter");
+    app.keys_later("down down enter");
     assert_eq!(app.told(), ["AllowOnce one=Blue"]);
-    app.keys("up up up enter");
+    app.keys_later("up up up enter");
     assert_eq!(app.told(), ["AllowOnce one=Red"]);
-    app.keys("3 down");
+    app.keys_later("3 down");
     app.cx.simulate_input("Pink");
-    app.keys("enter");
+    app.keys_later("enter");
     assert_eq!(app.told(), ["AllowOnce one=Pink"]);
     // And up leads back out of it.
-    app.keys("up enter");
+    app.keys_later("up enter");
     assert_eq!(app.told(), ["AllowOnce one=Green"]);
 }
 
@@ -146,20 +146,20 @@ fn several_questions_go_back_and_on_and_are_sent_together(cx: &mut TestAppContex
     let mut app = Shown::with_box(cx);
     app.asks_for("chat", "q", "question", three());
     app.told();
-    app.keys("right");
-    app.keys("2 enter");
+    app.keys_later("right");
+    app.keys_later("2 enter");
     assert!(app.is_there("send answers"), "the second one is there");
-    app.keys("1 enter");
-    app.keys("left");
+    app.keys_later("1 enter");
+    app.keys_later("left");
     assert!(!app.is_there("send answers"));
-    app.keys("1 enter");
+    app.keys_later("1 enter");
     // The tick is still there.
-    app.keys("secondary-enter");
+    app.keys_later("secondary-enter");
     // The last one takes words alone, so the keys are in its field.
     app.waits(1_000);
     app.cx.simulate_input("hunter2");
     assert_eq!(app.told(), [""; 0]);
-    app.keys("enter");
+    app.keys_later("enter");
     assert_eq!(app.told(), ["AllowOnce one=Red any=Tests words=hunter2"]);
     assert_eq!(app.message("chat"), "");
 }
@@ -173,7 +173,7 @@ fn a_question_is_skipped_alone_and_escape_stops_the_turn(cx: &mut TestAppContext
     app.presses_on("skip");
     app.waits(1_000);
     app.presses_on("choice 1");
-    app.keys("secondary-enter");
+    app.keys_later("secondary-enter");
     app.waits(5_000);
     app.presses_on("skip");
     assert_eq!(app.told(), ["AllowOnce any=Docs"]);
@@ -184,7 +184,7 @@ fn a_question_is_skipped_alone_and_escape_stops_the_turn(cx: &mut TestAppContext
         app.presses_on("skip");
     }
     assert_eq!(app.told(), ["Deny "]);
-    app.keys("escape");
+    app.keys_later("escape");
     app.waits(1_000);
     app.presses_on("question stop");
     assert_eq!(app.told(), ["stop", "stop"]);
@@ -244,11 +244,11 @@ fn escape_stops_a_turn_that_asks_for_a_permission_or_a_plan(cx: &mut TestAppCont
         app.asks_for("chat", "q", kind, detail);
         assert!(app.is_there("message box") && app.is_there("AllowOnce"));
         for keys in ["enter", "secondary-enter", "1 enter", "y enter"] {
-            app.keys(keys);
-            app.keys("secondary-a backspace");
+            app.keys_later(keys);
+            app.keys_later("secondary-a backspace");
         }
         assert_eq!(app.told(), [""; 0], "{kind}");
-        app.keys("escape");
+        app.keys_later("escape");
         assert_eq!(app.told(), ["stop"], "{kind}");
         app.presses_on("AllowOnce");
         assert_eq!(app.told(), ["AllowOnce "], "{kind}");
@@ -263,7 +263,7 @@ fn escape_stops_it_wherever_the_keys_were(cx: &mut TestAppContext) {
     app.cx.update(|window, cx| window.blur(cx));
     app.draws();
     app.asks_for("chat", "q", "tool_approval", json!({"command": "ls"}));
-    app.keys("escape");
+    app.keys_later("escape");
     assert_eq!(app.told(), ["stop"]);
 }
 
