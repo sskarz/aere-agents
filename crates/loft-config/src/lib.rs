@@ -1387,6 +1387,24 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Has what was just written to `file` on the disk, also after a power cut, as
+/// far as this system can.
+pub fn settle(file: &Path) {
+    let on_disk = |file: std::io::Result<std::fs::File>| {
+        if let Err(err) = file.and_then(|file| file.sync_all())
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%err, "a file isn't on the disk yet");
+        }
+    };
+    on_disk(std::fs::File::options().write(true).open(file));
+    // (Its name is in the folder.)
+    #[cfg(unix)]
+    if let Some(folder) = file.parent() {
+        on_disk(std::fs::File::open(folder));
+    }
+}
+
 /// Set one key in `config.toml` (e.g. `["ui", "theme"]`), keeping the rest
 /// of the file — comments and formatting included — as the user wrote it.
 pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result<()> {
@@ -1402,22 +1420,28 @@ pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Write-then-rename so a crash never leaves a truncated config: a
-    // temporary file of this write's own, keeping the file's mode (a config
-    // made private stays so).
+    Ok(replace_keeping_mode(&file, edited.as_bytes())?)
+}
+
+/// Write-then-rename so a crash never leaves a truncated file: a temporary
+/// file of this write's own, keeping the file's mode (one made private stays
+/// so, and a new one is).
+pub fn replace_keeping_mode(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = file.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
-    let written = write_private(&tmp, edited.as_bytes())
-        .and_then(|()| match std::fs::metadata(&file) {
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = write_private(&tmp, bytes)
+        .and_then(|()| match std::fs::metadata(file) {
             Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
             Err(_) => Ok(()),
         })
-        .and_then(|()| std::fs::rename(&tmp, &file));
+        .and_then(|()| std::fs::rename(&tmp, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    Ok(written?)
+    written
 }
 
 /// One settings change at a time in this process: each reads the file,

@@ -372,6 +372,7 @@ impl State {
                     index: Some("The index".into()),
                     notes,
                     gone: gone.collect(),
+                    ..NotesOverview::default()
                 };
                 Response::Notes { notes }
             }

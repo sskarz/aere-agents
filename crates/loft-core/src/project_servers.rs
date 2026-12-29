@@ -17,7 +17,7 @@ use aere_servers::check::{self, Checked};
 use aere_servers::sign_in::{self, Account, Refused};
 use aere_servers::{Ask, Heard, Hooks, Launch, Problem, Renew, Renewal, Server, Stop, Wanted};
 use loft_protocol::{
-    Event, ProjectId, ProjectTool, Response, ThreadId, ToolDraft, ToolFound, ToolSignIn,
+    Event, HarnessId, ProjectId, ProjectTool, Response, ThreadId, ToolDraft, ToolFound, ToolSignIn,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// How long a tool that was taken out can be put back.
 const PUT_BACK: Duration = Duration::from_secs(120);
 const SIGN_IN_WORDS: &str = "You can in the project’s settings.";
-const GONE: &str = "This tool isn’t in the project any more.";
+pub(crate) const GONE: &str = "This tool isn’t in the project any more.";
 
 type Heed = Box<dyn Fn(Heard) -> bool + Send + Sync>;
 type Done = Result<ToolFound, ErrorBody>;
@@ -53,6 +53,13 @@ pub(crate) struct Servers {
     /// One renewal at a time for each tool: a service gives each key for
     /// that out once, so two at once would end the sign-in.
     renewing: Mutex<HashMap<Uuid, Arc<Mutex<Option<NotRenewed>>>>>,
+    /// Held while one moves between a project and agents' own settings.
+    pub(crate) moving: Mutex<()>,
+    /// How many such moves were begun.
+    pub(crate) moves: AtomicU64,
+    /// Goes into `AgentsTool::seen`, so that nobody can tell from that what
+    /// a server runs.
+    pub(crate) salt: std::hash::RandomState,
 }
 
 /// The last renewal that didn't work: also the answer for whoever waited for
@@ -154,7 +161,7 @@ pub(crate) async fn aside<T: Send + 'static>(
     rx.await.map_err(internal)
 }
 
-fn refused(why: impl Into<String>) -> ErrorBody {
+pub(crate) fn refused(why: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::Conflict, why)
 }
 
@@ -169,7 +176,7 @@ fn sign_in_refused(why: &Refused) -> ErrorBody {
     }
 }
 
-fn id_of(id: &str) -> CoreResult<Uuid> {
+pub(crate) fn id_of(id: &str) -> CoreResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| refused(GONE))
 }
 
@@ -259,10 +266,14 @@ impl Core {
             is_on: tool.is_on,
             tool_count: tool.tool_count,
             problem: tool.problem,
+            moved_from: (tool.origin.into_iter())
+                .flat_map(|origin| origin.agents)
+                .map(HarnessId)
+                .collect(),
         }
     }
 
-    fn tools_changed(&self, project: &ProjectId) {
+    pub(crate) fn tools_changed(&self, project: &ProjectId) {
         let project_id = project.clone();
         if let Err(err) = self.commit(vec![Event::ProjectContextChanged { project_id }]) {
             tracing::warn!(?err, "say that a tool changed");
@@ -794,7 +805,7 @@ impl Core {
     // -- trying one ---------------------------------------------------------
 
     /// Starts it as an agent would. Blocking, for a while.
-    fn try_tool(
+    pub(crate) fn try_tool(
         self: &Arc<Self>,
         kit: &Kit,
         project: &ProjectId,

@@ -381,6 +381,11 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
             some(takes.notes, "note", "notes")
         ));
     }
+    // (No agent has them any more, and their keys go too.)
+    if takes.moved_tools > 0 {
+        let tools = some(takes.moved_tools, "tool", "tools");
+        deletes.push(format!("{tools} that moved here from your agents"));
+    }
     if takes.automations > 0 {
         let automations = some(takes.automations, "automation", "automations");
         deletes.push(format!("Its {automations}"));
@@ -691,6 +696,7 @@ mod tests {
             artifacts: 14,
             artifact_bytes: 5_400_000,
             notes: 1,
+            moved_tools: 2,
             automations: 2,
             allowed: 3,
             keepers: vec![HarnessId("codex".into())],
@@ -712,6 +718,7 @@ mod tests {
                 "6 threads and their chats",
                 "14 artifacts (5.4 MB)",
                 "Its memory (1 note)",
+                "2 tools that moved here from your agents",
                 "Its 2 automations",
                 "Its reports and the 3 things threads may do without asking",
             ]

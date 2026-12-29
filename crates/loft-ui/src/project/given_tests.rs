@@ -33,9 +33,7 @@ pub(super) fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Ke
         context: ProjectContext {
             instructions: instructions.into(),
             skills: skills.iter().map(|name| skill(name)).collect(),
-            tools: Vec::new(),
-            plugins: Vec::new(),
-            problem: None,
+            ..ProjectContext::default()
         },
         folders: folders.iter().map(|path| folder(path)).collect(),
         ..Kept::default()
@@ -135,6 +133,11 @@ impl Kept {
             | ContextChange::RemovePlugin { .. }
             | ContextChange::RestorePlugin { .. }
             | ContextChange::SavePluginKeys { .. } => self.changes_plugins(change),
+            ContextChange::TurnAgentsTool {
+                name,
+                agents,
+                is_on,
+            } => self.turns_shared(name, agents, *is_on),
         }
         Ok(())
     }
@@ -170,7 +173,7 @@ impl Shown<'_> {
         self.draws();
     }
 
-    fn closes_everything(&mut self) {
+    pub(super) fn closes_everything(&mut self) {
         let is_open = self.cx.update(|window, cx| {
             let is_open = window.has_active_dialog(cx);
             window.close_all_dialogs(cx);

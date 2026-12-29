@@ -571,8 +571,13 @@ impl Translator {
             params["additionalDirectories"] = json!(folders);
         }
         says.extend(given::goes_without(&self.agent, &without));
-        let says = says.into_iter().filter(|_| self.resume.is_none());
-        says.map(|text| Self::notice(NoticeLevel::Warning, text))
+        says.retain(|_| self.resume.is_none());
+        // (That is said of a chat that goes on, too: it may be new there.)
+        if !given.without.is_empty() && !self.is_given_in_its_settings {
+            says.push(given::leaves_none_out(&self.agent));
+        }
+        says.into_iter()
+            .map(|text| Self::notice(NoticeLevel::Warning, text))
             .collect()
     }
 
@@ -7432,6 +7437,7 @@ mod tests {
                     file: None,
                 }),
                 folders: vec!["/docs".into()],
+                without: Vec::new(),
                 skills: Some(loft_harness::given::Skills {
                     root: "/copy".into(),
                     folder: "/copy/.agents/skills".into(),

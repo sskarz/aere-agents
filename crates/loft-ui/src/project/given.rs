@@ -4,6 +4,7 @@
 
 use super::folders::{self, Place};
 use super::plugins::{self, Kit};
+use super::shared::{self, AgentsHave};
 use super::tools::{self, Act, At};
 use super::{Asking, plugin_pictures, went_away};
 use crate::folder_picker::{FolderPicker, FolderPickerEvent};
@@ -24,8 +25,8 @@ use gpui_kit::{
     Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId, ProjectSkill, Request,
-    Response, WorkFolder,
+    AgentsTool, ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId,
+    ProjectSkill, Request, Response, WorkFolder,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -228,6 +229,11 @@ impl Given {
                 }
                 cx.notify();
             }
+            Act::MoveBack => {
+                if let Kit::Tool(tool) = kit {
+                    shared::move_back(store, project, &tool.id, &tool.name, &tool.moved_from, cx);
+                }
+            }
             Act::Check | Act::SignOut | Act::Turn(_) | Act::Remove => {}
         }
     }
@@ -239,6 +245,8 @@ pub(crate) enum Part {
     Instructions,
     Tools,
     Skills,
+    /// What the agents have in their own settings.
+    Agents,
     Folders,
 }
 
@@ -281,6 +289,10 @@ pub(crate) struct GivenView {
     said: Option<(Part, SharedString)>,
     /// The one removed last, while it can be had back.
     removed: Option<Removed>,
+    /// What the agents have in their own settings: once the page that shows it was opened.
+    agents: Option<(Entity<AgentsHave>, Subscription)>,
+    /// The tools the project had last. (One that came or went may have been an agent's, or be one by now.)
+    tools: Option<Vec<String>>,
     _subs: [Subscription; 4],
 }
 
@@ -320,6 +332,8 @@ impl GivenView {
             throws_away: false,
             said: None,
             removed: None,
+            agents: None,
+            tools: None,
             _subs: subs,
         };
         let unsaved = cx.default_global::<Unsaved>().0.remove(&this.project);
@@ -345,7 +359,35 @@ impl GivenView {
 
     pub fn show(&mut self, part: Part, cx: &mut Context<Self>) {
         self.part = part;
+        if matches!(part, Part::Tools | Part::Skills) {
+            self.looks_at_agents(cx);
+        }
         cx.notify();
+    }
+
+    fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+        if let Some((have, _)) = &self.agents {
+            have.update(cx, |have, cx| have.look(cx));
+            return;
+        }
+        let (store, project) = (self.store.clone(), self.project.clone());
+        let have = cx.new(|cx| AgentsHave::new(store, project, cx));
+        let sub = cx.observe(&have, |_, _, cx| cx.notify());
+        self.agents = Some((have, sub));
+    }
+
+    /// One that moved is in another list now.
+    fn follows_tools(&mut self, cx: &mut Context<Self>) {
+        let context = self.given.read(cx).context.as_ref();
+        let tools = context.map(|context| context.tools.iter().map(|tool| tool.id.clone()));
+        let tools = tools.map(Iterator::collect::<Vec<_>>);
+        if tools.is_none() || self.tools == tools {
+            return;
+        }
+        let is_first = std::mem::replace(&mut self.tools, tools).is_none();
+        if let Some((have, _)) = self.agents.as_ref().filter(|_| !is_first) {
+            have.update(cx, |have, cx| have.look(cx));
+        }
     }
 
     /// There are words that aren't saved, and the person is told now. Not again for the same words.
@@ -381,6 +423,7 @@ impl GivenView {
     }
 
     fn hears(&mut self, cx: &mut Context<Self>) {
+        self.follows_tools(cx);
         let there = self.there(cx);
         // (What is being saved here isn't somebody else's.)
         if there.is_some() && self.shown != there && !self.is_saving {
@@ -622,6 +665,33 @@ pub(crate) fn pick_folder(
 }
 
 impl GivenView {
+    /// "From your agents", with a switch for each.
+    fn agents_own(
+        &self,
+        context: &ProjectContext,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (have, _) = self.agents.as_ref()?;
+        let view = cx.weak_entity();
+        let turns = move |tool: &AgentsTool, is_on: bool, _: &mut Window, cx: &mut App| {
+            let change = ContextChange::TurnAgentsTool {
+                name: tool.name.clone(),
+                agents: tool.agents.clone(),
+                is_on,
+            };
+            _ = view.update(cx, |this, cx| {
+                this.change(Part::Agents, change, cx, |_, _, _| {});
+            });
+        };
+        let off = &context.agents_tools_off;
+        let have = have.read(cx);
+        let them = shared::from_agents(have, off, self.is_away(cx), turns, p, cx);
+        let both = v_flex().w_full().gap(px(8.));
+        let both = both.children(self.said_of(Part::Agents, p)).child(them);
+        Some(both.into_any_element())
+    }
+
     /// What is said of a part of it.
     fn said_of(&self, part: Part, p: &Palette) -> Option<AnyElement> {
         let (_, said) = self.said.as_ref().filter(|(of, _)| *of == part)?;
@@ -1174,11 +1244,11 @@ fn said_on_a_line(problem: &str) -> String {
 }
 
 /// What something in a list is called.
-fn called(name: impl IntoElement) -> gpui_kit::Div {
+pub(super) fn called(name: impl IntoElement) -> gpui_kit::Div {
     div().truncate().font_weight(FontWeight::MEDIUM).child(name)
 }
 
-fn line() -> gpui_kit::Div {
+pub(super) fn line() -> gpui_kit::Div {
     h_flex()
         .py(px(10.))
         .px(px(13.))
@@ -1260,7 +1330,7 @@ impl Render for GivenView {
         };
         place.child(match self.part {
             Part::Instructions => self.instructions(&p, cx),
-            Part::Tools | Part::Skills | Part::Folders => {
+            Part::Tools | Part::Skills | Part::Agents | Part::Folders => {
                 let tools = kit.iter().enumerate();
                 let tools = tools.map(|(ix, kit)| self.kit(ix, kit, &p, cx));
                 let tools = tools.collect();
@@ -1269,7 +1339,10 @@ impl Render for GivenView {
                 let skills = skills.collect();
                 let rows = [(Part::Tools, tools), (Part::Skills, skills)];
                 let none = "No tools or skills yet.";
-                self.list("Only in this project", rows, none, &p, cx)
+                let own = self.list("Only in this project", rows, none, &p, cx);
+                let agents = self.agents_own(&context, &p, cx);
+                let both = v_flex().gap(px(18.)).child(own);
+                both.children(agents).into_any_element()
             }
         })
     }

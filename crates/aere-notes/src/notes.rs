@@ -211,6 +211,20 @@ impl Notes {
         self.folder.versions(file)
     }
 
+    /// Of every note that is there and said something else before: at most `most` of its versions, newest first.
+    pub fn earlier(&self, most: usize) -> Result<Vec<(String, Vec<Version>)>, Refusal> {
+        let _lock = self.lock()?;
+        let mut all = Vec::new();
+        for file in self.folder.list()?.notes() {
+            let mut versions = self.folder.versions(file)?;
+            versions.truncate(most);
+            if !versions.is_empty() {
+                all.push((file.to_owned(), versions));
+            }
+        }
+        Ok(all)
+    }
+
     /// Notes that were deleted, each with the last thing it said, the last deleted first. At most `most`.
     pub fn gone(&self, most: usize) -> Result<Vec<(String, Version)>, Refusal> {
         let _lock = self.lock()?;

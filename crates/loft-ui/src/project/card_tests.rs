@@ -238,6 +238,62 @@ fn command_return_saves_the_instructions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_notes_menu_is_the_same_in_the_settings(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    let does = |app: &mut Shown, keys: &str| {
+        app.clicks_right("memory Soil");
+        app.keys_and_waits(keys);
+    };
+    // Nothing earlier, and no file to show: only its name is left.
+    does(&mut app, "down down enter");
+    assert!(app.sees("name field"));
+    app.types("Good");
+    app.keys_and_waits("space");
+    app.types("Earth");
+    app.keys_and_waits("enter");
+    assert_eq!(engine.borrow().notes[0].0, "Good Earth.md");
+    assert!(app.is_set_up(), "Return is the name's alone");
+    assert!(app.sees("memory Good Earth"));
+
+    // One with words that aren't saved opens instead.
+    app.clicks("memory Good Earth");
+    app.settles();
+    app.clicks("what a note says");
+    app.types("Wet. ");
+    app.clicks("leave note");
+    app.settles();
+    assert!(app.sees("memory Good Earth"));
+    app.clicks_right("memory Good Earth");
+    app.keys_and_waits("down down enter");
+    assert!(!app.sees("name field") && app.sees("what a note says"));
+}
+
+/// Without a mouse: F2 names the note, and the key for a menu opens it.
+#[gpui::test]
+fn a_note_s_menu_opens_by_a_key(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(notes(&["Soil"]));
+    app.sets_up(Page::Memory);
+    let mut tabs = 0;
+    while !app.sees("name field") {
+        tabs += 1;
+        assert!(tabs < 40, "the note is never reached");
+        app.keys_and_waits("tab");
+        app.keys_and_waits("f2");
+    }
+    app.keys_and_waits("escape");
+    assert!(app.is_set_up() && !app.sees("name field"));
+    app.closes_everything();
+    app.sets_up(Page::Memory);
+    (0..tabs).for_each(|_| app.keys_and_waits("tab"));
+    app.keys_and_waits("shift-f10");
+    app.keys_and_waits("down down enter");
+    assert!(app.sees("name field"));
+}
+
+#[gpui::test]
 fn a_note_is_opened_written_and_come_back_to(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["Soil", "Water"]));
@@ -245,7 +301,6 @@ fn a_note_is_opened_written_and_come_back_to(cx: &mut TestAppContext) {
     app.clicks("memory Soil");
     app.settles();
     assert!(app.sees("what a note says") && !app.sees("memory Water"));
-    app.clicks("what a note says");
     app.types("Wet. ");
     // Not saved, it is told as instructions are.
     app.clicks("page Folders");

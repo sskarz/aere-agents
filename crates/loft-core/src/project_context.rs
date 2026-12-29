@@ -37,6 +37,10 @@ impl Places {
             copies: Copies::new(paths.skills_dir(), paths.plugin_data_dir()),
         }
     }
+
+    pub(crate) fn kits(&self) -> &Kits {
+        &self.kits
+    }
 }
 
 fn of(project: &ProjectId) -> CoreResult<Uuid> {
@@ -316,10 +320,24 @@ fn gives(
             }
         }
     }
+    if takes.without {
+        let mut off = kit.off_here().unwrap_or_else(|why| {
+            notices.push(why.0);
+            Default::default()
+        });
+        let off = off.remove(to.harness.id().as_str()).unwrap_or_default();
+        gives.given.without = off.into_iter().collect();
+    }
     gives.tools = Core::tools_given(kit).unwrap_or_else(|why| {
         notices.push(why.0);
         Vec::new()
     });
+    // (What we give it may be called like one that is off.)
+    let is_ours = |name: &String| {
+        name == crate::OUR_SERVER || gives.tools.iter().any(|(ours, _)| ours == name)
+    };
+    gives.given.without.retain(|name| !is_ours(name));
+    gives.without.without = gives.given.without.clone();
     notices.extend(goes_without(&agent, &without));
     gives.notices = notices;
     gives
@@ -517,11 +535,16 @@ impl Core {
                 or_say(why);
                 Vec::new()
             });
+            let agents_tools_off = kit.off_here().unwrap_or_else(|why| {
+                or_say(why);
+                Default::default()
+            });
             Ok(ProjectContext {
                 instructions,
                 skills: skills.collect(),
                 tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
                 plugins: core.shown_plugins(plugins),
+                agents_tools_off,
                 problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });
@@ -625,6 +648,13 @@ impl Core {
             ContextChange::SavePluginKeys { id, keys } => {
                 return self.save_plugin_keys(project, id, keys).await;
             }
+            ContextChange::TurnAgentsTool {
+                name,
+                agents,
+                is_on,
+            } => {
+                return self.turn_agents_tool(project, name, agents, is_on).await;
+            }
             _ => {}
         }
         let is_turned_off = match &change {
@@ -649,7 +679,8 @@ impl Core {
             | ContextChange::SignOutOfTool { .. }
             | ContextChange::TurnPlugin { .. }
             | ContextChange::RemovePlugin { .. }
-            | ContextChange::SavePluginKeys { .. } => Ok(()),
+            | ContextChange::SavePluginKeys { .. }
+            | ContextChange::TurnAgentsTool { .. } => Ok(()),
         });
         done.await?;
         if let Some(id) = is_turned_off.and_then(|id| Uuid::parse_str(&id).ok()) {

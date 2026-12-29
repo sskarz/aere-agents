@@ -58,6 +58,22 @@ pub fn opencode_config(
             _ => return None,
         }
     }
+    if !given.without.is_empty() {
+        let mcp = config.entry("mcp").or_insert_with(|| json!({}));
+        let is_new = crate::own::has_new_form(mcp);
+        let mcp = match is_new {
+            true => &mut mcp["servers"],
+            false => mcp,
+        };
+        // A whole entry in the place of theirs: that it is off alone counts
+        // for nothing (2.6.1).
+        let off = match is_new {
+            true => json!({ "type": "local", "command": ["true"], "disabled": true }),
+            false => json!({ "type": "local", "command": ["true"], "enabled": false }),
+        };
+        let mcp = mcp.as_object_mut()?;
+        mcp.extend(given.without.iter().map(|name| (name.clone(), off.clone())));
+    }
     if let Some(list) = config.get_mut("permissions") {
         let rules: Map<String, Value> = serde_json::from_str(&rules("")).ok()?;
         let list = list.as_array_mut()?;
@@ -91,6 +107,7 @@ mod tests {
     fn added(theirs: Option<&str>) -> Option<Value> {
         let given = Given {
             plugins: Vec::new(),
+            without: vec!["one".into()],
             instructions: Some(Instructions {
                 text: "Use tabs.".into(),
                 file: Some("/x/i.md".into()),
@@ -112,7 +129,8 @@ mod tests {
     #[test]
     fn opencode_gets_it_beside_what_the_person_has() {
         let rule = json!({ "/a": "deny" });
-        let ours = json!({ "instructions": ["/x/i.md"],
+        let off = json!({ "type": "local", "command": ["true"], "enabled": false });
+        let ours = json!({ "instructions": ["/x/i.md"], "mcp": { "one": off },
             "skills": { "paths": ["/x/s/.agents/skills"] },
             "permission": { "open*": { "/b": "allow" }, "read*": rule } });
         assert_eq!(added(None), Some(ours.clone()));
@@ -122,6 +140,7 @@ mod tests {
             added(Some(theirs)),
             Some(json!({ "model": "m", "instructions": ["a.md", "/x/i.md"],
                 "skills": { "urls": ["u"], "paths": ["p", "/x/s/.agents/skills"] },
+                "mcp": { "one": off },
                 "permission": { "open*": { "/b": "allow" }, "read*": rule } }))
         );
         assert_eq!(
@@ -136,6 +155,18 @@ mod tests {
                 { "action": "read*", "resource": "/a", "effect": "deny" },
             ])
         );
+        // A server that is off, in the place of theirs and as theirs are written.
+        let theirs = r#"{ "mcp": { "one": { "type": "remote", "url": "u" }, "two": 2 } }"#;
+        assert_eq!(
+            added(Some(theirs)).unwrap()["mcp"],
+            json!({ "one": off, "two": 2 })
+        );
+        let theirs = r#"{ "mcp": { "timeout": 1, "servers": { "two": 2 } } }"#;
+        let off = json!({ "type": "local", "command": ["true"], "disabled": true });
+        assert_eq!(
+            added(Some(theirs)).unwrap()["mcp"],
+            json!({ "timeout": 1, "servers": { "two": 2, "one": off } })
+        );
         // As OpenCode reads it, comments too.
         let theirs = "{ // mine\n \"model\": \"m\", }";
         assert_eq!(added(Some(theirs)).unwrap()["model"], "m");
@@ -149,6 +180,7 @@ mod tests {
             "[]",
             r#"{ "instructions": "a.md" }"#,
             r#"{ "skills": true }"#,
+            r#"{ "mcp": 1 }"#,
             r#"{ "permissions": "ask" }"#,
             r#"{ "skills": { "paths": "p" } }"#,
         ] {

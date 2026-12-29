@@ -5,6 +5,7 @@
 //!
 //! What a tool is called, and what is said about it, can be anybody's words: shown as text, on its line.
 
+use super::when_done;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -159,6 +160,8 @@ pub(crate) enum Act {
     StopSignIn,
     SignOut,
     Turn(bool),
+    /// Into the agents' settings it came from.
+    MoveBack,
     Remove,
 }
 
@@ -216,11 +219,19 @@ pub(crate) fn menu(
     at: At,
     acts: impl Fn(Act, &mut Window, &mut App) + 'static,
 ) -> PopupMenu {
-    let item = items(acts);
+    let acts = Rc::new(acts);
+    let back = acts.clone();
+    let item = items(move |act, window, cx| acts(act, window, cx));
     let remove = item("Remove from Project", IconName::Trash, Act::Remove);
     if at.is_away {
         return menu.item(remove);
     }
+    let back = (!tool.moved_from.is_empty()).then(|| {
+        let from = tool.moved_from.iter().map(crate::workspace::harness_name);
+        let from = super::shared::listed(&from.map(str::to_owned).collect::<Vec<_>>());
+        let item = PopupMenuItem::new(format!("Move Back to {from}")).icon(IconName::Undo2);
+        item.on_click(move |_, window, cx| back(Act::MoveBack, window, cx))
+    });
     let menu = menu
         .item(item("Edit…", IconName::Pencil, Act::Edit))
         .item(item("Check Again", IconName::RefreshCw, Act::Check).disabled(!tool.is_on));
@@ -230,9 +241,12 @@ pub(crate) fn menu(
         false => menu,
     };
     let words = if tool.is_on { "Turn Off" } else { "Turn On" };
-    menu.item(item(words, IconName::Power, Act::Turn(!tool.is_on)))
-        .separator()
-        .item(remove)
+    let menu = menu.item(item(words, IconName::Power, Act::Turn(!tool.is_on)));
+    let menu = match back {
+        Some(back) => menu.item(back),
+        None => menu,
+    };
+    menu.separator().item(remove)
 }
 
 pub(crate) fn says(message: String, cx: &mut Context<AppStore>) {
@@ -597,8 +611,13 @@ impl ToolCard {
         });
     }
 
-    fn saved(&mut self, cx: &mut Context<Self>) {
+    fn closes(&mut self, cx: &mut Context<Self>) {
         self.is_open = false;
+        cx.notify();
+    }
+
+    fn saved(&mut self, cx: &mut Context<Self>) {
+        self.closes(cx);
         let signs_in = matches!(self.status, Status::SignIn(_));
         if signs_in && !self.store.read(cx).is_elsewhere() {
             let name = self.name.read(cx).value().trim().to_owned();
@@ -641,13 +660,11 @@ pub(crate) fn open_card(
     let card = cx.new(|cx| ToolCard::new(store.clone(), project.clone(), tool, window, cx));
     let name = card.read(cx).name.clone();
     // It is heard as long as the dialog is there.
-    let sub = window.observe(&card, cx, |card, window, cx| {
-        if !card.read(cx).is_open {
-            window.close_dialog(cx);
-        }
-    });
+    let sub = when_done(&card, |card| card.is_open, |_, _, _| {}, window, cx);
+    let left = card.clone();
     let shown = Rc::new((card, sub));
     window.open_dialog(cx, move |dialog, window, _| {
+        let left = left.clone();
         dialog
             .centered()
             .w(crate::theme::dialog_width(window, 480.))
@@ -657,6 +674,10 @@ pub(crate) fn open_card(
             .child(shown.0.clone())
             // (↩ is the card's own.)
             .on_ok(|_, _, _| false)
+            .on_cancel(move |_, _, cx| {
+                left.update(cx, |card, cx| card.closes(cx));
+                false
+            })
     });
     name.update(cx, |name, cx| name.focus(window, cx));
 }
@@ -807,7 +828,7 @@ impl Render for ToolCard {
                     .child(
                         named("cancel tool", Button::new("cancel-tool"))
                             .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                            .on_click(cx.listener(|this, _, _, cx| this.closes(cx))),
                     )
                     .child(
                         named("save tool", Button::new("save-tool"))
@@ -837,6 +858,7 @@ mod tests {
             tool_count: None,
             problem: None,
             sign_in: ToolSignIn::default(),
+            moved_from: Vec::new(),
         }
     }
 

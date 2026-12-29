@@ -7,7 +7,8 @@
 //! The engine has the lists, and finds in them: here are only as many cards as were asked for, and only those on the screen are drawn.
 
 use super::given::pick_folder;
-use super::tools::{self, called, on_a_line};
+use super::shared::{self, listed};
+use super::tools::{called, on_a_line};
 use super::{Asking, plugin_card, plugin_pictures, went_away};
 use crate::ink;
 use crate::press::ClaimsPress as _;
@@ -247,8 +248,10 @@ impl Market {
             market: self.picked.as_ref().map(|(id, _)| id.clone()),
         };
         let (store, project) = (self.store.clone(), self.project.clone());
-        // (Once it is added, the marketplace has done what it was opened for.)
-        let behind: plugin_card::Behind = Rc::new(|window, cx| window.close_dialog(cx));
+        // It takes this one's place, and Back leads here again, as it was left: that has the whole of it.
+        let market = cx.entity();
+        let behind: plugin_card::Behind = Rc::new(move |window, cx| show(&market, window, cx));
+        window.close_dialog(cx);
         plugin_card::open(&store, &project, at, first, Some(behind), window, cx);
     }
 
@@ -415,7 +418,7 @@ impl Market {
 
     fn own_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.close_dialog(cx);
-        tools::open_card(&self.store, &self.project, None, window, cx);
+        shared::open_add_card(&self.store, &self.project, window, cx);
     }
 
     fn own_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -833,15 +836,6 @@ impl Market {
     }
 }
 
-/// "Codex and Antigravity"
-fn listed(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
-}
-
 fn side_row(name: &'static str, is_on: bool, p: &Palette) -> gpui_kit::Stateful<gpui_kit::Div> {
     h_flex()
         .id(name)
@@ -896,7 +890,11 @@ pub(crate) fn open(
     cx: &mut App,
 ) {
     let market = cx.new(|cx| Market::new(store.clone(), project.clone(), window, cx));
-    let search = market.read(cx).search.clone();
+    show(&market, window, cx);
+}
+
+fn show(market: &Entity<Market>, window: &mut Window, cx: &mut App) {
+    let (market, search) = (market.clone(), market.read(cx).search.clone());
     window.open_dialog(cx, move |dialog, window, _| {
         let asked = market.clone();
         dialog
@@ -1010,19 +1008,5 @@ impl Render for Market {
                     .child(side)
                     .child(cards),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::listed;
-
-    #[test]
-    fn names_are_told_as_one_says_them() {
-        let of =
-            |names: &[&str]| listed(&names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
-        assert_eq!(of(&["Codex"]), "Codex");
-        assert_eq!(of(&["Codex", "Antigravity"]), "Codex and Antigravity");
-        assert_eq!(of(&["A", "B", "C"]), "A, B and C");
     }
 }

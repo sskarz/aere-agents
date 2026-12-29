@@ -197,7 +197,7 @@ impl Shown<'_> {
         assert!(self.sees("plugin card"));
     }
 
-    fn hears_what_is_said(&mut self) -> (Rc<RefCell<Vec<String>>>, gpui::Subscription) {
+    pub(super) fn hears_what_is_said(&mut self) -> (Rc<RefCell<Vec<String>>>, gpui::Subscription) {
         let said = Rc::new(RefCell::new(Vec::new()));
         let hears = said.clone();
         let heard = self.cx.update(|_, cx| {
@@ -295,6 +295,7 @@ fn back_leaves_the_market_as_it_was_and_lets_go_of_the_files(cx: &mut TestAppCon
     app.opens_the_market();
     app.types("lin");
     app.looks_at_plugin("plugin Linear");
+    assert!(!app.sees("market"), "the card has its place");
     let looked = asked(&engine);
     let look = looked.iter().find_map(|request| match request {
         Request::LookAtPlugin { look, at, .. } => {
@@ -311,6 +312,15 @@ fn back_leaves_the_market_as_it_was_and_lets_go_of_the_files(cx: &mut TestAppCon
     };
     assert!(asked(&engine).contains(&stop));
     assert!(app.sees("plugin Linear") && !app.sees("plugin Notion"));
+
+    // Escape is the way back too, and out of the marketplace the next time.
+    app.looks_at_plugin("plugin Linear");
+    app.keys_and_waits("escape");
+    assert!(app.sees("plugin Linear") && !app.sees("plugin card"));
+    app.types("x");
+    assert!(!app.sees("plugin Linear"), "the search has the keys");
+    app.keys_and_waits("escape");
+    assert!(!app.sees("market"));
 }
 
 #[gpui::test]

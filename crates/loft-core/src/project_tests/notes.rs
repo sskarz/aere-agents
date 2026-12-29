@@ -379,7 +379,9 @@ async fn a_rule_nobody_said_yes_to_isnt_made() {
 #[tokio::test]
 async fn the_person_writes_changes_and_restores_notes() {
     let lead = Lead::new(rest).await;
-    assert_eq!(lead.list().await, NotesOverview::default());
+    let there = lead.list().await;
+    assert!(there.folder.is_some_and(|folder| folder.contains("notes")));
+    assert!(there.notes.is_empty() && there.index.is_none());
     let draft = NoteDraft {
         name: "Release flow".to_owned(),
         description: "How betas are released".to_owned(),
@@ -409,6 +411,16 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert_eq!(versions.len(), 1);
     let again = lead.core().handle(lead.save(later, Some(over))).await;
     assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
+
+    // Its menu offers what it said, and where its file is.
+    let all = lead.list().await;
+    assert_eq!(all.earlier["release-flow.md"], versions);
+    let file = std::path::Path::new(all.folder.as_ref().unwrap()).join(&note.file);
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("Build first.")
+    );
 
     // Without a name it is refused, and what it is about is its first line.
     let nameless = NoteDraft {

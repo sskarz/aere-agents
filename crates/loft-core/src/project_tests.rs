@@ -32,6 +32,8 @@ mod notes;
 mod plans;
 mod rules;
 #[cfg(unix)]
+mod shared;
+#[cfg(unix)]
 mod tools;
 
 /// Longer than anything takes that works. Only a broken test waits so long.

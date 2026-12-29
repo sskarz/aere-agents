@@ -39,6 +39,9 @@ pub struct Takes {
     pub notes: u32,
     #[serde(default)]
     pub automations: u32,
+    /// Tools that moved here out of agents' own settings.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moved_tools: u32,
     /// Things its agents may do without asking.
     #[serde(default)]
     pub allowed: u32,

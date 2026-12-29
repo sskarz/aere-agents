@@ -34,6 +34,8 @@ const LONGEST_RULE: usize = 1_000;
 /// How often another name is looked for when somebody took the one that was
 /// free.
 const NAMES: usize = 5;
+/// So many earlier versions of a note a menu shows.
+const MENU: usize = 10;
 
 fn ms(at: SystemTime) -> i64 {
     let since = at.duration_since(SystemTime::UNIX_EPOCH);
@@ -354,11 +356,17 @@ impl Core {
     }
 
     pub(crate) async fn list_notes(&self, project: &ProjectId) -> CoreResult<Response> {
-        let (all, gone) = self
-            .with_notes(&self.project(project)?, |notes| {
-                Ok((notes.overview()?, notes.gone(aere_notes::KEPT_HISTORIES)?))
-            })
-            .await?;
+        let project = self.project(project)?;
+        let found = self.with_notes(&project, |notes| {
+            let gone = notes.gone(aere_notes::KEPT_HISTORIES)?;
+            let folder = notes.path().to_str().map(str::to_owned);
+            Ok((notes.overview()?, gone, notes.earlier(MENU)?, folder))
+        });
+        let (all, gone, earlier, folder) = found.await?;
+        let earlier = earlier.into_iter().map(|(file, versions)| {
+            let versions = versions.into_iter().map(version);
+            (file, versions.collect())
+        });
         let gone = gone.into_iter().map(|(file, last)| GoneNote {
             file,
             version: version(last),
@@ -368,6 +376,8 @@ impl Core {
                 index: all.index,
                 notes: all.notes.into_iter().map(for_person).collect(),
                 gone: gone.collect(),
+                earlier: earlier.collect(),
+                folder,
             },
         })
     }

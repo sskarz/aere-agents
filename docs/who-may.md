@@ -64,6 +64,8 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - asks before it uses one as it does for any other server's tools: its own program does that, in its own way, and the engine isn't asked.
 - adds, changes, tries and signs in to none.
 
+**The MCP servers that agents have in the person's own settings** (`crates/loft-core/src/project_shared.rs`) stay as they are. A project's chats can start without one, which is said to the agent as it starts and written nowhere. Only when the person presses Move Here does the engine take one out of an agent's settings, and Move Back puts it in again: these two are all it ever writes there. A key goes over an agent's standard input or into its file, never on a command line. An agent and a phone can ask for none of it. A browser that is paired can turn one off for a project and on again; to see them and to move them it has to be one that may open terminals. Of what the settings have, the app is told only names, and a number that tells one from another that takes its name. One that the person's own permission rules or hooks name stays where it is, as its tools are called otherwise in a project.
+
 **A plugin from the marketplace** (`crates/aere-kit`, `crates/aere-market`) is fetched when the person opens its card, and nothing in it runs. The card says what would: its tools' programs and addresses, its scripts, what it may do without asking. Each list in it is written again as it was read here, so that an agent can't find more in it than the person saw. Adding it is the yes to all of that, for this project alone; another version of it is shown and asked about in the same way. Its servers are the project's tools like any other. Claude Code gets a read-only copy of the rest; other agents get the skills in it, and what those would run by themselves is asked about in the chat.
 
 A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
@@ -207,6 +209,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `change_project_context` | no | limits | Skills only from where projects are kept. Adding or changing a tool, or a plugin's keys: only with terminals |
 | `check_tool_draft` | no | terminal | It starts the program, or asks the address |
 | `check_project_tool` | no | terminal | The same |
+| `agents_tools` | no | terminal | It starts Codex, which says what its settings have. Names only, no program and no key |
+| `move_tool_here` | no | terminal | It starts the tool, and takes it out of the agents' own settings |
+| `move_tool_back` | no | terminal | It writes into the agents' own settings |
 | `stop_tool_check` | no | yes | |
 | `start_tool_sign_in` | no | no | Its page comes back to this computer |
 | `finish_tool_sign_in` | no | no | |

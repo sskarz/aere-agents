@@ -753,6 +753,11 @@ impl Core {
         if let Ok(Response::Notes { notes, .. }) = self.list_notes(id).await {
             takes.notes = notes.notes.len() as u32;
         }
+        if let Ok(kit) = self.kit_of(id)
+            && let Ok(tools) = kit.tools()
+        {
+            takes.moved_tools = tools.iter().filter(|it| it.origin.is_some()).count() as u32;
+        }
         if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
             (takes.artifacts, takes.artifact_bytes) = (count, bytes);
         }

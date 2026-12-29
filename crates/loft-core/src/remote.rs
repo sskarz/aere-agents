@@ -879,7 +879,8 @@ impl Core {
                 | ContextChange::SignOutOfTool { .. }
                 | ContextChange::TurnPlugin { .. }
                 | ContextChange::RemovePlugin { .. }
-                | ContextChange::RestorePlugin { .. } => Ok(()),
+                | ContextChange::RestorePlugin { .. }
+                | ContextChange::TurnAgentsTool { .. } => Ok(()),
                 // It runs on this computer, outside any sandbox, or has
                 // this computer ask an address.
                 ContextChange::SaveTool { .. } | ContextChange::SavePluginKeys { .. } => {
@@ -887,6 +888,10 @@ impl Core {
                 }
             },
             Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
+            // They change agents' own settings, for every chat.
+            Request::MoveToolHere { .. } | Request::MoveToolBack { .. } => tools(policy),
+            // (It starts some of them, to be told.)
+            Request::AgentsTools { .. } => tools(policy),
             // The same: a plugin's tools and scripts run here.
             Request::FindPlugins { .. }
             | Request::LookAtPlugin { .. }
