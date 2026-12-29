@@ -888,7 +888,12 @@ fn two_plugins_of_one_name_are_two() {
     let at = [&source("other/acme")];
     let kit = t.kit();
     kit.add_plugin(&other, &files, &at, &Keys::new()).unwrap();
-    let ids: Vec<_> = kit.plugins().unwrap().into_iter().map(|one| one.id).collect();
+    let ids: Vec<_> = kit
+        .plugins()
+        .unwrap()
+        .into_iter()
+        .map(|one| one.id)
+        .collect();
     assert_eq!(ids, ["acme", "acme-2"]);
     kit.remove_plugin("acme").unwrap();
     assert!(kit.tools().unwrap().iter().all(|tool| tool.is_of("acme-2")));

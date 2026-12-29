@@ -5,8 +5,8 @@ use crate::markets::Times;
 use crate::web::{Patience, get};
 use crate::*;
 use aere_kit::{
-    CODEX_REPO, Contents, Files, Hook, MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, Market, Offer, Plugin, PluginServer,
-    PluginSkill, Refusal, Source, When, too_big,
+    CODEX_REPO, Contents, Files, Hook, MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, Market, Offer, Plugin,
+    PluginServer, PluginSkill, Refusal, Source, When, too_big,
 };
 use aere_servers::Recipe;
 use flate2::Compression;
@@ -335,11 +335,20 @@ fn what_one_list_says_of_a_commit_isnt_said_of_another() {
         assert_eq!(cards.len(), 1);
         cards[0].offers[0].clone()
     };
-    let same = one(of(at_commit(COMMIT), None), of(at_commit(COMMIT), Some("{}")));
+    let same = one(
+        of(at_commit(COMMIT), None),
+        of(at_commit(COMMIT), Some("{}")),
+    );
     assert_eq!(same.manifest.as_deref(), Some("{}"));
-    let other = one(of(at_commit(COMMIT), None), of(at_commit(LATER), Some("{}")));
+    let other = one(
+        of(at_commit(COMMIT), None),
+        of(at_commit(LATER), Some("{}")),
+    );
     assert_eq!((other.source, other.manifest), (at_commit(COMMIT), None));
-    let named = one(of(at("acme/tools", "a"), Some("{}")), of(at_commit(LATER), None));
+    let named = one(
+        of(at("acme/tools", "a"), Some("{}")),
+        of(at_commit(LATER), None),
+    );
     assert_eq!(named.source, at_commit(LATER));
 }
 
@@ -615,8 +624,8 @@ fn a_zip_is_unpacked_or_refused() {
     assert_eq!(unzip(&zipped(&all)), too_big());
     // One that says it is bigger than it is makes no room for it.
     let mut huge = zipped(&[("a", 0o644, "hello")]);
-    let at = (0..huge.len()).filter(|at| huge[*at..].starts_with(b"PK\x01\x02"));
-    let at = at.last().unwrap() + 24;
+    let mut at = (0..huge.len()).filter(|at| huge[*at..].starts_with(b"PK\x01\x02"));
+    let at = at.next().unwrap() + 24;
     let size = (MAX_PLUGIN_BYTES + 1) as u32;
     huge[at..at + 4].copy_from_slice(&size.to_le_bytes());
     assert_eq!(unzip(&huge), too_big());
@@ -1070,7 +1079,8 @@ fn the_person_adds_a_marketplace() {
     );
     let moved = raw("me/was", catalog::FILES[0]);
     it.web.put(&moved, Err(Failure::Moved));
-    it.web.put(raw("me/was", catalog::FILES[1]), Err(Failure::Moved));
+    it.web
+        .put(raw("me/was", catalog::FILES[1]), Err(Failure::Moved));
     assert_eq!(
         why("me/was"),
         "me/was has another name on GitHub now. Type that one."

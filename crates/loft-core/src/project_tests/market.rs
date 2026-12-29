@@ -409,9 +409,8 @@ async fn a_plugin_goes_with_its_tools_and_comes_back_with_them() {
         open.asks("seen", 3);
         let id = plugin.id.clone();
         place.gives(ContextChange::TurnPlugin { id, is_on }).await;
-        match is_on {
-            false => open.ends(),
-            true => {}
+        if !is_on {
+            open.ends();
         }
     }
     let open = place.opens(&thread, &tool.id).await;

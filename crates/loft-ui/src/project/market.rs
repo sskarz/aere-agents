@@ -475,7 +475,7 @@ impl Market {
                     .rounded(px(6.))
                     .bg(ground)
                     .text_color(gpui_kit::white())
-                    .child(Icon::new(icon.clone()).size(px(14.))),
+                    .child(Icon::new(*icon).size(px(14.))),
             )
             .child(words)
             .on_click(cx.listener(move |this, _, window, cx| this.pick_kind(at, window, cx)))

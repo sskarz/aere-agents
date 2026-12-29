@@ -431,11 +431,11 @@ fn a_project_with_plugins_hears_of_the_marketplaces(cx: &mut TestAppContext) {
     let engine = app.has_made(kept);
     app.clicks("tab Context");
     app.settles();
-    asked(&engine);
+    assert!(app.sees("tool Notion"));
+    engine.borrow_mut().context.plugins[0].name = "Pages".into();
     app.hears_that(Event::MarketplacesChanged);
     app.draws();
-    let is_it = |request: &Request| matches!(request, Request::ProjectContext { .. });
-    assert!(asked(&engine).iter().any(is_it));
+    assert!(app.sees("tool Pages"));
 }
 
 #[gpui::test]
