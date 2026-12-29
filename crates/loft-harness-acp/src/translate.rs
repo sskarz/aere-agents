@@ -2918,12 +2918,20 @@ impl Translator {
         // Where the agent says the step goes, besides the file in its input.
         let file = input.get("file_path").and_then(Value::as_str);
         let file = file.map(|f| relative(f, &self.cwd));
-        let locations: Vec<&str> = asked
-            .locations
-            .iter()
-            .filter_map(|l| l.get("path").and_then(Value::as_str))
-            .filter(|path| *path != self.cwd && file.as_ref() != Some(&relative(path, &self.cwd)))
-            .collect();
+        // The changes it sends along name files too.
+        let changed = asked.content.iter().filter(|c| c["type"] == "diff");
+        let mut locations: Vec<&str> = Vec::new();
+        for place in asked.locations.iter().chain(changed) {
+            let Some(path) = place.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if path != self.cwd
+                && file.as_ref() != Some(&relative(path, &self.cwd))
+                && !locations.contains(&path)
+            {
+                locations.push(path);
+            }
+        }
         let request_title = match tool_kind {
             ToolKind::Command => format!(
                 "Shell: {}",
@@ -3681,12 +3689,23 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// A word of a command as a shell takes it for one: `rm "a b"` isn't
+/// `rm a b`, and whoever is asked about it has to see that.
+fn as_one_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        return word.into();
+    }
+    format!("'{}'", word.replace('\'', r"'\''")).into()
+}
+
 /// The command a call's input carries, by the names agents give it.
 fn command_of(input: &Value) -> Option<String> {
     let text = |key: &str| {
         let value = input.get(key)?;
         let words = || {
-            let words = value.as_array()?.iter().map(Value::as_str);
+            let words = value.as_array()?.iter();
+            let words = words.map(|word| Some(as_one_word(word.as_str()?)));
             Some(words.collect::<Option<Vec<_>>>()?.join(" "))
         };
         let text = value.as_str().map(str::to_owned).or_else(words)?;
@@ -3737,7 +3756,9 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     let name = tool.name.as_deref().unwrap_or_default();
     let (tool_name, tool_kind) = match kind {
         "execute" => ("Shell".to_owned(), ToolKind::Command),
-        "edit" | "delete" | "move" => (
+        // Whatever the agent calls it: a yes to edits is none to these.
+        "delete" | "move" => (capitalize(kind), ToolKind::FileChange),
+        "edit" => (
             if name.is_empty() {
                 capitalize(kind)
             } else {
@@ -6017,6 +6038,21 @@ mod tests {
         );
         assert_eq!(title, "Delete: /etc/two");
         assert_eq!(detail["input"]["file_path"], "/etc/two");
+        // Whatever it calls a delete, it is one.
+        let (title, _) = ask(
+            &mut t,
+            json!({"toolCallId": "b2", "kind": "delete", "name": "edit",
+            "locations": [{"path": "/etc/two"}]}),
+        );
+        assert_eq!(title, "Delete: /etc/two");
+        // A change it sends along to a file that it names nowhere else.
+        let (_, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "b3", "kind": "edit", "rawInput": {"file_path": "/etc/one"},
+            "content": [{"type": "diff", "path": "/etc/three", "newText": "x"},
+                        {"type": "diff", "path": "/etc/one", "newText": "x"}]}),
+        );
+        assert_eq!(detail["input"]["locations"], json!(["/etc/three"]));
         // A command in words, before other names for one.
         let (title, detail) = ask(
             &mut t,

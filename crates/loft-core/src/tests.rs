@@ -9139,6 +9139,50 @@ async fn answer(
     .await
 }
 
+/// Codex has no step for its questions: what was answered stays in the chat all the same.
+#[tokio::test]
+async fn an_answered_question_without_a_step_gets_one() {
+    let (f, thread, ends) = handed().await;
+    let steps = || {
+        let items = thread_snapshot(&f.core, &thread.id).2;
+        let is_step = |i: &Item| matches!(&i.body, ItemBody::ToolCall { tool, .. } if tool == "AskUserQuestion");
+        items.into_iter().filter(is_step).collect::<Vec<_>>()
+    };
+    let question = |name: &str| loft_harness::HarnessEvent::RequestOpened {
+        native_id: name.into(),
+        kind: loft_protocol::RequestKind::Question,
+        title: name.into(),
+        detail: serde_json::json!({ "questions": [{ "id": "q", "question": "Which?" }] }),
+        options: vec![
+            DecisionKind::AllowOnce,
+            DecisionKind::Deny,
+            DecisionKind::DenyAndStop,
+        ],
+        related_item: None,
+    };
+    for (count, name, decision) in [
+        (1, "a", DecisionKind::AllowOnce),
+        (2, "b", DecisionKind::Deny),
+        (2, "c", DecisionKind::DenyAndStop),
+    ] {
+        ends.emit(question(name));
+        wait_for(&f.core, &thread.id, |_, _| {
+            let all = asked(&f.core, &thread.id);
+            all.contains(&(name.to_owned(), RequestStatus::Open))
+        })
+        .await;
+        answer(&f.core, &thread.id, name, decision).await.unwrap();
+        let steps = steps();
+        assert_eq!(steps.len(), count, "{name}");
+        let requests = thread_snapshot(&f.core, &thread.id).3;
+        let request = requests.iter().find(|r| r.title == name).unwrap();
+        let has_step = steps
+            .iter()
+            .any(|i| Some(&i.id) == request.item_id.as_ref());
+        assert_eq!(has_step, decision != DecisionKind::DenyAndStop, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn an_answer_closes_only_its_own_question() {
     use loft_harness::{HarnessEvent, SessionCommand};

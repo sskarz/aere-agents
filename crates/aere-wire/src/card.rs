@@ -71,6 +71,9 @@ pub enum CardKind {
         tool: String,
         tool_kind: String,
         offers_always: bool,
+        /// Why it doesn't, where it otherwise would.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_always: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         answer: Option<String>,
     },

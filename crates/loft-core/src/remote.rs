@@ -116,7 +116,7 @@ fn real_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// Undo `%XX` escapes in a `file://` URL path (leaving `+` literal).
-fn percent_decode_path(value: &str) -> Option<String> {
+pub(crate) fn percent_decode_path(value: &str) -> Option<String> {
     if !value.contains('%') {
         return Some(value.to_owned());
     }
@@ -623,6 +623,8 @@ impl Core {
             | Request::CreatePullRequest { .. }
             | Request::RefreshPullRequest { .. }
             | Request::PullRequestDetails { .. }
+            | Request::LookUpPulls { .. }
+            | Request::FindMedia { .. }
             | Request::ListIssues { .. }
             | Request::GitFileAction { .. }
             | Request::GitApplyPatch { .. }
@@ -729,7 +731,13 @@ impl Core {
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
             }
+            // A yes for good is one to commands.
+            Request::PressCard {
+                press: CardPress::AllowHere,
+                ..
+            } if !policy.allow_terminal => Err(terminals_off()),
             Request::RespondRequest { .. } | Request::PressCard { .. } => Ok(()),
+            Request::ListAllowed { .. } | Request::TakeBackAllowed { .. } => Ok(()),
             // Which program runs here, and downloading one.
             Request::BrowserApp { .. } => Err(forbidden("Setting up a browser")),
 
@@ -799,7 +807,8 @@ impl Core {
             | Request::TerminalClose { .. }
             | Request::ListTerminals { .. }
             | Request::RunVerify { .. }
-            | Request::AllowCommands { .. } => {
+            | Request::AllowCommands { .. }
+            | Request::PutBackAllowed { .. } => {
                 if policy.allow_terminal {
                     Ok(())
                 } else {
@@ -932,6 +941,33 @@ impl Core {
                 .await
                 .map_err(internal)?;
                 Ok(Response::FilesExist { files })
+            }
+            Request::LookUpPulls { thread_id, pulls } => {
+                self.look_up_pulls(&thread_id, pulls, true).await
+            }
+            Request::FindMedia {
+                thread_id,
+                target,
+                pressed,
+            } => {
+                let found = self.find_media(&thread_id, &target, pressed).await?;
+                let core = self.clone();
+                // Nothing is said of a file that this browser can't read.
+                let found = tokio::task::spawn_blocking(move || match &found {
+                    loft_protocol::MediaFound::File { path, .. }
+                    | loft_protocol::MediaFound::Other { path } => {
+                        let is_there =
+                            core.files_exist(std::slice::from_ref(path), Some(&thread_id), true);
+                        if is_there[0] {
+                            found
+                        } else {
+                            loft_protocol::MediaFound::Missing
+                        }
+                    }
+                    _ => found,
+                });
+                let found = found.await.map_err(internal)?;
+                Ok(Response::Media { found })
             }
             Request::GetSettings => self
                 .handle(Request::GetSettings)
@@ -1659,6 +1695,22 @@ mod tests {
         };
         assert!(f.core.check_remote(&allow, &WEB).is_err());
         assert!(f.core.check_remote(&allow, &with_terminal).is_ok());
+        // So is one for good, and having it back.
+        let press = Request::PressCard {
+            project_id: f.project_id.clone(),
+            thread_id: ThreadId::new(),
+            request_id: loft_protocol::RequestId::new(),
+            press: loft_protocol::CardPress::AllowHere,
+        };
+        let back = Request::PutBackAllowed {
+            project_id: f.project_id.clone(),
+            allowed: loft_protocol::Allowed::Read,
+            at: 0,
+        };
+        for yes in [press, back] {
+            assert!(f.core.check_remote(&yes, &WEB).is_err());
+            assert!(f.core.check_remote(&yes, &with_terminal).is_ok());
+        }
         assert!(
             f.core
                 .check_remote_topic(&Topic::Terminal(id), &with_terminal)

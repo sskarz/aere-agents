@@ -36,6 +36,8 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+# The addresses of pictures in answers (pictures.rs).
+url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

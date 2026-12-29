@@ -406,7 +406,7 @@ fn the_second_press_on_one_approval_is_not_for_the_next(cx: &mut TestAppContext)
     let before = at(&mut app);
     assert_eq!(app.allows("chat", 1), 1);
     app.waits(50);
-    app.hears("chat", "second");
+    app.hears("chat", "first");
     assert_eq!(at(&mut app), before, "the other card is where this one was");
     app.waits(100);
     assert_eq!(app.allows("chat", 2), 0);
@@ -416,7 +416,7 @@ fn the_second_press_on_one_approval_is_not_for_the_next(cx: &mut TestAppContext)
     // The same when it was answered somewhere else.
     app.asks("chat", "third");
     app.waits(5_000);
-    app.hears("chat", "third");
+    app.hears("chat", "second");
     assert_eq!(app.allows("chat", 1), 0);
 }
 
@@ -437,7 +437,7 @@ fn an_approval_that_comes_back_takes_no_press_at_first(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn an_approval_takes_no_key_at_first(cx: &mut TestAppContext) {
+fn no_key_answers_an_approval(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.gets("chat", 30);
     app.opens("chat");
@@ -445,11 +445,24 @@ fn an_approval_takes_no_key_at_first(cx: &mut TestAppContext) {
     let within = app.cue().0 + gpui::point(px(-200.), px(40.));
     app.cx.simulate_click(within, gpui::Modifiers::default());
     app.asks("chat", "first");
-    app.cx.simulate_keystrokes("secondary-enter");
-    assert_eq!(app.answered("chat"), 0);
-    app.waits(1_000);
-    app.cx.simulate_keystrokes("secondary-enter");
-    assert_eq!(app.answered("chat"), 1);
+    app.waits(5_000);
+    for keys in [
+        "enter",
+        "secondary-enter",
+        "secondary-shift-enter",
+        "secondary-shift-backspace",
+        "1 enter",
+        "secondary-a backspace",
+        "tab enter",
+        "tab space",
+        "tab tab enter",
+        "shift-tab enter",
+        "shift-tab space",
+    ] {
+        app.cx.simulate_keystrokes(keys);
+        app.waits(1_000);
+        assert_eq!(app.answered("chat"), 0, "{keys}");
+    }
 }
 
 #[gpui::test]
@@ -508,8 +521,7 @@ fn a_form_that_left_the_keys_alone_is_reached_with_tab(cx: &mut TestAppContext) 
     app.cx.simulate_input("Take ");
     app.asks_for("chat", "first", "question", which());
     app.waits(5_000);
-    // Past the button that sends the answer.
-    app.cx.simulate_keystrokes("shift-tab shift-tab");
+    app.cx.simulate_keystrokes("shift-tab");
     app.waits(5_000);
     app.cx.simulate_keystrokes("1 enter");
     app.waits(300);
@@ -783,10 +795,14 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
             kinds.join(", ")
         })
     };
-    assert_eq!(
-        (says(&app).as_str(), rows(&app).as_str()),
-        ("Working", "line 0")
-    );
+    // (Playful words, while no step says what goes on.)
+    let is_playful = |app: &Shown| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            state.now_line.shown().is_some_and(|shown| shown.is_by_hand)
+        })
+    };
+    assert!(is_playful(&app));
+    assert_eq!(rows(&app), "line 0");
     // (No words go within a blink.)
     app.waits(900);
     steps(&mut app, "chat", "a", "in_progress", read("src/a.rs"));
@@ -813,7 +829,7 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     app.waits(1_250);
     assert_eq!(says(&app), "Reading a.rs");
     app.waits(100);
-    assert_eq!(says(&app), "Working");
+    assert!(is_playful(&app));
     // A search finds a step behind the line, too.
     let row_of = |app: &Shown, item: &str| {
         app.state("chat").read_with(app.cx, |state, _| {
@@ -823,21 +839,30 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     };
     assert!(matches!(row_of(&app, "a"), Row::Work { .. }));
 
-    // While it asks there is no line, and nothing looks at one.
+    // While it asks the line says so and stands still, and nothing looks at it.
     app.asks("chat", "r");
-    app.state("chat")
-        .update(app.cx, |state, cx| state.sync_rows(None, cx));
-    assert_eq!(rows(&app), "fold 2");
-    app.state("chat").read_with(app.cx, |state, _| {
-        assert!(state.ticker.is_none() && state.now_line.shown().is_none());
-    });
-    app.hears("chat", "r");
     app.state("chat")
         .update(app.cx, |state, cx| state.sync_rows(None, cx));
     assert_eq!(
         (says(&app).as_str(), rows(&app).as_str()),
-        ("Working", "line 2")
+        ("Waiting for you", "line 2")
     );
+    app.state("chat")
+        .read_with(app.cx, |state, _| assert!(state.ticker.is_none()));
+    app.hears("chat", "r");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert!(is_playful(&app));
+    assert_eq!(rows(&app), "line 2");
+
+    // One it asks in passing lets it go on, and so does one it was refused and may be allowed.
+    let mut passing = which();
+    passing[loft_protocol::ASKED_WITH] = json!(loft_protocol::ASK_PERSON);
+    app.asks_for("chat", "p", "question", passing);
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert!(is_playful(&app));
+    app.hears("chat", "p");
 
     // Words of the agent's fold what is above them, and it goes on under them.
     let words = json!({ "kind": "assistant_message", "text": "Now the other." });
@@ -924,6 +949,14 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     built::sent();
     app.cx.simulate_keystrokes("enter");
     assert_eq!(built::sent(), []);
+    // The box is empty now: the second question stands in its place, and has the keys.
+    app.waits(5_000);
+    let press = |app: &mut Shown, what: &'static str| {
+        let at = app.cx.debug_bounds(what).expect(what).center();
+        app.cx.simulate_click(at, gpui::Modifiers::default());
+        app.draws();
+    };
+    press(&mut app, "own words");
     app.cx.simulate_input("Both");
     app.cx.simulate_keystrokes("enter");
     let sent = built::sent();
@@ -942,7 +975,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     );
     // No engine took that either: the form waits for them again.
     app.waits(5_000);
-    app.cx.simulate_input("Both again");
+    app.cx.simulate_input(" again");
     app.cx.simulate_keystrokes("enter");
     assert!(matches!(
         &built::sent()[..],
@@ -952,10 +985,7 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     requests(&mut app, loft_protocol::RequestStatus::Expired);
     app.waits(100);
     let words = app.message("a");
-    assert!(
-        words.contains("Neither") && words.contains("Both again"),
-        "{words}"
-    );
+    assert!(words.contains("Neither"), "{words}");
 }
 
 /// With one question the engine takes it for the answer, if the person had time to read that.
@@ -989,6 +1019,9 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
     );
     assert_eq!(enters(2_000).as_deref(), Some("r"));
 }
+
+#[path = "ask/window_tests.rs"]
+mod asking;
 
 #[path = "usage_tests.rs"]
 mod usage;

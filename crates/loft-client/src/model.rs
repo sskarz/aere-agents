@@ -182,6 +182,7 @@ impl ThreadModel {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }
             | Event::ArtifactsChanged { .. } => return false,
@@ -332,17 +333,6 @@ impl ThreadModel {
     /// A key press that names no request is for this one.
     pub fn is_only_request(&self, id: &loft_protocol::RequestId) -> bool {
         self.only_open_request().is_some_and(|only| only.id == *id)
-    }
-
-    /// The request a shortcut's `decision` answers: the only one open, when
-    /// its card is on the screen and offers that.
-    pub fn request_for_key(
-        &self,
-        on_screen: &std::collections::HashSet<loft_protocol::RequestId>,
-        decision: loft_protocol::DecisionKind,
-    ) -> Option<&RuntimeRequest> {
-        self.only_open_request()
-            .filter(|req| on_screen.contains(&req.id) && req.options.contains(&decision))
     }
 
     /// An agent can ask more than once about one step.
@@ -538,38 +528,6 @@ mod tests {
         assert!(m.is_only_request(&held.id));
         m.requests.push(held);
         assert!(m.only_open_request().is_none());
-    }
-
-    #[test]
-    fn a_shortcut_answers_the_only_request_and_only_on_the_screen() {
-        let (mut m, _) = model_with_item("");
-        let ask = |id: &RequestId| RuntimeRequest {
-            id: id.clone(),
-            thread_id: ThreadId::new(),
-            turn_id: None,
-            item_id: None,
-            kind: RequestKind::ToolApproval,
-            title: String::new(),
-            detail: Default::default(),
-            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
-            status: RequestStatus::Open,
-            decision: None,
-            opened_at_ms: 0,
-            reply: None,
-        };
-        let (one, two) = (RequestId::new(), RequestId::new());
-        let once = DecisionKind::AllowOnce;
-        let mut on_screen = std::collections::HashSet::from([two.clone()]);
-        m.requests = vec![ask(&one)];
-        assert!(m.request_for_key(&on_screen, once).is_none());
-        on_screen.insert(one.clone());
-        assert_eq!(m.request_for_key(&on_screen, once).unwrap().id, one);
-        // Not offered.
-        let always = DecisionKind::AllowSession;
-        assert!(m.request_for_key(&on_screen, always).is_none());
-        // Two open: which one is meant?
-        m.requests.push(ask(&two));
-        assert!(m.request_for_key(&on_screen, once).is_none());
     }
 
     fn delta(m: &ThreadModel, id: &ItemId, offset: usize, text: &str) -> Delta {

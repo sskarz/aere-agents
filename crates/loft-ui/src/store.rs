@@ -224,17 +224,14 @@ mod steer_tests {
     /// The rows of a running turn, and what is behind its line.
     fn live(
         items: &[Item],
-        open: Option<bool>,
+        open: bool,
         expanded: &HashMap<ItemId, bool>,
-        asks: &[usize],
     ) -> (Vec<Row>, Vec<usize>) {
         let work: Vec<usize> = (0..items.len()).collect();
         let units = build_work_units(items, &work);
         let turn = items[0].turn_id.clone().unwrap();
         let mut rows = Vec::new();
-        let behind = push_live_rows(&mut rows, items, &turn, units, open, expanded, |i| {
-            asks.contains(&i)
-        });
+        let behind = push_live_rows(&mut rows, items, &turn, units, open, expanded);
         (rows, behind)
     }
 
@@ -250,10 +247,10 @@ mod steer_tests {
         items.push(thought(&turn, "Step 5", ItemStatus::InProgress));
         let none = HashMap::new();
         let all: Vec<usize> = (0..items.len()).collect();
-        assert_eq!(live(&items, Some(false), &none, &[]), (vec![], all.clone()));
+        assert_eq!(live(&items, false, &none), (vec![], all.clone()));
 
         // Opened: all of them over the line, on one rail.
-        let (rows, behind) = live(&items, Some(true), &none, &[]);
+        let (rows, behind) = live(&items, true, &none);
         assert!(behind.is_empty());
         assert_eq!(rows.len(), 6);
         for (i, row) in rows.iter().enumerate() {
@@ -263,13 +260,6 @@ mod steer_tests {
                 "{row:?}"
             );
         }
-
-        // While it waits for an answer there is no line to be behind.
-        let (rows, behind) = live(&items, None, &none, &[]);
-        assert!(behind.is_empty());
-        assert!(
-            matches!(&rows[..], [Row::WorkRollup { steps, expanded: false, .. }] if *steps == all)
-        );
     }
 
     #[test]
@@ -285,7 +275,7 @@ mod steer_tests {
             thought(&turn, "s", ItemStatus::Completed),
             tool(&turn, ToolKind::Command, ItemStatus::Completed),
         ];
-        let (rows, behind) = live(&items, Some(false), &HashMap::new(), &[]);
+        let (rows, behind) = live(&items, false, &HashMap::new());
         assert_eq!(behind, [5, 6]);
         let [
             Row::WorkRollup { key, steps, .. },
@@ -300,7 +290,7 @@ mod steer_tests {
 
         // Opened, they stand under their line, and those behind the last stay there.
         let opened = HashMap::from([(key.clone(), true)]);
-        let (rows, behind) = live(&items, Some(false), &opened, &[]);
+        let (rows, behind) = live(&items, false, &opened);
         assert_eq!(behind, [5, 6]);
         assert!(matches!(rows[0], Row::WorkRollup { expanded: true, .. }));
         assert!(matches!(
@@ -362,36 +352,6 @@ mod steer_tests {
         // Helpers are named while nothing else runs.
         items.retain(|item| ![&server.id, &reads.id].contains(&&item.id));
         assert_eq!(named(&items), [(id(&helper), 7)]);
-    }
-
-    #[test]
-    fn a_step_that_asks_is_never_folded() {
-        use loft_protocol::ToolKind;
-        let turn = TurnId::new();
-        let items = vec![
-            thought(&turn, "s0", ItemStatus::Completed),
-            tool(&turn, ToolKind::Command, ItemStatus::Completed),
-            thought(&turn, "s1", ItemStatus::Completed),
-            tool(&turn, ToolKind::Command, ItemStatus::InProgress),
-            thought(&turn, "s2", ItemStatus::InProgress),
-        ];
-        for open in [Some(false), None] {
-            let (rows, behind) = live(&items, open, &HashMap::new(), &[3]);
-            assert!(
-                matches!(&rows[0], Row::WorkRollup { steps, .. } if steps[..] == [0, 1]),
-                "{rows:?}"
-            );
-            assert!(
-                matches!(&rows[1], Row::WorkStep { tools, .. } if tools[..] == [3]),
-                "{rows:?}"
-            );
-            match open {
-                Some(_) => assert_eq!((rows.len(), &behind[..]), (2, &[4][..])),
-                None => assert!(
-                    matches!(&rows[2..], [Row::WorkRollup { steps, .. }] if steps[..] == [4])
-                ),
-            }
-        }
     }
 
     /// The names and new values of what a move sets.
@@ -808,6 +768,8 @@ pub enum StoreEvent {
     NotesChanged { project_id: ProjectId },
     /// What the person gave the project for its agents.
     ProjectContextChanged { project_id: ProjectId },
+    /// What a project's threads may do without asking.
+    AllowedChanged { project_id: ProjectId },
     /// An artifact of the project, or a comment on one, was made, changed or
     /// deleted. `open_in`: its agent would like it open beside this chat.
     ArtifactsChanged {
@@ -1135,10 +1097,6 @@ pub struct AppStore {
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
-    /// The requests whose card was drawn in view in the last frame.
-    pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
-    /// The requests whose card was in view with its top at some time.
-    pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The requests' cards that take no press yet.
     pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
@@ -1177,6 +1135,8 @@ pub struct AppStore {
     chat_pays: HashMap<HarnessId, std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>>,
     /// Installed CLIs (`ProbeHarness`).
     pub harness_status: HashMap<HarnessId, loft_protocol::HarnessStatus>,
+    /// The pull requests that answers name.
+    pub(crate) pulls: crate::named::Pulls,
     /// Answers in the engine's place.
     #[cfg(all(test, feature = "test-support"))]
     stand_in: Option<StandIn>,
@@ -1341,8 +1301,6 @@ impl AppStore {
             opened: Vec::new(),
             chats_really: Default::default(),
             automations_open: false,
-            requests_on_screen: Default::default(),
-            request_tops_seen: Default::default(),
             requests_just_came: Default::default(),
             inbox_open: false,
             board_open: false,
@@ -1361,6 +1319,7 @@ impl AppStore {
             models_old: Default::default(),
             chat_pays: HashMap::new(),
             harness_status: HashMap::new(),
+            pulls: Default::default(),
             #[cfg(all(test, feature = "test-support"))]
             stand_in: None,
             updating_harnesses: Default::default(),
@@ -2290,6 +2249,11 @@ impl AppStore {
                         }),
                         Event::ProjectContextChanged { project_id } => {
                             cx.emit(StoreEvent::ProjectContextChanged {
+                                project_id: project_id.clone(),
+                            })
+                        }
+                        Event::AllowedChanged { project_id } => {
+                            cx.emit(StoreEvent::AllowedChanged {
                                 project_id: project_id.clone(),
                             })
                         }
@@ -4763,6 +4727,8 @@ pub struct ThreadState {
     pub rows: Vec<Row>,
     pub scroller: Entity<MessageScrollerState>,
     pub markdown: HashMap<ItemId, Entity<TextViewState>>,
+    /// What the answers name, as links.
+    pub(crate) named: HashMap<ItemId, crate::named::Made>,
     /// The views agents drew (`show_ui`, ADR-0018): each one's page, and
     /// the watch kept on its height.
     views: HashMap<ItemId, (crate::view::Shown, gpui_kit::Subscription)>,
@@ -4834,6 +4800,7 @@ impl ThreadState {
             rows: Vec::new(),
             scroller,
             markdown: HashMap::new(),
+            named: HashMap::new(),
             views: HashMap::new(),
             expanded: HashMap::new(),
             now_line: NowLine::default(),
@@ -5261,19 +5228,11 @@ impl ThreadState {
                     behind,
                 };
                 // Over what was done; under what is being done, where the
-                // eye is, and not while it waits for an answer.
+                // eye is.
                 if !done {
-                    let has_line = !waits_itself(model);
-                    let behind = push_live_rows(
-                        &mut rows,
-                        items,
-                        &turn.id,
-                        units,
-                        has_line.then_some(open),
-                        &self.expanded,
-                        |i| has_open_approval(model, &items[i]),
-                    );
-                    rows.extend(has_line.then(|| line(behind)));
+                    let behind =
+                        push_live_rows(&mut rows, items, &turn.id, units, open, &self.expanded);
+                    rows.push(line(behind));
                     continue;
                 }
                 rows.push(line(Vec::new()));
@@ -5282,8 +5241,7 @@ impl ThreadState {
                     rows.extend(on_a_rail(steps.collect()));
                 } else {
                     let shown = shown_when_folded(items, &work, |i| {
-                        (is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned))
-                            || has_open_approval(model, &items[i])
+                        is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
                     });
                     push_runs(&mut rows, items, &shown);
                 }
@@ -5494,22 +5452,29 @@ impl ThreadState {
             let turn = model.running_turn()?;
             Some((model, turn))
         });
-        // After a wait for the person it starts anew.
-        let has_line = running.is_some_and(|(model, _)| !waits_itself(model));
-        if !has_line || self.now_line.turn.as_ref() != running.map(|(_, turn)| &turn.id) {
-            self.now_line = NowLine::default();
+        if self.now_line.turn.as_ref() != running.map(|(_, turn)| &turn.id) {
+            self.now_line = NowLine {
+                // (The next turn doesn't begin with the words this one ended on.)
+                playful: std::mem::take(&mut self.now_line.playful),
+                ..NowLine::default()
+            };
         }
         let Some((model, turn)) = running else {
             return;
         };
         let mut wait = Duration::from_secs(1);
-        if has_line {
-            self.now_line.turn = Some(turn.id.clone());
+        self.now_line.turn = Some(turn.id.clone());
+        if !waits_itself(model) {
             let steps = running_steps(model, &turn.id);
             wait = self.now_line.look(now_ms, &steps, turn, cx);
-        } else if !(model.items.iter()).any(|i| i.status == ItemStatus::InProgress && is_agent(i)) {
+        } else {
+            self.now_line.waits(now_ms, cx);
+            let is_helper =
+                |i: &loft_protocol::Item| i.status == ItemStatus::InProgress && is_agent(i);
+            if !model.items.iter().any(is_helper) {
+                return;
+            }
             // (A helper's card counts its seconds.)
-            return;
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -5700,6 +5665,7 @@ impl ThreadState {
             (top, self.scroll_bookmark(top))
         });
         self.markdown.clear();
+        self.named.clear();
         // What was fetched besides went with the old model.
         self.steps_asked.clear();
         self.loading_older = false;
@@ -6244,6 +6210,7 @@ impl WorkUnit {
 pub(crate) struct NowLine {
     turn: Option<loft_protocol::TurnId>,
     line: aere_steps::Line,
+    playful: aere_steps::Playful,
     /// By GPUI's clock.
     verb_since: Option<Instant>,
     rest_since: Option<Instant>,
@@ -6260,7 +6227,24 @@ impl NowLine {
     ) -> Duration {
         let now = cx.background_executor().now();
         let before = self.line.shown().cloned();
-        let again = self.line.look(now_ms, steps, turn.started_at_ms);
+        let playful = || self.playful.next(now_ms as u64);
+        let again = (self.line).look(now_ms, steps, turn.started_at_ms, playful);
+        self.fade(before, now);
+        Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
+    }
+
+    /// The agent waits for the person: that stands there until they answered.
+    fn waits(&mut self, now_ms: i64, cx: &App) {
+        if self.shown().is_some_and(|shown| shown.is_still) {
+            return;
+        }
+        let before = self.line.shown().cloned();
+        self.line.waits(now_ms, "Waiting for you");
+        self.fade(before, cx.background_executor().now());
+    }
+
+    /// What is new on it fades in.
+    fn fade(&mut self, before: Option<aere_steps::Shown>, now: Instant) {
         let (before, shown) = (before.as_ref(), self.line.shown());
         if before.map(|s| &s.verb) != shown.map(|s| &s.verb) {
             self.verb_since = Some(now);
@@ -6269,7 +6253,6 @@ impl NowLine {
         if before.map(rest) != shown.map(rest) {
             self.rest_since = Some(now);
         }
-        Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
     }
 
     pub(crate) fn shown(&self) -> Option<&aere_steps::Shown> {
@@ -6400,7 +6383,7 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 /// The agent waits for an answer; a helper of its own doing so leaves it
 /// at work.
 fn waits_itself(model: &ThreadModel) -> bool {
-    let mut asked = model.open_requests().filter(|r| !r.is_held());
+    let mut asked = model.open_requests().filter(|r| !r.holds_no_turn());
     asked.any(|r| {
         let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
         item.is_none_or(|i| i.parent_id.is_none())
@@ -6419,12 +6402,6 @@ pub(crate) fn usual_mode_setting(
     let said = mode.and_then(|mode| serde_json::to_value(mode).ok());
     let said = said.as_ref().and_then(|mode| mode.as_str());
     loft_config::SettingValue::Str(said.unwrap_or("harness-default").to_owned())
-}
-
-fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
-    model
-        .open_requests_of(&item.id)
-        .any(|r| !crate::ask::is_form(r))
 }
 
 /// Pair each thought with the tool calls it immediately triggers; leave steers,
@@ -6510,16 +6487,14 @@ fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit])
 /// Emit rows for a running turn's work: what the agent said and its cards as
 /// they are, and the steps between them folded into one line each. Those
 /// since the last of them are answered instead: they are behind the line at
-/// the end, or on a rail over it when it is `open` (`None`: there is no such
-/// line now). A step that asks for permission is always there.
+/// the end, or on a rail over it when it is `open`.
 fn push_live_rows(
     rows: &mut Vec<Row>,
     items: &[loft_protocol::Item],
     turn_id: &loft_protocol::TurnId,
     units: Vec<WorkUnit>,
-    open: Option<bool>,
+    open: bool,
     expanded: &HashMap<ItemId, bool>,
-    open_approval: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     let members = |run: &[WorkUnit]| -> Vec<usize> {
         run.iter()
@@ -6553,21 +6528,19 @@ fn push_live_rows(
     let mut out: Vec<Row> = Vec::with_capacity(units.len());
     let mut run: Vec<WorkUnit> = Vec::new();
     for unit in units {
-        let folds = matches!(&unit, WorkUnit::Step { tools, .. }
-            if !tools.iter().any(|&i| open_approval(i)));
-        if folds {
+        if matches!(unit, WorkUnit::Step { .. }) {
             run.push(unit);
         } else {
             fold(&mut run, &mut out);
             out.push(unit.row(items, true));
         }
     }
-    let mut behind = Vec::new();
-    match open {
-        Some(true) => out.extend(steps(run)),
-        Some(false) => behind = members(&run),
-        None => fold(&mut run, &mut out),
-    }
+    let behind = if open {
+        out.extend(steps(run));
+        Vec::new()
+    } else {
+        members(&run)
+    };
     rows.extend(on_a_rail(out));
     behind
 }

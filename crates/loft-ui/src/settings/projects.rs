@@ -4,6 +4,7 @@
 //! removal).
 
 use super::{Field, SettingsView};
+use crate::project::allowed::AllowedView;
 use crate::project::given::GivenView;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -27,6 +28,8 @@ pub(super) struct ProjectsPage {
     name: Option<(ProjectId, Entity<InputState>, Subscription)>,
     /// What the person gives its agents.
     given: Option<(ProjectId, Entity<GivenView>)>,
+    /// What its threads may do without asking.
+    allowed: Option<(ProjectId, Entity<AllowedView>)>,
     /// Remove is asking "sure?".
     confirming: bool,
 }
@@ -209,6 +212,12 @@ impl SettingsView {
             self.projects.name = Some((id.clone(), input, sub));
         }
         let given = self.given(&id, window, cx);
+        if self.projects.allowed.as_ref().is_none_or(|(n, _)| *n != id) {
+            let (store, project) = (self.store.clone(), id.clone());
+            let view = cx.new(|cx| AllowedView::new(store, project, cx));
+            self.projects.allowed = Some((id.clone(), view));
+        }
+        let allowed = self.projects.allowed.as_ref().map(|(_, view)| view.clone());
         let name_input = self.projects.name.as_ref().map(|(_, i, _)| i.clone());
         let (pinned, threads) = {
             let store = self.store.read(cx);
@@ -409,6 +418,7 @@ impl SettingsView {
                     p,
                 )),
             ))
+            .child(card("Allowed", v_flex().children(allowed)))
             .child(card(
                 "Danger",
                 v_flex().child(self.setting_row(

@@ -2,6 +2,7 @@
 //! A project's page: its coordinator's chat, and beside it the project's threads. The chat is drawn like any other; what only a project has is
 //! here.
 
+pub(crate) mod allowed;
 pub(crate) mod artifact;
 pub(crate) mod artifacts;
 pub(crate) mod cards;

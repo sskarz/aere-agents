@@ -497,7 +497,7 @@ impl WorkspaceView {
         }
         let whole = SharedString::from(name.clone());
         let words = match written {
-            _ if is_naming => div().child(ink::wave(p)),
+            _ if is_naming => div().child(ink::wave(true, p)),
             1. => div().truncate().child(name),
             // From left to right, over the room it will take.
             written => div()

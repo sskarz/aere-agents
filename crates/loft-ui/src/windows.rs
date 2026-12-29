@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Windows and window groups (PLAN M5). Every window is a full workspace
 //! with its own daemon connection and selection, so a native macOS tab
 //! group can hold threads from any project side by side — groups aren't
@@ -50,6 +51,17 @@ pub(crate) fn store_of(window: &gpui_kit::Window, cx: &App) -> Option<gpui_kit::
         .iter()
         .find(|(open, _)| *open == handle)
         .and_then(|(_, store)| store.upgrade())
+}
+
+/// A test's window shows the workspace of `store`.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn has_store(
+    window: &gpui_kit::Window,
+    store: &gpui_kit::Entity<AppStore>,
+    cx: &mut App,
+) {
+    let shown = (window.window_handle(), store.downgrade());
+    cx.global_mut::<AppEnv>().open.push(shown);
 }
 
 /// Re-render every workspace window (e.g. a tab's title changed).

@@ -5,6 +5,11 @@
 //! open request shows as a form above the composer; once answered, the timeline
 //! keeps a record of it.
 
+mod answered;
+pub(crate) mod permission;
+mod run;
+pub(crate) mod sheet;
+
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -18,9 +23,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    CardPress, DecisionKind, Item, ItemBody, ItemStatus, Question, QuestionAnswer, RequestKind,
-    RequestReply, RequestStatus, RuntimeRequest, SecretString, SecretTarget,
+    CardPress, DecisionKind, HarnessId, Item, ItemBody, ItemStatus, RequestKind, RequestReply,
+    RequestStatus, RuntimeRequest, SecretString, SecretTarget,
 };
+use run::Run;
+use std::cell::Cell;
+use std::rc::Rc;
+use web_time::Instant;
 
 /// Claude's tool names for these (their tool calls get a record in the
 /// timeline instead of a line in a tool group).
@@ -41,6 +50,22 @@ pub(crate) fn is_record(item: &Item) -> bool {
         if tool == QUESTION_TOOL || tool == PLAN_TOOL)
 }
 
+/// The request whose card is shown, one at a time: what holds the turn comes before what an agent asks in passing, and that before
+/// what its own reviewer held back.
+pub(crate) fn first_open(model: &loft_client::model::ThreadModel) -> Option<&RuntimeRequest> {
+    model.open_requests().min_by_key(|request| {
+        let is_held = request.is_held();
+        (is_held, !is_held && request.is_ask_person())
+    })
+}
+
+/// Names the message box for the tests.
+pub(crate) fn shown_as_box<E: gpui_kit::InteractiveElement>(of: E) -> E {
+    #[cfg(all(test, feature = "test-support"))]
+    let of = of.debug_selector(|| "message box".into());
+    of
+}
+
 /// The open form for one question or plan request.
 pub struct AskForm {
     pub(crate) request: RuntimeRequest,
@@ -49,11 +74,22 @@ pub struct AskForm {
     agent: SharedString,
     /// The project whose coordinator's chat shows it, when it isn't the chat that asked.
     on_card_of: Option<loft_protocol::ProjectId>,
-    questions: Vec<Question>,
-    /// The question on show.
-    current: usize,
-    /// Options picked, per question.
-    picked: Vec<Vec<usize>>,
+    /// Whose mark stands on it.
+    harness: Option<HarnessId>,
+    /// The questions, and what was answered.
+    run: Run,
+    /// The choice that ↑ ↓ and a number put the mark on.
+    marked: Option<usize>,
+    /// The last key that wasn't for the sheet.
+    typed_at: Option<Instant>,
+    /// How many questions came on the screen, and whether this one came from the sheets behind.
+    came: usize,
+    came_from_behind: bool,
+    /// Whether the message box was empty when question N came: then it stands in the box's place.
+    box_was_empty: Option<(usize, bool)>,
+    rows: gpui_kit::ScrollHandle,
+    /// How wide the sheet was drawn.
+    width: Rc<Cell<f32>>,
     /// The typed answer, per question.
     other: Vec<Entity<InputState>>,
     /// Plan: what to change.
@@ -65,33 +101,16 @@ pub struct AskForm {
     /// Clear `secret_input` on next render when submitted via keyboard shortcut
     /// without a `Window` handle.
     clear_secret_on_render: bool,
-    /// Plan: shown at full height.
-    expanded: bool,
     /// Answered; waiting for the request to close.
     sent: bool,
     /// What was written in the message box for it.
     said: Vec<String>,
-    /// Keys for the form itself: 1–9 pick, ↩ next/submit, ←/→ questions.
+    /// Keys for the form itself (`sheet.rs`).
     focus: gpui_kit::FocusHandle,
     _subs: Vec<Subscription>,
 }
 
 impl AskForm {
-    /// The key that sends the form, while this is the one request open.
-    fn enter_hint(&self, cx: &App) -> String {
-        if self.on_card_of.is_some() {
-            return String::new();
-        }
-        let store = self.store.read(cx);
-        let thread = store.threads.get(&self.request.thread_id);
-        let model = thread.and_then(|t| t.read(cx).model.as_ref());
-        if model.is_some_and(|m| m.is_only_request(&self.request.id)) {
-            format!("  {}", crate::keymap::display("secondary-enter"))
-        } else {
-            String::new()
-        }
-    }
-
     /// `takes_keys`: nobody is typing somewhere else.
     pub(crate) fn new(
         request: RuntimeRequest,
@@ -102,46 +121,40 @@ impl AskForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let agent = agent.into();
-        let questions = request.questions();
+        let harness = store.read(cx).workspace.thread(&request.thread_id);
+        let harness = harness.map(|thread| thread.harness.clone());
+        let run = Run::new(request.questions());
         let mut subs = Vec::new();
-        let other: Vec<Entity<InputState>> = questions
-            .iter()
-            .enumerate()
-            .map(|(ix, q)| {
-                let placeholder = if q.options.is_empty() {
-                    "Type your answer…"
-                } else {
-                    "Something else…"
-                };
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(placeholder)
-                        .masked(q.secret)
-                });
-                subs.push(cx.subscribe_in(
-                    &input,
-                    window,
-                    move |this, input, event, window, cx| {
-                        match event {
-                            // A typed answer replaces a single pick.
+        let other: Vec<Entity<InputState>> =
+            run.questions()
+                .iter()
+                .map(|q| {
+                    let placeholder = if q.options.is_empty() {
+                        "Type your answer…"
+                    } else {
+                        "Something else…"
+                    };
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(placeholder)
+                            .masked(q.secret)
+                    });
+                    subs.push(
+                        cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                             InputEvent::Change => {
                                 this.ignores_key(cx);
-                                let typed = !input.read(cx).value().trim().is_empty();
-                                if typed && !this.questions[ix].multi_select {
-                                    this.picked[ix].clear();
-                                }
                                 cx.notify();
                             }
                             InputEvent::PressEnter { .. } if !this.ignores_key(cx) => {
-                                this.next_or_submit(window, cx)
+                                this.press_send(window, cx)
                             }
+                            InputEvent::Focus | InputEvent::Blur => cx.notify(),
                             _ => {}
-                        }
-                    },
-                ));
-                input
-            })
-            .collect();
+                        }),
+                    );
+                    input
+                })
+                .collect();
         let feedback = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("Tell {agent} what to change…"))
         });
@@ -186,36 +199,43 @@ impl AskForm {
                 },
             ),
         );
-        // A question takes the keys (1–9, ↩) as it opens; a secret form
-        // focuses the masked password field directly (on desktop). Not from
-        // under somebody's hands: the rest of a sentence would answer it. Then
-        // Tab brings them there.
+        // A question takes the keys as it opens; a secret form focuses the
+        // masked password field directly (on desktop). Not from under
+        // somebody's hands: the rest of a sentence would answer it. Then Tab
+        // brings them there.
         let focus = cx.focus_handle().tab_stop(true);
-        if !takes_keys {
-        } else if request.kind == RequestKind::Question {
-            window.focus(&focus, cx);
-        } else if request.kind == RequestKind::Secret && !crate::theme::is_narrow(window) {
+        if takes_keys && request.kind == RequestKind::Secret && !crate::theme::is_narrow(window) {
             secret_input.update(cx, |s, cx| s.focus(window, cx));
         }
-        Self {
+        let takes_keys = takes_keys && request.kind == RequestKind::Question;
+        let form = Self {
             focus,
-            picked: vec![Vec::new(); questions.len()],
-            questions,
+            harness,
+            run,
+            marked: None,
+            typed_at: None,
+            came: 0,
+            came_from_behind: false,
+            box_was_empty: None,
+            rows: gpui_kit::ScrollHandle::new(),
+            width: Rc::default(),
             request,
             store,
             agent,
             on_card_of: None,
-            current: 0,
             other,
             feedback,
             secret_input,
             secret_error: None,
             clear_secret_on_render: false,
-            expanded: false,
             sent: false,
             said: Vec::new(),
             _subs: subs,
+        };
+        if takes_keys {
+            form.take_keys(window, cx);
         }
+        form
     }
 
     /// A question that one of the project's threads asked, on its card in the coordinator's chat. It leaves the keys where they are.
@@ -235,8 +255,10 @@ impl AskForm {
 
     /// What was typed and not sent, and whether the keys still go there.
     pub(crate) fn unsent(&self, window: &Window, cx: &App) -> (Option<String>, bool) {
-        let field = self.other.get(self.current);
-        let typed = field.map(|field| field.read(cx).value().to_string());
+        let field = self.other.get(self.run.at());
+        // (A secret goes nowhere but to the agent.)
+        let shown = field.filter(|_| self.run.question().is_some_and(|q| !q.secret));
+        let typed = shown.map(|field| field.read(cx).value().to_string());
         let typed = typed.filter(|typed| !self.sent && !typed.trim().is_empty());
         let has_keys = self.focus.contains_focused(window, cx)
             || field.is_some_and(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx));
@@ -247,8 +269,10 @@ impl AskForm {
     /// several questions, or an answer they began. (With one, untouched, the
     /// engine takes the message for the answer.)
     pub(crate) fn takes_a_message(&self, cx: &App) -> bool {
-        let is_begun = (0..self.questions.len()).any(|ix| self.answered(ix, cx));
-        is_begun || self.questions.len() > 1
+        let field = self.other.get(self.run.at());
+        let is_begun = self.run.is_begun()
+            || field.is_some_and(|field| !field.read(cx).value().trim().is_empty());
+        is_begun || self.run.count() > 1
     }
 
     pub(crate) fn is_sent(&self) -> bool {
@@ -257,16 +281,8 @@ impl AskForm {
 
     /// They answered the question that is shown in the message box.
     pub(crate) fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.current;
         self.said.push(text.clone());
-        // Beside what they had begun to write on the card.
-        let text = self.typed(at, cx).into_iter().chain([text]);
-        let text = text.collect::<Vec<_>>().join("\n");
-        self.other[at].update(cx, |field, cx| field.set_value(text, window, cx));
-        if !self.questions[at].multi_select {
-            self.picked[at].clear();
-        }
-        self.next_or_submit(window, cx);
+        self.answer_with(text, window, cx);
         cx.notify();
     }
 
@@ -275,114 +291,14 @@ impl AskForm {
         (!self.sent && !self.said.is_empty()).then(|| self.said.join("\n\n"))
     }
 
-    fn typed(&self, ix: usize, cx: &App) -> Option<String> {
-        let text = self.other.get(ix)?.read(cx).value().trim().to_owned();
-        (!text.is_empty()).then_some(text)
-    }
-
-    fn answered(&self, ix: usize, cx: &App) -> bool {
-        !self.picked[ix].is_empty() || self.typed(ix, cx).is_some()
-    }
-
-    fn all_answered(&self, cx: &App) -> bool {
-        (0..self.questions.len()).all(|ix| self.answered(ix, cx))
-    }
-
-    fn answers(&self, cx: &App) -> Vec<QuestionAnswer> {
-        self.questions
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| self.answered(*ix, cx))
-            .map(|(ix, q)| {
-                let mut picked = self.picked[ix].clone();
-                picked.sort_unstable();
-                let mut answers: Vec<String> = picked
-                    .iter()
-                    .filter_map(|o| q.options.get(*o).map(|o| o.label.clone()))
-                    .collect();
-                answers.extend(self.typed(ix, cx));
-                QuestionAnswer {
-                    id: q.id.clone(),
-                    answers,
-                }
-            })
-            .collect()
-    }
-
-    fn pick(&mut self, ix: usize, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let multi = self.questions[ix].multi_select;
-        let picked = &mut self.picked[ix];
-        if multi {
-            match picked.iter().position(|o| *o == option) {
-                Some(at) => {
-                    picked.remove(at);
-                }
-                None => picked.push(option),
-            }
-        } else {
-            *picked = vec![option];
-            // A pick replaces what was typed.
-            self.other[ix].update(cx, |s, cx| s.set_value("", window, cx));
-            // On to the next question still unanswered.
-            if let Some(next) = (0..self.questions.len())
-                .map(|k| (ix + 1 + k) % self.questions.len())
-                .find(|k| !self.answered(*k, cx))
-            {
-                self.current = next;
-            }
-        }
-        cx.notify();
-    }
-
-    fn next_or_submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.all_answered(cx) {
-            self.submit(cx);
-        } else if let Some(next) = (0..self.questions.len())
-            .map(|k| (self.current + 1 + k) % self.questions.len())
-            .find(|k| !self.answered(*k, cx))
-        {
-            self.current = next;
-            cx.notify();
-        }
-    }
-
-    /// Send the answers (⌘↩); nothing happens until every question has one.
-    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.sent || !self.all_answered(cx) {
-            return;
-        }
-        let reply = RequestReply {
-            answers: self.answers(cx),
-            message: None,
-        };
-        self.send(DecisionKind::AllowOnce, Some(reply), cx);
-    }
-
-    /// Answer with `decision`: a plan's approval, or "keep planning" with
-    /// the feedback typed; a question's skip or stop.
-    pub(crate) fn decide(&mut self, decision: DecisionKind, cx: &mut Context<Self>) {
+    /// Answer a plan: its approval, or "keep planning" with the feedback typed.
+    fn decide(&mut self, decision: DecisionKind, cx: &mut Context<Self>) {
         if self.sent || !self.request.options.contains(&decision) {
             return;
         }
-        if self.request.kind == RequestKind::Secret {
-            match decision {
-                DecisionKind::AllowOnce | DecisionKind::AllowSession => {
-                    self.submit_secret(None, cx);
-                }
-                DecisionKind::Deny | DecisionKind::DenyAndStop => {
-                    self.cancel_secret(None, cx);
-                }
-            }
-            return;
-        }
-        if self.request.kind == RequestKind::Question && decision == DecisionKind::AllowOnce {
-            return self.submit(cx);
-        }
         let message = self.feedback.read(cx).value().trim().to_owned();
-        let reply = (self.request.kind == RequestKind::Plan
-            && decision == DecisionKind::Deny
-            && !message.is_empty())
-        .then(|| RequestReply {
+        let is_feedback = decision == DecisionKind::Deny && !message.is_empty();
+        let reply = is_feedback.then(|| RequestReply {
             answers: vec![],
             message: Some(message),
         });
@@ -398,7 +314,7 @@ impl AskForm {
         self.sent = true;
         let (thread_id, request_id) = (self.request.thread_id.clone(), self.request.id.clone());
         if let Some(project) = self.on_card_of.clone() {
-            let press = self.pressed(decision, cx);
+            let press = self.pressed(decision);
             let form = cx.weak_entity();
             self.store.update(cx, |s, cx| {
                 // The form goes, and what was typed next is for the coordinator again.
@@ -442,19 +358,14 @@ impl AskForm {
     }
 
     /// What the card's one question gets for an answer.
-    fn pressed(&self, decision: DecisionKind, cx: &App) -> CardPress {
+    fn pressed(&self, decision: DecisionKind) -> CardPress {
         if decision != DecisionKind::AllowOnce {
             return CardPress::Skip;
         }
-        if self.typed(0, cx).is_none() {
-            let mut picked = self.picked.first().cloned().unwrap_or_default();
-            picked.sort_unstable();
-            return CardPress::Choices { picked };
-        }
-        // Own words, after what was picked with them.
-        let answers = self.answers(cx).into_iter().flat_map(|a| a.answers);
-        CardPress::Words {
-            text: answers.collect::<Vec<_>>().join(", "),
+        match self.run.first_given() {
+            (picked, None) => CardPress::Choices { picked },
+            // Own words, after what was picked with them.
+            (_, Some(text)) => CardPress::Words { text },
         }
     }
 
@@ -529,359 +440,7 @@ impl AskForm {
     fn ignores_key(&self, cx: &App) -> bool {
         let cards = self.store.read(cx).requests_just_came.clone();
         let now = cx.background_executor().now();
-        cards.borrow_mut().ignores_key(&self.request.id, now)
-    }
-
-    /// Keys while the form itself has focus (not one of its fields).
-    fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.request.kind != RequestKind::Question || self.questions.is_empty() {
-            return false;
-        }
-        let ix = self.current.min(self.questions.len() - 1);
-        match key {
-            "enter" => self.next_or_submit(window, cx),
-            "left" if ix > 0 => self.current = ix - 1,
-            "right" if ix + 1 < self.questions.len() => self.current = ix + 1,
-            "escape" => self.decide(DecisionKind::Deny, cx),
-            k => {
-                let Some(n) = k.parse::<usize>().ok().filter(|n| *n >= 1) else {
-                    return false;
-                };
-                let q = &self.questions[ix];
-                if n <= q.options.len() {
-                    self.pick(ix, n - 1, window, cx);
-                } else if n == q.options.len() + 1 && q.allow_other {
-                    self.other[ix].update(cx, |s, cx| s.focus(window, cx));
-                } else {
-                    return false;
-                }
-            }
-        }
-        cx.notify();
-        true
-    }
-
-    fn render_question(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.questions.len();
-        if count == 0 {
-            return div().into_any_element();
-        }
-        let ix = self.current.min(count - 1);
-        let id = self.request.id.clone();
-        let q = self.questions[ix].clone();
-
-        // Top line: who asks (or the questions, as tabs) and where we are.
-        let asks = (self.on_card_of.as_ref()).and_then(|_| {
-            self.store
-                .read(cx)
-                .workspace
-                .thread(&self.request.thread_id)
-        });
-        let mut top = h_flex()
-            .gap_1()
-            .items_center()
-            .flex_wrap()
-            .min_w_0()
-            .child(match asks {
-                Some(thread) => div().flex_none().mr_1().child(crate::brand::agent_logo(
-                    thread.harness.as_str(),
-                    px(17.),
-                    p,
-                )),
-                None => div()
-                    .mr_1()
-                    .text_color(p.accent)
-                    .child(Icon::new(IconName::MessageCircleQuestionMark).xsmall()),
-            });
-        if count == 1 {
-            let who = div()
-                .id(SharedString::from(format!("ask-who-{id}")))
-                .min_w_0()
-                .truncate()
-                .text_color(p.muted_foreground);
-            top = top.child(if self.on_card_of.is_some() {
-                // From there to the thread that asks. The name stands alone: in a sentence it could pass for the app's words.
-                who.text_sm()
-                    .child(self.agent.clone())
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(p.foreground).underline())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let thread = this.request.thread_id.clone();
-                        (this.store).update(cx, |s, cx| s.select_thread(thread, cx));
-                    }))
-            } else {
-                who.text_xs()
-                    .child(format!("{} has a question", self.agent))
-            });
-        } else {
-            for (k, question) in self.questions.iter().enumerate() {
-                let active = k == ix;
-                let done = self.answered(k, cx);
-                let label = if question.header.is_empty() {
-                    format!("Question {}", k + 1)
-                } else {
-                    question.header.clone()
-                };
-                top = top.child(
-                    h_flex()
-                        .id(SharedString::from(format!("ask-tab-{id}-{k}")))
-                        .gap_1()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .when(active, |d| d.bg(p.muted).text_color(p.foreground))
-                        .when(!active, |d| {
-                            d.text_color(p.muted_foreground)
-                                .hover(|d| d.text_color(p.foreground))
-                        })
-                        .when(done && !active, |d| {
-                            d.child(
-                                div()
-                                    .text_color(p.success)
-                                    .child(Icon::new(IconName::Check).xsmall()),
-                            )
-                        })
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.current = k;
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-        let top = h_flex()
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .child(top)
-            .when(count > 1, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child(format!("{} of {count}", ix + 1)),
-                )
-            });
-
-        // The question wraps (agents write long ones); "Pick any" under it.
-        let question = v_flex()
-            .px_1()
-            .gap_0p5()
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.foreground)
-                    .child(q.question.clone()),
-            )
-            .when(q.multi_select, |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child("Pick any"),
-                )
-            });
-
-        let badge = |text: AnyElement, on: bool| {
-            div()
-                .flex_none()
-                .size(px(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .text_xs()
-                .when(on, |d| d.bg(p.accent).text_color(p.accent_foreground))
-                .when(!on, |d| {
-                    d.border_1()
-                        .border_color(p.border)
-                        .text_color(p.muted_foreground)
-                })
-                .child(text)
-        };
-        let mut options = v_flex().gap_0p5();
-        for (o, option) in q.options.iter().enumerate() {
-            let on = self.picked[ix].contains(&o);
-            // "(Recommended)" reads better as a tag (Claude puts it at the end,
-            // Antigravity at the start).
-            let (label, recommended) = split_recommended(&option.label);
-            let mark = if on && q.multi_select {
-                Icon::new(IconName::Check).xsmall().into_any_element()
-            } else {
-                format!("{}", o + 1).into_any_element()
-            };
-            let choice = h_flex().id(SharedString::from(format!("ask-opt-{id}-{ix}-{o}")));
-            #[cfg(all(test, feature = "test-support"))]
-            let choice = choice.debug_selector(move || format!("choice {o}"));
-            options = options.child(
-                choice
-                    .gap_2p5()
-                    .items_start()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(p.accent_soft))
-                    .when(!on, |d| d.hover(|d| d.bg(p.hover)))
-                    .child(badge(mark, on))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .pt(px(1.))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex_shrink_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(p.foreground)
-                                            .child(label),
-                                    )
-                                    .when(recommended, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .rounded(px(4.))
-                                                .bg(p.accent_soft)
-                                                .text_color(p.accent)
-                                                .text_xs()
-                                                .child("Recommended"),
-                                        )
-                                    }),
-                            )
-                            .when(!option.description.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted_foreground)
-                                        .child(option.description.clone()),
-                                )
-                            }),
-                    )
-                    // Picking gives the form the keys (1–9, ↩) again.
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.on_card_of.is_none() {
-                            window.focus(&this.focus, cx);
-                        }
-                        this.pick(ix, o, window, cx)
-                    })),
-            );
-        }
-        if q.allow_other {
-            let typed = self.typed(ix, cx).is_some();
-            let n = q.options.len() + 1;
-            let other = h_flex();
-            #[cfg(all(test, feature = "test-support"))]
-            let other = other.debug_selector(|| "own words".into());
-            options = options.child(
-                other
-                    .gap_2p5()
-                    .items_center()
-                    .pl_2()
-                    .pr_1()
-                    .rounded(px(8.))
-                    .when(typed, |d| d.bg(p.accent_soft))
-                    .child(badge(format!("{n}").into_any_element(), typed))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.other[ix]).appearance(false).small()),
-                    ),
-            );
-        }
-
-        let skip = Button::new(SharedString::from(format!("{id}-skip")));
-        #[cfg(all(test, feature = "test-support"))]
-        let skip = skip.debug_selector(|| "skip".into());
-        // Skip on the left; back and next/submit on the right.
-        let ready = self.all_answered(cx);
-        let last = !(0..count).any(|k| k != ix && !self.answered(k, cx));
-        let mut right = h_flex().gap_1().items_center();
-        if count > 1 && ix > 0 {
-            right = right.child(
-                Button::new(SharedString::from(format!("{id}-back")))
-                    .label("Back")
-                    .ghost()
-                    .small()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.current = this.current.saturating_sub(1);
-                        cx.notify();
-                    })),
-            );
-        }
-        let primary = if ready || last {
-            let submit = Button::new(SharedString::from(format!("{id}-submit")));
-            #[cfg(all(test, feature = "test-support"))]
-            let submit = submit.debug_selector(|| "send answers".into());
-            submit
-                .label(format!("Submit{}", self.enter_hint(cx)))
-                .primary()
-                .small()
-                .disabled(!ready || self.sent)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-        } else {
-            Button::new(SharedString::from(format!("{id}-next")))
-                .label("Next")
-                .primary()
-                .small()
-                .disabled(!self.answered(ix, cx))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| this.next_or_submit(window, cx)))
-        };
-        right = right.child(primary);
-        let footer = h_flex()
-            .pt_1()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .when(self.request.options.contains(&DecisionKind::Deny), |d| {
-                        d.child(
-                            skip.label("Skip")
-                                .ghost()
-                                .small()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.decide(DecisionKind::Deny, cx)
-                                })),
-                        )
-                    })
-                    .when(self.on_card_of.is_none(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.faint_foreground)
-                                .child("1–9 to pick · ↩ to continue"),
-                        )
-                    }),
-            )
-            .child(right);
-
-        shell(p, "ask", &id)
-            .gap_2()
-            .child(top)
-            .child(question)
-            .child(options)
-            .child(footer)
-            .into_any_element()
+        cards.borrow_mut().ignores_key(&self.seen_as(), now)
     }
 
     fn render_plan(
@@ -892,47 +451,14 @@ impl AskForm {
     ) -> AnyElement {
         let id = self.request.id.clone();
         let plan = self.request.plan().unwrap_or_default().to_owned();
-        let expanded = self.expanded;
-        let top = h_flex()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_color(p.accent)
-                            .child(Icon::new(IconName::ListChecks).xsmall()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child(format!("{} has a plan", self.agent)),
-                    ),
-            )
-            .child(
-                Button::new(SharedString::from(format!("{id}-expand")))
-                    .icon(if expanded {
-                        IconName::ChevronsDownUp
-                    } else {
-                        IconName::ChevronsUpDown
-                    })
-                    .ghost()
-                    .xsmall()
-                    .cursor_pointer()
-                    .tooltip(if expanded { "Collapse" } else { "Expand" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.expanded = !this.expanded;
-                        cx.notify();
-                    })),
-            );
+        let headline = div()
+            .text_size(sheet::points(15.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(format!("{} made a plan. Go ahead with it?", self.agent));
+        // All of it, scrolling where the window is too low.
         let body = div()
             .id(SharedString::from(format!("plan-{id}")))
-            .px_1()
-            // Expanded: most of the window, still scrolling inside.
-            .max_h(if expanded { tall } else { px(300.) })
+            .max_h(tall)
             .overflow_y_scroll()
             .child(
                 crate::items::code_blocks(crate::text::markdown(
@@ -941,60 +467,43 @@ impl AskForm {
                 ))
                 .selectable(true),
             );
-
         let feedback = !self.feedback.read(cx).value().trim().is_empty();
-        let mut options = self.request.options.clone();
-        // Keep planning, then the approvals, the primary last (rightmost).
-        options.sort_by_key(|d| match d {
-            DecisionKind::DenyAndStop => 0,
-            DecisionKind::Deny => 1,
-            DecisionKind::AllowSession => 2,
-            DecisionKind::AllowOnce => 3,
-        });
-        let mut buttons = h_flex().gap_1().items_center();
-        for decision in options {
+        let mut buttons = h_flex().gap(px(6.)).flex_wrap();
+        for decision in self.request.options.iter().copied() {
             let label = match decision {
-                DecisionKind::AllowOnce => {
-                    format!("Approve{}", self.enter_hint(cx))
-                }
-                DecisionKind::AllowSession => "Approve & accept edits".to_owned(),
-                DecisionKind::Deny if feedback => "Send feedback".to_owned(),
-                DecisionKind::Deny => "Keep planning".to_owned(),
-                DecisionKind::DenyAndStop => "Discard".to_owned(),
+                DecisionKind::AllowOnce => "Approve",
+                DecisionKind::AllowSession => "Approve & accept edits",
+                DecisionKind::Deny if feedback => "Send feedback",
+                DecisionKind::Deny => "Keep planning",
+                DecisionKind::DenyAndStop => "Discard",
             };
             let button = Button::new(SharedString::from(format!("{id}-{decision:?}")))
                 .label(label)
-                .small()
+                .tab_stop(false)
                 .disabled(self.sent)
                 .cursor_pointer();
             let button = match decision {
-                DecisionKind::AllowOnce => button.primary(),
-                DecisionKind::Deny if feedback => button.outline(),
-                _ => button.ghost(),
+                DecisionKind::AllowOnce | DecisionKind::AllowSession => button.primary(),
+                DecisionKind::Deny | DecisionKind::DenyAndStop => button.secondary(),
             };
-            buttons = buttons.child(
-                button.on_click(cx.listener(move |this, _, _, cx| this.decide(decision, cx))),
-            );
+            #[cfg(all(test, feature = "test-support"))]
+            let button = button.debug_selector(|| format!("{decision:?}"));
+            buttons = buttons.child(button.on_click(cx.listener(move |this, e, _, cx| {
+                if !crate::just_came::ignores(&this.store, &this.request.id, e, cx) {
+                    this.decide(decision, cx)
+                }
+            })));
         }
-        let footer = h_flex()
-            .gap_2()
-            .items_center()
-            .pt_2()
-            .border_t_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.feedback).appearance(false).small()),
-            )
-            .child(buttons);
-
-        shell(p, "plan", &id)
-            .gap_2()
-            .child(top)
+        v_flex()
+            .relative()
+            .px(px(16.))
+            .py(px(14.))
+            .gap(px(10.))
+            .child(sheet::paper(p).shadow(sheet::soft_shadow(p.dark)))
+            .child(headline)
             .child(body)
-            .child(footer)
+            .child(Input::new(&self.feedback).appearance(false).small())
+            .child(buttons)
             .into_any_element()
     }
 
@@ -1173,7 +682,8 @@ impl AskForm {
         let submit_label = if narrow {
             "Submit secret".to_owned()
         } else {
-            format!("Submit secret{}", self.enter_hint(cx))
+            let keys = crate::keymap::display("secondary-enter");
+            format!("Submit secret  {keys}")
         };
         let footer = h_flex()
             .pt_1()
@@ -1240,23 +750,35 @@ impl Render for AskForm {
         let body = match self.request.kind {
             RequestKind::Plan => self.render_plan(&p, tall, cx),
             RequestKind::Secret => self.render_secret(&p, narrow, cx),
-            _ => self.render_question(&p, cx),
+            _ => self.render_question(tall, &p, window, cx),
         };
         div()
             .relative()
-            // (The shortcuts are for the chat's own.)
+            // (The keys are for the chat's own.)
             .when(self.on_card_of.is_none(), |d| {
-                d.child(crate::items::mark_seen(&self.store, &self.request.id, cx))
-                    .track_focus(&self.focus)
+                d.track_focus(&self.focus).on_action(cx.listener(
+                    |this, _: &crate::workspace::ApproveOnce, window, cx| {
+                        if this.ignores_key(cx) {
+                            return;
+                        }
+                        match this.request.kind {
+                            RequestKind::Question => this.press_send(window, cx),
+                            RequestKind::Secret => this.submit_secret(Some(window), cx),
+                            // No key says yes.
+                            _ => {}
+                        }
+                    },
+                ))
             })
-            .child(crate::just_came::guard(&self.store, &self.request.id, cx))
+            .child(crate::just_came::guard(&self.store, &self.seen_as(), cx))
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // Only when the form itself is focused, not a field in it.
                 let m = &e.keystroke.modifiers;
-                if this.focus.is_focused(window)
+                if this.request.kind == RequestKind::Question
+                    && this.focus.is_focused(window)
                     && !(m.platform || m.control || m.alt)
                     // (One that came too soon does nothing at all, further out neither.)
-                    && (this.ignores_key(cx) || this.on_key(&e.keystroke.key, window, cx))
+                    && (this.ignores_key(cx) || this.on_key(e, window, cx))
                 {
                     cx.stop_propagation();
                 }
@@ -1286,13 +808,7 @@ pub(crate) fn render_record(
     item: &Item,
     p: &Palette,
 ) -> AnyElement {
-    let ItemBody::ToolCall {
-        tool,
-        input,
-        output,
-        ..
-    } = &item.body
-    else {
+    let ItemBody::ToolCall { tool, input, .. } = &item.body else {
         return div().into_any_element();
     };
     let request = state
@@ -1404,88 +920,7 @@ pub(crate) fn render_record(
             .into_any_element();
     }
 
-    // Questions: each with what was answered.
-    let questions: Vec<Question> = request
-        .map(|r| r.questions())
-        .filter(|q| !q.is_empty())
-        .unwrap_or_else(|| {
-            input
-                .get("questions")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|q| {
-                    let question = q.get("question")?.as_str()?.to_owned();
-                    Some(Question {
-                        id: question.clone(),
-                        question,
-                        ..Default::default()
-                    })
-                })
-                .collect()
-        });
-    let answers = request.and_then(|r| r.reply.as_ref()).map(|r| &r.answers);
-    let status = if open {
-        "Waiting for your answer"
-    } else if declined {
-        "Not answered"
-    } else {
-        "Answered"
-    };
-    let mut col = v_flex().gap_1p5().child(
-        h_flex()
-            .gap_2()
-            .items_center()
-            .text_sm()
-            .text_color(p.muted_foreground)
-            .child(Icon::new(IconName::MessageCircleQuestionMark).small())
-            .child(if questions.len() > 1 {
-                format!("Asked {} questions", questions.len())
-            } else {
-                "Asked a question".to_owned()
-            })
-            .child(div().text_xs().text_color(p.faint_foreground).child(status)),
-    );
-    let mut list = v_flex()
-        .gap_1()
-        .pl(px(7.))
-        .ml(px(7.))
-        .border_l_1()
-        .border_color(p.border);
-    for q in &questions {
-        let answer = answers
-            .and_then(|a| a.iter().find(|a| a.id == q.id))
-            .map(|a| a.answers.join(", "))
-            .or_else(|| {
-                // Older records: the tool's own result says it.
-                output
-                    .as_deref()
-                    .and_then(|o| answer_in_output(o, &q.question))
-            });
-        list = list.child(
-            v_flex()
-                .gap_0p5()
-                .px_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.foreground)
-                        .child(q.question.clone()),
-                )
-                .when_some(answer, |d, a| {
-                    d.child(
-                        h_flex()
-                            .gap_1p5()
-                            .text_sm()
-                            .text_color(p.accent)
-                            .child(Icon::new(IconName::CornerDownRight).xsmall())
-                            .child(a),
-                    )
-                }),
-        );
-    }
-    col = col.child(list);
-    col.into_any_element()
+    answered::row(thread, state, item, p)
 }
 
 /// Human-friendly TTL duration for ephemeral secret files (e.g. `5m`, `30s`, `1h`).
@@ -1501,23 +936,6 @@ fn format_ttl(seconds: u64) -> String {
     } else {
         format!("{seconds} sec")
     }
-}
-
-/// Strip a leading or trailing `"(Recommended)"` marker so it renders as a tag.
-fn split_recommended(label: &str) -> (String, bool) {
-    if let Some(rest) = label.strip_suffix("(Recommended)") {
-        let trimmed = rest.trim_end();
-        if !trimmed.is_empty() {
-            return (trimmed.to_owned(), true);
-        }
-    }
-    if let Some(rest) = label.strip_prefix("(Recommended)") {
-        let trimmed = rest.trim_start();
-        if !trimmed.is_empty() {
-            return (trimmed.to_owned(), true);
-        }
-    }
-    (label.to_owned(), false)
 }
 
 /// The answer to `question` in Claude's `AskUserQuestion` result text
@@ -1539,26 +957,6 @@ mod tests {
             Some("Tests, Docs")
         );
         assert_eq!(super::answer_in_output(out, "Nope?"), None);
-    }
-
-    #[test]
-    fn recommended_tag_strips_prefix_and_suffix() {
-        assert_eq!(
-            super::split_recommended("SQLite (Recommended)"),
-            ("SQLite".into(), true)
-        );
-        assert_eq!(
-            super::split_recommended("(Recommended) Safe junk in ~/.cache"),
-            ("Safe junk in ~/.cache".into(), true)
-        );
-        assert_eq!(
-            super::split_recommended("(Recommended)"),
-            ("(Recommended)".into(), false)
-        );
-        assert_eq!(
-            super::split_recommended("Postgres"),
-            ("Postgres".into(), false)
-        );
     }
 
     #[test]

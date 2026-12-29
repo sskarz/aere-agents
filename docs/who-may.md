@@ -59,6 +59,14 @@ The person's Stop on a coordinator holds: nothing but their own message has it g
 
 A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread. So does one that offers a yes for good and none for once.
 
+**Always allow in this project** is the person's yes, on such a card, to what a thread asks for now and all that is like it (`crates/loft-core/src/allowed_here.rs`). Aere keeps it, in `<home>/private/allowed-in-projects.json`, and answers for them from then on; the agent hears a yes for once each time, so taking it back works at once. It is only for
+
+- reading, searching or changing files in the project's folder or the thread's own, links followed. Never the home folder, one that it is in, or Aere's private folder. Changes never to names that begin with a dot, nor to files that tell an agent how to work (`AGENTS.md`, `CLAUDE.md` and the like): those are asked about each time.
+- one exact command in one folder, with nothing beside it that changes how it runs. An agent that doesn't say where it runs one (Claude Code) is taken to be in the thread's folder until a command of its own could have moved its shell (`cd`, `eval`, …): then it is asked about again, and so is what a helper of it runs.
+- the project's memory.
+
+Never for the web, for what deletes or moves files, or for another server's tools. A thread that only reads gets no yes to a change or a command from it, whatever others may; one that asks before everything does, since this is what the person answered. It holds while the thread's newest message is the person's own, not one that an agent wrote or added a note to (the memory always), and never for the coordinator. Each time, the thread says what was allowed. All changes to the project's files can be allowed on a card that doesn't show this one's words, since the yes isn't about them. The coordinator, a thread, a device and an agent can't make one.
+
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
 - **limits**: within what the note says.
@@ -85,7 +93,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `unarchive_thread` | |
 | `delete_thread` | |
 | `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
-| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once |
+| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once: nothing is allowed for good |
 | `start_planned` | On a plan's card in that chat. Its threads get at most the coordinator's mode, which can be full access if it was given that here |
 | `set_thread_resolved` | |
 | `rename_project` | |
@@ -211,7 +219,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_chat` | no | yes | |
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
-| `press_card` | no | yes | The person's answer on a card in the coordinator's chat |
+| `press_card` | no | yes | The person's answer on a card in the coordinator's chat. Elsewhere: "Always allow in this project" only where a terminal is allowed |
 | `start_planned` | no | yes | The person's Start on a plan's card. Its threads get the coordinator's words and at most its mode |
 | `set_thread_resolved` | no | yes | |
 | `agent_tools` | yes | no | The project's tools its own chat has |
@@ -292,11 +300,16 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_pull_request` | no | yes | |
 | `refresh_pull_request` | no | yes | |
 | `pull_request_details` | no | yes | |
+| `look_up_pulls` | no | yes | Elsewhere: those of the chat's own repository, and those whose address stands in one of its answers |
+| `find_media` | no | yes | It may ask the web for one picture, by the rules of `docs/network.md`. Elsewhere: files as for `read_path` |
 | `list_issues` | no | yes | |
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
 | `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
+| `list_allowed` | no | yes | What the project's threads may do without asking: see *Always allow in this project* |
+| `take_back_allowed` | no | yes | |
+| `put_back_allowed` | no | terminal | The person's Undo of that |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |

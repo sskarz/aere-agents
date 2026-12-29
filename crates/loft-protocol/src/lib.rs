@@ -1084,6 +1084,23 @@ pub enum Request {
     PullRequestDetails {
         thread_id: ThreadId,
     },
+    /// How the pull requests stand that an answer in this chat names, and
+    /// which repository its folders lead to (`Response::Pulls`). At most
+    /// [`MAX_NAMED_PULLS`].
+    LookUpPulls {
+        thread_id: ThreadId,
+        #[serde(default)]
+        pulls: Vec<NamedPull>,
+    },
+    /// What the chat may show for a picture, video or sound that its agent
+    /// named as `target`: a file, or an address on the web, which this may
+    /// load from there (`Response::Media`). `pressed`: the person pressed it.
+    FindMedia {
+        thread_id: ThreadId,
+        target: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pressed: bool,
+    },
     /// Open GitHub issues for `project_id`'s repository (`Response::Issues`).
     ListIssues {
         project_id: ProjectId,
@@ -1363,6 +1380,23 @@ pub enum Request {
         project_id: ProjectId,
         commands: Vec<String>,
     },
+    /// What the person allowed a project's threads for good
+    /// (`Response::Allowed`).
+    ListAllowed {
+        project_id: ProjectId,
+    },
+    /// Its threads ask before that again.
+    TakeBackAllowed {
+        project_id: ProjectId,
+        allowed: Allowed,
+    },
+    /// They took it back a moment ago, and want it as it was. `at`: its
+    /// place in the list.
+    PutBackAllowed {
+        project_id: ProjectId,
+        allowed: Allowed,
+        at: usize,
+    },
 }
 
 /// What the person pressed (or typed) on a card.
@@ -1370,6 +1404,8 @@ pub enum Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CardPress {
     AllowOnce,
+    /// And all that is like it in this project, until they take it back.
+    AllowHere,
     Deny,
     /// Which of the question's choices, from 0.
     Choices {
@@ -1739,6 +1775,16 @@ pub enum Response {
         #[serde(default)]
         tentative: String,
     },
+    Pulls {
+        /// `owner/name`, where the chat's folders lead to one on GitHub.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// Those that GitHub said something about.
+        pulls: Vec<SeenPull>,
+    },
+    Media {
+        found: MediaFound,
+    },
     PullRequestDetails {
         details: PullRequestDetails,
     },
@@ -1764,6 +1810,9 @@ pub enum Response {
     /// (`Request::AllowCommands`), then ask for the run again.
     VerifyAsk {
         checks: Vec<VerifyCheckSpec>,
+    },
+    Allowed {
+        allowed: Vec<Allowed>,
     },
 }
 
@@ -1936,6 +1985,11 @@ pub enum Event {
     NotesChanged {
         project_id: ProjectId,
     },
+    /// Something was allowed in this project for good, or no longer is.
+    /// Whoever shows that asks again.
+    AllowedChanged {
+        project_id: ProjectId,
+    },
     /// This agent's models, or what pays for them, are no longer what
     /// `Request::ListModels` last answered. Whoever shows them asks again.
     ModelsChanged {
@@ -1967,6 +2021,7 @@ impl Event {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }
             | Event::ArtifactsChanged { .. } => None,
@@ -1995,6 +2050,7 @@ impl Event {
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
+                | Event::AllowedChanged { .. }
                 | Event::ModelsChanged { .. }
                 | Event::ProjectContextChanged { .. }
                 | Event::ArtifactsChanged { .. }

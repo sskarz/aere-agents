@@ -323,6 +323,9 @@ impl Core {
             | Request::SubmitSecret { .. }
             | Request::PressCard { .. }
             | Request::AllowCommands { .. }
+            | Request::ListAllowed { .. }
+            | Request::TakeBackAllowed { .. }
+            | Request::PutBackAllowed { .. }
             | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
 
             // What agents may do, and with what.
@@ -470,6 +473,8 @@ impl Core {
             | Request::WorktreeLeftovers
             | Request::GitHubLogin
             | Request::PullRequestDetails { .. }
+            | Request::LookUpPulls { .. }
+            | Request::FindMedia { .. }
             | Request::ListIssues { .. }
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }

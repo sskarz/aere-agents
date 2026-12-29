@@ -5,7 +5,11 @@
 mod made_tests;
 
 use super::*;
-use loft_protocol::{CardPress, EventEnvelope, Item, Request, RequestId, Thread};
+use loft_protocol::{
+    Allowed, CardPress, EventEnvelope, Item, PullRequestState, Request, RequestId, SeenPull, Thread,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(super) const COORDINATOR: &str = "coordinator";
 pub(super) const HELPER: &str = "0b6c7e52-3a1f-4c49-9e0c-6e8a5d2f1b34";
@@ -316,17 +320,197 @@ fn a_command_is_allowed_on_its_card(cx: &mut TestAppContext) {
     app.presses();
     app.gets_card(permission("Run: ls", "execute", None));
     // Not with a press that was meant for what was there before.
-    app.clicks("card Allow Once");
+    app.clicks("card Allow once");
     assert_eq!(app.presses(), []);
     app.waits(1_000);
-    app.clicks("card Allow Once");
+    app.clicks("card Allow once");
     assert_eq!(app.presses(), [CardPress::AllowOnce]);
     app.waits(4_000);
     app.clicks("card Deny");
     assert_eq!(app.presses(), [CardPress::Deny]);
 
     app.gets_card(permission("Run: ls", "execute", Some("Allowed once")));
-    assert!(!app.sees("card Allow Once") && !app.sees("card Deny"));
+    assert!(!app.sees("card Allow once") && !app.sees("card Deny"));
+}
+
+/// The engine says whether that would hold, and a yes for good is one to what the line says, so the card needn't show all of this one.
+#[gpui::test]
+fn it_is_allowed_for_good_on_its_card(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    app.presses();
+    let cut = format!("Edit files: a.txt (more){}", aere_inbox::NOT_ALL);
+    let mut asks = permission(&cut, "edit", None);
+    let ItemBody::Card { card, .. } = &mut asks.body else {
+        unreachable!()
+    };
+    card["kind"]["permission"]["offersAlways"] = json!(true);
+    let mut asks_not = asks.clone();
+    app.gets_card(asks);
+    assert!(!app.sees("card Allow once"));
+    app.clicks("card Always allow in this project");
+    assert_eq!(app.presses(), []);
+    app.waits(1_000);
+    app.clicks("card Always allow in this project");
+    assert_eq!(app.presses(), [CardPress::AllowHere]);
+
+    if let ItemBody::Card { card, .. } = &mut asks_not.body {
+        card["kind"]["permission"]["offersAlways"] = json!(false);
+        card["kind"]["permission"]["noAlways"] = json!("Asked after a message from t2.");
+    }
+    app.gets_card(asks_not);
+    assert!(!app.sees("card Always allow in this project") && app.sees("card why not"));
+}
+
+/// What was allowed for good stands in the project's settings, until it is taken back; and that can be undone.
+#[gpui::test]
+fn what_is_allowed_for_good_is_taken_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let command = Allowed::Command {
+        command: "ls".into(),
+        folder: "/".into(),
+    };
+    let kept = Rc::new(RefCell::new(vec![command.clone(), Allowed::Edit]));
+    let engine = kept.clone();
+    let refuses = Rc::new(std::cell::Cell::new(false));
+    let refused = refuses.clone();
+    app.store.update(app.cx, |store, _| {
+        store.stand_in = Some(Rc::new(move |body| {
+            if refused.get() && matches!(body, Request::PutBackAllowed { .. }) {
+                let code = loft_protocol::ErrorCode::Internal;
+                return Err(loft_protocol::ErrorBody::new(code, "not now"));
+            }
+            let mut kept = engine.borrow_mut();
+            match body {
+                Request::ListAllowed { .. } => {
+                    return Ok(Response::Allowed {
+                        allowed: kept.clone(),
+                    });
+                }
+                Request::TakeBackAllowed { allowed, .. } => kept.retain(|one| one != allowed),
+                Request::PutBackAllowed { allowed, at, .. } => kept.insert(*at, allowed.clone()),
+                other => panic!("{other:?}"),
+            }
+            Ok(Response::Ok)
+        }));
+    });
+    let store = app.store.clone();
+    app.cx.update(|window, cx| {
+        let project = loft_protocol::ProjectId("p".into());
+        let list = cx.new(|cx| crate::project::allowed::AllowedView::new(store, project, cx));
+        window.replace_root(cx, |window, cx| {
+            gpui_kit::component::Root::new(list, window, cx)
+        });
+    });
+    app.draws();
+    assert!(app.sees("take back 1") && !app.sees("undo take back"));
+    app.clicks("take back 0");
+    assert_eq!(*kept.borrow(), [Allowed::Edit]);
+    assert!(!app.sees("take back 1"));
+    refuses.set(true);
+    app.clicks("undo take back");
+    assert_eq!(*kept.borrow(), [Allowed::Edit]);
+    assert!(app.sees("undo take back"), "it can be tried again");
+    refuses.set(false);
+    app.clicks("undo take back");
+    assert_eq!(*kept.borrow(), [command.clone(), Allowed::Edit]);
+    assert!(app.sees("take back 1") && !app.sees("undo take back"));
+
+    // The second click of two is not for the row that came up.
+    let position = app.cx.debug_bounds("take back 0").unwrap().center();
+    let (button, modifiers) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    app.cx.simulate_event(gpui_kit::MouseDownEvent {
+        position,
+        modifiers,
+        button,
+        click_count: 2,
+        first_mouse: false,
+    });
+    app.cx.simulate_event(gpui_kit::MouseUpEvent {
+        position,
+        modifiers,
+        button,
+        click_count: 2,
+    });
+    app.draws();
+    assert_eq!(*kept.borrow(), [command, Allowed::Edit]);
+
+    // One more, by a card.
+    kept.borrow_mut().push(Allowed::Read);
+    app.store.update(app.cx, |_, cx| {
+        let project_id = loft_protocol::ProjectId("p".into());
+        cx.emit(crate::store::StoreEvent::AllowedChanged { project_id });
+    });
+    app.draws();
+    assert!(app.sees("take back 2"));
+    kept.borrow_mut().clear();
+    app.store.update(app.cx, |_, cx| {
+        let project_id = loft_protocol::ProjectId("other".into());
+        cx.emit(crate::store::StoreEvent::AllowedChanged { project_id });
+    });
+    app.draws();
+    assert!(app.sees("take back 2"), "another project's");
+}
+
+/// What an answer names stands there with a mark that says how it is, and leads there.
+#[gpui::test]
+fn threads_and_pull_requests_in_an_answer_are_links(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "running"}))]);
+    let store = app.store.clone();
+    (app.cx).update(|window, cx| crate::windows::has_store(window, &store, cx));
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let engine = asked.clone();
+    app.store.update(app.cx, |store, _| {
+        store.stand_in = Some(Rc::new(move |body| {
+            let Request::LookUpPulls { pulls, .. } = body else {
+                return Ok(Response::Ok);
+            };
+            let numbers: Vec<_> = pulls.iter().map(|pull| pull.number).collect();
+            engine.borrow_mut().push(numbers);
+            let seen = pulls.iter().map(|pull| SeenPull {
+                repo: pull.repo.clone().unwrap(),
+                number: pull.number,
+                state: (pull.number == 7).then_some(PullRequestState::Merged),
+                title: "Fix it".into(),
+            });
+            Ok(Response::Pulls {
+                repo: Some("acme/site".into()),
+                pulls: seen.collect(),
+            })
+        }));
+    });
+    app.opens(COORDINATOR);
+    let answer = |status: &str| {
+        let mut item = card(json!({}));
+        item.id = "answer".to_owned().into();
+        item.status = serde_json::from_value(json!(status)).unwrap();
+        item.body = ItemBody::AssistantMessage {
+            text: "t1 made PR 7, and t2 closed #8.".into(),
+        };
+        item
+    };
+    app.gets_card(answer("in_progress"));
+    app.draws();
+    assert!(!app.sees("mark named/thread-working.svg"));
+    assert!(asked.borrow().is_empty(), "nobody asks about half a number");
+
+    app.gets_card(answer("completed"));
+    app.draws();
+    app.draws();
+    assert!(app.sees("mark named/thread-working.svg"));
+    assert!(app.sees("mark named/pull-merged.svg"));
+    // First which repository it is, then what is named in it.
+    assert_eq!(*asked.borrow(), [vec![], vec![7, 8]]);
+    for idle in ["mark named/thread-idle.svg", "mark named/pull-draft.svg"] {
+        assert!(!app.sees(idle), "{idle}: there is no t2 and no #8");
+    }
+    app.hears_of(HELPER, |t| t.status = ThreadStatus::WaitingApproval);
+    app.draws();
+    assert!(app.sees("mark named/thread-needs-you.svg"));
+    app.clicks("mark named/thread-needs-you.svg");
+    assert_eq!(app.selected(), Some(id(HELPER)));
 }
 
 #[gpui::test]
@@ -337,11 +521,13 @@ fn a_card_that_shows_only_a_part_cant_say_yes(cx: &mut TestAppContext) {
     let cut = format!("Run: ls (more){}", aere_inbox::NOT_ALL);
     for (tool, kind) in [(cut.as_str(), "execute"), ("The plan", "plan")] {
         app.gets_card(permission(tool, kind, None));
-        assert!(!app.sees("card Allow Once"), "{kind}");
-        assert!(app.sees("card Deny"));
+        assert!(!app.sees("card Allow once"), "{kind}");
+        assert!(!app.sees("card Always allow in this project"));
+        // A plan is answered where it can be read.
+        assert_eq!(app.sees("card Deny"), kind != "plan");
     }
     app.waits(1_000);
-    app.clicks("card Open");
+    app.clicks("card View");
     assert_eq!(app.presses(), []);
     assert_eq!(app.selected(), Some(id(HELPER)));
 }
@@ -356,7 +542,6 @@ fn a_question_is_answered_on_its_card(cx: &mut TestAppContext) {
     // Not with a press that was meant for what was there before.
     app.clicks("choice 0");
     app.waits(1_000);
-    app.clicks("send answers");
     assert_eq!(app.presses(), []);
     // It takes no keys: they are for the message to the coordinator.
     let within = app.cue().0 + gpui::point(px(-200.), px(40.));
@@ -366,26 +551,27 @@ fn a_question_is_answered_on_its_card(cx: &mut TestAppContext) {
     assert_eq!(app.message(COORDINATOR), "1 or 2");
     assert_eq!(app.presses(), []);
     app.clicks("choice 1");
-    app.clicks("send answers");
     let picked = CardPress::Choices { picked: vec![1] };
     assert_eq!(app.presses(), [picked]);
 }
 
 #[gpui::test]
-fn a_picked_choice_stays_when_the_page_comes_back(cx: &mut TestAppContext) {
+fn what_was_typed_stays_when_the_page_comes_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
     app.gets("plain", 3);
     app.opens(COORDINATOR);
     app.gets_card(question());
     app.waits(1_000);
-    app.clicks("choice 0");
+    app.clicks("own words");
+    app.cx.simulate_input("Neither");
     app.opens("plain");
     app.opens(COORDINATOR);
     app.waits(1_000);
     app.presses();
     app.clicks("send answers");
-    assert_eq!(app.presses(), [CardPress::Choices { picked: vec![0] }]);
+    let text = "Neither".to_owned();
+    assert_eq!(app.presses(), [CardPress::Words { text }]);
 }
 
 #[gpui::test]
@@ -474,12 +660,10 @@ fn a_press_that_wasnt_taken_can_be_made_again(cx: &mut TestAppContext) {
     app.opens(COORDINATOR);
     app.gets_card(question());
     app.presses();
-    app.waits(1_000);
-    app.clicks("choice 1");
     // (No engine is there to take it.)
     for _ in 0..2 {
         app.waits(5_000);
-        app.clicks("send answers");
+        app.clicks("choice 1");
         assert_eq!(app.presses(), [CardPress::Choices { picked: vec![1] }]);
     }
     app.waits(5_000);
@@ -514,8 +698,8 @@ fn a_secret_is_given_in_its_thread_alone(cx: &mut TestAppContext) {
     for item in [permission("A key", "secret", None), asked(true, None)] {
         app.gets_card(item);
         app.draws();
-        assert!(!app.sees("card Allow Once") && !app.sees("own words"));
-        assert!(app.sees("card Open"));
+        assert!(!app.sees("card Allow once") && !app.sees("own words"));
+        assert!(app.sees("card View"));
     }
 }
 

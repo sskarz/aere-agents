@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use aere_wire::{Card, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
+use aere_wire::{
+    Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
+};
 use loft_protocol::{
     ChatUse, Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
     RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
@@ -428,7 +430,17 @@ pub(crate) fn card<'a>(items: impl Iterator<Item = &'a Item>, id: Id) -> Option<
 fn card_json(card: &Value) -> Option<String> {
     let away = &card["kind"]["away"];
     if away.is_null() {
-        return Some(Card::deserialize(card).ok()?.json());
+        let mut card = Card::deserialize(card).ok()?;
+        // A device can't allow anything for good.
+        if let CardKind::Permission {
+            offers_always,
+            no_always,
+            ..
+        } = &mut card.kind
+        {
+            (*offers_always, *no_always) = (false, None);
+        }
+        return Some(card.json());
     }
     let part = |part: &Value| {
         let state = part["standing"].as_str()?.to_lowercase();
