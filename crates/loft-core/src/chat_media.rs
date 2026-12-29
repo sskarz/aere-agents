@@ -19,7 +19,7 @@ mod places;
 mod tests;
 mod web;
 
-pub use web::{NoAnswer, PictureWeb, WebAnswer};
+pub use web::{NoPicture, PictureWeb, WebAnswer};
 
 use crate::sites::{Site, Wanted};
 use crate::{Core, CoreResult, internal, lock};

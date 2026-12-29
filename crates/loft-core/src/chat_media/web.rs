@@ -22,7 +22,7 @@ pub trait PictureWeb: Send + Sync {
         url: &Url,
         addresses: &[SocketAddr],
         within: Duration,
-    ) -> Result<WebAnswer, NoAnswer>;
+    ) -> Result<WebAnswer, NoPicture>;
 }
 
 pub struct WebAnswer {
@@ -35,7 +35,7 @@ pub struct WebAnswer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoAnswer {
+pub enum NoPicture {
     /// Nobody was reached in time.
     Offline,
     /// The connection isn't a safe one, or what came makes no sense.
@@ -96,8 +96,8 @@ pub(super) fn fetch(
         }
         let answer = match web.ask(&url, &addresses, left) {
             Ok(answer) => answer,
-            Err(NoAnswer::Offline) => return Got::Offline,
-            Err(NoAnswer::Bad) => return Got::Nothing,
+            Err(NoPicture::Offline) => return Got::Offline,
+            Err(NoPicture::Bad) => return Got::Nothing,
         };
         match answer.status {
             200..=299 => return read(answer),

@@ -3,7 +3,7 @@
 //! the picture stands, and never on to another address by itself.
 
 use crate::http::tls;
-use loft_core::{NoAnswer, PictureWeb, WebAnswer};
+use loft_core::{NoPicture, PictureWeb, WebAnswer};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -48,8 +48,8 @@ impl PictureWeb for Pictures {
         url: &url::Url,
         addresses: &[SocketAddr],
         within: Duration,
-    ) -> Result<WebAnswer, NoAnswer> {
-        let uri: Uri = url.as_str().parse().map_err(|_| NoAnswer::Bad)?;
+    ) -> Result<WebAnswer, NoPicture> {
+        let uri: Uri = url.as_str().parse().map_err(|_| NoPicture::Bad)?;
         let config = ureq::Agent::config_builder()
             .tls_config(tls())
             .proxy(self.proxy.clone())
@@ -71,8 +71,8 @@ impl PictureWeb for Pictures {
             | ureq::Error::Timeout(_)
             | ureq::Error::HostNotFound
             | ureq::Error::ConnectionFailed
-            | ureq::Error::ConnectProxyFailed(_) => NoAnswer::Offline,
-            _ => NoAnswer::Bad,
+            | ureq::Error::ConnectProxyFailed(_) => NoPicture::Offline,
+            _ => NoPicture::Bad,
         })?;
         let says = |name: &str| {
             let value = answer.headers().get(name)?;
@@ -183,6 +183,6 @@ mod tests {
         pictures.proxy = None;
         let at = "127.0.0.1:1".parse().unwrap();
         let got = pictures.ask(&url, &[at], Duration::from_secs(5));
-        assert!(matches!(got, Err(NoAnswer::Bad)));
+        assert!(matches!(got, Err(NoPicture::Bad)));
     }
 }

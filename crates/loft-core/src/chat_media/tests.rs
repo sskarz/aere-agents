@@ -51,7 +51,7 @@ impl PictureWeb for Web {
         known.unwrap_or_else(|| vec!["93.184.216.34".parse().unwrap()])
     }
 
-    fn ask(&self, url: &Url, to: &[SocketAddr], _: Duration) -> Result<WebAnswer, NoAnswer> {
+    fn ask(&self, url: &Url, to: &[SocketAddr], _: Duration) -> Result<WebAnswer, NoPicture> {
         assert!(!to.is_empty() && to.iter().all(|to| address::is_public(to.ip())));
         lock(&self.asked).push(url.to_string());
         let page = lock(&self.pages).get(url.as_str()).cloned();
@@ -67,7 +67,7 @@ impl PictureWeb for Web {
             Some(Page::Is(mime, body)) => answer(200, None, mime, body),
             Some(Page::Sends(to)) => answer(302, Some(to), "text/html", Vec::new()),
             Some(Page::Status(status)) => answer(status, None, "text/html", Vec::new()),
-            Some(Page::Silent) => Err(NoAnswer::Offline),
+            Some(Page::Silent) => Err(NoPicture::Offline),
             None => answer(404, None, "text/html", Vec::new()),
         }
     }

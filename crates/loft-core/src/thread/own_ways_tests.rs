@@ -38,6 +38,7 @@ impl Harness for Played {
             name: String::new(),
             what: "a hook".into(),
             whole: Some("a hook".into()),
+            is_cut: false,
         };
         asks.then(one).into_iter().collect()
     }

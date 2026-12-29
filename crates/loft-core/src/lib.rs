@@ -308,7 +308,7 @@ pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
-pub use chat_media::{NoAnswer, PictureWeb, WebAnswer};
+pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use pages::Installed;
 
 impl Default for CoreOptions {
