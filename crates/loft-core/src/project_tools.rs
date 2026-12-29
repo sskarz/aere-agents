@@ -499,7 +499,7 @@ impl Core {
                 attachments: Vec::new(),
                 from: Some(MessageFrom::Coordinator),
                 most: Some(writer(&caller.me)),
-                may_answer: false,
+                answers: None,
             },
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
@@ -734,7 +734,7 @@ impl Core {
                     }
                 }),
                 most,
-                may_answer: false,
+                answers: None,
             }
         };
         let counted = if forward {
@@ -821,7 +821,7 @@ impl Core {
                 name: caller.project.name.clone(),
             }),
             most: Some(writer(&caller.me)),
-            may_answer: false,
+            answers: None,
         };
         match self.deliver(&to.id, message).await {
             Ok(true) => Ok(words::sent_to_project(&other.name, words::Reached::Busy)),
@@ -860,7 +860,7 @@ impl Core {
             // A thread mostly has less than its coordinator, and asks it all
             // the same: what it writes is marked as an agent's.
             most: None,
-            may_answer: false,
+            answers: None,
         };
         match self.deliver(&to.id, message).await {
             Ok(_) => Ok(words::asked_coordinator()),

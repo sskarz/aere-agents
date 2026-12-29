@@ -40,7 +40,7 @@ impl Core {
                 thread_id,
                 text,
                 attachments,
-                typed,
+                answers,
             } if !attachments.is_empty() => {
                 // Its folder is named by the thread's id: only one that is.
                 let thread = self.with_store(|s| s.thread(&thread_id))?;
@@ -56,7 +56,7 @@ impl Core {
                     thread_id,
                     text,
                     attachments: attachments.await.map_err(internal)??,
-                    typed,
+                    answers,
                 }
             }
             Request::RespondRequest {
@@ -472,7 +472,7 @@ mod tests {
                 data: Default::default(),
                 path: Some(path),
             }],
-            typed: true,
+            answers: None,
         };
         let private = f.file("private.txt", b"private");
         let up = f.dir.path().join("received/../private.txt");

@@ -626,7 +626,7 @@ async fn a_message_written_before_leaves_the_card() {
             thread_id: room.id.clone(),
             text: text.into(),
             attachments: vec![],
-            typed: true,
+            answers: None,
         };
         room.ask(next).await;
     }
@@ -639,15 +639,17 @@ async fn a_message_written_before_leaves_the_card() {
 #[tokio::test]
 async fn what_is_typed_answers_the_question_and_never_the_card() {
     let room = Room::new().await;
-    let typed = |text: &str| Request::Enqueue {
+    let typed = |text: &str, answers: Option<&RequestId>| Request::Enqueue {
         thread_id: room.id.clone(),
         text: text.into(),
         attachments: vec![],
-        typed: true,
+        answers: answers.cloned(),
     };
-    room.ask(typed("held:push one question")).await;
+    room.ask(typed("held:push one question", None)).await;
     wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
-    room.ask(typed("Neither")).await;
+    let (held, question): (Vec<_>, Vec<_>) = room.open().into_iter().partition(|r| r.is_held());
+    let (held, question) = (&held[0].id, &question[0].id);
+    room.ask(typed("Neither", Some(question))).await;
     room.done(1).await;
     let open = room.open();
     assert!(open.len() == 1 && open[0].is_held(), "{open:?}");
@@ -656,7 +658,7 @@ async fn what_is_typed_answers_the_question_and_never_the_card() {
     let reply = asked.reply.as_ref().expect("an answer");
     assert_eq!(reply.answers[0].answers, ["Neither"]);
 
-    room.ask(typed("Allow Once")).await;
+    room.ask(typed("Allow Once", Some(held))).await;
     room.done(2).await;
     assert_eq!(room.heard(), "", "nothing was allowed");
     assert_eq!(room.open(), []);

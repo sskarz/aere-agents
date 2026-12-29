@@ -2900,47 +2900,66 @@ impl WorkspaceView {
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
         // Into the running turn is still that, with a question open too.
-        let form = self.form_for(thread_id, &message.text, cx);
-        if let Some(form) = form.filter(|_| is_typed && !steer) {
-            // An answer is words. Its files go before it.
-            if !message.images.is_empty() {
-                let files = "This goes with my answer.".into();
-                let files = crate::store::Outgoing::new(files, message.images);
-                self.store
-                    .update(cx, |store, cx| store.steer(id, files, cx));
+        let answers = (is_typed && !steer).then(|| self.answered_by(thread_id, &message.text, cx));
+        match answers.flatten() {
+            Some((_, Some(form))) => {
+                // An answer is words. Its files go before it.
+                if !message.images.is_empty() {
+                    let files = "This goes with my answer.".into();
+                    let files = crate::store::Outgoing::new(files, message.images);
+                    self.store
+                        .update(cx, |store, cx| store.steer(id, files, cx));
+                }
+                form.update(cx, |form, cx| form.say(message.text, window, cx));
             }
-            form.update(cx, |form, cx| form.say(message.text, window, cx));
-        } else if self.is_running(thread_id, cx) {
-            self.store.update(cx, |store, cx| {
+            Some((asked, None)) => {
+                self.store
+                    .update(cx, |store, cx| store.answer(id, asked, message, cx));
+            }
+            None if self.is_running(thread_id, cx) => self.store.update(cx, |store, cx| {
                 if steer {
                     store.steer(id, message, cx);
-                } else if is_typed {
-                    // The daemon sends it when the current turn completes.
-                    store.enqueue_typed(id, message, cx);
                 } else {
+                    // The daemon sends it when the current turn completes.
                     store.enqueue(id, message, cx);
                 }
-            });
-        } else {
-            self.store.update(cx, |store, cx| {
-                store.send_outgoing(id, message, cx);
-            });
+            }),
+            None => {
+                self.store.update(cx, |store, cx| {
+                    store.send_outgoing(id, message, cx);
+                });
+            }
         }
     }
 
-    /// The form of the question that is open in the thread, when `message`
-    /// goes into it. (With one question the engine takes it for the answer.)
-    fn form_for(
+    /// The question that `message` answers, which the person had time to read; and
+    /// its form when that takes the answer. (Else the engine does: one
+    /// question, and nothing begun in its form.)
+    fn answered_by(
         &self,
         thread_id: &ThreadId,
         message: &str,
         cx: &App,
-    ) -> Option<Entity<crate::ask::AskForm>> {
-        let thread = self.store.read(cx).threads.get(thread_id)?.read(cx);
-        let model = thread.model.as_ref()?;
-        let form = self.ask_forms.get(&question_in(model)?.id)?;
-        let takes_it = loft_protocol::can_be_answer(message) && form.read(cx).takes_a_message(cx);
-        takes_it.then(|| form.clone())
+    ) -> Option<(
+        loft_protocol::RequestId,
+        Option<Entity<crate::ask::AskForm>>,
+    )> {
+        if !loft_protocol::can_be_answer(message) {
+            return None;
+        }
+        let store = self.store.read(cx);
+        let asked = question_in(store.threads.get(thread_id)?.read(cx).model.as_ref()?)?;
+        let just_came = store.requests_just_came.borrow();
+        let now = cx.background_executor().now();
+        if !just_came.was_there_to_read(&asked.id, now) {
+            return None;
+        }
+        let form = self.ask_forms.get(&asked.id)?;
+        if form.read(cx).is_sent() {
+            return None;
+        }
+        let takes_it = form.read(cx).takes_a_message(cx);
+        Some((asked.id.clone(), takes_it.then(|| form.clone())))
     }
 
     /// The thread at a glance: a tick per message you sent, down the left
@@ -7480,15 +7499,17 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
     }
 }
 
-/// The agent's suggested next message while the thread is idle (Tab takes
-/// it), else the invitation to ask the agent something.
 /// What the agent asks, when a message to it is the answer.
 fn question_in(model: &loft_client::model::ThreadModel) -> Option<&loft_protocol::RuntimeRequest> {
     let harness = &model.thread.harness;
-    let asked = model.only_open_request();
-    asked.filter(|asked| asked.takes_a_message(harness))
+    let asked = model.only_open_request()?;
+    let is_it = asked.takes_a_message(harness)
+        && !(model.thread.is_coordinator() && crate::project::cards::has_a_threads_question(model));
+    is_it.then_some(asked)
 }
 
+/// The agent's suggested next message while the thread is idle (Tab takes
+/// it), else the invitation to ask the agent something.
 fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
     let thread = &model.thread;
     match suggestion(thread) {

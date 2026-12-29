@@ -854,6 +854,25 @@ impl Inbox {
         }
     }
 
+    /// The request that words in the box of the chat `at` would answer now.
+    pub fn asks_in_the_box(&self, at: Chat) -> Option<Id> {
+        self.asked_in_the_box(at)
+            .map(|index| self.kept.asks[index].request)
+    }
+
+    /// The only question that waits there, when the agent of that chat asked it.
+    fn asked_in_the_box(&self, at: Chat) -> Option<usize> {
+        let is_here = |chat: Chat| chat == at || at == Chat::Coordinator;
+        if self.kept.unshown.iter().any(|one| is_here(one.chat)) {
+            return None;
+        }
+        let asks = self.kept.asks.iter().enumerate();
+        let mut waiting = asks.filter(|(_, ask)| ask.question().is_some() && is_here(ask.chat));
+        let only = waiting.next().filter(|_| waiting.next().is_none());
+        only.filter(|(_, ask)| ask.chat == at && ask.takes_words(at) && !ask.hides_answer())
+            .map(|(index, _)| index)
+    }
+
     /// The person typed `words` in the box of the chat `at`, or `under` a question's card there (the chat that asked, and its name for
     /// the request).
     ///
@@ -869,30 +888,12 @@ impl Inbox {
     ) -> Typed {
         let is_an_answer = !words.trim().is_empty() && is_within(words, MAX_MESSAGE_CHARACTERS);
         let asks = &self.kept.asks;
-        let is_here = |chat: &Chat| *chat == at || at == Chat::Coordinator;
         let answered = match under {
             Some((chat, request)) => asks
                 .iter()
                 .position(|ask| ask.chat == chat && ask.request == request)
                 .filter(|index| asks[*index].takes_words(at)),
-            None => {
-                let mut waiting = asks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, ask)| ask.question().is_some() && is_here(&ask.chat));
-                let is_only = !self.kept.unshown.iter().any(|one| is_here(&one.chat));
-                match (waiting.next(), waiting.next()) {
-                    (Some((index, ask)), None)
-                        if is_only
-                            && ask.chat == at
-                            && ask.takes_words(at)
-                            && !ask.hides_answer() =>
-                    {
-                        Some(index)
-                    }
-                    _ => None,
-                }
-            }
+            None => self.asked_in_the_box(at),
         };
         let answered = answered.filter(|_| is_an_answer);
         if let Some(index) = answered {

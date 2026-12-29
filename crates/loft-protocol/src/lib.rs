@@ -251,10 +251,11 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
-        /// The person typed it in the message box, not a button for them: it
-        /// answers the question the agent waits with.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        typed: bool,
+        /// The question that the person saw above the message box as they
+        /// typed this there: it is the answer, if that question still waits
+        /// alone. `None` for what a button says for them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<RequestId>,
     },
     /// Take a queued message out: dropped, or back to the composer.
     Dequeue {

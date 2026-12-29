@@ -172,7 +172,7 @@ impl ThreadActor {
             attachments: Vec::new(),
             from: Some(MessageFrom::Allowed),
             most: None,
-            may_answer: false,
+            answers: None,
         };
         self.answer_goes_out(request, message, step)
     }

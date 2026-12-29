@@ -784,6 +784,54 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
         answers.collect::<Vec<_>>(),
         [("q", "Neither"), ("q2", "Both")]
     );
+    // No engine took that either: the form waits for them again.
+    app.waits(5_000);
+    app.cx.simulate_input("Both again");
+    app.cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &built::sent()[..],
+        [Request::RespondRequest { .. }]
+    ));
+    // It goes while the answer is on its way, which is refused: the words are in the box again.
+    requests(&mut app, loft_protocol::RequestStatus::Expired);
+    app.waits(100);
+    let words = app.message("a");
+    assert!(
+        words.contains("Neither") && words.contains("Both again"),
+        "{words}"
+    );
+}
+
+/// With one question the engine takes it for the answer, if the person had time to read that.
+#[gpui::test]
+fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("a", 30);
+    app.opens("a");
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("Neither");
+    let mut asks = which();
+    asks["questions"][0]["allow_other"] = json!(true);
+    app.asks_for("a", "r", "question", asks);
+    app.draws();
+    let mut enters = |after: u64| {
+        app.waits(after);
+        built::sent();
+        app.cx.simulate_keystrokes("enter");
+        let sent = built::sent();
+        assert_eq!(app.message("a"), "Neither", "no engine took it");
+        match &sent[..] {
+            [Request::Enqueue { answers, .. }] => answers.clone().map(|asked| asked.0),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        enters(1_000),
+        None,
+        "it was written before the question came"
+    );
+    assert_eq!(enters(2_000).as_deref(), Some("r"));
 }
 
 #[path = "usage_tests.rs"]

@@ -446,7 +446,7 @@ impl Desk {
             thread_id,
             text,
             attachments,
-            typed: true,
+            answers: None,
         })
         .await
         .unwrap();

@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use loft_protocol::RequestId;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 use web_time::Instant;
@@ -18,10 +19,15 @@ use web_time::Instant;
 const ALL: Duration = Duration::from_millis(700);
 /// So long it doesn't take the second press of a double-click.
 const DOUBLE: Duration = Duration::from_secs(3);
+/// So long it takes to read a question.
+const READ: Duration = Duration::from_secs(2);
 /// So long after a key somebody may still be typing.
 const TYPING: Duration = Duration::from_secs(1);
 /// So long after a turn of the wheel what moves may be moved by it.
 const SCROLLING: Duration = Duration::from_millis(300);
+
+/// So many of them are remembered.
+const MOST: usize = 100;
 
 struct Card {
     id: RequestId,
@@ -35,6 +41,8 @@ struct Card {
 pub struct JustCame {
     last: Vec<Card>,
     now: Vec<Card>,
+    /// Since when each could be read, wherever it stood. The last ones.
+    first: VecDeque<(RequestId, Instant)>,
     /// The last key, wherever it went, and the last turn of the wheel.
     typed: Option<Instant>,
     scrolled: Option<Instant>,
@@ -102,6 +110,10 @@ impl JustCame {
         let since = (self.last.iter().find(stood))
             .filter(|_| !self.last.iter().any(others))
             .map_or(now, |card| card.since);
+        if !self.first.iter().any(|(card, _)| card == id) {
+            self.first.truncate(MOST - 1);
+            self.first.push_front((id.clone(), now));
+        }
         let id = id.clone();
         self.now.push(Card { id, at, since });
     }
@@ -115,6 +127,13 @@ impl JustCame {
             }
         }
         ignores
+    }
+
+    /// Whether somebody can have read this one: what they wrote before was about something else.
+    pub(crate) fn was_there_to_read(&self, id: &RequestId, now: Instant) -> bool {
+        let mut read = self.first.iter().filter(|(card, _)| card == id);
+        self.now.iter().any(|card| card.id == *id)
+            && read.any(|(_, first)| now.duration_since(*first) >= READ)
     }
 
     /// Whether a key, or the `clicks`th press in a row, comes too soon for this one. A request may be on the screen twice, in its chat and
@@ -217,6 +236,24 @@ mod tests {
         assert!(cards.ignores_key(&id, time(5_600)));
         assert!(cards.is_too_soon(&id, 1, time(6_200)));
         assert!(!cards.is_too_soon(&id, 1, time(6_400)));
+    }
+
+    #[test]
+    fn a_request_that_moves_was_there_to_read() {
+        let id = RequestId("a".into());
+        let pointer = point(px(50.), px(220.));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut cards = JustCame::default();
+        cards.drawn(&id, at(0.), pointer, time(0));
+        assert!(!cards.was_there_to_read(&id, time(1_900)));
+        cards.next_frame();
+        cards.drawn(&id, at(200.), pointer, time(3_000));
+        assert!(cards.is_too_soon(&id, 1, time(3_100)));
+        assert!(cards.was_there_to_read(&id, time(3_100)));
+        // Not on the screen any more.
+        cards.next_frame();
+        assert!(!cards.was_there_to_read(&id, time(4_000)));
     }
 
     #[test]
