@@ -395,6 +395,9 @@ pub(crate) enum Room {
     Now,
     /// Into the queue too, while fewer than so many wait there.
     Queue(usize),
+    /// The person's words, too late for what they were about: always in line,
+    /// but nothing they stopped or put away since begins again for them.
+    Late,
 }
 
 impl ThreadCmd {
@@ -1538,14 +1541,17 @@ impl ThreadActor {
         // How the last turn ended says what comes now.
         self.write_end()?;
         let core = self.core.clone();
+        let is_put_away = self.thread.is_resolved() || self.thread.status == ThreadStatus::Archived;
+        let waits_for_them =
+            room == Room::Late && (is_put_away || core.is_stopped_chat(&self.thread.id)?);
         // Counted before it opens this one again.
-        let _room = (self.turn.is_none() && self.thread.is_resolved())
+        let _room = (self.turn.is_none() && self.thread.is_resolved() && !waits_for_them)
             .then(|| core.room_for(&self.thread))
             .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
         // One would fail at the limit, or be sent before what was cut off.
-        let rests = is_stopped || self.goes_on_first();
+        let rests = is_stopped || waits_for_them || self.goes_on_first();
         if self.turn.is_none() && self.is_clear() && !rests && !self.is_between() {
             let with = With {
                 step,
@@ -1554,7 +1560,12 @@ impl ThreadActor {
             self.send(message, with)?;
             return waits(false);
         }
-        if !matches!(room, Room::Queue(most) if self.queue.len() < most) {
+        let has_place = match room {
+            Room::Now => false,
+            Room::Queue(most) => self.queue.len() < most,
+            Room::Late => true,
+        };
+        if !has_place {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "too many messages wait for this thread",
@@ -3808,13 +3819,15 @@ impl ThreadActor {
         let plan = request.kind == RequestKind::Plan;
         // Written down first: an answer the agent has can't be given again.
         self.resolve_request_with(&native, Some(decision), answer.clone())?;
-        commands
-            .send(SessionCommand::Respond {
-                native_request_id: native.clone(),
-                decision,
-                reply: answer,
-            })
-            .map_err(|_| internal("harness session closed"))?;
+        let told = commands.send(SessionCommand::Respond {
+            native_request_id: native.clone(),
+            decision,
+            reply: answer,
+        });
+        if told.is_err() {
+            self.wasnt_told(&request_id);
+            return Err(internal("harness session closed"));
+        }
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
         if plan {
@@ -5367,6 +5380,25 @@ impl ThreadActor {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Its answer was written down, but the agent is gone: whoever looks for
+    /// it there mustn't take it for given.
+    fn wasnt_told(&self, id: &RequestId) {
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id));
+        let answered = requests.map(|all| all.into_iter().find(|it| it.id == *id));
+        let taken_back = answered.and_then(|request| {
+            let Some(mut request) = request else {
+                return Ok(());
+            };
+            (request.decision, request.reply) = (None, None);
+            self.core
+                .commit(vec![Event::RequestUpdated { request }])
+                .map(|_| ())
+        });
+        if let Err(err) = taken_back {
+            tracing::warn!(err = %err.message, "an answer that wasn't given stays written down");
+        }
     }
 
     /// The agent handed the person a browser tab (`Some`), or the person

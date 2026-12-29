@@ -3252,7 +3252,8 @@ impl AppStore {
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
-        self.requests_just_came.borrow_mut().start_over();
+        let now = cx.background_executor().now();
+        self.requests_just_came.borrow_mut().start_over(now);
         let request = Request::PressCard {
             project_id,
             thread_id,
@@ -4223,7 +4224,8 @@ impl AppStore {
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
-        self.requests_just_came.borrow_mut().start_over();
+        let now = cx.background_executor().now();
+        self.requests_just_came.borrow_mut().start_over(now);
         let sets_up_a_browser = decision == DecisionKind::AllowOnce
             && self.threads.get(&thread_id).is_some_and(|state| {
                 let model = state.read(cx).model.as_ref();

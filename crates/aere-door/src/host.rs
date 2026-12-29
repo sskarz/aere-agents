@@ -2177,7 +2177,7 @@ impl Host {
                 let ask = self.work.asks.of(&thread).first();
                 let item = ask.and_then(|ask| self.live.get(&thread)?.chat.step_of(ask));
                 let asks = &mut self.work.asks;
-                let told = asks.answer(&thread, &request, answer, is_phone, item);
+                let told = asks.answer(&thread, &request, answer, is_phone, item, now.steady);
                 self.told(&thread, told, now)
             }
             Asked::Move {
@@ -2190,7 +2190,7 @@ impl Host {
                 if !self.work.threads.contains_key(&thread) {
                     return Begun::no(GONE);
                 }
-                let told = self.work.asks.go(&thread, &request, back);
+                let told = (self.work.asks).go(&thread, &request, back, now.steady);
                 self.told(&thread, told, now)
             }
             Asked::Card { action, .. } if is_phone && !phone_may_press(action.as_deref()) => {
@@ -2367,7 +2367,8 @@ impl Host {
     ) -> Begun {
         let words = [message.text];
         let words = Answer::Words(&words);
-        let told = (self.work.asks).answer(&thread, &question, words, is_phone, None);
+        let asks = &mut self.work.asks;
+        let told = asks.answer(&thread, &question, words, is_phone, None, now.steady);
         self.told(&thread, told, now)
     }
 

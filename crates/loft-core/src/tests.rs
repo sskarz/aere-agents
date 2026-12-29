@@ -619,30 +619,56 @@ async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
     until_item(f, id, is_beside).await;
 }
 
-/// The question goes in the moment between.
+/// The question goes in the moment between. What the person stopped or put
+/// away in it isn't begun again.
 #[tokio::test]
-async fn an_answer_that_comes_too_late_is_a_message_in_a_project_too() {
-    let f = fixture();
-    let thread = new_thread(&f.core, f._dir.path()).await;
-    let (id, project) = (&thread.id, &thread.project_id);
-    let chat = aere_inbox::Chat::Thread(crate::projects::wire(id.as_str()).unwrap());
-    f.core.handle(says(id, "one question", None)).await.unwrap();
-    let asked = is_asked(&f, id).await;
-    let request = crate::projects::wire(asked.as_str()).unwrap();
-    f.core
-        .handle(says(id, "Neither", Some(&asked)))
-        .await
-        .unwrap();
-    until_answered(&f, id, &asked, "Neither").await;
-    wait_for(&f.core, id, turn_done).await;
-    for words in ["Neither", "Both"] {
-        let words = words.to_owned();
-        f.core.say_instead(project, chat, request, words).await;
+async fn an_answer_that_comes_too_late_reaches_the_chat_in_a_project_too() {
+    use crate::project_tests::until;
+    type Gone = fn(&ThreadId, &RequestId) -> Request;
+    let settles: Gone = |id, asked| Request::RespondRequest {
+        thread_id: id.clone(),
+        request_id: asked.clone(),
+        decision: DecisionKind::Deny,
+        reply: None,
+    };
+    let stops: Gone = |id, _| Request::Interrupt {
+        thread_id: id.clone(),
+    };
+    let ways: [(Gone, bool); 2] = [(settles, true), (stops, false)];
+    for (gone, goes_on) in ways {
+        let f = fixture();
+        let thread = new_thread(&f.core, f._dir.path()).await;
+        let (id, project) = (&thread.id, &thread.project_id);
+        f.core.handle(says(id, "one question", None)).await.unwrap();
+        let asked = is_asked(&f, id).await;
+        let held = f.core.hold_steps(project).await;
+        let (core, answer) = (f.core.clone(), says(id, "Neither", Some(&asked)));
+        let answers = tokio::spawn(async move { core.handle(answer).await });
+        until("it was heard", || f.core.has_step(project)).await;
+        let (core, gone) = (f.core.clone(), gone(id, &asked));
+        let goes = tokio::spawn(async move { core.handle(gone).await });
+        until("the question is gone", || !is_open(&f, id, &asked)).await;
+        wait_for(&f.core, id, turn_done).await;
+        drop(held);
+        answers.await.unwrap().unwrap();
+        goes.await.unwrap().unwrap();
+        let said = |text: &str| text.contains("after it was closed: Neither");
+        let queue = || f.core.with_store(|s| s.queue(id)).unwrap();
+        if goes_on {
+            let is_it = |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, from: Some(MessageFrom::Answer), .. } if said(text));
+            until_item(&f, id, is_it).await;
+            wait_for(&f.core, id, turn_done).await;
+        } else {
+            until("it waits", || queue().len() == 1).await;
+            assert!(said(&queue()[0].text));
+            assert_eq!(thread_snapshot(&f.core, id).1.len(), 1, "it was stopped");
+        }
+        // Once, and nowhere else.
+        let items = thread_snapshot(&f.core, id).2;
+        let is_told = |i: &&Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text.contains("Neither"));
+        let (told, waits) = (items.iter().filter(is_told).count(), queue().len());
+        assert_eq!((told, waits), if goes_on { (1, 0) } else { (0, 1) });
     }
-    let is_message = |words: &'static str| move |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == words);
-    until_item(&f, id, is_message("Both")).await;
-    let items = thread_snapshot(&f.core, id).2;
-    assert!(!items.iter().any(is_message("Neither")), "it was told that");
 }
 
 /// It has a place for each: a message is one more thing for later. So it is

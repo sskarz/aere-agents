@@ -6573,7 +6573,8 @@ impl Render for WorkspaceView {
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
         store.requests_on_screen.borrow_mut().clear();
-        store.requests_just_came.borrow_mut().next_frame();
+        let now = cx.background_executor().now();
+        store.requests_just_came.borrow_mut().next_frame(now);
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {

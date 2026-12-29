@@ -392,6 +392,15 @@ pub(crate) fn ask_person_answered(
     }
 }
 
+/// The same, for a question that the agent doesn't wait for any more.
+fn answered_late(question: Option<&Question>, words: &str) -> String {
+    let which = match question {
+        Some(question) => format!("\u{201c}{}\u{201d}", question.question.trim()),
+        None => "your question".to_owned(),
+    };
+    format!("They answered {which} in their own words, after it was closed: {words}")
+}
+
 // MARK: What the inbox is told
 
 /// A permission in words. All of what is asked for has to be in them, or the
@@ -1701,6 +1710,12 @@ impl Core {
         known.is_some_and(|k| k.is_coordinator && k.rests == Some(Rest::Stopped))
     }
 
+    /// The same, of any project chat.
+    pub(crate) fn is_stopped_chat(&self, id: &ThreadId) -> CoreResult<bool> {
+        let rests = self.with_store(|s| rest_of(s, id))?;
+        Ok(rests == Some(Rest::Stopped) || self.is_stopped_coordinator(id))
+    }
+
     /// The person stopped chat `id` while nothing ran in it: what is in line
     /// waits for them, as after a turn that they stop.
     pub(crate) fn line_stopped(&self, id: &ThreadId) {
@@ -2059,50 +2074,84 @@ impl Core {
                 }
                 // It can't be done, or was done without its number.
                 tracing::debug!(%project, step = step.number, err = %err.message, "step skipped");
+                let late = words.and_then(|(chat, request, words)| {
+                    self.came_too_late(project, chat, request, &words)
+                });
+                if let Some((thread, message)) = late {
+                    // With the step's number: neither is written down alone.
+                    let told = self.thread_call(&thread, |reply| ThreadCmd::Deliver {
+                        message,
+                        room: Room::Late,
+                        step: Some(done.clone()),
+                        reply,
+                    });
+                    match told.await {
+                        Ok(_) => continue,
+                        Err(err)
+                            if err.code == ErrorCode::Internal && self.is_done_later(&done) =>
+                        {
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%thread, err = %err.message, "the person's words had no place to go");
+                        }
+                    }
+                }
                 if let Err(err) = self.commit_step(Vec::new(), Some(done.clone())) {
                     tracing::error!(%project, err = %err.message, "couldn't write down a step");
                     self.is_done_later(&done);
                     return;
                 }
-                if let Some((chat, request, words)) = words {
-                    self.say_instead(project, chat, request, words).await;
-                }
             }
         }
     }
 
-    /// The question was gone before the person's `words` got there: they are a
-    /// message like any other.
-    pub(crate) async fn say_instead(
-        self: &Arc<Self>,
+    /// Nothing the project does goes on while it is held.
+    #[cfg(test)]
+    pub(crate) async fn hold_steps(&self, project: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
+        let doing = self.projects.state().homes[project].doing.clone();
+        doing.lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_step(&self, project: &ProjectId) -> bool {
+        let state = self.projects.state();
+        state.homes[project].inbox.next().is_some()
+    }
+
+    /// The question was gone before the person's `words` got there: they go to
+    /// the chat, as what they are. `None`: its agent has them.
+    fn came_too_late(
+        &self,
         project: &ProjectId,
         chat: Chat,
-        request: Id,
-        words: String,
-    ) {
+        ask: Id,
+        words: &str,
+    ) -> Option<(ThreadId, Outgoing)> {
         let thread = match chat {
-            Chat::Coordinator => self.coordinator_of(project),
-            Chat::Thread(id) => Some(ThreadId(plain(id))),
+            Chat::Coordinator => self.coordinator_of(project)?,
+            Chat::Thread(id) => ThreadId(plain(id)),
         };
-        let Some(thread) = thread else { return };
         let asked = self.with_store(|s| s.requests(&thread)).unwrap_or_default();
-        let request = RequestId(plain(request));
-        // It has them already where only the step's number wasn't written.
-        let is_lost = asked.iter().find(|it| it.id == request).is_some_and(|it| {
+        let id = RequestId(plain(ask));
+        // A later question of several goes by an id of its own.
+        let last_form = || asked.iter().rev().find(|it| it.questions().len() > 1);
+        let request = asked.iter().find(|it| it.id == id);
+        let has_it = request.or_else(last_form).is_some_and(|it| {
             let mut answers = it.reply.iter().flat_map(|reply| &reply.answers);
-            !answers.any(|given| given.answers.contains(&words))
+            answers.any(|given| given.answers.iter().any(|one| one == words))
         });
-        if !is_lost {
-            return;
+        // Where only the step's number wasn't written.
+        if has_it {
+            return None;
         }
-        let message = Outgoing::typed(words, Vec::new());
-        // Not here: what it does may take a step of its own.
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(err) = core.send_in(&thread, message, crate::Way::Queue).await {
-                tracing::warn!(%thread, err = %err.message, "the person's words had no place to go");
-            }
-        });
+        let questions = request.map(RuntimeRequest::questions).unwrap_or_default();
+        let message = Outgoing {
+            text: answered_late(questions.first(), words),
+            from: Some(MessageFrom::Answer),
+            ..Outgoing::default()
+        };
+        Some((thread, message))
     }
 
     fn is_done_later(&self, step: &StepDone) -> bool {
