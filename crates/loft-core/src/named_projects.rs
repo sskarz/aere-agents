@@ -69,6 +69,16 @@ fn leads_elsewhere(folder: &str) -> bool {
     Path::new(folder).exists() && !is_there(folder)
 }
 
+/// `path`, which is in Aere's folder `of`, without the links that lead to
+/// that folder. The rest is as Aere made it.
+fn without_links(path: &Path, of: &Path) -> Option<PathBuf> {
+    let settled = loft_config::canonicalize(of).ok()?;
+    let rest = path
+        .strip_prefix(of)
+        .or_else(|_| path.strip_prefix(&settled));
+    Some(settled.join(rest.ok()?))
+}
+
 /// A folder of Aere's own, closed to other accounts of this computer.
 pub(crate) fn make_own_folder(folder: &Path) -> CoreResult<()> {
     let mut make = std::fs::DirBuilder::new();
@@ -212,6 +222,31 @@ impl Core {
         given.sort();
         given.dedup();
         given
+    }
+
+    /// Where a folder that Aere made for a thread or a project is, when nothing was put in its place. `None` for any other.
+    pub(crate) fn in_aeres(&self, folder: &Path) -> Option<PathBuf> {
+        let opts = self.opts();
+        let own = [&opts.worktrees_dir, &opts.chats_dir, &opts.scratch_dir];
+        own.into_iter().find_map(|of| without_links(folder, of))
+    }
+
+    /// The folders whose files the pages of `thread`'s agent may have: where it works, and those of [`Self::agreed_folders`]. Each by where it
+    /// was when Aere made it or the person picked it. Blocking.
+    pub(crate) fn page_folders(&self, thread: &Thread) -> Vec<PathBuf> {
+        let mut folders = vec![PathBuf::from(&thread.cwd)];
+        if let Ok(project) = self.project(&thread.project_id) {
+            folders.extend(self.agreed_folders(thread, &project));
+        }
+        folders.retain(|folder| folder.is_absolute());
+        for folder in &mut folders {
+            if let Some(place) = self.in_aeres(folder) {
+                *folder = place;
+            }
+        }
+        folders.sort();
+        folders.dedup();
+        folders
     }
 
     /// Where a new thread of `project` works. `own_copy`: a copy or not, whatever its folders have.

@@ -2240,21 +2240,16 @@ impl Core {
     }
 
     /// How an agent's browser commands run for `thread`.
-    fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
+    async fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
-        // Its workspace: where it works (a worktree, say), and the folders
-        // the person gave it or its project. The one all chats are in isn't
-        // one.
-        let given = thread.map_or_else(Vec::new, |t| {
-            let project = self.with_store(|s| s.project(&t.project_id)).ok().flatten();
-            self.given_to(t, project.as_ref())
-        });
-        let file_roots = thread
-            .map(|t| std::path::PathBuf::from(&t.cwd))
-            .into_iter()
-            .chain(given)
-            .filter(|p| p.is_absolute())
-            .collect();
+        let file_roots = match thread {
+            Some(thread) => {
+                let (core, thread) = (self.clone(), thread.clone());
+                let look = tokio::task::spawn_blocking(move || core.page_folders(&thread));
+                look.await.unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         let any_local_file = thread.is_some_and(|t| {
             agent_limits::thread_level(t.permission_mode)
                 == loft_protocol::PermissionMode::FullAccess

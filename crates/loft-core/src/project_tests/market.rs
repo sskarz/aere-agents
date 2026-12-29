@@ -592,3 +592,87 @@ async fn an_agent_or_a_browser_without_terminals_adds_no_plugin() {
         assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden, "{request:?}");
     }
 }
+
+/// What it has can go, and come back right after. Nothing else changes.
+#[tokio::test]
+async fn a_project_that_is_put_away_gets_nothing_new() {
+    let (place, _shelf) = place(ALL).await;
+    let (plugin, tool) = place.has_acme().await;
+    place.looks("next", of(&plugin)).await.unwrap();
+    let put_away = Request::ArchiveProject {
+        project_id: place.project.clone(),
+        archived: true,
+    };
+    place.core.handle(put_away).await.unwrap();
+    let is_refused = |answer: crate::CoreResult<Response>, what: &str| {
+        let refused = answer.map(|_| ()).unwrap_err();
+        assert_eq!(refused.message, crate::named_projects::ARCHIVED, "{what}");
+    };
+    let (project_id, id) = (place.project.clone(), plugin.id.clone());
+    let draft = loft_protocol::ToolDraft {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "Maps".into(),
+        target: "https://maps.example/mcp".into(),
+        keys: vec![],
+    };
+    for change in [
+        ContextChange::Instructions {
+            text: "Be brief".into(),
+            over: String::new(),
+        },
+        ContextChange::AddSkill {
+            path: place.path("skills/letters"),
+        },
+        ContextChange::SaveTool {
+            draft: draft.clone(),
+        },
+        ContextChange::TurnTool {
+            id: tool.id.clone(),
+            is_on: true,
+        },
+        ContextChange::TurnPlugin {
+            id: id.clone(),
+            is_on: true,
+        },
+        ContextChange::SavePluginKeys {
+            id: id.clone(),
+            keys: keys("another"),
+        },
+    ] {
+        let what = format!("{change:?}");
+        let project_id = project_id.clone();
+        let change = Request::ChangeProjectContext { project_id, change };
+        is_refused(place.core.handle(change).await, &what);
+    }
+    for request in [
+        Request::AddPlugin {
+            project_id: project_id.clone(),
+            look: "next".into(),
+            keys: vec![],
+        },
+        Request::CheckToolDraft {
+            project_id: project_id.clone(),
+            draft,
+        },
+        Request::CheckProjectTool {
+            project_id: project_id.clone(),
+            tool_id: tool.id.clone(),
+        },
+        Request::StartToolSignIn {
+            project_id,
+            tool_id: tool.id,
+        },
+    ] {
+        let what = format!("{request:?}");
+        is_refused(place.core.handle(request).await, &what);
+    }
+    let off = ContextChange::TurnPlugin {
+        id: id.clone(),
+        is_on: false,
+    };
+    assert!(!place.gives(off).await.plugins[0].is_on);
+    let gone = ContextChange::RemovePlugin { id: id.clone() };
+    assert!(place.gives(gone).await.plugins.is_empty());
+    let back = ContextChange::RestorePlugin { id };
+    assert_eq!(place.gives(back).await.plugins.len(), 1);
+}

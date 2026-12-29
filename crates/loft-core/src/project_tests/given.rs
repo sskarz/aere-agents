@@ -687,33 +687,81 @@ async fn artifacts_come_from_all_the_projects_folders() {
     assert!(makes(lead.mate()).await.is_error);
 }
 
-/// Not from one with files the person was to say yes to, and didn't.
-#[tokio::test]
-async fn artifacts_come_from_no_folder_whose_files_werent_agreed_to() {
-    let mut place = Place::new(ALL).await;
-    for name in ["more", "plain", "late", "work"] {
+/// Whether the chat's agent can make an artifact from the `index.html` there.
+/// Its browser's tabs have the files of the same folders.
+async fn makes(place: &Place, chat: &ThreadId, folder: &str) -> bool {
+    let folder = PathBuf::from(place.path(folder));
+    let make = json!({ "title": "Site", "kind": "page", "path": folder.join("index.html") });
+    let mate = super::notes::Mate::of(&place.core, chat);
+    let made = call(&mate.core, &mate.agent, "create_artifact", make).await;
+    assert!(
+        !made.is_error || made.text.contains("folder"),
+        "{}",
+        made.text
+    );
+    let thread = place.core.load_thread(chat).unwrap();
+    let options = place.core.drive_options(Some(&thread)).await;
+    // (It works there itself, whoever's folder it is now.)
+    if Path::new(&thread.cwd) != folder {
+        assert_eq!(options.file_roots.contains(&folder), !made.is_error);
+    }
+    !made.is_error
+}
+
+fn put_pages(place: &Place, folders: &[&str]) {
+    for name in folders {
         std::fs::create_dir_all(place.dir.path().join(name)).unwrap();
         let page = place.dir.path().join(name).join("index.html");
         std::fs::write(page, "<h1>Hello</h1>").unwrap();
     }
+}
+
+/// A project can begin as a name only, and lose the folder it began with.
+/// The one it has now isn't where those chats work.
+#[tokio::test]
+async fn a_folder_that_came_later_is_no_chats_own() {
+    let mut place = Place::new(ALL).await;
+    put_pages(&place, &["work", "more", "plain"]);
+    std::fs::write(place.dir.path().join("more/a.hook"), "one").unwrap();
+    let in_work = coordinator(&place.core, &place.project).await.id;
+    let (_, _in_work) = place.starts(&in_work).await;
+    put_folders(&place, &[("more", false), ("plain", false)]).await;
+    assert!(!makes(&place, &in_work, "more").await);
+    assert!(makes(&place, &in_work, "plain").await);
+
+    let new = Request::NewProject {
+        name: "Only a name".into(),
+        folders: vec![],
+        icon: None,
+    };
+    let Response::Project { project } = place.core.handle(new).await.unwrap() else {
+        panic!("no project")
+    };
+    place.project = project.id;
+    let chat = place.thread().await;
+    let lead = coordinator(&place.core, &place.project).await.id;
+    for thread in [&chat, &lead] {
+        let (_, ends) = place.starts(thread).await;
+        place.ends(thread, &ends).await;
+    }
+    put_folders(&place, &[("more", false), ("plain", false)]).await;
+    for thread in [&chat, &lead] {
+        assert!(!makes(&place, thread, "more").await);
+        assert!(makes(&place, thread, "plain").await);
+    }
+}
+
+/// Not from one with files the person was to say yes to, and didn't.
+#[tokio::test]
+async fn artifacts_come_from_no_folder_whose_files_werent_agreed_to() {
+    let mut place = Place::new(ALL).await;
+    put_pages(&place, &["more", "plain", "late", "work"]);
     let hook = |place: &Place, name: &str, text: &str| {
         std::fs::write(place.dir.path().join(name).join("a.hook"), text).unwrap();
     };
     hook(&place, "more", "one");
     let two = [("work", false), ("more", false), ("plain", false)];
     let three = [two[0], two[1], two[2], ("late", false)];
-    let makes = async |place: &Place, chat: &ThreadId, folder: &str| {
-        let path = PathBuf::from(place.path(folder)).join("index.html");
-        let make = json!({ "title": "Site", "kind": "page", "path": path });
-        let mate = super::notes::Mate::of(&place.core, chat);
-        let made = call(&mate.core, &mate.agent, "create_artifact", make).await;
-        assert!(
-            !made.is_error || made.text.contains("folder"),
-            "{}",
-            made.text
-        );
-        !made.is_error
-    };
 
     // A no: from the others only.
     put_folders(&place, &two).await;

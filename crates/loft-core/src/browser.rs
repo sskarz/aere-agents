@@ -130,7 +130,7 @@ impl Core {
             command => {
                 let id = self.agent_tab(thread_id, tab, true).await?;
                 self.pages.used_by_agent(&id);
-                let options = self.drive_options(Some(&thread));
+                let options = self.drive_options(Some(&thread)).await;
                 let ran = self.pages.drive_with(&id, command, &options).await;
                 let (new_tabs, notes) = self.pages.take_news(&id, &*gate);
                 match ran {
@@ -272,7 +272,7 @@ impl Core {
         let mut notes = Vec::new();
         if let Some(url) = url.filter(|u| !u.trim().is_empty()) {
             let thread = self.with_store(|s| s.thread(thread_id))?;
-            let options = self.drive_options(thread.as_ref());
+            let options = self.drive_options(thread.as_ref()).await;
             match self
                 .pages
                 .drive_with(&id, BrowserCommand::Navigate { url }, &options)
@@ -420,7 +420,7 @@ impl Core {
         // asked again while it goes on, whatever the user shows it.
         if kind == HandoffKind::Demonstrate && !self.pages.is_handed_over(&id, kind) {
             let thread = self.with_store(|s| s.thread(thread_id))?;
-            let options = self.drive_options(thread.as_ref());
+            let options = self.drive_options(thread.as_ref()).await;
             self.pages
                 .may_use(&id, &options)
                 .await

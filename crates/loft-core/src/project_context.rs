@@ -422,10 +422,13 @@ impl Core {
                 let copied = parts.iter().filter(|part| part.copy.is_some());
                 (has.folders).extend(copied.map(|part| PathBuf::from(&part.folder)));
             }
-            _ => has.folders.push(PathBuf::from(match &thread.folder {
-                Some(folder) => folder,
-                None => &project.root_path,
-            })),
+            // (One from before the project had this folder works elsewhere.)
+            ThreadWorkspace::Local => {
+                let its = thread.folder.as_ref().unwrap_or(&thread.cwd);
+                has.folders.push(PathBuf::from(its));
+            }
+            ThreadWorkspace::NewWorkbench { .. } => {}
+            _ => has.folders.extend(self.repo_of(thread, project)),
         }
         given.retain(|folder| !has.left_out.contains(folder));
         let is_full = thread.permission_mode == Some(PermissionMode::FullAccess);
@@ -536,6 +539,7 @@ impl Core {
         if self.is_chats(&of) {
             return Err(not_for_chats());
         }
+        self.check_may_change(&of, &change)?;
         // What isn't given any more isn't left for agents to read either.
         let takes_away = matches!(
             &change,
@@ -574,6 +578,30 @@ impl Core {
             project_id: project.clone(),
         }])?;
         Ok(())
+    }
+
+    /// In a project that is put away what it has is only taken out, or put
+    /// back right after that.
+    fn check_may_change(&self, of: &Project, change: &ContextChange) -> CoreResult<()> {
+        match change {
+            ContextChange::RemoveSkill { .. }
+            | ContextChange::RestoreSkill { .. }
+            | ContextChange::TurnSkill { is_on: false, .. }
+            | ContextChange::RemoveTool { .. }
+            | ContextChange::RestoreTool { .. }
+            | ContextChange::SignOutOfTool { .. }
+            | ContextChange::TurnTool { is_on: false, .. }
+            | ContextChange::RemovePlugin { .. }
+            | ContextChange::RestorePlugin { .. }
+            | ContextChange::TurnPlugin { is_on: false, .. } => Ok(()),
+            ContextChange::Instructions { .. }
+            | ContextChange::AddSkill { .. }
+            | ContextChange::TurnSkill { is_on: true, .. }
+            | ContextChange::SaveTool { .. }
+            | ContextChange::TurnTool { is_on: true, .. }
+            | ContextChange::TurnPlugin { is_on: true, .. }
+            | ContextChange::SavePluginKeys { .. } => self.check_not_archived(of),
+        }
     }
 
     async fn change_context(
