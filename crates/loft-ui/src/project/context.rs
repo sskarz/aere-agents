@@ -969,7 +969,8 @@ impl ContextView {
             tile.debug_selector(move || format!("skill {name}"))
         };
         let picture = letter(&name, 50., p);
-        self.tile(tile, picture, name, skill.is_on, problem, p)
+        let is_bad = problem.is_some();
+        self.tile(tile, picture, name, skill.is_on, problem, is_bad, p)
             .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
             .into_any_element()
     }
@@ -985,20 +986,29 @@ impl ContextView {
         };
         let is_elsewhere = self.store.read(cx).is_elsewhere();
         let (view, opens, of) = (cx.weak_entity(), tool.clone(), tool.clone());
-        let problem = is_bad.then_some(look.line);
-        self.tile(tile, tools::plug(50., p), look.name, tool.is_on, problem, p)
-            // (What it needs is said where it is changed.)
-            .on_click(cx.listener(move |this, _, window, cx| match is_bad {
-                true => this.edit(window, cx),
-                false => this.act(Act::Edit, &opens, window, cx),
-            }))
-            .context_menu(move |menu, _, _| {
-                let (view, tool) = (view.clone(), of.clone());
-                tools::menu(menu, &of, is_elsewhere, move |act, window, cx| {
-                    _ = view.update(cx, |this, cx| this.act(act, &tool, window, cx));
-                })
+        let is_told = is_bad || look.sign_in == tools::SignIn::Waiting;
+        let tip = is_told.then_some(look.line);
+        self.tile(
+            tile,
+            tools::plug(50., p),
+            look.name,
+            tool.is_on,
+            tip,
+            is_bad,
+            p,
+        )
+        // (What it needs is said where it is changed.)
+        .on_click(cx.listener(move |this, _, window, cx| match is_bad {
+            true => this.edit(window, cx),
+            false => this.act(Act::Edit, &opens, window, cx),
+        }))
+        .context_menu(move |menu, _, _| {
+            let (view, tool) = (view.clone(), of.clone());
+            tools::menu(menu, &of, is_elsewhere, move |act, window, cx| {
+                _ = view.update(cx, |this, cx| this.act(act, &tool, window, cx));
             })
-            .into_any_element()
+        })
+        .into_any_element()
     }
 
     fn tile(
@@ -1007,11 +1017,11 @@ impl ContextView {
         picture: gpui_kit::Div,
         name: String,
         is_on: bool,
-        problem: Option<String>,
+        tip: Option<String>,
+        is_bad: bool,
         p: &Palette,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let is_bad = problem.is_some();
-        let tip: SharedString = problem.unwrap_or_else(|| name.clone()).into();
+        let tip: SharedString = tip.unwrap_or_else(|| name.clone()).into();
         tile.w(px(TILE_WIDTH))
             .h_full()
             .flex_none()
