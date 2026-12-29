@@ -26,7 +26,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
             "form" => {
                 let question = |id: &str| {
                     let options = [json!({ "label": "Yes" }), json!({ "label": "No" })];
-                    json!({ "id": id, "question": format!("{id}?"), "options": options })
+                    json!({ "id": id, "question": format!("{id}?"), "options": options, "allow_other": true })
                 };
                 me.events.send(HarnessEvent::RequestOpened {
                     native_id: "form".to_owned(),
@@ -36,7 +36,12 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
                     related_item: None,
                 });
-                std::future::pending().await
+                loop {
+                    if let Some(decided) = crate::lock(&me.log).decided.get("form") {
+                        return format!("{decided:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
             }
             // Its end can't be written down when it comes, nor that the
             // agent goes on by itself.
@@ -592,7 +597,7 @@ async fn the_persons_message_waits_behind_an_agents() {
         thread_id: lead.chat.clone(),
         text: "Paint it red.\ndo: pass".into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     };
     lead.core().handle(enqueue).await.unwrap();
     // It hasn't read that one, and the one before isn't the newest.
@@ -895,7 +900,7 @@ async fn a_message_that_waits_gets_no_more_rights() {
         thread_id: thread.id.clone(),
         text: "Mine.".into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     };
     lead.core().handle(enqueue).await.unwrap();
     until("theirs was read", || {
@@ -1161,7 +1166,7 @@ async fn an_answer_sends_nothing_the_person_left_waiting() {
         thread_id: thread.clone(),
         text: "Delete the branch.".into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     };
     lead.core().handle(enqueue).await.unwrap();
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread);
@@ -1323,7 +1328,7 @@ async fn a_disk_that_was_full_loses_nothing() {
         thread_id: thread.id.clone(),
         text: "Lost too.".into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     };
     assert!(lead.core().handle(enqueue).await.is_err());
     let gone = Event::ThreadDeleted {
@@ -1454,7 +1459,7 @@ async fn a_turn_ends_also_when_that_cant_be_written_down() {
         thread_id: lead.chat.clone(),
         text: "do: full twice".into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     };
     lead.core().handle(enqueue).await.unwrap();
     lead.log(|log| log.holds = false);
@@ -1775,6 +1780,101 @@ async fn an_answer_waits_for_a_program_that_doesnt_start() {
     .await;
 }
 
+/// The person's words for the first of two questions, which closes as `gone`
+/// says before they get there.
+async fn too_late(lead: &Lead, gone: impl Fn(ThreadId, RequestId) -> Request) -> ThreadId {
+    lead.person_writes("Begin.").await;
+    let asks = lead.thread("do: form").await.id;
+    lead.asked(&asks).await;
+    let id = thread_snapshot(lead.core(), &asks).3[0].id.clone();
+    until("it waits for words", || lead.core().asks_for_words(&asks)).await;
+    let held = lead.core().hold_steps(&lead.project).await;
+    let press = Request::PressCard {
+        project_id: lead.project.clone(),
+        thread_id: asks.clone(),
+        request_id: id.clone(),
+        press: CardPress::Words { text: "Oak".into() },
+    };
+    let does = |what| {
+        let core = lead.core().clone();
+        tokio::spawn(async move { core.handle(what).await })
+    };
+    let pressed = does(press);
+    until("it was pressed", || !lead.core().asks_for_words(&asks)).await;
+    let went = does(gone(asks.clone(), id));
+    until("the question is gone", || !lead.is_open(&asks)).await;
+    until("and its turn", || lead.is_free(&asks)).await;
+    // And the agent's program.
+    lead.core().stop_thread_actor(&asks).await.unwrap();
+    drop(held);
+    pressed.await.unwrap().unwrap();
+    went.await.unwrap().unwrap();
+    asks
+}
+
+#[tokio::test]
+async fn words_that_come_too_late_wake_nothing_after_a_restart_either() {
+    let lead = Lead::new(obey).await;
+    let stop = |thread_id, _| Request::Interrupt { thread_id };
+    let asks = too_late(&lead, stop).await;
+    let is_it = |waiting: Vec<String>| waiting == ["Oak"];
+    until("they wait", || is_it(lead.waiting(&asks))).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert!(is_it(lead.waiting(&asks)));
+    assert_eq!(lead.turns(&asks).len(), 1);
+}
+
+/// They answer while it works, then stop it.
+#[tokio::test]
+async fn an_answer_to_what_was_stopped_since_waits_after_a_restart_too() {
+    let lead = Lead::new(toil).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+    let (_key, agent) = crate::tests::agent_of(lead.core(), &thread);
+    let ask = json!({ "question": "Oak or pine?" });
+    let asked = call(lead.core(), &agent, "ask_person", ask).await;
+    assert!(!asked.is_error, "{}", asked.text);
+    let words = CardPress::Words { text: "Oak".into() };
+    assert!(lead.press(&thread, words).await);
+    until("it waits", || lead.waiting(&thread).len() == 1).await;
+    let stop = Request::Interrupt {
+        thread_id: thread.clone(),
+    };
+    lead.core().handle(stop).await.unwrap();
+    until("it is stopped", || lead.is_free(&thread)).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 1);
+    assert_eq!(lead.turns(&thread).len(), 1);
+}
+
+#[tokio::test]
+async fn words_that_come_too_late_wait_for_a_program_that_doesnt_start() {
+    let lead = Lead::new(obey).await;
+    let settle = |thread_id, request_id| {
+        lead.log(|log| log.is_broken = true);
+        Request::RespondRequest {
+            thread_id,
+            request_id,
+            decision: DecisionKind::Deny,
+            reply: None,
+        }
+    };
+    let asks = too_late(&lead, settle).await;
+    until("it was tried", || lead.log(|log| log.failed_starts > 1)).await;
+    assert_eq!(lead.waiting(&asks).len(), 1);
+    lead.log(|log| log.is_broken = false);
+    until("it is told", || {
+        let told = lead.told(&asks);
+        let is_it =
+            |(text, from): &(String, _)| text.contains("Oak") && *from == Some(MessageFrom::Answer);
+        told.iter().filter(|it| is_it(it)).count() == 1
+    })
+    .await;
+    lead.rests(&asks).await;
+}
+
 /// A thread that can't go on after a restart: its coordinator hears why.
 #[tokio::test]
 async fn a_thread_that_cant_go_on_is_told_of() {
@@ -1908,7 +2008,7 @@ async fn the_person_puts_a_stopped_thread_away() {
         thread_id: thread.id.clone(),
         text: "Mine.".into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     };
     lead.core().handle(enqueue).await.unwrap();
     let stop = Request::Interrupt {

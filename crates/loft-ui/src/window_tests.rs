@@ -721,6 +721,154 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
     assert_eq!(shown, Some(id("helper")));
 }
 
+/// The engine says how a step of the last turn stands.
+fn steps(app: &mut Shown, name: &str, item: &str, status: &str, body: Value) {
+    let state = app.state(name);
+    state.update(app.cx, |state, cx| {
+        let model = state.model.as_ref().unwrap();
+        let (turn, ordinal) = (model.turns.last().unwrap().id.clone(), model.items.len());
+        let now = state.engine_ms(cx);
+        let item = json!({
+            "id": item, "thread_id": name, "turn_id": turn, "ordinal": ordinal, "status": status, "body": body,
+            "updated_at_ms": now, "started_at_ms": now,
+        });
+        let event = json!({
+            "seq": model.seq + 1, "thread_id": name, "at_ms": 0,
+            "event": { "type": "item_upserted", "item": item },
+        });
+        state.apply_event(&serde_json::from_value(event).unwrap(), cx);
+    });
+    app.draws();
+}
+
+#[gpui::test]
+fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    let read = |file: &str| {
+        json!({
+            "kind": "tool_call", "tool": "Read", "tool_kind": "file_read", "title": file,
+            "input": { "file_path": file }, "output": null, "is_error": false,
+        })
+    };
+    let says = |app: &Shown| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            let shown = state.now_line.shown().expect("a turn runs");
+            format!("{} {}", shown.verb, shown.rest).trim().to_owned()
+        })
+    };
+    // The rows from the agent's last words on.
+    let rows = |app: &Shown| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            let rows = state.rows.iter().rev();
+            let is_said = |row: &&Row| !matches!(row, Row::Item(_));
+            let mut kinds: Vec<_> = (rows.take_while(is_said))
+                .map(|row| match row {
+                    Row::Work { behind, .. } => format!("line {}", behind.len()),
+                    Row::WorkRollup { steps, .. } => format!("fold {}", steps.len()),
+                    Row::WorkStep { .. } => "step".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            kinds.reverse();
+            kinds.join(", ")
+        })
+    };
+    assert_eq!(
+        (says(&app).as_str(), rows(&app).as_str()),
+        ("Working", "line 0")
+    );
+    // (No words go within a blink.)
+    app.waits(900);
+    steps(&mut app, "chat", "a", "in_progress", read("src/a.rs"));
+    assert_eq!(
+        (says(&app).as_str(), rows(&app).as_str()),
+        ("Reading a.rs", "line 1")
+    );
+    steps(&mut app, "chat", "a", "completed", read("src/a.rs"));
+    steps(&mut app, "chat", "b", "completed", read("src/b.rs"));
+    assert_eq!(rows(&app), "line 2");
+
+    let press = |app: &mut Shown| {
+        let at = app.cx.debug_bounds("now-line").expect("the line is there");
+        app.cx
+            .simulate_click(at.center(), gpui::Modifiers::default());
+        app.draws();
+    };
+    press(&mut app);
+    assert_eq!(rows(&app), "step, line 0");
+    press(&mut app);
+    assert_eq!(rows(&app), "line 2");
+
+    // Its sentence stays a moment, and nothing but time takes it away.
+    app.waits(1_250);
+    assert_eq!(says(&app), "Reading a.rs");
+    app.waits(100);
+    assert_eq!(says(&app), "Working");
+    // A search finds a step behind the line, too.
+    let row_of = |app: &Shown, item: &str| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            let row = state.row_of_item(&ItemId(item.to_owned())).unwrap();
+            state.rows[row].clone()
+        })
+    };
+    assert!(matches!(row_of(&app, "a"), Row::Work { .. }));
+
+    // While it asks there is no line, and nothing looks at one.
+    app.asks("chat", "r");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert_eq!(rows(&app), "fold 2");
+    app.state("chat").read_with(app.cx, |state, _| {
+        assert!(state.ticker.is_none() && state.now_line.shown().is_none());
+    });
+    app.hears("chat", "r");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert_eq!(
+        (says(&app).as_str(), rows(&app).as_str()),
+        ("Working", "line 2")
+    );
+
+    // Words of the agent's fold what is above them, and it goes on under them.
+    let words = json!({ "kind": "assistant_message", "text": "Now the other." });
+    steps(&mut app, "chat", "w", "completed", words);
+    assert_eq!(rows(&app), "line 0");
+    steps(&mut app, "chat", "c", "in_progress", read("src/c.rs"));
+    assert_eq!(rows(&app), "line 1");
+    let folds = app.state("chat").read_with(app.cx, |state, _| {
+        (state.rows.iter())
+            .filter(|row| matches!(row, Row::WorkRollup { steps, .. } if steps.len() == 2))
+            .count()
+    });
+    assert_eq!(folds, 1);
+    assert!(matches!(row_of(&app, "a"), Row::WorkRollup { .. }));
+    // Opened, the step has its own row there.
+    app.state("chat").update(app.cx, |state, cx| {
+        let fold = state.rows.iter().find_map(|row| match row {
+            Row::WorkRollup { key, .. } => Some(key.clone()),
+            _ => None,
+        });
+        state.toggle_rollup(fold.unwrap(), cx);
+    });
+    assert!(matches!(row_of(&app, "a"), Row::WorkStep { .. }));
+
+    // When the turn is over the line is, too, and nothing looks at it again.
+    app.ends("chat");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    app.state("chat").read_with(app.cx, |state, _| {
+        assert!(state.ticker.is_none() && state.now_line.shown().is_none());
+        assert!(
+            !state
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::WorkRollup { .. }))
+        );
+    });
+}
+
 #[path = "setting_up_tests.rs"]
 mod setting_up;
 
@@ -784,6 +932,54 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
         answers.collect::<Vec<_>>(),
         [("q", "Neither"), ("q2", "Both")]
     );
+    // No engine took that either: the form waits for them again.
+    app.waits(5_000);
+    app.cx.simulate_input("Both again");
+    app.cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &built::sent()[..],
+        [Request::RespondRequest { .. }]
+    ));
+    // It goes while the answer is on its way, which is refused: the words are in the box again.
+    requests(&mut app, loft_protocol::RequestStatus::Expired);
+    app.waits(100);
+    let words = app.message("a");
+    assert!(
+        words.contains("Neither") && words.contains("Both again"),
+        "{words}"
+    );
+}
+
+/// With one question the engine takes it for the answer, if the person had time to read that.
+#[gpui::test]
+fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("a", 30);
+    app.opens("a");
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("Neither");
+    let mut asks = which();
+    asks["questions"][0]["allow_other"] = json!(true);
+    app.asks_for("a", "r", "question", asks);
+    app.draws();
+    let mut enters = |after: u64| {
+        app.waits(after);
+        built::sent();
+        app.cx.simulate_keystrokes("enter");
+        let sent = built::sent();
+        assert_eq!(app.message("a"), "Neither", "no engine took it");
+        match &sent[..] {
+            [Request::Enqueue { answers, .. }] => answers.clone().map(|asked| asked.0),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        enters(1_000),
+        None,
+        "it was written before the question came"
+    );
+    assert_eq!(enters(2_000).as_deref(), Some("r"));
 }
 
 #[path = "usage_tests.rs"]

@@ -55,8 +55,8 @@ use anyhow::Result;
 use loft_harness::{Harness, modes};
 use loft_protocol::{
     Delta, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
-    Project, ProjectId, Request, RequestStatus, Response, Snapshot, Thread, ThreadId, ThreadStatus,
-    Topic, TurnStatus,
+    Project, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
+    ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::{Store, now_ms};
 pub use projects::{AppHere, ChatSeen, Notice};
@@ -805,41 +805,46 @@ impl Core {
             attachments: images,
             from: by.flatten(),
             most: None,
-            may_answer: false,
+            answers: None,
         })
     }
 
-    /// Whether the agent waits with a question of its own that a message is no
-    /// answer to, such as the fields of a tool server's form.
-    fn asks_for_no_words(&self, id: &ThreadId) -> CoreResult<bool> {
-        let Some(thread) = self.with_store(|s| s.thread(id))? else {
+    /// Whether `text` answers the question `asked` of thread `id`: it still
+    /// waits, nothing else does, and it is one question that takes words. A
+    /// form with several has places for them.
+    fn is_answer(&self, id: &ThreadId, asked: &RequestId, text: &str) -> CoreResult<bool> {
+        if !loft_protocol::can_be_answer(text) {
+            return Ok(false);
+        }
+        let (thread, requests) = self.with_store(|s| Ok((s.thread(id)?, s.requests(id)?)))?;
+        let is_open = |it: &&loft_protocol::RuntimeRequest| it.status == RequestStatus::Open;
+        let mut open = requests.iter().filter(is_open);
+        let (Some(thread), Some(only), None) = (thread, open.next(), open.next()) else {
             return Ok(false);
         };
-        let requests = self.with_store(|s| s.requests(id))?;
-        Ok(requests.iter().any(|asked| {
-            asked.status == RequestStatus::Open
-                && asked.kind == loft_protocol::RequestKind::Question
-                && !asked.takes_a_message(&thread.harness)
-        }))
+        let is_one = only.id == *asked && only.questions().len() == 1;
+        Ok(is_one && only.takes_a_message(&thread.harness))
     }
 
-    /// The person wrote a message. `is_typed`: in the message box, for when
-    /// the agent is done, or as the answer to what it asks.
+    /// The person wrote a message. `answers`: the question they had before
+    /// them as they typed it.
     async fn person_sends(
         self: &Arc<Self>,
         id: &ThreadId,
         text: String,
         attachments: Vec<loft_protocol::Attachment>,
         way: Way,
-        is_typed: bool,
+        answers: Option<RequestId>,
     ) -> CoreResult<Response> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
         }
         let attachments = self.store_attachments(id, attachments).await?;
-        if !is_typed || self.asks_for_no_words(id)? {
-            self.person_wrote(id).await;
-        } else if let projects::Heard::Answer = self.person_typed(id, &text).await {
+        let answers = match answers {
+            Some(asked) if self.is_answer(id, &asked, &text)? => Some(asked),
+            _ => None,
+        };
+        if self.person_typed(id, &text, answers.as_ref()).await == projects::Heard::Answer {
             if attachments.is_empty() {
                 return Ok(Response::Ok);
             }
@@ -852,7 +857,7 @@ impl Core {
             };
         }
         let mut message = Outgoing::typed(text, attachments);
-        message.may_answer = is_typed && way == Way::Queue;
+        message.answers = answers;
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -2221,7 +2226,7 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send, true)
+                self.person_sends(&thread_id, text, attachments, Way::Send, None)
                     .await
             }
             Request::Steer {
@@ -2229,16 +2234,16 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Steer, false)
+                self.person_sends(&thread_id, text, attachments, Way::Steer, None)
                     .await
             }
             Request::Enqueue {
                 thread_id,
                 text,
                 attachments,
-                typed,
+                answers,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Queue, typed)
+                self.person_sends(&thread_id, text, attachments, Way::Queue, answers)
                     .await
             }
             Request::OpenCoordinator {

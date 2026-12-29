@@ -480,80 +480,127 @@ async fn question_answers_reach_the_agent_and_stay_on_record() {
 #[tokio::test]
 async fn a_message_answers_the_question_that_is_open() {
     let f = fixture();
-    let thread = new_thread(&f.core, f._dir.path()).await;
-    answers_with_a_message(&f, &thread.id).await;
-    let harness = HarnessId(HarnessId::FAKE.into());
-    let chat = f.core.handle(Request::CreateChat { harness }).await;
-    let Response::Thread { thread } = chat.unwrap() else {
-        panic!()
-    };
-    assert_eq!(thread.role, None);
-    answers_with_a_message(&f, &thread.id).await;
-}
-
-async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
-    let says = |text: &str, attachments| Request::Enqueue {
-        thread_id: id.clone(),
-        text: text.into(),
-        attachments,
-        typed: true,
-    };
-    let is_asked =
-        |t: &Thread, _: &[loft_protocol::Turn]| t.status == ThreadStatus::WaitingApproval;
-    f.core.handle(says("one question", vec![])).await.unwrap();
-    wait_for(&f.core, id, is_asked).await;
-    // A command isn't meant for it, nor what a button says for the person.
-    f.core.handle(says("/compact", vec![])).await.unwrap();
-    let mut button = says("Review the changes", vec![]);
-    if let Request::Enqueue { typed, .. } = &mut button {
-        *typed = false;
+    for id in chats_of_every_kind(&f).await {
+        answers_with_a_message(&f, &id).await;
     }
-    f.core.handle(button).await.unwrap();
-    let requests = thread_snapshot(&f.core, id).3;
-    assert_eq!(requests[0].status, RequestStatus::Open);
-
-    f.core.handle(says("Neither", vec![])).await.unwrap();
-    let (_, _, items, requests) = thread_snapshot(&f.core, id);
-    assert_eq!(requests[0].status, RequestStatus::Resolved);
-    let reply = requests[0].reply.as_ref().expect("an answer");
-    assert_eq!(reply.answers[0].answers, ["Neither"]);
-    let is_message =
-        |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Neither");
-    assert!(!items.iter().any(is_message), "said once");
-    wait_for(&f.core, id, |t, turns| {
-        turns.len() == 3 && turn_done(t, turns)
-    })
-    .await;
-    assert!(!thread_snapshot(&f.core, id).2.iter().any(is_message));
 }
 
 /// An answer is words: its files are a message beside it.
 #[tokio::test]
 async fn files_with_an_answer_are_not_lost() {
     let f = fixture();
-    let thread = new_thread(&f.core, f._dir.path()).await;
-    let harness = HarnessId(HarnessId::FAKE.into());
-    let chat = f.core.handle(Request::CreateChat { harness }).await;
-    let Response::Thread { thread: chat } = chat.unwrap() else {
-        panic!()
-    };
-    for id in [&thread.id, &chat.id] {
-        its_files_come_beside_it(&f, id).await;
+    for id in chats_of_every_kind(&f).await {
+        its_files_come_beside_it(&f, &id).await;
     }
 }
 
-async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
-    let says = |text: &str, attachments| Request::Enqueue {
+/// A project's thread and its coordinator's chat, and a chat of no project.
+async fn chats_of_every_kind(f: &Fixture) -> [ThreadId; 3] {
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let mut ids = vec![thread.id];
+    for ask in [
+        Request::OpenCoordinator {
+            project_id: thread.project_id,
+            harness: harness.clone(),
+        },
+        Request::CreateChat { harness },
+    ] {
+        let Response::Thread { thread } = f.core.handle(ask).await.unwrap() else {
+            panic!()
+        };
+        ids.push(thread.id);
+    }
+    ids.try_into().unwrap()
+}
+
+fn says(id: &ThreadId, text: &str, answers: Option<&RequestId>) -> Request {
+    Request::Enqueue {
         thread_id: id.clone(),
         text: text.into(),
-        attachments,
-        typed: true,
-    };
-    f.core.handle(says("one question", vec![])).await.unwrap();
+        attachments: vec![],
+        answers: answers.cloned(),
+    }
+}
+
+async fn is_asked(f: &Fixture, id: &ThreadId) -> RequestId {
     wait_for(&f.core, id, |t, _| {
         t.status == ThreadStatus::WaitingApproval
     })
     .await;
+    let requests = thread_snapshot(&f.core, id).3;
+    let mut open = requests.iter().filter(|r| r.status == RequestStatus::Open);
+    let asked = open.next().expect("a question").id.clone();
+    assert!(open.next().is_none());
+    asked
+}
+
+fn is_open(f: &Fixture, id: &ThreadId, asked: &RequestId) -> bool {
+    let requests = thread_snapshot(&f.core, id).3;
+    let asked = requests.iter().find(|r| r.id == *asked);
+    asked.is_some_and(|r| r.status == RequestStatus::Open)
+}
+
+async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
+    f.core.handle(says(id, "one question", None)).await.unwrap();
+    let asked = is_asked(f, id).await;
+    // Not a command, what a button says for the person or what was written
+    // before another question went, nor what goes into the running turn.
+    let before = RequestId("another".into());
+    for message in [
+        says(id, "/compact", Some(&asked)),
+        says(id, "Review the changes", None),
+        says(id, "Not about this", Some(&before)),
+    ] {
+        f.core.handle(message).await.unwrap();
+        assert!(is_open(f, id, &asked));
+    }
+    let steer = Request::Steer {
+        thread_id: id.clone(),
+        text: "Look here too".into(),
+        attachments: vec![],
+    };
+    // Whether the agent takes it or not.
+    _ = f.core.handle(steer).await;
+    assert!(is_open(f, id, &asked));
+
+    let answer = says(id, "Neither", Some(&asked));
+    f.core.handle(answer).await.unwrap();
+    until_answered(f, id, &asked, "Neither").await;
+    let queue = f.core.with_store(|s| s.queue(id)).unwrap();
+    assert!(queue.iter().all(|waits| waits.text != "Neither"));
+    let is_message =
+        |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Neither");
+    wait_for(&f.core, id, |t, turns| {
+        turns.len() >= 4 && turn_done(t, turns)
+    })
+    .await;
+    let items = thread_snapshot(&f.core, id).2;
+    assert!(!items.iter().any(is_message), "said once");
+    // Once more, too late: it isn't lost.
+    let again = says(id, "Neither", Some(&asked));
+    f.core.handle(again).await.unwrap();
+    until_item(f, id, is_message).await;
+}
+
+async fn until_answered(f: &Fixture, id: &ThreadId, asked: &RequestId, words: &str) {
+    wait_for(&f.core, id, |_, _| !is_open(f, id, asked)).await;
+    let requests = thread_snapshot(&f.core, id).3;
+    let asked = requests.iter().find(|r| r.id == *asked).unwrap();
+    let reply = asked.reply.as_ref().expect("an answer");
+    assert_eq!(reply.answers[0].answers, [words]);
+}
+
+async fn until_item(f: &Fixture, id: &ThreadId, is_it: impl Fn(&Item) -> bool) {
+    wait_for(&f.core, id, |_, _| {
+        thread_snapshot(&f.core, id).2.iter().any(&is_it)
+    })
+    .await;
+}
+
+async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
+    f.core.handle(says(id, "one question", None)).await.unwrap();
+    let asked = is_asked(f, id).await;
     let file = f._dir.path().join("notes.txt");
     std::fs::write(&file, "one").unwrap();
     let file = loft_protocol::Attachment {
@@ -562,17 +609,97 @@ async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
         data: loft_protocol::Bytes(Vec::new()),
         path: Some(file.to_string_lossy().into_owned()),
     };
-    f.core.handle(says("Neither", vec![file])).await.unwrap();
-    let requests = thread_snapshot(&f.core, id).3;
-    let reply = requests[0].reply.as_ref().expect("an answer");
-    assert_eq!(reply.answers[0].answers, ["Neither"]);
+    let mut answer = says(id, "Neither", Some(&asked));
+    if let Request::Enqueue { attachments, .. } = &mut answer {
+        attachments.push(file);
+    }
+    f.core.handle(answer).await.unwrap();
+    until_answered(f, id, &asked, "Neither").await;
     let is_beside = |i: &Item| matches!(&i.body, ItemBody::UserMessage { attachments, .. } if attachments.len() == 1);
-    loop {
-        let (_, _, items, _) = thread_snapshot(&f.core, id);
-        if items.iter().any(is_beside) {
-            break;
+    until_item(f, id, is_beside).await;
+}
+
+/// The question goes in the moment between. What the person stopped or put
+/// away in it isn't begun again.
+#[tokio::test]
+async fn an_answer_that_comes_too_late_reaches_the_chat_in_a_project_too() {
+    use crate::project_tests::until;
+    type Gone = fn(&ThreadId, &RequestId) -> Request;
+    let settles: Gone = |id, asked| Request::RespondRequest {
+        thread_id: id.clone(),
+        request_id: asked.clone(),
+        decision: DecisionKind::Deny,
+        reply: None,
+    };
+    let stops: Gone = |id, _| Request::Interrupt {
+        thread_id: id.clone(),
+    };
+    let ways: [(Gone, bool); 2] = [(settles, true), (stops, false)];
+    for (gone, goes_on) in ways {
+        let f = fixture();
+        let thread = new_thread(&f.core, f._dir.path()).await;
+        let (id, project) = (&thread.id, &thread.project_id);
+        f.core.handle(says(id, "one question", None)).await.unwrap();
+        let asked = is_asked(&f, id).await;
+        until("it waits for words", || f.core.asks_for_words(id)).await;
+        let held = f.core.hold_steps(project).await;
+        let (core, answer) = (f.core.clone(), says(id, "Neither", Some(&asked)));
+        let answers = tokio::spawn(async move { core.handle(answer).await });
+        until("it was heard", || !f.core.asks_for_words(id)).await;
+        let (core, gone) = (f.core.clone(), gone(id, &asked));
+        let goes = tokio::spawn(async move { core.handle(gone).await });
+        until("the question is gone", || !is_open(&f, id, &asked)).await;
+        wait_for(&f.core, id, turn_done).await;
+        drop(held);
+        answers.await.unwrap().unwrap();
+        goes.await.unwrap().unwrap();
+        let said = |text: &str| text.contains("after it was closed: Neither");
+        let queue = || f.core.with_store(|s| s.queue(id)).unwrap();
+        if goes_on {
+            let is_it = |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, from: Some(MessageFrom::Answer), .. } if said(text));
+            until_item(&f, id, is_it).await;
+            wait_for(&f.core, id, turn_done).await;
+        } else {
+            until("it waits", || queue().len() == 1).await;
+            assert_eq!((&queue()[0].text[..], &queue()[0].from), ("Neither", &None));
+            assert_eq!(thread_snapshot(&f.core, id).1.len(), 1, "it was stopped");
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Once, and nowhere else.
+        let items = thread_snapshot(&f.core, id).2;
+        let is_told = |i: &&Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text.contains("Neither"));
+        let (told, waits) = (items.iter().filter(is_told).count(), queue().len());
+        assert_eq!((told, waits), if goes_on { (1, 0) } else { (0, 1) });
+    }
+}
+
+/// It has a place for each: a message is one more thing for later. So it is
+/// for what only a yes or a no answers.
+#[tokio::test]
+async fn a_message_answers_no_form_and_allows_nothing() {
+    let f = fixture();
+    for id in chats_of_every_kind(&f).await {
+        for prompt in ["a question for you", "please approve this"] {
+            f.core.handle(says(&id, prompt, None)).await.unwrap();
+            let asked = is_asked(&f, &id).await;
+            let message = says(&id, "Yes", Some(&asked));
+            f.core.handle(message).await.unwrap();
+            assert!(is_open(&f, &id, &asked), "{prompt}");
+            let no = Request::RespondRequest {
+                thread_id: id.clone(),
+                request_id: asked,
+                decision: DecisionKind::Deny,
+                reply: None,
+            };
+            f.core.handle(no).await.unwrap();
+            wait_for(&f.core, &id, turn_done).await;
+            until_item(
+                &f,
+                &id,
+                |i| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Yes"),
+            )
+            .await;
+            wait_for(&f.core, &id, turn_done).await;
+        }
     }
 }
 
@@ -3349,7 +3476,7 @@ async fn enqueue(core: &Arc<Core>, id: &ThreadId, text: &str) {
         thread_id: id.clone(),
         text: text.into(),
         attachments: vec![],
-        typed: true,
+        answers: None,
     })
     .await
     .unwrap();

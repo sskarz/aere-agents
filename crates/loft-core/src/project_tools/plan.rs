@@ -160,7 +160,7 @@ impl Core {
             attachments: Vec::new(),
             from: Some(MessageFrom::Coordinator),
             most: Some(by),
-            may_answer: false,
+            answers: None,
         };
         let mut is_there = false;
         let marked = |thread: &Thread| {

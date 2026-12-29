@@ -13,6 +13,8 @@ use super::devices::{asked, send, watch};
 use super::fake::{CHAT, PROJECT, item, request, thread, turn};
 use super::room::Room;
 
+const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn tool(id: &str, ordinal: u64, kind: ToolKind, input: serde_json::Value) -> Item {
     let body = ItemBody::ToolCall {
         tool: "tool".into(),
@@ -469,39 +471,32 @@ async fn an_agent_that_has_to_start_again_can_be_stopped() {
 #[tokio::test]
 async fn a_message_answers_the_question_that_is_shown() {
     let mut room = Room::new();
-    // Sent before anybody can have read the question: it is about something else.
-    let mut new = request("new", RequestKind::Question, json!({}));
-    new.opened_at_ms = i64::MAX;
-    room.engine.state().requests.push(new);
     let options = json!([{ "label": "One" }]);
     let detail = json!({ "questions": [
         { "id": "a", "question": "Which?", "options": options, "allow_other": true },
         { "id": "b", "question": "And?", "options": options, "allow_other": true },
     ] });
     let asks = request("r", RequestKind::Question, detail);
+    room.engine.state().requests.push(asks);
     let conn = room.phone().await;
+    room.wait(2 * SECOND).await;
     room.engine.told();
-    assert_eq!(room.press(conn, &send("s0", "Early")).await, None);
-    let told = room.engine.told();
-    assert!(
-        matches!(&told[..], [Request::Enqueue { typed: false, .. }]),
-        "{told:?}"
-    );
-    room.engine.state().requests = vec![asks.clone()];
-    room.engine
-        .happen(EngineEvent::RequestUpdated { request: asks });
-    let mut over = request("new", RequestKind::Question, json!({}));
-    over.status = loft_protocol::RequestStatus::Resolved;
-    room.engine
-        .happen(EngineEvent::RequestUpdated { request: over });
-    room.settle().await;
 
     assert_eq!(room.press(conn, &send("s1", "Neither")).await, None);
     assert_eq!(room.engine.told(), []);
     assert_eq!(room.press(conn, &send("s2", "/compact")).await, None);
     let told = room.engine.told();
     assert!(matches!(&told[..], [Request::Enqueue { .. }]), "{told:?}");
-    assert_eq!(room.press(conn, &send("s3", "Both")).await, None);
+    // Nobody can have read the second one yet.
+    assert_eq!(room.press(conn, &send("s3", "And this")).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::Enqueue { answers: None, .. }]),
+        "{told:?}"
+    );
+    room.wait(2 * SECOND).await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("s4", "Both")).await, None);
     let told = room.engine.told();
     let [
         Request::RespondRequest {
@@ -517,5 +512,93 @@ async fn a_message_answers_the_question_that_is_shown() {
     assert_eq!(
         answers.collect::<Vec<_>>(),
         [("a", &words[0][..]), ("b", &words[1][..])]
+    );
+}
+
+/// Written before anybody can have read the question, a message is about something else.
+#[tokio::test]
+async fn a_message_answers_only_what_was_there_to_read() {
+    let mut room = Room::new();
+    let detail = json!({ "questions": [
+        { "id": "a", "question": "Which?", "options": [{ "label": "One" }], "allow_other": true },
+    ] });
+    let asks = |id: &str, at: i64| {
+        let mut asks = request(id, RequestKind::Question, detail.clone());
+        asks.opened_at_ms = at * 1_000;
+        asks
+    };
+    room.engine.state().requests.push(asks("r", 1));
+    let said = |room: &Room| match &room.engine.told()[..] {
+        [Request::Enqueue { answers, .. }] => answers.clone().map(|asked| asked.0),
+        other => panic!("{other:?}"),
+    };
+    // Sent again as soon as the connection is back.
+    let conn = room.phone().await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("s0", "Early")).await, None);
+    assert_eq!(said(&room), None);
+    room.wait(2 * SECOND).await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("s1", "Neither")).await, None);
+    assert_eq!(said(&room).as_deref(), Some("r"));
+
+    // The question has only just come.
+    let mut over = asks("r", 1);
+    over.status = loft_protocol::RequestStatus::Resolved;
+    let new = asks("new", room.now.unix);
+    room.engine.state().requests = vec![new.clone()];
+    for request in [over, new] {
+        room.engine.happen(EngineEvent::RequestUpdated { request });
+    }
+    room.settle().await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("s2", "Other")).await, None);
+    assert_eq!(said(&room), None);
+    room.wait(3 * SECOND).await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("s3", "Both")).await, None);
+    assert_eq!(said(&room).as_deref(), Some("new"));
+}
+
+/// It waited behind another press while the question came and was there for long enough.
+#[tokio::test]
+async fn a_message_answers_what_was_there_when_it_was_written() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.wait(2 * SECOND).await;
+    room.engine.told();
+    room.is_slow = true;
+    for (id, text) in [("s1", "Before"), ("s2", "Behind it")] {
+        room.line(conn, &aere_wire::line(&send(id, text))).await;
+    }
+    let detail = json!({ "questions": [
+        { "id": "a", "question": "Which?", "options": [{ "label": "One" }], "allow_other": true },
+    ] });
+    let mut request = request("r", RequestKind::Question, detail);
+    request.opened_at_ms = room.now.unix * 1_000;
+    room.engine.state().requests.push(request.clone());
+    room.engine.happen(EngineEvent::RequestOpened { request });
+    room.wait(5 * SECOND).await;
+    room.go_on().await;
+    let told: Vec<_> = (room.engine.told().into_iter())
+        .filter_map(|told| match told {
+            Request::Enqueue { text, answers, .. } => Some((text, answers)),
+            _ => None,
+        })
+        .collect();
+    let both = ["Before", "Behind it"].map(|text| (text.to_owned(), None));
+    assert_eq!(told, both);
+    // One that is written now is for it.
+    assert_eq!(room.press(conn, &send("s3", "One")).await, None);
+    let told = room.engine.told();
+    assert!(
+        told.iter().any(|told| matches!(
+            told,
+            Request::Enqueue {
+                answers: Some(_),
+                ..
+            }
+        )),
+        "{told:?}"
     );
 }

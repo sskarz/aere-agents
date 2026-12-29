@@ -1,13 +1,14 @@
 //! What agents ask the person, and what a device answers.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use aere_secure::Now;
 use aere_wire::{
     Ask, AskOption, Choice, FileChange, ONLY_ON_THE_HOST, Question, SKIP, Tool, phone_may_answer,
 };
 use loft_protocol::{
-    DecisionKind, HarnessId, ItemId, QuestionAnswer, Request, RequestKind, RequestReply,
+    DecisionKind, HarnessId, ItemId, QuestionAnswer, Request, RequestId, RequestKind, RequestReply,
     RequestStatus, RuntimeRequest, SecretString, ThreadId,
 };
 use serde_json::Value;
@@ -15,6 +16,8 @@ use serde_json::Value;
 use crate::text::{counted, one_line, visible};
 
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
+/// It takes so long to read a question.
+pub(crate) const READ_TIME: Duration = Duration::from_secs(2);
 const MAX_TITLE: usize = 1_000;
 const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
 /// How the engine ends a text it shows only the start of.
@@ -34,6 +37,8 @@ pub(crate) struct Waiting {
     /// By question. `None`: not asked yet. An empty one was skipped.
     answers: Vec<Option<Vec<String>>>,
     at: usize,
+    /// When this question took the place of the one before or after it.
+    turned: Option<Instant>,
 }
 
 impl Asks {
@@ -106,8 +111,10 @@ impl Asks {
         answer: Answer<'_>,
         is_phone: bool,
         item: Option<Tool>,
+        now: Instant,
     ) -> Result<Option<Request>, String> {
-        self.first(thread, ask)?.answer(answer, is_phone, item)
+        let waiting = self.first(thread, ask)?;
+        waiting.turns(now, |it| it.answer(answer, is_phone, item))
     }
 
     /// Back to the question before, or on past one that was answered already.
@@ -116,16 +123,19 @@ impl Asks {
         thread: &ThreadId,
         ask: &str,
         back: bool,
+        now: Instant,
     ) -> Result<Option<Request>, String> {
         let waiting = self.first(thread, ask)?;
-        if back {
-            waiting.at = waiting.at.saturating_sub(1);
-            return Ok(None);
-        }
-        if waiting.answers.get(waiting.at).is_none_or(Option::is_none) {
-            return Ok(None);
-        }
-        Ok(waiting.next())
+        waiting.turns(now, |it| {
+            if back {
+                it.at = it.at.saturating_sub(1);
+                return Ok(None);
+            }
+            if it.answers.get(it.at).is_none_or(Option::is_none) {
+                return Ok(None);
+            }
+            Ok(it.next())
+        })
     }
 
     /// Only the one on screen can be answered.
@@ -136,6 +146,14 @@ impl Asks {
             .filter(|waiting| waiting.id() == ask)
             .ok_or_else(|| NOT_WAITING.to_owned())
     }
+}
+
+/// Where a message goes that answers something.
+pub(crate) enum Answered {
+    /// One question: the engine takes the message for the answer, if that still waits.
+    Request(RequestId),
+    /// The question that is shown of several. The agent gets nothing before the last, and what was said is gone with the form.
+    Form((ThreadId, String)),
 }
 
 pub(crate) enum Answer<'a> {
@@ -154,6 +172,7 @@ impl Waiting {
             questions,
             request,
             at: 0,
+            turned: None,
         }
     }
 
@@ -166,18 +185,39 @@ impl Waiting {
         }
     }
 
-    /// Its id, when a message to `harness` is the answer to the question shown now. Only with several of them: with one, the engine
-    /// itself takes the message for the answer.
-    pub fn form_for_a_message(&self, harness: &HarnessId) -> Option<String> {
-        let takes_it = self.questions.len() > 1 && self.request.takes_a_message(harness);
-        takes_it.then(|| self.id())
+    /// Do `what`, and remember when it brought another question.
+    fn turns<T>(&mut self, now: Instant, what: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.at;
+        let done = what(self);
+        if self.at != before {
+            self.turned = Some(now);
+        }
+        done
+    }
+
+    /// What a message to `harness` is the answer to, when this is all that is asked there.
+    pub fn for_a_message(&self, harness: &HarnessId, now: Now) -> Option<Answered> {
+        if self.just_came(now) || !self.request.takes_a_message(harness) {
+            return None;
+        }
+        Some(match self.questions.len() {
+            1 => Answered::Request(self.request.id.clone()),
+            _ => Answered::Form((self.request.thread_id.clone(), self.id())),
+        })
+    }
+
+    pub fn is_question(&self) -> bool {
+        self.request.kind == RequestKind::Question
     }
 
     /// Nobody can have read it on a device yet: a message sent just before it came was about something else.
-    pub fn just_came(&self, now: Now) -> bool {
-        const READ_MS: i64 = 2_000;
-        let now_ms = now.unix.saturating_mul(1_000);
-        now_ms.saturating_sub(self.request.opened_at_ms) < READ_MS
+    fn just_came(&self, now: Now) -> bool {
+        if let Some(turned) = self.turned {
+            return now.steady.saturating_duration_since(turned) < READ_TIME;
+        }
+        let shown = now.unix.saturating_mul(1_000);
+        let shown = shown.saturating_sub(self.request.opened_at_ms);
+        u64::try_from(shown).map_or(true, |shown| Duration::from_millis(shown) < READ_TIME)
     }
 
     pub fn item(&self) -> Option<&ItemId> {
@@ -827,11 +867,11 @@ mod tests {
             json!({ "questions": questions }),
         );
         let thread = request.thread_id.clone();
-        let mut asks = Asks::default();
+        let (mut asks, now) = (Asks::default(), Instant::now());
         assert!(asks.put(&request));
         let long = ["x".repeat(4 * aere_wire::MAX_MESSAGE_CHARACTERS + 1)];
         let answer = |asks: &mut Asks, ask: &str, words: &[String]| {
-            asks.answer(&thread, ask, Answer::Words(words), true, None)
+            asks.answer(&thread, ask, Answer::Words(words), true, None, now)
         };
         assert_eq!(answer(&mut asks, "r.0", &long), Err(TOO_LONG.into()));
         assert_eq!(answer(&mut asks, "r.0", &["hunter2".into()]), Ok(None));
@@ -845,7 +885,7 @@ mod tests {
         };
         assert_eq!(earlier(&asks), (None, None));
         for (ask, shown) in [("r.2", Some(vec!["blue".to_owned()])), ("r.1", None)] {
-            assert_eq!(asks.go(&thread, ask, true), Ok(None));
+            assert_eq!(asks.go(&thread, ask, true, now), Ok(None));
             assert_eq!(earlier(&asks), (Some(true), shown));
         }
         asks.load(Vec::new());

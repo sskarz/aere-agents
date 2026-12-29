@@ -19,12 +19,13 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::{
     ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ModeInfo, ModelInfo, ProjectId,
-    Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
+    Request, Response, RuntimeRequest, SlashCommandInfo, Snapshot, Thread, ThreadId, ThreadStatus,
+    Topic,
 };
 
 use crate::agents::{self, Agent};
 use crate::artifacts::{self, Served};
-use crate::asks::{Answer, NOT_WAITING};
+use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
 use crate::chat::{LiveChat, engine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
@@ -252,6 +253,9 @@ struct Press {
     id: String,
     asked: Asked,
     is_phone: bool,
+    /// When it came, if what is asked could have been read on its connection by then. A message that is sent again as soon as a lost
+    /// connection is back was written to something else.
+    read: Option<Now>,
 }
 
 struct Live {
@@ -1728,10 +1732,13 @@ impl Host {
                 let problem = Some(why.to_owned());
                 return self.say(conn, Event::Done { id, problem });
             }
+            let since = self.conns.get(&conn).map(|one| one.since);
+            let has_read = since.is_some_and(|since| now.steady.duration_since(since) >= READ_TIME);
             let press = Press {
                 id,
                 asked,
                 is_phone,
+                read: has_read.then_some(now),
             };
             return self.press(conn, device, press, now);
         }
@@ -1975,7 +1982,7 @@ impl Host {
             };
             // The person may have taken it away while this waited.
             let begun = if self.gate.is_still_allowed(device) {
-                self.begin(device, press.asked, press.is_phone, now)
+                self.begin(device, press.asked, press.is_phone, press.read, now)
             } else {
                 Begun::no(NOT_ALLOWED)
             };
@@ -2032,7 +2039,14 @@ impl Host {
         }
     }
 
-    fn begin(&mut self, device: &str, asked: Asked, is_phone: bool, now: Now) -> Begun {
+    fn begin(
+        &mut self,
+        device: &str,
+        asked: Asked,
+        is_phone: bool,
+        read: Option<Now>,
+        now: Now,
+    ) -> Begun {
         let engine = self.engine.clone();
         let message = |text: String, files: Option<Vec<Id>>| Message {
             text,
@@ -2054,16 +2068,25 @@ impl Host {
                 let Some(known) = self.work.project(&engine_id(project)) else {
                     return Begun::no(NO_PROJECT);
                 };
-                let agent = match self.coordinator(project) {
+                let id = known.id.clone();
+                let chat = self.coordinator(project);
+                let agent = match chat {
                     Some(thread) => Some(thread.harness.clone()),
                     None => self.any_agent(),
                 };
                 let Some(agent) = agent else {
                     return Begun::no(NO_AGENT);
                 };
-                let (id, message) = (known.id.clone(), message(text, files));
+                let message = message(text, files);
+                let answers = match chat.and_then(|chat| self.answered(chat, &message, read)) {
+                    Some(Answered::Form(form)) => {
+                        return self.fill_in(form, message, is_phone, now);
+                    }
+                    Some(Answered::Request(request)) => Some(request),
+                    None => None,
+                };
                 Begun::job(jobs::send_to_coordinator(
-                    engine, id, agent, is_phone, message,
+                    engine, id, agent, is_phone, message, answers,
                 ))
             }
             Asked::Send {
@@ -2074,24 +2097,15 @@ impl Host {
                 ..
             } => match thread(chat) {
                 Some(thread) if self.work.project_of(thread) == project => {
-                    let id = thread.id.clone();
-                    let asks = self.work.asks.of(&id);
-                    let was_read = !asks.iter().any(|ask| ask.just_came(now));
-                    let is_answer = was_read
-                        && files.as_ref().is_none_or(Vec::is_empty)
-                        && loft_protocol::can_be_answer(&text);
-                    let form = match asks {
-                        [form] if is_answer => form.form_for_a_message(&thread.harness),
-                        _ => None,
+                    let (thread, message) = (thread.clone(), message(text, files));
+                    let answers = match self.answered(&thread, &message, read) {
+                        Some(Answered::Form(form)) => {
+                            return self.fill_in(form, message, is_phone, now);
+                        }
+                        Some(Answered::Request(request)) => Some(request),
+                        None => None,
                     };
-                    if let Some(form) = form {
-                        let words = [text];
-                        let words = Answer::Words(&words);
-                        let told = self.work.asks.answer(&id, &form, words, is_phone, None);
-                        return self.told(&id, told, now);
-                    }
-                    let message = message(text, files);
-                    Begun::job(jobs::send(engine, thread.clone(), message, was_read))
+                    Begun::job(jobs::send(engine, thread, message, answers))
                 }
                 _ if project != Id::NO_PROJECT
                     && self.work.project(&engine_id(project)).is_none() =>
@@ -2175,7 +2189,7 @@ impl Host {
                 let ask = self.work.asks.of(&thread).first();
                 let item = ask.and_then(|ask| self.live.get(&thread)?.chat.step_of(ask));
                 let asks = &mut self.work.asks;
-                let told = asks.answer(&thread, &request, answer, is_phone, item);
+                let told = asks.answer(&thread, &request, answer, is_phone, item, now.steady);
                 self.told(&thread, told, now)
             }
             Asked::Move {
@@ -2188,7 +2202,7 @@ impl Host {
                 if !self.work.threads.contains_key(&thread) {
                     return Begun::no(GONE);
                 }
-                let told = self.work.asks.go(&thread, &request, back);
+                let told = (self.work.asks).go(&thread, &request, back, now.steady);
                 self.told(&thread, told, now)
             }
             Asked::Card { action, .. } if is_phone && !phone_may_press(action.as_deref()) => {
@@ -2330,6 +2344,46 @@ impl Host {
         }
     }
 
+    /// What a message to a chat is the answer to: all that is asked there. A project's own chat shows its threads' questions too.
+    /// `read`: when it came, if the person could have read that.
+    fn answered(&self, chat: &Thread, message: &Message, read: Option<Now>) -> Option<Answered> {
+        let read = read?;
+        if !loft_protocol::can_be_answer(&message.text) {
+            return None;
+        }
+        let asks = &self.work.asks;
+        let is_asked_elsewhere = || {
+            let mut threads = self.work.threads.values();
+            chat.is_coordinator()
+                && threads.any(|one| {
+                    one.project_id == chat.project_id
+                        && one.id != chat.id
+                        && asks.of(&one.id).iter().any(Waiting::is_question)
+                })
+        };
+        let [only] = asks.of(&chat.id) else {
+            return None;
+        };
+        let answered = only.for_a_message(&chat.harness, read)?;
+        // Files have no place in a form.
+        let is_message = matches!(answered, Answered::Form { .. }) && !message.files.is_empty();
+        (!is_message && !is_asked_elsewhere()).then_some(answered)
+    }
+
+    fn fill_in(
+        &mut self,
+        (thread, question): (ThreadId, String),
+        message: Message,
+        is_phone: bool,
+        now: Now,
+    ) -> Begun {
+        let words = [message.text];
+        let words = Answer::Words(&words);
+        let asks = &mut self.work.asks;
+        let told = asks.answer(&thread, &question, words, is_phone, None, now.steady);
+        self.told(&thread, told, now)
+    }
+
     fn told(
         &mut self,
         thread: &ThreadId,
@@ -2369,7 +2423,7 @@ impl Host {
         }
     }
 
-    fn coordinator(&self, project: Id) -> Option<&loft_protocol::Thread> {
+    fn coordinator(&self, project: Id) -> Option<&Thread> {
         self.work
             .coordinator(&self.work.project(&engine_id(project))?.id)
     }

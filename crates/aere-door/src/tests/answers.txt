@@ -2,8 +2,8 @@ watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
 watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
 unwatch: // Mac: RemoteHostConnection.swift, take .unwatch
 seen: // Mac: RemoteHostConnection.swift, take .seen
-send: p1 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Hi / \"you\"","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}],"typed":true} // Mac: RemoteHostActions.swift, send
-send: p1 done | {"op":"open_coordinator","project_id":"ab12cd34-0000-4000-8000-000000000002","harness":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000003","text":"Hi","typed":true} // Mac: RemoteHostActions.swift, writeToCoordinator
+send: p1 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Hi / \"you\"","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}]} // Mac: RemoteHostActions.swift, send
+send: p1 done | {"op":"open_coordinator","project_id":"ab12cd34-0000-4000-8000-000000000002","harness":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000003","text":"Hi"} // Mac: RemoteHostActions.swift, writeToCoordinator
 stop: p2 done | {"op":"interrupt","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostActions.swift, perform .stop
 answer: p3: That question was already answered, or the agent moved on. // Mac: RemoteHostActions.swift, perform .answer
 answer: p3 done | {"op":"respond_request","thread_id":"ab12cd34-0000-4000-8000-000000000001","request_id":"ask-1","decision":"allow_once","reply":{"answers":[{"id":"q","answers":["a","b"]}]}} // Mac: RemoteHostActions.swift, perform .answer
@@ -20,9 +20,9 @@ media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a c
 artifact: p10 artifact Later // Mac: RemoteHostConnection.swift, take .artifact, for a chat it doesn't watch
 artifact: p10 artifact Later // Mac: RemoteHostConnection.swift, take .artifact, for a chat it doesn't watch
 file: p11 has 9 None // Mac: RemoteHostConnection.swift, take .file
-newChat: p12 done | {"op":"set_thread_workspace","thread_id":"ab12cd34-0000-4000-8000-00000000000c","worktree":true,"base":null} | {"op":"set_model","thread_id":"ab12cd34-0000-4000-8000-00000000000c","model":"opus","agent":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}],"typed":true} // Mac: RemoteHostProjects.swift, newChat: a project's thread is never another agent's next message, and no folder counts beside the project
-newChat: p12 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi","typed":true} // Mac: RemoteHostProjects.swift, newChat
-newChat: p12 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi","typed":true} // Mac: RemoteHostProjects.swift, newChat
+newChat: p12 done | {"op":"set_thread_workspace","thread_id":"ab12cd34-0000-4000-8000-00000000000c","worktree":true,"base":null} | {"op":"set_model","thread_id":"ab12cd34-0000-4000-8000-00000000000c","model":"opus","agent":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}]} // Mac: RemoteHostProjects.swift, newChat: a project's thread is never another agent's next message, and no folder counts beside the project
+newChat: p12 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi"} // Mac: RemoteHostProjects.swift, newChat
+newChat: p12 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi"} // Mac: RemoteHostProjects.swift, newChat
 option: p13 done | {"op":"set_model","thread_id":"ab12cd34-0000-4000-8000-000000000001","model":"opus","agent":"claude"} // Mac: RemoteHostOptions.swift, pick
 alerts: p14: That machine can’t send alerts yet. // Ours: no alerts yet (as on a Mac without iCloud, in other words)
 alerts: p14 done // Mac: RemoteHostAlerts.swift, set

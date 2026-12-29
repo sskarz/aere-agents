@@ -1364,7 +1364,7 @@ mod tests {
                 thread_id,
                 text: String::new(),
                 attachments: vec![att],
-                typed: true,
+                answers: None,
             },
         ] {
             assert!(is_forbidden(&remote(&f, req).await));
