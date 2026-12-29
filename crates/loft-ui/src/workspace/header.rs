@@ -628,6 +628,16 @@ impl WorkspaceView {
             .items_center()
             .children(usage)
             .children(earlier)
+            // (On a phone there is no key for it.)
+            .when(narrow && crate::host::IS_WEB, |d| {
+                d.child(
+                    tool("hdr-commands", IconName::Ellipsis, "Commands", p).on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(Box::new(crate::workspace::OpenPalette), cx)
+                        },
+                    ),
+                )
+            })
             .when(has_side, |d| {
                 let (icon, says) = match is_aside {
                     true => (IconName::Maximize2, "Open as a tab"),

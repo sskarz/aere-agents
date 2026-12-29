@@ -258,6 +258,8 @@ pub struct WorkspaceView {
     multi: Vec<ThreadId>,
     /// A press on a row picks it, or lets it go again (asked for in the command bar).
     is_picking: bool,
+    /// The chat that was open when that began.
+    picked_beside: Option<ThreadId>,
     /// Where a shift-click range starts: the last thread clicked.
     anchor: Option<ThreadId>,
     /// What is being renamed in its row in the sidebar, and its field.
@@ -327,8 +329,8 @@ pub struct WorkspaceView {
     /// The new-worktree branch chooser and whether it's open.
     branch_picker: Option<Entity<crate::branch_picker::BranchPicker>>,
     branch_picker_open: bool,
-    /// The chat that hasn't begun whose worktree and branch were asked for, where nothing shows them unasked (`ui.extras`).
-    place_asked: Option<ThreadId>,
+    /// The chat whose list of branches was asked for from the command bar, until it is there.
+    branch_asked: Option<ThreadId>,
     pub(crate) sidebar_open: bool,
     /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
     /// picking something else closes the sidebar that covers it.
@@ -525,7 +527,12 @@ impl WorkspaceView {
                 let there = &store.read(cx).workspace;
                 let had_picked = !this.multi.is_empty();
                 this.multi.retain(|id| there.thread(id).is_some());
-                this.is_picking &= !(had_picked && this.multi.is_empty());
+                // Nor is anything picked beside another chat than the one it began beside.
+                if had_picked && this.multi.is_empty()
+                    || this.is_picking && this.picked_beside != store.read(cx).selected
+                {
+                    this.ends_picking();
+                }
                 this.sync_sides(cx);
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
@@ -614,6 +621,7 @@ impl WorkspaceView {
             reveals: None,
             multi: Vec::new(),
             is_picking: false,
+            picked_beside: None,
             anchor: None,
             renaming: None,
             closed_at: None,
@@ -643,7 +651,7 @@ impl WorkspaceView {
             box_top: Default::default(),
             branch_picker: None,
             branch_picker_open: false,
-            place_asked: None,
+            branch_asked: None,
             draft_saves: HashMap::new(),
             ask_forms: HashMap::new(),
             drafts_restored: Default::default(),
@@ -2698,7 +2706,7 @@ impl WorkspaceView {
         is_worktree: bool,
         cx: &mut Context<Self>,
     ) {
-        self.place_asked = Some(thread_id.clone());
+        self.branch_asked = None;
         self.store.update(cx, |s, cx| {
             s.set_thread_workspace(thread_id.clone(), is_worktree, None, cx)
         });
@@ -2709,11 +2717,11 @@ impl WorkspaceView {
     pub(crate) fn asks_branch(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
         let is_worktree = (self.store.read(cx).workspace.thread(thread_id))
             .is_some_and(|thread| thread.workspace.is_new_worktree());
-        self.place_asked = Some(thread_id.clone());
-        self.branch_picker_open = true;
         if !is_worktree {
             self.asks_place(thread_id, true, cx);
         }
+        // (The list comes with the row it stands on: not at all where there can be no worktree.)
+        self.branch_asked = Some(thread_id.clone());
         cx.notify();
     }
 
@@ -4628,7 +4636,11 @@ impl WorkspaceView {
         (self.sidebar_open, self.is_picking) = (true, true);
         self.multi.clear();
         self.anchor = None;
-        if let Some(open) = self.store.read(cx).active_thread().cloned() {
+        let store = self.store.read(cx);
+        self.picked_beside = store.selected.clone();
+        // (A project's thread has no row there: nothing is picked that can't be seen.)
+        let open = store.active_thread().cloned();
+        if let Some(open) = open.filter(|open| self.side_order(cx).contains(open)) {
             self.picks_row(open, cx);
         }
         // Nothing on the screen says so by itself.
@@ -4663,7 +4675,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn ends_picking(&mut self) {
+    pub(crate) fn ends_picking(&mut self) {
         self.is_picking = false;
         self.multi.clear();
     }
@@ -5179,11 +5191,8 @@ impl WorkspaceView {
             self.ready_to_type = blank;
         }
         // Where a pending worktree starts, and the controls to change it.
-        let asked_place = theme::extras(cx)
-            || self.place_asked.is_some() && self.place_asked == Some(thread.read(cx).id.clone());
         let pending = thread.read(cx).model.as_ref().and_then(|m| {
-            (asked_place
-                && m.items.is_empty()
+            (m.items.is_empty()
                 && m.thread.parent.is_none()
                 // (A chat outside projects says where it works on a line of its own.)
                 && m.thread.folder.is_none()
@@ -5477,6 +5486,7 @@ impl WorkspaceView {
         let place = (empty && has_place && folder_line.is_none()).then(|| {
             let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
             let folder = project.clone().unwrap_or_else(|| "No folder".into());
+            let shows_place = theme::extras(cx) || model.thread.workspace.is_new_worktree();
             h_flex()
                 .pt(px(6.))
                 .gap_1()
@@ -5489,7 +5499,8 @@ impl WorkspaceView {
                         },
                     ),
                 )
-                .when(project.is_some() && asked_place, |d| {
+                // (A worktree is said even where it isn't asked about.)
+                .when(project.is_some() && shows_place, |d| {
                     let workspace = &model.thread.workspace;
                     d.child(workspace_picker(&thread_id, workspace, &self.store, p))
                 })
@@ -6006,6 +6017,11 @@ impl WorkspaceView {
                 picker
             }
         };
+        if self.branch_asked.as_ref() == Some(thread_id) {
+            self.branch_asked = None;
+            self.branch_picker_open = true;
+            picker.update(cx, |p, cx| p.reset(window, cx));
+        }
         let focus = picker.read(cx).search_focus(cx);
         let open = self.branch_picker_open && self.rendering_focused;
         let branch = base.as_ref().map(|b| b.branch.clone());

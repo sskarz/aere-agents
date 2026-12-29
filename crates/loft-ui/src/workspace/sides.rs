@@ -200,15 +200,17 @@ impl WorkspaceView {
     /// The panel is that of the page that shows.
     pub(crate) fn sync_sides(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        // With nothing open it stays as it was, and with several chats side by side too: a press into another of them moves nothing.
+        // With nothing open it stays as it was. With several chats side by side too, where all have one panel: a press into another of
+        // them moves nothing.
         let Some(here) = store.selected.clone() else {
             return;
         };
-        let on_project = match store.panes().len() > 1 {
+        let extras = crate::theme::extras(cx);
+        let has_several = store.panes().len() > 1;
+        let on_project = match extras && has_several {
             true => self.sides.on_project,
             false => store.project_shown().is_some(),
         };
-        let extras = crate::theme::extras(cx);
         let chat = (!on_project).then_some(here);
         let is_another = chat.is_some() && chat != self.sides.chat;
         self.sides.shows(chat);
@@ -221,12 +223,18 @@ impl WorkspaceView {
                 }
             });
         }
+        // Each chat has its own panel, and one with nothing in it isn't open.
+        if is_another && !extras {
+            self.sides.comes_back();
+            self.panel
+                .update(cx, |panel, cx| panel.set_maximized(false, cx));
+        }
+        if has_several && !extras {
+            // The panel of the chat that was pressed slides in or out: nothing jumps away from under the pointer.
+            self.sides.turned = false;
+        }
         if on_project || extras {
             return;
-        }
-        // Each chat has its own panel, and one with nothing in it isn't open.
-        if is_another {
-            self.sides.comes_back();
         }
         if self.sides.open && !self.panel.read(cx).has_tabs(cx) {
             self.sides.open = false;

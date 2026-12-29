@@ -8,7 +8,8 @@ use loft_protocol::{HarnessId, Request, ThreadStatus, ThreadWorkspace};
 use std::rc::Rc;
 
 /// What shows of a chat's extras, by the names the tests know them by.
-const OF_A_CHAT: [&str; 9] = [
+const OF_A_CHAT: [&str; 10] = [
+    "worktree-clean-up",
     "copy the answer",
     "fork from here",
     "undo changes",
@@ -116,6 +117,12 @@ impl Shown<'_> {
 
     /// The command bar comes up, this is typed, and Return pressed.
     fn commands(&mut self, words: &str) {
+        self.just_commands(words);
+        // (Its fading away is no part of this.)
+        self.waits(1_000);
+    }
+
+    fn just_commands(&mut self, words: &str) {
         self.view.update_in(self.cx, |view, window, cx| {
             let store = view.store.clone();
             crate::palette::open_with(cx.entity(), &store, words, window, cx);
@@ -123,8 +130,6 @@ impl Shown<'_> {
         self.draws();
         self.cx.simulate_keystrokes("enter");
         self.draws();
-        // (Its fading away is no part of this.)
-        self.waits(1_000);
     }
 
     fn sees_of<const N: usize>(&mut self, all: [&'static str; N]) -> Vec<&'static str> {
@@ -143,6 +148,9 @@ impl Shown<'_> {
     fn did(&mut self) -> Vec<&'static str> {
         self.cx.run_until_parked();
         let word = |request: Request| match request {
+            Request::ForkThread {
+                at_turn: Some(_), ..
+            } => Some("fork from a turn"),
             Request::ForkThread { harness, .. }
                 if harness == Some(HarnessId(HarnessId::CODEX.into())) =>
             {
@@ -189,6 +197,8 @@ fn the_panel_has_what_was_opened_and_goes_with_the_last_of_it(cx: &mut TestAppCo
         ("Show changes", "tab Changes", "close tab Changes"),
         ("Toggle panel", "tab Changes", "close tab Changes"),
         ("Side-chat", "tab Side-chat", "close tab Side-chat"),
+        // (Undo goes by that word too, but doesn't come first.)
+        ("changes", "tab Changes", "close tab Changes"),
         (
             "Files changed by the last answer",
             "tab Changes",
@@ -198,15 +208,28 @@ fn the_panel_has_what_was_opened_and_goes_with_the_last_of_it(cx: &mut TestAppCo
     for (words, tab, close) in ways {
         app.commands(words);
         assert!(app.is_out() && app.sees(tab), "{words}");
-        assert_eq!(
-            app.sees_of(IN_THE_PANEL).len(),
-            usize::from(tab != "tab Side-chat"),
-            "{words}"
-        );
+        let others = app.sees_of(IN_THE_PANEL);
+        assert!(others.iter().all(|other| *other == tab), "{words}");
         app.hovers(tab);
         app.clicks(close);
         assert!(!app.is_out() && !app.sees(tab), "{words}");
         assert!(!app.sees("hdr-panel"), "{words}");
+    }
+    // Those that are called what they show. (Not a terminal: it would start a shell.)
+    use crate::panel::Tab;
+    for (words, kind) in [
+        ("Show browser", Tab::Browser),
+        ("New browser tab", Tab::Browser),
+        ("Show device", Tab::Device),
+        ("New device tab", Tab::Device),
+    ] {
+        app.commands(words);
+        let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
+        let tab = app.cx.read(|cx| panel.read(cx).active_tab(cx));
+        assert!(app.is_out() && tab == Some(kind), "{words}");
+        panel.update(app.cx, |panel, cx| panel.close_shown(cx));
+        app.draws();
+        assert!(!app.is_out() && !app.sees("hdr-panel"), "{words}");
     }
     // The keys do the same.
     for (keys, tab, close) in [
@@ -277,8 +300,12 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
         assert_eq!(app.did(), [did], "{words}");
     }
     // It asks first, as the button does.
-    app.commands("Undo the last answer's changes");
+    app.just_commands("Undo the last answer's changes");
     assert_eq!(app.did(), [""; 0]);
+    // (The Return that picked it, held or pressed twice, is no yes.)
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.did(), [""; 0]);
+    app.waits(1_000);
     app.cx.simulate_keystrokes("enter");
     app.draws();
     assert_eq!(app.did(), ["undo"]);
@@ -288,13 +315,46 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     app.commands("Go to: Question 0");
     assert_eq!(app.top("one"), 0);
 
-    app.commands("Show details");
+    app.commands("Toggle details");
     assert!(app.sees("details"));
     // With no speech model yet it leads to Settings.
     let windows = |app: &mut Shown| app.cx.update(|_, cx| cx.windows().len());
     let before = windows(&mut app);
     app.commands("Dictate");
     assert_eq!(windows(&mut app), before + 1);
+}
+
+#[gpui::test]
+fn earlier_answers_have_theirs_by_the_message(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.did();
+    app.commands("Fork after: Question 0");
+    assert_eq!(app.did(), ["fork from a turn"]);
+    app.commands("Undo back to before: Question 0");
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(app.did(), ["undo"]);
+    app.waits(1_000);
+    app.commands("Files changed after: Question 0");
+    assert!(app.is_out() && app.sees("tab Changes"));
+}
+
+#[gpui::test]
+fn a_branch_that_is_gone_is_brought_back_from_the_command_bar(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.is_now("one", |model| {
+        let gone = json!({"kind": "released", "path": "/made/up", "branch": "tulips", "base": "main", "tip": "abc"});
+        model.thread.workspace = serde_json::from_value(gone).unwrap();
+    });
+    app.did();
+    assert!(!app.sees("worktree-restore-branch"));
+    app.commands("Restore branch");
+    assert_eq!(app.did(), ["restore"]);
+    app.has_extras(true);
+    assert!(app.sees("worktree-restore-branch"));
 }
 
 #[gpui::test]
@@ -313,7 +373,8 @@ fn only_a_message_that_never_got_there_has_a_retry_under_it(cx: &mut TestAppCont
         });
     };
     fails(&mut app, false);
-    assert!(!app.sees("Retry"));
+    // That it failed is said either way.
+    assert!(app.sees("Failed") && !app.sees("Retry"));
     app.did();
     app.commands("Retry the last message");
     assert_eq!(app.did(), ["retry"]);
@@ -325,12 +386,12 @@ fn only_a_message_that_never_got_there_has_a_retry_under_it(cx: &mut TestAppCont
 #[gpui::test]
 fn a_new_chat_says_where_it_works_once_that_was_asked_for(cx: &mut TestAppContext) {
     let mut app = shown(cx);
+    app.gets("one", 3);
     app.begins();
     assert!(app.sees("place folder") && !app.sees("place workspace"));
     app.did();
     app.commands("Work in a new worktree");
     assert_eq!(app.did(), ["a worktree"]);
-    assert!(app.sees("place workspace"));
     app.commands("Work in the project's folder");
     assert_eq!(app.did(), ["the folder"]);
     app.commands("Choose the branch it starts from");
@@ -339,7 +400,14 @@ fn a_new_chat_says_where_it_works_once_that_was_asked_for(cx: &mut TestAppContex
         model.thread.workspace = ThreadWorkspace::NewWorktree { base: None };
     });
     assert!(app.sees("place workspace") && app.sees("branches"));
-    // It is for that chat alone.
+    // Whoever chose it: that a chat gets a worktree is never left out.
+    app.opens("one");
+    app.opens("new");
+    assert!(app.sees("place workspace"));
+    app.is_now("new", |model| {
+        model.thread.workspace = ThreadWorkspace::Local
+    });
+    assert!(!app.sees("place workspace") && !app.sees("branches"));
     app.has_extras(true);
     assert!(app.sees("place workspace"));
 }
@@ -362,6 +430,9 @@ fn chats_are_pinned_and_picked_from_the_command_bar(cx: &mut TestAppContext) {
     app.commands("Pin project Garden");
     let projects = app.store.read_with(app.cx, |s, _| s.pinned_projects.len());
     assert_eq!(projects, 1);
+    app.commands("Unpin project Garden");
+    let projects = app.store.read_with(app.cx, |s, _| s.pinned_projects.len());
+    assert_eq!(projects, 0);
 
     let picked = |app: &Shown| app.view.read_with(app.cx, |view, _| view.picked());
     let shift = |app: &mut Shown, row: &'static str| {
@@ -385,9 +456,29 @@ fn chats_are_pinned_and_picked_from_the_command_bar(cx: &mut TestAppContext) {
     app.clicks("chat one");
     assert_eq!((picked(&app), selected(&app)), (0, "one".to_owned()));
 
+    // Another chat comes up some other way: nothing is picked any more, and a press opens again.
+    app.commands("Select several chats");
+    assert_eq!(picked(&app), 1);
+    app.opens("three");
+    assert_eq!(picked(&app), 0);
+    app.clicks("chat two");
+    assert_eq!((picked(&app), selected(&app)), (0, "two".to_owned()));
+
     app.has_extras(true);
-    shift(&mut app, "chat two");
+    shift(&mut app, "chat three");
     assert!(picked(&app) >= 2);
+}
+
+#[gpui::test]
+fn nothing_is_picked_that_has_no_row(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    let of_project = json!({"project_id": "Garden"});
+    let thread = super::project::member("t3", "t3", of_project);
+    app.stands_with(&["Garden"], vec![thread]);
+    app.opens("t3");
+    app.commands("Select several chats");
+    let picked = app.view.read_with(app.cx, |view, _| view.picked());
+    assert_eq!(picked, 0);
 }
 
 fn selected(app: &Shown) -> String {
@@ -404,4 +495,18 @@ fn a_chat_opens_in_a_pane_from_the_command_bar(cx: &mut TestAppContext) {
     assert_eq!(panes(&app), [id("two")]);
     app.commands("Open in new pane");
     assert_eq!(panes(&app), [id("two"), id("one")]);
+}
+
+#[gpui::test]
+fn beside_another_chat_each_still_has_its_own_panel(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.has_worked("two");
+    app.cx.simulate_resize(size(px(1_600.), px(900.)));
+    app.commands("Show files");
+    app.commands("Open in new pane");
+    assert!(!app.is_out() && !app.sees("hdr-panel"));
+    app.opens("two");
+    app.waits(1_000);
+    assert!(app.is_out() && app.sees("tab Files"));
 }

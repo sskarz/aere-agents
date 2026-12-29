@@ -846,6 +846,14 @@ fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
     app.draws();
     for name in ["plain", COORDINATOR, "plain"] {
         app.opens(name);
+        // (That of a chat with nothing in it isn't open.)
+        assert_eq!(is_out(&app), name == COORDINATOR, "{name}");
+    }
+    app.opens(COORDINATOR);
+    // Where every chat has all tabs it is one for both.
+    app.has_extras(true);
+    for name in ["plain", COORDINATOR, "plain"] {
+        app.opens(name);
         assert!(is_out(&app), "{name}");
     }
 }

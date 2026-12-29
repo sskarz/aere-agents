@@ -151,7 +151,7 @@ impl<'a> Shown<'a> {
     }
 
     /// The switch in Settings ▸ General.
-    fn has_extras(&mut self, on: bool) {
+    pub(crate) fn has_extras(&mut self, on: bool) {
         self.cx.update(|_, cx| crate::theme::set_extras(on, cx));
         self.draws();
     }

@@ -509,7 +509,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> gpui_kit::Stateful<Div> {
         row.on_click(cx.listener(move |this, _, _, cx| {
-            this.multi.clear();
+            this.ends_picking();
             this.store
                 .update(cx, |s, cx| s.open_place(place.clone(), cx));
             this.uncover(cx);

@@ -412,6 +412,7 @@ fn build(
     let mut groups = Vec::new();
     let mut messages = Vec::new();
     let beside = extras::beside(store);
+    let mut more = Vec::new();
 
     // Threads, most recent first (the workspace keeps that order).
     // Those of projects that were put away come last.
@@ -562,7 +563,7 @@ fn build(
                 },
             ));
         }
-        items.extend(extras::of_chat(&store_entity, store, &t, cx));
+        items.extend(extras::of_chat(store, &t, cx));
         // (A project keeps its own chat.)
         if !t.is_coordinator() {
             let id = t.id.clone();
@@ -576,7 +577,8 @@ fn build(
             }));
         }
         groups.push(("This thread".to_owned(), Rc::new(items)));
-        messages = extras::messages(store, &t, cx);
+        messages = extras::messages(&store_entity, store, &t, cx);
+        more = extras::more(&store_entity, store, &t, cx);
     }
 
     let inbox_count = crate::inbox::attention_count(store);
@@ -621,6 +623,12 @@ fn build(
             IconName::BookOpen,
             Some(Box::new(OpenPromptLibrary)),
             |v, window, cx| v.open_prompt_library(false, window, cx),
+        ),
+        entry(
+            "Select several chats",
+            IconName::ListChecks,
+            None,
+            |v, _, cx| v.picks_several(cx),
         ),
         entry(
             "Save current draft as prompt…",
@@ -848,6 +856,9 @@ fn build(
         })
         .collect();
     groups.push(("Themes".to_owned(), Rc::new(themes)));
+    if !more.is_empty() {
+        groups.push(("More for this thread".to_owned(), Rc::new(more)));
+    }
     if !messages.is_empty() {
         groups.push(("In this chat".to_owned(), Rc::new(messages)));
     }

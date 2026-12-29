@@ -10,7 +10,7 @@ use crate::workspace::{Dictate, peek_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::{App, ClipboardItem, Entity};
 use loft_client::model::ThreadModel;
-use loft_protocol::{Item, ItemBody, Thread, ThreadStatus, ThreadWorkspace};
+use loft_protocol::{Item, ItemBody, Thread, ThreadStatus, ThreadWorkspace, Turn, TurnStatus};
 
 /// So many of the person's messages, the newest, can be gone to by name. (What is typed finds the others.)
 const MESSAGES: usize = 100;
@@ -24,16 +24,11 @@ fn model_of<'a>(store: &AppStore, thread: &Thread, cx: &'a App) -> Option<&'a Th
 }
 
 /// Of the chat that shows.
-pub(super) fn of_chat(
-    entity: &Entity<AppStore>,
-    store: &AppStore,
-    thread: &Thread,
-    cx: &App,
-) -> Vec<Entry> {
+pub(super) fn of_chat(store: &AppStore, thread: &Thread, cx: &App) -> Vec<Entry> {
     let id = &thread.id;
     let mut all = Vec::new();
     if let Some(model) = model_of(store, thread, cx) {
-        all.extend(of_last_answer(entity, model));
+        all.extend(of_last_answer(model));
         // (An unfinished one's place is its own; so is that of a chat outside projects, which says it on a line.)
         let can_move = model.items.is_empty()
             && thread.parent.is_none()
@@ -47,7 +42,7 @@ pub(super) fn of_chat(
     // What the card says of a thread, a project's page says itself.
     if store.selected.as_ref() == Some(id) && !thread.is_coordinator() {
         all.push(entry(
-            "Show details",
+            "Toggle details",
             IconName::Info,
             None,
             |v, window, cx| v.toggle_details(window, cx),
@@ -73,12 +68,6 @@ pub(super) fn of_chat(
             v.store
                 .update(cx, |s, cx| s.set_threads_pinned(of, !is_pinned, cx));
         }));
-        all.push(entry(
-            "Select several chats",
-            IconName::ListChecks,
-            None,
-            |v, _, cx| v.picks_several(cx),
-        ));
     }
     if let ThreadWorkspace::Worktree { branch, .. } = &thread.workspace {
         let branch = branch.clone();
@@ -96,6 +85,55 @@ pub(super) fn of_chat(
         None,
         move |_, window, cx| crate::workspace::copy_id(&of, window, cx),
     ));
+    all
+}
+
+/// What stands under the last answer.
+fn of_last_answer(model: &ThreadModel) -> Vec<Entry> {
+    let mut all = Vec::new();
+    let id = &model.thread.id;
+    if let Some(turn) = items::can_retry(model) {
+        let (id, turn) = (id.clone(), turn.id.clone());
+        all.push(entry(
+            "Retry the last message",
+            IconName::RotateCcw,
+            None,
+            move |v, _, cx| {
+                let (id, turn) = (id.clone(), turn.clone());
+                v.store.update(cx, |s, cx| s.retry_turn(id, turn, cx));
+            },
+        ));
+    }
+    // (One that is still being written isn't an answer yet.)
+    let over = (model.turns.iter().rev()).filter(|turn| turn.status != TurnStatus::Running);
+    let reply = over.take(1).find_map(|turn| items::reply_of(model, turn));
+    if let Some(reply) = reply {
+        all.push(entry(
+            "Copy the last answer",
+            IconName::Copy,
+            None,
+            move |_, _, cx| {
+                let reply = crate::media::to_copy(&reply).into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(reply));
+            },
+        ));
+    }
+    let last = model.turns.last();
+    all.extend(last.and_then(|last| {
+        let words = "Files changed by the last answer".into();
+        changed(model, last, words)
+    }));
+    all
+}
+
+/// What is looked for less, or takes something back: after all else that goes by such words, so that Return on "changes" shows them.
+pub(super) fn more(
+    entity: &Entity<AppStore>,
+    store: &AppStore,
+    thread: &Thread,
+    cx: &App,
+) -> Vec<Entry> {
+    let mut all = Vec::new();
     // As the panel's + menu does: one more, whatever is open there.
     let mut kinds = vec![
         (
@@ -121,65 +159,49 @@ pub(super) fn of_chat(
             v.add_tab(kind.clone(), window, cx)
         }));
     }
+    if let Some(model) = model_of(store, thread, cx)
+        && let Some(last) = model.turns.last()
+    {
+        all.extend(undo(
+            entity,
+            model,
+            last,
+            0,
+            "Undo the last answer's changes…".into(),
+        ));
+    }
     all
 }
 
-/// What stands under the last answer.
-fn of_last_answer(entity: &Entity<AppStore>, model: &ThreadModel) -> Vec<Entry> {
-    let mut all = Vec::new();
-    let id = &model.thread.id;
-    if let Some(turn) = items::can_retry(model) {
-        let (id, turn) = (id.clone(), turn.id.clone());
-        all.push(entry(
-            "Retry the last message",
-            IconName::RotateCcw,
-            None,
-            move |v, _, cx| {
-                let (id, turn) = (id.clone(), turn.clone());
-                v.store.update(cx, |s, cx| s.retry_turn(id, turn, cx));
-            },
-        ));
-    }
-    let reply = (model.turns.iter().rev()).find_map(|turn| items::reply_of(model, turn));
-    if let Some(reply) = reply {
-        all.push(entry(
-            "Copy the last answer",
-            IconName::Copy,
-            None,
-            move |_, _, cx| {
-                let reply = crate::media::to_copy(&reply).into_owned();
-                cx.write_to_clipboard(ClipboardItem::new_string(reply));
-            },
-        ));
-    }
-    let Some(last) = model.turns.last() else {
-        return all;
-    };
-    if last.changes.as_ref().is_some_and(|files| !files.is_empty()) {
-        let (id, turn) = (id.clone(), last.id.clone());
-        all.push(entry(
-            "Files changed by the last answer",
-            IconName::SquarePen,
-            None,
-            move |v, _, cx| {
-                let (id, turn) = (id.clone(), turn.clone());
-                v.store
-                    .update(cx, |s, cx| s.open_turn_diff(id, turn, None, cx));
-            },
-        ));
-    }
-    if last.checkpoint_before.is_some() && model.running_turn().is_none() {
-        let (store, id, turn) = (entity.clone(), id.clone(), last.id.clone());
-        all.push(entry(
-            "Undo the last answer's changes…",
-            IconName::RotateCw,
-            None,
-            move |_, window, cx| {
-                items::confirm_revert(store.clone(), id.clone(), turn.clone(), 0, window, cx)
-            },
-        ));
-    }
-    all
+/// The files as they were before this turn, if that is kept and nothing works on them. It asks first.
+fn undo(
+    entity: &Entity<AppStore>,
+    model: &ThreadModel,
+    turn: &Turn,
+    later: usize,
+    words: String,
+) -> Option<Entry> {
+    let can_undo = turn.checkpoint_before.is_some() && model.running_turn().is_none();
+    let (store, id, turn) = (entity.clone(), model.thread.id.clone(), turn.id.clone());
+    can_undo.then(|| {
+        entry(words, IconName::RotateCw, None, move |_, window, cx| {
+            let (store, id, turn) = (store.clone(), id.clone(), turn.clone());
+            items::confirm_revert(store, id, turn, later, window, cx)
+        })
+    })
+}
+
+/// The files that this turn changed, in the panel.
+fn changed(model: &ThreadModel, turn: &Turn, words: String) -> Option<Entry> {
+    let has_changed = (turn.changes.as_ref()).is_some_and(|files| !files.is_empty());
+    let (id, turn) = (model.thread.id.clone(), turn.id.clone());
+    has_changed.then(|| {
+        entry(words, IconName::SquarePen, None, move |v, _, cx| {
+            let (id, turn) = (id.clone(), turn.clone());
+            v.store
+                .update(cx, |s, cx| s.open_turn_diff(id, turn, None, cx));
+        })
+    })
 }
 
 /// Where a chat of a project that hasn't begun will work.
@@ -229,8 +251,13 @@ pub(super) fn beside(store: &AppStore) -> Vec<Entry> {
     threads.filter(can_open).take(CHATS).map(to).collect()
 }
 
-/// The person's own messages in the chat that shows, the newest first.
-pub(super) fn messages(store: &AppStore, thread: &Thread, cx: &App) -> Vec<Entry> {
+/// The messages in the chat that shows, the newest first: to go to, and what stands under the answers to the earlier ones.
+pub(super) fn messages(
+    entity: &Entity<AppStore>,
+    store: &AppStore,
+    thread: &Thread,
+    cx: &App,
+) -> Vec<Entry> {
     let Some(model) = model_of(store, thread, cx) else {
         return Vec::new();
     };
@@ -246,7 +273,7 @@ pub(super) fn messages(store: &AppStore, thread: &Thread, cx: &App) -> Vec<Entry
         return Vec::new();
     }
     let to = |item: &Item| {
-        let words = peek_text(item, None).0;
+        let words = named(item);
         let (thread, item) = (thread.id.clone(), item.id.clone());
         entry(
             format!("Go to: {words}"),
@@ -258,7 +285,59 @@ pub(super) fn messages(store: &AppStore, thread: &Thread, cx: &App) -> Vec<Entry
             },
         )
     };
-    said.into_iter().rev().take(MESSAGES).map(to).collect()
+    let mut all: Vec<Entry> = said
+        .iter()
+        .rev()
+        .take(MESSAGES)
+        .map(|item| to(item))
+        .collect();
+    // (The last answer's have names of their own.)
+    let turns = model.turns.iter().enumerate().rev().skip(1).take(MESSAGES);
+    let earlier: Vec<_> = turns
+        .filter_map(|(at, turn)| {
+            let item = said
+                .iter()
+                .find(|item| item.turn_id.as_ref() == Some(&turn.id))?;
+            Some((model.turns.len() - 1 - at, turn, named(item)))
+        })
+        .collect();
+    let may_fork = model.running_turn().is_none()
+        && !thread.is_coordinator()
+        && thread.id.is_there().is_none();
+    all.extend(earlier.iter().filter(|_| may_fork).map(|(_, turn, words)| {
+        let (id, agent, turn_id) = (
+            thread.id.clone(),
+            items::whose_turn(model, turn).0,
+            turn.id.clone(),
+        );
+        entry(
+            format!("Fork after: {words}"),
+            IconName::GitFork,
+            None,
+            move |v, _, cx| {
+                let (id, agent, at) = (id.clone(), agent.clone(), Some(turn_id.clone()));
+                v.store.update(cx, |s, cx| s.fork_thread(id, agent, at, cx));
+            },
+        )
+    }));
+    all.extend((earlier.iter()).filter_map(|(_, turn, words)| {
+        changed(model, turn, format!("Files changed after: {words}"))
+    }));
+    all.extend((earlier.iter()).filter_map(|(later, turn, words)| {
+        undo(
+            entity,
+            model,
+            turn,
+            *later,
+            format!("Undo back to before: {words}"),
+        )
+    }));
+    all
+}
+
+/// A message by its first words. An agent may have written it, or what is quoted in it.
+fn named(item: &Item) -> String {
+    crate::command_text::words_on_a_line(&peek_text(item, None).0, 90)
 }
 
 /// A project up to the top of the list, or not any more.

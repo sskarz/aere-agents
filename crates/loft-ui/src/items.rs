@@ -2055,6 +2055,7 @@ fn render_worktree(
         let (store, thread_id) = (store.clone(), thread_id.clone());
         div()
             .id(name)
+            .debug_selector(|| name.into())
             .flex_none()
             .px_2()
             .py(px(3.))
@@ -3752,7 +3753,7 @@ fn how_it_ended(
 }
 
 /// In a thread several agents worked in: whose turn it was, and that agent.
-fn whose_turn(
+pub(crate) fn whose_turn(
     model: &ThreadModel,
     turn: &loft_protocol::Turn,
 ) -> (loft_protocol::HarnessId, Option<String>) {
@@ -3845,6 +3846,7 @@ fn turn_line(
                 .gap_1p5()
                 .items_center()
                 .text_color(color)
+                .debug_selector(|| label.into())
                 .child(Icon::new(icon).small())
                 .child(label)
         }))
@@ -4043,9 +4045,12 @@ pub(crate) fn confirm_revert(
         1 => "the changes made in this turn and the one after it".to_owned(),
         n => format!("the changes made in this turn and the {n} after it"),
     };
+    // From the command bar it comes under a Return: that one, pressed twice or held, doesn't say yes.
+    let last_yes = std::rc::Rc::new(std::cell::Cell::new(cx.background_executor().now()));
     window.open_dialog(cx, move |dialog, _, _| {
         let dialog = dialog.centered();
         let (store, thread_id, turn_id) = (store.clone(), thread_id.clone(), turn_id.clone());
+        let last_yes = last_yes.clone();
         dialog
             .title("Undo changes?")
             .child(format!(
@@ -4059,6 +4064,10 @@ pub(crate) fn confirm_revert(
 .cursor_pointer().danger().label("Undo changes"))),
             )
             .on_ok(move |_, _, cx| {
+                let now = cx.background_executor().now();
+                if now.duration_since(last_yes.replace(now)) < crate::just_came::ALL {
+                    return false;
+                }
                 let (t, u) = (thread_id.clone(), turn_id.clone());
                 store.update(cx, |s, cx| s.revert_turn(t, u, cx));
                 true

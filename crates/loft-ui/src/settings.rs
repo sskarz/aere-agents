@@ -353,6 +353,11 @@ pub const FINDABLE: &[Findable] = &[
         section: Section::Threads,
     },
     Findable {
+        label: "Suggest the next message",
+        keywords: "threads suggestion prompt guess composer",
+        section: Section::Threads,
+    },
+    Findable {
         label: "New threads: worktree or local",
         keywords: "worktrees ask local",
         section: Section::Worktrees,
