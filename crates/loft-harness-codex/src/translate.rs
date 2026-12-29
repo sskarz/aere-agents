@@ -158,10 +158,23 @@ struct OwnConfig {
     profile: Option<String>,
     /// `[sandbox_workspace_write]`, by the names a turn has for it.
     folder: serde_json::Map<String, Value>,
+    /// The names of `[mcp_servers]` in their own file.
+    servers: Vec<String>,
+    /// Those this process was started with (`-c`): ours, the project's tools
+    /// and what the person says there. `None`: it doesn't tell them apart.
+    started_with: Option<serde_json::Map<String, Value>>,
 }
 
 impl OwnConfig {
-    fn of(config: &Value) -> OwnConfig {
+    /// What `config/read` answered.
+    fn of(said: &Value) -> OwnConfig {
+        let config = &said["config"];
+        let layers = said["layers"].as_array();
+        let of_layer = |kind: &'static str| {
+            let layers = layers.into_iter().flatten();
+            let its = layers.filter(move |layer| layer["name"]["type"] == kind);
+            its.filter_map(|layer| layer["config"]["mcp_servers"].as_object())
+        };
         let said = |key: &str| config[key].as_str().filter(|text| !text.trim().is_empty());
         let names = said("default_permissions");
         // Codex leaves the table out once a profile is named.
@@ -175,8 +188,20 @@ impl OwnConfig {
                 .filter(|(key, value)| !value.is_null() && *key != "type")
                 .map(|(key, value)| (camel(key), value.clone()))
                 .collect(),
+            servers: (of_layer("user").flatten())
+                .map(|(name, _)| name.clone())
+                .collect(),
+            started_with: layers
+                .map(|_| of_layer("sessionFlags").flatten())
+                .map(|servers| servers.map(|(k, v)| (k.clone(), v.clone())).collect()),
         }
     }
+}
+
+/// What `config/read` answered, if there are settings in it.
+fn config_in(answer: &Value) -> Option<&Value> {
+    let said = answer.get("result")?;
+    said.get("config").map(|_| said)
 }
 
 /// `network_access` → `networkAccess`.
@@ -863,8 +888,29 @@ impl Translator {
         Out::Send(self.request(Pending::Account, "account/read", json!({})))
     }
 
+    /// The servers a conversation opens with, if it goes without one. Codex
+    /// (0.180.0) puts this in the place of all it was started with, and adds
+    /// the person's file: so those have to be in it.
+    fn servers(&self) -> Option<Value> {
+        let own = self.own.as_ref()?;
+        let mut servers = own.started_with.clone()?;
+        // (It refuses the whole conversation for a name it doesn't know.)
+        let known = |name: &&String| own.servers.contains(name);
+        let off: Vec<_> = self.given.without.iter().filter(known).collect();
+        for name in &off {
+            match servers.get_mut(*name).and_then(Value::as_object_mut) {
+                Some(server) => server.insert("enabled".into(), json!(false)),
+                None => servers.insert((*name).clone(), json!({ "enabled": false })),
+            };
+        }
+        (!off.is_empty()).then(|| Value::Object(servers))
+    }
+
     /// Put the picked model and mode into what opens a thread.
     fn choose(&self, params: &mut Value) {
+        if let Some(servers) = self.servers() {
+            params["config"]["mcp_servers"] = servers;
+        }
         // Said of a conversation that goes on in any case: Codex keeps those
         // it had, and the person may have taken one away since.
         let goes_on = self.resume.is_some() || self.fork_from.is_some();
@@ -964,7 +1010,7 @@ impl Translator {
         };
         // They may have given it another name.
         let again = Pending::OwnAgain(profile, why.to_owned(), held);
-        let params = json!({ "cwd": self.cwd });
+        let params = self.reads_config();
         vec![Out::Send(self.request(again, "config/read", params))]
     }
 
@@ -984,9 +1030,9 @@ impl Translator {
         held: Option<Held>,
         v: &Value,
     ) -> Vec<Out> {
-        let why = match (v.pointer("/result/config"), str_at(v, "/error/message")) {
-            (Some(config), _) => {
-                self.own = Some(OwnConfig::of(config));
+        let why = match (config_in(v), str_at(v, "/error/message")) {
+            (Some(said), _) => {
+                self.own = Some(OwnConfig::of(said));
                 why
             }
             (None, error) if error.contains(NO_USUAL_PROFILE) => {
@@ -1234,10 +1280,17 @@ impl Translator {
             return Some(self.request(Pending::GiveSkills, "skills/extraRoots/set", params));
         }
         if self.own.is_none() {
-            let params = json!({ "cwd": self.cwd });
+            let params = self.reads_config();
             return Some(self.request(Pending::OwnConfig, "config/read", params));
         }
         None
+    }
+
+    fn reads_config(&self) -> Value {
+        match self.given.without.is_empty() {
+            true => json!({ "cwd": self.cwd }),
+            false => json!({ "cwd": self.cwd, "includeLayers": true, "excludeOrigins": true }),
+        }
     }
 
     /// The words that take the place of the person's own, with those. A
@@ -2081,9 +2134,16 @@ impl Translator {
             }
             Pending::OwnConfig => {
                 let mut out = Vec::new();
-                let own = v.pointer("/result/config").map(OwnConfig::of);
+                let own = config_in(v).map(OwnConfig::of);
                 if own.is_none() && self.given.instructions.is_some() {
                     out.extend(self.goes_without("instructions"));
+                }
+                let tells = own.as_ref().is_some_and(|own| own.started_with.is_some());
+                if !tells && !self.given.without.is_empty() {
+                    out.push(Out::Event(HarnessEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        text: given::leaves_none_out("Codex"),
+                    }));
                 }
                 self.own = Some(own.unwrap_or_default());
                 out.extend(self.open_thread());
@@ -4130,6 +4190,7 @@ mod tests {
             t.fork_from = fork.map(str::to_owned);
             t.standing_note = Some("The note.".into());
             t.given = Given {
+                without: vec!["one".into(), "gone".into()],
                 plugins: Vec::new(),
                 instructions: Some(given::Instructions {
                     text: "Use tabs.".into(),
@@ -4151,7 +4212,13 @@ mod tests {
         };
         let fine = |method: &str| match method {
             "config/read" => {
-                json!({ "result": { "config": { "developer_instructions": "Mine." } } })
+                let ours = json!({ "mcp_servers": { "agentloft": { "command": "us" } } });
+                let flags = json!({ "name": { "type": "sessionFlags" }, "config": ours });
+                let file = json!({ "name": { "type": "user" },
+                    "config": { "mcp_servers": { "one": {}, "two": {} } } });
+                json!({ "result": { "layers": [flags, file],
+                    "config": { "developer_instructions": "Mine.",
+                        "mcp_servers": { "one": {}, "two": {}, "agentloft": {} } } } })
             }
             _ => json!({ "result": {} }),
         };
@@ -4177,6 +4244,10 @@ mod tests {
                 params["developerInstructions"],
                 "The note.\n\nUse tabs.\n\nMine."
             );
+            // Only of those it has: it would refuse the conversation. And
+            // with what it was started with, which is gone else.
+            let servers = json!({ "agentloft": { "command": "us" }, "one": { "enabled": false } });
+            assert_eq!(params["config"], json!({ "mcp_servers": servers }));
 
             // A Codex that can't: it opens all the same, and that is said as
             // it begins. The person's own words are never written over.
@@ -4189,7 +4260,8 @@ mod tests {
             let (asked, said) = opens(&mut t, refuses);
             let params = &asked[3]["params"];
             assert!(params.get("developerInstructions").is_none(), "{params}");
-            assert_eq!(said.len(), if resume.is_none() { 2 } else { 0 }, "{said:?}");
+            assert!(params.get("config").is_none(), "{params}");
+            assert_eq!(said.len(), if resume.is_none() { 3 } else { 1 }, "{said:?}");
         }
         // One that goes on keeps no folder that was taken away.
         let mut t = Translator::new("/w".into(), None, None, Some("T".into()));
@@ -5746,7 +5818,7 @@ echo two"###,
         let config = |name: &str| json!({ "config": { "default_permissions": name } });
         let ready = || {
             let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
-            t.own = Some(OwnConfig::of(&config("mine")["config"]));
+            t.own = Some(OwnConfig::of(&config("mine")));
             t.thread_id = Some("T1".into());
             runs(&mut t, "go");
             t
@@ -5848,7 +5920,9 @@ echo two"###,
             "params": { "threadId": "T1", "goal": { "status": "active" } } });
         let ready = || {
             let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
-            t.own = Some(OwnConfig::of(&json!({ "default_permissions": "mine" })));
+            t.own = Some(OwnConfig::of(
+                &json!({ "config": { "default_permissions": "mine" } }),
+            ));
             t.thread_id = Some("T1".into());
             runs(&mut t, "go");
             t.on_value(&goal);
@@ -5973,7 +6047,9 @@ echo two"###,
         const TELL: &str = "thread/settings/update";
         let ready = || {
             let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
-            t.own = Some(OwnConfig::of(&json!({ "default_permissions": "mine" })));
+            t.own = Some(OwnConfig::of(
+                &json!({ "config": { "default_permissions": "mine" } }),
+            ));
             t.thread_id = Some("T1".into());
             runs(&mut t, "go");
             t
@@ -6053,8 +6129,9 @@ echo two"###,
             json!({ "id": to["id"], "error": { "message":
             "sandboxPolicy exceeds the built-in permissions." } })
         };
-        let table = json!({ "sandbox_workspace_write": { "network_access": true,
-            "writable_roots": ["/more"], "exclude_slash_tmp": true, "type": "dangerFullAccess" } });
+        let table = json!({ "network_access": true, "writable_roots": ["/more"],
+            "exclude_slash_tmp": true, "type": "dangerFullAccess" });
+        let table = json!({ "config": { "sandbox_workspace_write": table } });
         for (says, method) in [("go", "turn/start"), ("/goal x", "thread/settings/update")] {
             let mut t = Translator::new("/w".into(), None, Some(PermissionMode::Auto), None);
             t.own = Some(OwnConfig::of(&table));

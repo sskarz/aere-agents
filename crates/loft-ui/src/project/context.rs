@@ -6,8 +6,10 @@
 
 use super::folders::{self, Place};
 use super::given::{Change, Given, LOCATE, drawing, folder_name, last_part, pick_folder};
+use super::note_menu::{self, Offers, Renaming};
 use super::notes::{NoteEvent, NoteForm};
 use super::plugins::Kit;
+use super::shared;
 use super::tools::{self, Act, At};
 use super::{Asking, market, plugin_pictures, went_away};
 use crate::press::ClaimsPress as _;
@@ -271,6 +273,8 @@ pub(crate) struct ContextView {
     given: Entity<Given>,
     folders: Vec<Folder>,
     removed: Option<Removed>,
+    /// The note whose name is typed over.
+    renaming: Option<Renaming>,
     filter: Filter,
     /// What the person looks for.
     search: Option<(Entity<InputState>, Subscription)>,
@@ -347,6 +351,7 @@ impl ContextView {
             given,
             folders: Vec::new(),
             removed: None,
+            renaming: None,
             filter: Filter::default(),
             search: None,
             width: Rc::default(),
@@ -574,11 +579,35 @@ impl ContextView {
         });
     }
 
-    fn put_back(&mut self, gone: &GoneNote, cx: &mut Context<Self>) {
+    fn act_on_note(
+        &mut self,
+        act: note_menu::Act,
+        note: &NoteInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = note.file.clone();
+        match act {
+            note_menu::Act::Open => self.open(Some(note.clone()), window, cx),
+            note_menu::Act::PutBack(version) => {
+                let (store, project) = (self.store.clone(), self.project.clone());
+                note_menu::send_put_back(&store, &project, file, version, cx, Self::changed);
+            }
+            note_menu::Act::Show(file) => cx.reveal_path(&file),
+            // (Its form has what was begun in it, and its name too.)
+            note_menu::Act::Rename if self.forms.contains_key(&Some(file.clone())) => {
+                self.open(Some(note.clone()), window, cx);
+            }
+            note_menu::Act::Rename => note_menu::rename_in_place(self, note, 15., window, cx),
+            note_menu::Act::Delete => self.delete(file, cx),
+        }
+    }
+
+    fn put_back(&mut self, file: String, version: String, cx: &mut Context<Self>) {
         let request = Request::RestoreNote {
             project_id: self.project.clone(),
-            file: gone.file.clone(),
-            version: gone.version.id.clone(),
+            file,
+            version,
         };
         self.change(request, cx, |_, _| {});
     }
@@ -590,16 +619,23 @@ impl ContextView {
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         let store = self.store.clone();
-        request_in(&store, request, cx, |this, answer, cx| match answer {
-            // (The event brings the list too. This is for the one that asked, right away.)
-            Ok(answer) => {
+        request_in(&store, request, cx, |this, answer, cx| {
+            if answer.is_ok() {
                 then(this, cx);
-                this.got(Ok(answer), cx);
             }
-            Err(err) => this
-                .store
-                .update(cx, |store, cx| store.fail(err.message, cx)),
+            this.changed(answer, cx);
         });
+    }
+
+    fn changed(&mut self, answer: Result<Response, ErrorBody>, cx: &mut Context<Self>) {
+        match answer {
+            // (The event brings the list too. This is for the one that asked, right away.)
+            Ok(answer @ Response::Notes { .. }) => self.got(Ok(answer), cx),
+            Ok(_) => self.ask(cx),
+            Err(err) => {
+                (self.store).update(cx, |store, cx| store.fail(err.message, cx));
+            }
+        }
     }
 
     fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -831,7 +867,7 @@ impl ContextView {
             return;
         }
         if what == Filter::Tools {
-            tools::open_card(&self.store, &self.project, None, window, cx);
+            shared::open_add_card(&self.store, &self.project, window, cx);
             return;
         }
         let given = self.given.clone();
@@ -1324,6 +1360,23 @@ impl ContextView {
         tip: Option<SharedString>,
         p: &Palette,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.line_of(id, icon, name, one_name(name), under, tip, p)
+    }
+
+    /// `shown` stands where its name is.
+    #[allow(clippy::too_many_arguments)]
+    fn line_of(
+        &self,
+        id: SharedString,
+        icon: IconName,
+        name: &str,
+        shown: AnyElement,
+        under: impl IntoElement,
+        tip: Option<SharedString>,
+        p: &Palette,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        #[cfg(not(all(test, feature = "test-support")))]
+        let _ = name;
         let row = h_flex().id(id);
         #[cfg(all(test, feature = "test-support"))]
         let row = {
@@ -1348,12 +1401,7 @@ impl ContextView {
                                 .build(window, cx)
                         })
                     })
-                    .child(
-                        div()
-                            .truncate()
-                            .text_ellipsis_middle()
-                            .child(crate::command_text::words_on_a_line(name, NAME_CHARACTERS)),
-                    )
+                    .child(shown)
                     .child(
                         div()
                             .truncate()
@@ -1396,9 +1444,29 @@ impl ContextView {
             }));
         let when = note.at_ms.map(crate::settings::web::ago);
         let opens = note.clone();
-        self.line(id, IconName::FileText, &note.name, under, p)
+        let offers = Offers::of(note, self.notes.as_ref(), self.store.read(cx));
+        let (view, one) = (cx.weak_entity(), note.clone());
+        let acts: note_menu::Acts = Rc::new(move |act, window, cx| {
+            _ = view.update(cx, |this, cx| this.act_on_note(act, &one, window, cx));
+        });
+        let renaming = self.renaming.as_ref().filter(|it| it.file == note.file);
+        let name = match renaming {
+            Some(it) => it.field.clone().into_any_element(),
+            None => one_name(&note.name),
+        };
+        // (While it is renamed they are the name's.)
+        let at = Rc::default();
+        let place = note_menu::place(&at);
+        let keys = renaming
+            .is_none()
+            .then(|| note_menu::keys(at, acts.clone()));
+        self.line_of(id, IconName::FileText, &note.name, name, under, None, p)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
+            .tab_index(0)
+            .focus_visible(|d| d.bg(p.hover))
+            .when_some(keys, |d, keys| d.on_key_down(keys))
+            .child(place)
             .child(
                 div()
                     .flex_none()
@@ -1410,6 +1478,7 @@ impl ContextView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open(Some(opens.clone()), window, cx);
             }))
+            .context_menu(move |menu, window, cx| note_menu::menu(menu, &offers, &acts, window, cx))
             .into_any_element()
     }
 
@@ -1419,7 +1488,7 @@ impl ContextView {
         let back = Button::new(SharedString::from(format!("put-back-{}", gone.file)));
         #[cfg(all(test, feature = "test-support"))]
         let back = back.debug_selector(|| "put back".into());
-        let gone_note = gone.clone();
+        let (file, id_back) = (gone.file.clone(), gone.version.id.clone());
         let when = crate::settings::web::ago(gone.version.at_ms);
         self.line(id, IconName::FileText, name, when, p)
             .text_color(p.muted_foreground)
@@ -1428,7 +1497,9 @@ impl ContextView {
                     .label("Put Back")
                     .ghost()
                     .small()
-                    .on_click(cx.listener(move |this, _, _, cx| this.put_back(&gone_note, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.put_back(file.clone(), id_back.clone(), cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1524,6 +1595,25 @@ impl Render for ContextView {
         let list = div().flex_1().min_h_0().child(list);
         place.child(v_flex().size_full().child(top).child(list))
     }
+}
+
+impl note_menu::Renames for ContextView {
+    fn renaming(&mut self) -> &mut Option<Renaming> {
+        &mut self.renaming
+    }
+
+    fn rename(&mut self, file: String, name: String, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        note_menu::send_rename(&store, &project, file, name, cx, Self::changed);
+    }
+}
+
+fn one_name(name: &str) -> AnyElement {
+    div()
+        .truncate()
+        .text_ellipsis_middle()
+        .child(crate::command_text::words_on_a_line(name, NAME_CHARACTERS))
+        .into_any_element()
 }
 
 /// What can be done with a row, at its end.

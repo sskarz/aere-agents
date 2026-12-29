@@ -11,6 +11,7 @@
 
 mod earlier;
 mod given;
+mod own;
 mod pay;
 mod project_files;
 mod subagents;
@@ -696,6 +697,7 @@ impl Harness for AcpHarness {
             plugins: false,
             // Or it says that it doesn't.
             folders: true,
+            without: self.id == HarnessId::OPENCODE,
         }
     }
 
@@ -759,6 +761,36 @@ impl Harness for AcpHarness {
             self.id == HarnessId::KIRO,
             &self.id,
         )
+    }
+
+    fn own_servers(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
+        let own = own::Own::of(&self.id, env);
+        let own = own.filter(|_| binary.is_some() || self.which(env).is_ok());
+        own.map(|own| own.servers()).transpose()
+    }
+
+    fn add_own_server(
+        &self,
+        env: &HashMap<String, String>,
+        _: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let own = own::Own::of(&self.id, env);
+        own.context("It takes no servers.")?.add(server)
+    }
+
+    fn remove_own_server(
+        &self,
+        env: &HashMap<String, String>,
+        _: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let own = own::Own::of(&self.id, env);
+        own.context("It has no servers.")?.remove(server)
     }
 
     fn pays_by_model(&self) -> bool {

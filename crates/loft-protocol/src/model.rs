@@ -5,7 +5,7 @@ use crate::ids::*;
 use crate::is_false;
 use crate::project_shape::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Project {
@@ -1392,6 +1392,13 @@ pub struct NotesOverview {
     /// Deleted ones that can be put back, the last deleted first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gone: Vec<GoneNote>,
+    /// What a note said before, by its file, the last one first: as many as
+    /// a menu shows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, Vec<NoteVersion>>,
+    /// Where they are on the engine's computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// So many characters a project's instructions may have.
@@ -1411,6 +1418,10 @@ pub struct ProjectContext {
     /// From the marketplace. Each one's tools are among the `tools`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<ProjectPlugin>,
+    /// The servers that agents have in the person's own settings and the
+    /// project's chats go without: their names, by the agent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents_tools_off: BTreeMap<String, BTreeSet<String>>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -1491,6 +1502,41 @@ pub enum ContextChange {
         id: String,
         keys: Vec<ToolKey>,
     },
+    /// Whether the project's chats have the server `name` that these agents
+    /// have in the person's own settings (`AgentsTool`). Nothing is written
+    /// there.
+    TurnAgentsTool {
+        name: String,
+        agents: Vec<HarnessId>,
+        is_on: bool,
+    },
+}
+
+/// An MCP server that agents have in the person's own settings, for every
+/// chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentsTool {
+    pub name: String,
+    /// The ones that have it, and run the same.
+    pub agents: Vec<HarnessId>,
+    /// Those of them that load it in every chat: they can't go without it in
+    /// a project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<HarnessId>,
+    /// Which one it is, for `Request::MoveToolHere`: another one that takes
+    /// its name has another. It says nothing of what it runs.
+    pub seen: String,
+    /// Why it can't move into a project, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obstacle: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentsTools {
+    pub tools: Vec<AgentsTool>,
+    /// Agents whose settings can't be read.
+    pub unread: Vec<HarnessId>,
 }
 
 /// A plugin the person added to a project from the marketplace.
@@ -1687,6 +1733,9 @@ pub struct ProjectTool {
     pub problem: Option<String>,
     #[serde(default)]
     pub sign_in: ToolSignIn,
+    /// It was in these agents' own settings, and can go back there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_from: Vec<HarnessId>,
 }
 
 /// How it stands with the person's sign-in to a tool at a web address.

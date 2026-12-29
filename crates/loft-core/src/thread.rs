@@ -619,6 +619,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         setup_runs: None,
         files_found: None,
         session_given: None,
+        none_out: None,
         warned: Default::default(),
         files_asked: None,
         files_answered: Answers::default(),
@@ -773,6 +774,8 @@ struct ThreadActor {
     files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
     /// What the running agent was given: copies stay as long.
     session_given: Option<GivenNow>,
+    /// What was said of an agent that can't leave out what is off here.
+    none_out: Option<String>,
     /// What the person was told that this chat goes on without.
     warned: std::collections::HashSet<String>,
     /// What the project's own files bring for the agent, asked about before
@@ -4881,7 +4884,10 @@ impl ThreadActor {
                             .collect(),
                         env: vec![crate::SESSION_PASS_ENV.into()],
                     };
-                    let ours = server("agentloft", &["mcp", "--thread", self.thread.id.as_str()]);
+                    let ours = server(
+                        crate::OUR_SERVER,
+                        &["mcp", "--thread", self.thread.id.as_str()],
+                    );
                     let tools = gives.tools.iter();
                     let tools = tools.map(|(name, id)| server(name, &["tool", &id.to_string()]));
                     std::iter::once(ours).chain(tools).collect()
@@ -4890,7 +4896,7 @@ impl ThreadActor {
             // Our own tools (browser panel, thread reading) don't need prompts,
             // where the agent can be told so.
             allowed_tools: if opts.mcp_bridge.is_some() {
-                vec!["mcp__agentloft".into()]
+                vec![format!("mcp__{}", crate::OUR_SERVER)]
             } else {
                 vec![]
             },
@@ -5509,7 +5515,13 @@ impl ThreadActor {
             HarnessEvent::PromptSuggestion(text) => self.offer_suggestion(text),
             HarnessEvent::Read(text) => self.has_read(&text),
             HarnessEvent::Notice { text, .. } if self.is_back_in_line(&text) => {}
+            // (Each start of the agent would say it again.)
+            HarnessEvent::Notice { text, .. } if self.none_out.as_ref() == Some(&text) => {}
             HarnessEvent::Notice { level, text } => {
+                let agent = crate::forks::harness_display(&self.thread.harness);
+                if text == loft_harness::given::leaves_none_out(&agent) {
+                    self.none_out = Some(text.clone());
+                }
                 let item = self.new_item(
                     self.turn_id(),
                     ItemBody::Notice { level, text },

@@ -16,6 +16,7 @@ pub(crate) mod list;
 pub(crate) mod market;
 mod naming;
 pub(crate) mod new_thread;
+pub(crate) mod note_menu;
 pub(crate) mod notebook;
 mod notes;
 mod plan;
@@ -23,6 +24,7 @@ mod plugin_card;
 mod plugin_pictures;
 pub(crate) mod plugins;
 pub(crate) mod search;
+pub(crate) mod shared;
 pub(crate) mod sheet;
 mod shelf;
 pub(crate) mod thread_panel;
@@ -33,7 +35,8 @@ pub(crate) mod tools;
 pub(crate) use thread_row::tip;
 
 use crate::store::AppStore;
-use gpui_kit::{App, Entity};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{App, Entity, Subscription, Window};
 use loft_protocol::ErrorBody;
 
 /// Where a note or a comment is written: a shortcut pressed there answers no request.
@@ -63,6 +66,24 @@ impl Asking {
         self.is_out = false;
         std::mem::take(&mut self.is_old)
     }
+}
+
+/// Closes the dialog that shows `card` once that is done, and then does `then`. One time: the card changes also while the dialog goes, and
+/// closing again would close the one behind it.
+fn when_done<T: 'static>(
+    card: &Entity<T>,
+    is_open: fn(&T) -> bool,
+    then: impl Fn(&Entity<T>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Subscription {
+    let is_done = std::cell::Cell::new(false);
+    window.observe(card, cx, move |card, window, cx| {
+        if !is_open(card.read(cx)) && !is_done.replace(true) {
+            window.close_dialog(cx);
+            then(&card, window, cx);
+        }
+    })
 }
 
 #[cfg(test)]

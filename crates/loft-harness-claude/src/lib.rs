@@ -3,6 +3,7 @@
 //! speaking stream-json with the bidirectional control protocol.
 
 mod earlier;
+mod own;
 mod pay;
 mod project_files;
 pub mod translate;
@@ -60,6 +61,7 @@ impl Harness for ClaudeHarness {
             skills: Some(SkillsIn::Claude),
             plugins: true,
             folders: true,
+            without: true,
         }
     }
 
@@ -115,6 +117,41 @@ impl Harness for ClaudeHarness {
         let args = ["plugin", "list", "--available", "--json"];
         let said = said_by(&binary, env, &args, MOST, Duration::from_secs(60))?;
         Ok(Some(serde_json::from_slice(&said)?))
+    }
+
+    fn own_servers(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_harness::own::OwnServer>>> {
+        match binary.or_else(|| in_path(env)) {
+            Some(_) => own::servers(env).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn can_go_without(&self, args: &[String], name: &str) -> bool {
+        own::can_leave_out(args, name)
+    }
+
+    fn add_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::add(&binary.context(NOT_HERE)?, env, server)
+    }
+
+    fn remove_own_server(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        server: &loft_harness::own::OwnServer,
+    ) -> Result<()> {
+        let binary = binary.or_else(|| in_path(env));
+        own::remove(&binary.context(NOT_HERE)?, env, server)
     }
 
     fn starts(
@@ -241,6 +278,12 @@ impl Harness for ClaudeHarness {
 
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
+        if !cfg.given.without.is_empty() && !own::leaves_out(&cfg) {
+            ends.emit(HarnessEvent::Notice {
+                level: loft_protocol::NoticeLevel::Warning,
+                text: loft_harness::given::leaves_none_out("Claude Code"),
+            });
+        }
         let mut t = Translator::new();
         t.instructions = instructions(&cfg);
         t.given = pay::Given::of(&cfg.env);
@@ -500,6 +543,11 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     // an argument, also those written there later. By its settings it only
     // may work there. But it takes one `--settings`.
     let mut settings = serde_json::Map::new();
+    if !cfg.given.without.is_empty()
+        && let Some(left_out) = own::left_out(cfg)
+    {
+        settings = left_out;
+    }
     let folders = cfg.given.folders.iter();
     let folders: Vec<_> = folders.map(|f| f.to_string_lossy().into_owned()).collect();
     let mut added: Vec<_> = (cfg.given.skills.iter())
@@ -602,13 +650,17 @@ fn keep_out_of(folder: &Path) -> String {
     format!("Read(/{path})")
 }
 
-fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
-    if let Some(bin) = &cfg.binary {
-        return Ok(bin.clone());
-    }
-    let path = cfg.env.get("PATH").map(String::as_str).unwrap_or_default();
+const NOT_HERE: &str =
+    "`claude` not found on PATH — install Claude Code or set harness.claude.path";
+
+fn in_path(env: &std::collections::HashMap<String, String>) -> Option<PathBuf> {
+    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
     loft_config::which("claude", path)
-        .context("`claude` not found on PATH — install Claude Code or set harness.claude.path")
+}
+
+fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
+    let binary = cfg.binary.clone().or_else(|| in_path(&cfg.env));
+    binary.context(NOT_HERE)
 }
 
 /// Ask a short-lived `claude` for its model catalog: the `initialize`
@@ -1002,6 +1054,45 @@ mod tests {
         assert!(has(&c, &both));
         c.project_files = ProjectFiles::Allowed;
         assert!(has(&c, &both));
+    }
+
+    #[test]
+    fn a_project_goes_without_servers_beside_the_persons_settings() {
+        let mut c = cfg();
+        c.given.without = vec!["one".into(), "a-b".into()];
+        assert!(own::leaves_out(&c));
+        let settings = |c: &SessionConfig| -> Option<serde_json::Value> {
+            let args = build_args(c);
+            let at = args.iter().rposition(|arg| arg == "--settings")?;
+            serde_json::from_str(&args[at + 1]).ok()
+        };
+        let denied = serde_json::json!([{"serverName": "one"}, {"serverName": "a-b"}]);
+        let only = serde_json::json!({ "deniedMcpServers": denied });
+        assert_eq!(settings(&c), Some(only));
+        // It takes the last of them, so theirs is in it.
+        let theirs = r#"{"model": "x", "deniedMcpServers": [{"serverName": "z"}]}"#;
+        c.extra_args = vec!["--settings".into(), theirs.into()];
+        let all = settings(&c).unwrap();
+        assert_eq!(
+            (
+                &all["model"],
+                all["deniedMcpServers"].as_array().unwrap().len()
+            ),
+            (&"x".into(), 3)
+        );
+        // Never what a file of theirs says: others could read that there.
+        c.extra_args = vec!["--settings=/my/settings.json".into()];
+        assert_eq!(settings(&c), None);
+        assert_eq!(own::left_out(&c), None);
+        assert!(!own::can_leave_out(&c.extra_args, "one"));
+        assert!(!own::leaves_out(&c));
+        // An older one would pass over all of the settings: this one stays on.
+        c.extra_args.clear();
+        c.given.without.push("a \"b\"".into());
+        assert_eq!(settings(&c).unwrap()["deniedMcpServers"], denied);
+        assert!(!own::leaves_out(&c));
+        assert!(!own::can_leave_out(&[], "a \"b\""));
+        assert!(own::can_leave_out(&[], "one"));
     }
 
     #[cfg(unix)]
@@ -1453,6 +1544,7 @@ esac; done
                 file: None,
             }),
             folders: vec!["/docs".into()],
+            without: vec![],
             skills: Some(loft_harness::given::Skills {
                 root: "/copy".into(),
                 folder: "/copy/.claude/skills".into(),

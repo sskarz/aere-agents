@@ -56,6 +56,17 @@ pub struct Tool {
     /// The plugin it came with. `None`: the person typed it.
     #[serde(default)]
     pub plugin: Option<PartOf>,
+    /// It was in agents' own settings and moved here. `None`: it wasn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+/// Where a tool that moved into a project came from, and can go back to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// What it is called there.
+    pub name: String,
+    pub agents: Vec<String>,
 }
 
 /// A server of a plugin that the person added (`plugins.rs`).
@@ -422,6 +433,15 @@ struct Last {
     sign_in: Option<String>,
 }
 
+impl Taken {
+    pub(crate) fn origins(&self) -> Vec<Origin> {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.values()
+            .filter_map(|last| last.tool.origin.clone())
+            .collect()
+    }
+}
+
 impl fmt::Debug for Taken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Taken")
@@ -515,6 +535,7 @@ impl Kit {
             starts_clear_problem: false,
             sign_in: (old.filter(|_| is_same && !has_own)).and_then(|old| old.sign_in.clone()),
             plugin: None,
+            origin: old.and_then(|old| old.origin.clone()),
         };
         let keys = draft.keys.into_iter().filter_map(|(name, value)| {
             let value = value.or_else(|| saved.get(&name).cloned())?;
@@ -531,7 +552,28 @@ impl Kit {
         found: Option<&Found>,
     ) -> Result<Option<String>, Refusal> {
         let _alone = self.alone();
+        self.save(draft, found, None)
+    }
+
+    /// Adds one that agents have in their own settings.
+    pub fn take_in(&self, draft: Draft, found: &Found, origin: Origin) -> Result<(), Refusal> {
+        let _alone = self.alone();
+        self.save(draft, Some(found), Some(origin))?;
+        // It is about to be taken out where it was: a power cut then mustn't find it in neither place.
+        for file in ["keys.json", "tools.json"] {
+            loft_config::settle(&self.folder.join(file));
+        }
+        Ok(())
+    }
+
+    fn save(
+        &self,
+        draft: Draft,
+        found: Option<&Found>,
+        origin: Option<Origin>,
+    ) -> Result<Option<String>, Refusal> {
         let (mut tool, keys) = self.drafted(draft)?;
+        tool.origin = origin.or(tool.origin);
         if let Some(found) = found {
             tool.note(found);
         }
@@ -621,6 +663,60 @@ impl Kit {
         let before = taken.insert(self.folder.clone(), last);
         let gone = before.and_then(|before| before.sign_in);
         Ok(Some(TakenOut { time, gone }))
+    }
+
+    /// It went back to where it came from: it goes for good, and gives back its sign-in, for whoever tells its service. Not if it isn't `was` with
+    /// `keys` any more: that one didn't go back.
+    pub fn give_back(&self, was: &Tool, keys: &Keys) -> Result<Option<String>, Refusal> {
+        let _alone = self.alone();
+        let now = self.tool(was.id)?;
+        let what = |tool: &Tool| {
+            (
+                tool.name.clone(),
+                tool.target.clone(),
+                tool.key_names.clone(),
+            )
+        };
+        if what(&now) != what(was) || self.keys_of(was.id)? != *keys {
+            return no("It was changed just now. Try again.");
+        }
+        self.goes(was.id)
+    }
+
+    /// It never quite left where it came from: it goes, as above.
+    pub fn give_away(&self, id: Uuid) -> Result<Option<String>, Refusal> {
+        let _alone = self.alone();
+        self.goes(id)
+    }
+
+    fn goes(&self, id: Uuid) -> Result<Option<String>, Refusal> {
+        let mut tools = self.read_tools()?;
+        let mut kept = self.read_kept()?;
+        let before = tools.tools.len();
+        tools.tools.retain(|tool| tool.id != id);
+        if tools.tools.len() != before {
+            self.save_tools(&tools)?;
+        }
+        let (keys, sign_in) = (kept.keys.remove(&id), kept.sign_ins.remove(&id));
+        if keys.is_some() || sign_in.is_some() {
+            self.save_kept(&kept)?;
+        }
+        Ok(sign_in)
+    }
+
+    /// Whether it is among them. An error: that can't be told.
+    pub fn has_tool(&self, id: Uuid) -> Result<bool, Refusal> {
+        Ok(self.read_tools()?.tools.iter().any(|tool| tool.id == id))
+    }
+
+    /// Only these agents don't have it any more.
+    pub fn note_origin(&self, id: Uuid, agents: Vec<String>) -> Result<bool, Refusal> {
+        let _alone = self.alone();
+        self.edit_tool(id, |tool| {
+            if let Some(origin) = &mut tool.origin {
+                origin.agents = agents;
+            }
+        })
     }
 
     pub fn put_tool_back(&self, id: Uuid) -> Result<(), Refusal> {

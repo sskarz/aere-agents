@@ -28,7 +28,11 @@ const KEY: &str = "very-secret";
 const NAMES: &str = "DISCORD_TOKEN";
 
 async fn place() -> Place {
-    let place = Place::with(ALL, |dir, options| {
+    place_among(Vec::new()).await
+}
+
+pub(super) async fn place_among(agents: Vec<Arc<dyn Harness>>) -> Place {
+    let place = Place::among(ALL, agents, |dir, options| {
         options.mcp_bridge = Some(McpBridge {
             exe: "/Apps/agentloftd".into(),
             home: dir.join("aere"),
@@ -56,7 +60,7 @@ fn draft(name: &str, target: &str) -> ToolDraft {
 }
 
 impl Place {
-    fn server(&self) -> String {
+    pub(super) fn server(&self) -> String {
         self.dir
             .path()
             .join("server")

@@ -42,6 +42,7 @@ mod project_market;
 mod project_models;
 mod project_notes;
 mod project_servers;
+mod project_shared;
 pub use project_servers::OpenTool;
 mod project_tools;
 mod projects;
@@ -159,6 +160,8 @@ pub enum BusMsg {
 
 /// The longest title of a chat, in characters.
 const NAME: usize = 200;
+/// What agents know our own tools by.
+pub(crate) const OUR_SERVER: &str = "agentloft";
 
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
@@ -2642,6 +2645,17 @@ impl Core {
             Request::CheckToolDraft { project_id, draft } => {
                 self.check_tool_draft(&project_id, draft).await
             }
+            Request::AgentsTools { project_id } => self.agents_tools(&project_id).await,
+            Request::MoveToolHere {
+                project_id,
+                name,
+                agents,
+                seen,
+            } => self.move_tool_here(&project_id, name, agents, seen).await,
+            Request::MoveToolBack {
+                project_id,
+                tool_id,
+            } => self.move_tool_back(&project_id, &tool_id).await,
             Request::CheckProjectTool {
                 project_id,
                 tool_id,

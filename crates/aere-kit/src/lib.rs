@@ -4,6 +4,7 @@
 //! ```text
 //! <kits>/<project>/instructions.md     the person's words for every chat of the project, as they wrote them
 //!                 /kit.json            the skills that are off
+//!                 /shared.json         what agents have for every chat, and the project's go without (shared.rs)
 //!                 /tools.json          its own MCP servers, and beside it their keys (tools.rs)
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
 //!                 /plugins.json, /plugins/<id>/   what they added from a marketplace (plugins.rs)
@@ -22,6 +23,7 @@ mod files;
 mod plugins;
 #[cfg(test)]
 mod plugins_tests;
+mod shared;
 mod skills;
 mod take;
 #[cfg(test)]
@@ -34,8 +36,9 @@ pub use files::{File, Files, parts, too_big};
 pub use plugins::{
     CODEX_REPO, Changed, Fetched, MAX_PLUGINS, Market, Offer, Plugin, PluginOut, Source,
 };
+pub use shared::ByAgent;
 pub use skills::{Removed, Skill};
-pub use tools::{Draft, Found, Keys, PartOf, SignIn, TakenOut, Tool};
+pub use tools::{Draft, Found, Keys, Origin, PartOf, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -147,6 +150,28 @@ impl Kits {
             taken: self.taken.clone(),
             taken_plugins: self.taken_plugins.clone(),
         }
+    }
+
+    /// The names, by their agents, of what moved into any project: it can go back. So can one that was taken out there and can be put back.
+    pub fn moved_in(&self) -> Result<ByAgent, Refusal> {
+        let mut all = ByAgent::new();
+        let mut notes = |origin: Origin| {
+            for agent in origin.agents {
+                all.entry(agent).or_default().insert(origin.name.clone());
+            }
+        };
+        for folder in copies::inside(&self.folder)? {
+            let kit = Kit {
+                folder,
+                lock: self.lock.clone(),
+                taken: self.taken.clone(),
+                taken_plugins: self.taken_plugins.clone(),
+            };
+            let tools = kit.tools()?.into_iter();
+            tools.filter_map(|tool| tool.origin).for_each(&mut notes);
+        }
+        self.taken.origins().into_iter().for_each(notes);
+        Ok(all)
     }
 
     /// Takes away what was removed a while ago, and what an engine that stopped left half made.

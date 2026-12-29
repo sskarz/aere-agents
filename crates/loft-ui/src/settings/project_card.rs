@@ -513,9 +513,11 @@ pub(super) fn row(
 }
 
 /// "No folders yet."
-pub(crate) fn nothing(words: &'static str, p: &Palette) -> AnyElement {
+pub(crate) fn nothing(words: impl Into<SharedString>, p: &Palette) -> AnyElement {
+    let words = words.into();
+    let named = words.to_string();
     h_flex()
-        .debug_selector(|| words.into())
+        .debug_selector(move || named)
         .min_h(px(42.))
         .px(px(13.))
         .py(px(8.))
@@ -643,7 +645,11 @@ impl ProjectCard {
             .rounded(px(9.))
             .cursor_pointer()
             .claims_press()
-            .when(is_on, |d| d.bg(p.selected))
+            // (Its outline is beside it, not around it: it takes no room.)
+            .relative()
+            .when(is_on, |d| {
+                d.child(ink::outline(aere_ink::Corners::Row, p.foreground))
+            })
             .when(!is_on, |d| d.hover(|d| d.bg(p.hover)))
             .focus_visible(|d| d.border_1().border_color(p.foreground))
             .child(
