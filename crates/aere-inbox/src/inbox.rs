@@ -25,7 +25,7 @@ pub const QUIET: Duration = Duration::from_secs(5);
 /// While the thread that a note is about works on, the note waits for it at most this long.
 pub const MAX_WAIT_FOR_ITS_OWN: Duration = Duration::from_secs(20);
 /// While other threads work, notes wait for them at most this long.
-pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(2 * 60);
+pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(20);
 /// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever.
 pub const MAX_WITHOUT_PERSON: u32 = 6;
 /// Threads that a coordinator starts with nothing from the person between them: each costs them something.
