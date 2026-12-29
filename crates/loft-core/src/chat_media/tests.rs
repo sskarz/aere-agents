@@ -599,7 +599,11 @@ impl Desktop {
         );
         let harness = HarnessId(HarnessId::FAKE.into());
         let create = if is_plain {
-            Request::CreateChat { harness }
+            Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            }
         } else {
             let work = top.join("work");
             std::fs::create_dir_all(&work).unwrap();

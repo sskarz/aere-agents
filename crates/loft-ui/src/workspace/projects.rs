@@ -13,7 +13,7 @@ use gpui_kit::{
     Div, DragMoveEvent, ExternalPaths, InteractiveElement, Interactivity, Stateful,
     StyleRefinement, Styled,
 };
-use loft_protocol::{Project, Request, Response, Thread, folder_name};
+use loft_protocol::{Doomed, Project, Request, Response, Thread, folder_name};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -98,13 +98,7 @@ fn is_package(path: &Path) -> bool {
 
 /// Something of ours that a menu opens from.
 #[derive(IntoElement)]
-pub(crate) struct Opens(Stateful<Div>);
-
-impl Opens {
-    pub(crate) fn new(it: Stateful<Div>) -> Self {
-        Self(it)
-    }
-}
+struct Opens(Stateful<Div>);
 
 impl Selectable for Opens {
     fn selected(self, _: bool) -> Self {
@@ -330,10 +324,11 @@ impl WorkspaceView {
                 menu = menu.item(back.on_click(move |_, _, cx| {
                     at.update(cx, |s, cx| s.bring_back_project(id.clone(), true, cx));
                 }));
-                let (store, id, of) = (store.clone(), project.clone(), name.clone());
+                let (store, id) = (store.clone(), project.clone());
                 let delete = PopupMenuItem::new(format!("Delete {name}…"));
-                menu = menu.item(delete.on_click(move |_, window, cx| {
-                    confirm_remove_project(store.clone(), id.clone(), of.clone(), window, cx)
+                menu = menu.item(delete.on_click(move |_, _, cx| {
+                    let project_id = id.clone();
+                    super::deleting::delete(&store, vec![Doomed::Project { project_id }], cx)
                 }));
             }
             menu

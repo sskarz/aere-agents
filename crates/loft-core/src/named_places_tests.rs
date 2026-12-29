@@ -66,6 +66,7 @@ async fn a_yes_to_one_folders_files_is_none_to_anothers() {
         name: "db".into(),
         what: "db".into(),
         whole: Some("db".into()),
+        is_cut: false,
     }];
     let core = &home.core;
     let on = core.works_on(&first);
@@ -698,7 +699,7 @@ async fn an_action_runs_in_the_folder_it_is_from() {
     let allowed: Vec<_> = actions().await.iter().map(|a| a.allowed).collect();
     assert_eq!(allowed, [false, true]);
     // Its terminal stands in that folder, and in no other than those.
-    let root = FsRoot::Thread(thread.id.clone());
+    let root = loft_protocol::FsRoot::Thread(thread.id.clone());
     let bench = home.core.root_dir(&root).unwrap();
     let entry = |name| home.core.entry_dir(&root, name);
     assert_eq!(entry("two").unwrap(), bench.join("two"));

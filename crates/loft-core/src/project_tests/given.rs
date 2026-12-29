@@ -582,6 +582,8 @@ async fn chats_outside_projects_have_none() {
     place.gives_all().await;
     let make = Request::CreateChat {
         harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
     };
     let Response::Thread { thread } = place.core.handle(make).await.unwrap() else {
         panic!("no chat")

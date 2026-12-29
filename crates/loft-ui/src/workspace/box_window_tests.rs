@@ -184,7 +184,7 @@ impl Shown<'_> {
         self.message(CHAT)
     }
 
-    fn shows(&mut self, what: &'static str) -> bool {
+    fn is_shown(&mut self, what: &'static str) -> bool {
         self.cx.debug_bounds(what).is_some()
     }
 
@@ -383,9 +383,9 @@ fn escape_closes_the_list_first_and_works_in_the_conversation_too(cx: &mut TestA
 fn the_waiting_messages_have_their_buttons(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", vec![]);
-    assert!(!app.shows("queued-0"));
+    assert!(!app.is_shown("queued-0"));
     app.has_waiting(waiting(&["one", "two"]));
-    assert!(app.shows("queued-0") && app.shows("queued-1"));
+    assert!(app.is_shown("queued-0") && app.is_shown("queued-1"));
     let (row, card) = (
         app.cx.debug_bounds("queued-1").unwrap(),
         app.cx.debug_bounds("message box").unwrap(),
@@ -429,7 +429,7 @@ fn what_an_agent_wrote_does_not_wait_over_the_box(cx: &mut TestAppContext) {
         json!({"id": 8, "text": "too", "queued_at_ms": 0, "from": {"who": "coordinator"}});
     for theirs in [by_most, by_name] {
         app.works("claude", vec![theirs]);
-        assert!(!app.shows("queued-0"));
+        assert!(!app.is_shown("queued-0"));
         app.press_keys("up");
         assert_eq!(app.asked(), []);
     }
@@ -469,7 +469,7 @@ fn after_a_failed_turn_a_message_goes_behind_what_waits(cx: &mut TestAppContext)
 fn send_stands_beside_stop_when_there_is_something_to_send(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", vec![]);
-    assert!(app.shows("stop") && !app.shows("send"));
+    assert!(app.is_shown("stop") && !app.is_shown("send"));
     app.puts_in("more");
     let [send, stop] = ["send", "stop"].map(|b| app.cx.debug_bounds(b).unwrap());
     assert_eq!(send.size, size(px(34.), px(34.)));
@@ -479,7 +479,7 @@ fn send_stands_beside_stop_when_there_is_something_to_send(cx: &mut TestAppConte
     app.clicks("stop");
     assert_eq!(app.asked(), [Stopped]);
     app.ends(CHAT);
-    assert!(app.shows("send") && !app.shows("stop"));
+    assert!(app.is_shown("send") && !app.is_shown("stop"));
 }
 
 #[gpui::test]
@@ -621,20 +621,20 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
     app.puts_in("Look:");
     app.press_keys("secondary-v");
     assert_eq!(app.holds(), "Look:");
-    assert!(app.shows("paste-0"));
+    assert!(app.is_shown("paste-0"));
     // Undo takes it back, redo brings it again.
     let redo = match crate::host::is_mac() {
         true => "cmd-shift-z",
         false => "ctrl-y",
     };
     app.press_keys("secondary-z");
-    assert!(!app.shows("paste-0"));
+    assert!(!app.is_shown("paste-0"));
     assert_eq!(app.holds(), "Look:");
     app.press_keys(redo);
-    assert!(app.shows("paste-0"));
+    assert!(app.is_shown("paste-0"));
     app.press_keys("enter");
     assert_eq!(app.asked(), [sent(&format!("Look:\n\n{long}"))]);
-    assert!(!app.shows("paste-0"));
+    assert!(!app.is_shown("paste-0"));
     app.cx
         .write_to_clipboard(gpui::ClipboardItem::new_string("short".into()));
     app.press_keys("secondary-v");
@@ -645,7 +645,7 @@ fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
 fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");
-    assert!(!app.shows("add-files"));
+    assert!(!app.is_shown("add-files"));
     app.clicks("attach");
     app.waits(500);
     let [files, photos] =
@@ -658,7 +658,7 @@ fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
     assert!(menu.bottom() < card.top(), "it hides nothing of the box");
     app.clicks("add-files");
     app.waits(500);
-    assert!(!app.shows("add-files"), "it closes");
+    assert!(!app.is_shown("add-files"), "it closes");
     app.picks_files(&["notes.txt"]);
     assert_eq!(app.has_files(), ["notes.txt"]);
     let told = app.tells();
@@ -780,7 +780,7 @@ fn codex_own_commands_take_only_words(cx: &mut TestAppContext) {
     assert_eq!(app.asked(), []);
     let said = "Codex's /review takes only typed words. The files and selection stay here for your next message.";
     assert_eq!(app.note().as_deref(), Some(said));
-    assert!(app.shows("paste-0"));
+    assert!(app.is_shown("paste-0"));
     assert_eq!(app.holds().trim_end(), "/review");
 }
 

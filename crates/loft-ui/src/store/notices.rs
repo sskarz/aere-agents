@@ -46,7 +46,7 @@ impl AppStore {
                 ThreadStatus::Error => "stopped with an error",
                 _ => "is done",
             };
-            self.tell(id, how, String::new(), cx);
+            self.tell_of(id, how, String::new(), cx);
         } else if needs && !needed {
             self.tell_what_it_asks(id, cx);
         } else if !needs && (needed || !thread.is_unread && crate::windows::is_in_front(cx)) {
@@ -104,7 +104,7 @@ impl AppStore {
         }
         if let Some(asked) = self.what_it_asks(id, cx) {
             self.unheard.remove(id);
-            self.tell(id, "needs you", asked, cx);
+            self.tell_of(id, "needs you", asked, cx);
             return;
         }
         if self.unheard.contains_key(id) {
@@ -135,7 +135,7 @@ impl AppStore {
         request.map(asked).or(has_none.then(String::new))
     }
 
-    fn tell(&self, id: &ThreadId, how: &str, body: String, cx: &mut Context<Self>) {
+    fn tell_of(&self, id: &ThreadId, how: &str, body: String, cx: &mut Context<Self>) {
         let Some(thread) = self.workspace.thread(id) else {
             return;
         };

@@ -337,13 +337,13 @@ mod asked {
         let desk = Desk::new("https://github.com/acme/site").await;
         let mut thread = desk.core.load_thread(&desk.chat).unwrap();
         assert_eq!(
-            desk.core.repo_of(&thread).await.as_deref(),
+            desk.core.on_github(&thread).await.as_deref(),
             Some("acme/site")
         );
         let other = desk.dir.path().join("other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("remote"), "https://github.com/acme/other").unwrap();
         thread.cwd = other.display().to_string();
-        assert_eq!(desk.core.repo_of(&thread).await, None);
+        assert_eq!(desk.core.on_github(&thread).await, None);
     }
 }

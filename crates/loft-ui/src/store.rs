@@ -3312,7 +3312,11 @@ impl AppStore {
             (self.workspace.projects.iter()).any(|p| p.id == like.project_id && self.is_chats(p));
         let harness = like.harness.clone();
         let request = if is_plain {
-            Request::CreateChat { harness }
+            Request::CreateChat {
+                harness,
+                folder: like.folder.clone(),
+                own_copy: like.workspace.is_apart(),
+            }
         } else {
             Request::CreateThread {
                 project_id: like.project_id.clone(),

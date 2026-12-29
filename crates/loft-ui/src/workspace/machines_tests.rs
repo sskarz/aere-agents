@@ -102,7 +102,7 @@ impl Shown<'_> {
     }
 
     /// What stands around the chat.
-    fn is_there(&mut self, chat: &str, state: Value) {
+    fn stands_there(&mut self, chat: &str, state: Value) {
         let snapshot = json!({"kind": "machine_chat", "thread_id": there(chat), "state": state});
         self.hears_chat(chat, serde_json::from_value(snapshot).unwrap());
     }
@@ -130,7 +130,7 @@ impl Shown<'_> {
     }
 
     /// What slides has come to rest.
-    fn settles(&mut self) {
+    fn comes_to_rest(&mut self) {
         for _ in 0..6 {
             self.cx
                 .executor()
@@ -143,12 +143,12 @@ impl Shown<'_> {
         self.cx.window_title().unwrap_or_default()
     }
 
-    fn writes_in(&mut self, words: &str) {
+    fn types_there(&mut self, words: &str) {
         self.cx.simulate_input(words);
         self.draws();
     }
 
-    fn keys(&mut self, keys: &str) {
+    fn strikes(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.draws();
     }
@@ -192,18 +192,18 @@ fn each_machine_has_its_heading_its_line_and_its_chats(cx: &mut TestAppContext) 
     assert!(tops.is_sorted(), "{tops:?}");
     assert!(!app.sees("chat c4 on Mac mini"), "four at first");
     app.clicks("more chats");
-    app.settles();
+    app.comes_to_rest();
     assert!(app.sees("chat c6 on Mac mini"));
     app.clicks("more chats");
-    app.settles();
+    app.comes_to_rest();
     assert!(!app.sees("chat c4 on Mac mini"));
     // Folded, and opened again.
     app.clicks("machine Mac mini");
-    app.settles();
+    app.comes_to_rest();
     assert!(!app.sees("chat c0 on Mac mini"));
     assert!(app.sees("machine Mac mini"));
     app.clicks("machine Mac mini");
-    app.settles();
+    app.comes_to_rest();
     assert!(app.sees("chat c0 on Mac mini"));
 }
 
@@ -237,13 +237,13 @@ fn a_chat_there_is_read_and_written_to(cx: &mut TestAppContext) {
     assert_eq!(app.title(), "c, on Mac mini");
     assert_eq!(app.selected(), None);
     app.hears_chat("c", said("c", "chats"));
-    app.is_there(
+    app.stands_there(
         "c",
         json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "ready"}),
     );
     // The box is ready at once.
-    app.writes_in("Good morning");
-    app.keys("enter");
+    app.types_there("Good morning");
+    app.strikes("enter");
     let acts = app.acts();
     let [
         MachineAct::Send {
@@ -259,14 +259,14 @@ fn a_chat_there_is_read_and_written_to(cx: &mut TestAppContext) {
         (project, chat.as_deref(), &**text),
         (&None, Some("c"), "Good morning")
     );
-    app.keys("enter");
+    app.strikes("enter");
     assert_eq!(app.acts(), [], "the box is empty again");
     // It works, and is told to stop.
-    app.is_there(
+    app.stands_there(
         "c",
         json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "working"}),
     );
-    app.keys("escape");
+    app.strikes("escape");
     assert!(app.place().is_some(), "a page isn't left by Esc");
 }
 
@@ -280,15 +280,15 @@ fn what_couldnt_be_sent_stands_in_the_box_again(cx: &mut TestAppContext) {
     });
     app.clicks("chat c on Mac mini");
     app.hears_chat("c", said("c", "chats"));
-    app.is_there(
+    app.stands_there(
         "c",
         json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "ready"}),
     );
-    app.writes_in("Good morning");
-    app.keys("enter");
+    app.types_there("Good morning");
+    app.strikes("enter");
     assert_eq!(app.acts().len(), 1);
     *answers.borrow_mut() = Box::new(|_| Ok(Response::Ok));
-    app.keys("enter");
+    app.strikes("enter");
     let acts = app.acts();
     assert!(
         matches!(&acts[..], [MachineAct::Send { text, .. }] if text == "Good morning"),
@@ -311,17 +311,17 @@ fn a_project_there_has_its_threads_beside_its_chat(cx: &mut TestAppContext) {
     app.clicks("thread Fix it there");
     app.hears_chat("fix", said("fix", "there:mini-key:NOTES"));
     assert!(app.sees("back to the threads"));
-    app.writes_in("Go on");
-    app.keys("enter");
+    app.types_there("Go on");
+    app.strikes("enter");
     let acts = app.acts();
     assert!(
         matches!(&acts[..], [MachineAct::Send { chat, .. }] if chat.as_deref() == Some("fix")),
         "{acts:?}"
     );
     // Back to the threads, then ⌘W closes the page.
-    app.keys("escape");
+    app.strikes("escape");
     assert!(app.sees("thread Fix it there"));
-    app.keys("secondary-w");
+    app.strikes("secondary-w");
     assert_eq!(app.place(), None);
 }
 
@@ -345,7 +345,7 @@ fn asks_first(app: &mut Shown, more: Value) -> Answers {
     let answers = app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
     app.clicks("chat c on Mac mini");
     app.hears_chat("c", said("c", "chats"));
-    app.is_there("c", permission(more));
+    app.stands_there("c", permission(more));
     app.acts();
     answers
 }
@@ -423,7 +423,7 @@ fn a_question_there_is_answered_in_words(cx: &mut TestAppContext) {
     app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
     app.clicks("chat c on Mac mini");
     app.hears_chat("c", said("c", "chats"));
-    app.is_there("c", question("q", 0, false));
+    app.stands_there("c", question("q", 0, false));
     app.waits_a_while();
     app.clicks("choice 0");
     if app.sees("send answers") {
@@ -444,7 +444,7 @@ fn a_question_there_is_answered_in_words(cx: &mut TestAppContext) {
     assert_eq!((&**request, option.as_deref()), ("q", Some("choice.0")));
     assert_eq!(words, &None);
     // The next of the two comes under the same name, and is a question of its own.
-    app.is_there("c", question("q", 1, false));
+    app.stands_there("c", question("q", 1, false));
     app.waits_a_while();
     app.clicks("choice 1");
     if app.sees("send answers") {
@@ -456,7 +456,7 @@ fn a_question_there_is_answered_in_words(cx: &mut TestAppContext) {
     };
     assert_eq!(option.as_deref(), Some("choice.1"));
     // And one that is gone takes its form with it.
-    app.is_there(
+    app.stands_there(
         "c",
         json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "working"}),
     );
@@ -471,8 +471,8 @@ fn a_new_chat_there_begins_with_its_first_message(cx: &mut TestAppContext) {
         .update(app.cx, |store, cx| store.begins_there(MINI, cx));
     app.draws();
     assert!(app.place().is_some());
-    app.writes_in("Look around");
-    app.keys("enter");
+    app.types_there("Look around");
+    app.strikes("enter");
     let acts = app.acts();
     let [
         MachineAct::NewChat {
@@ -516,10 +516,10 @@ fn a_project_is_made_there_in_a_folder_of_its(cx: &mut TestAppContext) {
     new_project(&mut app);
     assert!(app.sees("where Mac mini"));
     app.clicks("other folder");
-    app.settles();
+    app.comes_to_rest();
     app.clicks("folder music");
     app.clicks("use folder");
-    app.settles();
+    app.comes_to_rest();
     app.acts();
     // The folder's name does while there is no other.
     app.clicks("create project");
@@ -584,7 +584,7 @@ fn what_was_here_before_comes_back(cx: &mut TestAppContext) {
     app.draws();
     app.clicks("chat c on Mac mini");
     assert_eq!(app.selected(), None);
-    app.keys("secondary-w");
+    app.strikes("secondary-w");
     let panes = |app: &Shown| app.store.read_with(app.cx, |store, _| store.panes());
     assert_eq!(panes(&app), [id("one"), id("two")]);
     assert_eq!(app.selected(), Some(id("one")));
@@ -620,7 +620,7 @@ fn nothing_goes_on_where_nobody_hears_of_it(cx: &mut TestAppContext) {
     one["state"] = json!({"kind": "on"});
     app.hears_machines(vec![machine(one)]);
     assert!(counts(&app), "it is back");
-    app.keys("secondary-w");
+    app.strikes("secondary-w");
     assert!(!counts(&app), "it isn't on the screen");
 }
 
@@ -629,7 +629,7 @@ fn new_project(app: &mut Shown) {
     app.cx.update(|window, cx| {
         crate::project::sheet::new_project_on(&store, Some(MINI.into()), window, cx)
     });
-    app.settles();
+    app.comes_to_rest();
     app.acts();
 }
 
@@ -656,15 +656,15 @@ fn return_makes_a_project_only_when_it_can_be_made(cx: &mut TestAppContext) {
         )),
     });
     new_project(&mut app);
-    app.keys("enter");
-    app.writes_in("Shed");
-    app.keys("enter");
+    app.strikes("enter");
+    app.types_there("Shed");
+    app.strikes("enter");
     assert_eq!(app.acts(), [], "it needs a folder");
     assert!(app.sees("create project"), "and stays open");
     app.clicks("folder code");
-    app.keys("enter");
+    app.strikes("enter");
     assert_eq!(app.acts().len(), 1);
-    app.settles();
+    app.comes_to_rest();
     assert!(app.sees("create project"), "it says why it wasn't made");
 }
 
@@ -674,15 +674,15 @@ fn a_project_that_comes_late_doesnt_open_by_itself(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_machines(vec![machine(json!({}))]);
     new_project(&mut app);
-    app.writes_in("Shed");
+    app.types_there("Shed");
     built::is_on_its_way();
     app.clicks("create project");
     let acts = app.acts();
     let [MachineAct::AddProject { id, .. }] = &acts[..] else {
         panic!("{acts:?}")
     };
-    app.keys("escape");
-    app.settles();
+    app.strikes("escape");
+    app.comes_to_rest();
     assert!(!app.sees("create project"));
     built::arrives();
     let mut made = notes();
@@ -715,13 +715,13 @@ fn return_uses_the_folder_that_was_picked(cx: &mut TestAppContext) {
     });
     new_project(&mut app);
     app.clicks("other folder");
-    app.settles();
-    app.keys("enter");
-    app.settles();
+    app.comes_to_rest();
+    app.strikes("enter");
+    app.comes_to_rest();
     assert!(app.sees("use folder"), "not the whole home folder");
     app.clicks("folder code");
-    app.keys("enter");
-    app.settles();
+    app.strikes("enter");
+    app.comes_to_rest();
     assert!(!app.sees("use folder"));
     app.clicks("create project");
     let acts = app.acts();
@@ -738,13 +738,13 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
         app.view.clone().update_in(app.cx, |view, window, cx| {
             view.new_project(vec![], None, window, cx)
         });
-        app.settles();
+        app.comes_to_rest();
     };
     let answers = app.has_machines(vec![]);
     opens(&mut app);
     assert!(app.sees("project sheet") && !app.sees("where Mac mini"));
-    app.keys("escape");
-    app.settles();
+    app.strikes("escape");
+    app.comes_to_rest();
     app.hears_machines(vec![machine(json!({}))]);
     opens(&mut app);
     assert!(app.sees("where Mac mini") && !app.sees("other folder"));
@@ -762,7 +762,7 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
         )),
     });
     app.clicks("where Mac mini");
-    app.settles();
+    app.comes_to_rest();
     app.acts();
     // Another folder brings its own name, but not over one that was typed.
     app.clicks("folder code");
@@ -774,15 +774,15 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
     };
     assert_eq!(name, "music");
     assert!(icon.as_ref().is_some_and(|icon| icon.starts_with("stamp:")));
-    app.settles();
+    app.comes_to_rest();
     assert!(app.sees("project sheet"), "it says why it couldn't be made");
     // The machine is taken off the list: it is a project here again.
     app.hears_machines(vec![]);
-    app.settles();
+    app.comes_to_rest();
     assert!(app.sees("project sheet") && !app.sees("other folder"));
     built::sent();
     app.clicks("create project");
-    app.settles();
+    app.comes_to_rest();
     let sent = built::sent();
     assert!(
         sent.iter()
@@ -801,18 +801,18 @@ fn return_in_the_search_for_a_folder_makes_no_project(cx: &mut TestAppContext) {
     app.view.clone().update_in(app.cx, |view, window, cx| {
         view.new_project(vec![], None, window, cx)
     });
-    app.settles();
-    app.writes_in("Shed");
+    app.comes_to_rest();
+    app.types_there("Shed");
     let is_made = |it: &Request| matches!(it, Request::NewProject { name, .. } if name == "Shed");
     // (From the name on to the search.)
-    app.keys("tab");
-    app.writes_in("co");
-    app.keys("enter");
-    app.settles();
+    app.strikes("tab");
+    app.types_there("co");
+    app.strikes("enter");
+    app.comes_to_rest();
     let sent = built::sent();
     assert!(!sent.iter().any(is_made), "{sent:?}");
-    app.keys("shift-tab enter");
-    app.settles();
+    app.strikes("shift-tab enter");
+    app.comes_to_rest();
     let sent = built::sent();
     assert!(sent.iter().any(is_made), "{sent:?}");
 }

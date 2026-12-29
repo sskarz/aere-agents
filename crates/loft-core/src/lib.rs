@@ -154,7 +154,7 @@ pub enum BusMsg {
     },
 }
 
-/// The longest name of a project or title of a chat, in characters.
+/// The longest title of a chat, in characters.
 const NAME: usize = 200;
 
 /// How wide a view is laid out when it is loaded with nobody looking yet
@@ -3584,7 +3584,7 @@ impl Core {
         id: &ThreadId,
         title: &str,
     ) -> CoreResult<Response> {
-        let title = title.trim().to_owned();
+        let title = agent_limits::one_line(title, NAME);
         if title.is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
         }

@@ -200,7 +200,15 @@ async fn an_agent_has_only_its_own_project_s_tools_that_are_on() {
 
 async fn new_chat(core: &Arc<Core>) -> ThreadId {
     let harness = HarnessId(HarnessId::FAKE.into());
-    match core.handle(Request::CreateChat { harness }).await.unwrap() {
+    match core
+        .handle(Request::CreateChat {
+            harness,
+            folder: None,
+            own_copy: false,
+        })
+        .await
+        .unwrap()
+    {
         Response::Thread { thread } => thread.id,
         other => panic!("{other:?}"),
     }

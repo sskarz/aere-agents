@@ -154,7 +154,7 @@ impl Shown<'_> {
     }
 
     /// What the engine has to say since.
-    fn catches_up(&mut self, engine: &Rc<RefCell<Engine>>) {
+    fn is_told_all(&mut self, engine: &Rc<RefCell<Engine>>) {
         self.draws();
         loop {
             let news = std::mem::take(&mut engine.borrow_mut().news);
@@ -226,11 +226,11 @@ fn a_project_takes_only_a_name(cx: &mut TestAppContext) {
     assert!(app.has_sheet());
     // Without a name there is none.
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.has_sheet() && engine.borrow().projects.is_empty());
     app.cx.simulate_input("  Trip ");
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(!app.has_sheet());
     let asked = engine.borrow().asked.clone();
     let made = asked.iter().find_map(|request| match request {
@@ -255,11 +255,11 @@ fn what_went_wrong_leaves_the_sheet_as_it_was(cx: &mut TestAppContext) {
     app.clicks("new project");
     app.cx.simulate_input("Taken");
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.has_sheet());
     app.cx.simulate_input(" not");
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(!app.has_sheet());
     assert_eq!(engine.borrow().projects[0].name, "Taken not");
 }
@@ -276,9 +276,9 @@ fn a_folder_names_the_project_and_is_worked_on_as_it_is_best(cx: &mut TestAppCon
     app.view.update_in(app.cx, |view, window, cx| {
         view.new_project(folders.to_vec(), None, window, cx)
     });
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     let asked = engine.borrow().asked.clone();
     let made = asked.iter().find_map(|request| match request {
         Request::NewProject { name, folders, .. } => Some((name.clone(), folders.clone())),
@@ -306,7 +306,7 @@ fn a_folder_that_has_its_project_opens_it(cx: &mut TestAppContext) {
         app.view.update_in(app.cx, |view, window, cx| {
             view.drop_folders(&paths, window, cx)
         });
-        app.catches_up(&engine);
+        app.is_told_all(&engine);
     };
     drops(&mut app, folder.path());
     assert!(!app.has_sheet());
@@ -323,12 +323,12 @@ fn a_project_is_put_away_and_brought_back(cx: &mut TestAppContext) {
     let garden = ProjectId("Garden".into());
     app.store
         .update(app.cx, |s, cx| s.open_project(garden.clone(), cx));
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.cx.debug_bounds("archived projects").is_none());
     assert!(app.cx.debug_bounds("unarchive").is_none());
     app.store
         .update(app.cx, |s, cx| s.archive_project(garden.clone(), cx));
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.cx.debug_bounds("project Garden").is_none());
     assert!(app.cx.debug_bounds("project House").is_some());
     assert!(app.cx.debug_bounds("archived projects").is_some());
@@ -337,7 +337,7 @@ fn a_project_is_put_away_and_brought_back(cx: &mut TestAppContext) {
     app.cx.simulate_input("hello");
     assert_eq!(app.message(COORDINATOR), "");
     app.clicks("unarchive");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.cx.debug_bounds("project Garden").is_some());
     assert!(app.cx.debug_bounds("archived projects").is_none());
     assert!(app.cx.debug_bounds("unarchive").is_none());
@@ -350,12 +350,12 @@ fn its_icon_is_picked_on_its_page(cx: &mut TestAppContext) {
     let garden = ProjectId("Garden".into());
     app.view
         .update(app.cx, |view, cx| view.change_icon(garden, cx));
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     app.clicks("pick Moss");
     // (At once, before the engine said that it is Moss.)
     app.draws();
     app.clicks("pick Leaf");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     let stamp = Stamp {
         shape: StampShape::Leaf,
         ink: StampInk::Moss,
@@ -373,7 +373,7 @@ fn a_chat_outside_projects_works_in_any_folder(cx: &mut TestAppContext) {
     app.cx.simulate_input("sit");
     app.waits(200);
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert_eq!(app.folder_now().as_deref(), Some("/code/site"));
     let is_copy = |engine: &Rc<RefCell<Engine>>| engine.borrow().chats[0].workspace.is_apart();
     assert!(is_copy(&engine), "a repository is worked on in a copy");
@@ -382,16 +382,16 @@ fn a_chat_outside_projects_works_in_any_folder(cx: &mut TestAppContext) {
     app.store.update(app.cx, |s, cx| {
         s.set_chat_folder(blank.clone(), Some("/code/site".into()), Some(false), cx)
     });
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     app.store.update(app.cx, |s, cx| {
         s.set_chat_folder(blank.clone(), Some("/code/other-site".into()), None, cx)
     });
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(!is_copy(&engine));
     // "No folder" is the first in the list.
     app.clicks("chat folder");
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert_eq!(app.folder_now(), None);
 }
 
@@ -410,7 +410,7 @@ fn a_folder_nobody_can_look_at_is_asked_about_once(cx: &mut TestAppContext) {
     app.store.update(app.cx, |s, cx| {
         s.set_chat_folder(id("blank"), Some("/code/broken".into()), Some(false), cx)
     });
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     for _ in 0..5 {
         app.view.update(app.cx, |_, cx| cx.notify());
         app.draws();
@@ -445,7 +445,7 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
     assert!(!has_sent());
     assert_eq!(app.message("blank").trim(), "look around");
     arrives();
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(has_sent());
 }
 
@@ -460,14 +460,14 @@ fn nothing_starts_in_a_project_that_was_put_away(cx: &mut TestAppContext) {
     let begins = |app: &mut Shown, id: Option<ProjectId>| {
         app.view
             .update(app.cx, |view, cx| view.new_thread(id, None, cx));
-        app.catches_up(&engine);
+        app.is_told_all(&engine);
         let is_new = |r: &Request| matches!(r, Request::CreateThread { .. });
         engine.borrow().asked.iter().any(is_new)
     };
     assert!(!begins(&mut app, Some(id.clone())));
     // Also from its own page.
     app.store.update(app.cx, |s, cx| s.open_project(id, cx));
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert_eq!(app.shows(), COORDINATOR);
     assert!(!begins(&mut app, None));
     // Its threads don't ask for the person either.
@@ -493,7 +493,7 @@ fn the_folders_picked_last_are_offered_again(cx: &mut TestAppContext) {
         app.store.update(app.cx, |s, cx| {
             s.set_chat_folder(id("blank"), Some(path.clone()), None, cx)
         });
-        app.catches_up(&engine);
+        app.is_told_all(&engine);
     }
     let last = [4, 6, 5, 3, 2].map(|at| paths[at].clone());
     let recent = |app: &Shown| app.store.read_with(app.cx, |s, _| s.recent_folders());
@@ -532,7 +532,7 @@ fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
     app.view.update_in(app.cx, |view, window, cx| {
         view.new_project(folders.map(String::from).to_vec(), None, window, cx)
     });
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     // The one that can't be looked at isn't there.
     assert!(app.cx.debug_bounds("sheet folder 2").is_some());
     assert!(app.cx.debug_bounds("sheet folder 3").is_none());
@@ -541,7 +541,7 @@ fn folders_keep_their_order_and_go_with_a_key(cx: &mut TestAppContext) {
     app.draws();
     assert!(app.cx.debug_bounds("sheet folder 2").is_none());
     app.clicks("create project");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     let made = engine.borrow().projects[0].clone();
     let folders: Vec<&str> = made.folders.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(made.name, "papers", "the first one names it");
@@ -556,9 +556,9 @@ fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
     app.view.update_in(app.cx, |view, window, cx| {
         view.edit_project(&garden.id, window, cx)
     });
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     app.clicks("create project");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     let asked = engine.borrow().asked.clone();
     let changed = asked.iter().find_map(|request| match request {
         Request::EditProject { folders, name, .. } => Some((folders.clone(), name.clone())),
@@ -577,12 +577,12 @@ fn folders_come_from_the_file_window(cx: &mut TestAppContext) {
     app.clicks("add folder");
     app.cx
         .simulate_path_prompt_response(|_| Some(vec!["/code/site".into(), "/papers".into()]));
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.cx.debug_bounds("sheet folder 1").is_some());
     // Closed without a choice: nothing more, and nothing is said.
     app.clicks("add folder");
     app.cx.simulate_path_prompt_response(|_| None);
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(app.cx.debug_bounds("sheet folder 2").is_none());
     assert_eq!(app.is_told(), 0);
 }
@@ -617,7 +617,7 @@ fn the_keys_never_leave_the_sheet(cx: &mut TestAppContext) {
         app.view.update_in(app.cx, |view, window, cx| {
             view.new_project(folders, None, window, cx)
         });
-        app.catches_up(&engine);
+        app.is_told_all(&engine);
     };
     opens(&mut app, &["/papers", "/music"]);
     app.clicks("sheet folder 0");
@@ -639,7 +639,7 @@ fn the_keys_never_leave_the_sheet(cx: &mut TestAppContext) {
     opens(&mut app, &["/papers"]);
     app.clicks("sheet folder 0");
     app.cx.simulate_keystrokes("enter");
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     assert!(!app.has_sheet());
     assert_eq!(engine.borrow().projects.len(), 1);
 }
@@ -658,7 +658,7 @@ fn the_folder_picked_last_counts(cx: &mut TestAppContext) {
     }
     app.draws();
     arrives();
-    app.catches_up(&engine);
+    app.is_told_all(&engine);
     let asked = engine.borrow().asked.clone();
     let folders = asked.iter().filter_map(|request| match request {
         Request::SetChatFolder { folder, .. } => folder.as_deref(),

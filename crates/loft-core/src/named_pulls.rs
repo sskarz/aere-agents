@@ -5,6 +5,7 @@
 use crate::{Core, CoreResult, lock};
 use loft_protocol::{
     ItemBody, MAX_NAMED_PULLS, NamedPull, PullRequestState, Response, SeenPull, Thread, ThreadId,
+    ThreadWorkspace,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -278,7 +279,7 @@ impl Core {
         from_afar: bool,
     ) -> CoreResult<Response> {
         let thread = self.load_thread(thread)?;
-        let repo = self.repo_of(&thread).await;
+        let repo = self.on_github(&thread).await;
         pulls.truncate(MAX_NAMED_PULLS);
         // A browser elsewhere sees with the person's `gh` what the chat is about, and no other repository of theirs.
         if from_afar {
@@ -376,10 +377,25 @@ impl Core {
     }
 
     /// The one repository on GitHub that the folders of the chat lead to.
-    async fn repo_of(&self, thread: &Thread) -> Option<String> {
+    async fn on_github(&self, thread: &Thread) -> Option<String> {
         let project = self.project(&thread.project_id).ok();
-        let mut folders = vec![PathBuf::from(&thread.cwd)];
-        folders.extend(project.map(|project| PathBuf::from(project.root_path)));
+        let own = || match &thread.folder {
+            Some(folder) => Some(PathBuf::from(folder)),
+            None => project.map(|project| PathBuf::from(project.root_path)),
+        };
+        let mut folders: Vec<_> = match &thread.workspace {
+            ThreadWorkspace::Workbench { parts, .. } => parts
+                .iter()
+                .map(|part| PathBuf::from(&part.folder))
+                .collect(),
+            ThreadWorkspace::NewWorkbench { parts } => {
+                parts.iter().map(|part| PathBuf::from(&part.path)).collect()
+            }
+            _ => [PathBuf::from(&thread.cwd)]
+                .into_iter()
+                .chain(own())
+                .collect(),
+        };
         folders.dedup();
         let mut found: Option<String> = None;
         for folder in folders {

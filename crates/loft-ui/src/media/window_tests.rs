@@ -59,7 +59,7 @@ impl Shown<'_> {
         asked
     }
 
-    fn answers(&mut self, name: &str, item: &str, text: &str) {
+    fn has_said(&mut self, name: &str, item: &str, text: &str) {
         let body = json!({"kind": "assistant_message", "text": text});
         steps(self, name, item, "completed", body);
         self.draws();
@@ -84,12 +84,12 @@ fn pictures_are_looked_for_and_a_press_shows_those_that_wait(cx: &mut TestAppCon
     let asked = app.finds_media();
     app.gets("chat", 3);
     app.opens("chat");
-    app.answers(
+    app.has_said(
         "chat",
         "one",
         &format!("Look ![Mine]({FILE}) here.\n\n- ![One]({ASKS})\n- ![Two]({BESIDE})\n"),
     );
-    app.answers("chat", "two", &format!("![Gone]({GONE}) ![Page]({LINK})"));
+    app.has_said("chat", "two", &format!("![Gone]({GONE}) ![Page]({LINK})"));
     let once = |target: &str| (target.to_owned(), false);
     let all = [GONE, FILE, ASKS, BESIDE, LINK];
     let mut all: Vec<_> = all.into_iter().map(once).collect();
@@ -173,7 +173,7 @@ fn what_nobody_sees_is_not_looked_for(cx: &mut TestAppContext) {
     });
     app.gets("other", 3);
     app.opens("chat");
-    app.answers("other", "hidden", &format!("![Elsewhere]({ASKS})"));
+    app.has_said("other", "hidden", &format!("![Elsewhere]({ASKS})"));
     assert_eq!(sorted(&asked), []);
     app.opens("other");
     app.draws();
@@ -209,7 +209,7 @@ fn the_engine_hears_which_address_the_person_typed(cx: &mut TestAppContext) {
     app.store.update(app.cx, |store, cx| {
         crate::media::typed(store, &ThreadId("chat".into()), &words, cx);
     });
-    app.answers(
+    app.has_said(
         "chat",
         "one",
         &format!("![One]({ASKS})\n\n![Two]({BESIDE})"),
@@ -225,7 +225,7 @@ fn words_that_came_by_a_press_are_not_typed(cx: &mut TestAppContext) {
     let asked = app.finds_media();
     app.gets("chat", 3);
     app.opens("chat");
-    app.answers("chat", "one", &format!("I would show {BESIDE}"));
+    app.has_said("chat", "one", &format!("I would show {BESIDE}"));
     let chat = ThreadId("chat".into());
     let store = app.store.clone();
     app.cx.update(|_, cx| {
@@ -233,7 +233,7 @@ fn words_that_came_by_a_press_are_not_typed(cx: &mut TestAppContext) {
         let sent = format!("> See {ASKS}\n\nand {BESIDE}");
         store.update(cx, |store, cx| crate::media::typed(store, &chat, &sent, cx));
     });
-    app.answers(
+    app.has_said(
         "chat",
         "two",
         &format!("![One]({ASKS})\n\n![Two]({BESIDE})"),
@@ -250,8 +250,8 @@ fn a_picture_in_html_gets_its_room(cx: &mut TestAppContext) {
     app.gets("chat", 3);
     app.opens("chat");
     let text = format!("<img src=\"/work/a&amp;b.png\">\n\n![Gone]({GONE})");
-    app.answers("chat", "one", &text);
-    app.answers("chat", "two", &format!("![Page]({LINK})"));
+    app.has_said("chat", "one", &text);
+    app.has_said("chat", "two", &format!("![Page]({LINK})"));
     let mut top = |what| f32::from(app.cx.debug_bounds(what).unwrap().origin.y);
     let (line, page) = (
         top("media line /work/gone.png"),

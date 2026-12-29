@@ -539,6 +539,8 @@ async fn an_idle_chat_outside_projects_is_only_set_aside() {
     let core = machine.start(FOREVER);
     let create = Request::CreateChat {
         harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
     };
     let Response::Thread { thread } = core.handle(create).await.unwrap() else {
         panic!("no chat")

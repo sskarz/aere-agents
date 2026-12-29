@@ -808,57 +808,31 @@ impl ProjectCard {
     }
 
     fn icon(&self, project: &Project, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let icon = crate::project_icon::badge(project, 50., p);
-        // Its picture is one of the files on this computer.
-        if self.store.read(cx).is_elsewhere() {
-            return icon;
-        }
-        let (view, has_own) = (cx.weak_entity(), project.icon.is_some());
-        Button::new("project-icon")
+        let (view, id) = (cx.weak_entity(), project.id.clone());
+        let pick: crate::project::icon_picker::Pick = std::rc::Rc::new(move |icon, _, cx| {
+            let id = id.clone();
+            _ = view.update(cx, |this, cx| {
+                (this.store).update(cx, |store, cx| store.change_project_icon(id, icon, cx));
+            });
+        });
+        let (stamp, has_picture) = (project.stamp, project.icon.is_some());
+        let icon = Button::new("project-icon")
             .debug_selector(|| "project icon".into())
             .cursor_pointer()
             .ghost()
             .size(px(50.))
             .p_0()
             .tooltip("Icon")
-            .child(icon)
-            .dropdown_menu(move |menu, _, _| {
-                let (picks, resets) = (view.clone(), view.clone());
-                menu.item(
-                    PopupMenuItem::new("Choose Picture…").on_click(move |_, _, cx| {
-                        _ = picks.update(cx, |this, cx| this.pick_icon(cx));
-                    }),
-                )
-                .item(PopupMenuItem::new("Automatic").checked(!has_own).on_click(
-                    move |_, _, cx| {
-                        _ = resets.update(cx, |this, cx| this.set_icon(None, cx));
-                    },
-                ))
+            .child(crate::project_icon::badge(project, 50., p));
+        gpui_kit::component::popover::Popover::new("project-icon-popover")
+            .anchor(gpui_kit::Anchor::TopLeft)
+            .p_0()
+            .trigger(icon)
+            .content(move |_, _, cx| {
+                let p = Palette::of(cx);
+                crate::project::icon_picker::picker(stamp, has_picture, pick.clone(), &p)
             })
             .into_any_element()
-    }
-
-    fn pick_icon(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Use as Icon".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                _ = this.update(cx, |this, cx| this.set_icon(Some(path), cx));
-            }
-        })
-        .detach();
-    }
-
-    fn set_icon(&mut self, path: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let project = self.project.clone();
-        self.store
-            .update(cx, |store, cx| store.set_project_icon(project, path, cx));
     }
 
     fn folders(
