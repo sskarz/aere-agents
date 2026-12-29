@@ -15,6 +15,7 @@ pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
+pub mod open_files;
 mod outbox;
 mod pictures;
 mod reaper;
@@ -193,6 +194,15 @@ impl Daemon {
                     .check_agent_updates
                     .then(|| Arc::new(asker::Asker::new()) as Arc<dyn loft_core::Web>),
                 env_ready: env_ready_rx,
+                // (Tests don't depend on what else this computer does.)
+                turns: if opts.check_agent_updates {
+                    loft_core::TurnRules {
+                        is_short_of_memory: Arc::new(loft_core::is_short_of_memory),
+                        ..Default::default()
+                    }
+                } else {
+                    Default::default()
+                },
                 ..CoreOptions::default()
             },
         );

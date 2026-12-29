@@ -178,7 +178,7 @@ async fn whoever_saw_an_old_card_starts_nothing_twice() {
 }
 
 /// Pressing Start gives a plan's thread no more than the coordinator that
-/// wrote it has, nor more threads.
+/// wrote it has.
 #[tokio::test]
 async fn a_plan_gets_no_more_than_its_coordinator() {
     let lead = Lead::new(toil).await;
@@ -188,17 +188,16 @@ async fn a_plan_gets_no_more_than_its_coordinator() {
     let mode = lead.threads()[0].permission_mode;
     assert_eq!(mode, Some(PermissionMode::ReadOnly));
 
-    for nth in 0..4 {
+    // The others go with one press, however many there are already.
+    for nth in 0..10 {
         assert!(!lead.start(&format!("Part {nth}")).await.is_error);
     }
-    // One place for two.
-    let full = start(&lead.daemon.core, &lead.project, &card, None).await;
-    let full = full.unwrap_err();
-    assert_eq!(full.code, ErrorCode::Unsupported);
-    assert!(full.message.contains("Resolve one first"), "{full:?}");
-    assert_eq!(lead.threads().len(), 6);
-    let started = lead.started();
-    assert_eq!(started.iter().filter(|one| one.is_some()).count(), 2);
+    lead.starts(&card, None).await.unwrap();
+    assert!(lead.started().iter().all(Option::is_some));
+    let threads = lead.threads();
+    assert_eq!(threads.len(), 10 + TITLES.len());
+    let mode = Some(PermissionMode::ReadOnly);
+    assert!(threads.iter().all(|thread| thread.permission_mode == mode));
 }
 
 /// Nor more than it had when it wrote it: the person gave it more for
