@@ -102,11 +102,15 @@ impl Core {
             Some(Seat::Threads) => model.is_some(),
             None => false,
         };
-        let model = model.or_else(|| self.projects_model(&thread));
+        let (model, agent) = match (model, self.projects_model(&thread)) {
+            // What the project has is for the agent the chat had a moment ago.
+            (None, Some(model)) => (Some(model), Some(thread.harness)),
+            (model, _) => (model, agent),
+        };
         self.thread_call(id, |reply| ThreadCmd::SetModel {
             model,
             own_model,
-            agent: Some(thread.harness.clone()),
+            agent,
             reply,
         })
         .await

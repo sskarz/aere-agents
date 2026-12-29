@@ -23,8 +23,8 @@ fn offers(models: &[(&str, &str, &str)]) -> Vec<ModelInfo> {
 }
 
 impl Shown<'_> {
-    /// Claude Code coordinates, OpenCode is there too, and both have said
-    /// which models they have.
+    /// Claude Code coordinates, OpenCode is there too, both have said which
+    /// models they have, and Codex isn't set up.
     fn has_agents(&mut self) {
         self.store.update(self.cx, |store, cx| {
             let opus = ("opus", "Opus 5.6", "For complex work");
@@ -35,9 +35,9 @@ impl Shown<'_> {
                 (agent("opencode"), offers(&open)),
             ]
             .into();
-            store.harness_status = ["claude", "opencode"]
-                .map(|id| {
-                    let is_there = json!({"installed": true});
+            store.harness_status = [("claude", true), ("codex", false), ("opencode", true)]
+                .map(|(id, is_there)| {
+                    let is_there = json!({"installed": is_there});
                     (agent(id), read::<loft_protocol::HarnessStatus>(is_there))
                 })
                 .into();
@@ -81,6 +81,8 @@ impl Shown<'_> {
     fn picks(&mut self, row: &'static str, keys: &str) -> ProjectDefaults {
         self.clicks(row);
         self.plays(1_000);
+        // (The menu may have come under the pointer.)
+        self.leaves_the_list();
         self.cx.simulate_keystrokes(keys);
         self.draws();
         let asked = built::sent()
@@ -117,7 +119,8 @@ fn a_pick_for_threads_is_their_agent_and_model(cx: &mut TestAppContext) {
     let picked = app.picks("threads-model", "down down down enter");
     assert_eq!(picked.agent, Some(agent("claude")));
     assert_eq!(picked.model.as_deref(), Some("sonnet"));
-    let picked = app.picks("threads-model", "down down down down right down down enter");
+    // (Their list opens towards the middle of the window.)
+    let picked = app.picks("threads-model", "down down down down left down enter");
     assert_eq!(picked.agent, Some(agent("opencode")));
     assert_eq!(picked.model.as_deref(), Some("maker/deep"));
     assert_eq!(

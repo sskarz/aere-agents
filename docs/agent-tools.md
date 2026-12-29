@@ -10,7 +10,7 @@
 
 Artifacts are `create_artifact` `update_artifact` `edit_artifact` `list_artifacts` `read_artifact`. An agent whose own question tool doesn't reach Aere also gets `ask_person` in a project, and a chat that goes on from an earlier one gets `earlier_chat`.
 
-`recorded/tools` holds the lists as the Mac app writes them (`tools/context-budget/fixtures` in sskarz/aere-browser at `9868185c`). A test holds ours to the same bytes. The browser's tools stand at the front of those lists, and are not ours.
+`recorded/tools` holds the lists as the Mac app writes them (`tools/context-budget/fixtures` in sskarz/aere-browser at `de509ab2`). A test holds ours to the same bytes. The browser's tools stand at the front of those lists, and are not ours.
 
 ## What changed from the Mac app
 
@@ -45,7 +45,7 @@ agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
 | `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Chats that have a view of theirs still show it. |
-| `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn't set up is refused in words. |
+| `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn’t set up is refused in words. Left out, it is the project’s own for threads, with its model (`loft_protocol::project_models`): the person picked both, and no other one takes over unasked. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
 These have nothing of ours beside them:

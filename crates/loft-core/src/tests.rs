@@ -8262,7 +8262,8 @@ async fn a_sessions_modes_are_offered() {
     s.says(vec![loft_harness::HarnessEvent::ModesAvailable(vec![here])]);
     p.until(|t, _| {
         let own = t.harness_sessions.get(HarnessId::CODEX);
-        own.is_some_and(|s| s.modes.len() == 1)
+        let ids = own.map(|s| s.modes.iter().filter_map(|m| m.id.as_deref()).collect());
+        ids.is_some_and(|ids: Vec<_>| ids == ["only here"])
     })
     .await;
     pick(&p, None, Some("only here")).await.unwrap();
