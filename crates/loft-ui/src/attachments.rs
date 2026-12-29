@@ -24,6 +24,7 @@ const MAX_FILE: u64 = 50 * 1024 * 1024;
 /// The largest one that is sent as bytes (the daemon takes no more). One on this computer goes by its path.
 const MAX_BYTES: usize = 20 * 1024 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ONLY_PHOTOS: &str = "Only pictures go in with Photos. Use Files for the others.";
 pub(crate) const TOO_MANY: &str = "One message can carry up to 10 files.";
 
