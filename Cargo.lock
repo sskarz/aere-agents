@@ -298,6 +298,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-servers"
+version = "0.0.0"
+dependencies = [
+ "loft-config",
+ "loft-harness",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+ "url",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aere-steps"
 version = "0.0.0"
 dependencies = [
