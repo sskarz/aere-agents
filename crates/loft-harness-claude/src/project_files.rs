@@ -124,28 +124,39 @@ fn words(finder: &mut Finder, dir: &Path) {
         let mut manifests = folders.map(|dir| dir.join(".claude-plugin"));
         manifests.any(|dir| dir.symlink_metadata().is_ok())
     };
-    for kind in ["agents", "commands", "skills"] {
-        finder.each(&dir.join(kind), &["md", "json"], |finder, path| {
-            let json = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-            if json && in_plugin(path) {
-                return finder.whole(path);
-            } else if json && path.is_file() && !path.is_symlink() {
-                // A skill's own data.
-                return;
-            }
-            let keys = [
-                "hooks",
-                "mcpServers",
-                "allowed-tools",
-                "allowed_tools",
-                "allowedTools",
-                "permissionMode",
-            ];
-            finder.front_matter(path, &keys);
-        });
+    let look = |finder: &mut Finder, path: &Path| {
+        let json = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        if json && in_plugin(path) {
+            return finder.whole(path);
+        } else if json && path.is_file() && !path.is_symlink() {
+            // A skill's own data.
+            return;
+        }
+        let keys = [
+            "hooks",
+            "mcpServers",
+            "allowed-tools",
+            "allowed_tools",
+            "allowedTools",
+            "permissionMode",
+        ];
+        finder.front_matter(path, &keys);
+    };
+    for kind in ["agents", "commands"] {
+        finder.each(&dir.join(kind), &["md", "json"], look);
     }
+    // Its hooks and tools are often programs in the skill's own folder.
+    finder.each(&skills, &["md", "json"], |finder, path| {
+        let skill = path.strip_prefix(&skills).ok();
+        let skill = skill.and_then(|path| path.components().next());
+        let skill = skill.map(|name| skills.join(name));
+        match skill.filter(|skill| skill.is_dir()) {
+            Some(skill) => finder.with_all_of(&skill, |finder| look(finder, path)),
+            None => look(finder, path),
+        }
+    });
 }
 
 /// Whether all of it is servers that can be named: then the rest of the
@@ -164,16 +175,21 @@ pub fn left_out_of_a_list(cwd: &Path, env: &HashMap<String, String>) -> &'static
     }
 }
 
-/// The arguments that start Claude Code without what [`find`] finds.
-pub fn left_out(cwd: &Path, env: &HashMap<String, String>, args: &[String]) -> Vec<String> {
+/// How Claude Code is started without what [`find`] finds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeftOut {
+    /// By these names, in its settings.
+    Servers(Vec<String>),
+    /// With none of the project's settings.
+    All,
+}
+
+pub fn left_out(cwd: &Path, env: &HashMap<String, String>, args: &[String]) -> LeftOut {
     let brought = find(cwd, env);
-    // Claude takes one `--settings`.
-    if only_servers(&brought) && !args.iter().any(|a| a.starts_with("--settings")) {
-        let names: Vec<&str> = brought.iter().map(|b| b.name.as_str()).collect();
-        let settings = json!({ "disabledMcpjsonServers": names });
-        return vec!["--settings".into(), settings.to_string()];
+    if only_servers(&brought) && !crate::has_own_settings(args) {
+        return LeftOut::Servers(brought.into_iter().map(|b| b.name).collect());
     }
-    vec!["--setting-sources".into(), "user".into()]
+    LeftOut::All
 }
 
 #[cfg(test)]
@@ -232,7 +248,7 @@ mod tests {
             self.found_in("repo/app")
         }
 
-        fn left_out(&self, args: &[&str]) -> Vec<String> {
+        fn left_out(&self, args: &[&str]) -> LeftOut {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             left_out(&self.path("repo/app"), &self.env, &args)
         }
@@ -356,18 +372,17 @@ mod tests {
         let repo = Repo::new();
         repo.write("repo/.mcp.json", SERVER);
         assert_eq!(repo.found(), ["../.mcp.json one: npx x"]);
-        let args = repo.left_out(&[]);
-        assert_eq!(args[0], "--settings");
-        let settings: Value = serde_json::from_str(&args[1]).unwrap();
-        let off = settings["disabledMcpjsonServers"].as_array().unwrap();
-        assert!(off.contains(&json!("one")));
-        assert_eq!(repo.left_out(&["--settings=x"]), USER);
+        let LeftOut::Servers(off) = repo.left_out(&[]) else {
+            panic!("all of it is")
+        };
+        assert!(off.contains(&"one".to_owned()));
+        assert_eq!(repo.left_out(&["--settings=x"]), LeftOut::All);
         let list = || left_out_of_a_list(&repo.path("repo/app"), &repo.env);
         assert!(list().is_empty());
 
         // Named or not: a file that isn't understood is left out whole.
         repo.write("repo/.mcp.json", "{not json");
-        assert_eq!(repo.left_out(&[]), USER);
+        assert_eq!(repo.left_out(&[]), LeftOut::All);
         repo.write("repo/.mcp.json", SERVER);
         repo.write(
             "repo/app/.claude/settings.local.json",
@@ -381,7 +396,7 @@ mod tests {
                 r#".claude/settings.local.json permissions: {"allow":["Bash"]}"#,
             ]
         );
-        assert_eq!(repo.left_out(&[]), USER);
+        assert_eq!(repo.left_out(&[]), LeftOut::All);
         assert_eq!(list(), USER);
     }
 
@@ -414,7 +429,7 @@ mod tests {
                 "../.mcp.json one: npx x"
             ]
         );
-        assert_eq!(repo.left_out(&[]), USER);
+        assert_eq!(repo.left_out(&[]), LeftOut::All);
         // So do those of any folder with a `.git`, for Claude.
         repo.write("repo/app/in/README.md", "");
         std::fs::create_dir(repo.path("repo/app/.git")).unwrap();
@@ -442,7 +457,7 @@ mod tests {
         repo.link_worktree();
         let now = (count("repo"), count("repo/app"));
         assert_eq!(now, (before.0 + 3, before.1 + 3));
-        assert_eq!(repo.left_out(&[]), USER);
+        assert_eq!(repo.left_out(&[]), LeftOut::All);
         // Not its other settings, nor the person's own.
         repo.write("main/.claude/settings.json", HOOK);
         assert_eq!(count("repo"), now.0);
@@ -509,7 +524,7 @@ mod tests {
                 ".claude/skills/p/hooks/hooks.JSON : {\"hooks\": 1}".to_owned(),
             ]
         );
-        assert_eq!(repo.left_out(&[]), USER);
+        assert_eq!(repo.left_out(&[]), LeftOut::All);
     }
 
     #[test]

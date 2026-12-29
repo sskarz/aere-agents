@@ -409,6 +409,8 @@ pub struct Core {
     /// Threads to carry on when their usage limit resets, and when that is
     /// (`limits.rs`).
     limit_resumes: Mutex<HashMap<ThreadId, i64>>,
+    /// What the person gave their projects, that agents who run have.
+    agents_folders: Mutex<HashMap<ThreadId, Vec<PathBuf>>>,
     limit_wake: Arc<tokio::sync::Notify>,
     /// The id the next queued message gets.
     queued_ids: std::sync::atomic::AtomicU64,
@@ -640,6 +642,7 @@ impl Core {
             config_rev: tokio::sync::watch::channel(0).0,
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
+            agents_folders: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),

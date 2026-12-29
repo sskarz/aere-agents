@@ -76,7 +76,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `interrupt` | |
 | `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a rule is made, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
-| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then |
+| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then. In a coordinator's chat it is the one its project has for coordinators, as it is here |
 | `set_effort` | The same |
 | `set_permission_mode` | It says whose mode was picked, and is refused if the thread has another agent by then. A phone: only modes of Claude Code and Codex known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
 | `set_thread_workspace` | For a new chat |
@@ -103,7 +103,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `make_artifact_latest` | As a new version |
 | `delete_artifact` | |
 
-Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting but one: a phone turns off and on whether chats outside projects remember (`Core::set_chats_remember`).
+Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting but two: a phone turns off and on whether chats outside projects remember (`Core::set_chats_remember`), and the model it picks for a coordinator stays with the project.
 
 A phone also sees what agents made: in every project and in the chats outside projects, with the versions, and what a chat it looks at has a card of. That is read through `crates/loft-core/src/device_shelf.rs`, not with a request. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk.
 

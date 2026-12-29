@@ -64,12 +64,58 @@ impl Brings {
     }
 }
 
+/// What the person said in one chat, to each list by itself.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Answers {
+    harness: Option<HarnessId>,
+    said: Vec<(Vec<Brought>, bool)>,
+}
+
+impl Answers {
+    pub fn add(&mut self, harness: &HarnessId, brings: &Brings, is_yes: bool) {
+        if self.harness.as_ref() != Some(harness) {
+            *self = Self::default();
+            self.harness = Some(harness.clone());
+        }
+        for list in brings.lists() {
+            self.said.retain(|(said, _)| said != list);
+            self.said.push((list.to_vec(), is_yes));
+        }
+    }
+
+    pub fn to(&self, harness: &HarnessId, brought: &[Brought]) -> Option<bool> {
+        let mut said = self.said.iter();
+        let said = said.find(|(list, _)| list == brought)?;
+        (self.harness.as_ref() == Some(harness)).then_some(said.1)
+    }
+
+    /// Those to what may change without a trace were for one start.
+    pub fn used(&mut self) {
+        self.said.retain(|(list, _)| print_of(list).is_some());
+    }
+}
+
 /// Where the answers are kept: apart from the project's commands.
 fn key(project: &ProjectId, harness: &HarnessId) -> String {
     format!("{project}/{harness}")
 }
 
 impl Core {
+    /// Whether the agent may start or allow it, as far as that was asked:
+    /// first of all in this chat, where a no holds whatever is said in
+    /// others.
+    pub(crate) fn files_answer(
+        &self,
+        project: &ProjectId,
+        harness: &HarnessId,
+        here: &Answers,
+        brought: &[Brought],
+    ) -> Option<bool> {
+        let approved = || self.files_approved(project, harness, brought);
+        here.to(harness, brought)
+            .or_else(|| approved().then_some(true))
+    }
+
     pub(crate) fn files_approved(
         &self,
         project: &ProjectId,
@@ -77,16 +123,6 @@ impl Core {
         brought: &[Brought],
     ) -> bool {
         print_of(brought).is_some_and(|print| self.is_allowed(&key(project, harness), &print))
-    }
-
-    pub(crate) fn all_approved(
-        &self,
-        project: &ProjectId,
-        harness: &HarnessId,
-        brings: &Brings,
-    ) -> bool {
-        let mut lists = brings.lists();
-        lists.all(|brought| self.files_approved(project, harness, brought))
     }
 
     /// Remember the yes to all of it.
@@ -180,9 +216,8 @@ pub(crate) fn request(
             } else {
                 format!("{} · {}", b.file, b.name)
             };
-            // Whether that is all there is to see of it.
-            let is_all = b.whole.as_ref() == Some(&b.what);
-            serde_json::json!([name, b.what, is_all])
+            // Last, whether that is all there is to see of it.
+            serde_json::json!([name, b.what, !b.is_cut])
         })
         .collect();
     let without = brings.can_be_left_out(harness);
@@ -868,6 +903,7 @@ mod tests {
             name: name.into(),
             what: "the same".into(),
             whole: whole.map(str::to_owned),
+            is_cut: false,
         };
         let (project, agent) = (ProjectId::new(), HarnessId::claude());
         let yes = [one("a", Some("x")), one("b", Some("y"))];
@@ -905,6 +941,7 @@ mod tests {
             name: String::new(),
             what: "x".into(),
             whole: Some("x".into()),
+            is_cut: false,
         };
         let asks = |needs_them, brings: &Brings| {
             let agent = Agent {

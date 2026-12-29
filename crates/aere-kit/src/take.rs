@@ -161,7 +161,8 @@ pub(crate) fn take(folder: &Dir, called: &str, reads: As) -> Result<Vec<Entry>, 
 /// (Agents look for skills in every folder of one too.)
 fn is_a_skill_s(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.eq_ignore_ascii_case("SKILL.md")
+    // As a disk does that takes `ſ` for `s`.
+    name.to_uppercase().to_lowercase() == "skill.md"
 }
 
 /// Whether every SKILL.md is one to be read, not run.

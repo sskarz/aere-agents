@@ -301,6 +301,8 @@ fn the_top_of_a_skill_is_never_a_program() {
     for (file, text) in [
         ("within/SKILL.md", program.to_owned()),
         ("within/skill.md", format!("\u{feff}{program}")),
+        ("within/\u{17f}KILL.md", program.to_owned()),
+        ("within/S\u{212a}ILL.md", program.to_owned()),
         ("within/SKILL.md", program.replace("---js", "--- js")),
         // Ends of lines and blanks that not all agents take for such.
         ("within/SKILL.md", program.replace("---js", "---\rjs")),
@@ -539,6 +541,7 @@ fn instructions_as_a_file() {
     let file = |text: &str| t.copies.instructions(t.project, text).unwrap().0;
     let tabs = file("Use tabs.");
     assert_eq!(fs::read_to_string(&tabs).unwrap(), "Use tabs.");
+    assert!(fs::metadata(&tabs).unwrap().permissions().readonly());
     write_over(&tabs, "Use spaces.");
     assert_eq!(file("Use tabs."), tabs);
     assert_eq!(fs::read_to_string(&tabs).unwrap(), "Use tabs.");
@@ -633,10 +636,12 @@ fn chats_that_start_together_share_a_copy() {
     let t = Try::new();
     t.kit().add_skill(&t.skill("one"), None).unwrap();
     let given = t.given();
+    let start = std::sync::Barrier::new(8);
     std::thread::scope(|scope| {
         let all: Vec<_> = (0..8)
             .map(|_| {
                 scope.spawn(|| {
+                    start.wait();
                     t.copies
                         .skills(t.project, &given, Layout::Claude)
                         .unwrap()

@@ -122,8 +122,17 @@ impl Harness for CodexHarness {
         &self,
         _: &std::path::Path,
         _: &std::collections::HashMap<String, String>,
+        _: &[String],
     ) -> Vec<Brought> {
         Vec::new()
+    }
+
+    fn skill_files(
+        &self,
+        root: &std::path::Path,
+        _: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::of_skills(root)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {

@@ -12,10 +12,14 @@ use std::path::Path;
 /// Settings as JSON, which OpenCode adds to those of its files.
 pub const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 
-/// Whether OpenCode can be let into `folder`: in its rules these stand for
-/// any letters, so it would be let into others too.
+/// Whether OpenCode can be let into `folder`: in its rules some of these
+/// stand for any letters, so it would be let into others too, and what comes
+/// after the others it fills in.
 pub fn is_plain(folder: &Path) -> bool {
-    !folder.to_string_lossy().contains(['*', '?'])
+    let folder = folder.to_string_lossy();
+    !["*", "?", "{env:", "{file:"]
+        .iter()
+        .any(|odd| folder.contains(odd))
 }
 
 /// The project's words and skills, and `rules` about folders (added to those

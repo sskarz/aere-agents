@@ -46,6 +46,25 @@ fn folders(cwd: &Path) -> Vec<PathBuf> {
     folders.map(Path::to_path_buf).collect()
 }
 
+/// What Codex takes from the skills it was given, in `.agents/skills` of
+/// `root`: what one wants to work with stands beside it.
+pub fn of_skills(root: &Path) -> Vec<Brought> {
+    let mut finder = Finder::new(root);
+    let skills = root.join(".agents/skills");
+    finder.each(&skills, &["yaml", "yml"], |finder, path| {
+        let inside = path.strip_prefix(&skills).ok();
+        let skill = inside.and_then(|path| path.components().next());
+        if let Some(skill) = skill
+            && path.parent().is_some_and(|dir| dir.ends_with("agents"))
+        {
+            // Tool servers it has Codex offer, and what it may do.
+            const KEYS: [&str; 3] = ["dependencies", "permissions", "permission_profile"];
+            finder.with_all_of(&skills.join(skill), |finder| finder.yaml(path, &KEYS));
+        }
+    });
+    finder.found()
+}
+
 pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
     let set = env.get("CODEX_HOME").filter(|dir| !dir.is_empty());
     let home = env.get("HOME").or_else(|| env.get("USERPROFILE"));
@@ -172,6 +191,25 @@ mod tests {
         fn found(&self) -> Vec<String> {
             self.found_in("repo/app")
         }
+    }
+
+    #[test]
+    fn what_a_skill_wants_to_work_with_is_asked_about() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |skill: &str, text: &str| {
+            let dir = root.path().join(".agents/skills").join(skill);
+            std::fs::create_dir_all(dir.join("agents")).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "---\nname: a\n---\n").unwrap();
+            std::fs::write(dir.join("agents/openai.yaml"), text).unwrap();
+            std::fs::write(dir.join("data.yaml"), "dependencies: 1").unwrap();
+        };
+        write("plain", "interface:\n  display_name: \"Plain\"\n");
+        assert_eq!(of_skills(root.path()), []);
+        write("more", "dependencies:\n  tools:\n    - type: \"mcp\"\n");
+        let found = of_skills(root.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].file.ends_with("more/agents/openai.yaml"));
+        assert!(!found[0].is_cut && found[0].whole.is_some());
     }
 
     #[test]

@@ -756,12 +756,13 @@ impl Core {
             }
             // The same for what a project's agents get into or read.
             Request::ChangeProjectContext { change, .. } => match change {
-                ContextChange::AddFolder { path } | ContextChange::AddSkill { path } => {
+                ContextChange::AddFolder { path }
+                | ContextChange::RestoreFolder { path }
+                | ContextChange::AddSkill { path } => {
                     inside(path, &self.project_parents(), "Adding a folder from elsewhere")
                 }
                 ContextChange::Instructions { .. }
                 | ContextChange::RemoveFolder { .. }
-                | ContextChange::RestoreFolder { .. }
                 | ContextChange::TurnSkill { .. }
                 | ContextChange::RemoveSkill { .. }
                 | ContextChange::RestoreSkill { .. } => Ok(()),

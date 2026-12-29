@@ -465,10 +465,20 @@ pub trait Harness: Send + Sync + 'static {
         Vec::new()
     }
     /// The same of a folder the person gave the project beside its own
-    /// ([`Given`]), or of the copy of its skills. As project files when it
-    /// isn't known to take less from there.
-    fn folder_files(&self, folder: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+    /// ([`Given`]), for an agent started with the person's own `args`. As
+    /// project files when it isn't known to take less from there.
+    fn folder_files(
+        &self,
+        folder: &Path,
+        env: &HashMap<String, String>,
+        _args: &[String],
+    ) -> Vec<Brought> {
         self.project_files(folder, env)
+    }
+    /// The same of the copy of its skills, whose [`given::Skills::root`] is
+    /// `root`.
+    fn skill_files(&self, root: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        self.project_files(root, env)
     }
     /// Whether the agent can be started without what they bring
     /// ([`ProjectFiles::LeftOut`]).

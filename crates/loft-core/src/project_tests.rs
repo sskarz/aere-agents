@@ -132,6 +132,8 @@ struct Log {
     decided: HashMap<String, DecisionKind>,
     /// The models each agent has.
     offers: HashMap<&'static str, Vec<ModelInfo>>,
+    /// How often each was asked for them.
+    asked_for_models: HashMap<&'static str, usize>,
     /// The agents that were started, each with its model, and the models
     /// they were given while they ran.
     ran_on: Vec<(&'static str, Option<String>)>,
@@ -275,7 +277,9 @@ impl Harness for StandIn {
         _: &HashMap<String, String>,
         _: Option<PathBuf>,
     ) -> anyhow::Result<loft_harness::Offered> {
-        let models = crate::lock(&self.log).offers.get(self.id).cloned();
+        let mut log = crate::lock(&self.log);
+        *log.asked_for_models.entry(self.id).or_default() += 1;
+        let models = log.offers.get(self.id).cloned();
         Ok(loft_harness::Offered {
             models: models.unwrap_or_default(),
             modes: Vec::new(),

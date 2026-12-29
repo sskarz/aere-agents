@@ -165,7 +165,9 @@ fn agents(project: &Project, store: &AppStore) -> (Agent, Vec<Agent>) {
 
 /// What a row's button says, and the line beside it.
 fn row(seat: Seat, agent: &Agent, defaults: &ProjectDefaults) -> (String, String) {
-    let Agent { id, name, offers, .. } = agent;
+    let Agent {
+        id, name, offers, ..
+    } = agent;
     let picked = defaults.picked(seat, id);
     let its_own = || format!("{name}’s own");
     if offers.is_empty() {
@@ -214,7 +216,9 @@ impl List {
     /// Automatic and what `agent` lists. One of all is ticked, where the
     /// agent `is_used`.
     fn models(&self, mut menu: PopupMenu, agent: &Agent, is_used: bool) -> PopupMenu {
-        let Agent { id, name, offers, .. } = agent;
+        let Agent {
+            id, name, offers, ..
+        } = agent;
         let picked = self.defaults.picked(self.seat, id);
         let picked = picked.filter(|picked| offers.is_empty() || offered(offers, picked).is_some());
         let first = match automatic(self.seat, id, offers) {

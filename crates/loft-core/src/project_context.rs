@@ -5,16 +5,19 @@
 //!
 //! An agent is given it as it starts. One that runs goes on with what it had.
 
+use crate::project_files::Answers;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal};
 use aere_kit::{Copies, Held, Kit, Kits, Layout, Refusal, Removed};
 use loft_harness::given::{Given, Instructions, Skills, SkillsIn, Words, goes_without};
 use loft_harness::{Brought, Harness};
 use loft_protocol::{
-    ContextChange, Event, Project, ProjectContext, ProjectFolder, ProjectId, ProjectSkill, Response,
+    ContextChange, Event, Project, ProjectContext, ProjectFolder, ProjectId, ProjectSkill,
+    Response, Thread, ThreadId,
 };
 use loft_store::now_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Where it all is.
@@ -44,8 +47,8 @@ fn refused(why: Refusal) -> ErrorBody {
 #[derive(Debug, Default)]
 pub(crate) struct Gives {
     pub given: Given,
-    /// What the agent would start or allow by itself because of it: a list
-    /// for each folder and each skill. The person is asked first.
+    /// What the agent would start or allow by itself because of it, but for
+    /// what the person agreed to: a list for each folder and each skill.
     pub brings: Vec<Vec<Brought>>,
     /// What it gets when they say no: all but those.
     pub without: Given,
@@ -54,27 +57,42 @@ pub(crate) struct Gives {
     pub held: Vec<Held>,
 }
 
+/// What a running agent has of it, for as long as this is kept.
+pub(crate) struct GivenNow {
+    core: std::sync::Weak<Core>,
+    thread: ThreadId,
+    _copies: Vec<Held>,
+}
+
+impl Drop for GivenNow {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.upgrade() {
+            crate::lock(&core.agents_folders).remove(&self.thread);
+        }
+    }
+}
+
 /// Who it is for.
 struct For<'a> {
     harness: &'a dyn Harness,
     env: &'a HashMap<String, String>,
+    /// The person's own for this agent.
+    args: &'a [String],
     project: Uuid,
     /// Aere's own folder.
     closed: Option<&'a Path>,
 }
 
 impl For<'_> {
-    /// What the agent takes from `folder`, by names as `named` has them.
-    fn brought(&self, folder: &Path, named: impl Fn(&str) -> String) -> Vec<Brought> {
-        let mut brought = self.harness.folder_files(folder, self.env);
+    /// What the agent takes from a folder the person gave.
+    fn of_folder(&self, folder: &Path) -> Vec<Brought> {
+        let mut brought = self.harness.folder_files(folder, self.env, self.args);
         for b in &mut brought {
-            b.file = named(&b.file);
+            b.file = folder.join(&b.file).to_string_lossy().into_owned();
         }
         brought
     }
-}
 
-impl For<'_> {
     /// The same of a copy of skills, by the skill it is in. One without a
     /// name is about all of them.
     fn of_skills(&self, skills: &Skills) -> Vec<(String, Vec<Brought>)> {
@@ -88,7 +106,8 @@ impl For<'_> {
             None => file.to_owned(),
         };
         let mut by_skill: Vec<(String, Vec<Brought>)> = Vec::new();
-        for brought in self.brought(&skills.root, named) {
+        for mut brought in self.harness.skill_files(&skills.root, self.env) {
+            brought.file = named(&brought.file);
             let file = brought.file.strip_prefix("skills/");
             let skill = file.and_then(|file| file.split_once('/'));
             let skill = skill.map(|(id, _)| id).unwrap_or_default();
@@ -101,7 +120,8 @@ impl For<'_> {
     }
 }
 
-fn gives(kit: &Kit, copies: &Copies, to: &For) -> Gives {
+/// `is_fine`: what the person agreed to already.
+fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> bool) -> Gives {
     let (takes, project) = (to.harness.takes(), to.project);
     let agent = crate::forks::harness_display(&to.harness.id());
     let mut gives = Gives::default();
@@ -151,8 +171,8 @@ fn gives(kit: &Kit, copies: &Copies, to: &For) -> Gives {
     }
     for folder in folders.into_iter().filter(|_| takes.folders) {
         let path = folder.path;
-        let brought = to.brought(&path, |file| path.join(file).to_string_lossy().into_owned());
-        if brought.is_empty() {
+        let brought = to.of_folder(&path);
+        if is_fine(&brought) {
             gives.without.folders.push(path.clone());
         } else {
             gives.brings.push(brought);
@@ -196,7 +216,8 @@ fn gives(kit: &Kit, copies: &Copies, to: &For) -> Gives {
                 Ok((skills, left_out)) => {
                     left_out.into_iter().for_each(|why| or_say(Refusal(why)));
                     let brings = (skills.as_ref()).map(|skills| to.of_skills(skills));
-                    let brings = brings.unwrap_or_default();
+                    let mut brings = brings.unwrap_or_default();
+                    brings.retain(|(_, brought)| !is_fine(brought));
                     // Asked for only what is left when the person says no.
                     if !brings.is_empty() {
                         on.retain(|(id, _)| {
@@ -221,8 +242,14 @@ fn gives(kit: &Kit, copies: &Copies, to: &For) -> Gives {
 }
 
 impl Core {
-    /// What an agent that starts in `project` is given. Blocking.
-    pub(crate) fn given(&self, harness: &dyn Harness, project: &ProjectId) -> Gives {
+    /// What an agent that starts in `project` is given, after what the person
+    /// said in its chat. Blocking.
+    pub(crate) fn given(
+        &self,
+        harness: &dyn Harness,
+        project: &ProjectId,
+        answers: &Answers,
+    ) -> Gives {
         let has_none = |project: &Project| self.is_chats(project);
         let Some(places) = &self.places else {
             return Gives::default();
@@ -237,10 +264,40 @@ impl Core {
         let to = For {
             harness,
             env: &crate::agent_env(&self.env(), &hcfg),
+            args: &hcfg.extra_args,
             project: id,
             closed: self.closed_home(),
         };
-        gives(&places.kits.of(id), &places.copies, &to)
+        let is_fine = |brought: &[Brought]| {
+            let said = || self.files_answer(project, &harness.id(), answers, brought);
+            brought.is_empty() || said() == Some(true)
+        };
+        gives(&places.kits.of(id), &places.copies, &to, &is_fine)
+    }
+
+    /// The thread's agent started with `folders`.
+    pub(crate) fn agent_has(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        folders: Vec<PathBuf>,
+        copies: Vec<Held>,
+    ) -> GivenNow {
+        crate::lock(&self.agents_folders).insert(thread.clone(), folders);
+        GivenNow {
+            core: Arc::downgrade(self),
+            thread: thread.clone(),
+            _copies: copies,
+        }
+    }
+
+    /// The folders the person gave the project beside its own, that the
+    /// thread's agent was started with.
+    pub(crate) fn agents_folders(&self, thread: &Thread) -> Vec<PathBuf> {
+        let has = crate::lock(&self.agents_folders).get(&thread.id).cloned();
+        let has = has.unwrap_or_default();
+        let mut given = self.given_folders(&thread.project_id);
+        given.retain(|folder| has.contains(folder));
+        given
     }
 
     /// Aere's own folder.

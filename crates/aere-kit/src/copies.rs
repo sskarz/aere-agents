@@ -114,6 +114,9 @@ impl Copies {
         skills: &[(String, PathBuf)],
         layout: Layout,
     ) -> Result<Made, Refusal> {
+        // First of all: chats that start together don't all have it in memory.
+        let of = self.of(project);
+        let mut chats = lock(&of);
         let mut made = Made::default();
         let mut good = Set::new();
         for (name, folder) in skills {
@@ -125,8 +128,6 @@ impl Copies {
         if good.is_empty() {
             return Ok(made);
         }
-        let of = self.of(project);
-        let mut chats = lock(&of);
         let home = self.home(project)?;
         let root = home.join(format!("{}-{}", fingerprint(&mut good), layout.name()));
         if !is_whole(&root, layout) {

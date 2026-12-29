@@ -152,8 +152,21 @@ impl Harness for ClaudeHarness {
         &self,
         folder: &std::path::Path,
         env: &std::collections::HashMap<String, String>,
+        args: &[String],
     ) -> Vec<Brought> {
-        project_files::of_a_folder(folder, env)
+        match has_own_settings(args) {
+            true => project_files::of_a_folder(folder, env),
+            // It may work there, and takes nothing from it.
+            false => Vec::new(),
+        }
+    }
+
+    fn skill_files(
+        &self,
+        root: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::of_a_folder(root, env)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -439,25 +452,53 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     if let Some(folder) = &cfg.private_dir {
         args.extend(["--disallowedTools".into(), keep_out_of(folder)]);
     }
-    let skills = cfg.given.skills.iter().map(|skills| &skills.root);
-    for folder in cfg.given.folders.iter().chain(skills) {
-        args.extend(["--add-dir".into(), folder.to_string_lossy().into_owned()]);
+    // Claude Code takes skills, commands and plugins from a folder added by
+    // an argument, also those written there later. By its settings it only
+    // may work there. But it takes one `--settings`.
+    let mut settings = serde_json::Map::new();
+    let folders = cfg.given.folders.iter();
+    let folders: Vec<_> = folders.map(|f| f.to_string_lossy().into_owned()).collect();
+    let mut added: Vec<_> = (cfg.given.skills.iter())
+        .map(|skills| skills.root.to_string_lossy().into_owned())
+        .collect();
+    if has_own_settings(&cfg.extra_args) {
+        added.extend(folders);
+    } else if !folders.is_empty() {
+        let folders = serde_json::json!({ "additionalDirectories": folders });
+        settings.insert("permissions".into(), folders);
+    }
+    for folder in added {
+        args.extend(["--add-dir".into(), folder]);
     }
     args.extend(cfg.extra_args.iter().cloned());
     if cfg.project_files == ProjectFiles::LeftOut {
-        let without = project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args);
-        // The project's settings go with all added folders' skills, so those
-        // the person gave come another way (as `.claude:<name>`).
-        if without
-            .first()
-            .is_some_and(|arg| arg == "--setting-sources")
-            && let Some(dot) = (cfg.given.skills.as_ref()).and_then(|s| s.folder.parent())
-        {
-            args.extend(["--plugin-dir".into(), dot.to_string_lossy().into_owned()]);
+        match project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args) {
+            project_files::LeftOut::Servers(names) => {
+                settings.insert("disabledMcpjsonServers".into(), names.into());
+            }
+            project_files::LeftOut::All => {
+                // All added folders' skills go with the project's settings,
+                // so those the person gave come another way (as
+                // `.claude:<name>`).
+                if let Some(dot) = (cfg.given.skills.as_ref()).and_then(|s| s.folder.parent()) {
+                    args.extend(["--plugin-dir".into(), dot.to_string_lossy().into_owned()]);
+                }
+                args.extend(["--setting-sources".into(), "user".into()]);
+            }
         }
-        args.extend(without);
+    }
+    if !settings.is_empty() {
+        let settings = serde_json::Value::Object(settings).to_string();
+        args.extend(["--settings".into(), settings]);
     }
     args
+}
+
+/// Whether the person has settings for every chat in the arguments they
+/// start Claude Code with.
+fn has_own_settings(args: &[String]) -> bool {
+    let is = |arg: &String| arg == "--settings" || arg.starts_with("--settings=");
+    args.iter().any(is)
 }
 
 /// The project's instructions, after what the person adds to every chat by
@@ -892,6 +933,53 @@ mod tests {
         assert!(has(&c, &["--plugin-dir", "/copy/.claude"]));
         c.given.skills = None;
         assert!(!has(&c, &["--plugin-dir"]));
+    }
+
+    #[test]
+    fn a_folder_the_person_gave_is_only_to_work_in() {
+        let project = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.cwd = project.path().into();
+        c.given.folders = vec!["/one".into(), "/two".into()];
+        let settings = |c: &SessionConfig| -> Vec<serde_json::Value> {
+            let args = build_args(c);
+            let mut all = args.windows(2).filter(|two| two[0] == "--settings");
+            let parsed = |two: &[String]| serde_json::from_str(&two[1]).unwrap();
+            all.by_ref().map(parsed).collect()
+        };
+        let folders = serde_json::json!({ "additionalDirectories": ["/one", "/two"] });
+        assert_eq!(
+            settings(&c),
+            [serde_json::json!({ "permissions": folders })]
+        );
+        assert!(!build_args(&c).contains(&"--add-dir".to_owned()));
+        let files = |args: &[String]| {
+            std::fs::create_dir_all(project.path().join(".claude/commands")).unwrap();
+            let text = "---\nhooks: 1\n---\n";
+            std::fs::write(project.path().join(".claude/commands/a.md"), text).unwrap();
+            ClaudeHarness.folder_files(project.path(), &c.env, args)
+        };
+        assert_eq!(files(&[]), []);
+        // With settings of the person's own there is only the other way.
+        let own = vec!["--settings".to_owned(), "{}".to_owned()];
+        assert_eq!(files(&own).len(), 1);
+        std::fs::remove_dir_all(project.path().join(".claude")).unwrap();
+        c.extra_args = own;
+        assert_eq!(settings(&c), [serde_json::json!({})]);
+        let args = build_args(&c);
+        for folder in ["/one", "/two"] {
+            assert!(args.windows(2).any(|two| two == ["--add-dir", folder]));
+        }
+        // A server left out by its name stands with them.
+        c.extra_args = Vec::new();
+        c.project_files = ProjectFiles::LeftOut;
+        let server = r#"{"mcpServers": {"one": {"command": "x"}}}"#;
+        std::fs::write(project.path().join(".mcp.json"), server).unwrap();
+        let all = settings(&c);
+        assert_eq!(all.len(), 1);
+        let off = all[0]["disabledMcpjsonServers"].as_array().unwrap();
+        assert!(off.contains(&"one".into()));
+        assert_eq!(all[0]["permissions"], folders);
     }
 
     /// Every account on the computer can read a program's arguments.

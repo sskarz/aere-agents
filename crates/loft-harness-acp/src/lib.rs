@@ -789,12 +789,21 @@ impl Harness for AcpHarness {
         project_files::find(&self.id, cwd, env)
     }
 
-    fn folder_files(&self, folder: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+    fn folder_files(
+        &self,
+        folder: &Path,
+        env: &HashMap<String, String>,
+        _args: &[String],
+    ) -> Vec<Brought> {
+        self.skill_files(folder, env)
+    }
+
+    fn skill_files(&self, root: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
         match self.id.as_str() {
-            // It may work there, and takes nothing from it.
+            // It may work there, and has nothing of it run.
             HarnessId::OPENCODE => Vec::new(),
             // Not tried with the others.
-            _ => self.project_files(folder, env),
+            _ => self.project_files(root, env),
         }
     }
 
