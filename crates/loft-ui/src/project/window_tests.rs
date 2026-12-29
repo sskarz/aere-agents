@@ -832,7 +832,7 @@ fn a_long_page_with_cards_is_built_as_a_short_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
+fn the_panel_beside_two_chats_is_that_of_the_pressed_one(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.cx.simulate_resize(gpui::size(px(2000.), px(900.)));
     app.has_project(3, vec![helper(json!({}))]);

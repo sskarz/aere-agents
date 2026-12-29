@@ -36,6 +36,8 @@ pub(crate) struct Sides {
     /// The chat that shows, and those whose panel was out when they last did (what each comes back with where `ui.extras` is off).
     chat: Option<ThreadId>,
     out_in: HashSet<ThreadId>,
+    /// A press began in another of the chats side by side and isn't over: what it was meant for stays where it is until then.
+    pub is_pressed: bool,
     /// The page that shows is of another kind than the one before.
     pub turned: bool,
     /// What `width` is the width of, and how wide the others were.
@@ -113,6 +115,7 @@ impl Default for Sides {
             closed_in: HashSet::new(),
             chat: None,
             out_in: HashSet::new(),
+            is_pressed: false,
             turned: false,
             name: "",
             widths: HashMap::new(),
@@ -188,11 +191,12 @@ impl Sides {
         }
     }
 
-    /// The panel beside this chat is as it was left there: nothing else opened it.
-    fn comes_back(&mut self) {
+    /// The panel beside this chat is as it was left there: nothing else opened it. Beside several it never takes the place of one unasked.
+    fn comes_back(&mut self, has_several: bool) {
         let was_out = (self.chat.as_ref()).is_some_and(|chat| self.out_in.contains(chat));
         self.turned |= self.open != was_out;
         self.open = was_out;
+        self.unasked = has_several;
     }
 }
 
@@ -225,12 +229,12 @@ impl WorkspaceView {
         }
         // Each chat has its own panel, and one with nothing in it isn't open.
         if is_another && !extras {
-            self.sides.comes_back();
+            self.sides.comes_back(has_several);
             self.panel
                 .update(cx, |panel, cx| panel.set_maximized(false, cx));
         }
         if has_several && !extras {
-            // The panel of the chat that was pressed slides in or out: nothing jumps away from under the pointer.
+            // The panel of the chat that was pressed slides in or out.
             self.sides.turned = false;
         }
         if on_project || extras {
@@ -240,6 +244,14 @@ impl WorkspaceView {
             self.sides.open = false;
             self.panel
                 .update(cx, |panel, cx| panel.set_maximized(false, cx));
+        }
+    }
+
+    /// The button is up again: the panel is that of the chat that was pressed. What the press was for comes after.
+    pub(super) fn press_is_over(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.sides.is_pressed) {
+            self.sync_sides(cx);
+            cx.notify();
         }
     }
 

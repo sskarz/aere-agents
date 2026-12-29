@@ -3,6 +3,7 @@
 //! of a new one and the menus do.
 
 use super::{Entry, entry};
+use crate::command_text::words_on_a_line;
 use crate::items;
 use crate::panel::Tab;
 use crate::store::{AppStore, is_news};
@@ -88,6 +89,11 @@ pub(super) fn of_chat(store: &AppStore, thread: &Thread, cx: &App) -> Vec<Entry>
     all
 }
 
+fn copies(reply: &str, cx: &mut App) {
+    let reply = crate::media::to_copy(reply).into_owned();
+    cx.write_to_clipboard(ClipboardItem::new_string(reply));
+}
+
 /// What stands under the last answer.
 fn of_last_answer(model: &ThreadModel) -> Vec<Entry> {
     let mut all = Vec::new();
@@ -112,10 +118,7 @@ fn of_last_answer(model: &ThreadModel) -> Vec<Entry> {
             "Copy the last answer",
             IconName::Copy,
             None,
-            move |_, _, cx| {
-                let reply = crate::media::to_copy(&reply).into_owned();
-                cx.write_to_clipboard(ClipboardItem::new_string(reply));
-            },
+            move |_, _, cx| copies(&reply, cx),
         ));
     }
     let last = model.turns.last();
@@ -186,7 +189,7 @@ fn undo(
     can_undo.then(|| {
         entry(words, IconName::RotateCw, None, move |_, window, cx| {
             let (store, id, turn) = (store.clone(), id.clone(), turn.clone());
-            items::confirm_revert(store, id, turn, later, window, cx)
+            items::confirm_revert(store, id, turn, later, true, window, cx)
         })
     })
 }
@@ -268,10 +271,6 @@ pub(super) fn messages(
     let earlier = (model.outline.iter().map(|o| &o.message))
         .filter(|item| first.is_none_or(|first| item.ordinal < first));
     let said: Vec<&Item> = earlier.chain(&model.items).filter(is_said).collect();
-    // Nowhere to go with one alone.
-    if said.len() < 2 {
-        return Vec::new();
-    }
     let to = |item: &Item| {
         let words = named(item);
         let (thread, item) = (thread.id.clone(), item.id.clone());
@@ -288,17 +287,25 @@ pub(super) fn messages(
     let mut all: Vec<Entry> = said
         .iter()
         .rev()
-        .take(MESSAGES)
+        // (Nowhere to go with one alone.)
+        .take(if said.len() < 2 { 0 } else { MESSAGES })
         .map(|item| to(item))
         .collect();
     // (The last answer's have names of their own.)
     let turns = model.turns.iter().enumerate().rev().skip(1).take(MESSAGES);
     let earlier: Vec<_> = turns
         .filter_map(|(at, turn)| {
-            let item = said
-                .iter()
-                .find(|item| item.turn_id.as_ref() == Some(&turn.id))?;
-            Some((model.turns.len() - 1 - at, turn, named(item)))
+            // A turn that the agent began by itself goes by how its answer begins.
+            let mut items = model.items.iter();
+            let asked = items.find(|item| {
+                item.turn_id.as_ref() == Some(&turn.id)
+                    && matches!(item.body, ItemBody::UserMessage { .. })
+            });
+            let words = match asked {
+                Some(item) => named(item),
+                None => words_on_a_line(items::reply_of(model, turn)?.trim_start(), 90),
+            };
+            Some((model.turns.len() - 1 - at, turn, words))
         })
         .collect();
     let may_fork = model.running_turn().is_none()
@@ -321,6 +328,15 @@ pub(super) fn messages(
         )
     }));
     all.extend((earlier.iter()).filter_map(|(_, turn, words)| {
+        let reply = items::reply_of(model, turn)?;
+        Some(entry(
+            format!("Copy the answer to: {words}"),
+            IconName::Copy,
+            None,
+            move |_, _, cx| copies(&reply, cx),
+        ))
+    }));
+    all.extend((earlier.iter()).filter_map(|(_, turn, words)| {
         changed(model, turn, format!("Files changed after: {words}"))
     }));
     all.extend((earlier.iter()).filter_map(|(later, turn, words)| {
@@ -337,7 +353,7 @@ pub(super) fn messages(
 
 /// A message by its first words. An agent may have written it, or what is quoted in it.
 fn named(item: &Item) -> String {
-    crate::command_text::words_on_a_line(&peek_text(item, None).0, 90)
+    words_on_a_line(&peek_text(item, None).0, 90)
 }
 
 /// A project up to the top of the list, or not any more.

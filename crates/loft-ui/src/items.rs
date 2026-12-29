@@ -3952,6 +3952,7 @@ fn render_turn_footer(
                     thread_id.clone(),
                     turn_id.clone(),
                     later,
+                    false,
                     window,
                     cx,
                 )
@@ -4034,6 +4035,8 @@ pub(crate) fn confirm_revert(
     thread_id: loft_protocol::ThreadId,
     turn_id: loft_protocol::TurnId,
     later_turns: usize,
+    // From the command bar it comes under a Return: that one, pressed twice or held, doesn't say yes.
+    by_a_key: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -4045,12 +4048,14 @@ pub(crate) fn confirm_revert(
         1 => "the changes made in this turn and the one after it".to_owned(),
         n => format!("the changes made in this turn and the {n} after it"),
     };
-    // From the command bar it comes under a Return: that one, pressed twice or held, doesn't say yes.
-    let last_yes = std::rc::Rc::new(std::cell::Cell::new(cx.background_executor().now()));
+    // (A key that is held comes again after a second at the latest, then faster.)
+    let opened = cx.background_executor().now();
+    let from = opened + web_time::Duration::from_millis(1_100);
+    let from = std::rc::Rc::new(std::cell::Cell::new(if by_a_key { from } else { opened }));
     window.open_dialog(cx, move |dialog, _, _| {
         let dialog = dialog.centered();
         let (store, thread_id, turn_id) = (store.clone(), thread_id.clone(), turn_id.clone());
-        let last_yes = last_yes.clone();
+        let from = from.clone();
         dialog
             .title("Undo changes?")
             .child(format!(
@@ -4065,7 +4070,8 @@ pub(crate) fn confirm_revert(
             )
             .on_ok(move |_, _, cx| {
                 let now = cx.background_executor().now();
-                if now.duration_since(last_yes.replace(now)) < crate::just_came::ALL {
+                if now < from.get() {
+                    from.set(from.get().max(now + crate::just_came::ALL));
                     return false;
                 }
                 let (t, u) = (thread_id.clone(), turn_id.clone());

@@ -533,7 +533,9 @@ impl WorkspaceView {
                 {
                     this.ends_picking();
                 }
-                this.sync_sides(cx);
+                if !this.sides.is_pressed {
+                    this.sync_sides(cx);
+                }
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
             }),
@@ -552,6 +554,7 @@ impl WorkspaceView {
             // another app: the project's actions may have been edited.
             cx.observe_window_activation(window, |this, _, cx| {
                 this.actions_bar.stale();
+                this.press_is_over(cx);
                 cx.notify()
             }),
             cx.on_focus_lost(window, |this, window, cx| {
@@ -2020,6 +2023,7 @@ impl WorkspaceView {
                             thread_id.clone(),
                             turn,
                             later,
+                            false,
                             window,
                             cx,
                         );
@@ -4311,18 +4315,20 @@ impl WorkspaceView {
         let focus_id = id.clone();
         v_flex()
             .id(SharedString::from(format!("pane-{}", id.as_str())))
+            .debug_selector(|| format!("pane {}", id.as_str()))
             .size_full()
             .relative()
             // Clicking anywhere in a pane focuses it.
-            .capture_any_mouse_down(move |_, _, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
                 let id = focus_id.clone();
+                this.sides.is_pressed = multi && !theme::extras(cx);
                 store.update(cx, |s, cx| {
                     s.set_beside_active(false, cx);
                     if s.selected.as_ref() != Some(&id) {
                         s.select_thread(id, cx);
                     }
                 });
-            })
+            }))
             .children(header)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(overlay)
@@ -6431,7 +6437,9 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
-        self.sync_sides(cx);
+        if !self.sides.is_pressed {
+            self.sync_sides(cx);
+        }
         self.place.next_frame();
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
@@ -6861,6 +6869,7 @@ impl Render for WorkspaceView {
                 },
             ))
             .capture_any_mouse_up(cx.listener(|this, _: &gpui_kit::MouseUpEvent, window, cx| {
+                this.press_is_over(cx);
                 this.dictation_mouse_up(window, cx)
             }))
             .on_action(
@@ -7999,7 +8008,7 @@ fn bulk_menu_items(
                 });
             }
         };
-        let (s1, i1) = (store.clone(), ids.clone());
+        let (s1, i1, c1) = (store.clone(), ids.clone(), clear.clone());
         let (s2, i2, c2) = (store.clone(), ids.clone(), clear.clone());
         let c3 = clear.clone();
         let (s4, i4) = (store.clone(), ids.clone());
@@ -8037,6 +8046,7 @@ fn bulk_menu_items(
                         let id = id.clone();
                         s1.update(cx, |s, cx| s.open_pane(id, cx));
                     }
+                    c1(cx);
                 }),
         )
         .item(

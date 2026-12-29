@@ -148,9 +148,6 @@ impl Shown<'_> {
     fn did(&mut self) -> Vec<&'static str> {
         self.cx.run_until_parked();
         let word = |request: Request| match request {
-            Request::ForkThread {
-                at_turn: Some(_), ..
-            } => Some("fork from a turn"),
             Request::ForkThread { harness, .. }
                 if harness == Some(HarnessId(HarnessId::CODEX.into())) =>
             {
@@ -304,6 +301,8 @@ fn the_command_bar_does_what_the_buttons_do(cx: &mut TestAppContext) {
     assert_eq!(app.did(), [""; 0]);
     // (The Return that picked it, held or pressed twice, is no yes.)
     app.cx.simulate_keystrokes("enter");
+    app.waits(900);
+    app.cx.simulate_keystrokes("enter");
     assert_eq!(app.did(), [""; 0]);
     app.waits(1_000);
     app.cx.simulate_keystrokes("enter");
@@ -329,13 +328,37 @@ fn earlier_answers_have_theirs_by_the_message(cx: &mut TestAppContext) {
     let mut app = shown(cx);
     app.has_worked("one");
     app.did();
+    let state = app.state("one");
+    let first = state.read_with(app.cx, |s, _| s.model.as_ref().unwrap().turns[0].id.clone());
     app.commands("Fork after: Question 0");
-    assert_eq!(app.did(), ["fork from a turn"]);
+    app.cx.run_until_parked();
+    let forks = built::sent()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::ForkThread {
+                at_turn, harness, ..
+            } => Some((at_turn, harness)),
+            _ => None,
+        });
+    let own = HarnessId("fake".into());
+    assert_eq!(
+        forks.collect::<Vec<_>>(),
+        [(Some(first.clone()), Some(own))]
+    );
+    app.commands("Copy the answer to: Question 0");
+    let copied = app.copied().unwrap();
+    assert!(copied.starts_with("Answer **0**"), "{copied}");
     app.commands("Undo back to before: Question 0");
     app.waits(1_000);
     app.cx.simulate_keystrokes("enter");
-    app.draws();
-    assert_eq!(app.did(), ["undo"]);
+    app.cx.run_until_parked();
+    let undone = built::sent()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::RevertTurn { turn_id, .. } => Some(turn_id),
+            _ => None,
+        });
+    assert_eq!(undone.collect::<Vec<_>>(), [first]);
     app.waits(1_000);
     app.commands("Files changed after: Question 0");
     assert!(app.is_out() && app.sees("tab Changes"));
@@ -497,16 +520,57 @@ fn a_chat_opens_in_a_pane_from_the_command_bar(cx: &mut TestAppContext) {
     assert_eq!(panes(&app), [id("two"), id("one")]);
 }
 
-#[gpui::test]
-fn beside_another_chat_each_still_has_its_own_panel(cx: &mut TestAppContext) {
-    let mut app = shown(cx);
+/// Two chats side by side: the first one's panel has the files, the second one's has nothing and is pressed last.
+fn side_by_side(app: &mut Shown) {
     app.has_worked("one");
     app.has_worked("two");
+    app.opens("one");
     app.cx.simulate_resize(size(px(1_600.), px(900.)));
     app.commands("Show files");
     app.commands("Open in new pane");
+    assert_eq!(selected(app), "two");
     assert!(!app.is_out() && !app.sees("hdr-panel"));
-    app.opens("two");
+}
+
+#[gpui::test]
+fn beside_another_chat_each_still_has_its_own_panel(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    side_by_side(&mut app);
+    let at = |app: &mut Shown| {
+        let page = app.cx.debug_bounds("pane one").unwrap();
+        (page, page.center())
+    };
+    let (before, there) = at(&mut app);
+    let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+    app.cx.simulate_mouse_down(there, left, none);
+    app.draws();
+    // What is pressed stays under the pointer until the button is up.
+    assert_eq!(selected(&app), "one");
+    assert_eq!(at(&mut app).0, before);
+    assert!(!app.is_out());
+    app.cx.simulate_mouse_up(there, left, none);
     app.waits(1_000);
     assert!(app.is_out() && app.sees("tab Files"));
+    assert!(at(&mut app).0.size.width < before.size.width);
+}
+
+#[gpui::test]
+fn where_both_have_no_room_the_panel_takes_no_chats_place(cx: &mut TestAppContext) {
+    let mut app = shown(cx);
+    app.has_worked("one");
+    app.has_worked("two");
+    app.opens("one");
+    app.commands("Open in new pane");
+    app.opens("one");
+    app.commands("Show files");
+    assert!(app.is_out());
+    for name in ["two", "one"] {
+        app.opens(name);
+        app.waits(1_000);
+        assert!(!app.is_out(), "{name}");
+        assert!(app.sees("pane one") && app.sees("pane two"), "{name}");
+    }
+    // Asked for it comes.
+    app.commands("Toggle panel");
+    assert!(app.is_out());
 }
