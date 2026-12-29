@@ -15,13 +15,17 @@ const MOST: usize = 40;
 const MOST_WORDS: usize = 300;
 /// A line of openers that never close isn't read to its end again and again.
 const MOST_MISSED: usize = 8;
-/// The parser's time grows with the square of these, so more of them in one paragraph would hold the window.
+/// The parser's time grows with the square of each of these in one block, and this many take it about a tenth of a second.
 const MOST_OPENED: usize = 2_000;
-const MOST_MARKS: usize = 5_000;
+const MOST_MARKS: usize = 6_000;
+const MOST_WAVES: usize = 1_000;
+const MOST_TICKS: usize = 1_000;
 const MOST_COMMENTS: usize = 200;
-const MOST_LINES: usize = 2_000;
-/// In the whole answer.
-const MOST_LINES_IN_ALL: usize = 10_000;
+const MOST_SITES: usize = 500;
+/// And of these in the whole answer.
+const MOST_LINES: usize = 6_000;
+const MOST_CELLS: usize = 6_000;
+const LONGEST: usize = 128 * 1024;
 const FURTHEST_IN: usize = 200;
 /// One block that is longer isn't read again with each word that comes.
 const MOST_AT_ONCE: usize = 16 * 1024;
@@ -40,17 +44,81 @@ pub(crate) fn set_apart(text: &str) -> Cow<'_, str> {
 }
 
 fn has_pictures(text: &str) -> bool {
-    text.contains("![") || text.contains("<img")
+    let is_there = |text: &str| text.contains("![") || text.contains("<img");
+    is_there(text) && lines(text).any(|(line, is_code)| !is_code && is_there(line))
+}
+
+/// The lines of `text`, and whether each is surely in a block of code between fences (or is a fence): no picture is there, and it takes the
+/// parser no time.
+fn lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    /// Whether a fence is one: not in HTML, nor where it can't be told without the parser.
+    #[derive(PartialEq)]
+    enum Fences {
+        Are,
+        AfterBlank,
+        Unclear,
+    }
+    let mut fences = Fences::Are;
+    // Its mark, how long it is and how far in.
+    let mut code: Option<(u8, usize, usize)> = None;
+    text.split_inclusive('\n').map(move |line| {
+        let words = line.trim_start_matches(' ');
+        let (inside, words) = (line.len() - words.len(), words.trim_end());
+        if let Some((mark, length, start)) = code {
+            if inside >= start || words.is_empty() {
+                let run = words.bytes().take_while(|c| *c == mark).count();
+                if run >= length && run == words.len() && inside < start + 4 {
+                    code = None;
+                    // (In a list this one ends it, elsewhere it is code.)
+                    if inside >= 4 {
+                        fences = Fences::Unclear;
+                    }
+                }
+                return (line, true);
+            }
+            // (It ends with the list that it is in, if it is in one.)
+            (code, fences) = (None, Fences::Unclear);
+        }
+        if words.is_empty() && fences == Fences::AfterBlank {
+            fences = Fences::Are;
+        }
+        if fences != Fences::Are {
+            return (line, false);
+        }
+        let is_mark = |c: char| c.is_ascii_digit() || " \t>-*+.)".contains(c);
+        let own = words.trim_start_matches(is_mark);
+        if let Some((mark, length)) = fence_of(own) {
+            if own.len() == words.len() && inside < 4 {
+                code = Some((mark, length, inside));
+                return (line, true);
+            }
+            if !words.starts_with('>') {
+                fences = Fences::Unclear;
+            }
+        } else if let Some(tag) = own.strip_prefix('<') {
+            const TO_ITS_END: [&str; 6] = ["!", "?", "pre", "script", "style", "textarea"];
+            let goes_on = |name: &&str| {
+                (tag.get(..name.len())).is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+            };
+            fences = match TO_ITS_END.iter().any(goes_on) {
+                true => Fences::Unclear,
+                false => Fences::AfterBlank,
+            };
+        } else if own.starts_with("$$") {
+            fences = Fences::Unclear;
+        }
+        (line, false)
+    })
 }
 
 /// An answer while it is written: only its last block is read again when more comes, nothing before that can change.
 #[derive(Default)]
 pub(crate) struct Growing {
-    /// How the answer begins, as far as it is read for good, and what is left of that.
-    begins: String,
+    /// The answer when it was last read.
+    text: String,
+    /// How much of its beginning is read for good, and what is left of that.
+    done: usize,
     so_far: SoFar,
-    /// How long the answer was when it was last read.
-    length: usize,
 }
 
 impl Growing {
@@ -60,19 +128,19 @@ impl Growing {
         if !has_pictures(text) {
             return Some(text.into());
         }
-        let last = text.len().saturating_sub(self.begins.len());
-        if last > MOST_AT_ONCE && self.length <= text.len() && text.len() < self.length + last / 16
-        {
-            return None;
+        if let Some(more) = text.strip_prefix(&*self.text) {
+            let last = &text[self.done..];
+            if last.len() > MOST_AT_ONCE && more.len() < last.len() / 16 && has_pictures(last) {
+                return None;
+            }
         }
-        self.length = text.len();
         Some(self.made(text, true).into())
     }
 
     /// How much of `text` is read again with what comes next.
     #[cfg(test)]
     pub(super) fn last(&self, text: &str) -> usize {
-        text.len() - self.begins.len()
+        text.len() - self.done
     }
 
     /// `text`, which is whole.
@@ -81,21 +149,29 @@ impl Growing {
     }
 
     fn made(&mut self, text: &str, is_growing: bool) -> String {
-        if !text.starts_with(&self.begins) {
-            (self.begins, self.so_far) = Default::default();
+        if !text.starts_with(&self.text[..self.done]) {
+            *self = Self::default();
         }
-        let text = &text[self.begins.len()..];
+        self.text.truncate(self.done);
+        self.text.push_str(&text[self.done..]);
+        let text = &text[self.done..];
         let mut made = Made {
             text,
             done: 0,
             so_far: self.so_far.clone(),
         };
-        if has_pictures(text) && is_too_much(text) {
+        let has_pictures = has_pictures(text);
+        if has_pictures && is_too_much(text) {
             made.end();
-            made.so_far.out.push_str(&text.replace("![", "!\\["));
+            for (line, is_code) in lines(text) {
+                match is_code {
+                    true => made.so_far.out.push_str(line),
+                    false => made.so_far.out.push_str(&line.replace("![", "!\\[")),
+                }
+            }
             return made.so_far.out;
         }
-        if has_pictures(text) {
+        if has_pictures {
             let nodes = parsed(text);
             let mut last_ones = &nodes[..];
             if let [before @ .., last] = &nodes[..]
@@ -106,7 +182,7 @@ impl Growing {
             {
                 made.blocks(before, 0);
                 made.up_to_block(text[..last.start].rfind('\n').map_or(0, |end| end + 1));
-                self.begins.push_str(&text[..made.done]);
+                self.done += made.done;
                 self.so_far = made.so_far.clone();
                 last_ones = &nodes[before.len()..];
             }
@@ -121,32 +197,55 @@ impl Growing {
 }
 
 /// Whether the parser would take long over it. (No answer that somebody reads is like that.)
-fn is_too_much(text: &str) -> bool {
-    let (mut lines, mut opened, mut marks, mut comments) = (0, 0, 0, 0);
-    text.split('\n').enumerate().any(|(n, line)| {
-        if n > MOST_LINES_IN_ALL {
-            return true;
-        }
+pub(crate) fn is_too_much(text: &str) -> bool {
+    let part = |(count, most): (usize, usize)| (count as f64 / most as f64).powi(2);
+    // In the block, and in the whole answer.
+    let (mut block, mut all, mut work) = ([0; 6], [0; 3], 0.);
+    let mut is_deep = false;
+    let works = |block: [usize; 6]| -> f64 {
+        const MOST: [usize; 6] = [
+            MOST_OPENED,
+            MOST_MARKS,
+            MOST_WAVES,
+            MOST_TICKS,
+            MOST_COMMENTS,
+            MOST_SITES,
+        ];
+        block.into_iter().zip(MOST).map(part).sum()
+    };
+    for (line, is_code) in lines(text) {
         let words = line.trim_start();
-        if words.is_empty() {
-            (lines, opened, marks, comments) = (0, 0, 0, 0);
-            return false;
+        if !is_code || fence_of(words).is_some() {
+            // (Some end a line with it.)
+            all[0] += 1 + line.bytes().filter(|c| *c == b'\r').count();
         }
-        lines += 1;
-        opened += line.bytes().filter(|c| *c == b'[').count();
-        marks += line.bytes().filter(|c| matches!(c, b'*' | b'_')).count();
-        comments += line.matches("<!").count() + line.matches("<?").count();
-        lines > MOST_LINES
-            || opened > MOST_OPENED
-            || marks > MOST_MARKS
-            || comments > MOST_COMMENTS
-            || line.len() - words.len() > FURTHEST_IN
-            || is_deep(line)
-    })
+        if is_code || words.is_empty() {
+            work += works(std::mem::take(&mut block));
+            continue;
+        }
+        is_deep |= line.len() - words.len() > FURTHEST_IN || goes_deep(line);
+        all[2] += line.len();
+        let (mut before, mut second) = (0, 0);
+        for c in line.bytes() {
+            match c {
+                b'[' => block[0] += 1,
+                b'*' | b'_' => block[1] += 1,
+                b'~' if before != b'~' => block[2] += 1,
+                b'`' | b'$' if before == c && second != c => block[3] += 1,
+                b'!' | b'?' if before == b'<' => block[4] += 1,
+                b'.' if before.eq_ignore_ascii_case(&b'w') => block[5] += 1,
+                b'|' => all[1] += 1,
+                _ => {}
+            }
+            (second, before) = (before, c);
+        }
+    }
+    let all = all.into_iter().zip([MOST_LINES, MOST_CELLS, LONGEST]);
+    is_deep || work + works(block) + all.map(part).sum::<f64>() > 1.
 }
 
 /// Whether more quotes and lists begin in this line than anybody writes.
-fn is_deep(line: &str) -> bool {
+fn goes_deep(line: &str) -> bool {
     let is_mark = |word: &str| {
         let digits = word.trim_end_matches(['.', ')']);
         matches!(word, "-" | "*" | "+")
