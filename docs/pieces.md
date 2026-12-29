@@ -364,6 +364,15 @@ What is added to today's app is added here too. Built already: the coordinator h
 What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.
 
 - **Undo says what else goes** (piece 29): when the agent of a deleted chat deletes its own copy of it once Undo is over, the line says so: "Deleted “x”. Codex deletes its own copy too." Only when that is really so.
+- **A question that only sounds like ours** (piece 24; the iPhone app too): the engine marks its own request for a secret with `isStored` (`aere-wire/src/question.rs`). Only then may the first line look like a place where the secret goes; an agent's own hidden question says that it goes to the agent.
+
+## To try when the two are compared
+
+From today's apps, for whoever compares:
+
+- **A chat follows its end until the reader moves it up** (aere-browser PR 456, bugs-and-lessons #2486): after that no broken line, question, failed message or new text pulls the reader down.
+- **On the phone** (PR 456): Allow and Don't Allow are there at once; a request that was cut can't be allowed there, so `isCut` and the whole text keep being sent. Face ID before allowing is the phone's own switch: the engine never counts on it.
+- **The working mark** is the ink trail "Paper Feed" on the Mac and the phone: the pen stays at the right, the paper slides, it rests while something waits for the person and stands still with Reduce Motion.
 
 ## Later
 
