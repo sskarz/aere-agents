@@ -107,6 +107,11 @@ impl Shown {
         self.version
     }
 
+    /// Whether it is a page of the agent's own, and not Aere's view of something.
+    pub fn is_page(&self) -> bool {
+        self.kind == Kind::Page
+    }
+
     /// The version's origin, without a "/" at its end.
     pub fn origin(&self) -> String {
         match self.origin {
@@ -434,10 +439,31 @@ pub fn guard_script() -> &'static str {
      }\n"
 }
 
+/// The world that [`eyes_script`] runs in, apart from the page's own scripts.
+pub const EYES_WORLD: &str = "aere-artifact";
+/// The function that the host gives that world, and no other, before the script runs. It is called with one text, the JSON of
+/// `{"clicked": address}` (the person clicked a link: see [`opens_outside`]) or `{"error": text}` (the page couldn't load something).
+pub const EYES_TELL: &str = "aereTell";
+
+/// Aere's eyes on a page, for a host that shows it in Chrome: runs in the view's own document (no frame of it) in [`EYES_WORLD`], before
+/// anything of the page's. The host then calls, with points in the view:
+///
+/// - `aereEyes.at(x, y)` and `aereEyes.between(x, y, toX, toY)`: what is there, for [`crate::Anchor::from_page`], with `view`, a box
+///   `[x, y, width, height]`, and for words `lines`, a list of those. `null`: there are no words between the two.
+/// - `aereEyes.places(pins)`, each pin an [`crate::Anchor::for_page`]: a box or `null` for each.
+///
+/// What the page answers is an agent's all the same: a page can look like anything.
+pub fn eyes_script() -> &'static str {
+    include_str!("../assets/eyes.js")
+}
+
+/// The longest link that may leave the view.
+const LINK_BYTES: usize = 8 * 1_024;
+
 /// Whether a link may leave the view, once the person said so: to the web or to a mail address.
 pub fn opens_outside(address: &str) -> bool {
     // (Or it could be shown as another one.)
-    if address.chars().any(|c| is_unseen(c) || c.is_whitespace()) {
+    if address.len() > LINK_BYTES || address.chars().any(|c| is_unseen(c) || c.is_whitespace()) {
         return false;
     }
     let Some((scheme, rest)) = address.split_once(':') else {
@@ -792,6 +818,8 @@ mod tests {
         ] {
             assert!(!opens_outside(bad), "{bad:?}");
         }
+        let long = |by: usize| format!("https://x.test/{}", "a".repeat(LINK_BYTES + by - 15));
+        assert!(opens_outside(&long(0)) && !opens_outside(&long(1)));
     }
 
     #[test]

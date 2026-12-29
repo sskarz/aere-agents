@@ -161,7 +161,7 @@ pub struct ArtifactPart {
 }
 
 /// Something an agent made.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artifact {
     pub state: ArtifactState,
@@ -187,6 +187,9 @@ pub struct Artifact {
     pub picture: Option<Bytes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part: Option<ArtifactPart>,
+    /// Those that are kept, the newest first. Only where [`crate::Projects::lists_artifacts`] is said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Vec<ArtifactVersion>>,
 }
 
 impl Artifact {
@@ -201,8 +204,63 @@ impl Artifact {
             is_alone: None,
             picture: None,
             part: None,
+            versions: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactVersion {
+    pub version: i64,
+    /// "t3", "coordinator", "chat" or "you".
+    pub by: String,
+    /// What is new in it. Empty: the agent didn't say.
+    pub note: String,
+    /// In seconds since 1970.
+    pub made: f64,
+    /// As in [`Artifact`].
+    pub view: String,
+    pub file: String,
+}
+
+/// One of a list ([`crate::Event::Artifacts`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactItem {
+    pub id: Id,
+    /// "a4" is 4.
+    pub number: i64,
+    pub title: String,
+    /// "page", "doc", "diagram" or "image".
+    pub kind: String,
+    /// The newest.
+    pub version: i64,
+    /// "t3", "coordinator" or "chat", also one that was deleted since.
+    pub by: String,
+    /// The chat that made it. It may not be there any more.
+    pub chat: Id,
+    /// In seconds since 1970.
+    pub changed: f64,
+    /// Another one whenever its small picture is. 0: there is none yet.
+    pub picture: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArtifactEdit {
+    Rename {
+        #[serde(rename = "_0")]
+        title: String,
+    },
+    /// For good, with its versions.
+    Delete {},
+    /// Copied forward as a new version.
+    MakeLatest { version: i64 },
+    /// Another one with its newest version, known by this id: asked twice, there is still one. The app offers it only where a project
+    /// can be set up from it, which no machine of this engine's says.
+    Duplicate {
+        #[serde(rename = "as")]
+        id: Id,
+    },
 }
 
 /// A part of a file for the person's next message.

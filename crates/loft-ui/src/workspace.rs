@@ -72,7 +72,8 @@ mod device_card;
 mod dictation;
 mod find;
 mod handoff;
-mod sidebar;
+pub(crate) mod sidebar;
+mod sides;
 pub use compose::QuoteSelection;
 pub use dictation::Dictate;
 
@@ -201,13 +202,17 @@ pub struct WorkspaceView {
     tucked: Option<bool>,
     /// A chat was asked for because none was open.
     welcomed: bool,
+    /// Until the first chat is there.
+    first_start: Option<Entity<crate::first_start::FirstStart>>,
+    /// To be run in the terminal of this chat once it is open; without one, of
+    /// the new chat that is being made for it.
+    pub(crate) runs_when_open: Option<(Option<ThreadId>, String)>,
     /// The empty chat whose box got the keys when it came up.
     ready_to_type: Option<ThreadId>,
     /// The sidebar lists archived threads too.
     show_archived: bool,
-    /// Sidebar groups showing their threads idle for over 12 hours: the
-    /// Threads list (`None`) or a project's.
-    show_older: std::collections::HashSet<Option<ProjectId>>,
+    /// The sidebar shows the chats idle for over 12 hours too.
+    show_older: bool,
     /// The sidebar thread whose ··· menu is open.
     row_menu: Option<ThreadId>,
     /// Sidebar threads picked together (shift-click), in sidebar order.
@@ -263,6 +268,7 @@ pub struct WorkspaceView {
     picker_open: bool,
     /// The menu of what the agent may do.
     mode_menu_open: bool,
+    pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
     /// The forms for open questions and plans (kept while open, so what
@@ -280,7 +286,9 @@ pub struct WorkspaceView {
     /// The sidebar's width this frame (the whole screen on a phone).
     sidebar_width: f32,
     pub panel: Entity<WorkbenchPanel>,
-    pub(crate) panel_open: bool,
+    /// Whether the side panel is out, and how wide: beside a chat, and
+    /// beside a project's page, each as it was left (`workspace/sides.rs`).
+    pub(crate) sides: sides::Sides,
     /// When an agent last used each device for a thread (`DeviceDriven`):
     /// the Device panel opens for the first use in a while, not again
     /// every second after the person closed it.
@@ -312,9 +320,6 @@ pub struct WorkspaceView {
     /// docking as a column. Apart from the inset, which may be zero while
     /// it floats: the card's own width must not change the room measured.
     details_float: bool,
-    /// The side panel's width as last laid out (it slides, and reopens, at
-    /// this width). Zero until it first opens, when it gets a share of the room.
-    panel_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The conversation's width as last laid out (the turn map needs a margin).
     /// Each pane's conversation width (the turn map needs a margin).
     timeline_widths: HashMap<ThreadId, std::rc::Rc<std::cell::Cell<f32>>>,
@@ -373,7 +378,7 @@ impl WorkspaceView {
                 }
                 crate::panel::PanelEvent::Maximized(_) => cx.notify(),
                 crate::panel::PanelEvent::ShowPanel => {
-                    this.panel_open = true;
+                    this.open_panel();
                     cx.notify();
                 }
                 crate::panel::PanelEvent::ShowDock => {
@@ -439,6 +444,7 @@ impl WorkspaceView {
             // The window title is the native tab label; hidden tabs don't
             // render, so keep it current from store changes.
             cx.observe_in(&store, window, |this, _, window, cx| {
+                this.sync_sides(cx);
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
             }),
@@ -464,6 +470,10 @@ impl WorkspaceView {
                 just_came.borrow_mut().typed(now);
             }),
         ];
+        let usage_card = {
+            let store = store.clone();
+            cx.new(|_| crate::usage_card::UsageCard::new(store))
+        };
         Self {
             focus: cx.focus_handle(),
             store,
@@ -488,10 +498,12 @@ impl WorkspaceView {
             query: String::new(),
             search_open: false,
             welcomed: false,
+            first_start: None,
+            runs_when_open: None,
             ready_to_type: None,
             tucked: None,
             show_archived: false,
-            show_older: Default::default(),
+            show_older: false,
             row_menu: None,
             multi: Vec::new(),
             anchor: None,
@@ -514,6 +526,7 @@ impl WorkspaceView {
             model_pickers: HashMap::new(),
             picker_open: false,
             mode_menu_open: false,
+            usage_card,
             branch_picker: None,
             branch_picker_open: false,
             draft_saves: HashMap::new(),
@@ -523,7 +536,7 @@ impl WorkspaceView {
             shown: None,
             sidebar_width: SIDEBAR_WIDTH,
             panel,
-            panel_open: false,
+            sides: Default::default(),
             device_driven: HashMap::new(),
             dock,
             dock_open: false,
@@ -548,7 +561,6 @@ impl WorkspaceView {
                 cx.new(|cx| crate::cue::CueView::new(&p, cx))
             },
             details_float: false,
-            panel_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             details_card: None,
             details_room: Default::default(),
             window_title: String::new(),
@@ -571,6 +583,9 @@ impl WorkspaceView {
                     .find(|p| p.id == t.project_id)
                     .map(|p| p.name.as_str())
                     .unwrap_or("");
+                if t.is_coordinator() {
+                    return project.to_owned();
+                }
                 format!("{} — {project}", t.title)
             })
             .unwrap_or_else(|| "Agentloft".into());
@@ -588,12 +603,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_sides(cx);
         match event {
             StoreEvent::OpenFile {
                 thread_id,
                 rel_path,
             } => {
-                self.panel_open = true;
+                self.open_panel();
                 let (t, r) = (thread_id.clone(), rel_path.clone());
                 self.panel
                     .update(cx, |panel, cx| panel.open_file(&t, r, window, cx));
@@ -603,19 +619,39 @@ impl WorkspaceView {
                 turn_id,
                 path,
             } => {
-                self.panel_open = true;
+                self.open_panel();
                 let (t, u, path) = (thread_id.clone(), turn_id.clone(), path.clone());
                 self.panel.update(cx, |panel, cx| {
                     panel.open_turn_diff(&t, u, path, window, cx)
                 });
             }
+            StoreEvent::OpenArtifact { artifact_id } => {
+                if let Some(thread_id) = self.store.read(cx).selected.clone() {
+                    self.open_panel();
+                    let id = artifact_id.clone();
+                    self.panel.update(cx, |panel, cx| {
+                        panel.open_artifact(&thread_id, id, window, cx)
+                    });
+                }
+            }
+            StoreEvent::ArtifactsChanged {
+                artifact_id,
+                open_in: Some(thread_id),
+                ..
+            } => self.show_artifact(thread_id, artifact_id, window, cx),
+            // (The project's own tabs hear of these.)
+            StoreEvent::ArtifactsChanged { .. } | StoreEvent::NotesChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
-                self.panel_open = true;
+                self.open_panel();
                 let (t, i) = (thread_id.clone(), item_id.clone());
                 self.panel
                     .update(cx, |panel, cx| panel.open_agent(&t, i, window, cx));
             }
             StoreEvent::Notify { message, error } => {
+                if *error {
+                    // (The chat for it couldn't be made.)
+                    self.runs_when_open = None;
+                }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
                 let note = Notification::new().message(message.clone());
@@ -706,6 +742,15 @@ impl WorkspaceView {
                     composer.update(cx, |c, cx| c.focus(window, cx));
                 }
             }
+            StoreEvent::FormGone {
+                thread_id,
+                form,
+                is_closed,
+            } => {
+                let (typed, has_keys) = form.read(cx).unsent(window, cx);
+                let typed = typed.filter(|_| *is_closed);
+                self.goes_on_in_composer(thread_id, typed, has_keys, window, cx);
+            }
             StoreEvent::PageDriven { thread_id, page } => {
                 self.page_driven(thread_id, page, window, cx)
             }
@@ -719,7 +764,7 @@ impl WorkspaceView {
                 self.show_handoff(&t, &pages, window, cx);
             }
             StoreEvent::Browse { url } => {
-                self.panel_open = true;
+                self.open_panel();
                 self.panel
                     .update(cx, |p, cx| p.show(Tab::Browser, window, cx));
                 if let Some(page) = self.panel.update(cx, |p, cx| p.browser(window, cx)) {
@@ -756,25 +801,66 @@ impl WorkspaceView {
                     }
                 }
             }
-            StoreEvent::RunCommand(command) => {
-                if let Some(tid) = self.store.read(cx).selected.clone() {
-                    let cmd = command.clone();
-                    self.panel
-                        .update(cx, |p, cx| p.run_action(&tid, "Sign in", cmd, window, cx));
-                } else {
-                    use gpui_kit::component::WindowExt as _;
-                    use gpui_kit::component::notification::{Notification, NotificationType};
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.clone()));
-                    window.push_notification(
-                        Notification::new()
-                            .message(format!("Copied login command: {command}"))
-                            .with_type(NotificationType::Info),
-                        cx,
-                    );
+            StoreEvent::MachineAsks => {
+                use gpui_kit::component::WindowExt as _;
+                use gpui_kit::component::button::{Button, ButtonVariants as _};
+                use gpui_kit::component::notification::Notification;
+                struct MachineToast;
+                // The one before was answered, or gave up.
+                window.remove_notification::<MachineToast>(cx);
+                // (On its page it can be answered at once.)
+                let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
+                if let Some(asking) = self.store.read(cx).machines.asks.clone()
+                    && !is_shown
+                {
+                    let store = self.store.clone();
+                    let note = Notification::new()
+                        .id::<MachineToast>()
+                        .title(format!("{} wants to connect", asking.name))
+                        .action(move |_, _, cx| {
+                            let store = store.clone();
+                            let note = cx.entity().downgrade();
+                            Button::new("machine-asks")
+                                .small()
+                                .primary()
+                                .label("Show")
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    let page = Some(crate::settings::Section::Machines);
+                                    crate::settings::open(store.clone(), page, cx);
+                                    let _ = note.update(cx, |n, cx| n.dismiss(window, cx));
+                                })
+                        });
+                    window.push_notification(note, cx);
                 }
+            }
+            StoreEvent::RunCommand(command) => {
+                let open = self.store.read(cx).selected.clone();
+                self.runs_when_open = Some((open, command.clone()));
+                self.run_when_open(window, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Run what waits for a chat, if that chat is open. In another than it was
+    /// meant for nobody expects it.
+    fn run_when_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let Some(open) = store.selected_thread().map(|thread| thread.read(cx)) else {
+            return;
+        };
+        let Some(model) = &open.model else {
+            return;
+        };
+        let (id, is_new) = (open.id.clone(), model.turns.is_empty());
+        if let Some((meant, command)) = self.runs_when_open.take()
+            && meant.map_or(is_new, |meant| meant == id)
+        {
+            self.panel.update(cx, |p, cx| {
+                p.run_action(&id, "Sign in", command, window, cx)
+            });
+        }
     }
 
     fn apply_dev_tab(
@@ -793,7 +879,7 @@ impl WorkspaceView {
             });
             (model.thread.id.clone(), agent.map(|i| i.id.clone()))
         };
-        self.panel_open = true;
+        self.open_panel();
         match dev.split_once(':') {
             // `all:<hook>++<hook>`: several hooks, in order.
             Some(("all", hooks)) => {
@@ -804,7 +890,7 @@ impl WorkspaceView {
             // `do:<step> <step> …`: keys, typing and the pointer, in order
             // (`dev_script` in workspace/compose.rs lists the steps).
             Some(("do", script)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 self.dev_script(script, thread, window, cx);
             }
             // `device:<id>`: the Device panel on that device, started if
@@ -814,6 +900,14 @@ impl WorkspaceView {
                 let t = thread_id.clone();
                 self.panel
                     .update(cx, |p, cx| p.show_device(&t, Some(id), true, window, cx));
+            }
+            // `project:<name>`: that project's page.
+            Some(("project", name)) => {
+                let store = self.store.read(cx);
+                let found = store.workspace.projects.iter().find(|p| p.name == name);
+                if let Some(id) = found.map(|p| p.id.clone()) {
+                    self.store.update(cx, |s, cx| s.open_project(id, cx));
+                }
             }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
             // (`right_option`…), through AppKit like the keyboard's.
@@ -828,7 +922,7 @@ impl WorkspaceView {
             // `AGENTLOFT_FAKE_MIC` the recording is that file. Combine with
             // `later:` to finish: `all:dictate++later:8000:dictate`.
             Some(("dictate", _)) | None if dev == "dictate" || dev.starts_with("dictate:") => {
-                self.panel_open = false;
+                self.sides.open = false;
                 self.toggle_dictation(window, cx);
             }
             // `submit`: the composer's Send button (sends what's typed, or
@@ -931,7 +1025,7 @@ impl WorkspaceView {
                 let after = std::time::Duration::from_millis(at(4, 3000.) as u64);
                 let thread = thread.clone();
                 // As the user has it: no side panel taking room from the chat.
-                self.panel_open = false;
+                self.sides.open = false;
                 cx.spawn_in(window, async move |_, cx| {
                     use gpui_kit::{
                         Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -992,7 +1086,7 @@ impl WorkspaceView {
                 .detach();
             }
             Some(("click", spec)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 // Several, one after another: `x,y,after_ms;x,y,after_ms`; a step
                 // `move x,y,after_ms` only moves the pointer.
                 for click in spec.split(';') {
@@ -1028,7 +1122,7 @@ impl WorkspaceView {
                 // `x,y,dy[,after_ms]`: one wheel turn of `dy` pixels at
                 // window coordinates, as a trackpad sends it, with the
                 // details card open (its lists scroll).
-                self.panel_open = false;
+                self.sides.open = false;
                 self.details_open = true;
                 let n: Vec<f32> = spec
                     .split(',')
@@ -1077,7 +1171,7 @@ impl WorkspaceView {
                 let (x, y) = (at(0, 10.), at(1, 10.));
                 let after = std::time::Duration::from_millis(at(2, 3000.) as u64);
                 let thread = thread.clone();
-                self.panel_open = false;
+                self.sides.open = false;
                 cx.spawn_in(window, async move |_, cx| {
                     use gpui_kit::{Modifiers, MouseMoveEvent, PlatformInput, point};
                     let executor = cx.background_executor().clone();
@@ -1152,7 +1246,7 @@ impl WorkspaceView {
                 // onto the view once more.
                 let again = at(10, 0.) > 0.;
                 let thread = thread.clone();
-                self.panel_open = false;
+                self.sides.open = false;
                 cx.spawn_in(window, async move |_, cx| {
                     use gpui_kit::{Modifiers, MouseMoveEvent, PlatformInput, point};
                     let executor = cx.background_executor().clone();
@@ -1276,7 +1370,7 @@ impl WorkspaceView {
             Some(("automations", what)) => {
                 // `automations:list|new|edit`: the Automations page, its
                 // editor on a new one or on the first.
-                self.panel_open = false;
+                self.sides.open = false;
                 self.store.update(cx, |s, _| s.automations_open = true);
                 let store = self.store.clone();
                 let page = self
@@ -1353,7 +1447,7 @@ impl WorkspaceView {
             }
             Some(("panes", n)) => {
                 // The n most recent threads, side by side (tests).
-                self.panel_open = false;
+                self.sides.open = false;
                 let n: usize = n.parse().unwrap_or(2);
                 let others: Vec<ThreadId> = self
                     .store
@@ -1385,7 +1479,7 @@ impl WorkspaceView {
                 });
             }
             Some(("card", which)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 let kind = match which {
                     "usage" => loft_protocol::AgentInfoKind::Usage,
                     "status" => loft_protocol::AgentInfoKind::Status,
@@ -1404,12 +1498,12 @@ impl WorkspaceView {
                 });
             }
             Some(("peek", n)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 self.peek = n.parse().ok().map(|n| (thread_id.clone(), n));
             }
             Some(("sendstop", text)) => {
                 // Send, then stop whatever subagents are running (tests).
-                self.panel_open = false;
+                self.sides.open = false;
                 self.details_open = true;
                 let id = thread_id.clone();
                 let text = text.to_owned();
@@ -1446,7 +1540,7 @@ impl WorkspaceView {
                 .detach();
             }
             Some(("send", text)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 let id = thread_id.clone();
                 let text = text.to_owned();
                 self.store
@@ -1454,7 +1548,7 @@ impl WorkspaceView {
             }
             // `queue:first|second|…` queues each.
             Some(("queue", text)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 for part in text.split('|') {
                     let queued = crate::store::Outgoing::new(part.to_owned(), Vec::new());
                     let id = thread_id.clone();
@@ -1592,14 +1686,14 @@ impl WorkspaceView {
             }
             // Run one of the project's actions, by name.
             Some(("action", name)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 self.run_action(thread_id.clone(), name.to_owned(), window, cx);
             }
             // The palette with a query typed, a moment after launch (once
             // what it lists for the thread, like its project's actions, is
             // in).
             Some(("palette", query)) => {
-                self.panel_open = false;
+                self.sides.open = false;
                 let query = query.to_owned();
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
@@ -1615,7 +1709,7 @@ impl WorkspaceView {
                 "branches" => self.branch_picker_open = true,
                 "work" => {
                     // Unfold every finished turn's work.
-                    self.panel_open = false;
+                    self.sides.open = false;
                     let turns: Vec<_> = thread
                         .read(cx)
                         .model
@@ -1630,7 +1724,7 @@ impl WorkspaceView {
                 }
                 "closesidebar" => {
                     // Shut the sidebar a moment after launch (animation tests).
-                    self.panel_open = false;
+                    self.sides.open = false;
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(std::time::Duration::from_secs(5))
@@ -1648,23 +1742,23 @@ impl WorkspaceView {
                     self.panel.update(cx, |p, cx| p.set_maximized(true, cx));
                 }
                 "details" => {
-                    self.panel_open = false;
+                    self.sides.open = false;
                     self.details_open = true;
                 }
                 "addproject" => {
-                    self.panel_open = false;
+                    self.sides.open = false;
                     cx.defer_in(window, |this, window, cx| {
                         this.add_project(None, window, cx);
                     });
                 }
                 "models" => {
-                    self.panel_open = false;
+                    self.sides.open = false;
                     let picker = self.model_picker_for(&thread_id, window, cx);
                     picker.update(cx, |p, cx| p.reset(window, cx));
                     self.picker_open = true;
                 }
                 "modes" => {
-                    self.panel_open = false;
+                    self.sides.open = false;
                     self.mode_menu_open = true;
                 }
                 "changes" => self
@@ -1684,7 +1778,7 @@ impl WorkspaceView {
                             .timer(std::time::Duration::from_millis(2500))
                             .await;
                         let _ = this.update(cx, |this, cx| {
-                            this.panel_open = false;
+                            this.sides.open = false;
                             cx.notify();
                         });
                     })
@@ -1721,12 +1815,12 @@ impl WorkspaceView {
                 }
                 // As if less motion were set in the system.
                 "lessmotion" => {
-                    self.panel_open = false;
+                    self.sides.open = false;
                     cx.set_reduce_motion(true);
                 }
                 // Another browser tab, as the panel's + menu opens one.
                 "browsertab" => {
-                    self.panel_open = true;
+                    self.open_panel();
                     self.panel
                         .update(cx, |p, cx| p.add_tab(Tab::Browser, window, cx));
                 }
@@ -1737,8 +1831,7 @@ impl WorkspaceView {
                 }
                 "archive" => {
                     let t = thread_id.clone();
-                    self.store
-                        .update(cx, |s, cx| s.archive_thread(t, false, cx));
+                    self.store.update(cx, |s, cx| s.set_done(t, true, cx));
                 }
                 "palette" => crate::palette::open(cx.entity(), &self.store, window, cx),
                 "archived" => self.show_archived = true,
@@ -1790,7 +1883,7 @@ impl WorkspaceView {
 
     /// An agent drives the browser: show it, run the command, answer.
     fn browser_in_panel(&self, cx: &gpui_kit::App) -> bool {
-        self.panel_open && self.panel.read(cx).active_tab(cx) == Some(Tab::Browser)
+        self.sides.is_out() && self.panel.read(cx).active_tab(cx) == Some(Tab::Browser)
     }
 
     /// A note left on the page: it waits as a chip in the composer, and a
@@ -2200,7 +2293,8 @@ impl WorkspaceView {
         if self.store.read(cx).selected.as_ref() != Some(thread_id) {
             return;
         }
-        let showing = self.panel_open && self.panel.read(cx).active_tab(cx) == Some(Tab::Device);
+        let showing =
+            self.sides.is_out() && self.panel.read(cx).active_tab(cx) == Some(Tab::Device);
         let view = self.panel.read(cx).existing_device(thread_id);
         if showing && let Some(view) = view {
             match view.read(cx).chosen() {
@@ -2246,7 +2340,7 @@ impl WorkspaceView {
         };
         // The Device tab was all the panel had: nothing left to show there.
         if !others {
-            self.panel_open = false;
+            self.sides.open = false;
         }
         self.device_preview = true;
         cx.notify();
@@ -2258,7 +2352,7 @@ impl WorkspaceView {
             return false;
         };
         let panel = self.panel.read(cx);
-        self.panel_open
+        self.sides.is_out()
             && panel
                 .floating_device(&thread)
                 .is_some_and(|v| panel.shows_device(&thread, v.entity_id()))
@@ -2358,8 +2452,9 @@ impl WorkspaceView {
         show: bool,
         p: &Palette,
         window: &mut Window,
+        cx: &App,
     ) -> AnyElement {
-        let amount = self.dock_slide.update(show, window);
+        let amount = self.dock_slide.update(show, window, cx);
         if amount <= 0. {
             return body;
         }
@@ -2417,18 +2512,19 @@ impl WorkspaceView {
 
     /// Show a panel tab (never closes the panel, unlike [`Self::show_tab`]).
     pub(crate) fn open_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        self.panel_open = true;
+        self.open_panel();
         self.panel
             .update(cx, |panel, cx| panel.show(tab, window, cx));
         cx.notify();
     }
 
     pub(crate) fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let already = self.panel_open && self.panel.read(cx).active_tab(cx).as_ref() == Some(&tab);
+        let already =
+            self.sides.is_out() && self.panel.read(cx).active_tab(cx).as_ref() == Some(&tab);
         if already {
-            self.panel_open = false;
+            self.toggle_panel(cx);
         } else {
-            self.panel_open = true;
+            self.open_panel();
             self.panel
                 .update(cx, |panel, cx| panel.show(tab, window, cx));
         }
@@ -2481,11 +2577,7 @@ impl WorkspaceView {
             });
             self.observed.insert(id.clone(), sub);
         }
-        let placeholder_now = thread
-            .read(cx)
-            .model
-            .as_ref()
-            .map(|m| composer_placeholder(&m.thread));
+        let placeholder_now = thread.read(cx).model.as_ref().map(composer_placeholder);
         if let Some(c) = self.composers.get(&id).cloned() {
             // Keep the placeholder in sync: a suggestion came or went, or
             // the agent changed.
@@ -2511,6 +2603,9 @@ impl WorkspaceView {
                 window,
                 move |this, state, event, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => {
+                        if this.is_enter_of_before(cx) {
+                            return;
+                        }
                         this.submit(&thread_id, state, window, cx, false);
                     }
                     InputEvent::Change => {
@@ -2580,6 +2675,14 @@ impl WorkspaceView {
         self.draft_saves.insert(thread_id.clone(), task);
     }
 
+    /// Whether an Enter in the message box was meant for a form that was
+    /// there just before.
+    fn is_enter_of_before(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        let just_came = &self.store.read(cx).requests_just_came;
+        just_came.borrow_mut().is_enter_of_before(now)
+    }
+
     /// ⌘↩ in the composer: with nothing typed and an approval open, approve
     /// it; otherwise send what's typed into the running turn right away.
     fn steer_or_approve(
@@ -2589,6 +2692,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_enter_of_before(cx) {
+            return;
+        }
         let empty = composer.read(cx).value().trim().is_empty()
             && !self.is_dictating(thread_id)
             && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
@@ -2773,7 +2879,8 @@ impl WorkspaceView {
         let images = self.attachments.remove(thread_id).unwrap_or_default();
         // Pasted blocks follow what was typed.
         let mut parts = Vec::new();
-        if !typed.is_empty() {
+        let is_typed = !typed.is_empty();
+        if is_typed {
             parts.push(typed);
         }
         parts.extend(pasted.into_iter().map(|p| p.trim_end().to_owned()));
@@ -2792,12 +2899,25 @@ impl WorkspaceView {
         let message = crate::store::Outgoing::new(text, images);
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
-        if self.is_running(thread_id, cx) {
+        // Into the running turn is still that, with a question open too.
+        let form = self.form_for(thread_id, &message.text, cx);
+        if let Some(form) = form.filter(|_| is_typed && !steer) {
+            // An answer is words. Its files go before it.
+            if !message.images.is_empty() {
+                let files = "This goes with my answer.".into();
+                let files = crate::store::Outgoing::new(files, message.images);
+                self.store
+                    .update(cx, |store, cx| store.steer(id, files, cx));
+            }
+            form.update(cx, |form, cx| form.say(message.text, window, cx));
+        } else if self.is_running(thread_id, cx) {
             self.store.update(cx, |store, cx| {
                 if steer {
                     store.steer(id, message, cx);
-                } else {
+                } else if is_typed {
                     // The daemon sends it when the current turn completes.
+                    store.enqueue_typed(id, message, cx);
+                } else {
                     store.enqueue(id, message, cx);
                 }
             });
@@ -2806,6 +2926,21 @@ impl WorkspaceView {
                 store.send_outgoing(id, message, cx);
             });
         }
+    }
+
+    /// The form of the question that is open in the thread, when `message`
+    /// goes into it. (With one question the engine takes it for the answer.)
+    fn form_for(
+        &self,
+        thread_id: &ThreadId,
+        message: &str,
+        cx: &App,
+    ) -> Option<Entity<crate::ask::AskForm>> {
+        let thread = self.store.read(cx).threads.get(thread_id)?.read(cx);
+        let model = thread.model.as_ref()?;
+        let form = self.ask_forms.get(&question_in(model)?.id)?;
+        let takes_it = loft_protocol::can_be_answer(message) && form.read(cx).takes_a_message(cx);
+        takes_it.then(|| form.clone())
     }
 
     /// The thread at a glance: a tick per message you sent, down the left
@@ -3141,6 +3276,50 @@ impl WorkspaceView {
         });
     }
 
+    /// Words typed in a form that went from under the person's hands: they
+    /// stand in the chat's composer, after what is there, and with
+    /// `has_keys` what is typed next goes there too.
+    fn goes_on_in_composer(
+        &mut self,
+        thread_id: &ThreadId,
+        typed: Option<String>,
+        has_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if typed.is_none() && !has_keys {
+            return;
+        }
+        let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
+            return;
+        };
+        let composer = self.composer_for(&thread, window, cx);
+        composer.update(cx, |c, cx| {
+            if let Some(typed) = &typed {
+                let current = c.value().trim_end().to_owned();
+                let text = match current.is_empty() {
+                    true => typed.clone(),
+                    false => format!("{current}\n\n{typed}"),
+                };
+                let end = text.len();
+                c.set_value(text, window, cx);
+                c.set_selected_range(end..end, cx);
+            }
+            if has_keys {
+                c.focus(window, cx);
+            }
+        });
+        if has_keys {
+            let now = cx.background_executor().now();
+            let just_came = self.store.read(cx).requests_just_came.clone();
+            just_came.borrow_mut().keys_moved(now);
+        }
+        if typed.is_some() {
+            self.typed.insert(thread_id.clone());
+            self.queue_draft_save(thread_id, &composer, cx);
+        }
+    }
+
     /// What was typed in a chat comes along when it gets another folder,
     /// ahead of what is there.
     fn take_moved(&mut self, to: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
@@ -3354,14 +3533,31 @@ impl WorkspaceView {
         };
         // Drop forms whose request is no longer open anywhere.
         let store = self.store.read(cx);
+        let mut unsent = Vec::new();
         self.ask_forms.retain(|id, form| {
-            let thread_id = &form.read(cx).request.thread_id;
-            store
+            let form = form.read(cx);
+            let thread_id = &form.request.thread_id;
+            let is_open = store
                 .threads
                 .get(thread_id)
                 .and_then(|t| t.read(cx).model.as_ref())
-                .is_some_and(|m| m.open_requests().any(|r| &r.id == id))
+                .is_some_and(|m| m.open_requests().any(|r| &r.id == id));
+            if !is_open && let Some(words) = form.said_in_vain() {
+                unsent.push((thread_id.clone(), words));
+            }
+            is_open
         });
+        if !unsent.is_empty() {
+            let store = self.store.clone();
+            cx.defer(move |cx| {
+                store.update(cx, |store, cx| {
+                    for (thread_id, words) in unsent {
+                        let words = crate::store::Outgoing::new(words, Vec::new());
+                        store.give_back(thread_id, words, cx);
+                    }
+                });
+            });
+        }
         let mut forms = Vec::new();
         for req in open {
             let form = match self.ask_forms.get(&req.id) {
@@ -3401,6 +3597,19 @@ impl WorkspaceView {
         use gpui_kit::component::WindowExt as _;
         // The card is drawn, but behind something.
         if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        // What has the keys is somebody else's page, or a device: the key is
+        // for that, and may have been asked for there. Or it is a note or a
+        // comment that is being written.
+        let elsewhere = [
+            crate::panel::page::KEY_CONTEXT,
+            crate::panel::device::KEY_CONTEXT,
+            crate::project::KEY_CONTEXT,
+        ];
+        let within = window.context_stack();
+        if (within.iter()).any(|at| elsewhere.iter().any(|name| at.contains(name))) {
+            cx.propagate();
             return;
         }
         let on_screen = self.store.read(cx).requests_on_screen.clone();
@@ -3911,7 +4120,7 @@ impl WorkspaceView {
         // depends on how many there are (see `pane_cols`).
         let room = self.details_room.get();
         let cols = if room > 0. {
-            let docked = self.details_open && self.can_dock();
+            let docked = self.details_open && self.can_dock() && !self.sides.on_project;
             pane_cols(room, if docked { DOCK_WIDTH } else { 0. })
         } else {
             pane_cols(w, 0.)
@@ -4090,13 +4299,18 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = thread.read(cx);
-        let (title, harness, running) = match state.model.as_ref() {
+        let store = self.store.read(cx);
+        let (title, mark, running) = match state.model.as_ref() {
             Some(m) => (
-                m.thread.title.clone(),
-                m.thread.harness.as_str().to_owned(),
+                store.title_of(&m.thread),
+                mark_of(&m.thread, store, 13., p),
                 m.running_turn().is_some(),
             ),
-            None => ("Loading…".to_owned(), String::new(), false),
+            None => (
+                "Loading…".to_owned(),
+                crate::brand::agent_logo("", px(13.), p),
+                false,
+            ),
         };
         let id = state.id.clone();
         let drag = DraggedThread {
@@ -4118,7 +4332,7 @@ impl WorkspaceView {
             .cursor_grab()
             .when(focused, |d| d.bg(p.background).text_color(p.foreground))
             .when(!focused, |d| d.bg(p.sidebar).text_color(p.muted_foreground))
-            .child(crate::brand::agent_logo(&harness, px(13.), p))
+            .child(mark)
             .child(
                 div()
                     .flex_1()
@@ -4261,32 +4475,14 @@ impl WorkspaceView {
         if self.renaming.as_ref().is_some_and(|(r, _, _)| *r == id) {
             return;
         }
-        let title = self
-            .store
-            .read(cx)
-            .workspace
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.title.clone())
-            .unwrap_or_default();
-        // A folded project opens so the row shows.
-        if let Some(project) = self
-            .store
-            .read(cx)
-            .workspace
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.project_id.clone())
-        {
-            self.store.update(cx, |s, cx| {
-                s.set_folded(std::slice::from_ref(&project), false, cx)
-            });
-            // So do older threads.
-            self.show_older.insert(None);
-            self.show_older.insert(Some(project));
-        }
+        // A coordinator is called what its project is.
+        let thread = self.store.read(cx).workspace.thread(&id);
+        let Some(thread) = thread.filter(|t| !t.is_coordinator()) else {
+            return;
+        };
+        let title = thread.title.clone();
+        // An older one shows.
+        self.show_older = true;
         self.sidebar_open = true;
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx);
@@ -4360,6 +4556,12 @@ impl WorkspaceView {
             (Some(a), Some(b)) => self.visible_rows[a.min(b)..=a.max(b)].to_vec(),
             _ => vec![id.clone()],
         };
+        // A project keeps its own chat: nothing that is done with several goes for it.
+        let store = self.store.read(cx);
+        self.multi.retain(|id| {
+            let thread = store.workspace.thread(id);
+            !thread.is_some_and(|t| t.is_coordinator())
+        });
         if self.anchor.is_none() {
             self.anchor = from;
         }
@@ -4451,7 +4653,7 @@ impl WorkspaceView {
         let Some(tid) = self.store.read(cx).selected.clone() else {
             return;
         };
-        self.panel_open = true;
+        self.open_panel();
         self.panel
             .update(cx, |p, cx| p.open_btw(&tid, initial_question, window, cx));
         cx.notify();
@@ -4461,7 +4663,7 @@ impl WorkspaceView {
         let Some(tid) = self.store.read(cx).selected.clone() else {
             return;
         };
-        self.panel_open = true;
+        self.open_panel();
         self.panel
             .update(cx, |p, cx| p.run_verify(&tid, window, cx));
         cx.notify();
@@ -4622,8 +4824,11 @@ impl WorkspaceView {
             })
             // One that hasn't begun has no name yet.
             .when_some(
-                title.filter(|(_, t)| t.is_started() || t.parent.is_some()),
+                title.filter(|(_, t)| t.is_started() || t.parent.is_some() || t.is_coordinator()),
                 |d, (project, thread)| {
+                    if thread.is_coordinator() {
+                        return d.child(project_name(&project, p));
+                    }
                     let project = Some(project)
                         .filter(|project| !narrow && !self.store.read(cx).is_chats(project));
                     let pr_badge = thread.pull_request.as_ref().map(|pr| {
@@ -4642,17 +4847,29 @@ impl WorkspaceView {
                             .items_center()
                             .gap(px(9.))
                             .children(project.map(|project| {
+                                let (store, id) = (self.store.clone(), project.id.clone());
+                                let back = h_flex()
+                                    .id("hdr-project")
+                                    .min_w_0()
+                                    .gap(px(7.))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|d| d.text_color(p.muted_foreground))
+                                    .child(crate::project_icon::badge(&project, 21., p))
+                                    .child(div().min_w_0().truncate().child(project.name.clone()))
+                                    .claims_press()
+                                    // To the project's page.
+                                    .on_click(move |_, _, cx| {
+                                        let id = id.clone();
+                                        store.update(cx, |s, cx| s.open_project(id, cx));
+                                    });
+                                #[cfg(all(test, feature = "test-support"))]
+                                let back = back.debug_selector(|| "to the project".into());
                                 h_flex()
                                     .min_w_0()
                                     .gap(px(7.))
                                     .items_center()
-                                    .child(crate::project_icon::badge(&project, 21., p))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .child(crate::settings::selectable(project.name)),
-                                    )
+                                    .child(back)
                                     .child(Icon::new(IconName::ChevronRight).small())
                             }))
                             .child(
@@ -4687,30 +4904,7 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folder = |path: &str| {
-            let name = std::path::Path::new(path).file_name()?;
-            Some(name.to_string_lossy().into_owned())
-        };
-        let in_project = |cx: &App| {
-            let store = self.store.read(cx);
-            let mut projects = store.workspace.projects.iter();
-            projects.any(|p| p.id == thread.project_id && !store.is_chats(p))
-        };
-        let (icon, label) = match &thread.workspace {
-            ThreadWorkspace::Worktree { branch, .. } => (IconName::GitBranch, Some(branch.clone())),
-            ThreadWorkspace::NewWorktree { .. } => {
-                (IconName::GitBranch, Some("New worktree".to_owned()))
-            }
-            // Cleaned up; the next message makes a new one.
-            ThreadWorkspace::Released { base, .. } => {
-                (IconName::GitMerge, Some(format!("In {base}")))
-            }
-            // A chat's own folder has a name only the daemon reads.
-            ThreadWorkspace::Local => {
-                let label = in_project(cx).then(|| folder(&thread.cwd)).flatten();
-                (IconName::Folder, label)
-            }
-        };
+        let (icon, label) = place_of(thread, self.store.read(cx));
         let anchor = self.details_anchor.clone();
         let measure = anchor.clone();
         let on = self.details_open && self.can_dock() || crate::details::is_over(cx);
@@ -4770,9 +4964,11 @@ impl WorkspaceView {
     /// Click it for the first of them.
     fn others_waiting(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
-        let mut waiting = store.workspace.threads.iter().filter(|t| {
-            t.status == ThreadStatus::WaitingApproval && Some(&t.id) != store.selected.as_ref()
-        });
+        let mut waiting = store
+            .workspace
+            .threads
+            .iter()
+            .filter(|t| t.needs_person() && Some(&t.id) != store.selected.as_ref());
         let first = waiting.next()?.id.clone();
         let count = 1 + waiting.count();
         Some(
@@ -4818,10 +5014,10 @@ impl WorkspaceView {
                 d.child(div().occlude().pr(px(10.)).child(toggle_button(
                     "hdr-panel",
                     IconName::PanelRight,
-                    self.panel_open,
+                    self.sides.is_out(),
                     p,
                     cx.listener(|this, _, _, cx| {
-                        this.panel_open = !this.panel_open;
+                        this.toggle_panel(cx);
                         cx.notify();
                     }),
                 )))
@@ -4837,14 +5033,11 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = self
-            .store
-            .read(cx)
+        let store = self.store.read(cx);
+        let title = store
             .workspace
-            .threads
-            .iter()
-            .find(|t| t.id == parent.thread_id)
-            .map(|t| t.title.clone());
+            .thread(&parent.thread_id)
+            .map(|t| store.title_of(t));
         // The thread it came from may have been deleted since: say so, and
         // don't offer to open it.
         let exists = title.is_some();
@@ -5231,7 +5424,13 @@ impl WorkspaceView {
                 .items_center()
                 .justify_end()
                 .gap_3()
-                .child(hero("What should we work on?", roomy, p))
+                .child(match &project {
+                    Some(name) if model.thread.is_coordinator() => {
+                        let name = crate::command_text::line(name, 60);
+                        hero(format!("What’s next for {name}?"), roomy, p)
+                    }
+                    _ => hero("What should we work on?", roomy, p),
+                })
                 .when_some(model.thread.parent.clone(), |d, parent| {
                     let store = self.store.read(cx);
                     let title = (store.workspace.threads.iter())
@@ -5338,7 +5537,9 @@ impl WorkspaceView {
             )
         };
         // Under the message box of a chat that hasn't begun: where it works.
-        let place = (empty && model.thread.parent.is_none()).then(|| {
+        // (A coordinator is always in its project's.)
+        let has_place = model.thread.parent.is_none() && !model.thread.is_coordinator();
+        let place = (empty && has_place).then(|| {
             let (view, store, id) = (cx.entity(), self.store.clone(), thread_id.clone());
             let folder = project.clone().unwrap_or_else(|| "No folder".into());
             h_flex()
@@ -5705,9 +5906,11 @@ impl WorkspaceView {
                                                             [mode, model]
                                                         }
                                                     })
-                                                    .children(self.context_button(
-                                                        &thread_id, &harness, p, cx,
-                                                    )),
+                                                    .children(
+                                                        self.usage_button(
+                                                            &thread_id, &harness, p, cx,
+                                                        ),
+                                                    ),
                                             )
                                             .child(
                                                 h_flex()
@@ -6026,7 +6229,7 @@ impl WorkspaceView {
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browser_preview = false;
-                                    this.panel_open = true;
+                                    this.open_panel();
                                     let page = this.browser_preview_page.clone();
                                     let thread = this.store.read(cx).selected.clone();
                                     this.panel.update(cx, |p, cx| {
@@ -6235,239 +6438,51 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// How full the agent's context is, once that matters. It opens the
-    /// thread's numbers and the compact-when-idle switch.
-    fn context_button(
+    /// Opens what the chat used, once its agent said something of it. How
+    /// full the context is stands here in words when that matters.
+    fn usage_button(
         &self,
         thread_id: &ThreadId,
         harness: &HarnessId,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        use gpui_kit::component::Disableable as _;
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::popover::Popover;
-        let store = self.store.clone();
-        let id = thread_id.clone();
-        let stats = thread_stats(&store, &id, cx)?;
-        let fraction = stats.fraction().filter(|f| *f >= CONTEXT_SHOWN)?;
-        let trigger = Button::new("context")
-            .cursor_pointer()
-            .ghost()
-            .small()
-            .child(
+        let full = crate::usage_card::glance(self.store.read(cx), thread_id, cx)?;
+        let trigger = Button::new("usage").cursor_pointer().ghost().small();
+        #[cfg(all(test, feature = "test-support"))]
+        let trigger = trigger.debug_selector(|| "usage".into());
+        let trigger = if full >= crate::usage_card::FULL {
+            trigger.child(
                 div()
                     .text_sm()
-                    .text_color(context_color(Some(fraction), p))
-                    .child(format!("Context {}%", (fraction * 100.).round() as i64)),
-            );
-        let agent = harness_name(harness);
-        let compacts = crate::model_picker::can_compact(harness);
+                    .text_color(crate::usage_card::full_color(full, p))
+                    .child(format!("Context {}%", (full * 100.).round() as i64)),
+            )
+        } else {
+            trigger.icon(Icon::new(IconName::Gauge).text_color(p.muted_foreground))
+        };
+        let card = self.usage_card.clone();
+        let (id, harness) = (thread_id.clone(), harness.clone());
         Some(
-            Popover::new("context-popover")
+            Popover::new("usage-popover")
                 .anchor(gpui_kit::Anchor::BottomLeft)
                 .offset(px(8.))
                 .p_0()
                 .trigger(trigger)
-                .content(move |_, window, cx| {
-                    let p = Palette::of(cx);
-                    let card_w = theme::popover_width(window, 340.);
-                    let stats = thread_stats(&store, &id, cx).unwrap_or_default();
-                    let fraction = stats.fraction();
-                    let color = context_color(fraction, &p);
-                    let numbers = match (stats.context, fraction) {
-                        (Some(c), Some(f)) => format!(
-                            "{}% · {} / {}",
-                            (f * 100.).round() as i64,
-                            short_tokens(c.tokens),
-                            short_tokens(c.window.unwrap_or_default())
-                        ),
-                        (Some(c), None) => format!("{} tokens", short_tokens(c.tokens)),
-                        (None, _) => "Not reported yet".into(),
-                    };
-                    let row = |label: &'static str, value: String, p: &Palette| {
-                        h_flex()
-                            .items_center()
-                            .text_xs()
-                            .child(div().flex_1().text_color(p.muted_foreground).child(label))
-                            .child(div().text_color(p.foreground).child(value))
-                    };
-                    let total = stats.total();
-                    let split = [
-                        (stats.input, "input"),
-                        (stats.cache_read, "cached"),
-                        (stats.cache_write, "cache write"),
-                        (stats.output, "output"),
-                    ]
-                    .iter()
-                    .filter(|(n, _)| *n > 0)
-                    .map(|(n, what)| format!("{} {what}", short_tokens(*n)))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                    v_flex()
-                        .w(card_w)
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .px_3()
-                                .py_2p5()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .text_sm()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child("Context window"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.muted_foreground)
-                                                .child(numbers),
-                                        ),
-                                )
-                                .when_some(fraction, |d, f| {
-                                    d.child(
-                                        div().h(px(6.)).w_full().rounded_full().bg(p.muted).child(
-                                            div()
-                                                .h_full()
-                                                .rounded_full()
-                                                .w(gpui_kit::relative(f.clamp(0., 1.)))
-                                                .bg(color),
-                                        ),
-                                    )
-                                })
-                                .when(compacts, |d| {
-                                    let busy = store
-                                        .read(cx)
-                                        .threads
-                                        .get(&id)
-                                        .and_then(|t| t.read(cx).model.as_ref())
-                                        .is_some_and(|m| {
-                                            m.thread.status != loft_protocol::ThreadStatus::Idle
-                                        });
-                                    let (store, id) = (store.clone(), id.clone());
-                                    let popover = cx.entity().downgrade();
-                                    d.child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(
-                                                // Wraps, so the button
-                                                // beside it keeps its room.
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(p.muted_foreground)
-                                                    .child(format!(
-                                                        "{agent} also compacts by itself when the context fills up."
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("context-compact-now")
-                                                    .flex_none()
-                                                    .cursor_pointer()
-                                                    .outline()
-                                                    .xsmall()
-                                                    .icon(IconName::FoldVertical)
-                                                    .label("Compact now")
-                                                    .disabled(busy)
-                                                    .tooltip(if busy {
-                                                        "Waits for the running turn to end"
-                                                    } else {
-                                                        "Summarize the conversation so far (/compact)"
-                                                    })
-                                                    .on_click(move |_, window, cx| {
-                                                        let id = id.clone();
-                                                        store.update(cx, |s, cx| {
-                                                            s.send_message(
-                                                                id,
-                                                                "/compact".into(),
-                                                                Vec::new(),
-                                                                cx,
-                                                            )
-                                                        });
-                                                        // Done here: close the popover.
-                                                        let _ = popover.update(cx, |s, cx| {
-                                                            s.dismiss(window, cx)
-                                                        });
-                                                    }),
-                                            ),
-                                    )
-                                }),
-                        )
-                        // What the thread has cost so far.
-                        .when(total > 0 || stats.cost.is_some(), |d| {
-                            d.child(
-                                v_flex()
-                                    .gap_1()
-                                    .px_3()
-                                    .py_2()
-                                    .border_t_1()
-                                    .border_color(p.border)
-                                    .when(total > 0, |d| {
-                                        d.child(row(
-                                            "Tokens used in this thread",
-                                            short_tokens(total),
-                                            &p,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.faint_foreground)
-                                                .child(split),
-                                        )
-                                    })
-                                    .when_some(stats.cost, |d, cost| {
-                                        d.child(row(
-                                            if stats.estimated {
-                                                "Cost (API estimate)"
-                                            } else {
-                                                "Cost"
-                                            },
-                                            format_cost(cost),
-                                            &p,
-                                        ))
-                                    })
-                                    .child({
-                                        let store = store.clone();
-                                        let popover = cx.entity().downgrade();
-                                        h_flex()
-                                            .id("context-usage-link")
-                                            .gap_1()
-                                            .items_center()
-                                            .pt_1()
-                                            .text_xs()
-                                            .text_color(p.accent)
-                                            .cursor_pointer()
-                                            .hover(|d| d.underline())
-                                            .child("All threads, by day, and plan limits")
-                                            .child(Icon::new(IconName::ChevronRight).xsmall())
-                                            .on_click(move |_, window, cx| {
-                                                let _ = popover
-                                                    .update(cx, |s, cx| s.dismiss(window, cx));
-                                                crate::settings::open(
-                                                    store.clone(),
-                                                    Some(crate::settings::Section::Usage),
-                                                    cx,
-                                                );
-                                            })
-                                    }),
-                            )
-                        })
-                        .when(compacts, |d| {
-                            d.child(crate::model_picker::compaction_row(
-                                &store,
-                                "context-compact",
-                                &p,
-                                cx,
-                            ))
-                        })
+                .on_open_change({
+                    let card = card.clone();
+                    move |is_open, _, cx| {
+                        if *is_open {
+                            card.update(cx, |card, cx| card.opens(&id, &harness, cx));
+                        }
+                    }
+                })
+                .content(move |_, _, cx| {
+                    let popover = cx.entity().downgrade();
+                    card.update(cx, |card, _| card.is_in(popover));
+                    card.clone()
                 })
                 .into_any_element(),
         )
@@ -6475,23 +6490,24 @@ impl WorkspaceView {
 
     /// No chat open: a new one starts by itself, unless there is no agent
     /// to talk to yet.
-    fn render_welcome(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.first_start.is_none() && crate::first_start::is_due(self.store.read(cx)) {
+            let (store, cue) = (self.store.clone(), self.cue.clone());
+            let page = cx.new(|cx| crate::first_start::FirstStart::new(&store, cue, cx));
+            self.first_start = Some(page);
+        }
+        // It stays until the first chat is there.
+        if let Some(page) = &self.first_start {
+            return v_flex().flex_1().child(page.clone()).into_any_element();
+        }
         let store = self.store.read(cx);
-        let ready = matches!(store.conn, ConnState::Connected) && store.selected.is_none();
-        let known = |id: &str| store.harness_status.get(&HarnessId(id.into()));
-        let installed = |id: &str| known(id).is_some_and(|s| s.installed);
-        let any = (store.available_harnesses_all().iter()).any(|(id, _)| installed(id));
-        let missing: Vec<_> = [
-            (HarnessId::CLAUDE, "npm i -g @anthropic-ai/claude-code"),
-            (HarnessId::CODEX, "npm i -g @openai/codex"),
-        ]
-        .into_iter()
-        .filter(|(id, _)| known(id).is_some_and(|s| !s.installed))
-        .collect();
+        let ready = matches!(store.conn, ConnState::Connected)
+            && store.has_workspace()
+            && store.selected.is_none();
         let first = first_agent(
             &store.default_harness,
             &store.available_harnesses_all(),
-            |id| known(id).map(|s| s.installed),
+            |id| (store.harness_status.get(&HarnessId(id.into()))).map(|s| s.installed),
         );
         if ready
             && !self.welcomed
@@ -6506,60 +6522,83 @@ impl WorkspaceView {
                 })
             });
         }
-        v_flex()
-            .flex_1()
-            .px_4()
-            .items_center()
-            .justify_center()
-            .gap_6()
-            .when(ready && !any && !missing.is_empty(), |d| {
-                d.child(hero("Which agent is yours?", true, p))
-                    .child(
-                        v_flex()
-                            .gap_3()
-                            .children(missing.into_iter().map(|(id, install)| {
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(crate::brand::agent_logo(id, px(18.), p))
-                                    .child(
-                                        div()
-                                            .w(px(100.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(harness_name(&HarnessId(id.into()))),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .bg(p.muted)
-                                            .font_family(p.mono.clone())
-                                            .text_size(p.mono_size)
-                                            .child(crate::settings::selectable(install)),
-                                    )
-                            })),
-                    )
-            })
-            .into_any_element()
+        v_flex().flex_1().into_any_element()
     }
 }
 
+/// Where a chat works.
+pub(crate) fn place_of(
+    thread: &loft_protocol::Thread,
+    store: &AppStore,
+) -> (IconName, Option<String>) {
+    match &thread.workspace {
+        ThreadWorkspace::Worktree { branch, .. } => (IconName::GitBranch, Some(branch.clone())),
+        ThreadWorkspace::NewWorktree { .. } => {
+            (IconName::GitBranch, Some("New worktree".to_owned()))
+        }
+        // Cleaned up; the next message makes a new one.
+        ThreadWorkspace::Released { base, .. } => (IconName::GitMerge, Some(format!("In {base}"))),
+        // A chat's own folder has a name only the daemon reads.
+        ThreadWorkspace::Local => {
+            let mut projects = store.workspace.projects.iter();
+            let in_project = projects.any(|p| p.id == thread.project_id && !store.is_chats(p));
+            let name = std::path::Path::new(&thread.cwd).file_name();
+            let name = name.filter(|_| in_project);
+            (
+                IconName::Folder,
+                name.map(|name| name.to_string_lossy().into_owned()),
+            )
+        }
+    }
+}
+
+/// A chat goes by its agent; a project's own by the project.
+pub(crate) fn mark_of(
+    thread: &loft_protocol::Thread,
+    store: &AppStore,
+    size: f32,
+    p: &Palette,
+) -> AnyElement {
+    let mut projects = store.workspace.projects.iter();
+    match projects.find(|p| thread.is_coordinator() && p.id == thread.project_id) {
+        Some(project) => crate::project_icon::badge(project, size, p),
+        None => crate::brand::agent_logo(thread.harness.as_str(), px(size), p),
+    }
+}
+
+/// What a project's page is headed by.
+fn project_name(project: &loft_protocol::Project, p: &Palette) -> AnyElement {
+    h_flex()
+        .flex_initial()
+        .min_w_0()
+        .gap(px(9.))
+        .items_center()
+        .child(crate::project_icon::badge(project, 26., p))
+        .child(
+            ink::title(20.)
+                .min_w_0()
+                .relative()
+                .child(
+                    div()
+                        .truncate()
+                        .child(crate::settings::selectable(project.name.clone())),
+                )
+                .child(ink::underline(p)),
+        )
+        .into_any_element()
+}
+
 /// The words over an empty chat.
-fn hero(words: &'static str, roomy: bool, p: &Palette) -> AnyElement {
+fn hero(words: impl Into<SharedString>, roomy: bool, p: &Palette) -> AnyElement {
     div()
         .relative()
-        .child(ink::title(if roomy { 34. } else { 24. }).child(words))
+        .child(ink::title(if roomy { 34. } else { 24. }).child(words.into()))
         .child(ink::underline(p))
         .into_any_element()
 }
 
 /// The narrowest window that has the sidebar beside the conversation unasked.
 const SIDEBAR_WINDOW: f32 = 780.;
-
-/// How full the agent's context is before the message box says so.
-const CONTEXT_SHOWN: f32 = 0.7;
 
 /// A browser on a phone-sized screen: too narrow for the sidebar beside the
 /// conversation.
@@ -6585,6 +6624,7 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
+        self.sync_sides(cx);
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
         store.requests_on_screen.borrow_mut().clear();
@@ -6609,6 +6649,9 @@ impl Render for WorkspaceView {
             && let Some(dev) = self.dev_tab.take()
         {
             self.apply_dev_tab(&dev, thread, window, cx);
+        }
+        if self.runs_when_open.is_some() {
+            cx.defer_in(window, |this, window, cx| this.run_when_open(window, cx));
         }
         let disconnected = matches!(self.store.read(cx).conn, ConnState::Disconnected(_));
         // A window on another computer says which, and why it can't reach
@@ -6636,8 +6679,9 @@ impl Render for WorkspaceView {
         // so the card is simply there once it is, not sliding in (and the
         // conversation easing aside) as the window opens.
         self.details_amount = if self.details_room.get() > 0. {
-            self.details_slide
-                .update(self.details_open && self.can_dock(), window)
+            // What it tells of a thread, a project's page says itself.
+            let open = self.details_open && self.can_dock() && !self.sides.on_project;
+            self.details_slide.update(open, window, cx)
         } else {
             0.
         };
@@ -6669,18 +6713,12 @@ impl Render for WorkspaceView {
             }
             Some(thread) => {
                 self.welcomed = false;
+                self.first_start = None;
                 self.render_panes(thread, &p, window, cx)
             }
-            None => self.render_welcome(&p, cx),
+            None => self.render_welcome(cx),
         };
         let body = self.with_details_dock(body, window, cx);
-        let show_panel = self.panel_open && header_title.is_some();
-        let show_dock = self.dock_open && header_title.is_some();
-        if show_dock && self.panel.read(cx).dock_len(cx) == 0 {
-            // A thread picked with the dock open gets a shell of its own.
-            self.panel
-                .update(cx, |p, cx| p.ensure_docked(false, window, cx));
-        }
         // A phone: the sidebar is the whole screen, sliding the conversation
         // aside (not squeezing it), and closes once something is picked.
         let width = f32::from(window.viewport_size().width);
@@ -6710,7 +6748,7 @@ impl Render for WorkspaceView {
         } else if let Some(before) = self.tucked.take() {
             self.sidebar_open |= before;
         }
-        let side = self.sidebar_slide.update(self.sidebar_open, window);
+        let side = self.sidebar_slide.update(self.sidebar_open, window, cx);
         self.sidebar_amount = side;
         // What the conversation and the side panel have to share.
         let room = if phone {
@@ -6722,8 +6760,23 @@ impl Render for WorkspaceView {
         // conversation's place, as when it is asked to fill the window,
         // rather than squeeze the conversation to a sliver.
         let cramped = room < CONVERSATION_MIN + PANEL_FLOOR;
+        // (Beside several chats it would take the place of one.)
+        let panes = self.store.read(cx).layout.len().max(1) as f32;
+        let all_panes = room < panes * PANE_MIN_W + PROJECT_PANEL;
+        self.sides.cramped = cramped || (panes > 1. && all_panes);
+        let show_panel = self.sides.is_out() && header_title.is_some();
+        let show_dock = self.dock_open && header_title.is_some();
+        if show_dock && self.panel.read(cx).dock_len(cx) == 0 {
+            // A thread picked with the dock open gets a shell of its own.
+            self.panel
+                .update(cx, |p, cx| p.ensure_docked(false, window, cx));
+        }
         let maximized = show_panel && (cramped || self.panel.read(cx).maximized);
-        let panel_amount = self.panel_slide.update(show_panel && !maximized, window);
+        // Another kind of page comes with its panel as it is.
+        if std::mem::take(&mut self.sides.turned) {
+            self.panel_slide = Slide::default();
+        }
+        let panel_amount = (self.panel_slide).update(show_panel && !maximized, window, cx);
         let panel_sliding = panel_amount > 0. && panel_amount < 1.;
         // Beside the conversation the panel goes up to the window's edge,
         // and the terminals stand under it.
@@ -6737,10 +6790,13 @@ impl Render for WorkspaceView {
         let (body, panel) = {
             let panel = self.panel.clone().into_any_element();
             if show_panel {
-                let panel = self.with_terminal_dock(panel, show_dock, &p, window);
+                let panel = self.with_terminal_dock(panel, show_dock, &p, window, cx);
                 (body, panel)
             } else {
-                (self.with_terminal_dock(body, show_dock, &p, window), panel)
+                (
+                    self.with_terminal_dock(body, show_dock, &p, window, cx),
+                    panel,
+                )
             }
         };
         // The conversation keeps its width: the panel is as wide as what
@@ -6749,12 +6805,16 @@ impl Render for WorkspaceView {
         // than the panel would otherwise go down to.
         let panel_max = (room - CONVERSATION_MIN).max(PANEL_FLOOR);
         let panel_min = panel_max.min(PANEL_MIN);
-        if show_panel && self.panel_width.get() <= 0. {
-            self.panel_width.set(default_panel_width(room));
+        if show_panel && self.sides.width.get() <= 0. {
+            self.sides.width.set(if self.sides.on_project {
+                PROJECT_PANEL
+            } else {
+                default_panel_width(room)
+            });
         }
         if show_panel && !maximized {
-            self.panel_width
-                .set(self.panel_width.get().clamp(panel_min, panel_max));
+            let width = &self.sides.width;
+            width.set(width.get().clamp(panel_min, panel_max));
         }
         let corner = self.corner(header_title.is_some(), &p, window, cx);
         let header = self.render_header(header_title, beside, &p, window, cx);
@@ -6825,7 +6885,7 @@ impl Render for WorkspaceView {
             (None, Some(v_flex().size_full().child(top).child(body)))
         };
         let mut panel_slot = Some(panel);
-        let panel_width = self.panel_width.clone();
+        let panel_width = self.sides.width.clone();
 
         v_flex()
             .key_context(CONTEXT)
@@ -6916,7 +6976,7 @@ impl Render for WorkspaceView {
                 this.answer(loft_protocol::DecisionKind::Deny, window, cx)
             }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.panel_open = !this.panel_open;
+                this.toggle_panel(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowFiles, w, cx| this.show_tab(Tab::Files, w, cx)))
@@ -6977,7 +7037,7 @@ impl Render for WorkspaceView {
                             })
                             .when(!maximized && panel_sliding, |d| {
                                 // Mid-slide: a plain row at the panel's width.
-                                let shown = self.panel_width.get() * panel_amount;
+                                let shown = self.sides.width.get() * panel_amount;
                                 // A web page is a native view (or the picture of
                                 // one): nothing can clip it, so it is made as
                                 // narrow as what shows. Everything else keeps
@@ -7008,7 +7068,7 @@ impl Render for WorkspaceView {
                                             div()
                                                 .flex_none()
                                                 .h_full()
-                                                .w(px(self.panel_width.get()))
+                                                .w(px(self.sides.width.get()))
                                                 .border_l_1()
                                                 .border_color(p.border)
                                                 .children(panel_slot.take()),
@@ -7035,46 +7095,49 @@ impl Render for WorkspaceView {
                                 // pushing the bottom of the panel off the window.
                                 d.child(
                                     div().flex_1().min_h_0().w_full().child(
-                                        h_resizable("workbench")
-                                            .child(
-                                                resizable_panel()
-                                                    // Beside the panel, the
-                                                    // conversation keeps a width
-                                                    // it can be read and written
-                                                    // at; alone, it has the lot.
-                                                    .when(show_panel, |d| {
-                                                        d.size_range(
-                                                            px(CONVERSATION_MIN)..px(100_000.),
-                                                        )
-                                                    })
-                                                    .children(body_slot.take()),
-                                            )
-                                            .child(
-                                                resizable_panel()
-                                                    .size(px(self.panel_width.get()))
-                                                    .size_range(px(panel_min)..px(panel_max))
-                                                    .visible(show_panel)
-                                                    .child(
-                                                        div()
-                                                            .size_full()
-                                                            .relative()
-                                                            .border_l_1()
-                                                            .border_color(p.border)
-                                                            .children(panel_slot.take())
-                                                            .child(
-                                                                gpui_kit::canvas(
-                                                                    move |bounds, _, _| {
-                                                                        panel_width.set(f32::from(
-                                                                            bounds.size.width,
-                                                                        ))
-                                                                    },
-                                                                    |_, _, _, _| {},
-                                                                )
-                                                                .absolute()
-                                                                .size_full(),
-                                                            ),
-                                                    ),
-                                            ),
+                                        // (Which remembers its width by this name.)
+                                        h_resizable(if self.sides.on_project {
+                                            "project-workbench"
+                                        } else {
+                                            "workbench"
+                                        })
+                                        .child(
+                                            resizable_panel()
+                                                // Beside the panel, the
+                                                // conversation keeps a width
+                                                // it can be read and written
+                                                // at; alone, it has the lot.
+                                                .when(show_panel, |d| {
+                                                    d.size_range(px(CONVERSATION_MIN)..px(100_000.))
+                                                })
+                                                .children(body_slot.take()),
+                                        )
+                                        .child(
+                                            resizable_panel()
+                                                .size(px(self.sides.width.get()))
+                                                .size_range(px(panel_min)..px(panel_max))
+                                                .visible(show_panel)
+                                                .child(
+                                                    div()
+                                                        .size_full()
+                                                        .relative()
+                                                        .border_l_1()
+                                                        .border_color(p.border)
+                                                        .children(panel_slot.take())
+                                                        .child(
+                                                            gpui_kit::canvas(
+                                                                move |bounds, _, _| {
+                                                                    panel_width.set(f32::from(
+                                                                        bounds.size.width,
+                                                                    ))
+                                                                },
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .size_full(),
+                                                        ),
+                                                ),
+                                        ),
                                     ),
                                 )
                             })
@@ -7343,10 +7406,8 @@ fn split_older<'a>(
     let live = |r: &Nested| {
         let t = r.thread;
         now - t.updated_at_ms < OLDER_AFTER_MS
-            || matches!(
-                t.status,
-                ThreadStatus::Running | ThreadStatus::WaitingApproval
-            )
+            || t.status == ThreadStatus::Running
+            || t.needs_person()
             || t.is_waiting()
             || !t.is_started()
             || unread.contains(&t.id)
@@ -7421,9 +7482,19 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
 
 /// The agent's suggested next message while the thread is idle (Tab takes
 /// it), else the invitation to ask the agent something.
-fn composer_placeholder(thread: &loft_protocol::Thread) -> String {
+/// What the agent asks, when a message to it is the answer.
+fn question_in(model: &loft_client::model::ThreadModel) -> Option<&loft_protocol::RuntimeRequest> {
+    let harness = &model.thread.harness;
+    let asked = model.only_open_request();
+    asked.filter(|asked| asked.takes_a_message(harness))
+}
+
+fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
+    let thread = &model.thread;
     match suggestion(thread) {
+        _ if question_in(model).is_some() => format!("Answer {}…", harness_name(&thread.harness)),
         Some(text) => text.to_owned(),
+        None if thread.is_coordinator() => "Message the coordinator".into(),
         None if !thread.is_started() && thread.parent.is_none() => {
             "Ask anything, or describe a job".into()
         }
@@ -7473,7 +7544,7 @@ const SLIDE: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// A sidebar's slide: 0 = shut, 1 = open, eased in between.
 #[derive(Default)]
-struct Slide {
+pub(crate) struct Slide {
     open: bool,
     seen: bool,
     started: Option<web_time::Instant>,
@@ -7481,19 +7552,20 @@ struct Slide {
 
 impl Slide {
     /// Follow `open`, returning how far open to draw it (asks for frames
-    /// while moving). The first call just takes the state, unanimated.
-    fn update(&mut self, open: bool, window: &mut Window) -> f32 {
-        if !self.seen {
-            self.seen = true;
-            self.open = open;
+    /// while moving). The first call just takes the state, unanimated, and
+    /// so does every one where the system asks for less motion.
+    pub(crate) fn update(&mut self, open: bool, window: &mut Window, cx: &App) -> f32 {
+        let time = cx.background_executor().now();
+        if !self.seen || cx.reduce_motion() {
+            (self.seen, self.open, self.started) = (true, open, None);
         } else if open != self.open {
             // Reversing mid-way starts from where it is.
-            let now = self.linear();
+            let now = self.linear(time);
             let from = if open { now } else { 1. - now };
             self.open = open;
-            self.started = Some(web_time::Instant::now() - SLIDE.mul_f32(from));
+            self.started = Some(time - SLIDE.mul_f32(from));
         }
-        let t = self.linear_progress();
+        let t = self.linear_progress(time);
         if t < 1. {
             window.request_animation_frame();
         } else {
@@ -7504,15 +7576,15 @@ impl Slide {
     }
 
     /// Progress of the current move, 0..1 (1 when still).
-    fn linear_progress(&self) -> f32 {
+    fn linear_progress(&self, now: web_time::Instant) -> f32 {
         self.started
-            .map(|t| (t.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.))
+            .map(|t| (now.saturating_duration_since(t).as_secs_f32() / SLIDE.as_secs_f32()).min(1.))
             .unwrap_or(1.)
     }
 
     /// How open it is, before easing.
-    fn linear(&self) -> f32 {
-        let t = self.linear_progress();
+    fn linear(&self, now: web_time::Instant) -> f32 {
+        let t = self.linear_progress(now);
         if self.open { t } else { 1. - t }
     }
 }
@@ -7658,6 +7730,9 @@ const PANEL_FLOOR: f32 = 240.;
 /// window with less than this and [`PANEL_FLOOR`] to share shows the panel
 /// alone.
 const CONVERSATION_MIN: f32 = 360.;
+
+/// The first width of the panel on a project's page: room for the names of its threads.
+const PROJECT_PANEL: f32 = 392.;
 
 /// The side panel's first width: a share of the room beside the sidebar, so
 /// the conversation keeps most of it. Dragging it wider is remembered.
@@ -7876,10 +7951,12 @@ fn tilde(path: &str) -> String {
 
 /// The header's thread menu: worktree actions and archive.
 /// A thread's actions (its sidebar row's ··· button and right-click).
-fn thread_menu_items(
+///
+/// `rename` makes its title a field, where the thread is listed.
+pub(crate) fn thread_menu_items(
     thread: &loft_protocol::Thread,
     store: &Entity<AppStore>,
-    view: gpui_kit::WeakEntity<WorkspaceView>,
+    rename: impl Fn(ThreadId, &mut Window, &mut App) + Clone + 'static,
 ) -> impl Fn(
     gpui_kit::component::menu::PopupMenu,
     &mut Window,
@@ -7901,6 +7978,10 @@ fn thread_menu_items(
         thread.status,
         ThreadStatus::Running | ThreadStatus::WaitingApproval
     );
+    // A project's thread is resolved, not put away.
+    let is_projects = thread.number().is_some();
+    let is_coordinator = thread.is_coordinator();
+    let is_done = thread.is_resolved() || thread.status == ThreadStatus::Archived;
     // Its work is all in the base: the worktree can go.
     let landed = thread.landed;
     // Cleaned up, its branch deleted: it can come back.
@@ -7909,19 +7990,19 @@ fn thread_menu_items(
         ThreadWorkspace::Released { tip: Some(_), .. }
     );
     move |mut menu, window, cx| {
-        let (v1, i1) = (view.clone(), id.clone());
-        menu = menu.item(
-            PopupMenuItem::new("Rename")
-                .icon(IconName::SquarePen)
-                .on_click(move |_, window, cx| {
-                    let id = i1.clone();
-                    // After the menu closes, so the field keeps focus.
-                    let v = v1.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = v.update(cx, |v, cx| v.start_rename(id, window, cx));
-                    });
-                }),
-        );
+        let (rename, i1) = (rename.clone(), id.clone());
+        if !is_coordinator {
+            menu = menu.item(
+                PopupMenuItem::new("Rename")
+                    .icon(IconName::SquarePen)
+                    .on_click(move |_, window, cx| {
+                        let id = i1.clone();
+                        // After the menu closes, so the field keeps focus.
+                        let rename = rename.clone();
+                        window.defer(cx, move |window, cx| rename(id, window, cx));
+                    }),
+            );
+        }
         // Pinned threads sit at the top of the sidebar.
         let pinned = store.read(cx).pinned_threads.contains(&id);
         let (s, t) = (store.clone(), id.clone());
@@ -7963,9 +8044,12 @@ fn thread_menu_items(
                             cx,
                         );
                     })
-            })
-            .separator();
-        menu = fork_submenu(menu, &store, &id, &harness, window, cx);
+            });
+        // What follows would end it, or make another of it.
+        if is_coordinator {
+            return menu;
+        }
+        menu = fork_submenu(menu.separator(), &store, &id, &harness, window, cx);
         if let Some((path, branch, base)) = &worktree {
             let (s, t) = (store.clone(), id.clone());
             let (s2, t2) = (store.clone(), id.clone());
@@ -8031,13 +8115,18 @@ fn thread_menu_items(
         }
         let (s, t) = (store.clone(), id.clone());
         let (s2, t2, title2) = (store.clone(), id.clone(), title.clone());
+        let (words, icon) = match (is_projects, is_done) {
+            (false, _) => ("Archive", IconName::Archive),
+            (true, false) => ("Resolve", IconName::Check),
+            (true, true) => ("Reopen", IconName::RotateCcw),
+        };
         menu.separator()
             .item(
-                PopupMenuItem::new("Archive")
-                    .icon(IconName::Archive)
+                PopupMenuItem::new(words)
+                    .icon(icon)
                     .on_click(move |_, _, cx| {
                         let t = t.clone();
-                        s.update(cx, |s, cx| s.archive_thread(t, false, cx));
+                        s.update(cx, |s, cx| s.set_done(t, !(is_projects && is_done), cx));
                     }),
             )
             .item(
@@ -8149,7 +8238,7 @@ fn bulk_menu_items(
                 .on_click(move |_, _, cx| {
                     for id in &i2 {
                         let id = id.clone();
-                        s2.update(cx, |s, cx| s.archive_thread(id, false, cx));
+                        s2.update(cx, |s, cx| s.set_done(id, true, cx));
                     }
                     c2(cx);
                 }),
@@ -8312,7 +8401,7 @@ fn confirm_remove_project(
     });
 }
 
-fn confirm_delete(
+pub(crate) fn confirm_delete(
     store: Entity<AppStore>,
     thread_id: ThreadId,
     title: String,
@@ -8510,110 +8599,6 @@ const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
 # default_permission_mode = "auto"
 "##;
 
-/// A thread's numbers over all its turns: how full the context is now,
-/// the tokens it has used, and what it has cost (when the agent says).
-#[derive(Default)]
-struct ThreadStats {
-    context: Option<loft_protocol::ContextUse>,
-    input: u64,
-    cache_read: u64,
-    cache_write: u64,
-    output: u64,
-    cost: Option<f64>,
-    /// Some of the cost is an estimate at API prices.
-    estimated: bool,
-}
-
-impl ThreadStats {
-    fn total(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write + self.output
-    }
-
-    fn fraction(&self) -> Option<f32> {
-        let c = self.context?;
-        Some(c.tokens as f32 / c.window?.max(1) as f32)
-    }
-}
-
-fn thread_stats(
-    store: &Entity<AppStore>,
-    id: &ThreadId,
-    cx: &gpui_kit::App,
-) -> Option<ThreadStats> {
-    let prices = &store.read(cx).pricing;
-    let catalog = store.read(cx).price_catalog.clone();
-    let thread = store.read(cx).threads.get(id)?.read(cx);
-    let model = thread.model.as_ref()?;
-    let turns = &model.turns;
-    let mut stats = ThreadStats {
-        context: turns
-            .iter()
-            .rev()
-            .filter(|t| {
-                t.harness.as_ref().unwrap_or(&model.thread.harness) == &model.thread.harness
-            })
-            .find_map(|t| t.context),
-        ..Default::default()
-    };
-    // A window said once (Claude says it at a turn's end) still holds.
-    if let Some(c) = stats.context.as_mut()
-        && c.window.is_none()
-    {
-        c.window = turns
-            .iter()
-            .rev()
-            .filter(|t| {
-                t.harness.as_ref().unwrap_or(&model.thread.harness) == &model.thread.harness
-            })
-            .find_map(|t| t.context?.window);
-    }
-    for turn in turns {
-        let Some(u) = &turn.usage else { continue };
-        stats.input += u.input_tokens;
-        stats.cache_read += u.cache_read_tokens;
-        stats.cache_write += u.cache_write_tokens;
-        stats.output += u.output_tokens;
-        // The agent's own figure, else the tokens at the model's API price.
-        let estimate = || {
-            let name = turn.model.as_deref().or(model.thread.model.as_deref())?;
-            let context = turn.context.map(|c| c.tokens);
-            let p = loft_config::pricing::price(name, context, prices, catalog.as_deref())?;
-            stats.estimated = true;
-            Some(
-                (u.input_tokens as f64 * p.input
-                    + u.cache_read_tokens as f64 * p.cache_read
-                    + u.cache_write_tokens as f64 * p.cache_write
-                    + u.output_tokens as f64 * p.output)
-                    / 1e6,
-            )
-        };
-        if let Some(c) = u.cost_usd.or_else(estimate) {
-            *stats.cost.get_or_insert(0.) += c;
-        }
-    }
-    (stats.context.is_some() || stats.total() > 0 || stats.cost.is_some()).then_some(stats)
-}
-
-/// "$0.42", "$12.30", "<$0.01".
-fn format_cost(usd: f64) -> String {
-    if usd > 0. && usd < 0.01 {
-        "<$0.01".into()
-    } else {
-        format!("${usd:.2}")
-    }
-}
-
-/// The accent, amber past 75%, red past 90% (as when the agent is about
-/// to compact by itself).
-fn context_color(fraction: Option<f32>, p: &Palette) -> gpui_kit::Hsla {
-    match fraction {
-        Some(f) if f >= 0.9 => p.danger,
-        Some(f) if f >= 0.75 => p.warning,
-        _ => p.accent,
-    }
-}
-
-/// "230K", "1.2M".
 /// What a turn-map tick's card says: the first line of the message at
 /// `message`, and the start of its turn's reply as plain text.
 /// A tick beside the timeline: a message you sent.
@@ -8680,15 +8665,6 @@ fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String
         })
         .unwrap_or_default();
     (title, reply)
-}
-
-fn short_tokens(n: u64) -> String {
-    match n {
-        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
-        n if n >= 10_000 => format!("{}K", n / 1_000),
-        n if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
-        n => n.to_string(),
-    }
 }
 
 /// Dev hook: one click at `x,y[,after_ms]` (logical pixels from the

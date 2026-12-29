@@ -9,7 +9,7 @@ use crate::edit::{Edit, apply};
 use crate::limits;
 use crate::payload::{Kind, Payload};
 use crate::problem::Problem;
-use crate::store::{Artifacts, size, uuid};
+use crate::store::{Artifacts, Room, size, uuid};
 use crate::words::{as_on_disk, first_characters, folded, line, shown_name};
 
 const MINUTE: i64 = 60_000;
@@ -122,6 +122,10 @@ impl Maker {
             agent: String::new(),
             earlier: Vec::new(),
         }
+    }
+
+    fn is_person(&self) -> bool {
+        self.agent.is_empty()
     }
 
     fn may_use(&self, artifact: &Artifact) -> bool {
@@ -287,7 +291,46 @@ fn payload_of(
     Payload::checked(artifact.kind, entry, files).map(Some)
 }
 
-fn check_storage(db: &Connection, adding: usize, limit: u64) -> Result<(), Problem> {
+/// Whether `adding` more bytes fit, in an artifact that `chat` made.
+fn check_storage(
+    db: &Connection,
+    by: &Maker,
+    chat: Uuid,
+    adding: usize,
+    room: &Room,
+) -> Result<(), Problem> {
+    let limit = if by.is_person() {
+        room.all
+    } else {
+        let sql =
+            "SELECT coalesce(sum(v.bytes), 0) FROM versions v JOIN artifacts a ON a.id = v.artifact
+                   WHERE v.agent <> '' AND a.place = ?1 AND (?2 IS NULL OR a.chat = ?2)";
+        let fits = |chat: Option<Uuid>, limit: u64| -> Result<bool, Problem> {
+            let place = by.place.key();
+            let used = db
+                .prepare_cached(sql)?
+                .query_row(params![place, chat.map(|id| id.to_string())], |row| {
+                    size(row, 0)
+                })?;
+            Ok(used as u64 + adding as u64 <= limit)
+        };
+        if by.place == Place::Chats && !fits(Some(chat), room.chat)? {
+            return Problem::refused(
+                "What this chat made takes up all the room it has (512 MB). Ask the person to delete some artifacts.",
+            );
+        }
+        if !fits(None, room.place)? {
+            return Problem::refused(match by.place {
+                Place::Project(_) => {
+                    "This project’s artifacts take up all the room it has (1 GB). Ask the person to delete some."
+                }
+                Place::Chats => {
+                    "The artifacts of chats outside projects take up all the room they have (1 GB). Ask the person to delete some."
+                }
+            });
+        }
+        room.all.saturating_sub(room.persons)
+    };
     // What the store really takes on the disk: names, comments and pictures too.
     let pragma = |name: &str| db.query_row(&format!("PRAGMA {name}"), [], |row| size(row, 0));
     let pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
@@ -305,6 +348,39 @@ fn in_the_last_minute(db: &Connection, sql: &str, of: Uuid, now: i64) -> Result<
     Ok(db
         .prepare_cached(sql)?
         .query_row(params![of.to_string(), since, now], |row| size(row, 0))?)
+}
+
+/// Lets the oldest versions of `artifact` go, until there is room for one of `adding` bytes. Whether any went.
+fn drop_versions(
+    db: &Connection,
+    artifact: &Artifact,
+    adding: usize,
+    most: u64,
+) -> Result<bool, Problem> {
+    let id = artifact.id.to_string();
+    let mut rows = db.prepare_cached(
+        "SELECT version, bytes, version = 1 OR version = ?2
+            OR version IS (SELECT max(version) FROM versions WHERE artifact = ?1 AND agent = '')
+            OR version IN (SELECT version FROM comments WHERE artifact = ?1 AND state = 'unsent' AND removed_ms IS NULL)
+         FROM versions WHERE artifact = ?1 ORDER BY version",
+    )?;
+    let there = rows
+        .query_map(params![id, artifact.latest], |row| {
+            Ok((row.get(0)?, size(row, 1)? as u64, row.get(2)?))
+        })?
+        .collect::<Result<Vec<(u32, u64, bool)>, _>>()?;
+    let mut count = there.len() + 1;
+    let mut bytes = there.iter().map(|(_, bytes, _)| bytes).sum::<u64>() + adding as u64;
+    let before = count;
+    for (version, size, _) in there.into_iter().filter(|(.., stays)| !stays) {
+        if count <= limits::VERSIONS_KEPT && bytes <= most {
+            break;
+        }
+        db.prepare_cached("DELETE FROM versions WHERE artifact = ?1 AND version = ?2")?
+            .execute(params![id, version])?;
+        (count, bytes) = (count - 1, bytes - size);
+    }
+    Ok(count < before)
 }
 
 struct NewVersion<'a> {
@@ -522,16 +598,36 @@ impl Artifacts {
         by: &Maker,
         now: i64,
     ) -> Result<Artifact, Problem> {
-        let limit = self.storage_limit;
+        let room = self.room;
         let tx = self.write()?;
         let place = by.place.key();
         if is_deleted(&tx, by.place)? {
             return Problem::refused("The project was deleted.");
         }
-        let count = tx
-            .prepare_cached("SELECT count(*) FROM artifacts WHERE place = ?1")?
-            .query_row([&place], |row| size(row, 0))?;
-        if count >= limits::PER_PLACE {
+        let count = |chat: Option<Uuid>| -> Result<usize, Problem> {
+            let sql =
+                "SELECT count(*) FROM artifacts WHERE place = ?1 AND (?2 IS NULL OR chat = ?2)";
+            Ok(tx
+                .prepare_cached(sql)?
+                .query_row(params![place, chat.map(|id| id.to_string())], |row| {
+                    size(row, 0)
+                })?)
+        };
+        if !by.is_person() && by.place == Place::Chats {
+            let count = count(Some(by.chat))?;
+            if count >= limits::PER_CHAT {
+                return Problem::refused(format!(
+                    "This chat already has {count} artifacts, the most it can hold. Update one instead, or ask the person to delete some."
+                ));
+            }
+        }
+        let count = count(None)?;
+        let more = if by.is_person() {
+            limits::PERSONS_OWN
+        } else {
+            0
+        };
+        if count >= limits::PER_PLACE + more {
             let full = match by.place {
                 Place::Project(_) => {
                     format!("This project already has {count} artifacts, the most it can hold.")
@@ -544,8 +640,8 @@ impl Artifacts {
                 full + " Update one instead, or ask the person to delete some.",
             );
         }
-        check_storage(&tx, payload.bytes(), limit)?;
-        if !by.agent.is_empty() {
+        check_storage(&tx, by, by.chat, payload.bytes(), &room)?;
+        if !by.is_person() {
             let sql = "SELECT count(*) FROM artifacts WHERE chat = ?1 AND agent <> '' AND created_ms > ?2 AND created_ms <= ?3";
             if in_the_last_minute(&tx, sql, by.chat, now)? >= limits::CREATES_PER_MINUTE {
                 return Problem::refused(format!(
@@ -673,6 +769,14 @@ impl Artifacts {
         })
     }
 
+    /// Those of `place` that have a small picture ([`Artifacts::picture`]).
+    pub fn pictured(&self, place: Place) -> Result<Vec<Uuid>, Problem> {
+        let sql = "SELECT id FROM artifacts WHERE place = ?1 AND picture IS NOT NULL";
+        let mut query = self.db.prepare_cached(sql)?;
+        let rows = query.query_map([place.key()], |row| uuid(row, 0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// (The person) A version of an artifact as a new one, "Pricing copy".
     pub fn duplicate(
         &mut self,
@@ -728,7 +832,8 @@ impl Artifacts {
         now: i64,
         wanted: impl FnOnce(&Connection, &Artifact) -> Result<Wanted, Problem>,
     ) -> Result<Saved, Problem> {
-        let limit = self.storage_limit;
+        let room = self.room;
+        let is_renamed_too_often = !by.is_person() && self.is_renamed_too_often(id, now);
         let hidden = self.hidden.clone();
         let tx = self.write()?;
         let old = get(&tx, id)?;
@@ -760,21 +865,33 @@ impl Artifacts {
         }
         let Some(payload) = payload else {
             if new != old {
+                if is_renamed_too_often {
+                    return Problem::refused(format!(
+                        "{} already got {} names this minute. Wait a minute.",
+                        old.handle(),
+                        limits::NAMES_PER_MINUTE
+                    ));
+                }
                 new.updated_ms = now;
                 save_facts(&tx, &new)?;
                 tx.commit()?;
+                if !by.is_person() {
+                    self.named.entry(id).or_default().push(now);
+                }
             }
             return Ok(Saved::NoVersion(new));
         };
-        let sql = "SELECT count(*) FROM versions WHERE artifact = ?1 AND created_ms > ?2 AND created_ms <= ?3";
-        if in_the_last_minute(&tx, sql, id, now)? >= limits::VERSIONS_PER_MINUTE {
+        let sql = "SELECT count(*) FROM versions WHERE artifact = ?1 AND agent <> '' AND created_ms > ?2 AND created_ms <= ?3";
+        if !by.is_person() && in_the_last_minute(&tx, sql, id, now)? >= limits::VERSIONS_PER_MINUTE
+        {
             return Problem::refused(format!(
                 "{} already got {} versions this minute. Wait a minute, and put the changes in one update.",
                 old.handle(),
                 limits::VERSIONS_PER_MINUTE
             ));
         }
-        check_storage(&tx, payload.bytes(), limit)?;
+        let has_dropped = drop_versions(&tx, &old, payload.bytes(), room.versions)?;
+        check_storage(&tx, by, old.chat, payload.bytes(), &room)?;
         new.latest = old
             .latest
             .checked_add(1)
@@ -795,18 +912,19 @@ impl Artifacts {
         // The picture shows the version before.
         tx.prepare_cached("UPDATE artifacts SET picture = NULL WHERE id = ?1")?
             .execute([id.to_string()])?;
-        let dropped = tx
-            .prepare_cached(
-                "DELETE FROM versions WHERE artifact = ?1 AND version IN (
-                     SELECT version FROM versions WHERE artifact = ?1 AND version <> 1 ORDER BY version
-                     LIMIT max(0, (SELECT count(*) FROM versions WHERE artifact = ?1) - ?2))",
-            )?
-            .execute(params![id.to_string(), limits::VERSIONS_KEPT as u32])?;
         tx.commit()?;
-        if dropped > 0 {
+        if has_dropped {
             self.give_back_space();
         }
         Ok(Saved::Version(new))
+    }
+
+    fn is_renamed_too_often(&mut self, id: Uuid, now: i64) -> bool {
+        self.named.retain(|_, times| {
+            times.retain(|at| (now.saturating_sub(MINUTE) + 1..=now).contains(at));
+            !times.is_empty()
+        });
+        (self.named.get(&id)).is_some_and(|times| times.len() >= limits::NAMES_PER_MINUTE)
     }
 
     // Deleting. Only the person does.
@@ -980,7 +1098,8 @@ mod tests {
             };
             (count("page_count") - count("freelist_count")) * 4_096
         };
-        store.storage_limit = used(&store) + 50_000;
+        store.room.persons = 0;
+        store.room.all = used(&store) + 50_000;
         let full = |result: Result<(), Problem>| assert_eq!(result, Problem::refused(STORAGE_FULL));
         let payload = page(50_001);
         let change = Change {
@@ -1002,13 +1121,86 @@ mod tests {
             ..Change::default()
         };
         assert!(store.update(ID, &change, &maker(), 0).is_ok());
-        store.storage_limit = used(&store);
+        store.room.all = used(&store);
         full(store.create(NEW, "a", "", &page(1), &maker(), 0).map(drop));
         store.delete(ID).unwrap();
         assert!(
             store.create(NEW, "a", "", &payload, &maker(), 0).is_ok(),
             "there is room again"
         );
+    }
+
+    #[test]
+    fn no_chat_takes_the_room_of_others_or_of_the_person() {
+        let (mut store, _folder) = opened();
+        (store.room.chat, store.room.place) = (100_000, 150_000);
+        let elsewhere = Maker {
+            chat: Uuid::from_u128(8),
+            ..maker()
+        };
+        let mut ids = (10..).map(Uuid::from_u128);
+        let mut make = |store: &mut Artifacts, by: &Maker, bytes| {
+            store.create(ids.next().unwrap(), "a", "", &page(bytes), by, 0)
+        };
+        let full = |result: Result<Artifact, Problem>, of: &str| {
+            let said = result.unwrap_err().words().to_owned();
+            assert!(said.contains(of), "{said}");
+        };
+        store
+            .create(ID, "a", "", &page(60_000), &maker(), 0)
+            .unwrap();
+        full(make(&mut store, &maker(), 40_001), "this chat");
+        // A new version counts beside the old ones.
+        let second = page(40_001);
+        let change = Change {
+            payload: Some(&second),
+            ..Change::default()
+        };
+        let refused = store.update(ID, &change, &maker(), 0);
+        full(refused.map(|saved| saved.artifact().clone()), "this chat");
+        // The person's copies don't, and are never refused for it.
+        store.duplicate(ID, 1, NEW, 0).unwrap();
+        make(&mut store, &maker(), 40_000).unwrap();
+        full(make(&mut store, &elsewhere, 50_001), "outside projects");
+        make(&mut store, &elsewhere, 50_000).unwrap();
+        let project = Maker {
+            place: Place::Project(Uuid::from_u128(7)),
+            ..maker()
+        };
+        full(make(&mut store, &project, 150_001), "This project");
+        make(&mut store, &project, 150_000).unwrap();
+        // Agents have used all of theirs: the person still has some.
+        store.room.persons = store.room.all;
+        full(make(&mut store, &project, 0), "storage is full");
+        store.make_latest(ID, 1, 0).unwrap();
+        store.duplicate(ID, 1, Uuid::from_u128(3), 0).unwrap();
+    }
+
+    #[test]
+    fn large_versions_make_room_for_the_next() {
+        let (mut store, _folder) = opened();
+        store.room.versions = 100;
+        store.create(ID, "a", "", &page(30), &maker(), 0).unwrap();
+        for bytes in [31, 32, 33, 34, 90, 200] {
+            let payload = page(bytes);
+            let change = Change {
+                payload: Some(&payload),
+                ..Change::default()
+            };
+            store.update(ID, &change, &maker(), 0).unwrap();
+            let kept = store.versions(ID).unwrap();
+            let kept: Vec<_> = kept.iter().map(|one| one.bytes).collect();
+            // The first and the one before stay, whatever they take.
+            let there: &[u64] = match bytes {
+                31 => &[30, 31],
+                32 => &[30, 31, 32],
+                33 => &[30, 32, 33],
+                34 => &[30, 33, 34],
+                90 => &[30, 34, 90],
+                _ => &[30, 90, 200],
+            };
+            assert_eq!(kept, there);
+        }
     }
 
     #[test]
@@ -1019,7 +1211,7 @@ mod tests {
             .chain([("index.html".to_owned(), vec![])])
             .collect();
         let names = Payload::checked(Kind::Page, "index.html".into(), files).unwrap();
-        store.storage_limit = 300_000;
+        (store.room.all, store.room.persons) = (300_000, 0);
         store.create(ID, "a", "", &names, &maker(), 0).unwrap();
         assert_eq!(store.used_bytes(None).unwrap(), 0);
         assert!(store.create(NEW, "a", "", &names, &maker(), 0).is_err());

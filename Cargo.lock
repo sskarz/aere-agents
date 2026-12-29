@@ -136,6 +136,7 @@ dependencies = [
 name = "aere-chrome"
 version = "0.0.0"
 dependencies = [
+ "aere-fetch",
  "tempfile",
  "thiserror 2.0.21",
  "workspace-hack",
@@ -155,6 +156,7 @@ name = "aere-door"
 version = "0.0.0"
 dependencies = [
  "aere-inbox",
+ "aere-notes",
  "aere-secure",
  "aere-wire",
  "futures",
@@ -171,6 +173,15 @@ dependencies = [
  "tracing",
  "unicode-properties",
  "uuid",
+]
+
+[[package]]
+name = "aere-fetch"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -215,6 +226,21 @@ dependencies = [
  "time",
  "unicode-segmentation",
  "uuid",
+]
+
+[[package]]
+name = "aere-programs"
+version = "0.0.0"
+dependencies = [
+ "aere-fetch",
+ "base64 0.22.1",
+ "flate2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5439,10 +5465,12 @@ dependencies = [
 name = "loft-core"
 version = "0.0.13"
 dependencies = [
+ "aere-artifacts",
  "aere-chrome",
  "aere-inbox",
  "aere-limits",
  "aere-notes",
+ "aere-programs",
  "aere-tools",
  "aere-wire",
  "anyhow",
@@ -5450,6 +5478,7 @@ dependencies = [
  "bytes",
  "chrono",
  "command-fds",
+ "flate2",
  "h2",
  "http",
  "ignore",
@@ -5472,6 +5501,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -5690,8 +5720,10 @@ name = "loft-ui"
 version = "0.0.13"
 dependencies = [
  "aere-cue",
+ "aere-inbox",
  "aere-ink",
  "aere-reader",
+ "aere-wire",
  "anyhow",
  "base64 0.22.1",
  "block2 0.6.2",
@@ -5727,7 +5759,9 @@ dependencies = [
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "url",
  "usvg 0.46.0",
+ "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -5785,6 +5819,7 @@ version = "0.0.13"
 dependencies = [
  "aere-chrome",
  "aere-door",
+ "aere-fetch",
  "aere-secure",
  "aere-wire",
  "anyhow",
@@ -5809,7 +5844,6 @@ dependencies = [
  "loft-protocol",
  "loft-sim",
  "loft-store",
- "loft-view",
  "loft-voice",
  "miniz_oxide 0.8.9",
  "rcgen",
@@ -5826,6 +5860,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]
@@ -12382,6 +12417,7 @@ dependencies = [
  "subtle",
  "syn 2.0.119",
  "syn 3.0.10",
+ "tar",
  "thiserror 2.0.21",
  "time",
  "tiny-skia",

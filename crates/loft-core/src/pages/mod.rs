@@ -15,6 +15,7 @@
 //!   the page as real input, in the order it was sent.
 
 mod agents;
+mod artifact;
 mod automation;
 pub(crate) mod capture;
 mod cdp;
@@ -37,6 +38,7 @@ mod interact;
 mod uploads;
 
 pub use agents::{HandoffOutcome, Handover, normalize_origins, seen_url, valid_name};
+pub use artifact::{ArtifactHost, ArtifactRequest, Drawing};
 pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
 pub use programs::{Installed, Programs};
 pub use views::{StateKeeper, ViewRequest};
@@ -50,6 +52,7 @@ use crate::BusMsg;
 use crate::browser_app::{Stop, Unfit};
 use base64::Engine as _;
 use cdp::{Cdp, Event};
+use chrome::For;
 use loft_protocol::{
     ErrorBody, ErrorCode, PageAgent, PageButton, PageFrame, PageId, PageInfo, PageInput, PageMouse,
     PageNav, ThreadId,
@@ -133,7 +136,7 @@ const PREVIEW_RETRY: Duration = Duration::from_millis(700);
 const PREVIEW_PATIENCE: Duration = Duration::from_secs(45);
 /// A browser tab nobody watches or uses is closed after this long.
 const UNUSED_TAB: Duration = Duration::from_secs(60 * 60);
-/// A file preview page nobody watches is closed after this long.
+/// A file preview or an artifact nobody watches is closed after this long.
 const IDLE_PREVIEW: Duration = Duration::from_secs(120);
 const UNUSED_CHECK: Duration = Duration::from_secs(60);
 /// A paste or an input method's text is cut off here.
@@ -171,6 +174,8 @@ pub struct Pages {
     /// The daemon is going down: no browser starts any more.
     over: AtomicBool,
     programs: Programs,
+    /// When none started for a small picture, and why.
+    none_drew: Mutex<Option<(tokio::time::Instant, ErrorBody)>>,
 }
 
 /// Why a browser didn't start.
@@ -252,14 +257,29 @@ struct Page {
     preview: bool,
     /// Set when the page draws a view an agent made rather than a site.
     view: Option<views::ViewPage>,
+    /// Set when the page shows an artifact.
+    artifact: Option<artifact::ArtifactPage>,
 }
 
 impl Page {
     /// Whether this is a browser tab of its thread (listed in `PageList`,
     /// tracked as `current`, usable by agents), as opposed to an agent-drawn
-    /// view or a file-viewer HTML preview.
+    /// view, an artifact or a file-viewer HTML preview.
     pub(super) fn is_tab(&self) -> bool {
-        self.view.is_none() && !self.preview
+        self.view.is_none() && self.artifact.is_none() && !self.preview
+    }
+
+    /// Whether it shows what an agent made, and reaches nothing.
+    fn is_closed_off(&self) -> bool {
+        self.view.is_some() || self.artifact.is_some()
+    }
+
+    /// What such a page runs first in every document of it.
+    fn guard(&self) -> &'static str {
+        match self.artifact {
+            Some(_) => artifact::guard(),
+            None => loft_view::GUARD_JS,
+        }
     }
 }
 
@@ -320,6 +340,33 @@ struct State {
 }
 
 impl State {
+    fn of(info: PageInfo) -> Self {
+        Self {
+            asked: (info.width, info.height, info.scale),
+            info,
+            frame: None,
+            seq: 0,
+            viewers: 0,
+            motion: 0,
+            last_cast: 0,
+            main_frame: None,
+            actor: None,
+            picturing: false,
+            changed_again: false,
+            last_shot: 0,
+            sent: 0,
+            used: Instant::now(),
+            page_scale: 1.0,
+            here: Vec::new(),
+            heard_last: true,
+            cast: Pictures::Sent,
+            pointer_at: None,
+            pointer_checking: false,
+            behind: false,
+            catching_up: false,
+        }
+    }
+
     /// Whether the page's sound may play on this computer's speakers.
     fn loud(&self) -> bool {
         !self.here.is_empty() && self.heard_last
@@ -500,7 +547,7 @@ pub async fn try_browser(program: &Path, profile: &Path, stop: &Stop) -> Result<
         () = stop.told() => return Err(unfit("stopped".into())),
     }
     chrome::prepare(profile).map_err(|e| unfit(e.to_string()))?;
-    let args = chrome::args(profile, false, &[]);
+    let args = chrome::args(profile, false, &[], For::Tabs);
     #[cfg(target_os = "linux")]
     let (complains_to, complaints) = Complaints::new().map_err(|e| unfit(e.to_string()))?;
     #[cfg(not(target_os = "linux"))]
@@ -652,6 +699,16 @@ impl Pages {
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Arc<Browser>, ErrorBody> {
+        self.browser_for(For::Tabs, executable, profile, bus).await
+    }
+
+    async fn browser_for(
+        &self,
+        is_for: For,
+        executable: Option<&str>,
+        profile: &Path,
+        bus: broadcast::Sender<BusMsg>,
+    ) -> Result<Arc<Browser>, ErrorBody> {
         let known = lock(&self.browsers).get(profile).cloned();
         if let Some(browser) = known {
             if !browser.dead.load(Ordering::Relaxed) {
@@ -666,7 +723,8 @@ impl Pages {
         idle.retain(|browser| lock(&browser.pages).is_empty());
         end_all(idle, "The browser was idle.").await;
         let kept_from = self.kept_from();
-        let browser = self.start(executable, profile, &kept_from, bus).await?;
+        let start = self.start(is_for, executable, profile, &kept_from, bus);
+        let browser = start.await?;
         // Known before it is ready: whoever asked may stop waiting, and then
         // it is ended, and the next one waits for that.
         let unready = Unready(Some(browser.clone()));
@@ -682,6 +740,7 @@ impl Pages {
     /// Start the browser the person named, or the first that runs.
     async fn start(
         &self,
+        is_for: For,
         configured: Option<&str>,
         profile: &Path,
         kept_from: &[String],
@@ -692,7 +751,7 @@ impl Pages {
         let is_copy = |program: &Path| copies.is_some_and(|copies| copies.holds(program));
         let mut failed: Vec<(&PathBuf, String)> = Vec::new();
         for program in &choice.programs {
-            let start = || Browser::start(program, profile, kept_from, bus.clone());
+            let start = || Browser::start(is_for, program, profile, kept_from, bus.clone());
             let began = Instant::now();
             let mut started = start().await;
             if matches!(started, Err(NotStarted::Program(_)))
@@ -786,7 +845,7 @@ impl Pages {
     fn open_tabs(&self) -> usize {
         let count = |browser: &Arc<Browser>| {
             let pages = lock(&browser.pages);
-            pages.values().filter(|p| p.view.is_none()).count()
+            pages.values().filter(|p| !p.is_closed_off()).count()
         };
         self.running().iter().map(count).sum()
     }
@@ -930,6 +989,9 @@ impl Pages {
 
     pub async fn navigate(&self, id: &PageId, nav: PageNav) -> Result<(), ErrorBody> {
         let (browser, page) = self.page(id)?;
+        if page.artifact.is_some() {
+            return browser.navigate_artifact(&page, &nav).await;
+        }
         browser.navigate(&page, nav).await
     }
 
@@ -1013,22 +1075,10 @@ impl Pages {
     /// The text selected in the page.
     pub async fn selection(&self, id: &PageId) -> Result<String, ErrorBody> {
         let (browser, page) = self.page(id)?;
-        let result = browser
-            .cdp
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": SELECTION_SCRIPT,
-                    "returnByValue": true,
-                }),
-                Some(&page.session),
-            )
-            .await
-            .map_err(internal)?;
-        Ok(result["result"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
+        let selected = browser.ask_page(&page, SELECTION_SCRIPT.to_owned());
+        let selected = selected.await.map_err(internal)?;
+        let selected = selected.as_str().unwrap_or_default();
+        Ok(selected[..selected.floor_char_boundary(MOST_SELECTED)].to_owned())
     }
 
     pub async fn close(&self, id: &PageId) -> Result<(), ErrorBody> {
@@ -1173,6 +1223,8 @@ impl Which {
 }
 
 /// The selection of the page or of the text field that has it.
+/// Bytes of a selection that are copied.
+const MOST_SELECTED: usize = 4_000_000;
 const SELECTION_SCRIPT: &str = r#"(() => {
   const el = document.activeElement;
   if (el && typeof el.selectionStart === "number" && el.selectionEnd > el.selectionStart
@@ -1183,6 +1235,18 @@ const SELECTION_SCRIPT: &str = r#"(() => {
 })()"#;
 
 impl Browser {
+    /// What `script` finds on the page. An artifact is asked in Aere's own
+    /// world: what the page made of its own isn't there.
+    async fn ask_page(self: &Arc<Self>, page: &Arc<Page>, script: String) -> Result<Value, String> {
+        if page.artifact.is_some() {
+            let said = self.ask_eyes(page, script).await;
+            return said.ok_or_else(|| "the page doesn't answer".to_owned());
+        }
+        let ask = json!({ "expression": script, "returnByValue": true });
+        let reply = self.ask(page, "Runtime.evaluate", ask).await?;
+        Ok(reply["result"]["value"].clone())
+    }
+
     /// Someone (a viewer, or a recording) started (`true`) or stopped
     /// watching the page. Pictures are only made while someone does.
     async fn watching(self: &Arc<Self>, page: &Arc<Page>, joined: bool) {
@@ -1217,6 +1281,7 @@ impl Browser {
     }
 
     async fn start(
+        is_for: For,
         exe: &Path,
         profile: &Path,
         kept_from: &[String],
@@ -1231,7 +1296,7 @@ impl Browser {
             let _ = std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700));
         }
         chrome::prepare(profile).map_err(NotStarted::Profile)?;
-        let (cdp, events, sound) = Self::launch(exe, profile, kept_from)
+        let (cdp, events, sound) = Self::launch(is_for, exe, profile, kept_from)
             .await
             .map_err(NotStarted::Program)?;
         let browser = Arc::new(Self {
@@ -1326,6 +1391,7 @@ impl Browser {
     /// Run the browser with its sound extension; one that won't load it
     /// runs again, muted.
     async fn launch(
+        is_for: For,
         exe: &Path,
         profile: &Path,
         kept_from: &[String],
@@ -1337,7 +1403,7 @@ impl Browser {
         ),
         String,
     > {
-        let args = |sound| chrome::args(profile, sound, kept_from);
+        let args = |sound| chrome::args(profile, sound, kept_from, is_for);
         let (cdp, events) = Cdp::launch(exe, &args(true))?;
         if let Err(reason) = answers(&cdp).await {
             // The next one may use this profile.
@@ -1409,6 +1475,7 @@ impl Browser {
         };
         // Its own session, and a view's frames' (`views::on_view_frame`).
         lock(&self.sessions).retain(|_, of| of != id);
+        self.leave_artifact(&page);
         self.gone(&page.target);
         // Its page can't send the windows it opened anywhere now; one that
         // isn't a tab yet still counts as its (`agents::adopt_popup`).
@@ -1604,32 +1671,10 @@ impl Browser {
             session: session.clone(),
             input,
             shaping: tokio::sync::Mutex::new(()),
-            state: Mutex::new(State {
-                info: info.clone(),
-                frame: None,
-                seq: 0,
-                viewers: 0,
-                motion: 0,
-                last_cast: 0,
-                main_frame: None,
-                actor: None,
-                picturing: false,
-                changed_again: false,
-                last_shot: 0,
-                asked: (width, height, scale),
-                sent: 0,
-                used: Instant::now(),
-                page_scale: 1.0,
-                here: Vec::new(),
-                heard_last: true,
-                cast: Pictures::Sent,
-                pointer_at: None,
-                pointer_checking: false,
-                behind: false,
-                catching_up: false,
-            }),
+            state: Mutex::new(State::of(info.clone())),
             preview,
             view: None,
+            artifact: None,
         });
         lock(&self.sessions).insert(session.clone(), page.id.clone());
         lock(&self.pages).insert(page.id.clone(), page.clone());
@@ -1958,6 +2003,10 @@ impl Browser {
         page: Arc<Page>,
         mut inputs: mpsc::UnboundedReceiver<PageInput>,
     ) {
+        // Not held while there is none, or it would never end: the page has
+        // the other end of `inputs`.
+        let its = Arc::downgrade(&page);
+        drop(page);
         let mut next = None;
         loop {
             let mut input = match next.take() {
@@ -1966,6 +2015,9 @@ impl Browser {
                     Some(input) => input,
                     None => break,
                 },
+            };
+            let Some(page) = its.upgrade() else {
+                break;
             };
             while let Ok(queued) = inputs.try_recv() {
                 match merge(&input, &queued) {
@@ -2056,6 +2108,9 @@ impl Browser {
     /// Everything the browser says, until it stops.
     async fn run(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<Event>) {
         while let Some(event) = events.recv().await {
+            if event.is_cut() && event.session.is_none() {
+                continue;
+            }
             match event.session.clone() {
                 Some(session) => {
                     let page = lock(&self.sessions)
@@ -2070,7 +2125,9 @@ impl Browser {
                     {
                         // A page's frame of another site, over its own
                         // session: only captures follow those.
-                        self.observe_for_capture(&page, &event);
+                        if !event.is_cut() {
+                            self.observe_for_capture(&page, &event);
+                        }
                     }
                 }
                 None => self.on_browser_event(event).await,
@@ -2140,7 +2197,7 @@ impl Browser {
                     }
                     let tabs = lock(&self.pages)
                         .values()
-                        .filter(|p| p.view.is_none())
+                        .filter(|p| !p.is_closed_off())
                         .count();
                     if tabs >= MAX_PAGES {
                         self.close_window(target);
@@ -2151,6 +2208,10 @@ impl Browser {
                     lock(&self.popups).insert(target.clone(), popup);
                     tokio::spawn(self.clone().adopt_popup(target, opener, driver));
                     return;
+                }
+                if opener.artifact.is_some() {
+                    // Its links are told otherwise (`artifact.rs`).
+                    return self.close_window(target);
                 }
                 // A view's: it has no tab here, so the link opens for the
                 // viewer once its address is known.
@@ -2199,7 +2260,14 @@ impl Browser {
     }
 
     async fn on_page_event(self: &Arc<Self>, page: Arc<Page>, event: Event) {
+        if event.is_cut() {
+            self.on_artifact_event(&page, &event);
+            return;
+        }
         if page.view.is_some() && self.on_view_event(&page, &event).await {
+            return;
+        }
+        if self.on_artifact_event(&page, &event) {
             return;
         }
         self.observe_for_agents(&page, &event);
@@ -2373,7 +2441,7 @@ impl Browser {
                 return;
             }
             // A tab an agent named, or one waiting for a person, stays.
-            let limit = if page.preview {
+            let limit = if page.preview || page.artifact.is_some() {
                 IDLE_PREVIEW
             } else {
                 UNUSED_TAB

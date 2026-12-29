@@ -2,8 +2,8 @@
 //! The memory that agents share, and the person's hand in it.
 
 use super::*;
-use crate::BusMsg;
 use crate::agent_role::SessionKey;
+use crate::{BusMsg, CoreResult};
 use loft_protocol::{
     DecisionKind, ErrorCode, Event, NoteDraft, NoteInfo, NoteSeen, NoteVersion, NotesOverview,
     RequestId, RequestStatus,
@@ -20,15 +20,15 @@ fn rule(words: &str) -> String {
 }
 
 /// Any chat's agent.
-struct Mate {
-    core: Arc<Core>,
-    chat: ThreadId,
-    agent: crate::AgentPass,
+pub(super) struct Mate {
+    pub(super) core: Arc<Core>,
+    pub(super) chat: ThreadId,
+    pub(super) agent: crate::AgentPass,
     _key: SessionKey,
 }
 
 impl Mate {
-    fn of(core: &Arc<Core>, chat: &ThreadId) -> Self {
+    pub(super) fn of(core: &Arc<Core>, chat: &ThreadId) -> Self {
         let (key, agent) = crate::tests::agent_of(core, chat);
         Self {
             core: core.clone(),
@@ -56,7 +56,7 @@ impl Mate {
             .await
     }
 
-    async fn tools(&self) -> Value {
+    pub(super) async fn tools(&self) -> Value {
         match self
             .core
             .handle_agent(Request::AgentTools, &self.agent)
@@ -98,7 +98,7 @@ impl Mate {
     }
 }
 
-async fn new_chat(core: &Arc<Core>) -> Mate {
+pub(super) async fn new_chat(core: &Arc<Core>) -> Mate {
     let harness = HarnessId(LEAD.into());
     match core.handle(Request::CreateChat { harness }).await.unwrap() {
         Response::Thread { thread } => Mate::of(core, &thread.id),
@@ -111,7 +111,7 @@ fn remembers(core: &Core, does: bool) {
 }
 
 impl Lead {
-    fn mate(&self) -> Mate {
+    pub(super) fn mate(&self) -> Mate {
         Mate::of(self.core(), &self.chat)
     }
 
@@ -487,6 +487,67 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert!(!is_there());
 }
 
+/// Its phone saves over it without knowing: a rule that was written by hand
+/// isn't shown as one.
+#[tokio::test]
+async fn a_device_neither_makes_nor_loses_a_rule() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let received = std::path::Path::new("/nowhere");
+    let save = |body: &str, is_rule: bool, over: Option<NoteSeen>| Request::SaveNote {
+        project_id: lead.project.clone(),
+        draft: NoteDraft {
+            name: "Units".into(),
+            body: body.into(),
+            is_rule,
+            ..NoteDraft::default()
+        },
+        over,
+    };
+    let text = |answer: CoreResult<Response>| match answer {
+        Ok(Response::Note { text, .. }) => text,
+        other => panic!("{other:?}"),
+    };
+    let made = core.handle_device(save("Kelvin", true, None), received);
+    let plain = text(made.await);
+    assert!(!plain.contains("type: rule"), "{plain}");
+
+    let folder = lead.machine.path("notes");
+    let folder = folder.join(lead.project.as_str().to_uppercase());
+    let write = |text: &str| std::fs::write(folder.join("units.md"), text).unwrap();
+    let said = async |body: &str| {
+        let (_, now, ..) = lead.note(lead.read("units.md")).await;
+        let over = NoteSeen {
+            file: "units.md".into(),
+            text: now,
+        };
+        text(
+            core.handle_device(save(body, false, Some(over)), received)
+                .await,
+        )
+    };
+    let refuses = async || {
+        let change = json!({ "command": "str_replace", "path": "/memories/units.md",
+            "old_str": "name: Units", "new_str": "name: Unit" });
+        let refused = lead.mate().memory(change).await;
+        assert!(
+            refused.text.contains("the person's rule"),
+            "{}",
+            refused.text
+        );
+    };
+    write("---\nname: Units\ndescription: x\ntype: rule\n---\nKelvin\n");
+    let saved = said("Kelvin, always").await;
+    assert!(saved.contains("type: rule"), "{saved}");
+    refuses().await;
+    // The line went when somebody edited the file. Aere knows it all the same.
+    write("---\nname: Units\ndescription: x\n---\nKelvin\n");
+    refuses().await;
+    let saved = said("Kelvin, always").await;
+    assert!(saved.contains("type: rule"), "{saved}");
+    refuses().await;
+}
+
 /// The windows ask again when they hear of it: never because somebody asked.
 #[tokio::test]
 async fn each_change_is_told_once() {
@@ -591,7 +652,8 @@ async fn chats_outside_projects_remember_while_the_person_wants_it() {
         let tools = tools["tools"].as_array().unwrap().iter();
         tools.map(|t| t["name"].to_string()).collect::<Vec<_>>()
     };
-    assert_eq!(names(&tools), ["\"memory\""]);
+    let remembers_with = |tools: &Value| names(tools).contains(&"\"memory\"".to_owned());
+    assert!(remembers_with(&tools));
     let told = |tools: &Value| tools["instructions"].as_str().unwrap().to_owned();
     assert!(told(&tools).contains("It is empty so far"));
     let kelvin = "---\nname: Temperatures\ndescription: In Kelvin\n---\nAlways in Kelvin.\n";
@@ -610,7 +672,9 @@ async fn chats_outside_projects_remember_while_the_person_wants_it() {
 
     remembers(core, false);
     let third = new_chat(core).await;
-    assert!(names(&third.tools().await).is_empty());
+    let tools = third.tools().await;
+    // What it makes for the person has nothing to do with that.
+    assert!(!remembers_with(&tools) && !names(&tools).is_empty());
     let refused = first
         .memory(json!({ "command": "view", "path": "/memories" }))
         .await;

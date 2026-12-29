@@ -117,7 +117,7 @@ impl Room {
         wait_for(&self.core, &self.id, |thread, all| {
             all.len() == turns
                 && all.iter().all(|t| t.status.is_terminal())
-                && thread.status == ThreadStatus::Idle
+                && matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error)
         })
         .await;
     }
@@ -555,9 +555,38 @@ async fn a_message_written_before_leaves_the_card() {
             thread_id: room.id.clone(),
             text: text.into(),
             attachments: vec![],
+            typed: true,
         };
         room.ask(next).await;
     }
     room.done(3).await;
     assert_eq!(room.open().len(), 1);
+}
+
+/// The card waits for a press: it neither takes what is typed, nor keeps it
+/// from the question that the agent waits with.
+#[tokio::test]
+async fn what_is_typed_answers_the_question_and_never_the_card() {
+    let room = Room::new().await;
+    let typed = |text: &str| Request::Enqueue {
+        thread_id: room.id.clone(),
+        text: text.into(),
+        attachments: vec![],
+        typed: true,
+    };
+    room.ask(typed("held:push one question")).await;
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
+    room.ask(typed("Neither")).await;
+    room.done(1).await;
+    let open = room.open();
+    assert!(open.len() == 1 && open[0].is_held(), "{open:?}");
+    let all = room.requests();
+    let asked = all.iter().find(|r| !r.is_held()).expect("the question");
+    let reply = asked.reply.as_ref().expect("an answer");
+    assert_eq!(reply.answers[0].answers, ["Neither"]);
+
+    room.ask(typed("Allow Once")).await;
+    room.done(2).await;
+    assert_eq!(room.heard(), "", "nothing was allowed");
+    assert_eq!(room.open(), []);
 }

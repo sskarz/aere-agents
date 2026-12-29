@@ -4,10 +4,12 @@
 //! sessions in `fixtures/` replay in tests.
 
 use crate::held::{MAX_REVIEW, Step, held, is_refusal};
+use loft_harness::counts::Counts;
 use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
-    ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
-    Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
+    ChatCount, ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel,
+    PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
+    Usage,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -230,7 +232,13 @@ pub struct Translator {
     /// Refusals of Codex's reviewer that the person allowed: said ahead of
     /// the next message, in this conversation only.
     allowed: Vec<Value>,
-    usage: Option<Usage>,
+    /// The thread's tokens as Codex last counted them, and as they were when
+    /// the running turn began (`None`: it hadn't said). What they gained since
+    /// is the turn's.
+    counted: Option<Counts>,
+    counted_before: Option<Counts>,
+    /// Codex began the thread for us, so its count began at nothing.
+    is_new: bool,
     interrupted: bool,
     /// Stop was pressed before our turn had an id: it goes out once it has.
     stop_asked: bool,
@@ -1320,6 +1328,27 @@ impl Translator {
         ))]
     }
 
+    /// What the turn that ends used, and the whole thread. `None`: nothing, or
+    /// Codex doesn't say.
+    fn turn_used(&mut self) -> Option<Usage> {
+        let before = self.counted_before.take();
+        let before = before.or_else(|| self.is_new.then(Counts::default));
+        let now = self.counted.as_ref()?;
+        if before.as_ref() == Some(now) {
+            return None;
+        }
+        let gained = before.and_then(|before| now.since(&before));
+        Some(Usage {
+            whole: now.tokens(vec![]).map(|tokens| {
+                Box::new(ChatCount {
+                    tokens: Some(tokens),
+                    ..ChatCount::default()
+                })
+            }),
+            ..gained.unwrap_or_default().usage(vec![])
+        })
+    }
+
     pub fn start_turn(&mut self, text: &str) -> Vec<Out> {
         self.start_turn_with(text, &[])
     }
@@ -1337,7 +1366,7 @@ impl Translator {
     ) -> Vec<Out> {
         self.interrupted = false;
         self.stop_asked = false;
-        self.usage = None;
+        self.counted_before.clone_from(&self.counted);
         self.turn_modes.clear();
         self.own_turn_pending = true;
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
@@ -1877,6 +1906,7 @@ impl Translator {
                     .unwrap_or_default()
                     .to_owned();
                 self.thread_id = Some(thread.clone());
+                self.is_new = kind == Pending::ThreadStart;
                 self.without_profile = false;
                 if std::mem::take(&mut self.plain_start) {
                     self.defaults = Some(result.clone());
@@ -2045,7 +2075,13 @@ impl Translator {
                     // Not surely ours: Codex may have begun one by itself.
                     self.turn_modes.clear();
                 }
-                if let Some(turn) = p.pointer("/turn/id").and_then(Value::as_str) {
+                let id = p.pointer("/turn/id").and_then(Value::as_str);
+                let root = p.pointer("/turn/rootTurnId").and_then(Value::as_str);
+                // Not one inside another (a review's), which counts with it.
+                if root.is_none() || root == id {
+                    self.counted_before.clone_from(&self.counted);
+                }
+                if let Some(turn) = id {
                     self.turn_runs(turn);
                 }
                 if std::mem::take(&mut self.own_turn_pending) {
@@ -2053,7 +2089,6 @@ impl Translator {
                 } else {
                     // Codex started this one itself (e.g. working toward a goal).
                     self.interrupted = false;
-                    self.usage = None;
                     let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
                     out.extend(self.begun());
                     out
@@ -2124,17 +2159,8 @@ impl Translator {
             }
             "thread/tokenUsage/updated" => {
                 self.token_usage = p.get("tokenUsage").cloned();
-                if let Some(last) = p.pointer("/tokenUsage/last") {
-                    let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let cached = n("cachedInputTokens");
-                    self.usage = Some(Usage {
-                        input_tokens: n("inputTokens").saturating_sub(cached),
-                        output_tokens: n("outputTokens"),
-                        cache_read_tokens: cached,
-                        cache_write_tokens: n("cacheWriteInputTokens"),
-                        cost_usd: None,
-                        duration_ms: None,
-                    });
+                if let Some(total) = p.pointer("/tokenUsage/total").and_then(Counts::codex) {
+                    self.counted = Some(total);
                 }
                 // The latest step's tokens are what the context holds now.
                 let n = |k: &str| p.pointer(k).and_then(Value::as_u64).unwrap_or(0);
@@ -2169,10 +2195,10 @@ impl Translator {
                         .unwrap_or("Codex turn failed")
                         .to_owned()
                 });
-                let mut usage = self.usage.take();
-                if let Some(u) = usage.as_mut() {
-                    u.duration_ms = turn.get("durationMs").and_then(Value::as_u64);
-                }
+                let usage = self.turn_used().map(|used| Usage {
+                    duration_ms: turn.get("durationMs").and_then(Value::as_u64),
+                    ..used
+                });
                 let mut out = self.deny_open();
                 // Subagents not heard back from end with the turn.
                 let open: Vec<String> = self.open_spawns.keys().cloned().collect();
@@ -3162,6 +3188,7 @@ fn limit_resets_at(limits: Option<&Value>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loft_protocol::Tokens;
 
     #[test]
     fn an_mcp_screenshot_keeps_its_picture() {
@@ -3560,6 +3587,7 @@ mod tests {
     fn recorded_turn_replays_with_approvals() {
         let mut t = Translator::new("/tmp/probe".into(), None, None, None);
         t.thread_id = Some("01a1bf23-3d1c-7520-a69a-e0dcaad7294a".into());
+        t.is_new = true;
         let mut out = t.start_turn("x");
         let mut approvals = 0;
         for line in include_str!("../fixtures/0.167.0-turn-with-approvals.jsonl").lines() {
@@ -3614,10 +3642,70 @@ mod tests {
             HarnessEvent::TurnCompleted { status, usage, .. } => {
                 assert_eq!(*status, TurnStatus::Completed);
                 let u = usage.as_ref().expect("usage");
-                assert!(u.output_tokens > 0 && u.duration_ms.is_some());
+                assert!(u.duration_ms.is_some());
+                // Both of the turn's steps, not the last alone.
+                let all = Tokens {
+                    total: 33_974,
+                    cache_read: Some(13_568),
+                    cache_write: Some(0),
+                    new_input: Some(33_885 - 13_568),
+                    answer: Some(89),
+                    ..Tokens::default()
+                };
+                assert_eq!(u.reply.as_ref(), Some(&all));
+                let whole = u.whole.as_ref().unwrap();
+                assert_eq!((whole.tokens.as_ref(), whole.cost_usd), (Some(&all), None));
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Codex counts the whole thread: a turn's are what that gained.
+    #[test]
+    fn a_turn_used_what_the_thread_s_count_gained() {
+        let counted = |total: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "T",
+                "tokenUsage": {"total": {"totalTokens": total, "inputTokens": total - 1,
+                    "outputTokens": 1}, "last": {"totalTokens": 1}}}})
+            .to_string()
+        };
+        let started = r#"{"method":"turn/started","params":{"threadId":"T","turn":{"id":"1"}}}"#;
+        let ended = r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"1","status":"completed"}}}"#;
+        let used = |t: &mut Translator, counts: &[u64]| {
+            let mut out = t.start_turn("x");
+            out.extend(t.on_line(started));
+            for total in counts {
+                out.extend(t.on_line(&counted(*total)));
+            }
+            out.extend(t.on_line(ended));
+            let used = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::TurnCompleted { usage, .. } => Some(usage.clone()),
+                _ => None,
+            });
+            let usage = used.expect("the turn ends")?;
+            let whole = usage.whole.and_then(|w| w.tokens).map(|t| t.total);
+            Some((usage.reply.map(|t| t.total), whole))
+        };
+        let open = |resume: Option<&str>| {
+            let mut t = Translator::new("/tmp".into(), None, None, resume.map(str::to_owned));
+            t.initialize();
+            t.on_line(r#"{"id":1,"result":{}}"#);
+            t.on_line(r#"{"id":2,"result":{"thread":{"id":"T"}}}"#);
+            t
+        };
+        let mut t = open(None);
+        assert_eq!(used(&mut t, &[10, 30]), Some((Some(30), Some(30))));
+        assert_eq!(used(&mut t, &[70]), Some((Some(40), Some(70))));
+        assert_eq!(used(&mut t, &[]), None, "a command of its own");
+
+        // It says where it was when it comes back to a thread.
+        let mut t = open(Some("T"));
+        t.on_line(&counted(70));
+        assert_eq!(used(&mut t, &[90]), Some((Some(20), Some(90))));
+        // It doesn't: how much of it was this turn's isn't known.
+        let mut t = open(Some("T"));
+        assert_eq!(used(&mut t, &[90]), Some((None, Some(90))));
+        assert_eq!(used(&mut t, &[95]), Some((Some(5), Some(95))));
     }
 
     #[test]

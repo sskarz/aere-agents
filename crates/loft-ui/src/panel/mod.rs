@@ -18,6 +18,10 @@ pub mod terminal;
 pub mod viewer;
 
 use crate::press::ClaimsPress as _;
+use crate::project::artifact::ArtifactView;
+use crate::project::artifacts::{self, ArtifactsView};
+use crate::project::context::ContextView;
+use crate::project::threads::ThreadsView;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
@@ -30,9 +34,9 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, canvas, div, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, WeakEntity, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{FsRoot, ItemId, Request, Response, ThreadId, TurnId};
+use loft_protocol::{ArtifactId, FsRoot, ItemId, ProjectId, Request, Response, ThreadId, TurnId};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -42,6 +46,13 @@ use viewer::FileViewer;
 /// A kind of panel tab (title-bar shortcuts, the palette, the + menu).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tab {
+    /// A project's threads, beside its coordinator.
+    Threads,
+    /// What the project's agents made, and one of those things.
+    Artifacts,
+    Artifact(ArtifactId),
+    /// What the project's agents know.
+    Context,
     Files,
     Changes,
     Terminal,
@@ -56,6 +67,14 @@ pub enum Tab {
 
 /// An open tab.
 enum Open {
+    Threads(Entity<ThreadsView>),
+    Artifacts(Entity<ArtifactsView>),
+    Artifact {
+        id: ArtifactId,
+        view: Entity<ArtifactView>,
+        _sub: Subscription,
+    },
+    Context(Entity<ContextView>),
     Files,
     Changes,
     Btw,
@@ -85,6 +104,10 @@ enum Open {
 impl Open {
     fn kind(&self) -> Tab {
         match self {
+            Open::Threads(_) => Tab::Threads,
+            Open::Artifacts(_) => Tab::Artifacts,
+            Open::Artifact { id, .. } => Tab::Artifact(id.clone()),
+            Open::Context(_) => Tab::Context,
             Open::Files => Tab::Files,
             Open::Changes => Tab::Changes,
             Open::Btw => Tab::Btw,
@@ -98,6 +121,8 @@ impl Open {
 }
 
 struct ThreadPanel {
+    /// The project whose page this is part of.
+    project: Option<ProjectId>,
     files: Entity<FileTree>,
     changes: Entity<ChangesView>,
     btw: Entity<crate::btw::BtwView>,
@@ -118,6 +143,13 @@ struct ThreadPanel {
 }
 
 impl ThreadPanel {
+    fn always(&self) -> &'static [Tab] {
+        match self.project {
+            Some(_) => BESIDE_A_PROJECT,
+            None => BESIDE_A_CHAT,
+        }
+    }
+
     fn active_tab(&self) -> Option<&Open> {
         self.tabs.get(self.active)
     }
@@ -187,14 +219,22 @@ pub enum PanelEvent {
     SendPrompt(ThreadId, String),
 }
 
+/// Of the tab strip, and of one tab in it.
+type Widths = (Pixels, Option<Pixels>);
+
 pub struct WorkbenchPanel {
     store: Entity<AppStore>,
     threads: HashMap<ThreadId, ThreadPanel>,
+    /// Artifacts that are open. One open beside several chats is the same: its page has one viewer in a window.
+    artifacts: HashMap<ArtifactId, WeakEntity<ArtifactView>>,
+    /// Those that were closed with a comment that isn't saved yet: it is there when they are opened again.
+    unsaved: HashMap<ArtifactId, (Entity<ArtifactView>, Subscription)>,
     /// Where the + button is (its menu opens under it).
     add_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The tab strip's scroll, kept on the active tab.
     tab_scroll: gpui_kit::ScrollHandle,
-    shown: Option<(ThreadId, usize)>,
+    /// The tab that was scrolled to, and the widths of the strip and of it, until they stay the same.
+    shown: Option<(ThreadId, usize, Option<Widths>)>,
     /// Filling the window (the conversation is hidden).
     pub maximized: bool,
     /// The window has no room for the conversation beside the panel, so the
@@ -219,6 +259,23 @@ pub struct WorkbenchPanel {
 }
 
 impl gpui_kit::EventEmitter<PanelEvent> for WorkbenchPanel {}
+
+#[cfg(all(test, feature = "test-support"))]
+impl WorkbenchPanel {
+    /// How many artifacts without a tab are kept for what was begun on them.
+    pub(crate) fn kept_unsaved(&self) -> usize {
+        self.unsaved.len()
+    }
+
+    /// The list of artifacts of a project's page.
+    pub(crate) fn artifacts_list(&self) -> Option<Entity<ArtifactsView>> {
+        let mut tabs = self.threads.values().flat_map(|panel| &panel.tabs);
+        tabs.find_map(|tab| match tab {
+            Open::Artifacts(view) => Some(view.clone()),
+            _ => None,
+        })
+    }
+}
 
 impl WorkbenchPanel {
     pub fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -279,6 +336,8 @@ impl WorkbenchPanel {
         Self {
             store,
             threads: HashMap::new(),
+            artifacts: HashMap::new(),
+            unsaved: HashMap::new(),
             add_anchor: Rc::default(),
             tab_scroll: gpui_kit::ScrollHandle::new(),
             shown: None,
@@ -328,10 +387,13 @@ impl WorkbenchPanel {
                     _ => {}
                 }
             }
+            for tab in &panel.tabs {
+                self.keep_unsaved(tab, cx);
+            }
             for (_, pane) in &panel.dock {
                 pane.update(cx, |p, cx| p.close(cx));
             }
-            if self.shown.as_ref().is_some_and(|(shown, _)| *shown == id) {
+            if self.shown.as_ref().is_some_and(|(shown, ..)| *shown == id) {
                 self.shown = None;
             }
         }
@@ -404,9 +466,14 @@ impl WorkbenchPanel {
                 .filter(|t| t.status.is_terminal())
                 .map(|t| t.id.clone());
             let cwd = model.map(|m| m.thread.cwd.clone()).unwrap_or_default();
+            let shown = self.store.read(cx).workspace.thread(thread_id);
+            let project = shown
+                .filter(|t| t.is_coordinator())
+                .map(|t| t.project_id.clone());
             self.threads.insert(
                 thread_id.clone(),
                 ThreadPanel {
+                    project,
                     files,
                     changes,
                     btw,
@@ -608,6 +675,8 @@ impl WorkbenchPanel {
                         this.merge_twins(&id, cx);
                         this.fetch_tabs(&id, window, cx);
                     }
+                    // (An artifact's.)
+                    page::PageEvent::Drawn | page::PageEvent::Link(_) => {}
                 },
             ),
         ];
@@ -1022,6 +1091,30 @@ impl WorkbenchPanel {
             return;
         };
         match kind {
+            // (Only a project's page has them.)
+            Tab::Threads | Tab::Artifacts | Tab::Context => {
+                let Some(project) = panel.project.clone() else {
+                    return;
+                };
+                match panel.tabs.iter().position(|t| t.kind() == kind) {
+                    Some(ix) => self.activate(thread_id, ix, window, cx),
+                    None => {
+                        let store = self.store.clone();
+                        let tab = match kind {
+                            Tab::Artifacts => {
+                                Open::Artifacts(cx.new(|cx| ArtifactsView::new(store, project, cx)))
+                            }
+                            Tab::Context => {
+                                Open::Context(cx.new(|cx| ContextView::new(store, project, cx)))
+                            }
+                            _ => Open::Threads(cx.new(|cx| ThreadsView::new(store, project, cx))),
+                        };
+                        let panel = self.threads.get_mut(thread_id).expect("ensured above");
+                        panel.tabs.push(tab);
+                        panel.active = panel.tabs.len() - 1;
+                    }
+                }
+            }
             Tab::Files | Tab::Changes | Tab::Btw => {
                 if let Some(ix) = panel.tabs.iter().position(|t| t.kind() == kind) {
                     self.activate(thread_id, ix, window, cx);
@@ -1053,6 +1146,7 @@ impl WorkbenchPanel {
             Tab::Device => self.add_device_tab(thread_id, cx),
             Tab::File(path) => self.open_file(thread_id, path, window, cx),
             Tab::Agent(id) => self.open_agent(thread_id, id, window, cx),
+            Tab::Artifact(id) => self.open_artifact(thread_id, id, window, cx),
         }
         cx.notify();
     }
@@ -1091,6 +1185,26 @@ impl WorkbenchPanel {
         cx.notify();
     }
 
+    /// What was begun on an artifact outlives its last tab, until it is saved.
+    fn keep_unsaved(&mut self, closed: &Open, cx: &mut Context<Self>) {
+        let Open::Artifact { id, view, .. } = closed else {
+            return;
+        };
+        let kind = closed.kind();
+        let mut tabs = self.threads.values().flat_map(|panel| &panel.tabs);
+        if !view.read(cx).has_unsaved(cx) || tabs.any(|tab| tab.kind() == kind) {
+            return;
+        }
+        view.update(cx, |view, _| view.rests());
+        let of = id.clone();
+        let sub = cx.observe(view, move |this, view, cx| {
+            if !view.read(cx).has_unsaved(cx) {
+                this.unsaved.remove(&of);
+            }
+        });
+        self.unsaved.insert(id.clone(), (view.clone(), sub));
+    }
+
     fn close(&mut self, thread_id: &ThreadId, ix: usize, cx: &mut Context<Self>) {
         let Some(panel) = self.threads.get_mut(thread_id) else {
             return;
@@ -1117,6 +1231,7 @@ impl WorkbenchPanel {
             }
             self.save_device_tabs(thread_id, cx);
         }
+        self.keep_unsaved(&tab, cx);
         let Some(panel) = self.threads.get_mut(thread_id) else {
             return;
         };
@@ -1239,6 +1354,37 @@ impl WorkbenchPanel {
         cx.notify();
     }
 
+    /// An artifact beside the chat, once.
+    pub(crate) fn open_artifact(
+        &mut self,
+        thread_id: &ThreadId,
+        id: ArtifactId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (store, of) = (self.store.clone(), id.clone());
+        self.artifacts.retain(|_, view| view.upgrade().is_some());
+        let view = self.artifacts.get(&id).and_then(WeakEntity::upgrade);
+        let view = view.unwrap_or_else(|| cx.new(|cx| ArtifactView::new(store, of, cx)));
+        self.artifacts.insert(id.clone(), view.downgrade());
+        if self.ensure_id(thread_id, window, cx).is_none() {
+            return;
+        }
+        self.unsaved.remove(&id);
+        let Some(panel) = self.threads.get_mut(thread_id) else {
+            return;
+        };
+        let kind = Tab::Artifact(id.clone());
+        let at = panel.tabs.iter().position(|tab| tab.kind() == kind);
+        panel.active = at.unwrap_or_else(|| {
+            // Its tab says what it is called.
+            let _sub = cx.observe(&view, |_, _, cx| cx.notify());
+            panel.tabs.push(Open::Artifact { id, view, _sub });
+            panel.tabs.len() - 1
+        });
+        cx.notify();
+    }
+
     pub fn set_maximized(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.maximized != on {
             self.maximized = on;
@@ -1278,8 +1424,17 @@ impl WorkbenchPanel {
         cx: &mut Context<Self>,
     ) {
         use loft_browser::menu::{self, Entry};
-        let kinds: Vec<Tab> = (self.threads.get(thread_id)).map_or(Vec::new(), |p| kinds(&p.tabs));
-        let (count, right) = (kinds.len(), right_of(&kinds, ix));
+        let Some(panel) = self.threads.get(thread_id) else {
+            return;
+        };
+        let kinds = kinds(&panel.tabs);
+        // What a project's page has the panel for is always there.
+        let stays = |kind: &Tab| BESIDE_A_PROJECT.contains(kind);
+        if kinds.get(ix).is_some_and(stays) {
+            return;
+        }
+        let right = right_of(&kinds, panel.always(), ix);
+        let all: Vec<usize> = (0..kinds.len()).filter(|i| !stays(&kinds[*i])).collect();
         let panel = cx.weak_entity();
         let item = |label: &str, icon: IconName, close: Vec<usize>| {
             let (panel, id) = (panel.clone(), thread_id.clone());
@@ -1289,13 +1444,13 @@ impl WorkbenchPanel {
             })
             .disabled(none)
         };
-        let others = (0..count).filter(|i| *i != ix).collect();
+        let others = all.iter().copied().filter(|i| *i != ix).collect();
         let mut entries = vec![
             item("Close", IconName::X, vec![ix]),
             item("Close Others", IconName::Minus, others),
             item("Close to the Right", IconName::ArrowRight, right),
             Entry::Separator,
-            item("Close All", IconName::Trash, (0..count).collect()),
+            item("Close All", IconName::Trash, all),
         ];
         // A shell can move under the conversation.
         if let Some(Open::Terminal { .. }) =
@@ -1361,7 +1516,8 @@ impl WorkbenchPanel {
         let active = ix == panel.active;
         let tab = &panel.tabs[ix];
         // There anyway: nothing to close, and its name says it all.
-        let always = matches!(tab, Open::Changes | Open::Files);
+        let kind = tab.kind();
+        let always = kind != Tab::Browser && panel.always().contains(&kind);
         let is_device = matches!(tab, Open::Device { .. });
         let (icon, label) = tab_face(tab, p, cx);
         let label = match renaming {
@@ -1385,16 +1541,20 @@ impl WorkbenchPanel {
                 .when(active, |d| d.child(crate::ink::underline(p))),
         };
         let (tid, cid, mid) = (thread_id.clone(), thread_id.clone(), thread_id.clone());
-        tab_shape(SharedString::from(format!("panel-tab-{ix}")), active, p)
+        let shape = tab_shape(SharedString::from(format!("panel-tab-{ix}")), active, p);
+        #[cfg(all(test, feature = "test-support"))]
+        let shape = shape.debug_selector(|| format!("tab {}", tab_face(tab, p, cx).1));
+        let x = div().id(SharedString::from(format!("panel-tab-x-{ix}")));
+        #[cfg(all(test, feature = "test-support"))]
+        let x = x.debug_selector(|| format!("close tab {}", tab_face(tab, p, cx).1));
+        shape
             .when(!always, |d| {
                 d.pr(px(4.)).child(div().flex_none().child(icon))
             })
             .child(label)
             .when(!always, |d| {
                 d.child(
-                    div()
-                        .id(SharedString::from(format!("panel-tab-x-{ix}")))
-                        .flex_none()
+                    x.flex_none()
                         .p(px(2.))
                         .rounded(px(4.))
                         .when(!touch, |d| {
@@ -1456,21 +1616,34 @@ impl WorkbenchPanel {
         if self.store.read(cx).pages_allowed() {
             entries.insert(1, item("Device", IconName::Smartphone, 'p', Tab::Device));
         }
+        let project = self.threads.get(thread_id).and_then(|p| p.project.clone());
+        if let Some(project) = project {
+            let store = self.store.downgrade();
+            let new = Entry::item("New Thread", IconName::SquarePen, move |cx| {
+                let project = project.clone();
+                _ = store.update(cx, |s, cx| s.new_thread(project, None, cx));
+            });
+            entries.splice(0..0, [new, Entry::Separator]);
+        }
         menu::open(window, at, entries, cx);
     }
 }
 
-/// The tabs as the strip has them: Changes, Files and Browser first, there
+/// The tabs that are there beside a chat, whether they were opened or not.
+const BESIDE_A_CHAT: &[Tab] = &[Tab::Changes, Tab::Files, Tab::Browser];
+/// And beside a project's coordinator.
+const BESIDE_A_PROJECT: &[Tab] = &[Tab::Threads, Tab::Artifacts, Tab::Context];
+
+/// The tabs as the strip has them: those of `always` first, there
 /// even while nothing of the kind is open (`Err`), then the others.
-fn strip_order(open: &[Tab]) -> Vec<Result<usize, Tab>> {
+fn strip_order(open: &[Tab], always: &[Tab]) -> Vec<Result<usize, Tab>> {
     let of = |kind: &Tab| {
         (0..open.len())
             .filter(|ix| open[*ix] == *kind)
             .collect::<Vec<_>>()
     };
-    let always = [Tab::Changes, Tab::Files, Tab::Browser];
     let mut order = Vec::with_capacity(open.len() + always.len());
-    for kind in &always {
+    for kind in always {
         let there = of(kind);
         if there.is_empty() {
             order.push(Err(kind.clone()));
@@ -1490,8 +1663,8 @@ fn kinds(tabs: &[Open]) -> Vec<Tab> {
 }
 
 /// The open tabs that stand right of tab `ix` in the strip.
-fn right_of(open: &[Tab], ix: usize) -> Vec<usize> {
-    (strip_order(open).into_iter().flatten())
+fn right_of(open: &[Tab], always: &[Tab], ix: usize) -> Vec<usize> {
+    (strip_order(open, always).into_iter().flatten())
         .skip_while(|i| *i != ix)
         .skip(1)
         .collect()
@@ -1566,6 +1739,14 @@ fn terminal_title(title: &str) -> String {
 fn tab_face(tab: &Open, p: &Palette, cx: &gpui_kit::App) -> (AnyElement, String) {
     let icon = |name: IconName| Icon::new(name).xsmall().into_any_element();
     match tab {
+        Open::Threads(_) => (icon(IconName::MessagesSquare), "Threads".into()),
+        Open::Artifacts(_) => (icon(IconName::Layers), "Artifacts".into()),
+        Open::Artifact { view, .. } => {
+            let view = view.read(cx);
+            let kind = view.kind().map_or(IconName::Layers, artifacts::kind_icon);
+            (icon(kind), view.title())
+        }
+        Open::Context(_) => (icon(IconName::BookOpen), "Context".into()),
         Open::Files => (icon(IconName::FolderTree), "Files".into()),
         Open::Changes => (icon(IconName::GitCompare), "Changes".into()),
         Open::Btw => (icon(IconName::Sparkles), "Side-chat".into()),
@@ -1639,7 +1820,8 @@ impl Render for WorkbenchPanel {
         self.ensure(&thread_id, &thread, window, cx);
         // Nothing opened yet, or the last tab closed.
         if self.threads[&thread_id].tabs.is_empty() {
-            self.add(&thread_id, Tab::Changes, window, cx);
+            let first = self.threads[&thread_id].always()[0].clone();
+            self.add(&thread_id, first, window, cx);
         }
         let renaming: Vec<_> = self.threads[&thread_id]
             .tabs
@@ -1660,7 +1842,7 @@ impl Render for WorkbenchPanel {
             .items_center()
             .overflow_x_scroll()
             .track_scroll(&tab_scroll);
-        let strip = strip_order(&kinds(&panel.tabs));
+        let strip = strip_order(&kinds(&panel.tabs), panel.always());
         let place = strip.iter().position(|at| *at == Ok(active));
         let touch = window.last_input_was_touch();
         let faces: Vec<AnyElement> = strip
@@ -1673,12 +1855,18 @@ impl Render for WorkbenchPanel {
                 Err(kind) => {
                     let id = thread_id.clone();
                     let label = match kind {
+                        Tab::Threads => "Threads",
+                        Tab::Artifacts => "Artifacts",
+                        Tab::Context => "Context",
                         Tab::Changes => "Changes",
                         Tab::Files => "Files",
                         _ => "Browser",
                     };
-                    tab_shape(SharedString::from(format!("panel-tab-{label}")), false, &p)
-                        .child(label)
+                    let tab =
+                        tab_shape(SharedString::from(format!("panel-tab-{label}")), false, &p);
+                    #[cfg(all(test, feature = "test-support"))]
+                    let tab = tab.debug_selector(move || format!("tab {label}"));
+                    tab.child(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.add(&id, kind.clone(), window, cx)
                         }))
@@ -1687,12 +1875,21 @@ impl Render for WorkbenchPanel {
             })
             .collect();
         let tabs = tabs.children(faces);
-        // A new or picked tab scrolls into view.
-        let shown = Some((thread_id.clone(), active));
-        if self.shown != shown {
-            self.shown = shown;
-            self.tab_scroll.scroll_to_item(place.unwrap_or(0));
-        }
+        // A new or picked tab scrolls into view, and again once it and its room have their widths, which the frame before says.
+        let place = place.unwrap_or(0);
+        let width = self.tab_scroll.bounds_for_item(place).map(|b| b.size.width);
+        let widths = (self.tab_scroll.bounds().size.width, width);
+        let had = (self.shown.take()).filter(|(id, at, _)| (id, at) == (&thread_id, &active));
+        // Afterwards the strip is the person's to scroll.
+        let widths = match had {
+            Some((_, _, had)) if had.is_none_or(|had| had == widths) => None,
+            _ => {
+                self.tab_scroll.scroll_to_item(place);
+                window.request_animation_frame();
+                Some(widths)
+            }
+        };
+        self.shown = Some((thread_id.clone(), active, widths));
         let anchor = self.add_anchor.clone();
         let add_id = thread_id.clone();
         let add = div()
@@ -1824,6 +2021,17 @@ impl Render for WorkbenchPanel {
 
         let panel = self.threads.get(&thread_id).expect("ensured");
         let body: AnyElement = match panel.active_tab() {
+            // Drawn again only when something in it changed.
+            Some(Open::Threads(view)) => gpui_kit::AnyView::from(view.clone())
+                .cached(gpui_kit::StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(Open::Artifacts(view)) => gpui_kit::AnyView::from(view.clone())
+                .cached(gpui_kit::StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(Open::Context(view)) => gpui_kit::AnyView::from(view.clone())
+                .cached(gpui_kit::StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(Open::Artifact { view, .. }) => view.clone().into_any_element(),
             Some(Open::Files) => panel.files.clone().into_any_element(),
             Some(Open::Changes) => panel.changes.clone().into_any_element(),
             Some(Open::Btw) => panel.btw.clone().into_any_element(),
@@ -1852,7 +2060,8 @@ mod tests {
 
     #[test]
     fn what_stands_right_of_a_tab_goes_by_the_strip() {
-        use super::{Tab, right_of};
+        use super::{BESIDE_A_CHAT, Tab};
+        let right_of = |open: &[Tab], ix| super::right_of(open, BESIDE_A_CHAT, ix);
         let open = [Tab::Terminal, Tab::Changes, Tab::Browser];
         assert_eq!(right_of(&open, 0), [0; 0]);
         assert_eq!(right_of(&open, 1), [2, 0]);
@@ -1862,7 +2071,8 @@ mod tests {
 
     #[test]
     fn changes_files_and_browser_are_always_there() {
-        use super::{Tab, strip_order};
+        use super::{BESIDE_A_CHAT, BESIDE_A_PROJECT, Tab};
+        let strip_order = |open: &[Tab]| super::strip_order(open, BESIDE_A_CHAT);
         let (changes, files, browser) = (Tab::Changes, Tab::Files, Tab::Browser);
         assert_eq!(
             strip_order(&[]),
@@ -1882,6 +2092,17 @@ mod tests {
         ];
         let shown = [Err(changes), Ok(2), Ok(1), Ok(3), Ok(0), Ok(4)];
         assert_eq!(strip_order(&open), shown);
+        // On a project's page only its threads are; the others when they are opened.
+        let on_a_project = |open: &[Tab]| super::strip_order(open, BESIDE_A_PROJECT);
+        let (artifacts, context) = (Err(Tab::Artifacts), Err(Tab::Context));
+        assert_eq!(
+            on_a_project(&[]),
+            [Err(Tab::Threads), artifacts.clone(), context.clone()]
+        );
+        assert_eq!(
+            on_a_project(&[Tab::Changes, Tab::Threads]),
+            [Ok(1), artifacts, context, Ok(0)]
+        );
     }
 
     #[test]

@@ -75,6 +75,7 @@ smallvec = { version = "1", default-features = false, features = ["const_new", "
 stable_deref_trait = { version = "1" }
 strict-num = { version = "0.1" }
 subtle = { version = "2", features = ["const-generics"] }
+tar = { version = "0.4" }
 thiserror = { version = "2" }
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
 tiny-skia = { version = "0.11" }
@@ -126,6 +127,7 @@ smallvec = { version = "1", default-features = false, features = ["const_new", "
 stable_deref_trait = { version = "1" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+tar = { version = "0.4" }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_edit = { version = "0.25" }
 toml_writer = { version = "1" }

@@ -53,8 +53,9 @@ pub struct Palette {
     pub warning_soft: Hsla,
     pub danger: Hsla,
     pub danger_soft: Hsla,
-    /// Aere's red pen: under a title, for work in the open chat, and where
-    /// somebody has to answer. Nowhere else.
+    /// Aere's red pen: under a title, for work in the open chat, where
+    /// somebody has to answer, and for an answer's part of a chat's tokens.
+    /// Nowhere else.
     pub red: Hsla,
     pub mono: SharedString,
     pub mono_size: Pixels,

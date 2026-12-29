@@ -39,7 +39,7 @@ impl WorkspaceView {
         if !self.handoffs.shown.insert((page.id.clone(), since)) {
             return;
         }
-        self.panel_open = true;
+        self.open_panel();
         self.browser_preview = false;
         let page = page.clone();
         let view = self.panel.update(cx, |p, cx| {

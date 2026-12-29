@@ -1,0 +1,849 @@
+// Changed for Aere Agents: new here.
+//! The first start, setting up an agent and connecting a machine, as the person goes through them. A stand-in answers for the engine.
+
+use super::*;
+use crate::settings::{Section, SettingsView};
+use loft_protocol::{
+    AgentAction, AgentSetup, AgentStep, DoorAsking, DoorConnecting, DoorDevice, DoorFound,
+    DoorStatus, HarnessAuth, HarnessStatus, SecretString,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// What the engine was asked, and what it says of the agents.
+#[derive(Default)]
+struct Engine {
+    asked: Vec<Request>,
+    agents: HashMap<HarnessId, HarnessStatus>,
+    /// Why it does nothing with an agent.
+    refuses: Option<&'static str>,
+}
+
+fn agent(id: &str) -> HarnessId {
+    HarnessId(id.into())
+}
+
+fn status(installed: bool, signed_in: bool) -> HarnessStatus {
+    HarnessStatus {
+        installed,
+        path: None,
+        version: None,
+        error: None,
+        update: None,
+        auth: installed.then_some(HarnessAuth {
+            signed_in,
+            account: None,
+            login_command: None,
+            hint: None,
+            in_app: true,
+        }),
+        is_ours: installed,
+        can_be_set_up: true,
+    }
+}
+
+const ABSENT: (bool, bool) = (false, false);
+const SIGNED_OUT: (bool, bool) = (true, false);
+const READY: (bool, bool) = (true, true);
+/// How the store knows what it follows.
+const AGENTS: u64 = 1;
+const PAGE: u64 = 2;
+const ASKS: u64 = 3;
+
+impl Shown<'_> {
+    fn has_engine(&mut self) -> Rc<RefCell<Engine>> {
+        let engine = Rc::new(RefCell::new(Engine::default()));
+        let answers = engine.clone();
+        // (What opens does so in the time of a real clock.)
+        self.cx.update(|_, cx| cx.set_reduce_motion(true));
+        self.store.update(self.cx, |store, _| {
+            store.ws_ready = true;
+            store.agent_setups.sub = Some(AGENTS);
+            store.machines.unasked = Some(ASKS);
+            store.stand_in = Some(Rc::new(move |body| {
+                let mut engine = answers.borrow_mut();
+                engine.asked.push(body.clone());
+                match body {
+                    Request::ProbeHarness { harness } => match engine.agents.get(harness) {
+                        Some(status) => Ok(Response::HarnessStatus {
+                            status: status.clone(),
+                        }),
+                        None => Err(ErrorBody::new(loft_protocol::ErrorCode::NotFound, "")),
+                    },
+                    Request::SetUpAgent { .. } if let Some(why) = engine.refuses => {
+                        Err(ErrorBody::new(loft_protocol::ErrorCode::Conflict, why))
+                    }
+                    _ => Ok(Response::Ok),
+                }
+            }));
+        });
+        engine
+    }
+
+    /// The engine looked at the usual agents and found them so.
+    fn finds(&mut self, engine: &Rc<RefCell<Engine>>, found: [(&str, (bool, bool)); 3]) {
+        for (id, (installed, signed_in)) in found {
+            let status = status(installed, signed_in);
+            engine.borrow_mut().agents.insert(agent(id), status);
+        }
+        (self.store).update(self.cx, |store, cx| store.probe_harnesses(cx));
+        self.draws();
+    }
+
+    /// How far the engine is with Codex.
+    fn is_at(&mut self, step: Option<AgentStep>) {
+        let harness = agent(HarnessId::CODEX);
+        let all = step.map(|step| AgentSetup { harness, step });
+        (self.store).update(self.cx, |store, cx| {
+            store.on_agent_setups(AGENTS, all.into_iter().collect(), cx)
+        });
+        self.draws();
+    }
+
+    /// The window shows Settings instead, at this page.
+    fn settings(&mut self, section: Section) -> Entity<SettingsView> {
+        let store = self.store.clone();
+        let view = self.cx.update(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = SettingsView::new(store, window, cx);
+                view.section = section;
+                view
+            });
+            let shown = view.clone();
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::component::Root::new(shown, window, cx)
+            });
+            view
+        });
+        self.draws();
+        view
+    }
+
+    fn hears_of_machines(&mut self, sub: u64, status: DoorStatus) {
+        (self.store).update(self.cx, |store, cx| store.on_machines(sub, status, cx));
+        self.draws();
+    }
+
+    /// Settings ▸ Your machines, open.
+    fn machines(&mut self, status: DoorStatus) -> Entity<SettingsView> {
+        let view = self.settings(Section::Machines);
+        (self.store).update(self.cx, |store, _| store.machines.page = Some(PAGE));
+        self.hears_of_machines(PAGE, status);
+        view
+    }
+}
+
+/// What was asked of the engine since, but for looking at agents and the like.
+fn asked(engine: &Rc<RefCell<Engine>>) -> Vec<Request> {
+    let all = std::mem::take(&mut engine.borrow_mut().asked);
+    let of_ours = |body: &Request| {
+        matches!(
+            body,
+            Request::SetUpAgent { .. }
+                | Request::CreateChat { .. }
+                | Request::DoorShare { .. }
+                | Request::DoorAnswer { .. }
+                | Request::DoorRemove { .. }
+                | Request::DoorConnect { .. }
+                | Request::DoorConfirm { .. }
+        )
+    };
+    all.into_iter().filter(of_ours).collect()
+}
+
+fn codex(action: AgentAction) -> Request {
+    let harness = agent(HarnessId::CODEX);
+    Request::SetUpAgent { harness, action }
+}
+
+fn new_app(cx: &mut TestAppContext) -> (Shown<'_>, Rc<RefCell<Engine>>) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_engine();
+    (app, engine)
+}
+
+const NONE: [(&str, (bool, bool)); 3] = [
+    (HarnessId::CLAUDE, ABSENT),
+    (HarnessId::CODEX, ABSENT),
+    (HarnessId::OPENCODE, ABSENT),
+];
+
+#[gpui::test]
+fn the_first_start_waits_for_an_agent_and_leads_to_a_chat(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.finds(&engine, NONE);
+    app.clicks("first-start");
+    assert_eq!(asked(&engine), [], "there is nobody to talk to");
+
+    let mut found = NONE;
+    found[1].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    app.clicks("first-start");
+    assert_eq!(asked(&engine), [], "Codex would answer nothing");
+
+    found[1].1 = READY;
+    app.finds(&engine, found);
+    app.clicks("first-start");
+    let begun = asked(&engine);
+    assert!(
+        matches!(&begun[..], [Request::CreateChat { .. }]),
+        "{begun:?}"
+    );
+    let usual = (app.store).read_with(app.cx, |store, _| store.default_harness.clone());
+    assert_eq!(usual, agent(HarnessId::CODEX));
+
+    app.gets("chat", 3);
+    app.opens("chat");
+    assert!(!app.sees("first-start"));
+}
+
+/// It is for somebody who has no chat yet, or no agent. Everybody else gets
+/// what they had.
+#[gpui::test]
+fn the_first_start_comes_to_nobody_who_is_past_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.draws();
+    assert!(
+        !app.sees("first-start"),
+        "which chats there are isn't known"
+    );
+    let engine = app.has_engine();
+    let conn = |app: &mut Shown, conn| {
+        app.store.update(app.cx, |store, _| store.conn = conn);
+        app.draws();
+    };
+    conn(&mut app, ConnState::Connecting);
+    assert!(!app.sees("first-start"), "nor without the engine");
+    conn(&mut app, ConnState::Connected);
+    assert!(app.sees("first-start"));
+
+    // The first chat is there, and then none is open.
+    let closes = |app: &mut Shown| {
+        app.store.update(app.cx, |store, cx| {
+            store.selected = None;
+            cx.notify();
+        });
+        app.draws();
+    };
+    let mut found = NONE;
+    found[1].1 = READY;
+    app.finds(&engine, found);
+    app.gets("chat", 3);
+    app.opens("chat");
+    closes(&mut app);
+    assert!(!app.sees("first-start"));
+
+    // Nor when that chat is deleted: the project made for it stays.
+    app.store.update(app.cx, |store, _| {
+        store.workspace.threads.clear();
+        store.workspace.projects.push(some_project());
+    });
+    closes(&mut app);
+    assert!(!app.sees("first-start"));
+}
+
+fn some_project() -> loft_protocol::Project {
+    loft_protocol::Project {
+        id: ProjectId("chats".into()),
+        name: "Chats".into(),
+        root_path: "/nowhere".into(),
+        created_at_ms: 0,
+        defaults: Default::default(),
+        icon: None,
+    }
+}
+
+/// Somebody with chats whose agents are gone has nobody to talk to either.
+#[gpui::test]
+fn the_first_start_comes_again_once_no_agent_is_left(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.gets("chat", 3);
+    app.opens("chat");
+    let nobody_open = |app: &mut Shown| {
+        app.store.update(app.cx, |store, _| store.selected = None);
+        app.draws();
+    };
+    nobody_open(&mut app);
+    assert!(!app.sees("first-start"), "nobody has looked yet");
+    // (All that Aere knows, not only the three.)
+    for (id, _) in crate::settings::agents() {
+        let absent = status(false, false);
+        engine.borrow_mut().agents.insert(agent(id), absent);
+    }
+    app.finds(&engine, NONE);
+    nobody_open(&mut app);
+    assert!(app.sees("first-start"));
+}
+
+#[gpui::test]
+fn the_first_chat_is_with_the_usual_agent_if_it_can_answer(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let usual = |app: &mut Shown| {
+        app.clicks("first-start");
+        let begun = asked(&engine);
+        let [Request::CreateChat { harness }] = &begun[..] else {
+            panic!("{begun:?}");
+        };
+        harness.clone()
+    };
+    // OpenCode has models that ask for no sign-in.
+    let mut found = NONE;
+    found[2].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    assert_eq!(usual(&mut app), agent(HarnessId::OPENCODE));
+    (found[0].1, found[1].1, found[2].1) = (READY, READY, READY);
+    app.finds(&engine, found);
+    for (id, _) in found {
+        (app.store).update(app.cx, |store, _| store.default_harness = agent(id));
+        assert_eq!(usual(&mut app), agent(id));
+    }
+}
+
+/// What the engine says when it does nothing, or couldn't do it, is said to
+/// the person, and nothing goes on by itself later.
+#[gpui::test]
+fn what_does_not_work_is_said_and_over(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.finds(&engine, NONE);
+    let said = Rc::new(RefCell::new(Vec::new()));
+    let hears = said.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if let StoreEvent::Notify { message, .. } = event {
+                hears.borrow_mut().push(message.clone());
+            }
+        })
+    });
+    engine.borrow_mut().refuses = Some("Not now.");
+    app.clicks("agent-set-up-codex");
+    assert_eq!(*said.borrow(), ["Not now."]);
+    // The person installed it themselves meanwhile.
+    asked(&engine);
+    engine.borrow_mut().refuses = None;
+    let mut found = NONE;
+    found[1].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    assert_eq!(asked(&engine), []);
+
+    assert!(!app.sees("agent-failed"));
+    app.is_at(Some(AgentStep::Failed {
+        reason: "It couldn't be downloaded.".into(),
+        signing_in: false,
+    }));
+    assert!(app.sees("agent-failed") && app.sees("agent-sign-in-codex"));
+
+    // Read, it goes, and the engine forgets it for every window.
+    app.clicks("agent-seen-codex");
+    assert_eq!(asked(&engine), [codex(AgentAction::Cancel)]);
+    app.is_at(None);
+    assert!(!app.sees("agent-failed") && app.sees("agent-sign-in-codex"));
+    assert_eq!(asked(&engine), [], "it was no wish to sign in");
+}
+
+/// Aere's own copy is updated by Aere, which needs no command for it.
+#[gpui::test]
+fn a_newer_one_of_our_own_can_be_had_at_a_press(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let offers = Rc::new(RefCell::new(Vec::new()));
+    let hears = offers.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if let StoreEvent::AgentUpdate { can_update, .. } = event {
+                hears.borrow_mut().push(*can_update);
+            }
+        })
+    });
+    for is_ours in [true, false] {
+        let mut found = status(true, true);
+        found.is_ours = is_ours;
+        found.update = Some(loft_protocol::HarnessUpdate {
+            version: format!("2.{}.0", u8::from(is_ours)),
+            command: None,
+        });
+        engine.borrow_mut().agents.insert(agent("codex"), found);
+        (app.store).update(app.cx, |store, cx| store.probe_harnesses(cx));
+        app.draws();
+    }
+    assert_eq!(*offers.borrow(), [true, false]);
+}
+
+/// The command of an agent that can't be signed in to here goes into the chat
+/// it was pressed for, not into one that is opened later.
+#[gpui::test]
+fn a_sign_in_command_runs_in_the_chat_it_was_meant_for(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let command = || "agent login".to_owned();
+    let waits =
+        |app: &mut Shown| (app.view).read_with(app.cx, |view, _| view.runs_when_open.is_some());
+    app.gets("chat", 3);
+    app.store.update(app.cx, |store, cx| {
+        store.run_login_command(agent("kiro"), command(), cx)
+    });
+    app.draws();
+    assert!(waits(&mut app), "its chat is being made");
+    app.opens("chat");
+    assert!(!waits(&mut app));
+    let shells = (app.view).read_with(app.cx, |view, cx| view.panel.read(cx).dock_len(cx));
+    assert_eq!(shells, 0, "that one was there before");
+
+    app.store.update(app.cx, |store, cx| {
+        store.selected = None;
+        store.run_login_command(agent("kiro"), command(), cx);
+        cx.emit(StoreEvent::Notify {
+            message: "No.".into(),
+            error: true,
+        });
+    });
+    app.draws();
+    assert!(!waits(&mut app), "no chat comes any more");
+}
+
+#[gpui::test]
+fn a_page_that_asks_for_a_code_comes_with_it(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[1].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    let signs_in = |page: &str, code: Option<&str>| {
+        Some(AgentStep::SigningIn {
+            page: Some(page.into()),
+            code: code.map(Into::into),
+            takes_code: false,
+        })
+    };
+    app.is_at(signs_in("https://example.com/", None));
+    assert!(!app.sees("agent-shown-code"));
+    app.is_at(signs_in("https://example.com/", Some("AB12-CD34E")));
+    assert!(app.sees("agent-shown-code"));
+    app.clicks("agent-page-codex");
+    assert!(!app.sees("agent-code-codex"), "it has none to bring back");
+    assert!(app.cx.opened_url().is_some());
+
+    // What an agent prints starts nothing on this computer.
+    app.is_at(None);
+    app.is_at(signs_in("file:///bin/sh", None));
+    app.clicks("agent-page-codex");
+    assert_ne!(app.cx.opened_url().as_deref(), Some("file:///bin/sh"));
+}
+
+#[gpui::test]
+fn an_agent_that_was_set_up_is_signed_in_to_next(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.finds(&engine, NONE);
+    app.clicks("agent-set-up-codex");
+    assert_eq!(asked(&engine), [codex(AgentAction::SetUp)]);
+    app.is_at(Some(AgentStep::Downloading { done: 1, total: 2 }));
+    assert!(!app.sees("agent-set-up-codex") && app.sees("agent-cancel-codex"));
+    assert_eq!(asked(&engine), []);
+
+    // It is there. The engine is asked how it stands with it, and then for its sign-in.
+    engine
+        .borrow_mut()
+        .agents
+        .insert(agent("codex"), status(true, false));
+    app.is_at(None);
+    let from_elsewhere = false;
+    let sign_in = codex(AgentAction::SignIn { from_elsewhere });
+    assert_eq!(asked(&engine), std::slice::from_ref(&sign_in));
+
+    // Given up, it stays that way until the person wants it.
+    let page = Some("https://example.com/".to_owned());
+    app.is_at(Some(AgentStep::SigningIn {
+        page,
+        code: None,
+        takes_code: false,
+    }));
+    app.clicks("agent-cancel-codex");
+    app.is_at(None);
+    assert_eq!(asked(&engine), [codex(AgentAction::Cancel)]);
+    app.clicks("agent-sign-in-codex");
+    assert_eq!(asked(&engine), [sign_in]);
+}
+
+#[gpui::test]
+fn a_download_that_is_given_up_leads_to_no_sign_in(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.finds(&engine, NONE);
+    app.clicks("agent-set-up-codex");
+    app.is_at(Some(AgentStep::Unpacking));
+    app.clicks("agent-cancel-codex");
+    // (It was there a moment before.)
+    engine
+        .borrow_mut()
+        .agents
+        .insert(agent("codex"), status(true, false));
+    app.is_at(None);
+    let all = [codex(AgentAction::SetUp), codex(AgentAction::Cancel)];
+    assert_eq!(asked(&engine), all);
+}
+
+#[gpui::test]
+fn the_code_from_the_page_goes_to_the_agent_and_nowhere_else(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let mut found = NONE;
+    found[1].1 = SIGNED_OUT;
+    app.finds(&engine, found);
+    app.is_at(Some(AgentStep::SigningIn {
+        page: Some("https://example.com/".into()),
+        code: None,
+        takes_code: true,
+    }));
+    assert!(!app.sees("agent-code-codex"), "most need none");
+    app.clicks("agent-page-codex");
+    assert_eq!(app.cx.opened_url().as_deref(), Some("https://example.com/"));
+    // (The field has the keys.)
+    app.cx.simulate_input(" abc#def ");
+    app.clicks("agent-code-codex");
+    let code = SecretString::new("abc#def");
+    assert_eq!(asked(&engine), [codex(AgentAction::Code { code })]);
+    app.clicks("agent-code-codex");
+    assert_eq!(asked(&engine), [], "it isn't kept");
+}
+
+fn door() -> DoorStatus {
+    DoorStatus {
+        is_sharing: true,
+        is_looking: true,
+        found: vec![DoorFound {
+            sign: Some("mark".into()),
+            name: "Laptop".into(),
+            kind: "macBook".into(),
+        }],
+        ..DoorStatus::default()
+    }
+}
+
+fn asking(code: &str) -> Option<DoorAsking> {
+    Some(DoorAsking {
+        name: "Laptop".into(),
+        is_phone: false,
+        code: code.into(),
+        unasked_from: None,
+        is_over_ssh: false,
+    })
+}
+
+#[gpui::test]
+fn a_machine_that_asks_gets_no_yes_by_accident(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    let ask = |code: &str| DoorStatus {
+        asking: asking(code),
+        ..door()
+    };
+    app.hears_of_machines(PAGE, ask("123 456"));
+    app.clicks("machine-yes");
+    assert_eq!(asked(&engine), [], "it only just came");
+    app.waits(800);
+    // Another one, in the same place.
+    app.hears_of_machines(PAGE, ask("654 321"));
+    app.clicks("machine-yes");
+    assert_eq!(asked(&engine), []);
+    app.waits(800);
+    app.clicks("machine-yes");
+    let (allow, code) = (true, "654 321".to_owned());
+    assert_eq!(asked(&engine), [Request::DoorAnswer { allow, code }]);
+}
+
+fn connecting(code: Option<&str>, has_said_yes: bool) -> Option<DoorConnecting> {
+    Some(DoorConnecting {
+        name: "Laptop".into(),
+        kind: "macBook".into(),
+        code: code.map(Into::into),
+        has_said_yes,
+        problem: None,
+    })
+}
+
+#[gpui::test]
+fn a_machine_is_connected_once_both_showed_the_same(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    app.clicks("machine-connect-0");
+    let to = "mark".to_owned();
+    assert_eq!(asked(&engine), [Request::DoorConnect { to }]);
+    let at = |code: Option<&str>, has_said_yes| DoorStatus {
+        connecting: connecting(code, has_said_yes),
+        ..door()
+    };
+    app.hears_of_machines(PAGE, at(None, false));
+    app.clicks("machine-connect-0");
+    assert_eq!(asked(&engine), [], "one at a time");
+    assert!(!app.sees("machine-yes"));
+    app.hears_of_machines(PAGE, at(Some("123 456"), false));
+    app.waits(800);
+    app.clicks("machine-yes");
+    let (allow, code) = (true, "123 456".to_owned());
+    assert_eq!(asked(&engine), [Request::DoorConfirm { allow, code }]);
+    app.hears_of_machines(PAGE, at(Some("123 456"), true));
+    assert!(!app.sees("machine-yes") && app.sees("machine-no"));
+}
+
+/// Presses Enter on one control after the other: the yes to a machine that
+/// the engine gets, if any.
+fn yes_by_key(app: &mut Shown<'_>, engine: &Rc<RefCell<Engine>>) -> Option<Request> {
+    for _ in 0..12 {
+        app.cx.update(|window, cx| window.focus_next(cx));
+        app.draws();
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        app.cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        app.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        app.draws();
+        let yes = asked(engine).into_iter().find(|body| {
+            matches!(
+                body,
+                Request::DoorAnswer { allow: true, .. } | Request::DoorConfirm { allow: true, .. }
+            )
+        });
+        if yes.is_some() {
+            return yes;
+        }
+    }
+    None
+}
+
+#[gpui::test]
+fn a_key_says_yes_to_a_machine_too_but_not_at_once(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    let (allow, code) = (true, "123 456".to_owned());
+    let connects = DoorStatus {
+        connecting: connecting(Some(&code), false),
+        ..door()
+    };
+    let asks = DoorStatus {
+        asking: asking(&code),
+        ..door()
+    };
+    let confirm = Request::DoorConfirm {
+        allow,
+        code: code.clone(),
+    };
+    for (status, yes) in [
+        (connects, confirm),
+        (asks, Request::DoorAnswer { allow, code }),
+    ] {
+        app.hears_of_machines(PAGE, status);
+        assert_eq!(yes_by_key(&mut app, &engine), None, "it only just came");
+        app.waits(800);
+        assert_eq!(yes_by_key(&mut app, &engine), Some(yes));
+        app.hears_of_machines(PAGE, door());
+    }
+}
+
+#[gpui::test]
+fn who_comes_in_along_with_a_yes_is_named_before_it(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let phone = DoorDevice {
+        id: "phone".into(),
+        name: "Phone".into(),
+        is_phone: true,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: false,
+        machine: None,
+    };
+    let status = |is_sharing| DoorStatus {
+        is_sharing,
+        asking: asking("123 456"),
+        devices: vec![phone.clone()],
+        ..door()
+    };
+    app.machines(status(false));
+    assert!(app.sees("Can come in again then: Phone"));
+    app.hears_of_machines(PAGE, status(true));
+    assert!(!app.sees("Can come in again then: Phone"));
+
+    // Where it was asked for here, too.
+    let connecting = |is_sharing| DoorStatus {
+        asking: None,
+        connecting: connecting(Some("123 456"), false),
+        ..status(is_sharing)
+    };
+    app.hears_of_machines(PAGE, connecting(false));
+    assert!(app.sees("Can come in again then: Phone"));
+    app.hears_of_machines(PAGE, connecting(true));
+    assert!(!app.sees("Can come in again then: Phone"));
+}
+
+#[gpui::test]
+fn a_no_lets_nobody_in(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let code = || "123 456".to_owned();
+    app.machines(DoorStatus {
+        asking: asking("123 456"),
+        ..door()
+    });
+    app.waits(800);
+    app.clicks("machine-no");
+    let (allow, no) = (false, code());
+    assert_eq!(asked(&engine), [Request::DoorAnswer { allow, code: no }]);
+    for has_said_yes in [false, true] {
+        app.hears_of_machines(
+            PAGE,
+            DoorStatus {
+                connecting: connecting(Some("123 456"), has_said_yes),
+                ..door()
+            },
+        );
+        app.waits(800);
+        app.clicks("machine-no");
+        let (allow, no) = (false, code());
+        assert_eq!(asked(&engine), [Request::DoorConfirm { allow, code: no }]);
+    }
+}
+
+/// One that has this person's login can ask without being near.
+#[gpui::test]
+fn one_that_asks_from_afar_comes_with_a_warning(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let asks = |change: &dyn Fn(&mut DoorAsking)| {
+        let mut asking = asking("123 456");
+        asking.as_mut().map(change);
+        DoorStatus { asking, ..door() }
+    };
+    app.machines(asks(&|_| {}));
+    assert!(app.sees("machine-yes") && !app.sees("machine-warning"));
+    app.hears_of_machines(PAGE, asks(&|it| it.is_over_ssh = true));
+    assert!(app.sees("machine-warning"));
+    app.hears_of_machines(PAGE, asks(&|it| it.unasked_from = Some("studio".into())));
+    assert!(app.sees("machine-warning"));
+}
+
+#[gpui::test]
+fn one_is_removed_only_after_a_second_yes(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    let device = |id: &str| DoorDevice {
+        id: id.into(),
+        name: id.into(),
+        is_phone: true,
+        allowed_at: 0,
+        last_seen: 0,
+        is_here: false,
+        machine: None,
+    };
+    app.machines(DoorStatus {
+        devices: vec![device("one"), device("two")],
+        ..door()
+    });
+    app.clicks("machine-remove-1");
+    assert_eq!(asked(&engine), []);
+    assert!(
+        !app.sees("machine-removed-0"),
+        "only that one is asked about"
+    );
+    app.clicks("machine-removed-1");
+    let id = "two".to_owned();
+    assert_eq!(asked(&engine), [Request::DoorRemove { id }]);
+}
+
+#[gpui::test]
+fn the_page_is_followed_only_while_it_is_shown(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let view = app.machines(door());
+    let is_open = |app: &Shown| {
+        (app.store).read_with(app.cx, |store, _| {
+            store.machines.is_open || store.machines.page.is_some()
+        })
+    };
+    assert!(is_open(&app));
+    view.update(app.cx, |view, cx| {
+        view.section = Section::Appearance;
+        cx.notify();
+    });
+    app.draws();
+    assert!(!is_open(&app));
+
+    // Nor once the window is closed.
+    view.update(app.cx, |view, cx| {
+        view.section = Section::Machines;
+        cx.notify();
+    });
+    app.draws();
+    assert!(is_open(&app));
+    drop(view);
+    let store = app.store.clone();
+    app.cx.update(|window, cx| {
+        window.replace_root(cx, |window, cx| {
+            let workspace = cx.new(|cx| WorkspaceView::new(store, window, cx));
+            gpui_kit::component::Root::new(workspace, window, cx)
+        });
+    });
+    app.draws();
+    assert!(!is_open(&app));
+}
+
+#[gpui::test]
+fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) {
+    let (mut app, _engine) = new_app(cx);
+    let told = Rc::new(RefCell::new(0));
+    let counts = told.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if matches!(event, StoreEvent::MachineAsks) {
+                *counts.borrow_mut() += 1;
+            }
+        })
+    });
+    let asks = |code| DoorStatus {
+        asking: asking(code),
+        ..DoorStatus::default()
+    };
+    app.hears_of_machines(ASKS, asks("123 456"));
+    app.hears_of_machines(ASKS, asks("123 456"));
+    assert_eq!(*told.borrow(), 1);
+    let notes = app.cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.notifications(cx).len()
+    });
+    assert_eq!(notes, 1, "the window says so");
+    // Answered, or given up.
+    app.hears_of_machines(ASKS, DoorStatus::default());
+    app.cx.executor().advance_clock(Duration::from_secs(1));
+    app.draws();
+    let notes = app.cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.notifications(cx).len()
+    });
+    assert_eq!(notes, 0);
+
+    // On its page it is there to be answered.
+    let store = app.store.clone();
+    let open = |app: &mut Shown, section| {
+        let store = store.clone();
+        app.cx
+            .update(|_, cx| crate::settings::open(store, Some(section), cx));
+        app.draws();
+    };
+    for (section, notes) in [(Section::Machines, 0), (Section::Appearance, 1)] {
+        open(&mut app, section);
+        app.hears_of_machines(ASKS, asks("654 321"));
+        let there = app.cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.notifications(cx).len()
+        });
+        assert_eq!(there, notes);
+        app.hears_of_machines(ASKS, DoorStatus::default());
+    }
+}
+
+#[test]
+fn an_update_says_what_becomes_of_open_chats() {
+    let said = |status: &HarnessStatus, is_at_work| {
+        crate::settings::agents::said_after_update("Codex", status, is_at_work)
+    };
+    let mut status = status(true, true);
+    status.version = Some("codex-cli 0.180.0".into());
+    assert_eq!(said(&status, false).0, "Codex updated to v0.180.0");
+    assert_eq!(
+        said(&status, true).0,
+        "Codex updated to v0.180.0. Chats at work move to it when they're done."
+    );
+    status.error = Some("no such library".into());
+    let broken = "The new version of Codex doesn't start: no such library. Open chats stay on the one before.";
+    assert_eq!(said(&status, true), (broken.to_owned(), true));
+}

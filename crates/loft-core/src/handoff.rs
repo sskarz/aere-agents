@@ -663,6 +663,7 @@ mod tests {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -670,6 +671,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         };
         let items = vec![
             item(ItemBody::UserMessage {

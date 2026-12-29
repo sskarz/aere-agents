@@ -7,7 +7,7 @@ pub mod bridge;
 mod conn;
 pub mod device_cli;
 pub mod door;
-mod google;
+mod downloads;
 mod http;
 mod inbox;
 pub mod mcp;
@@ -15,7 +15,6 @@ mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
 mod outbox;
-mod prices;
 mod reaper;
 pub mod web;
 
@@ -42,9 +41,10 @@ pub struct DaemonOptions {
     pub paths: Paths,
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
-    /// Ask npm and Homebrew for the agents' latest releases, and models.dev
-    /// for prices, when an app shows them; and Google for a browser when the
-    /// person sets one up (off in tests).
+    /// Ask npm and Homebrew for the agents' latest releases, when an app
+    /// shows them, and Google for a browser when the person sets one up (off
+    /// in tests). Also puts Aere's skills into the agents' folders, if this is
+    /// the installed app.
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -62,9 +62,32 @@ pub struct DaemonOptions {
 /// none.
 pub fn browser_parts() -> loft_core::BrowserParts {
     loft_core::BrowserParts {
-        source: Some(Arc::new(google::Google::new())),
+        source: Some(Arc::new(downloads::Downloads::of_google())),
         ..Default::default()
     }
+}
+
+/// The way to agents that aren't installed.
+pub fn agent_parts() -> loft_core::AgentParts {
+    loft_core::AgentParts {
+        source: Some(Arc::new(downloads::Downloads::of_npm())),
+        ..Default::default()
+    }
+}
+
+/// Whether the daemon with its files in `ours` is the one of the app that the
+/// person installed. No other writes into their agents' folders.
+fn is_installed(ours: &std::path::Path, home: &std::path::Path, is_dev: bool) -> bool {
+    !is_dev && ours == home.join(".agentloft")
+}
+
+#[test]
+fn only_the_installed_app_puts_skills_there() {
+    let home = std::path::Path::new("home");
+    assert!(is_installed(&home.join(".agentloft"), home, false));
+    assert!(!is_installed(&home.join(".agentloft"), home, true));
+    assert!(!is_installed(&home.join(".agentloft-dev"), home, false));
+    assert!(!is_installed(std::path::Path::new("else"), home, false));
 }
 
 /// A running daemon. Dropping it does not stop it; call [`Daemon::shutdown`].
@@ -127,6 +150,12 @@ impl Daemon {
                 chats_dir: paths.chats_dir(),
                 projects_dir: paths.projects_dir(),
                 notes_dir: Some(paths.notes_dir()),
+                artifacts_file: Some(paths.artifacts_file()),
+                skills_home: opts
+                    .check_agent_updates
+                    .then(std::env::home_dir)
+                    .flatten()
+                    .filter(|home| is_installed(&paths.home, home, loft_config::is_dev_build())),
                 paths: Some(paths.clone()),
                 attachments_dir: paths.attachments_dir(),
                 secrets_dir: paths.secrets_dir(),
@@ -146,18 +175,15 @@ impl Daemon {
                 } else {
                     Default::default()
                 },
-                fetch_prices: opts.check_agent_updates.then(|| {
-                    let paths = paths.clone();
-                    Arc::new(move |url: &str| prices::fetch_and_save(&paths, url))
-                        as loft_core::PriceFetcher
-                }),
+                agents: if opts.check_agent_updates {
+                    agent_parts()
+                } else {
+                    Default::default()
+                },
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },
         );
-        if let Some(catalog) = prices::saved(&paths) {
-            core.set_price_catalog(catalog);
-        }
         let recovered = core.recover().map_err(|e| anyhow::anyhow!(e))?;
         if recovered > 0 {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");

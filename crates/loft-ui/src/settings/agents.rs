@@ -35,6 +35,8 @@ pub(super) struct AgentsPage {
     path: Option<Entity<InputState>>,
     args: Option<Entity<InputState>>,
     env: Vec<(Entity<InputState>, Entity<InputState>)>,
+    /// Whether it is there and signed in to.
+    card: Option<Entity<crate::agent_setup::AgentCard>>,
 }
 
 impl AgentsPage {
@@ -45,6 +47,7 @@ impl AgentsPage {
             path: None,
             args: None,
             env: Vec::new(),
+            card: None,
         }
     }
 }
@@ -55,6 +58,39 @@ pub(crate) fn short_version(v: &str) -> Option<String> {
         .map(|w| w.trim_start_matches('v'))
         .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
         .map(str::to_owned)
+}
+
+/// What a program said of itself, to go on after.
+pub(crate) fn sentence(said: &str) -> String {
+    let said = said.trim();
+    match said.ends_with(['.', '!', '?']) {
+        true => said.to_owned(),
+        false => format!("{said}."),
+    }
+}
+
+/// What the person is told once `name` was updated, and whether that is an
+/// error. Open chats move to the new version by themselves.
+pub(crate) fn said_after_update(
+    name: &str,
+    status: &loft_protocol::HarnessStatus,
+    is_at_work: bool,
+) -> (String, bool) {
+    if let Some(why) = status.error.as_deref() {
+        let why = sentence(why);
+        let said = format!(
+            "The new version of {name} doesn't start: {why} Open chats stay on the one before."
+        );
+        return (said, true);
+    }
+    let version = status.version.as_deref();
+    let version = version.map(|v| short_version(v).unwrap_or(v.to_owned()));
+    let version = version.map_or(String::new(), |v| format!(" to v{v}"));
+    let rest = match is_at_work {
+        true => ". Chats at work move to it when they're done.",
+        false => "",
+    };
+    (format!("{name} updated{version}{rest}"), false)
 }
 
 /// Label and hint, with the control underneath (the pane is narrow).
@@ -73,12 +109,10 @@ fn stacked(label: &str, hint: &str, control: AnyElement, p: &Palette) -> AnyElem
                         .font_weight(FontWeight::MEDIUM)
                         .child(label.to_owned()),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(hint.to_owned()),
-                ),
+                .when(!hint.is_empty(), |d| {
+                    let hint = hint.to_owned();
+                    d.child(div().text_xs().text_color(p.muted_foreground).child(hint))
+                }),
         )
         .child(control)
         .into_any_element()
@@ -195,6 +229,11 @@ impl SettingsView {
         self.agents.path = Some(path);
         self.agents.args = Some(args);
         self.agents.env = env;
+        let store = self.store.clone();
+        self.agents.card =
+            Some(cx.new(|cx| {
+                crate::agent_setup::AgentCard::new(&store, HarnessId(id.into()), true, cx)
+            }));
         self.agents.built_for = Some(id);
     }
 
@@ -483,9 +522,30 @@ impl SettingsView {
         let name = AGENTS.iter().find(|(a, _)| *a == id).map_or("", |(_, n)| n);
         let h = agent_config(&self.config, id);
         let status = statuses.get(&HarnessId(id.into())).cloned();
+        let broken = (status.as_ref().filter(|s| s.installed))
+            .and_then(|s| s.error.as_deref())
+            .map(|why| format!("It doesn't start: {}", sentence(why)));
         let enabled = h.enabled;
         let update = updates.get(id).cloned();
         let is_updating = updating.contains(&HarnessId(id.into()));
+        let is_ours = status.as_ref().is_some_and(|s| s.is_ours);
+        // What Aere downloaded, it can delete.
+        let remove = (is_ours && !crate::host::IS_WEB).then(|| {
+            let button = gpui_kit::component::button::Button::new("agent-remove")
+                .small()
+                .ghost()
+                .cursor_pointer()
+                .label(format!("Remove {name}"));
+            h_flex()
+                .pt_5()
+                .ml(px(-8.))
+                .child(button.on_click(cx.listener(move |this, _, _, cx| {
+                    let action = loft_protocol::AgentAction::Remove;
+                    this.store.update(cx, |s, cx| {
+                        s.agent_action(&HarnessId(id.into()), action, cx)
+                    });
+                })))
+        });
         let header = h_flex()
             .gap_3()
             .items_center()
@@ -510,28 +570,35 @@ impl SettingsView {
                             .text_xs()
                             .text_color(p.muted_foreground)
                             .child(match &status {
-                                Some(s) if s.installed => format!(
-                                    "{} · {}",
-                                    s.version
-                                        .as_deref()
+                                Some(s) if s.installed => {
+                                    let version = (s.version.as_deref())
                                         .and_then(short_version)
-                                        .map(|v| format!("v{v}"))
-                                        .unwrap_or_else(|| "Installed".into()),
-                                    s.path
-                                        .as_deref()
-                                        .map(crate::workspace::tilde_path_str)
-                                        .unwrap_or_default()
-                                ),
+                                        .map_or("Installed".into(), |v| format!("v{v}"));
+                                    // (Where Aere put its own is nobody's concern.)
+                                    match s.path.as_deref().filter(|_| !s.is_ours) {
+                                        Some(path) => {
+                                            let path = crate::workspace::tilde_path_str(path);
+                                            format!("{version} · {path}")
+                                        }
+                                        None => version,
+                                    }
+                                }
+                                // (The card below says it.)
+                                Some(s) if s.can_be_set_up => String::new(),
                                 Some(s) => {
                                     s.error.clone().unwrap_or_else(|| "Not installed".into())
                                 }
                                 None => "Checking…".into(),
                             }),
-                    ),
+                    )
+                    .when_some(broken, |d, why| {
+                        d.child(div().text_xs().text_color(p.danger).child(why))
+                    }),
             )
             .when_some(update, |d, update| {
-                d.child(match update.command {
-                    Some(command) => gpui_kit::component::button::Button::new("agent-update")
+                let runs = update.command.map(|command| format!("Runs `{command}`"));
+                d.child(if runs.is_some() || is_ours {
+                    gpui_kit::component::button::Button::new("agent-update")
                         .small()
                         .primary()
                         .cursor_pointer()
@@ -541,19 +608,20 @@ impl SettingsView {
                         } else {
                             format!("Update to v{}", update.version)
                         })
-                        .tooltip(format!("Runs `{command}`"))
+                        .when_some(runs, |b, runs| b.tooltip(runs))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let harness = HarnessId(id.into());
                             this.store.update(cx, |s, cx| s.update_harness(harness, cx));
                         }))
-                        .into_any_element(),
+                        .into_any_element()
+                } else {
                     // Installed some way Agentloft can't drive.
-                    None => div()
+                    div()
                         .flex_none()
                         .text_xs()
                         .text_color(p.accent)
                         .child(format!("v{} is out", update.version))
-                        .into_any_element(),
+                        .into_any_element()
                 })
             })
             .child(
@@ -852,90 +920,12 @@ impl SettingsView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
-                .child(div().text_xs().text_color(p.muted_foreground).child(hint))
+                .when(!hint.is_empty(), |d| {
+                    d.child(div().text_xs().text_color(p.muted_foreground).child(hint))
+                })
         };
-        let auth_banner = status.as_ref().and_then(|s| s.auth.clone()).map(|auth| {
-            let signed_in = auth.signed_in;
-            let login_cmd = auth.login_command.clone();
-            let detail_text = if signed_in {
-                auth.account
-                    .map(|a| format!("Signed in · {a}"))
-                    .unwrap_or_else(|| "Signed in".into())
-            } else {
-                auth.hint
-                    .unwrap_or_else(|| "Sign in to use this agent.".into())
-            };
-            h_flex()
-                .mt_3()
-                .px_3()
-                .py_2()
-                .gap_3()
-                .items_center()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(if signed_in {
-                    p.success.opacity(0.3)
-                } else {
-                    p.warning.opacity(0.4)
-                })
-                .bg(if signed_in {
-                    p.success.opacity(0.06)
-                } else {
-                    p.warning.opacity(0.08)
-                })
-                .child(
-                    div()
-                        .size(px(8.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(if signed_in { p.success } else { p.warning }),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.foreground)
-                                .child(if signed_in {
-                                    "Authenticated"
-                                } else {
-                                    "Not signed in"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child(detail_text),
-                        ),
-                )
-                .when_some(login_cmd, |d, cmd| {
-                    let cmd_tip = cmd.clone();
-                    d.child(
-                        gpui_kit::component::button::Button::new("agent-sign-in")
-                            .small()
-                            .cursor_pointer()
-                            .when(!signed_in, |b| b.primary())
-                            .when(signed_in, |b| b.outline())
-                            .label(if signed_in {
-                                "Sign in again"
-                            } else {
-                                "Sign in"
-                            })
-                            .tooltip(format!("Runs `{cmd_tip}` in a terminal"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let cmd = cmd.clone();
-                                this.store.update(cx, |s, cx| s.run_login_command(cmd, cx));
-                            })),
-                    )
-                })
-                .into_any_element()
-        });
-
+        // Nothing to choose before it is there.
+        let is_absent = (status.as_ref()).is_some_and(|it| !it.installed && it.can_be_set_up);
         let detail = v_flex()
             .flex_1()
             .min_w_0()
@@ -946,7 +936,7 @@ impl SettingsView {
             .border_color(p.border)
             .bg(p.muted.opacity(0.4))
             .child(header)
-            .children(auth_banner)
+            .children(self.agents.card.clone())
             .when(!enabled, |d| {
                 d.child(
                     div()
@@ -960,28 +950,17 @@ impl SettingsView {
                         .child("Off: hidden from pickers. Threads that use it keep working."),
                 )
             })
-            .child(section(
-                "Defaults for new threads",
-                "Change any of these per thread from the composer.",
-            ))
-            .child(stacked(
-                "Model",
-                "What new threads start with.",
-                h_flex().child(model_menu).into_any_element(),
-                p,
-            ))
-            .child(stacked(
-                "Reasoning effort",
-                "How long it thinks; Auto leaves it to the model.",
-                effort_ctl,
-                p,
-            ))
-            .child(stacked(
-                "New chats start in",
-                "How much it may do without asking.",
-                permissions,
-                p,
-            ))
+            .when(!is_absent, |d| {
+                d.child(section("Defaults for new threads", ""))
+                    .child(stacked(
+                        "Model",
+                        "",
+                        h_flex().child(model_menu).into_any_element(),
+                        p,
+                    ))
+                    .child(stacked("Reasoning effort", "", effort_ctl, p))
+                    .child(stacked("New chats start in", "", permissions, p))
+            })
             // Where the agent's binary lives, its arguments and environment
             // are the desktop app's to set: a browser session isn't allowed
             // to change what runs (ADR-0016).
@@ -992,10 +971,10 @@ impl SettingsView {
                 ))
             })
             .when(!crate::host::IS_WEB, |d| {
-                d.child(section("Runtime", "How Agentloft starts this agent."))
+                d.child(section("Runtime", ""))
                     .child(stacked(
                         "Binary",
-                        "Leave empty to find it on your login shell's PATH.",
+                        "",
                         self.agents
                             .path
                             .as_ref()
@@ -1010,7 +989,7 @@ impl SettingsView {
                     ))
                     .child(stacked(
                         "Launch arguments",
-                        "Extra command-line arguments, added to every session.",
+                        "",
                         self.agents
                             .args
                             .as_ref()
@@ -1033,54 +1012,57 @@ impl SettingsView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("Environment"),
                             )
-                            .child(div().text_xs().text_color(p.muted_foreground).child(
-                                "API keys, base URLs and other variables for this agent only.",
-                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_foreground)
+                                    .child("For this agent only."),
+                            )
                             .child(env),
                     )
             })
-            .child(
-                h_flex()
-                    .items_end()
-                    .justify_between()
-                    .child(section(
-                        "Models",
-                        "Switch off the ones you don't want in the pickers.",
-                    ))
-                    .child(
-                        h_flex()
-                            .id("agent-refresh-models")
-                            .gap_1()
-                            .items_center()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .when(!models_loading, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let h = HarnessId(this.agents.selected.into());
-                                        this.store.update(cx, |s, cx| s.refresh_models(h, cx));
-                                    }))
-                            })
-                            .child(if models_loading {
-                                crate::spinner::Spinner::new()
-                                    .xsmall()
-                                    .color(p.muted_foreground)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(IconName::RefreshCw).xsmall().into_any_element()
-                            })
-                            .child(if models_loading {
-                                "Refreshing…"
-                            } else {
-                                "Refresh"
-                            }),
-                    ),
-            )
-            .child(model_rows);
+            .when(!is_absent, |d| {
+                d.child(
+                    h_flex()
+                        .items_end()
+                        .justify_between()
+                        .child(section("Models", ""))
+                        .child(
+                            h_flex()
+                                .id("agent-refresh-models")
+                                .gap_1()
+                                .items_center()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .text_xs()
+                                .text_color(p.muted_foreground)
+                                .when(!models_loading, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let h = HarnessId(this.agents.selected.into());
+                                            this.store.update(cx, |s, cx| s.refresh_models(h, cx));
+                                        }))
+                                })
+                                .child(if models_loading {
+                                    crate::spinner::Spinner::new()
+                                        .xsmall()
+                                        .color(p.muted_foreground)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(IconName::RefreshCw).xsmall().into_any_element()
+                                })
+                                .child(if models_loading {
+                                    "Refreshing…"
+                                } else {
+                                    "Refresh"
+                                }),
+                        ),
+                )
+                .child(model_rows)
+            })
+            .children(remove);
 
         if narrow {
             v_flex()

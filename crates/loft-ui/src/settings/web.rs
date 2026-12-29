@@ -78,7 +78,7 @@ fn banner(icon: IconName, text: String, danger: bool, p: &Palette) -> AnyElement
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 d ago".
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -93,7 +93,7 @@ fn ago(ms: i64) -> String {
 
 /// `text` as a QR code: an SVG of black squares on white, with the quiet
 /// zone round it that scanners need.
-fn qr_svg(text: &str) -> Option<Vec<u8>> {
+pub(super) fn qr_svg(text: &str) -> Option<Vec<u8>> {
     let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
     let width = code.width();
     let quiet = 4;
@@ -211,7 +211,7 @@ impl SettingsView {
         };
         let mut page = v_flex().child(row(
             "Use Agentloft in a browser",
-            "Serves Agentloft from this computer. Off until you turn it on.",
+            "",
             Switch::new("web-enabled")
                 .checked(web.enabled)
                 .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -434,11 +434,7 @@ impl SettingsView {
             page = page.child(
                 h_flex()
                     .items_end()
-                    .child(div().flex_1().child(heading(
-                        "Signed-in browsers",
-                        "Each stays signed in until it expires or you sign it out.",
-                        p,
-                    )))
+                    .child(div().flex_1().child(heading("Signed-in browsers", "", p)))
                     .when(status.sessions.len() > 1, |d| {
                         d.child(
                             Button::new("web-revoke-all")
@@ -474,7 +470,7 @@ impl SettingsView {
         page = page
             .child(heading(
                 "In the browser",
-                "What a signed-in browser may do beyond the conversation.",
+                "",
                 p,
             ))
             .child(row(
@@ -522,7 +518,7 @@ impl SettingsView {
         page = page
             .child(heading(
                 "Where it listens",
-                "Changes apply at once and sign nobody out.",
+                "",
                 p,
             ))
             .child(row(
@@ -537,7 +533,7 @@ impl SettingsView {
             ))
             .child(row(
                 "Port",
-                "The link's port.",
+                "",
                 text_input(&self.input(Field::WebPort)),
                 p,
             ))

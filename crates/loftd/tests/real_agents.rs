@@ -16,7 +16,7 @@ use loft_harness::modes::Picked;
 use loft_harness::{
     Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle, TurnInput,
 };
-use loft_protocol::{DecisionKind, PermissionMode, TurnStatus};
+use loft_protocol::{DecisionKind, PermissionMode, TurnStatus, Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -351,6 +351,9 @@ struct Session {
     answer: DecisionKind,
     /// The turn so far, for when it hangs.
     seen: Vec<String>,
+    /// What the last turn used, and the agent's name for the conversation.
+    usage: Option<Usage>,
+    id: Option<String>,
 }
 
 impl Session {
@@ -360,6 +363,8 @@ impl Session {
             // The person says yes to everything, unless a test says no.
             answer: DecisionKind::AllowOnce,
             seen: vec![],
+            usage: None,
+            id: None,
         }
     }
 
@@ -399,9 +404,17 @@ impl Session {
                     };
                     self.handle.commands.send(said).unwrap();
                 }
-                HarnessEvent::TurnCompleted { status, error, .. } => {
+                HarnessEvent::SessionReady {
+                    native_session_id, ..
+                } => self.id = Some(native_session_id),
+                HarnessEvent::TurnCompleted {
+                    status,
+                    error,
+                    usage,
+                } => {
                     // Codex ends a turn whose question was answered no.
                     assert_ne!(status, TurnStatus::Failed, "{error:?}");
+                    self.usage = usage;
                     return;
                 }
                 HarnessEvent::Exited { stderr_tail, .. } => panic!("it ended: {stderr_tail:?}"),
@@ -669,6 +682,79 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
                 agent.id().as_str(),
                 session.seen
             );
+        }
+        session.close().await;
+    }
+}
+
+/// Open chats move only to a version that starts: one nobody is signed in to
+/// does as well, and one that is a stranger's doesn't.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn each_starts_with_nobody_signed_in() {
+    let (computer, _) = Computer::new().await;
+    let path = &computer.env["PATH"];
+    let agents: [(&str, Box<dyn Harness>); 3] = [
+        ("claude", Box::new(loft_harness_claude::ClaudeHarness)),
+        ("codex", Box::new(loft_harness_codex::CodexHarness)),
+        (
+            "opencode",
+            Box::new(loft_harness_acp::AcpHarness::opencode()),
+        ),
+    ];
+    for (name, agent) in agents {
+        let program = loft_config::which(name, path).unwrap();
+        let env = computer.env.clone();
+        let stranger = loft_config::which("git", path).unwrap();
+        let (starts, no) = tokio::task::spawn_blocking(move || {
+            (agent.starts(&env, &program), agent.starts(&env, &stranger))
+        })
+        .await
+        .unwrap();
+        starts.unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        assert!(no.is_err(), "{name}");
+    }
+}
+
+/// What an agent counts of a whole chat goes on where it was when it comes
+/// back to it. Two tokens go to the stand-in and back in each turn.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_goes_on_counting_when_it_comes_back() {
+    let codex = loft_harness_codex::CodexHarness;
+    let claude = loft_harness_claude::ClaudeHarness;
+    let opencode = loft_harness_acp::AcpHarness::opencode();
+    let agents: [(&dyn Harness, bool); 3] = [(&codex, true), (&claude, true), (&opencode, false)];
+    for (agent, counts_all) in agents {
+        let name = agent.id();
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let mut cfg = computer.session(None);
+        cfg.new_session_id = Some(uuid());
+        let mut session = Session::open(agent, cfg);
+        for turn in 1..=3 {
+            if turn == 3 {
+                let mut cfg = computer.session(None);
+                cfg.resume = session.id.clone();
+                session.close().await;
+                // Another chat in the same folder meanwhile.
+                let mut other = computer.session(None);
+                other.new_session_id = Some(uuid());
+                let mut other = Session::open(agent, other);
+                other.turn(&computer).await;
+                other.close().await;
+                session = Session::open(agent, cfg);
+            }
+            session.turn(&computer).await;
+            let usage = session.usage.clone().unwrap_or_default();
+            let reply = usage.reply.as_ref().map(|tokens| tokens.total);
+            assert_eq!(reply, Some(2), "{name}, turn {turn}: {usage:?}");
+            let whole = usage.whole.as_ref().and_then(|w| w.tokens.as_ref());
+            let whole = whole.map(|tokens| tokens.total);
+            let expected = counts_all.then_some(2 * turn);
+            assert_eq!(whole, expected, "{name}, turn {turn}: {usage:?}");
         }
         session.close().await;
     }

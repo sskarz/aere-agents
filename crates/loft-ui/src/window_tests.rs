@@ -6,6 +6,9 @@
 //! A long chat opens and switches at once: only the rows on the screen are built, nothing is built twice, and nothing for a chat nobody sees.
 //! Counts, not times.
 
+#[path = "project/window_tests.rs"]
+mod project;
+
 use super::*;
 use crate::items::built;
 use crate::workspace::WorkspaceView;
@@ -24,6 +27,22 @@ struct Shown<'a> {
     store: Entity<AppStore>,
     view: Entity<WorkspaceView>,
     cx: &'a mut VisualTestContext,
+}
+
+#[test]
+fn only_what_ends_now_is_told() {
+    use loft_protocol::ThreadStatus::*;
+    let told = |before, after| has_finished(Some(before), after);
+    assert!(told((Running, false), (Idle, false)));
+    assert!(told((WaitingApproval, false), (Error, false)));
+    // Another agent goes on with it, or didn't.
+    assert!(!told((Running, false), (Idle, true)));
+    assert!(told((Idle, false), (Error, false)));
+    // It was put away, and is opened again.
+    assert!(!told((Idle, true), (Error, false)));
+    assert!(!told((Idle, true), (Error, true)));
+    assert!(!told((Error, false), (Idle, false)));
+    assert!(!has_finished(None, (Error, false)));
 }
 
 /// A chat with so many rows, the way the engine sends one: a question, an answer, and the line under them, over and over; an agent writes the
@@ -88,6 +107,7 @@ fn id(chat: &str) -> ThreadId {
 
 impl<'a> Shown<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
+        built::clear();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -700,3 +720,71 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
         .read_with(app.cx, |store, _| store.selected.clone());
     assert_eq!(shown, Some(id("helper")));
 }
+
+#[path = "setting_up_tests.rs"]
+mod setting_up;
+
+/// The question on the screen gets it, and what was picked before stays. (With one question the engine does it.)
+#[gpui::test]
+fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("a", 30);
+    app.opens("a");
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("Nei");
+    let mut asks = which();
+    let mut second = asks["questions"][0].clone();
+    second["id"] = json!("q2");
+    asks["questions"].as_array_mut().unwrap().push(second);
+    for question in asks["questions"].as_array_mut().unwrap() {
+        question["allow_other"] = json!(true);
+    }
+    app.asks_for("a", "r", "question", asks);
+    app.waits(5_000);
+    app.cx.simulate_input("ther");
+    built::sent();
+    // Into the running turn is still that.
+    app.cx.simulate_keystrokes("secondary-enter");
+    assert_eq!(app.answered("a"), 0);
+    built::sent();
+    assert_eq!(app.message("a"), "Neither", "no engine took it");
+
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(app.message("a"), "");
+    assert_eq!(built::sent(), [], "the second question is still to come");
+    // It goes away before the agent has all: what was written isn't lost.
+    let requests = |app: &mut Shown, status: loft_protocol::RequestStatus| {
+        app.state("a").update(app.cx, |state, cx| {
+            state.model.as_mut().unwrap().requests[0].status = status;
+            cx.notify();
+        });
+        app.draws();
+    };
+    requests(&mut app, loft_protocol::RequestStatus::Expired);
+    assert_eq!(app.message("a"), "Neither");
+    requests(&mut app, loft_protocol::RequestStatus::Open);
+    app.waits(5_000);
+    built::sent();
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(built::sent(), []);
+    app.cx.simulate_input("Both");
+    app.cx.simulate_keystrokes("enter");
+    let sent = built::sent();
+    let [
+        Request::RespondRequest {
+            reply: Some(reply), ..
+        },
+    ] = &sent[..]
+    else {
+        panic!("{sent:?}");
+    };
+    let answers = reply.answers.iter().map(|a| (&a.id[..], &a.answers[0][..]));
+    assert_eq!(
+        answers.collect::<Vec<_>>(),
+        [("q", "Neither"), ("q2", "Both")]
+    );
+}
+
+#[path = "usage_tests.rs"]
+mod usage;

@@ -89,6 +89,14 @@ impl Harness for ClaudeHarness {
         })
     }
 
+    fn starts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> Result<()> {
+        probe_initialize(binary, env, &loft_config::ask_dir()?, &[]).map(|_| ())
+    }
+
     fn list_commands(
         &self,
         env: &std::collections::HashMap<String, String>,
@@ -460,12 +468,7 @@ fn probe_models(
     env: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<loft_protocol::ModelInfo>> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux).
-    let v = probe_initialize(
-        binary,
-        env,
-        &loft_config::private_temp_dir("agentloft-ask")?,
-        &[],
-    )?;
+    let v = probe_initialize(binary, env, &loft_config::ask_dir()?, &[])?;
     let models = translate::models(&v);
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
     Ok(models)
@@ -483,7 +486,7 @@ fn probe_modes(
     const MAX_HELP: u64 = 1 << 20;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("--help")
-        .current_dir(loft_config::private_temp_dir("agentloft-ask")?)
+        .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(
             env.iter()
@@ -589,7 +592,7 @@ fn probe_plan_limits(
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
     use std::io::Write as _;
-    let cwd = loft_config::private_temp_dir("agentloft-ask")?;
+    let cwd = loft_config::ask_dir()?;
     let mut child = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
@@ -659,6 +662,12 @@ fn probe_initialize(
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let v = rx.recv_timeout(left).context("claude didn't answer")?;
             if v["type"] == "control_response" {
+                let answer = &v["response"];
+                anyhow::ensure!(
+                    answer["subtype"] != "error",
+                    "initialize: {}",
+                    answer["error"]
+                );
                 return Ok(v);
             }
         }
@@ -720,6 +729,34 @@ mod tests {
             left_mode: false,
             private_dir: None,
         }
+    }
+
+    /// A version that no longer takes our greeting would take every chat along.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_refuses_the_greeting_does_not_start() {
+        use loft_harness::Harness as _;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let env = std::env::vars()
+            .filter(|(name, _)| name == "PATH")
+            .collect();
+        let starts = |answer: &str| {
+            let script = format!("#!/bin/sh\nread -r line\necho '{answer}'\nread -r line\n");
+            loft_config::write_program(&binary, script).unwrap();
+            ClaudeHarness
+                .starts(&env, &binary)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(
+            starts(r#"{"type":"control_response","response":{"subtype":"success"}}"#),
+            Ok(())
+        );
+        let refused = starts(
+            r#"{"type":"control_response","response":{"subtype":"error","error":"no such field"}}"#,
+        )
+        .unwrap_err();
+        assert!(refused.contains("no such field"), "{refused}");
     }
 
     #[cfg(unix)]

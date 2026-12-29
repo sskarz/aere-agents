@@ -2,19 +2,19 @@
 //! What a device asked for, told to the engine step by step. Each answers `None` when it is done, or why it wasn't, in words for the
 //! person who is somewhere else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use aere_secure::Now;
 use aere_wire::{
-    Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP,
+    Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP, START_ALL,
 };
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode,
-    ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
-    ThreadStatus, Topic, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo,
+    PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread,
+    ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 
 use crate::agents::{self, Agent, MODE, OWN};
@@ -87,7 +87,13 @@ impl Message {
     }
 }
 
-pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
+/// `may_answer`: the question that is open there, if any, could have been read before it was sent.
+pub(crate) async fn send(
+    engine: Arc<dyn Engine>,
+    thread: Thread,
+    message: Message,
+    may_answer: bool,
+) -> Problem {
     let attachments = message
         .received()
         .attachments(&message.device, &message.files);
@@ -105,6 +111,7 @@ pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Messa
         thread_id: thread_id.clone(),
         text: message.text.clone(),
         attachments,
+        typed: may_answer,
     };
     match engine.ask(request).await {
         Err(error) => return Some(why(&error, CANT_TAKE)),
@@ -154,7 +161,7 @@ pub(crate) async fn send_to_coordinator(
             return Some(why(&error, CANT_START));
         }
     }
-    send(engine, thread, message).await
+    send(engine, thread, message, true).await
 }
 
 /// A thread of a project is done, or isn't after all.
@@ -235,8 +242,29 @@ pub(crate) async fn press_card(
         CardKind::Permission { .. } | CardKind::Question { .. } => {
             return Some(NOT_WAITING.into());
         }
-        // The engine makes no plans to press.
-        CardKind::Plan { .. } => return Some(CANT_DO.into()),
+        CardKind::Plan { .. } => {
+            let step = match action.as_deref() {
+                Some(START_ALL) => Some(None),
+                action => {
+                    let at = action.and_then(|action| action.strip_prefix("start."));
+                    at.and_then(|at| at.parse().ok()).map(Some)
+                }
+            };
+            let Some(step) = step.filter(|_| chat.is_coordinator()) else {
+                return Some(CANT_DO.into());
+            };
+            let request = Request::StartPlanned {
+                project_id: chat.project_id,
+                card: ItemId(engine_id(id)),
+                step,
+            };
+            let error = engine.ask(request).await.err()?;
+            return Some(match error.code {
+                // The project has enough threads.
+                ErrorCode::Unsupported => one_line(&error.message, 300),
+                _ => why(&error, CANT_DO),
+            });
+        }
         // The others are only looked at.
         _ => return None,
     };
@@ -337,6 +365,26 @@ pub(crate) struct Start {
     pub own_copy: Option<bool>,
     pub is_phone: bool,
     pub message: Message,
+    pub begins: Begins,
+}
+
+/// The chats that are being begun. A device that waited too long for one asks again, and while the first try still goes on nothing says
+/// yet that its message is on its way.
+#[derive(Clone, Default)]
+pub(crate) struct Begins(Arc<Mutex<HashMap<ThreadId, Weak<tokio::sync::Mutex<()>>>>>);
+
+impl Begins {
+    /// Whoever holds it begins that chat, one after the other.
+    fn of(&self, chat: &ThreadId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, one| one.strong_count() > 0);
+        if let Some(one) = all.get(chat).and_then(Weak::upgrade) {
+            return one;
+        }
+        let new = Arc::default();
+        all.insert(chat.clone(), Arc::downgrade(&new));
+        new
+    }
 }
 
 pub(crate) enum Place {
@@ -383,6 +431,8 @@ impl Typed {
 }
 
 pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
+    let begins = start.begins.of(&start.id);
+    let _alone = begins.lock().await;
     if !start.message.has_all() {
         return Some(NOT_THERE.into());
     }
@@ -460,7 +510,7 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     }
     let id = thread.id.clone();
     if problem.is_none() {
-        problem = send(engine.clone(), thread, start.message).await;
+        problem = send(engine.clone(), thread, start.message, true).await;
     }
     if problem.is_some() {
         // Without its first message, or set up otherwise than the person meant, it is nothing. The device can ask again.
@@ -474,20 +524,19 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
 
 /// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
 async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
-    if let Ok(Snapshot::Thread { items, queue, .. }) =
-        engine.look(Topic::Thread(thread.id.clone())).await
-    {
-        let mut said = items.iter().filter_map(|item| match &item.body {
-            ItemBody::UserMessage { text, .. } => Some(text),
-            _ => None,
-        });
-        if said.any(|text| *text == message.text)
-            || queue.iter().any(|one| one.text == message.text)
-        {
-            return None;
-        }
+    let looked = engine.look(Topic::Thread(thread.id.clone())).await;
+    let Ok(Snapshot::Thread { items, queue, .. }) = looked else {
+        // It may have been said.
+        return Some(CANT_TAKE.into());
+    };
+    let mut said = items.iter().filter_map(|item| match &item.body {
+        ItemBody::UserMessage { text, .. } => Some(text),
+        _ => None,
+    });
+    if said.any(|text| *text == message.text) || queue.iter().any(|one| one.text == message.text) {
+        return None;
     }
-    send(engine, thread, message).await
+    send(engine, thread, message, true).await
 }
 
 pub(crate) async fn add_project(

@@ -448,7 +448,7 @@ impl Core {
                 };
             }
         }
-        thread.status = ThreadStatus::Idle;
+        thread.status = self.status_at_rest(&thread)?;
         thread.updated_at_ms = now_ms();
         self.save_thread(&thread)?;
         // Its limit may have reset meanwhile: nobody waits for that of an
@@ -461,6 +461,16 @@ impl Core {
         self: &Arc<Self>,
         id: &ThreadId,
         force: bool,
+    ) -> CoreResult<Response> {
+        self.archive_and(id, force, Vec::new).await
+    }
+
+    /// `also`: what is written down with it, in one stroke.
+    pub(crate) async fn archive_and(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        force: bool,
+        also: impl FnOnce() -> Vec<Event> + Send,
     ) -> CoreResult<Response> {
         let thread = self.load_thread(id)?;
         // A fork sharing this worktree keeps it alive.
@@ -536,7 +546,12 @@ impl Core {
         events.push(Event::ThreadUpdated {
             thread: thread.clone(),
         });
-        self.commit(events)?;
+        {
+            // (A plan's card is among it, and changes only under this.)
+            let _starting = crate::lock(&self.starting_threads);
+            events.extend(also());
+            self.commit(events)?;
+        }
         Ok(Response::Thread { thread })
     }
 }

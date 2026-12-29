@@ -28,8 +28,9 @@ use gpui_kit::{
     canvas, div, img, px,
 };
 use loft_protocol::{
-    ErrorCode, FsRoot, ItemId, PageAction, PageButton, PageId, PageInfo, PageInput, PageMouse,
-    PageNav, Request, Response, ThreadId, ViewTheme, page_modifiers, thread_ref,
+    ArtifactId, ErrorCode, FsRoot, ItemId, PageAction, PageButton, PageId, PageInfo, PageInput,
+    PageMouse, PageNav, PageRect, Request, Response, ThreadId, ViewTheme, page_modifiers,
+    thread_ref,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -54,6 +55,8 @@ gpui_kit::actions!(
 );
 
 pub const KEY_CONTEXT: &str = "PageView";
+/// So often an artifact's page that ended is opened again by itself.
+const MOST_ENDS: u8 = 3;
 const TOOLBAR_HEIGHT: f32 = 40.;
 /// Mouse moves are sent at most this often.
 const MOVE_EVERY: Duration = Duration::from_millis(16);
@@ -80,6 +83,11 @@ pub enum PageEvent {
     AnnotatingStopped,
     /// It found out which of the thread's tabs it shows.
     Joined,
+    /// An artifact's page looks different now.
+    Drawn,
+    /// The person pressed a link in an artifact, whose agent chose where it
+    /// goes.
+    Link(String),
 }
 impl gpui_kit::EventEmitter<PageEvent> for PageView {}
 
@@ -197,7 +205,7 @@ pub(crate) fn act(store: &Entity<AppStore>, thread: &ThreadId, action: PageActio
 
 /// Whether a request failed because the connection to the daemon ended,
 /// rather than because of what was asked.
-fn lost_connection(err: &loft_protocol::ErrorBody) -> bool {
+pub(crate) fn lost_connection(err: &loft_protocol::ErrorBody) -> bool {
     err.code == loft_protocol::ErrorCode::Internal && err.message.ends_with("agentloftd")
 }
 
@@ -284,6 +292,18 @@ pub struct PageView {
     /// Set when this previews a local HTML file inside the file viewer:
     /// chromeless, fills the viewer, and closes its daemon page when dropped.
     file: Option<(FsRoot, String)>,
+    /// Set when this shows a version of an artifact: chromeless too. The
+    /// engine keeps the page for a while after it was looked at last.
+    artifact: Option<(ArtifactId, u32)>,
+    /// How an artifact was last asked for: in the dark or not.
+    asked_dark: bool,
+    /// When its page was opened last.
+    opened: Option<Instant>,
+    /// How often an artifact's page ended while somebody looked at it.
+    ends: u8,
+    /// Something lies over the page and has the keys and presses: the page
+    /// gets the wheel at most.
+    is_covered: bool,
     /// The look the daemon was last told (a view dresses like the app).
     themed: Option<ViewTheme>,
     /// The height a view's page last had: what it keeps while reopening.
@@ -401,6 +421,11 @@ impl PageView {
             last_point: Point::default(),
             view: None,
             file: None,
+            artifact: None,
+            asked_dark: false,
+            opened: None,
+            ends: 0,
+            is_covered: false,
             themed: None,
             last_height: None,
             seen: Rc::default(),
@@ -444,6 +469,92 @@ impl PageView {
         this.file = Some((root, rel_path));
         this.last_url = None;
         this
+    }
+
+    /// A version of an artifact.
+    pub(crate) fn for_artifact(
+        store: Entity<AppStore>,
+        id: ArtifactId,
+        version: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(store, ThreadId(String::new()), window, cx);
+        this.artifact = Some((id, version));
+        this.last_url = None;
+        this
+    }
+
+    /// It has something to show, or says why not.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.picture.is_some() || self.note.is_some()
+    }
+
+    pub(crate) fn id(&self) -> Option<&PageId> {
+        self.info.as_ref().map(|info| &info.id)
+    }
+
+    /// Where a part of the page is drawn, from this view's own corner.
+    /// `None`: out of sight.
+    pub(crate) fn on_screen(&self, rect: &PageRect) -> Option<Bounds<Pixels>> {
+        let area = self.bounds.get()?;
+        let (drawn, per_css) = self.drawn()?;
+        let part = |a: f64, b: f64| gpui_kit::point(px(a as f32 * per_css), px(b as f32 * per_css));
+        let at = drawn.origin + part(rect.x, rect.y);
+        let size = part(rect.width, rect.height);
+        // The page says where: whatever it says, nothing is drawn beside it.
+        let is_number = |n: Pixels| f32::from(n).is_finite();
+        if ![at.x, at.y, size.x, size.y].into_iter().all(is_number)
+            || size.x < px(0.)
+            || size.y < px(0.)
+        {
+            return None;
+        }
+        let there = Bounds::new(at, gpui_kit::size(size.x, size.y));
+        let is_seen = (there.origin.x <= area.right() && there.right() >= area.left())
+            && (there.origin.y <= area.bottom() && there.bottom() >= area.top());
+        let there = there.intersect(&area);
+        is_seen.then(|| Bounds::new(there.origin - area.origin, there.size))
+    }
+
+    /// Something lies over the page now, or not any more. The keys that were
+    /// down in it are let go first.
+    pub(crate) fn cover(&mut self, is_covered: bool, cx: &mut Context<Self>) {
+        for code in std::mem::take(&mut self.keys_down) {
+            let key = PageInput::Key {
+                down: false,
+                text: None,
+                key: code.clone(),
+                code,
+                modifiers: 0,
+                repeat: false,
+            };
+            self.input(key, cx);
+        }
+        self.text_key = None;
+        self.marked = None;
+        self.is_covered = is_covered;
+    }
+
+    /// It says why it can't be shown, and has a button for it.
+    pub(crate) fn has_note(&self) -> bool {
+        self.note.is_some()
+    }
+
+    /// Where in the view somebody who pointed there is the nearest.
+    pub(crate) fn nearest(&self, to: Point<Pixels>) -> Point<Pixels> {
+        self.bounds.get().map_or(to, |area| {
+            let within = |at: Pixels, from: Pixels, until: Pixels| at.max(from).min(until);
+            gpui_kit::point(
+                within(to.x, area.left(), area.right()),
+                within(to.y, area.top(), area.bottom()),
+            )
+        })
+    }
+
+    /// The window still draws it.
+    pub(crate) fn is_in_sight(&self) -> bool {
+        self.seen.get().is_some_and(Seen::in_sight)
     }
 
     /// A view of the thread's tab `info` (opened elsewhere, or by its
@@ -636,6 +747,8 @@ impl PageView {
     // -- the daemon's side ----------------------------------------------------
 
     fn send(&self, body: Request, cx: &mut Context<Self>) {
+        #[cfg(all(test, feature = "test-support"))]
+        self.store.read(cx).tells_the_stand_in(&body);
         if let Some(client) = self.store.read(cx).client() {
             let sent = client.request(body);
             cx.background_executor()
@@ -647,6 +760,9 @@ impl PageView {
     }
 
     fn input(&self, input: PageInput, cx: &mut Context<Self>) {
+        if self.is_covered && !matches!(input, PageInput::Wheel { .. }) {
+            return;
+        }
         if let Some(info) = &self.info {
             self.send(
                 Request::PageInput {
@@ -712,6 +828,7 @@ impl PageView {
                     theme: Box::new(theme),
                 }
             }
+            (None, None) if self.artifact.is_some() => self.artifact_open(size, cx),
             (None, Some((root, rel_path))) => Request::PageOpenFile {
                 root: root.clone(),
                 rel_path: rel_path.clone(),
@@ -733,7 +850,10 @@ impl PageView {
             this.opening = false;
             match result {
                 Ok(Response::Page { page }) => {
-                    let joined = this.tab.is_none() && this.view.is_none() && this.file.is_none();
+                    let joined = this.tab.is_none()
+                        && this.view.is_none()
+                        && this.file.is_none()
+                        && this.artifact.is_none();
                     this.tab = Some(page.id.clone());
                     this.known = None;
                     if std::mem::take(&mut this.address_if_blank) && page.url.is_empty() {
@@ -749,7 +869,8 @@ impl PageView {
                     if let Some(nav) = this.pending_nav.take() {
                         this.navigate(nav, cx);
                     }
-                    if this.view.is_some() {
+                    this.opened = Some(cx.background_executor().now());
+                    if this.view.is_some() || this.artifact.is_some() {
                         this.rest_when_unseen(cx);
                     }
                 }
@@ -771,6 +892,31 @@ impl PageView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    fn artifact_open(&mut self, size: (u32, u32, f32), cx: &Context<Self>) -> Request {
+        let (artifact_id, version) = self.artifact.clone().expect("only for an artifact");
+        self.asked_dark = Palette::of(cx).dark;
+        Request::ArtifactOpen {
+            artifact_id,
+            version: Some(version),
+            width: size.0,
+            height: size.1,
+            scale: size.2,
+            is_dark: self.asked_dark,
+        }
+    }
+
+    /// The app got dark or light: so does the artifact, on the page it has.
+    fn follow_dark(&mut self, cx: &mut Context<Self>) {
+        if let Some(size) = self.asked
+            && self.artifact.is_some()
+            && self.info.is_some()
+            && self.asked_dark != Palette::of(cx).dark
+        {
+            let open = self.artifact_open(size, cx);
+            self.send(open, cx);
+        }
     }
 
     /// Open the page once its size is known, and keep the daemon's page the
@@ -844,6 +990,12 @@ impl PageView {
     /// the store waits until it is done.
     pub fn on_action(&mut self, action: PageAction, cx: &mut Context<Self>) {
         match action {
+            // An artifact asks for nothing else.
+            action if self.artifact.is_some() => {
+                if let PageAction::Open { target } = action {
+                    cx.emit(PageEvent::Link(target));
+                }
+            }
             PageAction::Note { note } => cx.emit(PageEvent::Note(note)),
             action => act(&self.store, &self.thread, action, cx),
         }
@@ -933,6 +1085,9 @@ impl PageView {
                     this.arrived.set(Some((seq, arrived)));
                     this.drop_picture(cx);
                     this.picture = Some(picture);
+                    if this.artifact.is_some() {
+                        cx.emit(PageEvent::Drawn);
+                    }
                     cx.notify();
                 }
                 this.ack(sub_id, seq, cx);
@@ -969,8 +1124,19 @@ impl PageView {
         self.held = PageButton::None;
         self.keys_down.clear();
         // A view's page comes and goes (the daemon closes idle ones); it
-        // opens again the next time the view is drawn.
-        if self.view.is_none() {
+        // opens again the next time the view is drawn. So does an artifact's,
+        // unless it ended as soon as it was there, or does so again and
+        // again: it would for ever.
+        let now = cx.background_executor().now();
+        let is_early = |at: Instant| {
+            now.duration_since(at) < Duration::from_secs(10) || self.picture.is_none()
+        };
+        if self.artifact.is_some() && self.is_in_sight() {
+            self.ends = self.ends.saturating_add(1);
+        }
+        let ends_at_once = self.artifact.is_some() && self.opened.is_none_or(is_early);
+        if ends_at_once || self.ends > MOST_ENDS || (self.view.is_none() && self.artifact.is_none())
+        {
             self.note = Some(reason);
         }
         cx.notify();
@@ -1037,7 +1203,7 @@ impl PageView {
     // -- mouse -----------------------------------------------------------------
 
     /// A window position as a point in the page, if the page is showing.
-    fn page_point(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+    pub(crate) fn page_point(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
         let bounds = self.bounds.get()?;
         let info = self.info.as_ref()?;
         // A view's picture is stretched over its element while the page
@@ -1217,7 +1383,12 @@ impl PageView {
         );
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A view scrolls with the thread around it. Only one with more
         // content than it can show, and only once clicked into, takes the
         // wheel for itself.
@@ -1246,7 +1417,7 @@ impl PageView {
     // -- keys ------------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() || self.info.is_none() {
+        if self.is_covered || self.marked.is_some() || self.info.is_none() {
             return;
         }
         self.claim(window, cx);
@@ -1791,8 +1962,10 @@ impl Render for PageView {
                 &p,
             );
         }
-        let is_file = self.file.is_some();
+        let is_artifact = self.artifact.is_some();
+        let is_file = self.file.is_some() || is_artifact;
         self.follow_size(window, cx);
+        self.follow_dark(cx);
         let (toolbar, annotate_bar, handoff_bar, dims_strip) = if is_file {
             (None, None, None, None)
         } else {
@@ -1883,7 +2056,7 @@ impl Render for PageView {
         };
 
         let (bounds, focus, entity) = (self.bounds.clone(), self.focus.clone(), cx.entity());
-        let id = entity.entity_id();
+        let (id, seen) = (entity.entity_id(), self.seen.clone());
         let body = match (&self.note, &self.picture) {
             (Some(_), _) if self.no_browser.is_some() => self.setup_card(&p, cx),
             (Some(note), _) => v_flex()
@@ -1893,7 +2066,9 @@ impl Render for PageView {
                 .gap_3()
                 .child(crate::host_ui::unavailable(
                     IconName::Globe,
-                    if is_file {
+                    if is_artifact {
+                        "This can't be shown"
+                    } else if is_file {
                         "This HTML preview can't be shown"
                     } else {
                         "This tab isn't open"
@@ -1996,7 +2171,8 @@ impl Render for PageView {
                 // the text input (typing, input methods, paste) while it
                 // has the focus.
                 canvas(
-                    move |area, _, cx| {
+                    move |area, window, cx| {
+                        seen.set(Some(Seen::now(window)));
                         // Its size, for the page: a new one resizes it.
                         let before = bounds.replace(Some(area));
                         if before.is_some_and(|b| b.size != area.size) {

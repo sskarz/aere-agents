@@ -51,6 +51,7 @@ impl Scratch {
             base: Some(roots[0].path()),
             home: None,
             roots: &roots,
+            closed: None,
         }
         .read(".", Kind::Page)
         .unwrap();

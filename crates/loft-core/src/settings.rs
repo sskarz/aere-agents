@@ -285,11 +285,6 @@ const KEYS: &[Key] = &[
         about: "Names and terms the speech model should spell right",
     },
     Key {
-        key: "usage.price_catalog",
-        kind: Kind::Text,
-        about: "Where model prices for cost estimates come from when they are shown, at most once a day (models.dev's format); empty = only the built-in prices and [pricing]",
-    },
-    Key {
         key: "projects.new_dir",
         kind: Kind::Text,
         about: "Where new projects go; null = ~/.agentloft/projects",

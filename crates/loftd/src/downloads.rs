@@ -1,26 +1,42 @@
-//! The way to Google's Chrome, for a computer without a browser
-//! (`aere-chrome`). Nothing but the encrypted connection vouches for what
+// Changed for Aere Agents: new here.
+//! The way to programs that are downloaded when the person asks: Google's
+//! Chrome, for a computer without a browser (`aere-chrome`), and agents,
+//! from npm (`aere-programs`). Nothing but the encrypted connection vouches for what
 //! comes: it goes to the address that was asked for and is sent on to no
 //! other, and only the daemon's own environment can name a proxy.
 
-use aere_chrome::{Body, Source};
+use aere_fetch::{Body, Source};
 use std::time::Duration;
 use ureq::http::{Response, StatusCode, header};
 
-/// A version is a few characters.
-const SHORT: u64 = 1024;
 /// A download takes as long as it takes, but something has to arrive.
 const SILENCE: Duration = Duration::from_secs(30);
 
-pub(crate) struct Google {
+pub(crate) struct Downloads {
+    /// Whose they are, for the person.
+    whose: &'static str,
+    /// How long an answer that isn't a file may be.
+    short: u64,
     proxy: Option<ureq::Proxy>,
     https_only: bool,
     silence: Duration,
 }
 
-impl Google {
-    pub fn new() -> Self {
+impl Downloads {
+    pub fn of_google() -> Self {
+        // A version is a few characters.
+        Self::of("Google", 1024)
+    }
+
+    pub fn of_npm() -> Self {
+        // Codex has 20 KB of names for its versions.
+        Self::of("npm", 256 * 1024)
+    }
+
+    fn of(whose: &'static str, short: u64) -> Self {
         Self {
+            whose,
+            short,
             proxy: ureq::Proxy::try_from_env(),
             https_only: true,
             silence: SILENCE,
@@ -54,46 +70,44 @@ impl Google {
         if from > 0 {
             request = request.header(header::RANGE, format!("bytes={from}-"));
         }
-        let answer = request.call().map_err(|err| plainly(&err))?;
+        let answer = request.call().map_err(|err| plainly(self.whose, &err))?;
         match answer.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(answer),
-            other => Err(format!("Google answered {}", other.as_u16())),
+            other => Err(format!("{} answered {}", self.whose, other.as_u16())),
         }
     }
 }
 
-const NOT_SAFE: &str = "the connection to Google isn't a safe one";
-
-/// In our words: whoever answers in Google's place would else write part of
+/// In our words: whoever answers in their place would else write part of
 /// what the person and the agent read (the names in a certificate).
-fn plainly(err: &ureq::Error) -> String {
-    tracing::debug!(%err, "Google wasn't reached");
+fn plainly(whose: &str, err: &ureq::Error) -> String {
+    tracing::debug!(%err, whose, "nobody was reached");
+    let not_safe = || format!("the connection to {whose} isn't a safe one");
     match err {
-        ureq::Error::Timeout(_) => "Google didn't answer",
+        ureq::Error::Timeout(_) => format!("{whose} didn't answer"),
         ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed
-        | ureq::Error::ConnectProxyFailed(_) => "Google can't be reached",
+        | ureq::Error::ConnectProxyFailed(_) => format!("{whose} can't be reached"),
         // What the libraries for encryption say comes as this.
         ureq::Error::Io(err) if err.kind() != std::io::ErrorKind::InvalidData => {
-            "Google can't be reached"
+            format!("{whose} can't be reached")
         }
-        ureq::Error::RequireHttpsOnly(_) => "the address isn't an encrypted one",
-        ureq::Error::Io(_) | ureq::Error::Tls(_) => NOT_SAFE,
+        ureq::Error::RequireHttpsOnly(_) => "the address isn't an encrypted one".to_owned(),
+        ureq::Error::Io(_) | ureq::Error::Tls(_) => not_safe(),
         #[cfg(not(any(target_os = "macos", windows)))]
-        ureq::Error::Rustls(_) => NOT_SAFE,
+        ureq::Error::Rustls(_) => not_safe(),
         #[cfg(any(target_os = "macos", windows))]
-        ureq::Error::NativeTls(_) => NOT_SAFE,
-        _ => "Google's answer made no sense",
+        ureq::Error::NativeTls(_) => not_safe(),
+        _ => format!("{whose}'s answer made no sense"),
     }
-    .to_owned()
 }
 
-impl Source for Google {
+impl Source for Downloads {
     fn text(&self, address: &str) -> Result<String, String> {
         let answer = self.get(address, 0, Some(self.silence))?;
         let body = answer.into_body().into_reader();
-        crate::http::limited(body, SHORT).map_err(|err| {
-            tracing::debug!(%err, "Google's answer broke off");
+        crate::http::limited(body, self.short).map_err(|err| {
+            tracing::debug!(%err, whose = self.whose, "an answer broke off");
             "the connection broke off".to_owned()
         })
     }
@@ -151,11 +165,11 @@ mod tests {
         (address, asked)
     }
 
-    fn here() -> Google {
-        Google {
+    fn here() -> Downloads {
+        Downloads {
             proxy: None,
             https_only: false,
-            ..Google::new()
+            ..Downloads::of_google()
         }
     }
 
@@ -216,7 +230,7 @@ mod tests {
             let (address, _asked) = server(answer.into());
             assert!(here().file(&address, 0).is_err(), "{answer}");
         }
-        let long = "1".repeat(SHORT as usize + 1);
+        let long = "1".repeat(1024 + 1);
         let length = long.len();
         let (address, _asked) = server(format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{long}"
@@ -227,9 +241,9 @@ mod tests {
     #[test]
     fn an_unencrypted_address_is_refused() {
         let (address, asked) = server("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole".into());
-        let google = Google {
+        let google = Downloads {
             proxy: None,
-            ..Google::new()
+            ..Downloads::of_google()
         };
         assert!(google.file(&address, 0).is_err());
         assert!(google.text(&address).is_err());
@@ -279,7 +293,7 @@ mod tests {
             // Until the test is over, or has failed.
             let _ = done.recv();
         });
-        let google = Google {
+        let google = Downloads {
             silence: Duration::from_secs(2),
             ..here()
         };

@@ -1,0 +1,20 @@
+[package]
+name = "aere-fetch"
+description = "Fetching a program into a folder of Aere's own: a download that goes on where it broke off, and files that don't leave their folder"
+version = "0.0.0"
+edition.workspace = true
+license = "GPL-3.0-only"
+repository = "https://github.com/sskarz/aere-agents"
+publish.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
