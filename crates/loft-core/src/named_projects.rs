@@ -58,6 +58,33 @@ pub(crate) fn is_there(folder: &str) -> bool {
     folder.is_dir() && loft_config::canonicalize(folder).is_ok_and(|real| real == folder)
 }
 
+/// Whether what stands in the place of the folder the person picked is another one now.
+fn leads_elsewhere(folder: &str) -> bool {
+    Path::new(folder).exists() && !is_there(folder)
+}
+
+/// Whether the folders the person picked for `thread` are still those: it was a while ago, and agents may have moved things since.
+pub(crate) fn check_place(thread: &Thread) -> CoreResult<()> {
+    let gone = |folder: &str| {
+        let why = format!("{} isn't where it was ({folder}).", folder_name(folder));
+        Err(ErrorBody::new(ErrorCode::Conflict, why))
+    };
+    match (&thread.workspace, &thread.folder) {
+        // (A folder that is only gone is a link that leads nowhere.)
+        (ThreadWorkspace::Workbench { parts, .. }, _) => {
+            let mut linked = parts.iter().filter(|part| part.copy.is_none());
+            match linked.find(|part| leads_elsewhere(&part.folder)) {
+                Some(part) => gone(&part.folder),
+                None => Ok(()),
+            }
+        }
+        // It works in its copy.
+        (ThreadWorkspace::Worktree { .. }, _) => Ok(()),
+        (_, Some(folder)) if !is_there(folder) => gone(folder),
+        _ => Ok(()),
+    }
+}
+
 /// A folder of Aere's own, closed to other accounts of this computer.
 pub(crate) fn make_own_folder(folder: &Path) -> CoreResult<()> {
     let mut make = std::fs::DirBuilder::new();
@@ -345,6 +372,7 @@ impl Core {
                 thread_id,
                 to: Some(_),
             } => thread_id,
+            // (An answer begins a turn when the question has none: `ThreadActor::send` looks.)
             _ => return Ok(()),
         };
         self.check_thread_goes_on(thread)

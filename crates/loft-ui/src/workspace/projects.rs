@@ -24,6 +24,8 @@ use std::rc::Rc;
 pub(super) struct Projects {
     /// Whose icon is being picked, under its page's name.
     picks_icon_of: Option<ProjectId>,
+    /// The stamp picked there last. (The engine says so only later: a second pick goes by the first.)
+    stamp_picked: Option<loft_protocol::Stamp>,
     /// That stood open: it goes with its page.
     has_shown_icons: Cell<bool>,
     search: Option<Entity<FolderSearch>>,
@@ -314,8 +316,9 @@ impl WorkspaceView {
             .child(lid);
         let row = side_rows::SideRow {
             detail: Some(away.len().to_string().into()),
-            hint: Some("Archived".into()),
             is_faded: true,
+            // (So it says nothing under the pointer: that stood over its own menu.)
+            instead: Some("Archived".into_any_element()),
             ..side_rows::SideRow::new("archived-projects", picture, "Archived")
         };
         let row = side_rows::side_row(row, p);
@@ -392,6 +395,7 @@ impl WorkspaceView {
         self.store
             .update(cx, |store, cx| store.open_project(id.clone(), cx));
         self.projects.picks_icon_of = Some(id);
+        self.projects.stamp_picked = None;
         self.projects.has_shown_icons.set(false);
         cx.notify();
     }
@@ -409,13 +413,18 @@ impl WorkspaceView {
         if is_picking {
             self.projects.has_shown_icons.set(true);
         }
-        let (stamp, has_picture) = (project.stamp, project.icon.is_some());
+        let picked = self.projects.stamp_picked.filter(|_| is_picking);
+        let stamp = picked.unwrap_or(project.stamp);
+        let has_picture = project.icon.is_some() && picked.is_none();
         let (view, id) = (cx.entity().downgrade(), project.id.clone());
         let pick: Pick = Rc::new(move |icon, _, cx| {
             let id = id.clone();
             _ = view.update(cx, |this, cx| {
-                if matches!(icon, loft_protocol::NewIcon::Picture { .. }) {
-                    this.projects.picks_icon_of = None;
+                match &icon {
+                    loft_protocol::NewIcon::Picture { .. } => this.projects.picks_icon_of = None,
+                    loft_protocol::NewIcon::Stamp { stamp } => {
+                        this.projects.stamp_picked = Some(*stamp);
+                    }
                 }
                 (this.store).update(cx, |store, cx| store.change_project_icon(id, icon, cx));
                 cx.notify();
@@ -487,9 +496,12 @@ impl WorkspaceView {
     }
 
     /// What was asked for didn't work: nothing opens later because of it.
-    pub(super) fn opens_nothing_more(&mut self) {
+    pub(super) fn opens_nothing_more(&mut self, cx: &App) {
         self.projects.opens_folder_menu = None;
-        self.projects.sends_when_placed = None;
+        self.projects.stamp_picked = None;
+        // (It still waits if something else went wrong.)
+        let store = self.store.read(cx);
+        (self.projects.sends_when_placed).take_if(|(of, _)| !store.is_placing(of));
         if !self.projects.has_shown_icons.get() {
             self.projects.picks_icon_of = None;
         }
@@ -657,7 +669,8 @@ impl WorkspaceView {
         );
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| "chat folder".into());
-        let hint = now.as_deref().map(tilde_path_str);
+        // (Not over the list it opens.)
+        let hint = now.as_deref().filter(|_| !is_open).map(tilde_path_str);
         let button = button.when_some(hint, |d, hint| {
             d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
         });
@@ -707,10 +720,9 @@ impl WorkspaceView {
                     multiple: false,
                     prompt: Some("Work Here".into()),
                 });
-                cx.spawn(async move |_, cx| {
-                    if let Ok(Ok(Some(paths))) = chosen.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
+                cx.spawn_in(window, async move |_, cx| {
+                    let paths = crate::folder_picker::chosen(chosen, cx).await;
+                    if let Some(path) = paths.unwrap_or_default().into_iter().next() {
                         let folder = Some(path.to_string_lossy().into_owned());
                         store.update(cx, |s, cx| s.set_chat_folder(thread, folder, None, cx));
                     }

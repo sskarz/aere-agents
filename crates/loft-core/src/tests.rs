@@ -6790,6 +6790,7 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
     let allowed = async || {
         let request = Request::ProjectActions {
             project_id: project.clone(),
+            thread_id: None,
         };
         let Response::Actions { actions } = core.handle(request).await.unwrap() else {
             panic!("expected the actions");

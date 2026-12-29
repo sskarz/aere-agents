@@ -2716,6 +2716,11 @@ impl ThreadActor {
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
+        // Every turn begins here, whoever wants it.
+        if self.core.is_put_away(&self.thread) {
+            let why = crate::named_projects::ARCHIVED;
+            return Err(ErrorBody::new(ErrorCode::Conflict, why));
+        }
         if self.is_too_much(message.most.as_ref()) {
             return Err(too_much());
         }
@@ -4146,6 +4151,7 @@ impl ThreadActor {
                 format!("harness `{}` is not available", self.thread.harness),
             )
         })?;
+        crate::named_projects::check_place(&self.thread)?;
         let full = self.thread.permission_mode == Some(PermissionMode::FullAccess);
         let id = &self.thread.harness;
         let found = self.files_found.take();

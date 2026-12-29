@@ -269,14 +269,47 @@ impl Core {
     pub(crate) fn project_actions(
         &self,
         id: &ProjectId,
+        thread: Option<&ThreadId>,
     ) -> CoreResult<Vec<loft_protocol::ProjectAction>> {
         let project = self
             .with_store(|s| s.project(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-        let config = loft_config::ProjectConfig::load(Path::new(&project.root_path));
-        let works_on = Self::works_on_root(&project);
-        Ok(config
-            .actions
+        let thread = match thread {
+            Some(thread) => Some(
+                (self.with_store(|s| s.thread(thread))?)
+                    .filter(|thread| thread.project_id == project.id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?,
+            ),
+            None => None,
+        };
+        let actions_in = |dir: &Path| loft_config::ProjectConfig::load(dir).actions;
+        let works_on = match &thread {
+            Some(thread) => self.works_on(thread),
+            None => Self::works_on_root(&project),
+        };
+        let actions = match &thread {
+            None => actions_in(Path::new(&project.root_path)),
+            Some(thread) => match &thread.workspace {
+                // Each runs in its own folder of them all.
+                ThreadWorkspace::Workbench { parts, .. } => (parts.iter())
+                    .flat_map(|part| {
+                        let its = actions_in(Path::new(&part.folder)).into_iter();
+                        its.map(|action| loft_config::ProjectAction {
+                            name: format!("{}: {}", part.name, action.name),
+                            command: crate::workbenches::in_entry(&part.name, &action.command),
+                            ..action
+                        })
+                    })
+                    .collect(),
+                // It has no place yet.
+                ThreadWorkspace::NewWorkbench { .. } => Vec::new(),
+                _ => {
+                    let folder = self.repo_of(thread, &project);
+                    actions_in(folder.as_deref().unwrap_or(Path::new(&thread.cwd)))
+                }
+            },
+        };
+        Ok(actions
             .into_iter()
             .map(|a| loft_protocol::ProjectAction {
                 allowed: self.is_allowed(&works_on, &a.command),

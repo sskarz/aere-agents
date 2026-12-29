@@ -396,8 +396,9 @@ impl Render for FolderSearch {
             }
             list = list.child(self.row(ix, row, is_alone, &p, cx));
         }
+        let is_menu = self.now.is_some();
         v_flex()
-            .w(px(300.))
+            .map(|d| if is_menu { d.w(px(300.)) } else { d.w_full() })
             .capture_key_down(
                 cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
                     match event.keystroke.key.as_str() {

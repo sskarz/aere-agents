@@ -101,6 +101,19 @@ fn link(to: &Path, at: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The same for a folder that was picked a while ago: only if it is still that one.
+fn linked(folder: &str, at: &Path, notes: &mut Vec<String>) -> std::io::Result<()> {
+    if is_there(folder) {
+        return link(Path::new(folder), at);
+    }
+    notes.push(not_there(loft_protocol::folder_name(folder)));
+    Ok(())
+}
+
+fn not_there(name: &str) -> String {
+    format!("{name} isn't there any more, so this thread works without it.")
+}
+
 fn is_link(at: &Path) -> bool {
     std::fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_symlink())
 }
@@ -267,9 +280,7 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                 let own = folder.name().to_owned();
                 // It was picked a while ago.
                 if !is_there(&folder.path) {
-                    notes.push(format!(
-                        "{own} isn't there any more, so this thread works without it."
-                    ));
+                    notes.push(not_there(&own));
                     continue;
                 }
                 let name = entry_name(&folder.path, &mut used);
@@ -338,7 +349,7 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                         }
                     }
                     None => {
-                        link(Path::new(&part.folder), &at)?;
+                        linked(&part.folder, &at, &mut notes)?;
                         None
                     }
                 };
@@ -375,7 +386,7 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                         )?)
                     }
                     None => {
-                        link(Path::new(&part.folder), &maker.bench.join(&part.name))?;
+                        linked(&part.folder, &maker.bench.join(&part.name), &mut notes)?;
                         None
                     }
                 };

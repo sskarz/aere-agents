@@ -1595,6 +1595,7 @@ mod tests {
         async fn of(f: &Fixture, id: &ProjectId) -> CoreResult<Vec<loft_protocol::ProjectAction>> {
             let req = Request::ProjectActions {
                 project_id: id.clone(),
+                thread_id: None,
             };
             match remote(f, req).await? {
                 Response::Actions { actions } => Ok(actions),

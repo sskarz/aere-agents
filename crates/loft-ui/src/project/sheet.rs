@@ -192,18 +192,6 @@ impl ProjectSheet {
                 cx.notify();
             }));
         }
-        let search = store.read(cx).is_elsewhere().then(|| {
-            let (at, store) = (cx.entity().downgrade(), store.clone());
-            let search = cx.new(|cx| FolderSearch::new(store, window, cx));
-            let sub = window.subscribe(&search, cx, move |search, event, window, cx| {
-                if let FolderSearchEvent::Pick(Some(path)) = event {
-                    search.update(cx, |search, cx| search.clear(window, cx));
-                    _ = at.update(cx, |this, cx| this.add_folder(path.clone(), window, cx));
-                }
-            });
-            subs.push(sub);
-            search
-        });
         let mut this = Self {
             store,
             what,
@@ -218,12 +206,15 @@ impl ProjectSheet {
             is_making: false,
             problem: None,
             picks_icon: false,
-            search,
+            search: None,
             elsewhere: None,
             switched: 0,
             name_of_folder: None,
             _subs: subs,
         };
+        if this.store.read(cx).is_elsewhere() {
+            this.searches(window, cx);
+        }
         for path in folders {
             this.add_folder(path, window, cx);
         }
@@ -316,8 +307,6 @@ impl ProjectSheet {
             own_copy: false,
         });
         self.looking.push(path.clone());
-        // The first one names it, once it is known to be there.
-        let is_unnamed = self.typed_name(cx).is_empty() && self.folders.len() == 1;
         let window = window.window_handle();
         self.looks_at(path, cx, move |this, path, found, cx| {
             this.looking.retain(|it| *it != path);
@@ -345,7 +334,8 @@ impl ProjectSheet {
                 is_git: found.is_git,
                 path: found.path,
             };
-            if is_unnamed && this.typed_name(cx).is_empty() {
+            // The first that is known to be there names it.
+            if this.typed_name(cx).is_empty() {
                 let field = this.name.clone();
                 // (The field takes its words from its window.)
                 cx.defer(move |cx| {
@@ -408,8 +398,14 @@ impl ProjectSheet {
     }
 
     /// The arrow keys go through the folders, ⌫ takes one off the list.
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // (Not what was meant for a button or a field among them.)
+        if !self.keys.is_focused(window) {
+            return;
+        }
         match event.keystroke.key.as_str() {
+            // Held down it doesn't empty the list.
+            "backspace" | "delete" if event.is_held => {}
             "down" => self.marked = (self.marked + 1).min(self.folders.len().saturating_sub(1)),
             "up" => self.marked = self.marked.saturating_sub(1),
             "backspace" | "delete" => {
@@ -424,6 +420,22 @@ impl ProjectSheet {
         cx.notify();
     }
 
+    /// A list to search for a folder in, where the system's file window can't
+    /// show it.
+    fn searches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (at, store) = (cx.entity().downgrade(), self.store.clone());
+        let search = cx.new(|cx| FolderSearch::new(store, window, cx));
+        let sub = window.subscribe(&search, cx, move |search, event, window, cx| {
+            if let FolderSearchEvent::Pick(Some(path)) = event {
+                search.update(cx, |search, cx| search.clear(window, cx));
+                _ = at.update(cx, |this, cx| this.add_folder(path.clone(), window, cx));
+            }
+        });
+        self._subs.push(sub);
+        self.search = Some(search);
+        cx.notify();
+    }
+
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
@@ -432,13 +444,15 @@ impl ProjectSheet {
             prompt: Some("Add".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await {
-                _ = this.update_in(cx, |this, window, cx| {
-                    for path in paths {
-                        this.add_folder(path.to_string_lossy().into_owned(), window, cx);
-                    }
-                });
-            }
+            let paths = crate::folder_picker::chosen(chosen, cx).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if paths.is_none() && this.search.is_none() {
+                    this.searches(window, cx);
+                }
+                for path in paths.unwrap_or_default() {
+                    this.add_folder(path.to_string_lossy().into_owned(), window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -699,23 +713,23 @@ impl ProjectSheet {
                 .into_any_element(),
             None => self.drop_zone(has_some, p, cx),
         };
+        // (All of it has the keys: the list goes with its last folder, and they went to the window behind.)
         v_flex()
+            .id("project-folders")
+            .track_focus(&self.keys.clone().tab_stop(has_some))
+            .on_key_down(cx.listener(Self::on_key))
             .gap(px(4.))
             .child(small_caps("FOLDERS (OPTIONAL)", p).mb(px(4.)))
-            .when(has_some, |d| {
-                let keys = self.keys.clone().tab_stop(true);
-                let list = v_flex()
-                    .id("project-folders")
-                    .gap(px(4.))
-                    .track_focus(&keys);
-                d.child(list.on_key_down(cx.listener(Self::on_key)).children(rows))
-            })
+            .when(has_some, |d| d.child(v_flex().gap(px(4.)).children(rows)))
             .child(div().when(has_some, |d| d.mt(px(4.))).child(add))
             .into_any_element()
     }
 
     fn drop_zone(&self, has_some: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let red = p.red;
+        let add = div().id("project-add-folder");
+        #[cfg(all(test, feature = "test-support"))]
+        let add = add.debug_selector(|| "add folder".into());
         h_flex()
             .id("project-folders-drop")
             .h(px(if has_some { 44. } else { 64. }))
@@ -730,9 +744,7 @@ impl ProjectSheet {
             .text_color(p.muted_foreground)
             .child("Drop folders here or")
             .child(
-                div()
-                    .id("project-add-folder")
-                    .text_color(red)
+                add.text_color(red)
                     .cursor_pointer()
                     .hover(|d| d.underline())
                     .child("Add folder…")

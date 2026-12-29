@@ -120,9 +120,8 @@ fn with_picture(
             let pick = pick.clone();
             window
                 .spawn(cx, async move |cx| {
-                    if let Ok(Ok(Some(paths))) = chosen.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
+                    let paths = crate::folder_picker::chosen(chosen, cx).await;
+                    if let Some(path) = paths.unwrap_or_default().into_iter().next() {
                         _ = cx.update(|window, cx| take(path, pick, window, cx));
                     }
                 })
