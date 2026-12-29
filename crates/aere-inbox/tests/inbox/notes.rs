@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use aere_inbox::{
-    About, Chat, Do, Event, MAX_NOTES, MAX_REPORT_NOTES, MAX_REPORTS, MAX_WAIT_FOR_ITS_OWN,
-    MAX_WITHOUT_PERSON, NOTE_CHARACTERS, Origin, REPORT_CHARACTERS, Reported, TurnEnd,
+    About, Chat, Do, Event, MAX_NOTES, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, MAX_REPORTS,
+    MAX_WAIT_FOR_ITS_OWN, MAX_WITHOUT_PERSON, NOTE_CHARACTERS, Origin, REPORT_CHARACTERS, Reported,
+    TurnEnd,
 };
 use aere_wire::{CardKind, Question};
 
@@ -419,10 +420,10 @@ fn a_message_taken_back_does_not_end_a_turn() {
 
 #[test]
 fn too_many_notes_leave_the_oldest_out_and_say_so() {
-    let mut desk = Desk::with_threads(5);
+    let mut desk = Desk::with_threads(50);
     desk.hear(Event::CoordinatorBusy);
     for number in 0..MAX_REPORT_NOTES as u32 + 3 {
-        desk.report(number % 5 + 1, &format!("update {number}."));
+        desk.report(number % 50 + 1, &format!("update {number}."));
         desk.after(20);
     }
     desk.hear(Event::CoordinatorFree);
@@ -602,12 +603,14 @@ fn no_thread_takes_the_others_places() {
     desk.report(2, "also important");
     desk.hear(Event::CoordinatorFree);
     let told = lines(desk.last_told());
-    assert_eq!(told.len(), MAX_REPORT_NOTES);
-    assert!(
-        told[0].contains("left out") && told[1].ends_with("No network"),
-        "{told:?}"
-    );
-    assert!(told[398].ends_with("update 399") && told[399].ends_with("also important"));
+    let ends = |at: usize, end: &str| assert!(told[at].ends_with(end), "{at}: {told:?}");
+    assert!(told[0].contains("left out"), "{told:?}");
+    ends(1, "No network");
+    ends(2, " important");
+    ends(3, "update 388");
+    ends(2 + MAX_NOTES_OF_ONE, "update 399");
+    ends(3 + MAX_NOTES_OF_ONE, "also important");
+    assert_eq!(told.len(), 4 + MAX_NOTES_OF_ONE);
 }
 
 #[test]

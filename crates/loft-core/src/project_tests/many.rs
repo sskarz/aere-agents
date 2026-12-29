@@ -24,6 +24,16 @@ fn labour(me: &Working, _: String) -> Doing<'_> {
     })
 }
 
+/// Works while the test holds it, and is there for more.
+fn stays(me: &Working, _: String) -> Doing<'_> {
+    Box::pin(async move {
+        while crate::lock(&me.log).holds {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        "Done.".to_owned()
+    })
+}
+
 /// A computer whose memory is short when the test says so.
 fn with_memory(hand: Script) -> (Machine, Arc<AtomicBool>) {
     let is_short = Arc::new(AtomicBool::new(false));
@@ -70,11 +80,11 @@ impl Lead {
     }
 }
 
-/// Forty threads, asked for in one moment: each has its number, and the
+/// Many threads, asked for in one moment: each has its number, and the
 /// coordinator hears of every one that is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forty_threads_work_at_once_and_each_is_heard_of() {
-    const MANY: usize = 40;
+    const MANY: usize = 41;
     let lead = Arc::new(Lead::new(labour).await);
     lead.person_writes("Do all of it.").await;
     until("the coordinator rests", || {
@@ -100,7 +110,7 @@ async fn forty_threads_work_at_once_and_each_is_heard_of() {
     assert_eq!(numbers, Vec::from_iter(1..=MANY as u32));
     until("all of them work", || lead.hears() == before + MANY).await;
     let list = lead.call("list_threads", json!({})).await.text;
-    assert!(list.starts_with("40 threads:"), "{list}");
+    assert!(list.starts_with("41 threads:"), "{list}");
     assert_eq!(list.matches(" · Working · ").count(), MANY, "{list}");
 
     lead.holds(false);
@@ -256,53 +266,308 @@ async fn one_that_waits_for_the_person_holds_nobody_up() {
 }
 
 /// While memory is short and somebody waits for it, agents that have nothing
-/// to do end. They come back with the next message.
+/// to do end, but not one that only just finished. They come back with the
+/// next message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_with_nothing_to_do_make_room() {
-    let (machine, is_short) = with_memory(labour);
+    for just_free in [Duration::ZERO, 10 * HUNG] {
+        let (mut machine, is_short) = with_memory(stays);
+        machine.turns.just_free = just_free;
+        let lead = Lead::on(machine).await;
+        for nth in 1..=2 {
+            assert!(!lead.start(&format!("Part {nth}.")).await.is_error);
+        }
+        let threads = lead.threads();
+        until("both are done", || {
+            threads.iter().all(|t| is_free(&lead.daemon.core, &t.id))
+        })
+        .await;
+        let programs = || crate::lock(&lead.machine.log).ran_on.len();
+        let ended = || crate::lock(&lead.machine.log).ended;
+        assert_eq!((programs(), ended()), (2, 0));
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        for nth in 3..=4 {
+            assert!(!lead.start(&format!("Part {nth}.")).await.is_error);
+        }
+        if just_free.is_zero() {
+            until("both have ended", || ended() == 2).await;
+        } else {
+            // It was looked several times.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ended(), 0);
+        }
+        until("the third one works", || programs() == 3).await;
+        lead.holds(false);
+        is_short.store(false, Ordering::SeqCst);
+        let went_on = lead.message(&threads[0], "Again.").await;
+        assert!(!went_on.is_error, "{}", went_on.text);
+        until("it is done again", || lead.turns(&threads[0].id).len() == 2).await;
+        until("and rests", || is_free(&lead.daemon.core, &threads[0].id)).await;
+        // The last part's, and one more for the first thread if it had none.
+        let most = if just_free.is_zero() { 5 } else { 4 };
+        until("all have theirs", || programs() >= most).await;
+        assert_eq!(programs(), most);
+    }
+}
+
+/// Works while the test holds it. Then something that it left running does
+/// what the thread is called, as soon as the next message to it waits.
+fn leaves(me: &Working, message: String) -> Doing<'_> {
+    let what = me.core.load_thread(me.pass.thread()).unwrap().title;
+    if !message.contains("Again") && what != "Works" {
+        let me = me.clone();
+        tokio::spawn(async move {
+            let is_held = || me.core.turns.is_held(me.pass.thread());
+            until("the next message waits", is_held).await;
+            if what != "Ends" {
+                me.events.send(HarnessEvent::TurnStarted);
+            }
+            me.events.send(HarnessEvent::Notice {
+                level: loft_protocol::NoticeLevel::Info,
+                text: "By itself.".to_owned(),
+            });
+            match what.as_str() {
+                "Ends" => me.events.send(HarnessEvent::Exited {
+                    code: Some(9),
+                    stderr_tail: String::new(),
+                }),
+                "Wakes" => me.ends(TurnStatus::Completed),
+                _ => {
+                    until("it is its turn", || !is_held()).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    crate::lock(&me.log).heard.push("It was over.".to_owned());
+                    me.ends(TurnStatus::Completed);
+                }
+            }
+        });
+    }
+    stays(me, message)
+}
+
+/// What an agent does by itself while its next message waits isn't that
+/// message's turn, and its message gets there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_for_memory_is_never_lost() {
+    for what in ["Ends", "Wakes", "Wakes for long"] {
+        let (mut machine, is_short) = with_memory(leaves);
+        machine.turns.just_free = 10 * HUNG;
+        let lead = Lead::on(machine).await;
+        assert!(!lead.start(what).await.is_error);
+        let thread = lead.threads().remove(0);
+        until("it is done", || is_free(&lead.daemon.core, &thread.id)).await;
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        assert!(!lead.start("Works").await.is_error);
+        let sent = lead.message(&thread, "Again.").await;
+        assert!(!sent.is_error, "{}", sent.text);
+        let has_said = |text| {
+            let said = lead.notices(&thread.id);
+            said.iter().any(|(said, _)| said == text)
+        };
+        until("it did something by itself", || has_said("By itself.")).await;
+        assert_eq!(lead.turns(&thread.id).len(), 2, "{what}");
+        lead.holds(false);
+        until("it is done", || is_free(&lead.daemon.core, &thread.id)).await;
+        let turns = lead.turns(&thread.id);
+        let ends: Vec<_> = turns.iter().map(|turn| turn.status).collect();
+        assert_eq!(ends, [TurnStatus::Completed; 2], "{what}");
+        assert!(has_said("Waited for memory to free up"), "{what}");
+        let heard = crate::lock(&lead.machine.log).heard.clone();
+        let last = heard.last().unwrap();
+        assert!(last.contains("Again."), "{what}: {heard:?}");
+        assert_eq!(heard.iter().filter(|m| m.contains("Again.")).count(), 1);
+        assert_eq!(
+            heard.contains(&"It was over.".to_owned()),
+            what == "Wakes for long"
+        );
+    }
+}
+
+/// Nothing begins in a project that was put away while it waited: it is in
+/// line again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_in_a_project_that_is_put_away_doesnt_begin() {
+    let (machine, is_short) = with_memory(stays);
     let lead = Lead::on(machine).await;
+    lead.holds(true);
+    is_short.store(true, Ordering::SeqCst);
     for nth in 1..=2 {
         assert!(!lead.start(&format!("Part {nth}.")).await.is_error);
     }
-    let ids: Vec<_> = lead.threads().into_iter().map(|t| t.id).collect();
-    until("both are done", || {
-        ids.iter().all(|id| is_free(&lead.daemon.core, id))
+    until("the first one works", || lead.hears() == 1).await;
+    let put_away = Request::ArchiveProject {
+        project_id: lead.project.clone(),
+        archived: true,
+    };
+    lead.daemon.core.handle(put_away).await.unwrap();
+    lead.holds(false);
+    let second = lead.threads().remove(1);
+    until("it is in line", || lead.waiting(&second.id).len() == 1).await;
+    until("both rest", || {
+        let threads = lead.threads();
+        threads.iter().all(|t| is_free(&lead.daemon.core, &t.id))
     })
     .await;
-    let programs = || crate::lock(&lead.machine.log).ran_on.len();
-    assert_eq!(programs(), 2);
+    let turn = lead.last_turn(&second.id).unwrap();
+    assert_eq!(turn.status, TurnStatus::Interrupted);
+    assert_eq!(lead.hears(), 1);
+}
+
+/// A turn that an agent begins by itself is at work like the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_begins_by_itself_has_a_place() {
+    fn wakes(me: &Working, message: String) -> Doing<'_> {
+        if me.core.load_thread(me.pass.thread()).unwrap().title == "Wakes" {
+            let me = me.clone();
+            tokio::spawn(async move {
+                let thread = me.pass.thread().clone();
+                until("its first turn is over", || is_free(&me.core, &thread)).await;
+                me.events.send(HarnessEvent::TurnStarted);
+                while crate::lock(&me.log).holds {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                me.ends(TurnStatus::Completed);
+            });
+            return Box::pin(async { "Done.".to_owned() });
+        }
+        labour(me, message)
+    }
+    let (machine, is_short) = with_memory(wakes);
+    let lead = Lead::on(machine).await;
     lead.holds(true);
     is_short.store(true, Ordering::SeqCst);
-    for nth in 3..=4 {
-        assert!(!lead.start(&format!("Part {nth}.")).await.is_error);
-    }
-    let ended = || crate::lock(&lead.machine.log).ended;
-    until("both have ended", || ended() == 2).await;
-    assert_eq!(programs(), 3, "the third part, and nothing else");
+    assert!(!lead.start("Wakes").await.is_error);
+    let first = lead.threads().remove(0).id;
+    until("it goes on by itself", || lead.turns(&first).len() == 2).await;
+    let second = lead.start("Works").await;
+    assert!(second.text.contains("short on memory"), "{}", second.text);
     lead.holds(false);
-    is_short.store(false, Ordering::SeqCst);
-    let went_on = lead.call(
-        "message_thread",
-        json!({ "thread": "t1", "text": "Again." }),
-    );
-    assert!(!went_on.await.is_error);
-    until("it has a program again", || programs() == 5).await;
+    let second = lead.threads().remove(1).id;
+    until("the other one is done", || {
+        is_free(&lead.daemon.core, &second)
+    })
+    .await;
+}
+
+/// Threads whose program has to load wait for the few that load now, unless
+/// the person writes to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_programs_that_load() {
+    let (mut machine, _) = with_memory(stays);
+    machine.turns.pace = 100 * HUNG;
+    let lead = Lead::on(machine).await;
+    assert!(!lead.start("There").await.is_error);
+    let there = lead.threads().remove(0);
+    let core = &lead.daemon.core;
+    let is_done =
+        |chat: &ThreadId, turns: usize| lead.turns(chat).len() == turns && is_free(core, chat);
+    until("it is done", || is_done(&there.id, 1)).await;
+    // Four that take for ever.
+    let (tell, _told) = tokio::sync::mpsc::unbounded_channel();
+    let tell = tell.downgrade();
+    let _load: Vec<_> = (0..4)
+        .map(|_| core.place_for_turn(&ThreadId::new(), true, &tell))
+        .collect();
+    // Its program is there.
+    assert!(!lead.message(&there, "Go on.").await.is_error);
+    until("it is done", || is_done(&there.id, 2)).await;
+    // The person's own turn, in a thread that has none any more.
+    core.stop_thread_actor(&there.id).await.unwrap();
+    lead.person(&there.id, "And you?").await;
+    until("it is done", || is_done(&there.id, 3)).await;
+    // Nobody waits for these, until the person writes there.
+    for (nth, writes) in [(1, "in line"), (2, "into it")] {
+        let started = lead.start("Waits").await;
+        assert!(!started.is_error, "{}", started.text);
+        assert!(
+            !started.text.contains("short on memory"),
+            "{}",
+            started.text
+        );
+        let waits = lead.threads().remove(nth).id;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(lead.last_turn(&waits).unwrap().status, TurnStatus::Running);
+        assert!(lead.notices(&waits).is_empty(), "it goes in a moment");
+        let (thread_id, text) = (waits.clone(), "Now.".to_owned());
+        let write = if writes == "in line" {
+            Request::Enqueue {
+                thread_id,
+                text,
+                attachments: vec![],
+                answers: None,
+            }
+        } else {
+            Request::Steer {
+                thread_id,
+                text,
+                attachments: vec![],
+            }
+        };
+        core.handle(write).await.unwrap();
+        until("it goes", || {
+            is_free(core, &waits) && lead.waiting(&waits).is_empty()
+        })
+        .await;
+    }
+}
+
+/// Once the threads went on for long without the person, the coordinator's
+/// chat says so, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chat_says_that_notes_wait_for_the_person() {
+    let lead = Lead::new(stays).await;
+    lead.person_writes("Begin.").await;
+    assert!(!lead.start("Part 1.").await.is_error);
+    let thread = lead.threads().remove(0);
+    let core = &lead.daemon.core;
+    let mut nth = 0;
+    while lead.notices(&lead.chat).is_empty() {
+        nth += 1;
+        assert!(nth < 100, "it goes on for ever");
+        until("both rest", || {
+            is_free(core, &thread.id) && is_free(core, &lead.chat)
+        })
+        .await;
+        // (Three a minute.)
+        tokio::time::sleep(Duration::from_secs(21) / SPEED).await;
+        lead.message(&thread, &format!("Go on {nth}.")).await;
+        tokio::time::sleep(Duration::from_secs(10) / SPEED).await;
+    }
+    let says = [(aere_inbox::THEY_WAIT.to_owned(), false)];
+    assert_eq!(lead.notices(&lead.chat), says);
+}
+
+/// Threads that the coordinator starts by itself don't write to it for ever,
+/// however many it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn threads_started_for_threads_come_to_an_end() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    let core = &lead.daemon.core;
+    let mut went = 0;
+    for nth in 1..=26 {
+        assert!(!lead.start(&format!("Part {nth}.")).await.is_error);
+        let thread = lead.threads().pop().unwrap();
+        let (_key, agent) = crate::tests::agent_of(core, &thread.id);
+        for what in ["this", "that"] {
+            let ask = json!({ "question": format!("What about {what}?") });
+            let asked = call(core, &agent, "ask_coordinator", ask).await;
+            went += usize::from(!asked.is_error);
+            until("the coordinator has it", || {
+                is_free(core, &lead.chat) && lead.waiting(&lead.chat).is_empty()
+            })
+            .await;
+        }
+    }
+    // Twice for the first one, which was for the person, and 40 for the rest.
+    assert_eq!(went, 42);
 }
 
 /// Each of many threads has its own five places in the coordinator's line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_that_writes_a_lot_keeps_nobody_from_the_coordinator() {
-    let machine = Machine::new(
-        |me, _| {
-            Box::pin(async move {
-                while crate::lock(&me.log).holds {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                "Done.".to_owned()
-            })
-        },
-        rest,
-    );
+    let machine = Machine::new(stays, rest);
     let lead = Lead::on(machine).await;
     for nth in 1..=8 {
         assert!(!lead.start(&format!("Part {nth}.")).await.is_error);

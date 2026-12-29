@@ -169,7 +169,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
 }
 
 impl Working {
-    fn ends(&self, status: TurnStatus) {
+    pub(super) fn ends(&self, status: TurnStatus) {
         self.events.send(HarnessEvent::TurnCompleted {
             status,
             usage: None,
@@ -195,14 +195,14 @@ impl Lead {
         newest_thread(self.core(), &self.project)
     }
 
-    async fn message(&self, thread: &Thread, text: &str) -> Answered {
+    pub(super) async fn message(&self, thread: &Thread, text: &str) -> Answered {
         let to = format!("t{}", thread.number().unwrap());
         self.call("message_thread", json!({ "thread": to, "text": text }))
             .await
     }
 
     /// The person writes in any chat.
-    async fn person(&self, chat: &ThreadId, text: &str) -> loft_protocol::Turn {
+    pub(super) async fn person(&self, chat: &ThreadId, text: &str) -> loft_protocol::Turn {
         let send = Request::SendMessage {
             thread_id: chat.clone(),
             text: text.to_owned(),
@@ -212,11 +212,11 @@ impl Lead {
         self.turns(chat).pop().unwrap()
     }
 
-    fn turns(&self, chat: &ThreadId) -> Vec<loft_protocol::Turn> {
+    pub(super) fn turns(&self, chat: &ThreadId) -> Vec<loft_protocol::Turn> {
         self.core().with_store(|s| s.turns(chat)).unwrap()
     }
 
-    fn waiting(&self, chat: &ThreadId) -> Vec<String> {
+    pub(super) fn waiting(&self, chat: &ThreadId) -> Vec<String> {
         let queue = self.core().with_store(|s| s.queue(chat)).unwrap();
         queue.into_iter().map(|m| m.text).collect()
     }
@@ -760,7 +760,9 @@ async fn an_exchange_has_an_end() {
         let asked = ask(nth).await;
         assert!(!asked.is_error, "{nth}: {}", asked.text);
     }
-    assert!(ask(100).await.is_error);
+    let refused = ask(100).await;
+    assert!(refused.is_error);
+    assert!(refused.text.contains("6 messages"), "{}", refused.text);
     lead.person_writes("Go on.").await;
     let asked = ask(101).await;
     assert!(!asked.is_error, "{}", asked.text);
@@ -1711,7 +1713,17 @@ async fn a_thread_with_uncommitted_work_isnt_done_yet() {
     let ThreadWorkspace::Worktree { path, .. } = &thread.workspace else {
         panic!("{:?}", thread.workspace)
     };
+    let list = || lead.call("list_threads", json!({}));
+    assert!(!list().await.text.contains("uncommitted changes"));
     std::fs::write(Path::new(path).join("new"), "b").unwrap();
+    // The coordinator sees it, and of whom.
+    lead.thread("Look too.").await;
+    let list = list().await.text;
+    let with: Vec<_> = list
+        .lines()
+        .filter(|l| l.contains("uncommitted changes"))
+        .collect();
+    assert!(with.len() == 1 && with[0].starts_with("- t1 "), "{list}");
     // In a turn of its own: what it says of being done counts at its end.
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread.id);
     let report = |text: &str| {

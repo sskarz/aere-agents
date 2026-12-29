@@ -1,7 +1,7 @@
 // Added for Aere Agents.
 //! Whether this computer is short on memory: what the system itself says
-//! (macOS), else that little of it can still be had. Where the system
-//! doesn't say, it isn't.
+//! (macOS), else that little of it can still be had (Linux and Windows).
+//! Where the system doesn't say, it isn't.
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

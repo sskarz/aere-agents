@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use aere_inbox::{
-    Chat, Do, Event, Inbox, MAX_REPORT_NOTES, MAX_WITHOUT_PERSON, Press, Reported, Settled, Shown,
-    Step, TurnEnd, Typed, Wants,
+    Chat, Do, Event, Inbox, MAX_ALONG, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, MAX_WITHOUT_PERSON,
+    Press, Reported, Settled, Shown, Step, TurnEnd, Typed, Wants,
 };
 use aere_wire::{CardKind, Id, Question};
 
@@ -236,8 +236,8 @@ impl Run {
         assert!(!self.disk.is_busy, "it was busy");
         self.disk.is_busy = true;
         self.disk.since_person += 1;
-        // Twice for each thread, and with each of those once for every other one that was at work beside it.
-        let most = MAX_WITHOUT_PERSON.max(2 * THREADS) * THREADS;
+        // Twice for each thread, and twice more along with another one's.
+        let most = MAX_WITHOUT_PERSON.max(2 * THREADS) + MAX_ALONG * THREADS;
         assert!(self.disk.since_person <= most);
 
         let lines = lines(text);
@@ -269,10 +269,11 @@ impl Run {
             self.excused.remove(at);
         }
         // Whatever isn't in the message still waits, or the message says that it was left out.
-        if some_left_out && self.is_simple {
-            assert_eq!(lines.len(), MAX_REPORT_NOTES, "there was room: {text}");
-        }
+        let of = |thread| outcomes.iter().filter(|(it, _)| *it == thread).count();
         for one in missing {
+            if some_left_out && self.is_simple && !self.hidden.contains(&one.0) {
+                assert_eq!(of(one.0), MAX_NOTES_OF_ONE, "there was room: {text}");
+            }
             match (self.hidden.contains(&one.0), some_left_out) {
                 (true, true) => self.excused.push(one),
                 (true, false) => self.disk.untold.push(one),
@@ -359,7 +360,7 @@ impl Run {
 
     /// More happens while the coordinator is busy than it can be told of.
     fn flood(&mut self) {
-        for _ in 0..MAX_REPORT_NOTES + 20 {
+        for _ in 0..100 {
             let threads = u32::try_from(self.world.threads.len()).expect("few");
             if threads == 0 {
                 return;
@@ -648,7 +649,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         }
         run.anything();
         // One in which nothing takes notes away, and a rough one.
-        if at == 300 && matches!(seed % 24, 4 | 7) {
+        if at == 300 && seed % 6 == 1 {
             run.flood();
         }
     }
@@ -683,7 +684,7 @@ fn random_events_lose_nothing_and_repeat_nothing() {
     if one.is_none() {
         assert!(
             all.iter()
-                .all(|(what, count)| *count > if *what == "left out" { 5 } else { 150 }),
+                .all(|(what, count)| *count > if *what == "left out" { 20 } else { 150 }),
             "too little happened: {all:?}"
         );
     }

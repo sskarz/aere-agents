@@ -38,8 +38,9 @@ mod skills;
 /// Rows of `list_threads`, so that it stays one answer. How many there are
 /// is the coordinator's choice, and it hears of those left out.
 const LISTED: usize = 400;
-/// Copies that git looks into at once for them.
-const LOOKS_AT_ONCE: usize = 8;
+/// Copies that git looks into at once for all such lists: each look starts a
+/// program.
+pub(crate) const LOOKS_AT_ONCE: usize = 8;
 
 /// Done, or why not: both are answers for the agent.
 pub(crate) type Done = Result<Answer, Refusal>;
@@ -382,7 +383,8 @@ impl Core {
         let open = open.split_off(older);
         let rests =
             (open.iter()).filter(|t| matches!(t.status, ThreadStatus::Idle | ThreadStatus::Error));
-        let uncommitted = with_uncommitted(rests.flat_map(|t| copies_of(t)).collect()).await;
+        let copies = rests.flat_map(|t| copies_of(t)).collect();
+        let uncommitted = self.with_uncommitted(copies).await;
         for thread in open {
             let (state, _, turns) = self.state_of(thread).map_err(trouble)?;
             let changes = turns.iter().rev().flat_map(|t| t.changes.iter().flatten());
@@ -675,6 +677,19 @@ impl Core {
         };
         let other = other.map(|other| id(other.as_str()));
         self.talk(|talk, now| talk.send(now, from, id(to.as_str()), other, text))
+    }
+
+    /// Those of the folders with something that nobody committed.
+    async fn with_uncommitted(&self, folders: HashSet<PathBuf>) -> HashSet<PathBuf> {
+        let mut looks = tokio::task::JoinSet::new();
+        for folder in folders {
+            let turns = self.git_looks.clone();
+            looks.spawn(async move {
+                let _turn = turns.acquire_owned().await;
+                (!uncommitted(&folder).await.is_empty()).then_some(folder)
+            });
+        }
+        looks.join_all().await.into_iter().flatten().collect()
     }
 
     /// The threads of `project` wrote as much as they may before the person
@@ -1036,25 +1051,6 @@ async fn uncommitted_in(thread: &Thread) -> Vec<String> {
         files.extend(uncommitted(copy).await);
     }
     files
-}
-
-/// Those of the folders with something that nobody committed. A few are
-/// looked at at a time: each look starts git.
-async fn with_uncommitted(folders: HashSet<PathBuf>) -> HashSet<PathBuf> {
-    let mut folders = folders.into_iter();
-    let mut looks = tokio::task::JoinSet::new();
-    let mut found = HashSet::new();
-    loop {
-        while looks.len() < LOOKS_AT_ONCE
-            && let Some(folder) = folders.next()
-        {
-            looks.spawn(async move { (!uncommitted(&folder).await.is_empty()).then_some(folder) });
-        }
-        let Some(look) = looks.join_next().await else {
-            return found;
-        };
-        found.extend(look.ok().flatten());
-    }
 }
 
 /// The names of files that nobody committed; none if git can't say.

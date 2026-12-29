@@ -196,10 +196,7 @@ impl Daemon {
                 env_ready: env_ready_rx,
                 // (Tests don't depend on what else this computer does.)
                 turns: if opts.check_agent_updates {
-                    loft_core::TurnRules {
-                        is_short_of_memory: Arc::new(loft_core::is_short_of_memory),
-                        ..Default::default()
-                    }
+                    loft_core::TurnRules::of_this_computer()
                 } else {
                     Default::default()
                 },

@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ask::Ask;
 use crate::forward::Forwards;
-use crate::note::{self, MAX_NOTES, MAX_REPORT_NOTES, Made, Note};
+use crate::note::{self, MAX_NOTES, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, Made, Note};
 use crate::talk::allowance;
 use crate::text::{quoted, single_line};
 use crate::thread::{self, Left, News, Thread, Turn, WORDS};
@@ -32,6 +32,8 @@ pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(20);
 pub const MAX_WITHOUT_PERSON: u32 = 6;
 /// Threads that work side by side and are done this close together count once towards that, as when what they say goes as one message.
 pub const SAME_ROUND: Duration = Duration::from_secs(120);
+/// But each thread only so often before the person writes, so that this ends too.
+pub const MAX_ALONG: u32 = 2;
 /// What stands in the coordinator's chat once that many went.
 pub const THEY_WAIT: &str =
     "The agents went on by themselves for a while. What the threads say now waits until you write.";
@@ -363,6 +365,9 @@ struct Kept {
     /// Those the coordinator started since then while it answered a note or a thread, and not the person.
     #[serde(default)]
     started_alone: BTreeSet<Id>,
+    /// How often each went along with a message that was counted ([`Round`]).
+    #[serde(default)]
+    went_along: BTreeMap<Id, u32>,
     /// Its chat says that notes wait for the person.
     #[serde(default)]
     said_they_wait: bool,
@@ -441,6 +446,7 @@ struct Round {
 struct Counted {
     told: u32,
     round: Option<Round>,
+    went_along: BTreeMap<Id, u32>,
 }
 
 /// Where ids and the marks around threads' words come from: random bytes that nobody can guess.
@@ -677,7 +683,10 @@ impl Inbox {
                 let left_out = left_out.filter(|id| kept.threads.contains_key(id));
                 kept.left_out.extend(left_out);
                 match self.counted.take() {
-                    Some(Counted { told, round }) => (self.kept.told, self.round) = (told, round),
+                    Some(before) => {
+                        (self.kept.told, self.round) = (before.told, before.round);
+                        self.kept.went_along = before.went_along;
+                    }
                     // The person wrote meanwhile, or Aere restarted.
                     None => self.kept.told = self.kept.told.saturating_sub(1),
                 }
@@ -911,6 +920,7 @@ impl Inbox {
         kept.told = 0;
         kept.said_they_wait = false;
         kept.started_alone.clear();
+        kept.went_along.clear();
         let notes = kept.notes.iter().filter(|note| note.artifact.is_none());
         kept.heard_of = notes.map(|note| note.thread).collect();
         self.round = None;
@@ -1673,12 +1683,15 @@ impl Inbox {
 
     /// What goes first when there are too many: lines about artifacts (their cards are there, and nothing waits for them), then those of
     /// hidden threads, then what is
-    /// older than another note about the same thread, so that no thread takes the others' places. The oldest of those.
+    /// older than another note about the same thread, so that no thread takes the others' places. The oldest of those. When a thread
+    /// has more than [`MAX_NOTES_OF_ONE`], one of its own goes.
     fn fit_notes(&mut self) {
         loop {
             let count = self.kept.notes.len() + usize::from(self.leaves_out());
             let has_artifact = || self.kept.notes.iter().any(|note| note.artifact.is_some());
-            if count <= MAX_NOTES || count <= MAX_REPORT_NOTES && !has_artifact() {
+            let has_room = count <= MAX_NOTES || count <= MAX_REPORT_NOTES && !has_artifact();
+            let talks_most = self.talks_too_much();
+            if has_room && talks_most.is_none() {
                 return;
             }
             let notes = &self.kept.notes;
@@ -1694,7 +1707,10 @@ impl Inbox {
                 )
             };
             // The first of those that are alike.
-            let least = notes.iter().enumerate().min_by_key(place);
+            let may_go = |(_, note): &(usize, &Note)| {
+                talks_most.is_none_or(|it| note.thread == it && note.artifact.is_none())
+            };
+            let least = notes.iter().enumerate().filter(may_go).min_by_key(place);
             let least = least.map_or(0, |(at, _)| at);
             let gone = self.kept.notes.remove(least);
             if let Some(gone) = gone.filter(|gone| gone.artifact.is_none()) {
@@ -1702,6 +1718,18 @@ impl Inbox {
                 self.waits_since(&gone);
             }
         }
+    }
+
+    fn talks_too_much(&self) -> Option<Id> {
+        let mut count = BTreeMap::new();
+        let notes = self.kept.notes.iter();
+        let mut notes = notes.filter(|note| note.artifact.is_none());
+        let too_many = notes.find(|note| {
+            let its = count.entry(note.thread).or_insert(0);
+            *its += 1;
+            *its > MAX_NOTES_OF_ONE
+        })?;
+        Some(too_many.thread)
     }
 
     /// The others waited as long as the one that was left out: else notes could put off the message for as long as they come.
@@ -1762,15 +1790,22 @@ impl Inbox {
         if let (Some(first), Some(newest)) = (urgent.clone().min(), urgent.max()) {
             return Some((newest + QUIET).min(first + MAX_WAIT_FOR_ITS_OWN));
         }
+        // The oldest of each thread's.
+        let mut own = BTreeMap::new();
+        for note in notes() {
+            if let Some(at) = note.at {
+                let oldest = own.entry(note.thread).or_insert(at);
+                *oldest = at.min(*oldest);
+            }
+        }
         let threads = self.kept.threads.iter();
         let waits = threads.filter_map(|(id, thread)| {
             if !thread.is_at_work() || thread.is_hidden {
                 return None;
             }
             // A report comes in the middle of a turn: what is said at its end may go with it.
-            let own = notes().filter(|note| note.thread == *id);
-            if let Some(own) = own.filter_map(|note| note.at).min() {
-                return Some(own + MAX_WAIT_FOR_ITS_OWN);
+            if let Some(own) = own.get(id) {
+                return Some(*own + MAX_WAIT_FOR_ITS_OWN);
             }
             (!self.is_asking(*id)).then_some(first + MAX_WAIT_FOR_OTHERS)
         });
@@ -1806,18 +1841,27 @@ impl Inbox {
         self.counted = Some(Counted {
             told: self.kept.told,
             round: self.round.clone(),
+            went_along: self.kept.went_along.clone(),
         });
         if let Some(about) = self.goes_with_the_last() {
             // Each only once: what it says next may be about what the coordinator told it.
             if let Some(round) = &mut self.round {
                 round.still_at_work.retain(|thread| !about.contains(thread));
             }
+            for thread in about {
+                *self.kept.went_along.entry(thread).or_default() += 1;
+            }
             return;
         }
         let about = self.waiting_threads();
         let threads = self.kept.threads.iter();
+        let is_new = |id| (self.kept.went_along.get(id)).is_none_or(|times| *times < MAX_ALONG);
         let at_work = threads.filter(|(id, thread)| {
-            thread.is_at_work() && !thread.is_hidden && !about.contains(id) && !self.is_asking(**id)
+            thread.is_at_work()
+                && !thread.is_hidden
+                && !about.contains(id)
+                && !self.is_asking(**id)
+                && is_new(id)
         });
         self.round = Some(Round {
             since: now,

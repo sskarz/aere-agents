@@ -4,15 +4,19 @@
 //! the computer:
 //!
 //! - While it is short on memory, turns go one at a time, in the order they
-//!   came. One always goes, so nothing waits for ever; one that runs is never
-//!   stopped; one that waits for the person's answer is not at work.
-//! - Of the turns that no person asked for, a few at most load their agent's
-//!   program in the same moment. One that takes long (it may hang) holds the
-//!   others up only for so long.
+//!   came, but those of threads that nobody waits for and that still have to
+//!   load their agent's program come last. Whoever works is never stopped.
+//!   One that waits for the person's answer is not at work, but keeps its
+//!   memory: when a few do, no more programs are loaded for such threads.
+//! - Of those threads, a few at most load their program in the same moment.
+//!   One that takes long (it may hang) holds the others up only for so long.
+//!
+//! No program is started for a turn before it goes, also when the person
+//! asked for it.
 //!
 //! Nothing here ticks unless a turn waits ([`Core::watch_line`]).
 
-pub(crate) mod memory;
+mod memory;
 
 use crate::thread::ThreadCmd;
 use crate::{Core, lock};
@@ -24,6 +28,9 @@ use tokio::time::Instant;
 
 /// Programs that load in the same moment.
 const LOADS_AT_ONCE: usize = 4;
+/// Turns that wait for the person while memory is short. With more, only what
+/// the person or a loaded chat wants goes on.
+const ASK_AT_ONCE: usize = 4;
 
 /// What turns wait for, and how long.
 #[derive(Clone)]
@@ -35,6 +42,19 @@ pub struct TurnRules {
     /// How long until the memory is looked at again while a turn waits. (A
     /// system says that it ran short more reliably than that this is over.)
     pub look_again: Duration,
+    /// An agent that has had nothing to do for less doesn't end for memory:
+    /// it may be written to at once.
+    pub just_free: Duration,
+}
+
+impl TurnRules {
+    /// As the system says.
+    pub fn of_this_computer() -> Self {
+        Self {
+            is_short_of_memory: Arc::new(memory::is_short_of_memory),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for TurnRules {
@@ -44,6 +64,7 @@ impl Default for TurnRules {
             is_short_of_memory: Arc::new(|| false),
             pace: Duration::from_secs(10),
             look_again: Duration::from_secs(5),
+            just_free: Duration::from_secs(2),
         }
     }
 }
@@ -54,7 +75,7 @@ type Go = Box<dyn FnOnce() + Send>;
 struct Waits {
     place: u64,
     thread: ThreadId,
-    /// Its agent's program has to load first, and nobody sits before it.
+    /// Its agent's program has to load first, and the person didn't write.
     is_paced: bool,
     go: Go,
 }
@@ -81,8 +102,14 @@ impl State {
     /// Which of the line may go.
     fn first_to_go(&self, now: Instant) -> Option<usize> {
         if self.is_short {
-            let works = self.at_work.values().any(|work| !work.waits_for_person);
-            return (!works && !self.line.is_empty()).then_some(0);
+            let asking = self.at_work.values().filter(|work| work.waits_for_person);
+            let asking = asking.count();
+            if self.at_work.len() > asking {
+                return None;
+            }
+            let first = self.line.iter().position(|one| !one.is_paced);
+            let has_room = asking < ASK_AT_ONCE && !self.line.is_empty();
+            return first.or(has_room.then_some(0));
         }
         let loading = self.at_work.values().filter_map(|work| work.loads_until);
         let has_room = loading.filter(|until| *until > now).count() < LOADS_AT_ONCE;
@@ -125,7 +152,7 @@ impl Place {
         state.is_short && !state.at_work.contains_key(&self.id)
     }
 
-    /// The person wrote to it: it waits for no other program.
+    /// The person wrote to it: it waits for no other thread's program.
     pub(crate) fn is_wanted(&self) {
         self.turns.change(|state| {
             let its = state.line.iter_mut().find(|one| one.place == self.id);
@@ -239,6 +266,10 @@ impl Turns {
             id,
             waits_for_person: false,
         }
+    }
+
+    pub(crate) fn just_free(&self) -> Duration {
+        self.rules.just_free
     }
 
     /// Whether a turn of `thread` waits for memory.

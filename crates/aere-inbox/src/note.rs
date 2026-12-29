@@ -14,6 +14,8 @@ pub const MAX_NOTES: usize = 40;
 /// More lines than this don't wait at all: the oldest go, and the message says so. A project may have any number of threads, and what
 /// one of them reports isn't lost because the others do too.
 pub const MAX_REPORT_NOTES: usize = 400;
+/// Of these about one thread: one that says a lot doesn't make the message long.
+pub const MAX_NOTES_OF_ONE: usize = 12;
 
 /// Who started a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -140,6 +140,48 @@ fn who_is_in_the_line_doesnt_wait_for_the_person() {
     all[1].waits_for_person(true);
     drop(all.remove(0));
     assert_eq!(going(&all), 1);
+    // It can once it goes.
+    all[0].waits_for_person(true);
+    assert_eq!(going(&all), 2);
+}
+
+/// Every one that asks keeps its memory, so no more are loaded beside a few;
+/// what the person writes goes all the same.
+#[test]
+fn without_memory_a_few_ask_the_person_and_no_more_are_loaded() {
+    let line = Line::new();
+    line.memory_is_short(true);
+    let mut all = line.some(9, true);
+    for asking in 0..4 {
+        assert_eq!(going(&all), asking + 1);
+        all[asking].waits_for_person(true);
+    }
+    assert_eq!(going(&all), 4);
+    let mut persons = line.ask(false);
+    assert!(persons.may_go());
+    persons.waits_for_person(true);
+    assert_eq!(going(&all), 4);
+    drop(persons);
+    // One is answered and done.
+    drop(all.remove(0));
+    assert_eq!(going(&all), 4);
+}
+
+#[test]
+fn without_memory_the_person_goes_before_threads_that_have_to_load() {
+    let line = Line::new();
+    line.memory_is_short(true);
+    let works = line.ask(false);
+    let (one, other) = (line.ask(true), line.ask(true));
+    let persons = line.ask(false);
+    drop(works);
+    assert!(persons.may_go() && !one.may_go() && !other.may_go());
+    // They write to the other thread too.
+    other.is_wanted();
+    drop(persons);
+    assert!(other.may_go() && !one.may_go());
+    drop(other);
+    assert!(one.may_go());
 }
 
 #[test]
