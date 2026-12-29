@@ -5,18 +5,18 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 - **Rust code read:** pull request 27 at `77298e8`.
 - **How:** by reading the code and docs of both. Nothing was built, run or seen on a screen, so looks, distances and movement are not judged here. "Has it" means that the code is there, not that it was tried.
 - **Left out:** browser-only features, the iPhone apps, the keyboard.
-- **In work** = being built by others now: a project's Context tab, plan cards and a thread's status line in the app, agent and model for threads as one setting. The Context tab's branch wasn't read.
+- **In work** = being built by others now.
 - **Size:** small = up to a day's piece, medium = a pull request of its own, large = several. These are guesses from the code.
 - **Blocks** = would someone comparing the two by hand run into it at once, so that comparing before it is done makes little sense?
 - **Paths:** today's are under `Aere Browser/Agents/` or `docs/features/`; Rust's are under `crates/`, and `ui/` stands for `crates/loft-ui/src/`.
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 32 | 0 |
-| Differs | 50 | 37 |
-| Missing | 32 | 21 |
-| In work | 4 | 4 |
-| **All** | **118** | **62** |
+| Has it | 96 | 0 |
+| Differs | 14 | 1 |
+| Missing | 10 | 4 |
+| In work | 0 | 0 |
+| **All** | **120** | **5** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -25,34 +25,34 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Agents are one side of the browser's sidebar, "Tabs \| Agents", ⌘J (`agents-redesign.md`) | **Differs** by nature: a window of its own with only the agents' side; ⌘J opens the side panel (`ui/workspace/sidebar.rs`) | small | no |
-| "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Differs**: ⌘N starts a new thread and asks where, ⌥⌘N is the new chat (`ui/keymap.rs`, `ui/new_in.rs`) | small | yes |
-| Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Differs**: badge from favicon, initials or picture; no count on the row, instead a "Needs you" list on top of the sidebar; menu has only Pin, Project Settings…, Remove Project… (`ui/workspace/sidebar.rs`) | medium | yes |
-| "Archived · N" projects under the list, archive and bring back | **Missing**: projects can only be removed | small | yes |
-| Chats list: agent's logo, title, how long ago, last used first, all of them | **Differs**: chats older than 12 hours are behind "N more", archived ones under "Archived (N)" (`ui/workspace/sidebar.rs`) | small | yes |
-| Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Missing**: machines can be connected (`ui/settings/machines.rs`), but their projects and chats aren't shown. Only a separate window on an SSH host exists (`ui/remote.rs`) | large | yes |
-| Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Differs**: Rename, Pin, Open in New Pane, Copy Thread ID, worktree items, Fork, Archive or Resolve, Delete…; no Close, no Show Files in Finder outside worktrees | small | yes |
+| "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Has it** (`ui/workspace/sidebar.rs`). ⌥⌘N, which today's app has no use for, starts a thread in the project that shows | – | no |
+| Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Has it** (`ui/workspace/side_lists.rs`, `side_menus.rs`): what the menu still lacks belongs to other rows (coordinator, archive). Pinning is under "More" | – | no |
+| "Archived" projects with their count under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
+| Chats list: agent's logo, title, how long ago, last used first, all of them | **Has it** (`ui/workspace/side_lists.rs`). A chat with something new isn't marked in the list, as today | – | no |
+| Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Has it** (`ui/workspace/machines/rows.rs`; the page of a project or chat there, with its question cards, is `page.rs`, `transcript.rs` and `ask.rs` beside it) | – | no |
+| Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Has it** (`ui/workspace/side_menus.rs`): agentloft's own entries are under "More". "Show Files" outside a Mac | – | no |
 | Double-click a row to rename it | **Has it** (`start_rename`) | – | no |
-| Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Missing**: Cue is only over the chat and on the first start (`ui/cue.rs`) | medium | yes |
-| Search Threads ⌥⌘F in a project: title, report, task, agent, PR, branch, artifacts (`Projects/ProjectThreadsPanel.swift`) | **Differs**: one search over all titles and messages in the sidebar, ⇧⌘F; none in the panel; no artifacts, branch or PR | medium | yes |
+| Cue in the sidebar shows at work, needs you, done; hover shows more (`cue-mascot.md`) | **Has it** (`ui/workspace/cue_button.rs`, `aere-cue/src/peek.rs`), at the foot of the sidebar. His hello when a pane opens is left out: here it is always open | – | no |
+| Search Threads ⌥⌘F in a project: title, report, task, agent, PR, branch, artifacts (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/project/search.rs`, `ui/project/list.rs`) | – | no |
 | Command Bar: open a project or an artifact, New Project, "@claude …" starts a task (`agents-redesign.md`) | **Differs**: ⌘K palette with threads, messages, commands and settings; no artifacts, no "@agent …" (`ui/palette.rs`) | small | no |
-| Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Differs**: another set (`ui/keymap.rs`). Two defaults are given twice in the same place: ⇧⌘G (GitHub issue, Show changes) and ⇧⌘B (Board, Browser) | small | yes |
+| Shortcuts: ⌘W close chat, ⌥⌘P project panel, ⌥⌘F search threads, Esc or ⌘[ back | **Has it** (`ui/keymap.rs`, `ui/workspace/leaving.rs`). No keys are given twice | – | no |
 | Shortcuts can be changed in settings | **Has it** (`ui/settings/shortcuts.rs`) | – | no |
 
 ## 2. New chat and the chat's header
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| New chat page: "What should we work on?", wide box in the middle (`Pane/UI/AgentPaneNewChat.swift`) | **Has it** (`ui/workspace.rs`, `hero`); the box's grey words differ ("Ask a question, or describe a job…" today) | small | no |
-| "Recent": the last five chats with their state, under the box | **Missing** | small | yes |
-| Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Differs**: one button (logo, model, effort) that opens one window with agents as tabs, models, an effort ladder and the mode (`ui/model_picker.rs`) | medium | yes |
-| Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Differs**: "Read-only (plan)", "Ask before acting", "Auto-accept edits", "Auto", "Full access", "The agent's own default" (`mode_label` in `ui/workspace.rs`) | small | yes |
-| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Differs**: a button picks "No folder" or a project, plus a worktree and base branch picker; a chat outside projects can't get just any folder (`ui/new_in.rs`, `ui/branch_picker.rs`) | medium | yes |
-| Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Differs**: "project › title" with the underline, place, pull request, project actions; usage is a button in the message box; no history, + or × | medium | yes |
-| A name being found shows a pen, then writes itself in | **Missing** | small | no |
-| Double-click the name in the header to rename | **Missing** there (the title is text to select); the sidebar can | small | yes |
+| New chat page: "What should we work on?", wide box in the middle (`Pane/UI/AgentPaneNewChat.swift`) | **Has it** (`hero` in `ui/workspace/new_chat.rs`, `composer_placeholder` in `ui/workspace.rs`) | – | no |
+| "Recent": the last five chats with their state, under the box | **Has it** (`ui/workspace/new_chat.rs`) | – | no |
+| Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Has it** (`choices` in `ui/workspace/new_chat.rs`, lists and widths in `ui/model_picker.rs`) | – | no |
+| Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Has it** (`mode_label` in `ui/workspace.rs`, `mode_line` in `ui/model_picker.rs`); an agent's own names go first | – | no |
+| Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Has it** (`ui/workspace/projects.rs`, `ui/folder_search.rs`, `loft-core/src/named_projects.rs`) | – | no |
+| Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Has it** (`ui/workspace/header.rs`), with place, pull request and actions for a project's threads. | – | no |
+| A name being found shows a pen, then writes itself in | **Has it** (`ui/workspace/header.rs`), where agents are asked for titles | – | no |
+| Double-click the name in the header to rename | **Has it** (`rename_in` in `ui/workspace/header.rs`) | – | no |
 | Names: person's first, then the agent's, then the Mac's own model, then the first words | **Differs**: no on-device model; an agent can be asked for a title (`loft-core/src/titles.rs`) | small | no |
 | Unsent words are kept per chat | **Has it**, also after a restart | – | no |
-| Close a chat (⌘W): gone from sight, not deleted | **Differs**: Archive and Restore take its place | small | yes |
+| Close a chat (⌘W): gone from sight, not deleted | **Has it** (`ui/store/closing.rs`), and ⇧⌘T opens the last closed one again | – | no |
 | "It just goes on": switch a chat to another agent (`earlier-chat-and-memory.md`) | **Has it** (`ui/picks_up.rs`) | – | no |
 | "Hand to ▸": a new chat with another agent that carries on | **Differs**: Fork ▸ with a handoff is the nearest (`ui/workspace/handoff.rs`) | small | no |
 
@@ -60,14 +60,14 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Differs**: one button that picks files; paste and drop work; no Screenshot, no Photos | small | yes |
-| Up to 10 files of 50 MB each | **Differs**: 10 of 20 MB (`ui/attachments.rs`) | small | no |
-| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Missing** | small | yes |
-| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Differs**: the agent's commands plus one set for all agents (/model, /diff, /verify, /inbox, /issues, /prompts, /pr, /board, /skills, /rules, /btw, /new, /fork, /context, /usage, /cost). /resume, /rename, /copy, /permissions, /login, /help and /exit are missing | medium | yes |
-| Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Differs**: one rule for all: Return queues, ⌘Return steers | medium | yes |
+| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since piece 27: Files and Photos (`ui/workspace/box_parts.rs`, `ui/attachments.rs`). Screenshot there is one of the browser's page, which this app hasn't; its Browser tab sends one to the box itself | – | no |
+| Up to 10 files of 50 MB each | **Has it**: 10, each up to 50 MB; what is handed over from a browser or another computer goes up to 20 MB (`ui/attachments.rs`) | – | no |
+| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** since piece 27 (`aere-box/src/lists.rs`) | – | no |
+| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Has it** since piece 27: each agent's own (`aere-box/src/commands.rs`, `ui/workspace/slash.rs`) | – | no |
+| Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Has it** since piece 27 (`aere-box/src/queue.rs`, `ui/workspace/message_box.rs`) | – | no |
 | Queued messages: Edit, Remove, send now (`Pane/UI/AgentPaneQueue.swift`) | **Has it**, and they can be moved up and down (`ui/items.rs`) | – | no |
-| Esc stops the agent | **Differs**: ⌘. or the button; Esc doesn't | small | yes |
-| ↑ in an empty box brings back a queued message, by agent | **Differs**: ↑ goes through what was sent before (`ui/recall.rs`) | small | yes |
+| Esc stops the agent | **Has it** since piece 27, by each agent's own rule (`aere-box/src/queue.rs`) | – | no |
+| ↑ in an empty box brings back a queued message, by agent | **Has it** since piece 27 (`ui/workspace/message_box.rs`) | – | no |
 | Edit or resend an older message | **Has it** as today: neither has a plain Edit on a sent message; Rust can fork or undo from a turn instead | – | no |
 | A message that couldn't be sent: words come back, "Try again" | **Has it** in the main: Retry on the failed turn | – | no |
 | Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | Has it, without the limit: it goes in today's app too. Only a coordinator starts no more than 24 threads before the person writes | medium | no |
@@ -78,30 +78,30 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Steps of an answer under one grey line that opens | **Has it** since pull request 27 (`aere-steps`, `ui/items.rs`) | – | no |
-| While working: playful phrases ("Sharpening pencils…") with what it does in plain words beside it (`Pane/UI/AgentPaneWorkingWords.swift`) | **Differs**: plain "Working" | small | yes |
-| Pictures from the web, video and audio with a player in answers, under safe rules (`chat-media.md`) | **Differs**: only pictures on the computer and those from tools; local videos; nothing from the web, on purpose (`docs` security rules, `ui/pictures.rs`). Needs a decision, not only work | medium | yes |
+| While working: playful phrases ("Sharpening pencils…") with what it does in plain words beside it (`Pane/UI/AgentPaneWorkingWords.swift`) | **Has it** since piece 28 (`crates/aere-steps/src/playful.rs`) | – | no |
+| Pictures from the web, video and audio with a player in answers, under safe rules (`chat-media.md`) | **Has it** since piece 28, by the same rules (`ui/media.rs`, `loft-core/src/chat_media.rs`, `docs/network.md`). Left: a video or sound from the web opens in the browser instead of playing in the chat; one on the computer plays in the chat on a Mac only; HEIC and AVIF aren't drawn; pictures an ACP agent sends as such, not named in its words, aren't shown | small | no |
 | Press a picture to see it large | **Has it** (`ui/image_preview.rs`) | – | no |
-| Threads and pull requests named in an answer become marks with their state (`Pane/UI/AereInlineRefs.swift`) | **Missing**: only web, mail and file links (`ui/file_links.rs`) | medium | yes |
+| Threads and pull requests named in an answer become marks with their state (`Pane/UI/AereInlineRefs.swift`) | **Has it** since piece 28 (`ui/named.rs`, `loft-core/src/named_pulls.rs`) | – | no |
 | Code boxes with colours and Copy; tables, lists | **Has it** (`ui/text.rs`) | – | no |
 | File links open in the Finder or the file's app | **Differs**: open in a panel of the app (`ui/panel/viewer.rs`) | small | no |
 | Long chats stay smooth (`long-chats.md`) | **Has it** by its build; not measured here | – | no |
-| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Differs**: the guard is there (`ui/just_came.rs`), but keys can answer: ⌘Return allows, ⇧⌘Return for the session, ⇧⌘⌫ denies | small | yes |
-| "Always allow in this project", with a list to take it back (`agents-redesign.md`, settings ▸ Allowed) | **Missing**: once, this session or the agent's own "Always allow"; no list of what was allowed (`ui/items.rs`) | medium | yes |
+| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Has it** since piece 28 (`ui/ask/permission.rs`): no key allows | – | no |
+| "Always allow in this project", with a list to take it back (`agents-redesign.md`, settings ▸ Allowed) | **Has it** since piece 28 (`loft-core/src/allowed_here.rs`, `ui/project/allowed.rs`) | – | no |
 | A plan to approve is shown whole and scrolls (`Pane/UI/AgentPaneApprovalPlan.swift`) | **Has it**, with room for feedback (`ui/ask.rs`) | – | no |
-| Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Differs**: a form above the box; a number **answers at once**; Esc dismisses (`ui/ask.rs`) | medium | yes |
-| Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Differs**: "Answered" and "Asked N questions" | small | no |
+| Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Has it** since piece 28 (`ui/ask/sheet.rs`) | – | no |
+| Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Has it** since piece 28 (`ui/ask/answered.rs`) | – | no |
 | Aere's own `ask_person` for every agent | **Has it** | – | no |
 | What Codex's reviewer held back | Has it (`loft-core/src/thread/held.rs`) | small | no |
-| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Missing** | large | yes |
+| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Has it** (`ui/earlier_chats.rs`, `core/src/earlier_chats.rs`), and typing searches them. Delete also has the agent delete its own copy, as today. Deleting one that is a chat here asks first, as everywhere in the app | – | no |
 | An agent can look up earlier chats (`earlier-chat-and-memory.md`) | **Has it** (`earlier_chat`) | – | no |
 
 ## 5. Deleting, archiving, undo
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Differs**: always asks, "can't be undone"; no Undo (`confirm_delete` in `ui/workspace.rs`) | medium | yes |
-| Delete Project…: exact numbers, keep the copies, Undo (`Projects/ProjectDeleteSheet.swift`) | **Differs**: "Remove project" asks once, no Undo | medium | yes |
-| Start a New Coordinator Chat | **Missing** | small | yes |
+| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Has it** (`loft-core/src/deleting.rs`, `ui/workspace/deleting.rs`), also for several picked rows. It also names the files in a chat's own folder, which today's app deletes without a word. The Undo button has no flourish of its own | – | no |
+| Delete Project…: exact numbers, keep the copies, Undo (`Projects/ProjectDeleteSheet.swift`) | **Has it** (`ui/workspace/deleting.rs`); it also counts automations, which today's app doesn't have | – | no |
+| Start a New Coordinator Chat | **Has it** (the project's menu) | – | no |
 | Resolve and reopen a thread | **Has it** | – | no |
 | Undo for notes and artifacts | **Has it** (`ui/project/notes.rs`, `ui/project/artifacts.rs`) | – | no |
 
@@ -109,34 +109,34 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Differs**: a project **is** one folder. "New" makes a git repository; or a local folder, a git address, GitHub (`ui/folder_picker.rs`, `loft-protocol` `Project.root_path`) | large | yes |
-| Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Missing**: favicon, initials or a picture (`ui/project_icon.rs`) | medium | yes |
-| Several folders in one project (`project-spaces.md`) | **In work**: extra folders on the Context tab; the first one is still a must | medium | yes |
-| Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Missing**: badge and name only | small | yes |
-| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Differs**: Threads, Artifacts and Context are tabs in one strip with Files, Changes, Terminal, Browser, Device (`ui/panel/mod.rs`) | medium | yes |
-| Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Differs**: a tab of its own | small | yes |
-| New thread card: the job, the agent, Start | **Differs**: "New Thread" opens an empty chat | medium | yes |
-| A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Differs**: it takes the coordinator's place, or a pane of its own | medium | yes |
-| Thread groups: Needs you, Ready for review, Working, Idle, Resolved | **Differs**: Needs you, Ready for you, Working, Idle, Done (`ui/project/threads.rs`) | small | yes |
-| Filter threads by new, PR, artifact, agent | **Missing** | small | yes |
-| "Show more" after six threads in a group | **Missing**: only Done is folded | small | no |
-| A thread's row: status line, PR, branch, artifacts, pictures, logo, time | **Differs**: title, status, PR, logo; the agent's own status line is **in work** | medium | yes |
-| Arrows, Return and ⌫ in the thread list (`Projects/ProjectThreadsKeyboard.swift`) | **Missing** | small | no |
-| Words for a project without threads | **Missing**: the tab is blank | small | yes |
+| New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Has it** (`ui/project/sheet.rs`, `loft-protocol/src/project_shape.rs`). A new repository, a git address and GitHub are still there, under "New thread in…" | – | no |
+| Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
+| Several folders in one project (`project-spaces.md`) | **Differs**: each thread has one place with a copy of every folder, or a link to the ones it works right in (`loft-core/src/workbenches.rs`). Such a thread's changes aren't shown yet, and the app can't merge them, open a pull request or go back to before a turn: its agent can | medium | no |
+| Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Has it** (`ui/project/header.rs`). Starting a new coordinator chat, muting and archiving join its menu with the pieces that bring them | – | no |
+| Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Has it** (`ui/panel/mod.rs`, `ui/workspace/sides.rs`). Files, Changes, Terminal, Browser and Device open from a right-click on its +. In a narrow window it takes the chat's place instead of lying over it | – | no |
+| Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Has it** (`ui/project/shelf.rs`) | – | no |
+| New thread card: the job, the agent, Start | **Has it** (`ui/project/new_thread.rs`) | – | no |
+| A thread opens **in the panel**, beside the coordinator, with "Reply in thread…", ⤢ and ‹ (`Projects/ProjectThreadBar.swift`) | **Has it** (`ui/project/thread_panel.rs`) | – | no |
+| Thread groups: Needs you, Ready for review, Working, Idle, Resolved | **Has it** (`ui/project/list.rs`) | – | no |
+| Filter threads by new, PR, artifact, agent | **Has it** (`ui/project/threads.rs`) | – | no |
+| "Show more" after six threads in a group | **Has it** (`ui/project/list.rs`) | – | no |
+| A thread's row: status line, PR, branch, artifacts, pictures, logo, time | **Has it** (`ui/project/thread_row.rs`) | – | no |
+| Arrows, Return and ⌫ in the thread list (`Projects/ProjectThreadsKeyboard.swift`) | **Has it** (`ui/project/threads.rs`) | – | no |
+| Words for a project without threads | **Has it** (`ui/project/thread_row.rs`) | – | no |
 | Lines when agents pass notes ("Asked t3…", "t3 reported back") | **Has it**, other wording (`ui/project/cards.rs`) | small | no |
 | A paper note flies between chat and thread (`Projects/ProjectNoteFlight.swift`) | **Missing** | small | no |
-| Plan card for several threads (`project-lead.md`) | **In work**: the engine has it | small | yes |
+| Plan card for several threads (`project-lead.md`) | Has it (`ui/project/plan.rs`) | small | no |
 | "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** (`ui/project/cards.rs`); wording by the Mac's own model is missing | small | no |
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
-| "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Missing**: prepared in the engine, no switch | small | no |
+| "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
-| Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Missing** | medium | no |
-| Instructions and skills of a project | **In work** (Context tab) | large | yes |
-| A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **Missing**: planned after the Context tab (part 4) | large | yes |
+| Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Differs**: Forget Everything is there, in the project's settings (`ui/settings/project_memory.rs`); nothing tidies them yet, so there are no earlier sets, and no Show in Finder | medium | no |
+| Instructions and skills of a project | Has it (`ui/project/given.rs`) | large | no |
+| A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **Has it** (`ui/project/given.rs`): in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Missing**: same | large | yes |
-| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Differs**: one page in Settings: name, icon, agent and model, workspace, remove (`ui/settings/projects.rs`) | medium | yes |
-| Models: coordinator and threads apart, "Automatic" (`project-models.md`) | **In work** as one setting for threads; "Automatic" wasn't found | medium | yes |
-| Mute a project's notifications | **Missing** | small | no |
+| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`). Stamps, several folders and Archive come with piece 22, a project's tools with 32. Beside "Made …" the artifacts are counted, their size isn't said | – | no |
+| Models: coordinator and threads apart, "Automatic" (`project-models.md`) | Has it (`ui/settings/project_models.rs`) | medium | no |
+| Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
 | Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |
 | Copies left over, and what they take (settings) | **Has it** (`ui/settings/worktrees.rs`) | – | no |
 
@@ -159,14 +159,14 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Claude Code, Codex, Antigravity, Copilot, OpenCode, in this order | **Has it**, plus Kiro and own ACP agents | – | no |
-| Aere installs and signs in every one of them | **Differs**: not Antigravity (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | medium | yes |
-| One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Differs**: a page per agent with model, effort, mode, program, arguments, environment (`ui/settings/agents.rs`) | medium | yes |
-| Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Missing**: only environment variables per agent | medium | yes |
-| OpenCode's accounts listed and signed out | **Missing** | small | no |
+| Aere installs and signs in every one of them | **Has it** (`loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`) | – | no |
+| One plain page: each agent with status, plan, Sign out, Check again (`m18-agent-settings.md`) | **Has it** (`ui/settings/agents.rs`, `ui/settings/agent_row.rs`); model, effort, program, arguments and environment are behind an agent's "More Settings…" | – | no |
+| Your own keys: OpenRouter, Anthropic, OpenAI, Gemini, Ollama, LM Studio, other; each is checked | **Has it** (`ui/settings/agent_keys.rs`, `loft-core/src/keys.rs`) | – | no |
+| OpenCode's accounts listed and signed out | **Has it** (`loft-core/src/opencode_accounts.rs`) | – | no |
 | "Tools & skills" of each agent: servers, sign in, remove | **Differs**: a list to look at (`ui/context_inspector.rs`) | medium | no |
-| "New chats start in": one mode for all agents | **Differs**: per agent | small | yes |
+| "New chats start in": one mode for all agents | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
-| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Differs**: button in the message box, card (`ui/usage_card.rs`), limits also in Settings ▸ Usage | small | yes |
+| Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Has it** (`ui/usage_card.rs`) | – | no |
 | What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |
@@ -177,12 +177,14 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Differs**: on the Mac and in a browser tab only; on Linux and Windows nothing happens (`ui/attention.rs`). No code was found that opens the chat on a press | medium | yes |
-| Unread marks stay after a restart | **Differs**: kept in the window's memory only (`ui/store.rs`) | small | yes |
+| Notification when a chat needs the person or is done; a press opens that chat; it goes when answered (`notifications.md`) | **Has it** (`ui/attention.rs`, `ui/store/notices.rs`): the desktop's own on Linux, GPUI's on the Mac and Windows, the browser's in a tab. Also told that a chat outside projects is done, which today's app leaves to its mark. Tried with stand-ins only, not on a Mac or Windows | – | no |
+| Unread marks stay after a restart | **Has it**: the engine keeps them (`loft-store`, table `marks`), the same for every window. A window that is put away still counts as seen | – | no |
 | Closing the app: agents go on, a mark in the menu bar, "Quit and Stop Agents", "Your agents are done" | **Differs**: they always go on; nothing shows it and nothing stops them all | medium | no |
 | Keep the computer awake while agents work | **Missing** | small | no |
 | Pair machines with six digits, also over Tailscale (`your-machines.md`) | **Has it** (`ui/settings/machines.rs`) | – | no |
-| New project or chat on another machine ("Where") | **Missing** (comes with machines in the sidebar) | medium | yes |
+| New project or chat on another machine ("Where") | **Has it** (`ui/project/sheet.rs` with `ui/workspace/machines/make.rs`: where it lives, a folder of that machine's; a new chat begins with its first message) | – | no |
+| "localhost" in a chat of another machine opens that machine's site, "localhost:3000 on Mac mini" (`your-machines.md`, `Remote/Client/RemotePages.swift`) | **Missing**: such a link opens this computer's own address | medium | no |
+| An agent there may use a tab of this computer's browser, with its own questions (`your-machines.md`, `Remote/Client/RemoteGuests.swift`) | **Missing** | large | no |
 | Cue, "Playful" (`cue-mascot.md`) | **Has it** (`aere-cue`), only in fewer places | – | no |
 
 ## In the Rust app, not in today's
@@ -213,11 +215,9 @@ These came with agentloft unless it says otherwise. For exactly the same app the
 ## Not sure
 
 - **Look and movement:** nothing was run. Sizes, colours, spacing and motion need the two apps side by side.
-- **Double shortcuts:** ⇧⌘G and ⇧⌘B are each given to two commands in the same place in `ui/keymap.rs`. Which one wins wasn't tried.
 - **Queue:** whether today's rule "one per turn" or "all together" after a turn matches wasn't followed to the end.
 - **Codex's questions** reach the Rust app (`loft-harness-codex/src/translate.rs`); whether those that come later, while it goes on working, behave as today wasn't checked.
-- **Deleting a chat:** whether the agent's own copy goes too, as today, wasn't found in the Rust code.
+- **Deleting a chat:** the agents' own copies are asked to go once Undo is over, as today; which agents do it (`Harness::forget`) was tried with stand-ins only.
 - **Find in a chat** and folding of long messages weren't found in today's docs or code; they are listed as extras.
-- **A folder dropped on the sidebar:** not found in the Rust app; today's sheet and Context tab take one, the sidebar wasn't followed.
+- **A folder dropped on the sidebar** makes a project, or goes to the one that has it, as today (`ui/workspace/projects.rs`). Dragging one from a real file manager wasn't tried.
 - **Coordinator's "Automatic" model** and **the away line's wording** are judged from the code's names, not from trying them.
-- **Notifications on a Mac:** the missing "press opens the chat" is a "not found" in `ui/attention.rs`, not a test.

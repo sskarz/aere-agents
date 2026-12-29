@@ -74,6 +74,21 @@ Changing the agent, or a setting it takes only from its start, ends it at once a
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 
+## An agent's earlier chats
+
+The clock over a chat lists what the agent itself keeps, also from its terminal, and `/resume` opens the same list. Aere reads it when the person opens the list. The agent's files are never changed, and a new name is Aere's own (`<home>/private/earlier-chats.json`).
+
+Delete deletes, as in today's app: straight from this list and for a chat that was opened from it, also when it began in a terminal. Once Undo is over, the agent itself is asked to delete its own copy (`Harness::delete_chats`: Codex `thread/delete`, ACP `session/delete`); one that can't keeps it. The line with Undo says which of the two it is, if that is known (`Deletion::deleters`, `keepers`). Until then nothing was asked of it, and an engine that is killed has deleted nothing. A session that another thread still has isn't deleted.
+
+| | Lists and reads by | Goes on in another folder if its own is gone |
+| --- | --- | --- |
+| Claude Code | Its files in `~/.claude/projects`: it has no command for that | Yes |
+| Codex | `thread/list`, `thread/turns/list` (before that existed `thread/read`). What `codex exec` made isn't in it | Yes, `thread/resume` takes the `cwd` |
+| OpenCode | `session/list`, `session/load`, started in a folder of ours | No: it stays in the old one, whatever `cwd` it is given |
+| Other ACP agents | The same, started in the chat's own folder. One without `session/list` has no clock | Not known, so no |
+
+`each_tells_its_earlier_chats` in `crates/loftd/tests/real_agents.rs` asks the real programs. A chat that is opened gets a thread in the folder it ran in, and the agent's own session. So what that folder's files start is asked about as in a new project, and an agent that would run there just to read the chat isn't started before that (`Harness::reads_earlier_chats_in_their_folder`): the chat then says that what was said before isn't shown. Which mode it ran in before is nobody's pick here, so it doesn't go on in it (`HarnessSessionState::left_mode`). Only the newest 2000 messages and steps, and 48 MB, are read.
+
 ## When an agent has a new version
 
 A chat whose agent has had nothing to do (the list above) for 8 seconds (30 after work in the background) moves to the version that is installed, if that is another one and was seen to start (`Harness::starts`): its agent is ended, and the next message starts the new one. How a new one is noticed is in `loft-core/src/agent_versions.rs`. While the new one doesn't start, or nobody knows yet, an agent with nothing to do isn't ended after `idle_timeout_minutes` either: the chat would come back on one that is broken. `starts` must also say yes when nobody is signed in; `each_starts_with_nobody_signed_in` in `crates/loftd/tests/real_agents.rs` asks the real programs.
@@ -90,7 +105,7 @@ A small tag on the model says it: a plan, an API key, a balance, or nothing. It 
 | Antigravity | The tier its session says | |
 | Copilot, Kiro | – | They don't say |
 
-It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh.
+It stands on each model (`ModelInfo::pay`). A chat's own session may say something else, as its project's settings can bring a key: that counts for this chat alone (`who_pays.rs`), and the agent is asked again, as somebody may have signed in to another account in a terminal. A project's own key counts between the chat's sessions too; what a session only still had from an account before ends with it. After a sign-in here, or another key or program in Settings or the shell, the agent is asked anew. OpenCode is asked beside its list of models, which doesn't wait for it: after a sign-in here, when it lists a company it didn't have before, and with Refresh. If it doesn't answer within 20 seconds there is no tag, rather than the one of last time.
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
 

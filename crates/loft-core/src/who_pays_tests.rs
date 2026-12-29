@@ -19,6 +19,8 @@ struct Says {
     pays: Mutex<HashMap<String, Pay>>,
     listed: std::sync::atomic::AtomicUsize,
     asked: std::sync::atomic::AtomicUsize,
+    /// It doesn't say who pays.
+    is_silent: std::sync::atomic::AtomicBool,
     /// What happens while it is asked who pays, and for its models.
     meanwhile: Mutex<Option<Happens>>,
     while_listing: Mutex<Option<Happens>>,
@@ -73,6 +75,7 @@ impl Harness for Agent {
         models: &mut [ModelInfo],
     ) -> anyhow::Result<()> {
         self.says.asked.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(!self.says.is_silent.load(Ordering::SeqCst), "no answer");
         let pays = lock(&self.says.pays).clone();
         if let Some(happens) = lock(&self.says.meanwhile).take() {
             happens();
@@ -611,6 +614,37 @@ async fn each_companys_models_say_what_pays_for_them() {
     let pays = lab.list(false).await.0;
     assert_eq!(pays, [plan(), key(), None, Some(Pay::balance("Balance"))]);
     assert_eq!(lab.asked(), 2);
+}
+
+/// Better nothing than what may have paid last time.
+#[tokio::test]
+async fn an_agent_that_does_not_answer_leaves_no_old_tag() {
+    let one = vec![model("go/a", None)];
+    let mut lab = Lab::new(true, one.clone());
+    lock(&lab.says.pays).insert("go/a".into(), plan().unwrap());
+    lab.list(false).await;
+    lab.rest().await;
+    assert_eq!(lab.list(false).await.0, [plan()]);
+    lab.changes();
+
+    lab.says.is_silent.store(true, Ordering::SeqCst);
+    lab.core.ask_who_pays(&fake(), true);
+    lab.rest().await;
+    assert_eq!(lab.asked(), 2);
+    assert!(lab.was_changed());
+    assert_eq!(lab.list(false).await.0, [None]);
+    // Nor does it come back with the next list.
+    lab.core.set_models(&fake(), one);
+    assert_eq!(lab.list(false).await.0, [None]);
+
+    // Another time without an answer is nothing new, and an answer counts.
+    lab.core.ask_who_pays(&fake(), true);
+    lab.rest().await;
+    assert!(!lab.was_changed());
+    lab.says.is_silent.store(false, Ordering::SeqCst);
+    lab.core.ask_who_pays(&fake(), true);
+    lab.rest().await;
+    assert_eq!(lab.list(false).await.0, [plan()]);
 }
 
 /// What an agent said before somebody signed in doesn't stand after it, and what comes up while it is asked isn't lost.

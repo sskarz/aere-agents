@@ -12,14 +12,13 @@
 //! is skipped.
 
 use crate::thread::Outgoing;
-use crate::{Core, CoreResult, Way, agent_limits, internal};
+use crate::{Core, CoreResult, Way, agent_limits};
 use chrono::{
     DateTime, Datelike as _, Duration as Span, Local, NaiveDate, NaiveTime, TimeZone as _,
 };
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId, MessageFrom,
-    PermissionMode, Project, Response, Schedule, StartedBy, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace, Writer,
+    PermissionMode, Project, Response, Schedule, StartedBy, Thread, ThreadId, ThreadStatus, Writer,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -161,7 +160,7 @@ impl Core {
         id: &AutomationId,
     ) -> CoreResult<Response> {
         let a = self.load_automation(id)?;
-        let thread = self.start_run(&a).await?;
+        let thread = Box::pin(self.start_run(&a)).await?;
         let mut a = self.load_automation(id)?;
         a.last_run_at_ms = Some(now_ms());
         a.last_thread_id = Some(thread.id.clone());
@@ -296,43 +295,39 @@ impl Core {
     /// `reuse_thread` is enabled and it can ([`Core::goes_on_in`]), otherwise
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
+        let project = self
+            .with_store(|s| s.project(&a.spec.project_id))?
+            .ok_or_else(|| bad("its project is gone"))?;
+        self.check_not_archived(&project)?;
         if let Some(prev) = self.goes_on_in(a)? {
             let message = prompt_of(a, self.writer_of(a, &prev.harness));
             self.send_in(&prev.id, message, Way::Scheduled).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
-        let project = self
-            .with_store(|s| s.project(&a.spec.project_id))?
-            .ok_or_else(|| bad("its project is gone"))?;
         let harness = self.run_harness(&a.spec, &project)?;
         let (model, mode, effort) = crate::thread_defaults(&self.config(), &harness);
         let own = project.defaults.agent.as_ref() == Some(&harness);
         let id = ThreadId::new();
-        let (cwd, workspace) = if self.is_chats(&project) {
-            // A chat: a folder of its own.
-            let own = Path::new(&project.root_path).join(id.as_str());
-            std::fs::create_dir_all(&own).map_err(internal)?;
-            (own.to_string_lossy().into_owned(), ThreadWorkspace::Local)
-        } else if a.spec.worktree && loft_git::repo_root(Path::new(&project.root_path)).is_some() {
-            (
-                project.root_path.clone(),
-                ThreadWorkspace::NewWorktree { base: None },
-            )
-        } else {
-            (project.root_path.clone(), ThreadWorkspace::Local)
-        };
+        let is_chat = self.is_chats(&project);
+        // (A chat, or a thread of a project without folders: one of its own.)
+        // An agent that saved it may ask for a copy, never for the person's
+        // folder where they want copies.
+        let own_copy = (a.spec.worktree || !a.saved_by_agent).then_some(a.spec.worktree);
+        let place = self.place_in(&project, &id, own_copy)?;
+        self.say_at_start(&id, place.notice);
         let now = now_ms();
-        let thread = Thread {
+        let mut thread = Thread {
             id: id.clone(),
             project_id: project.id.clone(),
             title: a.spec.name.clone(),
             harness,
-            cwd,
+            cwd: place.cwd,
+            folder: place.folder,
             model: a
                 .spec
                 .model
                 .clone()
-                .or_else(|| project.defaults.model.clone().filter(|_| own))
+                .or_else(|| project.defaults.model.clone().filter(|_| own && is_chat))
                 .or(model),
             permission_mode: a.spec.permission_mode.or(mode),
             mode_id: None,
@@ -348,7 +343,7 @@ impl Core {
             status: ThreadStatus::Idle,
             created_at_ms: now,
             updated_at_ms: now,
-            workspace,
+            workspace: place.workspace,
             parent: None,
             slash_commands: Vec::new(),
             command_info: Vec::new(),
@@ -362,6 +357,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,
@@ -377,14 +374,18 @@ impl Core {
                 },
             )?,
             doing: None,
+            own_model: a.spec.model.is_some(),
         };
+        if !thread.own_model {
+            self.seat_new(&project, &mut thread);
+        }
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
         // The worktree's branch is named after the automation, not its
         // prompt; then the message starts the turn.
         let sent = async {
-            self.ensure_workspace(&id, &a.spec.name).await?;
+            Box::pin(self.ensure_workspace(&id, &a.spec.name)).await?;
             let by = a.saved_by_agent.then(|| agent_limits::writer(&thread));
             let message = prompt_of(a, by);
             self.send_in(&id, message, Way::Scheduled).await
@@ -411,7 +412,12 @@ impl Core {
                 Err(bad(format!("unknown agent `{h}`")))
             };
         }
-        [project.defaults.agent.clone(), Some(HarnessId::claude())]
+        let own = self.threads_agent(project, HarnessId::claude());
+        if project.defaults.agent.is_some() && self.harness(&own).is_none() {
+            // Another one never does the work unasked.
+            return Err(bad(format!("unknown agent `{own}`")));
+        }
+        [Some(own), Some(HarnessId::claude())]
             .into_iter()
             .flatten()
             .find(|h| self.harness(h).is_some())

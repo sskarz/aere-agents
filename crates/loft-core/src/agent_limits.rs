@@ -22,7 +22,7 @@
 use crate::{Core, CoreResult};
 use loft_protocol::{
     Automation, DecisionKind, ErrorBody, ErrorCode, HarnessId, ItemBody, PermissionMode, Thread,
-    ThreadId, Writer,
+    ThreadId, Writer, unseen,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -87,13 +87,16 @@ pub(crate) fn refused(message: String) -> ErrorBody {
 impl Core {
     /// The person's model, mode and effort for `harness` when it goes on with
     /// a thread. The one place for it: they are the agent's, whichever thread
-    /// it is, a project's coordinator and threads included.
+    /// it is. Only a model picked for that agent in the thread's project
+    /// comes before.
     pub(crate) fn defaults_for(
         &self,
-        _thread: &Thread,
+        thread: &Thread,
         harness: &HarnessId,
     ) -> (Option<String>, Option<PermissionMode>, Option<String>) {
-        crate::thread_defaults(&self.config(), harness)
+        let (model, mode, effort) = crate::thread_defaults(&self.config(), harness);
+        let projects = self.projects_model(thread, harness);
+        (projects.unwrap_or(model), mode, effort)
     }
 
     /// The mode `harness` runs with when `mode` is unset: the user's
@@ -287,16 +290,6 @@ pub(crate) fn shorten(text: &str, max: usize) -> String {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_owned(),
     }
-}
-
-/// Characters that show nothing: they turn the direction of what follows, or
-/// say something only a program reads. The two joiners are left (U+200C and
-/// U+200D): some languages and emoji need them.
-pub(crate) fn unseen(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// `text` on one line of at most `max` characters, for a name or a title.

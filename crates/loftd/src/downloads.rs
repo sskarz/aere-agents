@@ -1,8 +1,8 @@
 // Changed for Aere Agents: new here.
 //! The way to programs that are downloaded when the person asks: Google's
 //! Chrome, for a computer without a browser (`aere-chrome`), and agents,
-//! from npm (`aere-programs`). Nothing but the encrypted connection vouches for what
-//! comes: it goes to the address that was asked for and is sent on to no
+//! from npm and from Google (`aere-programs`). Nothing but the encrypted
+//! connection vouches for what comes: it goes to the address that was asked for and is sent on to no
 //! other, and only the daemon's own environment can name a proxy.
 
 use aere_fetch::{Body, Source};
@@ -102,6 +102,38 @@ fn plainly(whose: &str, err: &ureq::Error) -> String {
     }
 }
 
+/// The way to agents' programs, wherever each is.
+pub(crate) struct Programs {
+    npm: Downloads,
+    google: Downloads,
+}
+
+impl Programs {
+    pub fn new() -> Self {
+        Self {
+            npm: Downloads::of_npm(),
+            google: Downloads::of_google(),
+        }
+    }
+
+    fn of(&self, address: &str) -> &Downloads {
+        match address.starts_with("https://storage.googleapis.com/") {
+            true => &self.google,
+            false => &self.npm,
+        }
+    }
+}
+
+impl Source for Programs {
+    fn text(&self, address: &str) -> Result<String, String> {
+        self.of(address).text(address)
+    }
+
+    fn file(&self, address: &str, from: u64) -> Result<Body, String> {
+        self.of(address).file(address, from)
+    }
+}
+
 impl Source for Downloads {
     fn text(&self, address: &str) -> Result<String, String> {
         let answer = self.get(address, 0, Some(self.silence))?;
@@ -148,6 +180,18 @@ mod tests {
     use super::*;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::sync::mpsc;
+
+    #[test]
+    fn each_address_is_asked_of_whoever_has_it() {
+        let programs = Programs::new();
+        let whose = |address: &str| programs.of(address).whose;
+        let npm = Downloads::of_npm().whose;
+        let google = Downloads::of_google().whose;
+        assert_ne!(npm, google);
+        assert_eq!(whose("https://registry.npmjs.org/a"), npm);
+        assert_eq!(whose("https://storage.googleapis.com/a"), google);
+        assert_eq!(whose("https://storage.googleapis.com.example/a"), npm);
+    }
 
     /// A server that gives one answer and hands over what it was asked.
     fn server(answer: String) -> (String, mpsc::Receiver<String>) {

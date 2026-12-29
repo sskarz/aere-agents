@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    CardPress, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus,
-    Request, Response, ThreadId, ToolKind, Topic,
+    CardPress, ContextChange, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody,
+    ItemStatus, Request, Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -46,6 +46,17 @@ fn terminals_off() -> ErrorBody {
         ErrorCode::Forbidden,
         "Terminals are off for browsers. Turn them on in the desktop app: Settings ▸ Web access.",
     )
+}
+
+/// A program of a session's own choice is what a terminal is.
+fn tools(policy: &RemotePolicy) -> CoreResult<()> {
+    match policy.allow_terminal {
+        true => Ok(()),
+        false => Err(ErrorBody::new(
+            ErrorCode::Forbidden,
+            "Adding tools goes with terminals, which are off for browsers. Turn them on in the desktop app: Settings ▸ Web access.",
+        )),
+    }
 }
 
 /// The daemon's browser asked for by a session that isn't given it (`[web]
@@ -116,7 +127,7 @@ fn real_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// Undo `%XX` escapes in a `file://` URL path (leaving `+` literal).
-fn percent_decode_path(value: &str) -> Option<String> {
+pub(crate) fn percent_decode_path(value: &str) -> Option<String> {
     if !value.contains('%') {
         return Some(value.to_owned());
     }
@@ -293,21 +304,88 @@ impl Core {
         self.opts().paths.as_ref().map(|p| p.home.clone())
     }
 
+    /// Whether `path` is in the folder that is closed to agents and to other
+    /// machines: it has the keys.
+    pub(crate) fn is_the_engines_own(&self, path: &Path) -> bool {
+        let Some(own) = self.opts().paths.as_ref().map(|paths| paths.private_dir()) else {
+            return false;
+        };
+        match (real_path(path), loft_config::canonicalize(&own)) {
+            (Some(path), Ok(own)) => path.starts_with(own),
+            _ => path.starts_with(own),
+        }
+    }
+
+    /// Whether a browser session may give these folders to a project or a
+    /// chat.
+    fn check_remote_folders<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a str>,
+    ) -> CoreResult<()> {
+        let mut allowed = self.project_parents();
+        allowed.extend(self.work_roots()?);
+        for folder in folders {
+            if confine(&expand_tilde(folder.trim()), &allowed).is_none() {
+                return Err(forbidden("A folder from elsewhere"));
+            }
+        }
+        Ok(())
+    }
+
     /// Folders Agentloft works in: every project and every thread's folder
     /// (worktrees included).
     fn work_roots(&self) -> CoreResult<Vec<PathBuf>> {
         let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
         let mut roots: Vec<PathBuf> = projects
-            .into_iter()
-            .map(|p| PathBuf::from(p.root_path))
+            .iter()
+            .flat_map(|p| std::iter::once(&p.root_path).chain(p.folders.iter().map(|f| &f.path)))
+            .map(PathBuf::from)
             .collect();
+        let picked = (threads.iter())
+            .filter(|t| t.status != loft_protocol::ThreadStatus::Archived)
+            .filter_map(|t| t.folder.as_ref());
+        let cwds = threads.iter().map(|t| &t.cwd).filter(|cwd| !cwd.is_empty());
         roots.extend(
-            threads
-                .into_iter()
-                .filter(|t| !t.cwd.is_empty())
-                .map(|t| PathBuf::from(t.cwd)),
+            picked
+                .chain(cwds)
+                .map(PathBuf::from)
+                .filter(|folder| !self.holds_a_home(folder)),
         );
         Ok(roots)
+    }
+
+    /// Whether the person's home or ours is in `cwd`. A chat may work there,
+    /// an agent's earlier one say, and that one chat doesn't open all of it
+    /// to a remote session. A project there does.
+    fn holds_a_home(&self, cwd: &Path) -> bool {
+        let real = |path: PathBuf| loft_config::canonicalize(&path).unwrap_or(path);
+        let env = self.env();
+        let person = env.get("HOME").or_else(|| env.get("USERPROFILE"));
+        let mut homes = person.map(PathBuf::from).into_iter().chain(self.home_dir());
+        let cwd = real(cwd.to_owned());
+        homes.any(|home| real(home).starts_with(&cwd))
+    }
+
+    /// Refuse a thread's folder where it is none to open (`holds_a_home`).
+    fn check_remote_root(&self, root: &FsRoot) -> CoreResult<()> {
+        let FsRoot::Thread(_) = root else {
+            return Ok(());
+        };
+        let cwd = self.root_dir(root)?;
+        let projects = || self.with_store(|s| s.projects());
+        if self.holds_a_home(&cwd)
+            && !(projects()?.iter())
+                .flat_map(|p| {
+                    std::iter::once(&p.root_path).chain(p.folders.iter().map(|f| &f.path))
+                })
+                .any(|folder| {
+                    let folder = loft_config::canonicalize(folder);
+                    folder.is_ok() && folder.ok() == loft_config::canonicalize(&cwd).ok()
+                })
+        {
+            return Err(forbidden("All of the home folder"));
+        }
+        Ok(())
     }
 
     /// Where a remote session may read files by path: the work folders, plus
@@ -458,6 +536,10 @@ impl Core {
             },
             None => full,
         };
+        // A chat may work in the home folder, and that has everything in it.
+        if roots.is_some() && self.is_the_engines_own(&full) {
+            return None;
+        }
         std::fs::metadata(&full)
             .is_ok_and(|m| m.is_file())
             .then_some(full)
@@ -588,9 +670,21 @@ impl Core {
                 .ok_or_else(|| forbidden(what))
         };
         match req {
+            Request::ListDir { root, .. }
+            | Request::ReadFile { root, .. }
+            | Request::WriteFile { root, .. }
+            | Request::FindFiles { root, .. }
+            | Request::PageOpenFile { root, .. } => self.check_remote_root(root)?,
+            Request::GetDiff { thread_id, .. }
+            | Request::GitFileAction { thread_id, .. }
+            | Request::GitApplyPatch { thread_id, .. } => {
+                self.check_remote_root(&FsRoot::Thread(thread_id.clone()))?;
+            }
+            _ => {}
+        }
+        match req {
             // Thread and conversation work: the product itself.
             Request::Ping
-            | Request::CreateChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
             | Request::StartPlanned { .. }
@@ -598,6 +692,7 @@ impl Core {
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
+            | Request::SendQueueNow { .. }
             | Request::ResumeAtReset { .. }
             | Request::HandOff { .. }
             | Request::Interrupt { .. }
@@ -618,10 +713,13 @@ impl Core {
             | Request::RenameThread { .. }
             | Request::AskOnce { .. }
             | Request::SetDraft { .. }
+            | Request::MarkSeen { .. }
             | Request::UnarchiveThread { .. }
             | Request::CreatePullRequest { .. }
             | Request::RefreshPullRequest { .. }
             | Request::PullRequestDetails { .. }
+            | Request::LookUpPulls { .. }
+            | Request::FindMedia { .. }
             | Request::ListIssues { .. }
             | Request::GitFileAction { .. }
             | Request::GitApplyPatch { .. }
@@ -632,6 +730,9 @@ impl Core {
             | Request::DeletePrompt { .. }
             | Request::ArchiveThread { .. }
             | Request::DeleteThread { .. }
+            | Request::LookAtDelete { .. }
+            | Request::Delete { .. }
+            | Request::UndoDelete { .. }
             | Request::CleanUpWorktree { .. }
             | Request::RestoreBranch { .. }
             | Request::WorktreeLeftovers
@@ -646,13 +747,17 @@ impl Core {
             | Request::RunAutomation { .. }
             // Projects that already exist.
             | Request::RenameProject { .. }
+            | Request::MuteProject { .. }
+            | Request::ArchiveProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
+            | Request::ProjectContext { .. }
             | Request::ListNotes { .. }
             | Request::ReadNote { .. }
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
+            | Request::ForgetNotes { .. }
             | Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }
@@ -727,7 +832,13 @@ impl Core {
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
             }
+            // A yes for good is one to commands.
+            Request::PressCard {
+                press: CardPress::AllowHere,
+                ..
+            } if !policy.allow_terminal => Err(terminals_off()),
             Request::RespondRequest { .. } | Request::PressCard { .. } => Ok(()),
+            Request::ListAllowed { .. } | Request::TakeBackAllowed { .. } => Ok(()),
             // Which program runs here, and downloading one.
             Request::BrowserApp { .. } => Err(forbidden("Setting up a browser")),
 
@@ -753,6 +864,32 @@ impl Core {
             Request::AddProject { path, .. } => {
                 inside(path, &self.project_parents(), "Adding a folder from elsewhere")
             }
+            // The same for what a project's agents get into or read.
+            Request::ChangeProjectContext { change, .. } => match change {
+                ContextChange::AddFolder { path }
+                | ContextChange::RestoreFolder { path }
+                | ContextChange::AddSkill { path } => {
+                    inside(path, &self.project_parents(), "Adding a folder from elsewhere")
+                }
+                ContextChange::Instructions { .. }
+                | ContextChange::RemoveFolder { .. }
+                | ContextChange::TurnSkill { .. }
+                | ContextChange::RemoveSkill { .. }
+                | ContextChange::RestoreSkill { .. }
+                | ContextChange::TurnTool { .. }
+                | ContextChange::RemoveTool { .. }
+                | ContextChange::RestoreTool { .. }
+                | ContextChange::SignOutOfTool { .. } => Ok(()),
+                // It runs on this computer, outside any sandbox, or has
+                // this computer ask an address.
+                ContextChange::SaveTool { .. } => tools(policy),
+            },
+            Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
+            Request::StopToolCheck { .. } | Request::StopToolSignIn { .. } => Ok(()),
+            // Its page comes back to this computer, not to the browser's.
+            Request::StartToolSignIn { .. } | Request::FinishToolSignIn { .. } => {
+                Err(forbidden("Signing in to a tool"))
+            }
             Request::CreateProject { parent, .. } => match parent {
                 Some(parent) => inside(
                     parent,
@@ -764,6 +901,25 @@ impl Core {
             Request::CloneProject { parent, .. } => {
                 inside(parent, &self.project_parents(), "Cloning elsewhere")
             }
+            // A project works where projects are kept, or in a folder that is
+            // one's already. Its picture comes with the request.
+            Request::NewProject { folders, .. } => {
+                self.check_remote_folders(folders.iter().map(|f| f.path.as_str()))
+            }
+            Request::EditProject { project_id, folders, .. } => {
+                // (What it has stays, also when its disk isn't there now.)
+                let had = self.project(project_id)?.folders;
+                let picked = folders.iter().flatten().map(|f| f.path.as_str());
+                self.check_remote_folders(picked.filter(|path| had.iter().all(|f| f.path != *path)))
+            }
+            Request::CreateChat { folder, .. } | Request::SetChatFolder { folder, .. } => {
+                self.check_remote_folders(folder.as_deref())
+            }
+            Request::LookAtFolder { path } => {
+                self.check_remote_folders([path.as_str()])
+            }
+            // Browsing folders is the desktop app's (ADR-0016).
+            Request::FindFolders { .. } => Err(forbidden("Looking through folders")),
             // An icon is copied into Agentloft's home and then readable:
             // only from the project's own folder.
             Request::SetProjectIcon { project_id, icon } => match icon.as_deref().map(str::trim) {
@@ -784,7 +940,8 @@ impl Core {
             | Request::TerminalClose { .. }
             | Request::ListTerminals { .. }
             | Request::RunVerify { .. }
-            | Request::AllowCommands { .. } => {
+            | Request::AllowCommands { .. }
+            | Request::PutBackAllowed { .. } => {
                 if policy.allow_terminal {
                     Ok(())
                 } else {
@@ -867,7 +1024,16 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
-            Request::SetUpAgent { .. } => Err(forbidden("Setting up an agent")),
+            Request::EarlierChats { .. }
+            | Request::OpenEarlierChat { .. }
+            | Request::RenameEarlierChat { .. }
+            | Request::HideEarlierChat { .. } => {
+                Err(forbidden("Looking through an agent's earlier chats"))
+            }
+            Request::SetUpAgent { .. } | Request::AgentAccounts { .. } => {
+                Err(forbidden("Setting up an agent"))
+            }
+            Request::ServiceKeys | Request::ChangeKeys { .. } => Err(forbidden("Handling keys")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
@@ -876,6 +1042,7 @@ impl Core {
             Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
+            Request::Machine { .. } => Err(forbidden("Using another machine")),
             // Agent-facing requests (the Agentloft MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
@@ -918,10 +1085,45 @@ impl Core {
                 .map_err(internal)?;
                 Ok(Response::FilesExist { files })
             }
+            Request::LookUpPulls { thread_id, pulls } => {
+                self.look_up_pulls(&thread_id, pulls, true).await
+            }
+            Request::FindMedia {
+                thread_id,
+                target,
+                pressed,
+                typed,
+            } => {
+                let said = crate::Said { pressed, typed };
+                let found = self.find_media(&thread_id, &target, said).await?;
+                let core = self.clone();
+                // Nothing is said of a file that this browser can't read.
+                let found = tokio::task::spawn_blocking(move || match &found {
+                    loft_protocol::MediaFound::File { path, .. }
+                    | loft_protocol::MediaFound::Other { path } => {
+                        let is_there =
+                            core.files_exist(std::slice::from_ref(path), Some(&thread_id), true);
+                        if is_there[0] {
+                            found
+                        } else {
+                            loft_protocol::MediaFound::Missing
+                        }
+                    }
+                    _ => found,
+                });
+                let found = found.await.map_err(internal)?;
+                Ok(Response::Media { found })
+            }
             Request::GetSettings => self
                 .handle(Request::GetSettings)
                 .await
                 .map(redact_settings_response),
+            // (A change is answered with how things are now.)
+            req @ (Request::ProjectContext { .. } | Request::ChangeProjectContext { .. })
+                if !policy.allow_terminal =>
+            {
+                self.handle(req).await.map(redact_tools)
+            }
             Request::UiFiles { known } => Ok(Response::UiFiles {
                 files: self.ui_files(known.as_deref(), true)?.map(Box::new),
             }),
@@ -971,10 +1173,30 @@ impl Core {
             Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
                 Err(forbidden("Letting other machines in"))
             }
+            Topic::Machines => Err(forbidden("Using another machine")),
             // It names pages and codes for signing in.
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
     }
+}
+
+/// What a tool runs, and where it is, may have a key in it: a session that
+/// can't change one sees the program or the site alone.
+fn redact_tools(mut response: Response) -> Response {
+    use aere_servers::{address, words};
+    if let Response::ProjectContext { context } = &mut response {
+        for tool in &mut context.tools {
+            let target = match tool.is_web {
+                true => address::web(&tool.target).map(|url| address::origin(&url)),
+                false => words::split(&tool.target, None).and_then(|words| {
+                    let name = words[0].rsplit(['/', '\\']).next();
+                    name.map(str::to_owned)
+                }),
+            };
+            tool.target = target.unwrap_or_default();
+        }
+    }
+    response
 }
 
 /// Settings as a remote session sees them: agents' environment variables
@@ -1318,6 +1540,7 @@ mod tests {
                 Request::ListCommands {
                     harness: HarnessId(HarnessId::FAKE.into()),
                     cwd: "/".into(),
+                    thread_id: None,
                 }
             )
             .await
@@ -1551,6 +1774,7 @@ mod tests {
         async fn of(f: &Fixture, id: &ProjectId) -> CoreResult<Vec<loft_protocol::ProjectAction>> {
             let req = Request::ProjectActions {
                 project_id: id.clone(),
+                thread_id: None,
             };
             match remote(f, req).await? {
                 Response::Actions { actions } => Ok(actions),
@@ -1574,6 +1798,7 @@ mod tests {
             found,
             vec![
                 loft_protocol::ProjectAction {
+                    folder: None,
                     name: "Dev".into(),
                     command: "npm run dev".into(),
                     icon: Some("play".into()),
@@ -1581,6 +1806,7 @@ mod tests {
                     allowed: false,
                 },
                 loft_protocol::ProjectAction {
+                    folder: None,
                     name: "Test".into(),
                     command: "npm test".into(),
                     icon: None,
@@ -1613,6 +1839,7 @@ mod tests {
             cols: 80,
             rows: 24,
             key: None,
+            folder: None,
             command: Some("id".into()),
         };
         assert!(is_forbidden(&remote(&f, open()).await));
@@ -1640,10 +1867,27 @@ mod tests {
         // A yes to a command is worth a terminal.
         let allow = Request::AllowCommands {
             project_id: f.project_id.clone(),
+            thread_id: None,
             commands: vec!["id".into()],
         };
         assert!(f.core.check_remote(&allow, &WEB).is_err());
         assert!(f.core.check_remote(&allow, &with_terminal).is_ok());
+        // So is one for good, and having it back.
+        let press = Request::PressCard {
+            project_id: f.project_id.clone(),
+            thread_id: ThreadId::new(),
+            request_id: loft_protocol::RequestId::new(),
+            press: loft_protocol::CardPress::AllowHere,
+        };
+        let back = Request::PutBackAllowed {
+            project_id: f.project_id.clone(),
+            allowed: loft_protocol::Allowed::Read,
+            at: 0,
+        };
+        for yes in [press, back] {
+            assert!(f.core.check_remote(&yes, &WEB).is_err());
+            assert!(f.core.check_remote(&yes, &with_terminal).is_ok());
+        }
         assert!(
             f.core
                 .check_remote_topic(&Topic::Terminal(id), &with_terminal)
@@ -1654,6 +1898,7 @@ mod tests {
             Topic::Door,
             Topic::DoorPage,
             Topic::DoorAsks,
+            Topic::Machines,
             Topic::AgentSetup,
         ] {
             let r = f.core.check_remote_topic(&topic, &with_terminal);

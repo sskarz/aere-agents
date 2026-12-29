@@ -530,6 +530,7 @@ fn leave(chat: Chat, tool: &str) -> Event {
             tool: tool.into(),
             kind: "execute".into(),
             offers_always: true,
+            no_always: None,
         },
         holds_turn: true,
     }
@@ -603,6 +604,7 @@ fn what_is_not_offered_can_not_be_allowed_for_good() {
                     tool: "ls".into(),
                     kind: kind.into(),
                     offers_always,
+                    no_always: None,
                 },
                 holds_turn: true,
             });

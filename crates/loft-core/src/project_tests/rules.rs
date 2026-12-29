@@ -3,13 +3,15 @@
 //! what stays when something goes wrong.
 
 use super::*;
-use crate::projects::{AfterCutOff, Notice};
+use crate::projects::AfterCutOff;
 use crate::thread::ThreadCmd;
 use loft_protocol::ErrorCode;
 use loft_protocol::{
     AutomationSpec, Event, RequestId, RequestStatus, Schedule, StartedBy, ThreadRole,
     ThreadWorkspace,
 };
+
+mod deleted;
 
 /// Does what the line `do: …` of a message says.
 fn obey(me: &Working, message: String) -> Doing<'_> {
@@ -650,6 +652,21 @@ async fn another_project_is_written_to_by_name() {
         name: "work".into(),
     };
     assert_eq!(lead.told(&theirs)[1], ("Hi there".to_owned(), Some(from)));
+
+    // Whether it may answer by itself is the person's setting.
+    let heard = |text: &str| {
+        let log = crate::lock(&lead.machine.log);
+        let mut all = log.heard.iter().filter(|heard| heard.contains(text));
+        all.next().cloned().unwrap_or_default()
+    };
+    let allowed = "the person themselves turned on";
+    assert!(!heard("Hi there").to_lowercase().contains(allowed));
+    lead.rests(&theirs).await;
+    lead.core().config.write().unwrap().projects.answer_others = true;
+    let sent = to("site", "And now").await;
+    assert!(!sent.is_error, "{}", sent.text);
+    until("it is read", || !heard("And now").is_empty()).await;
+    assert!(heard("And now").to_lowercase().contains(allowed));
 }
 
 /// "t1" is this project's, also when another one has a t1.
@@ -1688,18 +1705,30 @@ async fn an_old_thread_gets_a_number() {
 #[tokio::test]
 async fn a_person_who_is_away_is_called() {
     let lead = Lead::new(obey).await;
-    let mut notices = lead.core().notices();
-    let mut next = async || {
-        let notice = tokio::time::timeout(HUNG, notices.recv()).await;
-        notice.expect("a notice").unwrap()
+    let mut news = lead.core().subscribe();
+    let mut next = async || loop {
+        let news = tokio::time::timeout(HUNG, news.recv()).await;
+        if let crate::BusMsg::Event(event) = news.expect("a notice").unwrap()
+            && let Event::NoticeShown { .. } | Event::NoticeGone { .. } = event.event
+        {
+            break event.event.clone();
+        }
     };
     let runs = lead.thread("do: run ls").await.id;
-    let Notice::Show { key, body, .. } = next().await else {
+    let shown = next().await;
+    let Event::NoticeShown {
+        thread_id,
+        key,
+        body,
+        ..
+    } = shown
+    else {
         panic!("nothing to clear yet")
     };
+    assert_eq!(thread_id.as_ref(), Some(&runs));
     assert!(body.contains("ls"), "{body}");
     assert!(lead.press(&runs, CardPress::AllowOnce).await);
-    let Notice::Clear { key: cleared, .. } = next().await else {
+    let Event::NoticeGone { key: cleared, .. } = next().await else {
         panic!("it is answered")
     };
     assert_eq!(cleared, key);
@@ -1714,12 +1743,64 @@ async fn a_person_who_is_away_is_called() {
     lead.asked(&last).await;
     let called = loop {
         match next().await {
-            Notice::Show { body, .. } if body.contains("Run") => break body,
+            Event::NoticeShown { body, .. } if body.contains("Run") => break body,
             _ => {}
         }
     };
     assert!(called.contains("id"), "while they were here: {called}");
     assert!(lead.press(&last, CardPress::Deny).await);
+}
+
+/// A muted project calls nobody, also after a restart, until it isn't any
+/// more. Its question waits all the same.
+#[tokio::test]
+async fn a_muted_project_calls_nobody() {
+    let mut lead = Lead::new(obey).await;
+    let mute = |lead: &Lead, is_muted| Request::MuteProject {
+        project_id: lead.project.clone(),
+        is_muted,
+    };
+    let muted = lead.core().handle(mute(&lead, true)).await.unwrap();
+    let Response::Project { project } = muted else {
+        panic!("{muted:?}")
+    };
+    assert!(project.is_muted);
+    let mut notices = lead.core().subscribe();
+    for command in ["do: run ls", "do: run pwd", "do: run date"] {
+        let runs = lead.thread(command).await.id;
+        lead.asked(&runs).await;
+        assert!(lead.press(&runs, CardPress::Deny).await);
+        let core = lead.core().clone();
+        until("it went on", || is_free(&core, &runs)).await;
+        while let Ok(news) = notices.try_recv() {
+            let called = matches!(&news, crate::BusMsg::Event(event) if matches!(event.event, Event::NoticeShown { .. }));
+            assert!(!called, "it called");
+        }
+        if command != "do: run date" {
+            if command == "do: run pwd" {
+                // Also when its inbox can't be read any more.
+                let store = lead.core();
+                store
+                    .with_store(|store| store.put_inbox_aside(&lead.project))
+                    .unwrap();
+            }
+            lead = lead.again().await;
+            notices = lead.core().subscribe();
+        }
+    }
+    // (One that came late would come before this one's.)
+    lead.core().handle(mute(&lead, false)).await.unwrap();
+    lead.thread("do: run id").await;
+    let called = tokio::time::timeout(HUNG, async {
+        loop {
+            if let crate::BusMsg::Event(event) = notices.recv().await.unwrap()
+                && let Event::NoticeShown { body, .. } = &event.event
+            {
+                return body.clone();
+            }
+        }
+    });
+    assert!(called.await.expect("a notice").contains("id"));
 }
 
 /// What it wrote but nobody committed is said once, before it is put away.
@@ -2224,4 +2305,23 @@ async fn the_person_puts_a_stopped_thread_away() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(lead.told(&thread.id).len(), 1);
     assert!(lead.core().load_thread(&thread.id).unwrap().is_resolved());
+}
+
+/// That isn't a line that is full, which would have the agent try again.
+#[tokio::test]
+async fn a_message_in_a_project_that_was_put_away_says_nobody_can_be_woken() {
+    let lead = Lead::new(rest).await;
+    let started = lead.start("Look").await;
+    assert!(!started.is_error, "{}", started.text);
+    let hand = lead.threads().remove(0).id;
+    until("the thread rests", || is_free(lead.core(), &hand)).await;
+    let put_away = Request::ArchiveProject {
+        project_id: lead.project.clone(),
+        archived: true,
+    };
+    lead.core().handle(put_away).await.unwrap();
+    let message = json!({ "thread": "t1", "text": "Hello" });
+    let sent = lead.call("message_thread", message).await;
+    assert!(sent.is_error);
+    assert!(!sent.text.contains("messages waiting"), "{}", sent.text);
 }

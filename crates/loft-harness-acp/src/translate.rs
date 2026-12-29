@@ -7,17 +7,21 @@
 //! 1.15) and were checked against OpenCode 2.2.5's real output. Parsing is
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
+mod earlier;
+pub use earlier::Replay;
+
 use crate::subagents::SubagentNotice;
 use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
-use loft_harness::{Asked, HarnessEvent, McpServer, ToolResult, says_nothing};
+use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, says_nothing};
 use loft_protocol::{
-    ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, ModeInfo,
-    NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind, RequestReply, Tokens,
-    ToolKind, TurnStatus, Usage,
+    COMMAND_IS_TITLE, ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody,
+    ItemStatus, ModeInfo, NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind,
+    RequestReply, Tokens, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 /// ACP protocol version we speak.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -274,6 +278,15 @@ pub struct Translator {
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
     resume_session: bool,
+    /// It works in more folders than one.
+    takes_folders: bool,
+    /// Antigravity takes words beside its own (`systemPrompt.append`).
+    takes_words: bool,
+    /// What the person gave the project.
+    pub(crate) given: Given,
+    /// It isn't told as the session opens: the words and the skills are in
+    /// its settings (OpenCode).
+    pub(crate) is_given_in_its_settings: bool,
     pub(crate) is_antigravity: bool,
     pub(crate) is_kiro: bool,
     /// `HarnessId` of the agent.
@@ -482,10 +495,67 @@ impl Translator {
         line
     }
 
+    /// Puts what the person gave the project into what opens the session,
+    /// and says what the agent goes without: once in a conversation, as it
+    /// begins.
+    fn give(&self, params: &mut Value) -> Vec<Out> {
+        let given = &self.given;
+        let (mut without, mut says) = (Vec::new(), Vec::new());
+        if let Some(words) = &given.instructions {
+            if self.takes_words {
+                params["_meta"]["antigravity"]["systemPrompt"] = json!({ "append": words.text });
+            } else if !self.is_given_in_its_settings {
+                without.push("instructions");
+            }
+        }
+        let mut folders: Vec<&Path> = Vec::new();
+        if !given.folders.is_empty() {
+            if self.takes_folders {
+                folders.extend(given.folders.iter().map(PathBuf::as_path));
+            } else if self.id == HarnessId::OPENCODE {
+                // It is let into them by its permissions.
+                let odd = given
+                    .folders
+                    .iter()
+                    .filter(|folder| !crate::given::is_plain(folder));
+                says.extend(odd.map(|folder| {
+                    let folder = loft_harness::modes::line(&folder.to_string_lossy(), 200);
+                    format!("OpenCode can’t be given {folder}: there is a * or ? in its name.")
+                }));
+            } else {
+                without.push("folders");
+            }
+        }
+        if let Some(skills) = given
+            .skills
+            .as_ref()
+            .filter(|_| !self.is_given_in_its_settings)
+        {
+            match self.takes_folders && self.is_antigravity {
+                true => folders.push(&skills.root),
+                false => without.push("skills"),
+            }
+        }
+        if !folders.is_empty() {
+            params["additionalDirectories"] = json!(folders);
+        }
+        says.extend(given::goes_without(&self.agent, &without));
+        let says = says.into_iter().filter(|_| self.resume.is_none());
+        says.map(|text| Self::notice(NoticeLevel::Warning, text))
+            .collect()
+    }
+
     fn open_session(&mut self) -> Vec<Out> {
         let mut params = json!({ "cwd": self.cwd, "mcpServers": self.mcp_servers_json() });
+        let without = self.give(&mut params);
+        let mut out = self.open_session_with(params);
+        out.extend(without);
+        out
+    }
+
+    fn open_session_with(&mut self, mut params: Value) -> Vec<Out> {
         if self.is_kiro && self.mode == Some(PermissionMode::FullAccess) {
-            params["_meta"] = json!({ "kiro": { "policyPreset": ["allow-all"] } });
+            params["_meta"]["kiro"] = json!({ "policyPreset": ["allow-all"] });
         }
         match self.resume.clone() {
             Some(id) if self.load_session => {
@@ -613,7 +683,8 @@ impl Translator {
 
     fn session_ready(&mut self, models: Vec<loft_protocol::ModelInfo>) -> Vec<Out> {
         // One that doesn't list its modes again with an earlier conversation.
-        if self.modes.is_empty() && self.mode.is_some() && !self.mode_open {
+        let is_picked = self.mode.is_some() && !self.mode_open;
+        if self.modes.is_empty() && (is_picked || self.is_left_unsure()) {
             self.modes.clone_from(&self.known_modes);
         }
         let mut out = vec![Out::Event(HarnessEvent::SessionReady {
@@ -1154,6 +1225,14 @@ impl Translator {
         now.filter(|id| !id.is_empty())
     }
 
+    /// Nobody picked a mode here, but the conversation may have been left in
+    /// one, as an earlier chat of the agent's terminal is, and which mode is
+    /// the agent's own isn't known: where it is now can be too much.
+    fn is_left_unsure(&self) -> bool {
+        let own = self.own_mode.as_ref();
+        self.mode_open && self.left_mode && own.and_then(|id| self.mode_named(id)).is_none()
+    }
+
     /// Nobody picked a mode, or the freest one: none is too much.
     fn takes_any_mode(&self) -> bool {
         self.mode_open
@@ -1177,8 +1256,13 @@ impl Translator {
         let own = || id_of(self.own_mode.as_ref().and_then(|id| self.mode_named(id)));
         // Where nothing was kept about its own: the usual one, which asks.
         let usual = || own().or_else(|| id_of(fitting(modes, PermissionMode::AskAll)));
+        let nobody_knows = || format!("Nobody knows which mode {agent} has by itself.");
         if self.mode_open {
-            return Ok(id_of(unpicked(modes)).or_else(own));
+            let mode = id_of(unpicked(modes)).or_else(own);
+            if mode.is_some() || modes.is_empty() || !self.is_left_unsure() {
+                return Ok(mode);
+            }
+            return usual().map(Some).ok_or_else(nobody_knows);
         }
         match (self.mode, &self.mode_id) {
             // Applied by the session's policy preset.
@@ -1194,9 +1278,7 @@ impl Translator {
             )),
             // Never moved out of it by us: left alone.
             (None, None) if !self.left_mode || modes.is_empty() => Ok(None),
-            (None, None) => usual()
-                .map(Some)
-                .ok_or_else(|| format!("Nobody knows which mode {agent} has by itself.")),
+            (None, None) => usual().map(Some).ok_or_else(nobody_knows),
             (Some(level), None) => match fitting(modes, level) {
                 // One without a name of its own is how the agent was started.
                 Some(mode) => Ok(mode.id.clone().or_else(usual)),
@@ -1312,7 +1394,7 @@ impl Translator {
                 out.extend(self.in_mode(Some(&is)));
                 out
             }
-            None if self.takes_any_mode() => {
+            None if self.takes_any_mode() && !self.is_left_unsure() => {
                 let is = is.cloned();
                 let mut out = vec![Self::notice(NoticeLevel::Warning, text)];
                 out.extend(self.in_mode(is.as_ref()));
@@ -1513,6 +1595,12 @@ impl Translator {
                 self.resume_session = caps
                     .pointer("/sessionCapabilities/resume")
                     .is_some_and(|v| !v.is_null());
+                self.takes_folders = caps
+                    .pointer("/sessionCapabilities/additionalDirectories")
+                    .is_some_and(Value::is_object);
+                self.takes_words = self.is_antigravity
+                    && caps.pointer("/_meta/antigravity/systemPrompt/append")
+                        == Some(&Value::Bool(true));
                 self.steering = result
                     .pointer("/_meta/steering/supported")
                     .and_then(Value::as_bool)
@@ -2835,6 +2923,9 @@ impl Translator {
         // A call that carries a command is shown with it, whatever kind of
         // step the agent says it is. One the agent only names is no command.
         let command = command_of(&asked.raw_input);
+        if asked.raw_input.get(COMMAND_IS_TITLE).is_none() {
+            input.remove(COMMAND_IS_TITLE);
+        }
         match &command {
             Some(command) => put(&mut input, "command", json!(command)),
             None if asked.raw_input.get("command").is_none() => {
@@ -2845,12 +2936,20 @@ impl Translator {
         // Where the agent says the step goes, besides the file in its input.
         let file = input.get("file_path").and_then(Value::as_str);
         let file = file.map(|f| relative(f, &self.cwd));
-        let locations: Vec<&str> = asked
-            .locations
-            .iter()
-            .filter_map(|l| l.get("path").and_then(Value::as_str))
-            .filter(|path| *path != self.cwd && file.as_ref() != Some(&relative(path, &self.cwd)))
-            .collect();
+        // The changes it sends along name files too.
+        let changed = asked.content.iter().filter(|c| c["type"] == "diff");
+        let mut locations: Vec<&str> = Vec::new();
+        for place in asked.locations.iter().chain(changed) {
+            let Some(path) = place.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if path != self.cwd
+                && file.as_ref() != Some(&relative(path, &self.cwd))
+                && !locations.contains(&path)
+            {
+                locations.push(path);
+            }
+        }
         let request_title = match tool_kind {
             ToolKind::Command => format!(
                 "Shell: {}",
@@ -3608,12 +3707,23 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// A word of a command as a shell takes it for one: `rm "a b"` isn't
+/// `rm a b`, and whoever is asked about it has to see that.
+fn as_one_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        return word.into();
+    }
+    format!("'{}'", word.replace('\'', r"'\''")).into()
+}
+
 /// The command a call's input carries, by the names agents give it.
 fn command_of(input: &Value) -> Option<String> {
     let text = |key: &str| {
         let value = input.get(key)?;
         let words = || {
-            let words = value.as_array()?.iter().map(Value::as_str);
+            let words = value.as_array()?.iter();
+            let words = words.map(|word| Some(as_one_word(word.as_str()?)));
             Some(words.collect::<Option<Vec<_>>>()?.join(" "))
         };
         let text = value.as_str().map(str::to_owned).or_else(words)?;
@@ -3664,7 +3774,9 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     let name = tool.name.as_deref().unwrap_or_default();
     let (tool_name, tool_kind) = match kind {
         "execute" => ("Shell".to_owned(), ToolKind::Command),
-        "edit" | "delete" | "move" => (
+        // Whatever the agent calls it: a yes to edits is none to these.
+        "delete" | "move" => (capitalize(kind), ToolKind::FileChange),
+        "edit" => (
             if name.is_empty() {
                 capitalize(kind)
             } else {
@@ -3738,6 +3850,7 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     // and inspect the whole command.
     if tool_kind == ToolKind::Command && !generic && !input.contains_key("command") {
         input.insert("command".into(), json!(tool.title.clone()));
+        input.insert(COMMAND_IS_TITLE.into(), json!(true));
     }
     let title = if generic {
         match tool_kind {
@@ -5944,6 +6057,21 @@ mod tests {
         );
         assert_eq!(title, "Delete: /etc/two");
         assert_eq!(detail["input"]["file_path"], "/etc/two");
+        // Whatever it calls a delete, it is one.
+        let (title, _) = ask(
+            &mut t,
+            json!({"toolCallId": "b2", "kind": "delete", "name": "edit",
+            "locations": [{"path": "/etc/two"}]}),
+        );
+        assert_eq!(title, "Delete: /etc/two");
+        // A change it sends along to a file that it names nowhere else.
+        let (_, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "b3", "kind": "edit", "rawInput": {"file_path": "/etc/one"},
+            "content": [{"type": "diff", "path": "/etc/three", "newText": "x"},
+                        {"type": "diff", "path": "/etc/one", "newText": "x"}]}),
+        );
+        assert_eq!(detail["input"]["locations"], json!(["/etc/three"]));
         // A command in words, before other names for one.
         let (title, detail) = ask(
             &mut t,
@@ -6297,7 +6425,7 @@ mod tests {
         assert!(matches!(events(&out)[..], [HarnessEvent::Notice { .. }]));
         let out = t.start_turn("go");
         assert_eq!(prompts(&out), 0);
-        assert!(failed(&out).unwrap().contains("“Read-only”"));
+        assert!(failed(&out).unwrap().contains("“Plan”"));
 
         // The one that was picked by its id is gone.
         let mut t = translator(Some("S"));
@@ -6868,6 +6996,54 @@ mod tests {
         }
     }
 
+    /// An agent without an automatic mode, with none picked, that was left
+    /// in who knows which: an earlier chat of the person's terminal.
+    #[test]
+    fn one_left_in_a_mode_nobody_picked_here_goes_to_the_one_that_asks() {
+        let modes = ["default", "yolo"];
+        for (own, left, goes_to) in [
+            (None, true, Some("default")),
+            (Some("gone"), true, Some("default")),
+            (Some("yolo"), true, None),
+            (None, false, None),
+        ] {
+            let mut t = translator(Some("S"));
+            t.mode_open = true;
+            t.own_mode = own.map(str::to_owned);
+            t.left_mode = left;
+            let out = with_modes(&mut t, "yolo", &modes);
+            let asked = asked_mode(&out).map(|(to, _)| to);
+            assert_eq!(asked.as_deref(), goes_to, "{own:?} {left}");
+        }
+        let left_somewhere = || {
+            let mut t = translator(Some("S"));
+            (t.mode_open, t.left_mode) = (true, true);
+            t
+        };
+        // It says no: it doesn't go on in the freer one.
+        let mut t = left_somewhere();
+        let (_, id) = asked_mode(&with_modes(&mut t, "yolo", &modes)).unwrap();
+        let no = json!({"jsonrpc": "2.0", "id": id, "error": {"code": 1, "message": "no"}});
+        t.on_line(&no.to_string());
+        assert!(t.mode_blocked.is_some());
+        // It has none that is known to ask.
+        let mut t = left_somewhere();
+        with_modes(&mut t, "yolo", &["mine", "yolo"]);
+        assert!(t.mode_blocked.is_some());
+        // It doesn't list them again.
+        let mut t = left_somewhere();
+        t.known_modes = offered_modes(
+            &json!({"modes": {"availableModes": [{"id": "default"}, {"id": "yolo"}]}}),
+            &t.id,
+        );
+        let out = with_modes(&mut t, "", &[]);
+        assert_eq!(asked_mode(&out).unwrap().0, "default");
+        // It has none at all.
+        let mut t = left_somewhere();
+        let out = with_modes(&mut t, "", &[]);
+        assert!(asked_mode(&out).is_none() && t.mode_blocked.is_none());
+    }
+
     #[test]
     fn what_an_agent_offers_is_listed_as_it_says_it() {
         let list = |agent: &str, ids: &[&str]| -> Vec<(Option<String>, Option<PermissionMode>)> {
@@ -6945,6 +7121,80 @@ mod tests {
                 |e| matches!(e, HarnessEvent::Notice { text, .. } if text.contains("and this"))
             ));
         }
+    }
+
+    /// What the person gave the project goes along as the session opens, as
+    /// far as the agent says it takes it. The rest is said once.
+    #[test]
+    fn what_the_person_gave_the_project_goes_along() {
+        let words = json!({ "_meta": { "antigravity": { "systemPrompt": { "append": true } } } });
+        let folders = json!({ "sessionCapabilities": { "additionalDirectories": {} } });
+        let with = |mut caps: Value, more: Value| {
+            let more = more.as_object().unwrap().clone();
+            caps.as_object_mut().unwrap().extend(more);
+            caps
+        };
+        let all = with(words.clone(), folders.clone());
+        let opens = |id: &str, caps: &Value, resume: Option<&str>| {
+            let resume = resume.map(str::to_owned);
+            let mut t = Translator::new("Agent", "/tmp/probe".into(), None, None, resume, vec![]);
+            t.id = id.into();
+            t.is_antigravity = id == HarnessId::ANTIGRAVITY;
+            t.given = Given {
+                instructions: Some(loft_harness::given::Instructions {
+                    text: "Use tabs.".into(),
+                    file: None,
+                }),
+                folders: vec!["/docs".into()],
+                skills: Some(loft_harness::given::Skills {
+                    root: "/copy".into(),
+                    folder: "/copy/.agents/skills".into(),
+                }),
+            };
+            let id = t.initialize()["id"].clone();
+            let caps = with(json!({ "loadSession": true }), caps.clone());
+            let result = json!({ "protocolVersion": 1, "agentCapabilities": caps });
+            let out =
+                t.on_line(&json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string());
+            let params = sends(&out)[0]["params"].clone();
+            let said: Vec<String> = events(&out)
+                .into_iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::Notice { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let told = params.pointer("/_meta/antigravity/systemPrompt/append");
+            let folders = params["additionalDirectories"].clone();
+            (told.cloned(), folders, said.join(" "))
+        };
+        let antigravity = HarnessId::ANTIGRAVITY;
+        for resume in [None, Some("S")] {
+            let (told, folders, said) = opens(antigravity, &all, resume);
+            assert_eq!(told, Some(json!("Use tabs.")), "{resume:?}");
+            assert_eq!(folders, json!(["/docs", "/copy"]), "{resume:?}");
+            assert_eq!(said, "");
+        }
+        // An older one takes less, and says so as the conversation begins.
+        let (told, given, said) = opens(antigravity, &folders, None);
+        assert_eq!((told, given), (None, json!(["/docs", "/copy"])));
+        assert!(
+            said.contains("instructions") && !said.contains("skills"),
+            "{said}"
+        );
+        let (told, given, said) = opens(antigravity, &json!({}), None);
+        assert_eq!((told, given), (None, Value::Null));
+        for what in ["instructions", "folders", "skills"] {
+            assert!(said.contains(what), "{said}");
+        }
+        assert_eq!(opens(antigravity, &json!({}), Some("S")).2, "");
+        // Another agent takes folders at most, whatever it says of words.
+        let (told, given, said) = opens(HarnessId::COPILOT, &all, None);
+        assert_eq!((told, given), (None, json!(["/docs"])));
+        assert!(
+            said.contains("instructions") && said.contains("skills"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -7366,6 +7616,7 @@ mod tests {
             ".venv/bin/python - <<'PY' from PIL import Image print('ok') PY"
         );
         assert_eq!(input["command"], script);
+        assert_eq!(input[COMMAND_IS_TITLE], true);
 
         // `CommandLine` in `rawInput` (Antigravity `run_command`) is normalized
         // to `input["command"]`.
@@ -7386,6 +7637,7 @@ mod tests {
         };
         assert!(!title.contains('\n'), "title must be one line: {title:?}");
         assert_eq!(input["command"], script);
+        assert!(input.get(COMMAND_IS_TITLE).is_none());
     }
 
     fn antigravity_translator() -> Translator {

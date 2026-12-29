@@ -82,6 +82,7 @@ impl Harness for Other {
             name: "hook".into(),
             what: "serve".into(),
             whole: Some("serve".into()),
+            is_cut: false,
         };
         let asks = cwd.join(ASKS).exists();
         asks.then_some(hook).into_iter().collect()
@@ -128,7 +129,14 @@ impl Room {
     /// Another chat, outside projects.
     async fn chat(mut self) -> Self {
         let harness = HarnessId(HarnessId::FAKE.into());
-        let new = self.core.handle(Request::CreateChat { harness }).await;
+        let new = self
+            .core
+            .handle(Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            })
+            .await;
         let Ok(Response::Thread { thread }) = new else {
             panic!("{new:?}")
         };
@@ -901,4 +909,32 @@ async fn what_is_typed_answers_the_question_and_never_the_card() {
     room.done(2).await;
     assert_eq!(room.heard(), "", "nothing was allowed");
     assert_eq!(room.open(), []);
+}
+
+#[tokio::test]
+async fn a_yes_in_an_archived_project_puts_no_agent_to_work() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    room.done(1).await;
+    let held = room.open().remove(0);
+    let project_id = thread_snapshot(&room.core, &room.id).0.project_id;
+    let archive = |archived| Request::ArchiveProject {
+        project_id: project_id.clone(),
+        archived,
+    };
+    room.ask(archive(true)).await;
+    assert!(room.answer(&held.id, DecisionKind::AllowOnce).await);
+    assert_eq!(thread_snapshot(&room.core, &room.id).1.len(), 1);
+    assert_eq!(room.line().len(), 1, "it waits there");
+    room.ask(archive(false)).await;
+    // It goes with what they write next.
+    let next = Request::SendMessage {
+        thread_id: room.id.clone(),
+        text: "and now".into(),
+        attachments: vec![],
+    };
+    room.ask(next).await;
+    room.done(3).await;
+    assert_eq!(room.line(), []);
+    assert!(room.heard().contains("push"));
 }

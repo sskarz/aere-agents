@@ -56,6 +56,45 @@ impl Chat {
         }
     }
 
+    /// As it came, held to what this side keeps. The changes that follow count from the host's first entry: what is left out here is counted.
+    pub fn received(&self) -> Chat {
+        let mut kept = Vec::new();
+        let mut bytes = 0;
+        for entry in self.entries.iter().rev().take(MAX_KEPT_ENTRIES) {
+            let entry = entry.fitted();
+            bytes += entry.rough_bytes();
+            if bytes > MAX_KEPT_BYTES && !kept.is_empty() {
+                break;
+            }
+            kept.push(entry);
+        }
+        kept.reverse();
+        let gone = i64::try_from(self.entries.len() - kept.len()).unwrap_or(0);
+        let hidden = self.hidden.unwrap_or(0).max(0).saturating_add(gone);
+        Chat {
+            hidden: (hidden > 0).then_some(hidden),
+            is_cut: self.is_cut || gone > 0,
+            entries: kept,
+            ..self.without_entries()
+        }
+    }
+
+    /// All but its entries, held to the limits.
+    fn without_entries(&self) -> Chat {
+        let empty = Chat {
+            entries: Vec::new(),
+            id: self.id,
+            project: self.project,
+            stream: self.stream.clone(),
+            revision: self.revision,
+            state: self.state.clone(),
+            is_cut: self.is_cut,
+            hidden: None,
+            sizes: self.sizes.clone(),
+        };
+        empty.fitted()
+    }
+
     /// Only the newest `most` entries, for a phone. The host's changes still fit it: [`Chat::apply`] knows how many are missing.
     /// Fewer where they are long; the more is asked for, the longer it may be, so that asking for more always gives more.
     pub fn ending(&self, most: i64) -> Chat {
@@ -216,6 +255,16 @@ impl Chat {
 }
 
 impl ChatChange {
+    /// What is new in it held to the limits, as [`Chat::fitted`] holds a whole chat.
+    pub fn fitted(&self) -> ChatChange {
+        ChatChange {
+            state: self.state.as_ref().map(ChatState::fitted),
+            entries: (self.entries.as_ref())
+                .map(|entries| entries.iter().map(Entry::fitted).collect()),
+            ..self.clone()
+        }
+    }
+
     /// About how much of a line it takes.
     pub(crate) fn rough_bytes(&self) -> usize {
         let mut bytes = 120 + self.grew.as_ref().map_or(0, String::len);

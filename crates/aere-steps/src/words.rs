@@ -82,11 +82,20 @@ impl Words {
 
     /// (Cut before it, so that it always stands there.)
     pub(crate) fn and_deleting(self, what: &str) -> Self {
-        let rest = one_line(&self.rest, 100);
+        self.and(&[format!("deleting {what}")])
+    }
+
+    /// "files, deleting build and pushing changes".
+    pub(crate) fn and(self, also: &[String]) -> Self {
+        let Some((last, before)) = also.split_last() else {
+            return self;
+        };
+        let mut rest = one_line(&self.rest, 100);
+        for one in before {
+            rest += &format!(", {one}");
+        }
         Self {
-            rest: format!("{rest} and deleting {what}")
-                .trim_start()
-                .to_owned(),
+            rest: format!("{rest} and {last}").trim_start().to_owned(),
             ..self
         }
     }
@@ -231,6 +240,29 @@ fn web(step: &Step, input: impl Fn(&[&str]) -> Option<String>, named: Option<Str
     }
 }
 
+/// What a server is called. A project's own have a mark at the end that is for agents alone (`aere-kit`): "discord_3f9a" is "Discord". (One that would
+/// be called as we are keeps its mark.)
+pub fn server(name: &str) -> String {
+    let is_mark = |mark: &str| {
+        mark.len() == 4 && mark.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let is_ours =
+        |name: &str| (name.bytes()).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-'));
+    match name.split_once('_') {
+        Some((ours, mark))
+            if !ours.is_empty()
+                && is_ours(ours)
+                && is_mark(mark)
+                && !ours.starts_with("aere")
+                && !ours.starts_with("agentloft") =>
+        {
+            let words = ours.replace('-', " ");
+            words[..1].to_uppercase() + &words[1..]
+        }
+        _ => name.to_owned(),
+    }
+}
+
 /// `mcp__linear__list_issues`: "Using linear: list issues". The engine's own tools say what they do: "Listing threads".
 fn mcp(tool: &str) -> Words {
     let name = tool.strip_prefix("mcp__").unwrap_or(tool);
@@ -254,7 +286,7 @@ fn mcp(tool: &str) -> Words {
     let named = if server.is_empty() {
         words
     } else {
-        one_line(&format!("{server}: {words}"), NAME)
+        one_line(&format!("{}: {words}", self::server(server)), NAME)
     };
     say("Using", named, Group::Tool)
 }
@@ -278,6 +310,7 @@ fn script(code: &str) -> Words {
         else {
             continue;
         };
+        let server = self::server(server);
         let name = one_line(&format!("{server}: {}", tool.replace('_', " ")), NAME);
         if called.as_ref().is_some_and(|before| *before != name) {
             called = None;

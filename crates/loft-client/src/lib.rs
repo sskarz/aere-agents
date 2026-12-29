@@ -167,6 +167,8 @@ pub(crate) fn dispatch(
             }
             return true;
         }
+        // Said only to a program that asks for a project's tool.
+        ServerMsg::Tool => return true,
         ServerMsg::Snapshot { sub_id, snapshot } => ClientEvent::Snapshot { sub_id, snapshot },
         ServerMsg::Event { sub_id, event } => ClientEvent::Event { sub_id, event },
         ServerMsg::Delta { sub_id, delta } => ClientEvent::Delta { sub_id, delta },
@@ -296,6 +298,12 @@ impl Client {
     /// `sub_id`, and can take the next.
     pub fn ack_page_frame(&self, sub_id: u64, seq: u64) {
         let _ = self.inner.tx.send(ClientMsg::PageFrameAck { sub_id, seq });
+    }
+
+    /// Whether the person has a window of this client in front of them
+    /// ([`loft_protocol::PRESENCE`]).
+    pub fn in_front(&self, is: bool) {
+        let _ = self.inner.tx.send(ClientMsg::InFront { is });
     }
 
     pub fn unsubscribe(&self, sub_id: u64) {

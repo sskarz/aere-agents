@@ -19,10 +19,15 @@ use gpui_kit::{
 use loft_config::{Config, SettingValue};
 use loft_protocol::Request;
 
+mod agent_keys;
+pub(crate) mod agent_row;
 pub(crate) mod agents;
 mod appearance;
 mod browser;
 pub(crate) mod machines;
+pub(crate) mod project_card;
+mod project_memory;
+mod project_models;
 mod projects;
 mod shortcuts;
 mod ssh;
@@ -203,16 +208,23 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// Open the settings window on one project's page.
+/// One project's settings, over the window that is in front.
 pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, cx: &mut App) {
-    open(store, Some(Section::Projects), cx);
-    if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
-        let _ = view.update(cx, |v, cx| {
-            v.mobile_nav_open = false;
-            v.open_project(project);
-            cx.notify();
-        });
-    }
+    project_card::open(store, project, project_card::Page::General, cx);
+}
+
+/// What is asked of the settings that were just told to open. In a browser
+/// they are made a moment later.
+fn in_open(cx: &mut App, asks: impl FnOnce(&mut SettingsView) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
+            let _ = view.update(cx, |v, cx| {
+                v.mobile_nav_open = false;
+                asks(v);
+                cx.notify();
+            });
+        }
+    });
 }
 
 /// Open the settings window on one agent's page.
@@ -221,13 +233,7 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     let Some(agent) = agents::AGENTS.iter().find(|(id, _)| *id == harness) else {
         return;
     };
-    if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
-        let _ = view.update(cx, |v, cx| {
-            v.mobile_nav_open = false;
-            v.agents.selected = agent.0;
-            cx.notify();
-        });
-    }
+    in_open(cx, |v| v.agents.open = Some(agent.0));
 }
 
 /// The agents the settings window has a page for: (harness id, name).
@@ -710,7 +716,6 @@ pub struct SettingsView {
     error: Option<String>,
     studio: appearance::Studio,
     agents: agents::AgentsPage,
-    projects: projects::ProjectsPage,
     shortcuts: shortcuts::ShortcutsPage,
     web: web::WebPage,
     machines: Option<Entity<machines::MachinesView>>,
@@ -799,7 +804,6 @@ impl SettingsView {
             error,
             studio,
             agents: agents::AgentsPage::new(),
-            projects: projects::ProjectsPage::default(),
             shortcuts: shortcuts::ShortcutsPage::default(),
             web: web::WebPage::default(),
             machines: None,
@@ -1186,6 +1190,10 @@ impl SettingsView {
         if self.section != Section::Machines {
             // New ones may ask only while somebody looks at that page.
             self.machines = None;
+        }
+        if self.section != Section::Agents {
+            // What was typed there, a key maybe, goes with it.
+            self.leaves_agents();
         }
         match self.section {
             Section::Appearance => self.appearance(p, window, cx),

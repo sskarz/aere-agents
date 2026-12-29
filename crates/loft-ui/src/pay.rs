@@ -37,7 +37,7 @@ pub(crate) fn tag(place: &str, pay: &Pay, p: &Palette) -> AnyElement {
         .gap(px(3.))
         .items_center()
         .rounded(px(7.))
-        .text_size(px(11.))
+        .text_size(px(WORDS))
         .line_height(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(words)
@@ -59,6 +59,19 @@ pub(crate) fn tag(place: &str, pay: &Pay, p: &Palette) -> AnyElement {
     tag.with_animation(id, Animation::new(COMES_IN), |d, along| d.opacity(along))
         .into_any_element()
 }
+
+/// How wide the tag is, with words as wide as `words` (at [`WORDS`]).
+pub(crate) fn width(pay: &Pay, words: f32) -> f32 {
+    let around = match pay.kind {
+        PayKind::Free => 0.,
+        PayKind::Key => 2. * 6. + 11. + 3.,
+        _ => 2. * (6. + 1.3),
+    };
+    (words + around).ceil() + 1.
+}
+
+/// How big its words are.
+pub(crate) const WORDS: f32 = 11.;
 
 /// What a model is, whom it comes from and what pays for it, for a tooltip.
 pub(crate) fn tip(model: &str, pay: Option<&Pay>) -> SharedString {
@@ -96,7 +109,7 @@ impl<'a> Groups<'a> {
         }
     }
 
-    fn over(&self, group: Option<&str>) -> Option<&'a Pay> {
+    pub fn over(&self, group: Option<&str>) -> Option<&'a Pay> {
         match group {
             None => self.all,
             Some(group) => self.over.get(group).copied().flatten(),
@@ -110,46 +123,7 @@ impl<'a> Groups<'a> {
         if before == Some(Some(group)) {
             return None;
         }
-        let pay = self.over(Some(group));
-        let name = SharedString::from(group.to_owned());
-        let row = h_flex()
-            .id(SharedString::from(format!("models-of-{group}")))
-            .h(px(28.))
-            .gap_2()
-            .items_center()
-            .px_2()
-            .text_xs()
-            .child(
-                div()
-                    .min_w(px(40.))
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .children(pay.map(|pay| tag(group, pay, p)))
-            .child(div().flex_1())
-            .children(pay.and_then(|pay| pay.source.clone()).map(|source| {
-                div()
-                    .flex_none()
-                    .text_color(p.muted_foreground)
-                    .child(source)
-            }))
-            .when_some(pay, |d, pay| {
-                let tip = tip(group, Some(pay));
-                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            });
-        #[cfg(all(test, feature = "test-support"))]
-        let row = {
-            let name = format!("models of {group}");
-            row.debug_selector(|| name)
-        };
-        Some(
-            div()
-                .when(ix > 0, |d| d.mt_1().pt_1().border_t_1())
-                .border_color(p.border)
-                .child(row)
-                .into_any_element(),
-        )
+        Some(group_heading(group, self.over(Some(group)), ix > 0, p))
     }
 
     /// What pays for the model at `ix`, where that isn't what stands over it.
@@ -158,6 +132,60 @@ impl<'a> Groups<'a> {
         let pay = model.pay.as_ref()?;
         (self.over(model.group.as_deref()) != Some(pay)).then_some(pay)
     }
+}
+
+/// Whom the models under it come from, and what pays for them.
+pub(crate) fn group_heading(
+    group: &str,
+    pay: Option<&Pay>,
+    has_line: bool,
+    p: &Palette,
+) -> AnyElement {
+    let name = SharedString::from(group.to_owned());
+    let row = h_flex()
+        .id(SharedString::from(format!("models-of-{group}")))
+        .h(px(28.))
+        .gap_2()
+        .items_center()
+        .px_2()
+        .text_xs()
+        .child(
+            div()
+                .min_w(px(40.))
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(name),
+        )
+        .children(pay.map(|pay| tag(group, pay, p)))
+        .child(div().flex_1())
+        .children(pay.and_then(|pay| pay.source.clone()).map(|source| {
+            div()
+                .flex_none()
+                .text_color(p.muted_foreground)
+                .child(source)
+        }))
+        .when_some(pay, |d, pay| {
+            let tip = tip(group, Some(pay));
+            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        });
+    #[cfg(all(test, feature = "test-support"))]
+    let row = {
+        let name = format!("models of {group}");
+        row.debug_selector(|| name)
+    };
+    div()
+        .when(has_line, |d| d.mt(px(OVER)).pt(px(OVER)).border_t_1())
+        .border_color(p.border)
+        .child(row)
+        .into_any_element()
+}
+
+/// Over and under the line that keeps a heading from the models before it.
+const OVER: f32 = 4.;
+
+/// How high a heading is, with that line or without.
+pub(crate) fn heading_high(has_line: bool) -> f32 {
+    28. + if has_line { 2. * OVER + 1. } else { 0. }
 }
 
 #[cfg(test)]

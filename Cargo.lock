@@ -133,6 +133,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-box"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "aere-chrome"
 version = "0.0.0"
 dependencies = [
@@ -158,7 +165,9 @@ dependencies = [
  "aere-inbox",
  "aere-notes",
  "aere-secure",
+ "aere-steps",
  "aere-wire",
+ "base64 0.22.1",
  "futures",
  "if-addrs",
  "loft-config",
@@ -202,6 +211,21 @@ version = "0.0.0"
 dependencies = [
  "usvg 0.46.0",
  "workspace-hack",
+]
+
+[[package]]
+name = "aere-kit"
+version = "0.0.0"
+dependencies = [
+ "aere-servers",
+ "cap-fs-ext",
+ "cap-std",
+ "loft-config",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -281,6 +305,25 @@ dependencies = [
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "aere-servers"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "loft-config",
+ "loft-harness",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+ "url",
+ "uuid",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2424,7 +2467,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3095,7 +3138,7 @@ checksum = "7faf4684e58845f735514afb09ff7404ab7c26faf9f4d84dbc783a691256ee07"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5035,7 +5078,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
 dependencies = [
  "io-lifetimes 3.0.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5474,11 +5517,14 @@ name = "loft-core"
 version = "0.0.13"
 dependencies = [
  "aere-artifacts",
+ "aere-box",
  "aere-chrome",
  "aere-inbox",
+ "aere-kit",
  "aere-limits",
  "aere-notes",
  "aere-programs",
+ "aere-servers",
  "aere-tools",
  "aere-wire",
  "anyhow",
@@ -5504,6 +5550,7 @@ dependencies = [
  "loft-voice",
  "portable-pty",
  "prost",
+ "psl",
  "regex",
  "serde",
  "serde_json",
@@ -5515,6 +5562,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.25.19+spec-1.1.0",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
  "windows-sys 0.61.2",
@@ -5557,11 +5605,13 @@ version = "0.0.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "libc",
  "loft-config",
  "loft-protocol",
  "loft-view",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -5599,6 +5649,7 @@ dependencies = [
  "loft-harness",
  "loft-protocol",
  "loft-view",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5729,6 +5780,7 @@ dependencies = [
 name = "loft-ui"
 version = "0.0.13"
 dependencies = [
+ "aere-box",
  "aere-cue",
  "aere-inbox",
  "aere-ink",
@@ -5755,6 +5807,7 @@ dependencies = [
  "loft-raster",
  "loft-terminal",
  "loft-view",
+ "markdown",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
@@ -5762,7 +5815,6 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-user-notifications",
  "qrcode",
  "serde",
  "serde_json",
@@ -5770,6 +5822,7 @@ dependencies = [
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "unicode-normalization",
  "url",
  "usvg 0.46.0",
  "uuid",
@@ -5778,6 +5831,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "workspace-hack",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5832,6 +5886,7 @@ dependencies = [
  "aere-door",
  "aere-fetch",
  "aere-secure",
+ "aere-servers",
  "aere-wire",
  "anyhow",
  "base64 0.22.1",
@@ -5871,6 +5926,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
@@ -6019,8 +6075,6 @@ dependencies = [
 [[package]]
 name = "markdown"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
 dependencies = [
  "serde",
  "unicode-id",
@@ -7825,6 +7879,21 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "psl"
+version = "2.1.284"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "pulldown-cmark"
@@ -10816,6 +10885,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -12323,7 +12393,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags 2.13.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -12442,6 +12512,7 @@ dependencies = [
  "tracing-core",
  "typenum",
  "ureq",
+ "url",
  "usvg 0.46.0",
  "uuid",
  "winnow 0.7.15",

@@ -5,9 +5,18 @@
 use super::*;
 use loft_protocol::{
     ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
-    Response,
+    ProjectContext, ProjectFolder, ProjectSkill, Response,
 };
 use std::{cell::RefCell, rc::Rc};
+
+#[path = "card_tests.rs"]
+mod card_tests;
+#[path = "given_tests.rs"]
+mod given_tests;
+#[path = "models_tests.rs"]
+mod models_tests;
+#[path = "tools_tests.rs"]
+mod tools_tests;
 
 /// How the store knows the workspace it follows.
 const WORKSPACE: u64 = 9;
@@ -16,6 +25,7 @@ const MADE: &str = "0c1d2e3f-0000-4000-8000-00000000000";
 /// What the engine keeps, as much of it as the window asks for.
 #[derive(Default)]
 struct Kept {
+    stops_checks: bool,
     /// Files and what they say, the one saved last at the end.
     notes: Vec<(String, String)>,
     gone: Vec<(String, String)>,
@@ -34,6 +44,17 @@ struct Kept {
     saves: i64,
     /// Who made the artifacts.
     maker: Option<&'static str>,
+    /// What the person gave the project.
+    context: ProjectContext,
+    /// The skills that were removed.
+    skills_gone: Vec<ProjectSkill>,
+    tools_gone: Vec<loft_protocol::ProjectTool>,
+    /// What comes of trying a tool.
+    found: loft_protocol::ToolFound,
+    /// The folder that was removed last, and its place.
+    folder_gone: Option<(usize, ProjectFolder)>,
+    /// It knows nothing of what a project is given, or can't read any of it.
+    is_without_context: bool,
     /// Every request but the lists.
     asked: Vec<Request>,
 }
@@ -114,7 +135,10 @@ impl Kept {
     fn answers(&mut self, request: &Request) -> Result<Response, ErrorBody> {
         if !matches!(
             request,
-            Request::ListNotes { .. } | Request::ListArtifacts { .. }
+            Request::ListNotes { .. }
+                | Request::ListArtifacts { .. }
+                | Request::ProjectContext { .. }
+                | Request::ListAllowed { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -125,6 +149,29 @@ impl Kept {
         let one = |id: &ArtifactId| id.0[MADE.len()..].parse::<usize>().unwrap();
         match request {
             Request::ListNotes { .. } => Ok(self.overview()),
+            Request::ProjectContext { .. } if self.is_without_context => {
+                Err(ErrorBody::new(ErrorCode::Unsupported, "it can't be read"))
+            }
+            Request::ProjectContext { .. } => Ok(self.given()),
+            Request::ChangeProjectContext { change, .. } => {
+                self.changes(change)?;
+                Ok(self.given())
+            }
+            Request::CheckToolDraft { draft, .. } if draft.name.is_empty() => {
+                Err(ErrorBody::new(ErrorCode::Conflict, "Give it a name."))
+            }
+            Request::CheckProjectTool { .. } if self.stops_checks => {
+                Err(ErrorBody::new(ErrorCode::Stopped, "The check was stopped."))
+            }
+            Request::CheckToolDraft { .. }
+            | Request::CheckProjectTool { .. }
+            | Request::FinishToolSignIn { .. } => Ok(Response::ToolFound {
+                found: self.found.clone(),
+            }),
+            Request::StartToolSignIn { .. } => Ok(Response::ToolSignInPage {
+                url: "https://example.com/sign-in?state=1".into(),
+            }),
+            Request::StopToolSignIn { .. } | Request::StopToolCheck { .. } => Ok(Response::Ok),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -151,6 +198,14 @@ impl Kept {
                 let at = self.gone.iter().position(|(f, _)| f == file).unwrap();
                 self.notes.push(self.gone.remove(at));
                 Ok(self.one(file))
+            }
+            Request::ListAllowed { .. } => Ok(Response::Allowed {
+                allowed: Vec::new(),
+            }),
+            Request::ForgetNotes { .. } => {
+                self.notes.clear();
+                self.gone.clear();
+                Ok(self.overview())
             }
             Request::ListArtifacts { .. } => {
                 let all = if self.is_deleted {
@@ -285,6 +340,13 @@ impl Shown<'_> {
         self.draws();
     }
 
+    /// By the menu of the Context tab.
+    fn begins_a_note(&mut self) {
+        self.clicks("add context");
+        self.cx.simulate_keystrokes("down enter");
+        self.draws();
+    }
+
     /// An agent of the project saved a note.
     fn has_noted(&mut self) {
         self.hears_that(loft_protocol::Event::NotesChanged {
@@ -307,6 +369,14 @@ impl Shown<'_> {
             artifact_id: made(n),
             open_in: open_in.map(id),
         });
+    }
+
+    /// As the command of that name does.
+    fn shows_all_artifacts(&mut self) {
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.open_tab(crate::panel::Tab::Artifacts, window, cx)
+        });
+        self.draws();
     }
 
     /// As the button in the window's corner does.
@@ -451,7 +521,7 @@ fn only_the_cards_on_the_screen_are_built_and_pictured(cx: &mut TestAppContext) 
     let kept = artifacts(&titles.iter().map(String::as_str).collect::<Vec<_>>());
     app.cx.simulate_resize(size(px(1200.), px(400.)));
     let engine = app.has_made(kept);
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     let pictured = |engine: &Engine| {
         let asked = asked(engine);
         let is_picture = |r: &&Request| matches!(r, Request::ArtifactPicture { .. });
@@ -472,7 +542,7 @@ fn only_the_cards_on_the_screen_are_built_and_pictured(cx: &mut TestAppContext) 
 fn an_artifact_opens_beside_the_chat_and_follows_its_agent(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     assert!(app.sees("tab Prices"));
     assert!(app.looks_at(1));
@@ -499,7 +569,7 @@ fn an_artifact_opens_beside_the_chat_and_follows_its_agent(cx: &mut TestAppConte
 fn a_link_in_an_artifact_opens_only_after_the_person_read_it(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     let page = PageId("page1".into());
@@ -530,7 +600,7 @@ fn a_link_in_an_artifact_opens_only_after_the_person_read_it(cx: &mut TestAppCon
 fn a_comment_is_made_on_the_page_without_the_page_knowing(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     asked(&engine);
@@ -568,7 +638,7 @@ fn opened<'a>(cx: &'a mut TestAppContext, comments: &[&str]) -> (Shown<'a>, Engi
     let mut kept = artifacts(&["Prices"]);
     kept.comments = comments.iter().map(|body| remark(body)).collect();
     let engine = app.has_made(kept);
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     app.plays(1_000);
@@ -659,7 +729,7 @@ fn comments_go_to_the_coordinator_when_who_made_it_is_away(cx: &mut TestAppConte
     kept.comments = vec![remark("Bigger")];
     kept.maker = Some("gone");
     let engine = app.has_made(kept);
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     app.plays(1_000);
@@ -845,7 +915,10 @@ fn a_picture_that_didnt_come_is_asked_for_once_more(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
     engine.borrow_mut().is_without_pictures = true;
-    app.clicks("tab Artifacts");
+    engine.borrow_mut().artifacts[0].1 = 2;
+    app.shows_all_artifacts();
+    asked(&engine);
+    app.has_changed(0, None);
     let count = |app: &mut Shown, ms| {
         app.waits(ms);
         app.draws();
@@ -862,7 +935,7 @@ fn a_new_note_that_was_left_is_in_the_list(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One"]));
     app.clicks("tab Context");
-    app.clicks("new note");
+    app.begins_a_note();
     app.types("Mine");
     app.clicks("leave note");
     app.clicks("note New note");
@@ -912,7 +985,7 @@ fn a_key_pressed_in_an_artifact_or_a_note_answers_no_request(cx: &mut TestAppCon
     kept.notes = notes(&["One"]).notes;
     app.has_made(kept);
     app.asks(COORDINATOR, "r");
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     app.waits(5_000);
@@ -935,7 +1008,7 @@ fn a_key_pressed_in_an_artifact_or_a_note_answers_no_request(cx: &mut TestAppCon
     is_silent(&mut app);
     // (Its name has the keys at first.)
     app.clicks("tab Context");
-    app.clicks("new note");
+    app.begins_a_note();
     app.types("Mine");
     is_silent(&mut app);
     app.waits(5_000);
@@ -977,9 +1050,9 @@ fn what_was_removed_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppCont
 fn a_deleted_artifact_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
-    let list = panel.read_with(app.cx, |panel, _| panel.artifacts_list());
+    let list = panel.read_with(app.cx, |panel, cx| panel.artifacts_list(cx));
     (list.unwrap()).update(app.cx, |list, cx| list.delete(made(0), cx));
     app.draws();
     assert!(engine.borrow().is_deleted);
@@ -1098,7 +1171,7 @@ fn removed_comments_come_back(cx: &mut TestAppContext) {
 fn a_deleted_artifact_says_so_and_comes_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(artifacts(&["Prices"]));
-    app.clicks("tab Artifacts");
+    app.shows_all_artifacts();
     app.clicks("artifact Prices");
     app.pictures(1);
     engine.borrow_mut().is_deleted = true;

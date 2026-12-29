@@ -675,13 +675,13 @@ impl SettingsView {
     }
 }
 
-/// Open a link whose fragment is a secret (the pairing token) in
-/// the browser. On Linux the URL would be the
+/// Open a link with a secret in it (the pairing token, where a key is
+/// brought) in the browser. On Linux the URL would be the
 /// command line of `xdg-open` and of the browser, which every account on
 /// the computer can read (`/proc/<pid>/cmdline`): there the browser is
 /// sent to a page of the user's own that goes on to the link instead, and
 /// that is deleted again.
-fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
+pub(crate) fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
     #[cfg(target_os = "linux")]
     if let Some(page) = redirect_page(url) {
         cx.open_url(&format!("file://{}", page.display()));
@@ -705,8 +705,15 @@ fn redirect_page(url: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let dir = loft_config::private_temp_dir("agentloft-open").ok()?;
-    let path = dir.join("link.html");
-    let _ = std::fs::remove_file(&path);
+    // (Two links may be opened at once: each has its own. Those of an app that ended before it deleted them go now.)
+    for old in std::fs::read_dir(&dir).ok()?.flatten() {
+        let changed = old.metadata().and_then(|about| about.modified()).ok();
+        let age = changed.and_then(|changed| changed.elapsed().ok());
+        if age.is_some_and(|age| age > Duration::from_secs(60)) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let path = dir.join(format!("{}.html", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -732,8 +739,8 @@ fn redirect_html(url: &str) -> String {
         .collect();
     format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
-         <meta http-equiv=\"refresh\" content=\"0;url={attr}\"><title>Agentloft</title>\
-         <a href=\"{attr}\">Open Agentloft</a>\n"
+         <meta http-equiv=\"refresh\" content=\"0;url={attr}\"><title>Opening…</title>\
+         <a href=\"{attr}\">Continue</a>\n"
     )
 }
 
@@ -754,6 +761,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            let other = redirect_page("http://127.0.0.1:4780/#token=other").unwrap();
+            assert!(std::fs::read_to_string(&file).unwrap().contains("s3cret"));
+            std::fs::remove_file(file).unwrap();
+            std::fs::remove_file(other).unwrap();
         }
     }
 

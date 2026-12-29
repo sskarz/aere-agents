@@ -2,7 +2,9 @@
 //! What a chat used, as its agent says it: how full the context is, the tokens of the last reply or of the whole chat and what they
 //! went to, what was spent, and the account's last days. What an agent doesn't report isn't there.
 
+use crate::info_cards::Limit;
 use crate::ink;
+use crate::plan_limits::{LIMIT_AGENTS, limit_agent_available};
 use crate::press::ClaimsPress as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
@@ -15,15 +17,16 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, div, percentage, prelude::FluentBuilder as _, px, relative, rgb,
+    TransformationMatrix, WeakEntity, Window, canvas, div, percentage, prelude::FluentBuilder as _,
+    px, relative, rgb,
 };
 use loft_protocol::{
     ChatUse, ContextUse, DayTokens, HarnessId, Request, Response, ThreadId, ThreadStatus, Tokens,
     dollars,
 };
 
-/// How full the context is before the message box says so, and the card offers to compact it.
-pub(crate) const FULL: f32 = 0.7;
+/// How full the context is before the card offers to compact it.
+const FULL: f32 = 0.7;
 
 const WIDTH: f32 = 320.;
 const MARGIN: f32 = 12.;
@@ -201,7 +204,7 @@ struct Said {
 }
 
 /// What is in the agent's context, as it said last.
-fn context_of(model: &loft_client::model::ThreadModel) -> Option<ContextUse> {
+pub(crate) fn context_of(model: &loft_client::model::ThreadModel) -> Option<ContextUse> {
     let agent = &model.thread.harness;
     let of_agent = || {
         let turns = model.turns.iter().rev();
@@ -221,14 +224,81 @@ fn fullness(context: ContextUse) -> Option<f32> {
     Some(context.tokens as f32 / window as f32)
 }
 
-/// For the message box, which is drawn with every word of an answer: how full
-/// the context is, 0 if that isn't known. `None`: there is nothing to show.
-pub(crate) fn glance(store: &AppStore, id: &ThreadId, cx: &App) -> Option<f32> {
+/// For the header, which is drawn with every word of an answer: how full the
+/// context is, if that is known. `None`: there is nothing to show.
+pub(crate) fn glance(store: &AppStore, id: &ThreadId, cx: &App) -> Option<Option<f32>> {
     let model = store.threads.get(id)?.read(cx).model.as_ref()?;
     match context_of(model) {
-        Some(context) => Some(fullness(context).unwrap_or(0.)),
-        None => (!ChatUse::of(&model.turns).is_empty()).then_some(0.),
+        Some(context) => Some(fullness(context)),
+        None => (!ChatUse::of(&model.turns).is_empty()).then_some(None),
     }
+}
+
+/// "42%". Something is never "0%", and never "100%" before it is.
+pub(crate) fn percent(share: f32) -> String {
+    let value = f64::from(share.min(9.99)) * 100.;
+    match value {
+        v if v > 0. && v < 1. => "<1%".into(),
+        v if (99. ..100.).contains(&v) => "99%".into(),
+        v => format!("{}%", v.round() as i64),
+    }
+}
+
+/// What the header says beside the ring.
+pub(crate) fn ring_words(full: Option<f32>) -> String {
+    full.map_or_else(|| "Usage".into(), percent)
+}
+
+const RING: f32 = 15.;
+
+/// How full the context is, as a ring that ink runs around.
+pub(crate) fn ring(full: Option<f32>, p: &Palette) -> AnyElement {
+    // At least 3 %, or it can't be seen. One drawing for each percent, which GPUI makes once and keeps.
+    let share = full.filter(|full| *full > 0.);
+    let share = share.map(|full| (full * 100.).round().clamp(3., 100.) as u32);
+    let color = full_color(full.unwrap_or(0.), p);
+    let track = p.foreground.opacity(0.16);
+    div()
+        .relative()
+        .flex_none()
+        .size(px(RING))
+        .rounded_full()
+        .border(px(2.4))
+        .border_color(track)
+        .children(share.map(|share| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    // (In front of the border it is inside of.)
+                    let bounds = bounds.dilate(px(2.4));
+                    let drawn = window.paint_svg(
+                        bounds,
+                        format!("usage/ring-{share}").into(),
+                        Some(ring_svg(share).as_bytes()),
+                        TransformationMatrix::unit(),
+                        color,
+                        cx,
+                    );
+                    if let Err(err) = drawn {
+                        tracing::warn!("the usage ring: {err:#}");
+                    }
+                },
+            )
+            .size_full()
+        }))
+        .into_any_element()
+}
+
+fn ring_svg(share: u32) -> String {
+    let radius = (RING - 2.4) / 2.;
+    let whole = std::f32::consts::TAU * radius;
+    let inked = whole * share as f32 / 100.;
+    let half = RING / 2.;
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{RING}\" height=\"{RING}\" viewBox=\"0 0 {RING} {RING}\">\
+         <circle cx=\"{half}\" cy=\"{half}\" r=\"{radius}\" fill=\"none\" stroke=\"#000\" stroke-width=\"2.4\" \
+         stroke-linecap=\"round\" stroke-dasharray=\"{inked} {whole}\" transform=\"rotate(-90 {half} {half})\"/></svg>"
+    )
 }
 
 impl Said {
@@ -283,12 +353,12 @@ impl Said {
     }
 }
 
+/// Ink, until little is left.
 pub(crate) fn full_color(full: f32, p: &Palette) -> Hsla {
     match full {
-        // About when an agent compacts by itself.
-        0.9.. => p.danger,
-        0.75.. => p.warning,
-        _ => p.accent,
+        0.95.. => p.danger,
+        0.8.. => p.warning,
+        _ => p.foreground,
     }
 }
 
@@ -306,6 +376,10 @@ pub(crate) struct UsageCard {
     days_of: Option<HarnessId>,
     days_come: Slide,
     pointed: Option<usize>,
+    /// What is used of the agent's plan, once it said so.
+    limits: Vec<Limit>,
+    /// It answered, be it that there are none.
+    has_answered: bool,
 }
 
 impl UsageCard {
@@ -322,6 +396,8 @@ impl UsageCard {
             days_of: None,
             days_come: Slide::default(),
             pointed: None,
+            limits: Vec::new(),
+            has_answered: false,
         }
     }
 
@@ -337,11 +413,13 @@ impl UsageCard {
         (self.fold, self.side, self.days_come) = Default::default();
         if self.days_of.as_ref() != Some(agent) {
             self.days.clear();
+            self.limits.clear();
+            self.has_answered = false;
             self.days_of = Some(agent.clone());
         }
-        // The one agent that says what its account used day by day, in its report about the plan.
-        let is_off = (self.store.read(cx).disabled_agents).contains(agent.as_str());
-        if agent.as_str() == HarnessId::CODEX && !is_off {
+        // Its report about the plan: how much is used, and from one agent what its account used day by day.
+        let has_plan = has_plan(agent);
+        if has_plan && limit_agent_available(self.store.read(cx), agent.as_str()) {
             let (card, agent) = (cx.weak_entity(), agent.clone());
             let ask = Request::PlanLimits {
                 harness: agent.clone(),
@@ -355,6 +433,8 @@ impl UsageCard {
                     let _ = card.update(cx, |card, cx| {
                         if card.days_of == Some(agent) {
                             card.days = DayTokens::in_report(&info);
+                            card.limits = crate::info_cards::limits(&info);
+                            card.has_answered = true;
                             cx.notify();
                         }
                     });
@@ -387,35 +467,79 @@ impl UsageCard {
     fn context(&self, said: &Said, compact: Option<AnyElement>, p: &Palette) -> Option<AnyElement> {
         let context = said.context?;
         let full = said.full();
-        let numbers = match (context.window, full) {
-            (Some(window), Some(full)) => format!(
-                "{}% · {} of {}",
-                (full * 100.).round() as i64,
-                count(context.tokens),
-                count(window)
+        let (tokens, share) = match (context.window, full) {
+            (Some(window), Some(full)) => (
+                format!("{} of {} tokens", count(context.tokens), count(window)),
+                format!("{} full", percent(full)),
             ),
-            _ => count(context.tokens),
+            _ => (format!("{} tokens", count(context.tokens)), String::new()),
         };
-        let bar = full.map(|full| {
-            div().h(px(6.)).w_full().rounded_full().bg(p.muted).child(
-                div()
-                    .h_full()
-                    .rounded_full()
-                    .w(relative(full.clamp(0., 1.)))
-                    .bg(full_color(full, p)),
-            )
-        });
         Some(
             v_flex()
                 .gap_1()
                 .px(px(MARGIN))
                 .pt_2()
                 .pb_2p5()
-                .child(row("Context", numbers, p))
-                .children(bar)
+                .child(heading("Context", p))
+                .child(row(tokens, share, p))
+                .children(full.map(|full| meter(full, full_color(full, p), p)))
                 .children(compact.map(|button| h_flex().pt_1().justify_end().child(button)))
                 .into_any_element(),
         )
+    }
+
+    /// What is used of the agent's plan.
+    fn plan(&self, p: &Palette) -> Option<AnyElement> {
+        let agent = self.days_of.as_ref()?;
+        let lines = v_flex().gap_1().px(px(MARGIN)).pt_2().pb_2p5();
+        let has_none = self.has_answered && self.limits.is_empty();
+        if !has_plan(agent) || has_none {
+            let agent = crate::workspace::harness_name(agent);
+            let note = format!("{agent} doesn't report plan limits.");
+            let note = line(div(), &note, "").child(note.clone());
+            let note = note.text_size(px(10.5)).text_color(p.muted_foreground);
+            return Some(lines.child(note).into_any_element());
+        }
+        if self.limits.is_empty() {
+            return None;
+        }
+        let lines = lines.child(heading("Limits", p));
+        let limits = self.limits.iter().map(|limit| {
+            let used = format!("{} used", percent(limit.used));
+            let said = match &limit.resets {
+                Some(at) => format!("{used} · resets {at}"),
+                None => used,
+            };
+            let color = full_color(if limit.is_reached { 1. } else { limit.used }, p);
+            v_flex()
+                .gap_1()
+                .child(row(limit.name.clone(), said, p))
+                .child(meter(limit.used, color, p))
+        });
+        Some(lines.children(limits).into_any_element())
+    }
+
+    /// To what stands in the context.
+    fn fills(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let words = "See what fills the context";
+        line(h_flex(), words, "")
+            .id("usage-fills")
+            .h(px(32.))
+            .px(px(MARGIN))
+            .items_center()
+            .border_t_1()
+            .border_color(p.border)
+            .text_xs()
+            .cursor_pointer()
+            .hover(|d| d.bg(p.hover))
+            .child(div().flex_1().child(words))
+            .child(Icon::new(IconName::ChevronRight).xsmall())
+            .claims_press()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.closes(window, cx);
+                window.dispatch_action(Box::new(crate::workspace::OpenContextInspector), cx);
+            }))
+            .into_any_element()
     }
 
     fn compact_button(&self, full: Option<f32>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -754,6 +878,30 @@ fn row(name: impl Into<SharedString>, value: String, p: &Palette) -> gpui_kit::D
         )
 }
 
+/// Small capitals over a part of the card.
+fn heading(words: &str, p: &Palette) -> gpui_kit::Div {
+    div()
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(p.muted_foreground)
+        .child(words.to_uppercase())
+}
+
+fn meter(share: f32, color: Hsla, p: &Palette) -> gpui_kit::Div {
+    div().h(px(6.)).w_full().rounded_full().bg(p.muted).child(
+        div()
+            .h_full()
+            .rounded_full()
+            .w(relative(share.clamp(0., 1.)))
+            .bg(color),
+    )
+}
+
+/// The agent can say how much of its plan is used.
+fn has_plan(agent: &HarnessId) -> bool {
+    LIMIT_AGENTS.iter().any(|(id, _)| *id == agent.as_str())
+}
+
 /// Under a rule, with what comes before it over that.
 fn apart(p: &Palette) -> gpui_kit::Div {
     v_flex()
@@ -856,8 +1004,11 @@ impl Render for UsageCard {
         let said = id.and_then(|id| Said::of(self.store.read(cx), id, cx));
         let said = said.unwrap_or_default();
         let compact = self.compact_button(said.full(), cx);
-        let compacts = compact.is_some();
+        let agent = self.days_of.as_ref();
+        let compacts = agent.is_some_and(crate::model_picker::can_compact);
+        let fills = said.context.is_some().then(|| self.fills(&p, cx));
         let context = self.context(&said, compact, &p);
+        let plan = self.plan(&p);
         let tokens = self.tokens(&said, width, &p, window, cx);
         // Nothing to unfold them from.
         let price = said.price_at_rates().filter(|_| tokens.is_none());
@@ -867,6 +1018,7 @@ impl Render for UsageCard {
             .rounded(px(12.))
             .overflow_hidden()
             .children(context)
+            .children(plan.map(|plan| div().border_t_1().border_color(p.border).child(plan)))
             .when(has_use, |d| {
                 d.child(
                     v_flex()
@@ -888,6 +1040,7 @@ impl Render for UsageCard {
                     crate::model_picker::compaction_row(&self.store, "context-compact", &p, cx);
                 d.child(row)
             })
+            .children(fills)
             .child(self.more(&p, cx))
     }
 }
@@ -914,6 +1067,36 @@ mod tests {
             (2_000_000_000, "2B"),
         ] {
             assert_eq!(count(n), said);
+        }
+    }
+
+    #[test]
+    fn a_share_is_never_nothing_nor_all_too_early() {
+        for (share, said) in [
+            (0., "0%"),
+            (0.004, "<1%"),
+            (0.42, "42%"),
+            (0.994, "99%"),
+            (0.999, "99%"),
+            (1., "100%"),
+            (1e30, "999%"),
+        ] {
+            assert_eq!(percent(share), said);
+        }
+        assert_eq!(ring_words(None), "Usage");
+    }
+
+    #[test]
+    fn the_ring_is_inked_as_far_as_the_chat_is_full() {
+        let inked = |share| {
+            let drawn = ring_svg(share);
+            let dashes = drawn.split("stroke-dasharray=\"").nth(1).unwrap();
+            let mut dashes = dashes.split('"').next().unwrap().split(' ');
+            let mut next = || dashes.next().unwrap().parse::<f32>().unwrap();
+            next() / next()
+        };
+        for share in [3, 42, 100] {
+            assert!((inked(share) - share as f32 / 100.).abs() < 0.001);
         }
     }
 

@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod earlier;
 mod held;
 mod pay;
 mod project_files;
@@ -10,13 +11,14 @@ pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::given::{SkillsIn, Words};
 use loft_harness::modes::Picked;
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
-    SessionConfig, SessionEnds, SessionHandle,
+    SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{DayTokens, HarnessId, PermissionMode};
 use std::path::PathBuf;
@@ -43,6 +45,14 @@ impl Harness for CodexHarness {
             native_fork: true,
             compact: true,
             inject_history: true,
+        }
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            instructions: Some(Words::Text),
+            skills: Some(SkillsIn::Agents),
+            folders: true,
         }
     }
 
@@ -89,6 +99,47 @@ impl Harness for CodexHarness {
         Ok(translate::codex_commands(&translate::skills_from(&reply)))
     }
 
+    fn keeps_chats(&self) -> bool {
+        false
+    }
+
+    fn deletes_chats(&self) -> bool {
+        // (What one from long ago says instead is remembered.)
+        true
+    }
+
+    fn delete_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        ids: &[String],
+    ) -> Result<Option<Vec<Result<()>>>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
+                .context("`codex` not found on PATH")?,
+        };
+        let calls: Vec<_> = (ids.iter())
+            .map(|id| ("thread/delete", serde_json::json!({ "threadId": id })))
+            .collect();
+        let answers = app_server_calls(&binary, env, &calls)?;
+        let said = |answer: &Result<_>, what: &str| {
+            let why = answer.as_ref().err();
+            why.is_some_and(|err| format!("{err}").contains(what))
+        };
+        // One from before Codex could.
+        if answers.iter().any(|a| said(a, "unknown variant")) {
+            return Ok(None);
+        }
+        let done = answers.into_iter().map(|answer| {
+            if said(&answer, NO_CHAT) {
+                return Ok(());
+            }
+            answer.map(|_| ())
+        });
+        Ok(Some(done.collect()))
+    }
+
     fn plan_limits(
         &self,
         env: &std::collections::HashMap<String, String>,
@@ -102,12 +153,70 @@ impl Harness for CodexHarness {
         probe_plan_limits(&binary, env).map(Some)
     }
 
+    fn accounts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_protocol::AgentAccount>>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
+                .context("`codex` not found on PATH")?,
+        };
+        let calls = [("account/read", serde_json::json!({}))];
+        let mut answers = app_server_calls(&binary, env, &calls)?.into_iter();
+        let answer = answers.next().context("no answer")??;
+        Ok(Some(vec![account(&answer)]))
+    }
+
     fn project_files(
         &self,
         cwd: &std::path::Path,
         env: &std::collections::HashMap<String, String>,
     ) -> Vec<Brought> {
         project_files::find(cwd, env)
+    }
+
+    /// It reads `.codex` only in the folder it was started in.
+    fn folder_files(
+        &self,
+        _: &std::path::Path,
+        _: &std::collections::HashMap<String, String>,
+        _: &[String],
+    ) -> Vec<Brought> {
+        Vec::new()
+    }
+
+    fn skill_files(
+        &self,
+        root: &std::path::Path,
+        _: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::of_skills(root)
+    }
+
+    fn earlier_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(&program(env, binary)?, env, after)
+    }
+
+    fn goes_on_elsewhere(&self) -> bool {
+        true
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        id: &str,
+        _cwd: &std::path::Path,
+        _files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(&program(env, binary)?, env, id)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -161,6 +270,9 @@ impl Harness for CodexHarness {
     }
 }
 
+/// Codex says so of a chat it has no file of (any more).
+const NO_CHAT: &str = "no rollout found";
+
 enum RunEnd {
     Shutdown(Input),
     Eof,
@@ -197,6 +309,7 @@ fn translator_for(cfg: &SessionConfig) -> Translator {
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
+    translator.given = cfg.given.clone();
     translator
 }
 
@@ -327,6 +440,39 @@ fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     stdin.send(line)
 }
 
+/// Who is signed in to Codex, from its `account/read`.
+fn account(answer: &serde_json::Value) -> loft_protocol::AgentAccount {
+    use loft_protocol::AccountState;
+    let account = &answer["account"];
+    let state = match account["type"].as_str() {
+        Some("chatgpt") => AccountState::SignedIn,
+        Some("apiKey") => AccountState::Key,
+        None if account.is_null() => AccountState::SignedOut,
+        _ => AccountState::Other,
+    };
+    let email = account["email"].as_str().unwrap_or_default();
+    let label = loft_harness::modes::line(email, 120);
+    loft_protocol::AgentAccount {
+        id: "chatgpt".into(),
+        name: "ChatGPT plan".into(),
+        label: (state == AccountState::SignedIn && !email.is_empty()).then_some(label),
+        state,
+    }
+}
+
+fn program(
+    env: &std::collections::HashMap<String, String>,
+    binary: Option<PathBuf>,
+) -> Result<PathBuf> {
+    binary.map_or_else(
+        || {
+            loft_config::which("codex", env.get("PATH").map_or("", String::as_str))
+                .context("`codex` not found on PATH")
+        },
+        Ok,
+    )
+}
+
 /// Ask a short-lived `codex app-server` for its models and its modes.
 fn probe_models(
     binary: &std::path::Path,
@@ -375,6 +521,31 @@ fn app_server_calls(
     env: &std::collections::HashMap<String, String>,
     calls: &[(&str, serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
+    with_app_server(binary, env, Duration::from_secs(15), |server| {
+        let mut answers = Vec::new();
+        for (method, params) in calls {
+            match server(method, params.clone()) {
+                Ok(answer) => answers.push(answer),
+                // What it did say counts.
+                Err(_) if !answers.is_empty() => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(answers)
+    })
+}
+
+/// A request to a running `codex app-server` and its `result`. The outer
+/// error is the program's own: it said nothing in time, or is gone.
+type Call<'a> = dyn FnMut(&str, serde_json::Value) -> Result<Result<serde_json::Value>> + 'a;
+
+/// Talk to a short-lived `codex app-server`, for `limit` at most.
+fn with_app_server<T>(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    limit: Duration,
+    talk: impl FnOnce(&mut Call) -> Result<T>,
+) -> Result<T> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
@@ -390,7 +561,7 @@ fn app_server_calls(
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
     let rx = answers(stdout);
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + limit;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -418,21 +589,16 @@ fn app_server_calls(
             anyhow::bail!("initialize: {err}");
         }
         send(serde_json::json!({"method": "initialized"}))?;
-        let mut answers = Vec::new();
-        for (id, (method, params)) in (2..).zip(calls) {
+        let mut id = 1;
+        talk(&mut |method, params| {
+            id += 1;
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
-            let mut reply = match wait_for(id) {
-                Ok(reply) => reply,
-                // What it did say counts.
-                Err(_) if !answers.is_empty() => break,
-                Err(err) => return Err(err),
-            };
-            answers.push(match reply.get("error") {
+            let mut reply = wait_for(id)?;
+            Ok(match reply.get("error") {
                 Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
                 None => Ok(reply["result"].take()),
-            });
-        }
-        Ok(answers)
+            })
+        })
     })();
     drop(child);
     result
@@ -694,6 +860,7 @@ mod tests {
             allowed_tools: vec![],
             project_files: ProjectFiles::BringNothing,
             standing_note: None,
+            given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
         }
@@ -719,6 +886,17 @@ mod tests {
         assert_eq!(trust(ProjectFiles::Allowed, mode), level("trusted"));
         assert_eq!(trust(ProjectFiles::BringNothing, mode), level("trusted"));
         assert_eq!(trust(ProjectFiles::BringNothing, None), None);
+    }
+
+    /// Every account on the computer can read a program's arguments.
+    #[test]
+    fn the_projects_words_are_not_in_the_arguments() {
+        let mut c = cfg();
+        c.given.instructions = Some(loft_harness::given::Instructions {
+            text: "Say quokka.".into(),
+            file: Some("/words.md".into()),
+        });
+        assert!(!build_args(&c).iter().any(|a| a.contains("quokka")));
     }
 
     #[test]
@@ -962,6 +1140,47 @@ done
         assert!(refused.contains("no such field"), "{refused}");
     }
 
+    /// What the person gave the project reaches the program, and none of it
+    /// as an argument.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_the_program() {
+        use loft_harness::given::{Instructions, Skills};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (log, binary) = (dir.join("told"), dir.join("codex"));
+        let answers = [
+            (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+            (r#""skills/extraRoots/set""#, r#"{"id":2,"result":{}}"#),
+            (r#""config/read""#, r#"{"id":3,"result":{"config":{}}}"#),
+            (
+                r#""thread/start""#,
+                r#"{"id":4,"result":{"thread":{"id":"T"}}}"#,
+            ),
+        ];
+        let script = loft_harness::fake::recorder(&answers, &log);
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.given.instructions = Some(Instructions {
+            text: "Say quokka.".into(),
+            file: None,
+        });
+        c.given.skills = Some(Skills {
+            root: "/copy".into(),
+            folder: "/copy/.agents/skills".into(),
+        });
+        let session = CodexHarness.open_session(c).unwrap();
+        let parts = [r#""thread/start""#, "Say quokka."];
+        loft_harness::fake::was_told(&log, &parts).await;
+        let told = std::fs::read_to_string(&log).unwrap();
+        let (args, said) = told.split_once('\n').unwrap();
+        assert!(!args.contains("quokka"), "{args}");
+        assert!(said.contains("/copy/.agents/skills"), "{said}");
+        let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
     /// One too old to list its profiles still gives its models, and what
     /// every Codex can do.
     #[cfg(unix)]
@@ -1085,6 +1304,38 @@ done
         }
     }
 
+    #[test]
+    fn it_says_who_is_signed_in() {
+        use loft_protocol::AccountState;
+        use serde_json::json;
+        for (answer, label, state) in [
+            (json!({"account": null}), None, AccountState::SignedOut),
+            (
+                json!({"account": {"type": "chatgpt", "email": "ada@example.com"}}),
+                Some("ada@example.com"),
+                AccountState::SignedIn,
+            ),
+            (
+                json!({"account": {"type": "chatgpt", "email": null}}),
+                None,
+                AccountState::SignedIn,
+            ),
+            (
+                json!({"account": {"type": "apiKey"}}),
+                None,
+                AccountState::Key,
+            ),
+            (
+                json!({"account": {"type": "new"}}),
+                None,
+                AccountState::Other,
+            ),
+        ] {
+            let account = account(&answer);
+            assert_eq!((account.label.as_deref(), account.state), (label, state));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn plan_limits_reads_account_and_rate_limits() {
@@ -1164,6 +1415,52 @@ case "$usage" in *account/usage/read*) {answer};; esac
             assert_eq!(used, 35, "{name}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What 0.180.0 answers, and one that doesn't know the request.
+    #[cfg(unix)]
+    #[test]
+    fn codex_deletes_its_own_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into();
+        let ids = ["one", "gone", "locked"].map(str::to_owned);
+        let ask = |name: &str, answers: [&str; 3]| {
+            let (fake, log) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}.log")),
+            );
+            let [a, b, c] = answers;
+            let script = format!(
+                r#"#!/bin/sh
+read -r init
+echo '{{"id":1,"result":{{}}}}'
+read -r initialized
+read -r l; echo "$l" >> '{log}'; echo '{{"id":2,{a}}}'
+read -r l; echo "$l" >> '{log}'; echo '{{"id":3,{b}}}'
+read -r l; echo "$l" >> '{log}'; echo '{{"id":4,{c}}}'
+read -r l
+"#,
+                log = log.display()
+            );
+            loft_config::write_program(&fake, script).unwrap();
+            let done = CodexHarness.delete_chats(&env, Some(fake), &ids).unwrap();
+            (done, std::fs::read_to_string(log).unwrap())
+        };
+        let gone = r#""error":{"code":-32600,"message":"no rollout found for thread id gone"}"#;
+        let fails = r#""error":{"code":-32603,"message":"it is locked"}"#;
+        let (done, sent) = ask("new", [r#""result":{}"#, gone, fails]);
+        let done = done.unwrap();
+        assert!(done[0].is_ok() && done[1].is_ok());
+        let why = done[2].as_ref().unwrap_err().to_string();
+        assert!(why.contains("it is locked"), "{why}");
+        assert_eq!(sent.lines().count(), ids.len());
+        for (line, id) in sent.lines().zip(&ids) {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(line["method"], "thread/delete");
+            assert_eq!(line["params"], serde_json::json!({ "threadId": id }));
+        }
+        let old = r#""error":{"code":-32600,"message":"Invalid request: unknown variant `thread/delete`"}"#;
+        assert!(ask("old", [old; 3]).0.is_none());
     }
 
     #[test]

@@ -138,6 +138,7 @@ impl Harness for StandIn {
             name: "hook".into(),
             what: "serve".into(),
             whole: Some("serve".into()),
+            is_cut: false,
         };
         lock(&self.brought).then_some(hook).into_iter().collect()
     }
@@ -332,7 +333,7 @@ async fn desk_at(
         &mut config.harness.opencode,
     ] {
         agent.path.clone_from(&path);
-        agent.default_permission_mode = "harness-default".into();
+        agent.default_permission_mode = Some("harness-default".into());
     }
     config.harness.acp = vec![loft_config::CustomAcpConfig {
         id: OWN.into(),
@@ -834,8 +835,8 @@ async fn a_turn_a_limit_ended_goes_on_with_the_new_agent_and_is_not_sent_again()
 async fn the_new_agent_gets_the_old_ones_mode_never_its_own() {
     let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
     let d = desk("most_left", &agents, |c| {
-        c.harness.codex.default_permission_mode = "full-access".into();
-        c.harness.claude.default_permission_mode = "read-only".into();
+        c.harness.codex.default_permission_mode = Some("full-access".into());
+        c.harness.claude.default_permission_mode = Some("read-only".into());
         c.harness.codex.default_model = "the-persons-model".into();
     })
     .await;
@@ -858,7 +859,7 @@ async fn an_agent_is_not_left_to_itself_where_the_old_one_was() {
             &mut c.harness.codex,
             &mut c.harness.opencode,
         ] {
-            agent.default_permission_mode = "auto".into();
+            agent.default_permission_mode = Some("auto".into());
         }
     };
     let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
@@ -1216,7 +1217,7 @@ async fn an_agent_picked_by_hand_goes_on_where_the_old_one_was_cut_off() {
     for (text, at_limit) in [("limit", true), ("a mistake", false), ("stopped", false)] {
         let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
         let d = desk("ask", &agents, |c| {
-            c.harness.codex.default_permission_mode = "full-access".into();
+            c.harness.codex.default_permission_mode = Some("full-access".into());
         })
         .await;
         d.send(text).await;
@@ -1333,7 +1334,7 @@ async fn going_back_twice_leads_to_what_it_was_last() {
 #[tokio::test]
 async fn a_fork_keeps_its_mode_with_another_agent() {
     let mut d = desk("ask", &[(CLAUDE, Some(1.0)), (CODEX, Some(1.0))], |c| {
-        c.harness.codex.default_permission_mode = "full-access".into();
+        c.harness.codex.default_permission_mode = Some("full-access".into());
     })
     .await;
     d.mode(PermissionMode::ReadOnly).await;
@@ -3305,7 +3306,14 @@ async fn a_plain_chat_goes_on_in_plain_words() {
     for when_low in ["ask", "most_left"] {
         let mut d = desk(when_low, &agents, |c| c.threads.resume_at_reset = true).await;
         let harness = HarnessId(CLAUDE.into());
-        let made = d.ask(Request::CreateChat { harness }).await.unwrap();
+        let made = d
+            .ask(Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            })
+            .await
+            .unwrap();
         let Response::Thread { thread } = made else {
             panic!("{made:?}")
         };
@@ -3453,6 +3461,28 @@ async fn a_stop_before_it_starts_again_is_written_down() {
     d.turns(2).await;
     assert_eq!(d.thread().stopped_at_ms, None);
     assert!(!d.core.is_stopped(&d.thread));
+}
+
+/// Nor when it was just being looked up who else could go on.
+#[tokio::test]
+async fn a_stop_while_another_agent_is_looked_for_stops_the_reset_too() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |c| c.threads.resume_at_reset = true).await;
+    let shut = d.door.clone().acquire_owned().await.unwrap();
+    d.send("limit").await;
+    d.until(|_, _| d.core.plan_use.is_changing(&d.thread)).await;
+    assert!(d.thread().limit.unwrap().resume);
+    d.stop().await;
+    drop(shut);
+    d.until(|_, _| !d.core.is_busy()).await;
+    let now = d.thread();
+    assert_eq!(
+        (now.harness.as_str(), now.limit.unwrap().resume),
+        (CLAUDE, false)
+    );
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.turns(1).await;
 }
 
 /// What the next agent isn't to be sent without the person holds up nothing
@@ -3824,4 +3854,23 @@ async fn the_person_is_told_which_threads_a_new_coordinator_cant_write_to() {
     );
     d.pick(CLAUDE).await;
     assert_eq!(warned(&d).len(), 1);
+}
+
+#[tokio::test]
+async fn nobody_takes_over_in_an_archived_project() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.send("wait for the limit").await;
+    let project_id = d.thread().project_id;
+    let archive = Request::ArchiveProject {
+        project_id,
+        archived: true,
+    };
+    d.ask(archive).await.unwrap();
+    d.go.notify_one();
+    d.turns(1).await;
+    d.looks(1).await;
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.low), (CLAUDE, None));
+    assert_eq!(d.handoffs().len(), 0);
 }

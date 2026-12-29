@@ -44,8 +44,8 @@ project: p20: A project needs a name. // Mac: RemoteHostProjects.swift, add
 project: p20 done | {"op":"rename_project","project_id":"ab12cd34-0000-4000-8000-000000000002","name":"B"} // Mac: RemoteHostProjects.swift, change .rename
 project: p20 done | {"op":"remove_project","project_id":"ab12cd34-0000-4000-8000-000000000002"} // Mac: RemoteHostProjects.swift, change .remove
 project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder
-project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
-project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
+project: p20 done | {"op":"mute_project","project_id":"ab12cd34-0000-4000-8000-000000000002","is_muted":true} // Mac: RemoteHostProjectSettings.swift, .mute
+project: p20 done | {"op":"archive_project","project_id":"ab12cd34-0000-4000-8000-000000000002","archived":true} // Mac: RemoteHostProjects.swift, change .archive
 project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
 project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
 project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .lookForAgents

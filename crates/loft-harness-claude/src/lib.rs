@@ -2,18 +2,20 @@
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 
+mod earlier;
 mod pay;
 mod project_files;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::given::{SkillsIn, Words};
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
-    SessionConfig, SessionEnds, SessionHandle,
+    SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
@@ -49,6 +51,14 @@ impl Harness for ClaudeHarness {
             native_fork: true,
             compact: true,
             inject_history: false,
+        }
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            instructions: Some(Words::Text),
+            skills: Some(SkillsIn::Claude),
+            folders: true,
         }
     }
 
@@ -140,6 +150,51 @@ impl Harness for ClaudeHarness {
         project_files::find(cwd, env)
     }
 
+    fn folder_files(
+        &self,
+        folder: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+        args: &[String],
+    ) -> Vec<Brought> {
+        match has_own_settings(args) {
+            true => project_files::of_a_folder(folder, env),
+            // It may work there, and takes nothing from it.
+            false => Vec::new(),
+        }
+    }
+
+    fn skill_files(
+        &self,
+        root: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::of_a_folder(root, env)
+    }
+
+    fn earlier_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(env, after)
+    }
+
+    fn goes_on_elsewhere(&self) -> bool {
+        true
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        id: &str,
+        _cwd: &Path,
+        _files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(env, id)
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);
@@ -170,6 +225,7 @@ impl Harness for ClaudeHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let mut t = Translator::new();
+        t.instructions = instructions(&cfg);
         t.given = pay::Given::of(&cfg.env);
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
@@ -423,11 +479,84 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     if let Some(folder) = &cfg.private_dir {
         args.extend(["--disallowedTools".into(), keep_out_of(folder)]);
     }
+    // Claude Code takes skills, commands and plugins from a folder added by
+    // an argument, also those written there later. By its settings it only
+    // may work there. But it takes one `--settings`.
+    let mut settings = serde_json::Map::new();
+    let folders = cfg.given.folders.iter();
+    let folders: Vec<_> = folders.map(|f| f.to_string_lossy().into_owned()).collect();
+    let mut added: Vec<_> = (cfg.given.skills.iter())
+        .map(|skills| skills.root.to_string_lossy().into_owned())
+        .collect();
+    if has_own_settings(&cfg.extra_args) {
+        added.extend(folders);
+    } else if !folders.is_empty() {
+        let folders = serde_json::json!({ "additionalDirectories": folders });
+        settings.insert("permissions".into(), folders);
+    }
+    for folder in added {
+        args.extend(["--add-dir".into(), folder]);
+    }
     args.extend(cfg.extra_args.iter().cloned());
     if cfg.project_files == ProjectFiles::LeftOut {
-        args.extend(project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args));
+        match project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args) {
+            project_files::LeftOut::Servers(names) => {
+                settings.insert("disabledMcpjsonServers".into(), names.into());
+            }
+            project_files::LeftOut::All => {
+                // All added folders' skills go with the project's settings,
+                // so those the person gave come another way (as
+                // `.claude:<name>`).
+                if let Some(dot) = (cfg.given.skills.as_ref()).and_then(|s| s.folder.parent()) {
+                    args.extend(["--plugin-dir".into(), dot.to_string_lossy().into_owned()]);
+                }
+                args.extend(["--setting-sources".into(), "user".into()]);
+            }
+        }
+    }
+    if !settings.is_empty() {
+        let settings = serde_json::Value::Object(settings).to_string();
+        args.extend(["--settings".into(), settings]);
     }
     args
+}
+
+/// Whether the person has settings for every chat in the arguments they
+/// start Claude Code with.
+fn has_own_settings(args: &[String]) -> bool {
+    let is = |arg: &String| arg == "--settings" || arg.starts_with("--settings=");
+    args.iter().any(is)
+}
+
+/// The project's instructions, after what the person adds to every chat by
+/// an argument of their own: Claude Code takes one or the other.
+fn instructions(cfg: &SessionConfig) -> Option<String> {
+    const TEXT: &str = "--append-system-prompt";
+    const FILE: &str = "--append-system-prompt-file";
+    let ours = &cfg.given.instructions.as_ref()?.text;
+    let mut theirs = None;
+    let mut args = cfg.extra_args.iter();
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if name != TEXT && name != FILE {
+            continue;
+        }
+        let Some(value) = value.or_else(|| args.next().map(String::as_str)) else {
+            break;
+        };
+        // (It doesn't start with a file it can't read.)
+        theirs = match name {
+            TEXT => Some(value.to_owned()),
+            _ => std::fs::read_to_string(cfg.cwd.join(value)).ok(),
+        };
+    }
+    Some(match theirs {
+        Some(theirs) => format!("{theirs}\n\n{ours}"),
+        None => ours.clone(),
+    })
 }
 
 /// The rule that keeps Claude Code out of a folder, in every mode: its file
@@ -732,6 +861,7 @@ mod tests {
             allowed_tools: vec![],
             project_files: ProjectFiles::BringNothing,
             standing_note: None,
+            given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
         }
@@ -808,6 +938,122 @@ mod tests {
         for files in [ProjectFiles::BringNothing, ProjectFiles::Allowed] {
             assert_eq!(args(files).last().unwrap(), "user,project");
         }
+    }
+
+    #[test]
+    fn the_projects_own_skills_stay_when_its_settings_are_left_out() {
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join(".mcp.json");
+        std::fs::write(&file, r#"{"mcpServers": {"one": {"command": "x"}}}"#).unwrap();
+        let mut c = cfg();
+        c.cwd = project.path().into();
+        c.project_files = ProjectFiles::LeftOut;
+        c.given.skills = Some(loft_harness::given::Skills {
+            root: "/copy".into(),
+            folder: "/copy/.claude/skills".into(),
+        });
+        let has = |c: &SessionConfig, args: &[&str]| {
+            let all = build_args(c);
+            all.windows(args.len()).any(|some| some == args)
+        };
+        // Without a server alone it still reads what else is there.
+        assert!(has(&c, &["--add-dir", "/copy"]));
+        assert!(!has(&c, &["--plugin-dir"]));
+        std::fs::write(&file, "{not json").unwrap();
+        assert!(has(&c, &["--setting-sources", "user"]));
+        assert!(has(&c, &["--plugin-dir", "/copy/.claude"]));
+        c.given.skills = None;
+        assert!(!has(&c, &["--plugin-dir"]));
+    }
+
+    #[test]
+    fn a_folder_the_person_gave_is_only_to_work_in() {
+        let project = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.cwd = project.path().into();
+        c.given.folders = vec!["/one".into(), "/two".into()];
+        let settings = |c: &SessionConfig| -> Vec<serde_json::Value> {
+            let args = build_args(c);
+            let mut all = args.windows(2).filter(|two| two[0] == "--settings");
+            let parsed = |two: &[String]| serde_json::from_str(&two[1]).unwrap();
+            all.by_ref().map(parsed).collect()
+        };
+        let folders = serde_json::json!({ "additionalDirectories": ["/one", "/two"] });
+        assert_eq!(
+            settings(&c),
+            [serde_json::json!({ "permissions": folders })]
+        );
+        assert!(!build_args(&c).contains(&"--add-dir".to_owned()));
+        let files = |args: &[String]| {
+            std::fs::create_dir_all(project.path().join(".claude/commands")).unwrap();
+            let text = "---\nhooks: 1\n---\n";
+            std::fs::write(project.path().join(".claude/commands/a.md"), text).unwrap();
+            ClaudeHarness.folder_files(project.path(), &c.env, args)
+        };
+        assert_eq!(files(&[]), []);
+        // With settings of the person's own there is only the other way.
+        let own = vec!["--settings".to_owned(), "{}".to_owned()];
+        assert_eq!(files(&own).len(), 1);
+        std::fs::remove_dir_all(project.path().join(".claude")).unwrap();
+        c.extra_args = own;
+        assert_eq!(settings(&c), [serde_json::json!({})]);
+        let args = build_args(&c);
+        for folder in ["/one", "/two"] {
+            assert!(args.windows(2).any(|two| two == ["--add-dir", folder]));
+        }
+        // A server left out by its name stands with them.
+        c.extra_args = Vec::new();
+        c.project_files = ProjectFiles::LeftOut;
+        let server = r#"{"mcpServers": {"one": {"command": "x"}}}"#;
+        std::fs::write(project.path().join(".mcp.json"), server).unwrap();
+        let all = settings(&c);
+        assert_eq!(all.len(), 1);
+        let off = all[0]["disabledMcpjsonServers"].as_array().unwrap();
+        assert!(off.contains(&"one".into()));
+        assert_eq!(all[0]["permissions"], folders);
+    }
+
+    /// Every account on the computer can read a program's arguments.
+    #[test]
+    fn the_projects_words_are_not_in_the_arguments() {
+        let mut c = cfg();
+        c.given.instructions = Some(loft_harness::given::Instructions {
+            text: "Say quokka.".into(),
+            file: Some("/words.md".into()),
+        });
+        assert_eq!(build_args(&c), build_args(&cfg()));
+    }
+
+    #[test]
+    fn the_projects_words_come_after_the_persons_own() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("mine.md"), "From a file.").unwrap();
+        let said = |args: &[&str], ours: Option<&str>| {
+            let mut c = cfg();
+            c.cwd = folder.path().into();
+            c.extra_args = args.iter().map(|arg| (*arg).to_owned()).collect();
+            c.given.instructions = ours.map(|text| loft_harness::given::Instructions {
+                text: text.into(),
+                file: None,
+            });
+            instructions(&c)
+        };
+        let ours = Some("Ours.");
+        for (args, text) in [
+            (&["--verbose"][..], "Ours."),
+            (&["--append-system-prompt", "Mine."], "Mine.\n\nOurs."),
+            (&["--append-system-prompt=a=b", "--verbose"], "a=b\n\nOurs."),
+            (
+                &["--append-system-prompt-file", "mine.md"],
+                "From a file.\n\nOurs.",
+            ),
+            (&["--append-system-prompt-file=none.md"], "Ours."),
+            (&["--append-system-prompt"], "Ours."),
+        ] {
+            assert_eq!(said(args, ours).as_deref(), Some(text), "{args:?}");
+        }
+        // Without ours, theirs stays the program's own business.
+        assert_eq!(said(&["--append-system-prompt", "Mine."], None), None);
     }
 
     #[test]
@@ -1127,6 +1373,47 @@ esac; done
             let _ = session.commands.send(SessionCommand::Shutdown);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the person gave the project reaches the program: the words where
+    /// only it reads them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_the_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (log, binary) = (dir.join("told"), dir.join("claude"));
+        let script = loft_harness::fake::recorder(&[], &log);
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.given = loft_harness::Given {
+            instructions: Some(loft_harness::given::Instructions {
+                text: "Say quokka.".into(),
+                file: None,
+            }),
+            folders: vec!["/docs".into()],
+            skills: Some(loft_harness::given::Skills {
+                root: "/copy".into(),
+                folder: "/copy/.claude/skills".into(),
+            }),
+        };
+        let session = ClaudeHarness.open_session(c).unwrap();
+        loft_harness::fake::was_told(&log, &[r#""initialize""#]).await;
+        let told = std::fs::read_to_string(&log).unwrap();
+        let (args, said) = told.split_once('\n').unwrap();
+        assert!(args.contains("--add-dir /copy"), "{args}");
+        assert!(
+            args.contains(r#""additionalDirectories":["/docs"]"#),
+            "{args}"
+        );
+        assert!(!args.contains("quokka"), "{args}");
+        let first = said.lines().next().unwrap();
+        let first: serde_json::Value = serde_json::from_str(first).unwrap();
+        let words = &first["request"]["appendSystemPrompt"];
+        assert_eq!(words, "Say quokka.", "{first}");
+        let _ = session.commands.send(SessionCommand::Shutdown);
     }
 
     #[cfg(unix)]

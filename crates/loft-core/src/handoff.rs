@@ -641,6 +641,7 @@ mod tests {
             title: "Greet".into(),
             harness: loft_protocol::HarnessId::claude(),
             cwd: "/r".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,
@@ -665,6 +666,8 @@ mod tests {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -673,6 +676,7 @@ mod tests {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         };
         let items = vec![
             item(ItemBody::UserMessage {

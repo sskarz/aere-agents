@@ -20,6 +20,8 @@ pub enum Problem {
     PersonWroteThere(ThreadId),
     MessageGone,
     AgentNotSetUp(Agent),
+    /// The one that the project's threads run on.
+    OwnAgentNotSetUp(Agent),
     ThreadsFull,
     /// The coordinator started so many since the person last wrote.
     StartedTooMany,
@@ -120,6 +122,11 @@ impl Problem {
             Self::AgentNotSetUp(agent) => format!(
                 "{} isn't set up on this computer. Pick another agent, or ask the person to set it up in Aere.",
                 agent.name()
+            ),
+            Self::OwnAgentNotSetUp(agent) => format!(
+                "{} is this project's agent for threads, and it isn't set up on this computer. Don't use another one: \
+                 ask the person.",
+                agent.title()
             ),
             Self::ThreadsFull => format!(
                 "This project already has {threads} threads, the most at once. Wait for one to be resolved, or message \

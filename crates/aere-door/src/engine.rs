@@ -4,8 +4,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::{
-    ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId, PermissionMode,
-    Project, ProjectId, Request, Response, RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
+    ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId, NewIcon,
+    PermissionMode, Project, ProjectId, Request, Response, RuntimeRequest, Snapshot, Thread,
+    ThreadId, Topic,
 };
 use uuid::Uuid;
 
@@ -19,13 +20,8 @@ pub trait Engine: Send + Sync + 'static {
     /// answered as it is. No project: a chat outside all of them.
     fn new_chat(&self, new: NewChat) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>>;
 
-    /// The same for a project. `path` was looked at.
-    fn new_project(
-        &self,
-        id: ProjectId,
-        path: String,
-        name: Option<String>,
-    ) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>>;
+    /// The same for a project.
+    fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>>;
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>>;
 
@@ -110,6 +106,20 @@ pub struct NewChat {
     pub id: ThreadId,
     pub project: Option<ProjectId>,
     pub agent: HarnessId,
+    /// For a chat outside projects: the folder it works in, which was looked at. `None`: one of its own.
+    pub folder: Option<String>,
+    /// In a copy of that folder, if it is a git project.
+    pub is_own_copy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewProject {
+    pub id: ProjectId,
+    pub name: String,
+    /// It was looked at. A project needs none.
+    pub folder: Option<String>,
+    /// `None`: one that the engine picks.
+    pub icon: Option<NewIcon>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

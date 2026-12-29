@@ -2,6 +2,7 @@ mod chats;
 mod devices;
 pub mod fake;
 mod machines;
+mod mirror;
 mod over_tcp;
 mod projects;
 mod reach;

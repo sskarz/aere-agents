@@ -20,15 +20,18 @@ aere-fetch = { path = "crates/aere-fetch" }
 aere-programs = { path = "crates/aere-programs" }
 aere-reader = { path = "crates/aere-reader" }
 aere-secure = { path = "crates/aere-secure" }
+aere-servers = { path = "crates/aere-servers" }
 aere-door = { path = "crates/aere-door" }
 aere-artifacts = { path = "crates/aere-artifacts" }
 aere-tools = { path = "crates/aere-tools" }
 aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
+aere-kit = { path = "crates/aere-kit" }
 aere-notes = { path = "crates/aere-notes" }
 aere-ink = { path = "crates/aere-ink" }
 aere-limits = { path = "crates/aere-limits" }
 aere-cue = { path = "crates/aere-cue" }
+aere-box = { path = "crates/aere-box" }
 aere-steps = { path = "crates/aere-steps" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
@@ -206,3 +209,6 @@ ghostty-vt-sys = { path = "vendor/ghostty-vt-sys" }
 # zbus 5 with RUSTSEC-2026-0724 fixed, which zbus fixed in 6.9 only; GPUI needs
 # 5 (vendor/zbus/AERE.md).
 zbus = { path = "vendor/zbus" }
+# markdown 1 without two panics that an agent's answer could end the app with
+# (vendor/markdown/AERE.md).
+markdown = { path = "vendor/markdown" }

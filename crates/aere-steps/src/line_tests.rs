@@ -8,6 +8,8 @@ const BEGAN: i64 = 1_000_000;
 struct Turn {
     line: Line,
     runs: Vec<Running>,
+    /// The next playful words, the last one first; then always the same.
+    playful: Vec<&'static str>,
     /// Milliseconds into the turn.
     looked: i64,
     next: i64,
@@ -25,7 +27,8 @@ fn named(kind: Kind, input: &Value) -> Words {
 impl Turn {
     fn look(&mut self, now: i64) {
         self.looked = now;
-        self.next = self.line.look(BEGAN + now, &self.runs, BEGAN) - BEGAN;
+        let playful = || self.playful.pop().unwrap_or("Working");
+        self.next = self.line.look(BEGAN + now, &self.runs, BEGAN, playful) - BEGAN;
         assert!(self.next > now, "it looks again and again");
     }
 
@@ -234,7 +237,63 @@ fn a_clock_that_was_put_back_does_no_harm() {
             words: named(Kind::Read, &json!({ "file_path": "a.rs" })),
             began,
         };
-        assert!(line.look(BEGAN, &[step], began) > BEGAN);
-        assert!(line.look(BEGAN + 9000, &[], began) > BEGAN);
+        assert!(line.look(BEGAN, &[step], began, || "Working") > BEGAN);
+        assert!(line.look(BEGAN + 9000, &[], began, || "Working") > BEGAN);
     }
+}
+
+#[test]
+fn playful_words_stay_four_seconds_and_come_anew_after_a_step() {
+    let mut turn = Turn {
+        playful: vec!["d", "c", "b", "a"],
+        ..Turn::default()
+    };
+    assert_eq!(turn.at(0), "a");
+    assert_eq!(turn.at(3999), "a 3");
+    assert_eq!(turn.at(4000), "b 4");
+    assert_eq!(turn.at(7999), "b 7");
+    assert_eq!(turn.at(8000), "c 8");
+    turn.reads(8900, "a.rs");
+    turn.ends(9800, "a.rs");
+    assert_eq!(turn.at(11_100), "d 11");
+    assert_eq!(turn.at(15_099), "d 15");
+    assert!(turn.playful.is_empty());
+    let shown = turn.line.shown().unwrap();
+    assert!(shown.is_by_hand && !shown.is_still);
+}
+
+#[test]
+fn words_that_were_never_seen_do_not_shorten_the_next() {
+    let mut turn = Turn {
+        playful: vec!["c", "b", "a"],
+        ..Turn::default()
+    };
+    assert_eq!(turn.at(0), "a");
+    let input = json!({ "description": "Look around" });
+    turn.starts(1000, "h", Kind::Helper, &input);
+    // A helper that is done is over, but no sentence goes within a blink: "b" comes too early.
+    turn.ends(1100, "h");
+    assert_eq!(turn.at(1799), "A helper is looking around");
+    assert_eq!(turn.at(1800), "c");
+    assert!(turn.playful.is_empty());
+    assert_eq!(turn.at(5799), "c 5");
+    assert_eq!(turn.at(5800), "Working 5");
+}
+
+#[test]
+fn waiting_is_said_at_once_without_a_clock_and_so_is_what_follows() {
+    let mut turn = Turn::default();
+    turn.reads(1000, "a.rs");
+    turn.line.waits(BEGAN + 1100, "Waiting for you");
+    let shown = turn.line.shown().unwrap();
+    assert_eq!(shown.verb, "Waiting for you");
+    assert!(shown.is_still && !shown.is_by_hand);
+    assert_eq!(shown.clock(BEGAN + 60_000), None);
+    // A blink later it goes on.
+    turn.look(1200);
+    assert_eq!(turn.at(1200), "Reading a.rs");
+    turn.line.waits(BEGAN + 1300, "Waiting for you");
+    turn.runs.clear();
+    turn.look(5000);
+    assert_eq!(turn.at(5000), "Working 5");
 }

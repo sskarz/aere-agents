@@ -52,6 +52,7 @@ ids_uuid!(PageId);
 ids_uuid!(AutomationId);
 ids_uuid!(ArtifactId);
 ids_uuid!(ArtifactCommentId);
+ids_uuid!(DeletionId);
 
 /// Which harness drives a thread: `claude`, `codex`, `opencode`, `antigravity`, `kiro`, `copilot`, …
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -29,6 +29,10 @@ pub struct Question {
     pub allows_other: bool,
     /// Typed into a field that hides it, and never shown in a card.
     pub is_secret: bool,
+    /// What is typed goes to no agent: that machine writes it where the first line of `text` says, and wrote that line itself. Only then may
+    /// an app show that line as the place: any other words here are the agent's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_stored: Option<bool>,
     /// Who really asks, when it isn't the agent itself: an MCP server. Its answers are never shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -60,6 +64,7 @@ impl Question {
             allows_other: options.is_empty(),
             options,
             is_secret: false,
+            is_stored: None,
             source: None,
             earlier_answer: None,
             answered_before: None,

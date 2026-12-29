@@ -20,6 +20,12 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use web_time::Instant;
 
+mod closing;
+pub(crate) mod deleting;
+mod named_projects;
+mod notices;
+mod unread;
+
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// A message on its way out of the composer: what was typed, and the
@@ -61,8 +67,9 @@ fn is_card(item: &loft_protocol::Item) -> bool {
 /// What of a turn's `work` stays in view while it is folded under "Worked
 /// for …": what the user said along the way (a steer is part of the
 /// conversation, not of the agent's work), agents still at work, views
-/// the agent drew (they are part of its answer, not a step towards it), and
-/// what came from the project's threads meanwhile.
+/// the agent drew (they are part of its answer, not a step towards it),
+/// what the user answered to its questions, and what came from the
+/// project's threads meanwhile.
 fn shown_when_folded(
     items: &[loft_protocol::Item],
     work: &[usize],
@@ -72,7 +79,12 @@ fn shown_when_folded(
         .copied()
         .filter(|&i| {
             let item = &items[i];
-            is_said(item) || is_card(item) || crate::view::is_view(item) || still_running(i)
+            let is_asked = crate::ask::is_question(item);
+            is_said(item)
+                || is_card(item)
+                || is_asked
+                || crate::view::is_view(item)
+                || still_running(i)
         })
         .collect()
 }
@@ -165,6 +177,14 @@ mod steer_tests {
         // An agent still running stays too, in order.
         assert_eq!(shown_when_folded(&items, &work, |i| i == 3), [2, 3]);
         assert!(shown_when_folded(&items, &[1, 3], |_| false).is_empty());
+        // And what they answered to a question.
+        let mut asked = items.clone();
+        asked[3].body = serde_json::from_value(serde_json::json!({
+            "kind": "tool_call", "tool": "AskUserQuestion", "tool_kind": "other", "title": "", "input": {},
+            "output": null, "is_error": false,
+        }))
+        .unwrap();
+        assert_eq!(shown_when_folded(&asked, &[1, 3], |_| false), [3]);
     }
 
     #[test]
@@ -221,17 +241,14 @@ mod steer_tests {
     /// The rows of a running turn, and what is behind its line.
     fn live(
         items: &[Item],
-        open: Option<bool>,
+        open: bool,
         expanded: &HashMap<ItemId, bool>,
-        asks: &[usize],
     ) -> (Vec<Row>, Vec<usize>) {
         let work: Vec<usize> = (0..items.len()).collect();
         let units = build_work_units(items, &work);
         let turn = items[0].turn_id.clone().unwrap();
         let mut rows = Vec::new();
-        let behind = push_live_rows(&mut rows, items, &turn, units, open, expanded, |i| {
-            asks.contains(&i)
-        });
+        let behind = push_live_rows(&mut rows, items, &turn, units, open, expanded);
         (rows, behind)
     }
 
@@ -247,10 +264,10 @@ mod steer_tests {
         items.push(thought(&turn, "Step 5", ItemStatus::InProgress));
         let none = HashMap::new();
         let all: Vec<usize> = (0..items.len()).collect();
-        assert_eq!(live(&items, Some(false), &none, &[]), (vec![], all.clone()));
+        assert_eq!(live(&items, false, &none), (vec![], all.clone()));
 
         // Opened: all of them over the line, on one rail.
-        let (rows, behind) = live(&items, Some(true), &none, &[]);
+        let (rows, behind) = live(&items, true, &none);
         assert!(behind.is_empty());
         assert_eq!(rows.len(), 6);
         for (i, row) in rows.iter().enumerate() {
@@ -260,13 +277,6 @@ mod steer_tests {
                 "{row:?}"
             );
         }
-
-        // While it waits for an answer there is no line to be behind.
-        let (rows, behind) = live(&items, None, &none, &[]);
-        assert!(behind.is_empty());
-        assert!(
-            matches!(&rows[..], [Row::WorkRollup { steps, expanded: false, .. }] if *steps == all)
-        );
     }
 
     #[test]
@@ -282,7 +292,7 @@ mod steer_tests {
             thought(&turn, "s", ItemStatus::Completed),
             tool(&turn, ToolKind::Command, ItemStatus::Completed),
         ];
-        let (rows, behind) = live(&items, Some(false), &HashMap::new(), &[]);
+        let (rows, behind) = live(&items, false, &HashMap::new());
         assert_eq!(behind, [5, 6]);
         let [
             Row::WorkRollup { key, steps, .. },
@@ -297,7 +307,7 @@ mod steer_tests {
 
         // Opened, they stand under their line, and those behind the last stay there.
         let opened = HashMap::from([(key.clone(), true)]);
-        let (rows, behind) = live(&items, Some(false), &opened, &[]);
+        let (rows, behind) = live(&items, false, &opened);
         assert_eq!(behind, [5, 6]);
         assert!(matches!(rows[0], Row::WorkRollup { expanded: true, .. }));
         assert!(matches!(
@@ -359,36 +369,6 @@ mod steer_tests {
         // Helpers are named while nothing else runs.
         items.retain(|item| ![&server.id, &reads.id].contains(&&item.id));
         assert_eq!(named(&items), [(id(&helper), 7)]);
-    }
-
-    #[test]
-    fn a_step_that_asks_is_never_folded() {
-        use loft_protocol::ToolKind;
-        let turn = TurnId::new();
-        let items = vec![
-            thought(&turn, "s0", ItemStatus::Completed),
-            tool(&turn, ToolKind::Command, ItemStatus::Completed),
-            thought(&turn, "s1", ItemStatus::Completed),
-            tool(&turn, ToolKind::Command, ItemStatus::InProgress),
-            thought(&turn, "s2", ItemStatus::InProgress),
-        ];
-        for open in [Some(false), None] {
-            let (rows, behind) = live(&items, open, &HashMap::new(), &[3]);
-            assert!(
-                matches!(&rows[0], Row::WorkRollup { steps, .. } if steps[..] == [0, 1]),
-                "{rows:?}"
-            );
-            assert!(
-                matches!(&rows[1], Row::WorkStep { tools, .. } if tools[..] == [3]),
-                "{rows:?}"
-            );
-            match open {
-                Some(_) => assert_eq!((rows.len(), &behind[..]), (2, &[4][..])),
-                None => assert!(
-                    matches!(&rows[2..], [Row::WorkRollup { steps, .. }] if steps[..] == [4])
-                ),
-            }
-        }
     }
 
     /// The names and new values of what a move sets.
@@ -803,6 +783,10 @@ pub enum StoreEvent {
     },
     /// A note of the project was saved or deleted.
     NotesChanged { project_id: ProjectId },
+    /// What the person gave the project for its agents.
+    ProjectContextChanged { project_id: ProjectId },
+    /// What a project's threads may do without asking.
+    AllowedChanged { project_id: ProjectId },
     /// An artifact of the project, or a comment on one, was made, changed or
     /// deleted. `open_in`: its agent would like it open beside this chat.
     ArtifactsChanged {
@@ -849,15 +833,24 @@ pub enum StoreEvent {
         form: Entity<crate::ask::AskForm>,
         is_closed: bool,
     },
+    /// These are to be deleted, and Undo wouldn't bring everything back: ask first.
+    AskDelete { going: Vec<deleting::Going> },
+    /// The chat `from` went and `to` is in its place: what was typed there
+    /// goes on in this one.
+    TypedMeanwhile { from: ThreadId, to: ThreadId },
     /// Archiving needs confirmation (e.g. the worktree is dirty).
     ConfirmArchive { thread_id: ThreadId, reason: String },
-    /// Put queued message `id` back in the composer to edit it.
-    EditQueued { thread_id: ThreadId, id: u64 },
     /// A message couldn't be handed to the daemon: it is back in
     /// `AppStore::unsent` for the composer to take.
     Unsent { thread_id: ThreadId },
+    /// A message was: the chat's draft is gone with it, and what is in its message box by now has to be kept anew.
+    Sent { thread_id: ThreadId },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
+    /// A thread opened in the panel beside its project's coordinator.
+    OpenedBeside,
+    /// The person is done with the one that is open there.
+    DoneBeside,
     /// Open a terminal and run a command (e.g. 1-click agent CLI login).
     RunCommand(String),
     /// A computer of the person's own wants to come in, and no page for that
@@ -1060,6 +1053,12 @@ fn freedom((level, name): &ModePick) -> u8 {
     }
 }
 
+/// The chats of this computer's on the screen.
+pub(crate) struct Shown {
+    selected: Option<ThreadId>,
+    layout: Vec<Vec<ThreadId>>,
+}
+
 pub struct AppStore {
     /// What was picked under the box of a chat with no message yet.
     pub picked: HashMap<ThreadId, Picked>,
@@ -1072,10 +1071,16 @@ pub struct AppStore {
     pub browser_setup: crate::browser_setup::BrowserState,
     pub(crate) agent_setups: crate::agent_setup::Setups,
     pub(crate) machines: crate::settings::machines::Machines,
+    /// What is on the person's other machines.
+    pub(crate) other_machines: crate::workspace::machines::OtherMachines,
     /// Blank threads left for another folder, or made for a move that didn't
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
     set_aside: HashSet<ThreadId>,
+    /// The chats that were opened in this window (`store/closing.rs`).
+    opened: Vec<ThreadId>,
+    /// The chats' folder as it really is, once it is known.
+    chats_really: std::cell::OnceCell<std::path::PathBuf>,
     runtime: crate::host::Runtime,
     paths: Paths,
     /// The SSH host whose Agentloft this window shows; `None` for this
@@ -1110,6 +1115,7 @@ pub struct AppStore {
     pub folded_threads: std::collections::HashSet<ThreadId>,
     /// Projects pinned to the top (sidebar and pickers), in pin order.
     pub pinned_projects: Vec<ProjectId>,
+    chat_folders: named_projects::ChatFolders,
     /// Threads pinned to the top of the sidebar, in pin order.
     pub pinned_threads: Vec<ThreadId>,
     /// The GitHub account `gh` is signed in to: `None` = not asked yet,
@@ -1117,19 +1123,17 @@ pub struct AppStore {
     pub github_login: Option<Option<String>>,
     /// The next thread selected goes into a new pane (not the focused one).
     next_in_new_pane: bool,
-    selection_revision: u64,
+    pub(crate) selection_revision: u64,
     /// Commands an agent offers in a folder, asked without a session
-    /// (Codex's skills), by (harness, folder); `None` while asking.
-    pub commands: HashMap<(String, String), Option<Vec<loft_protocol::SlashCommandInfo>>>,
+    /// (Codex's skills), by (harness, folder, project): what one project may
+    /// start in a folder, another one may not. `None` while asking.
+    pub commands:
+        HashMap<(String, String, ProjectId), Option<Vec<loft_protocol::SlashCommandInfo>>>,
     /// Harness for new threads (the last one the user picked).
     pub default_harness: HarnessId,
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
-    /// The requests whose card was drawn in view in the last frame.
-    pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
-    /// The requests whose card was in view with its top at some time.
-    pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The requests' cards that take no press yet.
     pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
@@ -1143,8 +1147,15 @@ pub struct AppStore {
     pub unsent: HashMap<ThreadId, Vec<Outgoing>>,
     /// A fork is being prepared (worktree and inherited context).
     forking: bool,
-    /// Threads that finished a turn while not selected (sidebar dot).
+    /// Threads with something in them that nobody has seen, but those on this
+    /// window's screen (`store/unread.rs`).
     pub unread: std::collections::HashSet<ThreadId>,
+    /// The threads open beside their project's coordinator.
+    pub(crate) beside: crate::project::thread_panel::Beside,
+    /// What this window closed, to open it again.
+    closed: closing::Closed,
+    deleting: deleting::Deleting,
+    unheard: notices::Unheard,
     /// Inbox items explicitly marked read: thread id -> attention stamp at the
     /// time it was marked read. If the thread updates later, it reappears.
     pub inbox_read: HashMap<ThreadId, i64>,
@@ -1153,7 +1164,7 @@ pub struct AppStore {
     /// The modes each harness offers, from the same answers.
     pub modes: HashMap<HarnessId, Vec<loft_protocol::ModeInfo>>,
     /// Why the last `ListModels` for a harness failed.
-    model_errors: HashMap<HarnessId, String>,
+    pub(crate) model_errors: HashMap<HarnessId, String>,
     /// Harnesses with an in-flight `ListModels` request (value = generation).
     models_loading: HashMap<HarnessId, u64>,
     models_req_gen: u64,
@@ -1165,6 +1176,8 @@ pub struct AppStore {
     chat_pays: HashMap<HarnessId, std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>>,
     /// Installed CLIs (`ProbeHarness`).
     pub harness_status: HashMap<HarnessId, loft_protocol::HarnessStatus>,
+    /// The pull requests that answers name.
+    pub(crate) pulls: crate::named::Pulls,
     /// Answers in the engine's place.
     #[cfg(all(test, feature = "test-support"))]
     stand_in: Option<StandIn>,
@@ -1191,6 +1204,8 @@ pub struct AppStore {
     pub browser: loft_config::BrowserConfig,
     /// `[threads]` in the settings (compacting idle threads), kept current.
     pub threads_config: loft_config::ThreadsConfig,
+    /// The agent that is asked for a name of each new chat (`[titles]` in the settings); "thread" is the chat's own.
+    pub names_come_from: Option<String>,
     /// `[worktrees]` in the settings (cleaning up merged worktrees), kept
     /// current.
     pub worktrees_config: loft_config::WorktreeConfig,
@@ -1292,6 +1307,7 @@ impl AppStore {
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
         let inbox_read = load_inbox_read(&paths);
+        let chat_folders = named_projects::ChatFolders::load(&paths, remote.is_some());
         let mut this = Self {
             runtime,
             paths,
@@ -1311,6 +1327,7 @@ impl AppStore {
             max_rows: 2,
             folded_threads,
             pinned_projects,
+            chat_folders,
             pinned_threads,
             github_login: None,
             next_in_new_pane: false,
@@ -1323,10 +1340,11 @@ impl AppStore {
             browser_setup: Default::default(),
             agent_setups: Default::default(),
             machines: Default::default(),
+            other_machines: Default::default(),
             set_aside: set_aside.into_iter().collect(),
+            opened: Vec::new(),
+            chats_really: Default::default(),
             automations_open: false,
-            requests_on_screen: Default::default(),
-            request_tops_seen: Default::default(),
             requests_just_came: Default::default(),
             inbox_open: false,
             board_open: false,
@@ -1334,6 +1352,10 @@ impl AppStore {
             unsent: HashMap::new(),
             forking: false,
             unread: Default::default(),
+            beside: Default::default(),
+            closed: Default::default(),
+            deleting: Default::default(),
+            unheard: Default::default(),
             inbox_read,
             models: HashMap::new(),
             modes: HashMap::new(),
@@ -1344,6 +1366,7 @@ impl AppStore {
             models_old: Default::default(),
             chat_pays: HashMap::new(),
             harness_status: HashMap::new(),
+            pulls: Default::default(),
             #[cfg(all(test, feature = "test-support"))]
             stand_in: None,
             updating_harnesses: Default::default(),
@@ -1357,6 +1380,7 @@ impl AppStore {
             prompts_loading: Default::default(),
             browser: Default::default(),
             threads_config: Default::default(),
+            names_come_from: None,
             worktrees_config: Default::default(),
             voice: Default::default(),
             hidden_models: HashMap::new(),
@@ -1488,9 +1512,11 @@ impl AppStore {
             self.ask_where_things_are_there(&client, cx);
         }
         self.client = Some(client);
+        self.tell_in_front(crate::windows::is_in_front(cx));
         self.browser_after_reconnect(cx);
         self.follow_agent_setups();
         self.follow_machines();
+        self.follow_other_machines();
         self.models_loading.clear();
         self.models_old = self.models.keys().cloned().collect();
         // Let the workspace and selected thread paint first before kicking off
@@ -1743,6 +1769,7 @@ impl AppStore {
         };
         self.browser = config.browser.clone();
         self.threads_config = config.threads.clone();
+        self.names_come_from = (config.titles.generate).then(|| config.titles.agent.clone());
         self.worktrees_config = config.worktrees.clone();
         self.voice = config.voice.clone();
         self.disabled_agents.clear();
@@ -1759,7 +1786,8 @@ impl AppStore {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
             }
-            let mode = usual_mode(&h.default_permission_mode);
+            let mode = h.default_permission_mode.as_ref();
+            let mode = usual_mode(mode.unwrap_or(&config.threads.start_in));
             self.usual_modes.insert(id.to_owned(), mode);
             if !h.hidden_models.is_empty() {
                 self.hidden_models
@@ -1794,6 +1822,16 @@ impl AppStore {
     }
 
     /// All available built-in agents plus any installed custom `[[harness.acp]]` agents.
+    pub fn harness_name(&self, harness: &HarnessId) -> String {
+        let id = harness.as_str();
+        let custom = self.custom_acp.iter().find(|c| c.id.trim() == id);
+        match custom.map(|custom| custom.name.trim()) {
+            Some("") => id.to_owned(),
+            Some(name) => name.to_owned(),
+            None => crate::workspace::harness_name(harness).to_owned(),
+        }
+    }
+
     pub fn available_harnesses_all(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
             .available_harnesses()
@@ -2182,6 +2220,9 @@ impl AppStore {
     }
 
     fn on_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
+        let Some(event) = self.on_other_machines(event, cx) else {
+            return;
+        };
         match event {
             ClientEvent::Snapshot { sub_id, snapshot } => {
                 if let Snapshot::AgentSetup { agents } = snapshot {
@@ -2227,12 +2268,17 @@ impl AppStore {
                         });
                     }
                 } else if Some(sub_id) == self.ws_sub {
+                    let before = self.all_stood();
                     self.workspace.apply_snapshot(snapshot);
                     self.note_where_things_are();
                     self.on_workspace_snapshot(cx);
+                    self.catch_up(before, cx);
+                    self.is_listed(cx);
+                    self.note_all_unread(cx);
                     self.refresh_badge();
                     // Reopen the most recently active thread on launch.
                     if self.selected.is_none()
+                        && self.other_machines.open().is_none()
                         && let Some(first) = self
                             .workspace
                             .threads
@@ -2258,6 +2304,16 @@ impl AppStore {
                         Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
                             project_id: project_id.clone(),
                         }),
+                        Event::ProjectContextChanged { project_id } => {
+                            cx.emit(StoreEvent::ProjectContextChanged {
+                                project_id: project_id.clone(),
+                            })
+                        }
+                        Event::AllowedChanged { project_id } => {
+                            cx.emit(StoreEvent::AllowedChanged {
+                                project_id: project_id.clone(),
+                            })
+                        }
                         Event::ArtifactsChanged {
                             project_id,
                             artifact_id,
@@ -2270,12 +2326,7 @@ impl AppStore {
                         _ => {}
                     }
                     let before = match &event.event {
-                        Event::ThreadUpdated { thread } => self
-                            .workspace
-                            .threads
-                            .iter()
-                            .find(|t| t.id == thread.id)
-                            .map(|t| (t.status, t.is_resolved())),
+                        Event::ThreadUpdated { thread } => self.stood(&thread.id),
                         _ => None,
                     };
                     let had_session = match &event.event {
@@ -2300,21 +2351,29 @@ impl AppStore {
                             }),
                         _ => false,
                     };
-                    if self.workspace.apply_event(&event) {
+                    self.is_leaving(&event, cx);
+                    let has_changed = self.workspace.apply_event(&event);
+                    self.hear_of_deletions(&event.event, cx);
+                    self.hear_of_notices(&event.event, cx);
+                    if has_changed {
                         if matches!(
                             event.event,
                             Event::ThreadCreated { .. } | Event::ProjectAdded { .. }
                         ) {
                             self.note_where_things_are();
                         }
+                        if let Event::ThreadCreated { thread } = &event.event {
+                            self.notes_folder(thread);
+                        }
                         if let Event::ThreadUpdated { thread } = &event.event {
-                            self.on_status_change(&thread.id, before, thread.status, cx);
+                            self.note_unread(thread, cx);
+                            self.on_status_change(&thread.id, before, cx);
                             self.refresh_parent(&thread.id, cx);
                             // A first session may have told the daemon which
                             // models this agent offers (ACP).
                             let session_started =
                                 !had_session && thread.native_session_id.is_some();
-                            let turn_ended = before.map(|(status, _)| status)
+                            let turn_ended = before.map(|(status, ..)| status)
                                 == Some(loft_protocol::ThreadStatus::Running)
                                 && thread.status != loft_protocol::ThreadStatus::Running;
                             if (session_started || turn_ended)
@@ -2325,10 +2384,6 @@ impl AppStore {
                             if commands_changed {
                                 cx.emit(StoreEvent::CommandsUpdated);
                             }
-                        }
-                        // Deleted (here or from another window or agent).
-                        if let Event::ThreadDeleted { thread_id } = &event.event {
-                            self.forget_thread(thread_id, cx);
                         }
                         cx.notify();
                     }
@@ -2442,64 +2497,6 @@ impl AppStore {
         }
     }
 
-    /// Unread dots, the Dock badge and bounce for thread status changes.
-    fn on_status_change(
-        &mut self,
-        id: &ThreadId,
-        before: Option<(loft_protocol::ThreadStatus, bool)>,
-        after: loft_protocol::ThreadStatus,
-        cx: &mut Context<Self>,
-    ) {
-        use loft_protocol::ThreadStatus::*;
-        let has_limit = (self.workspace.threads.iter()).any(|t| &t.id == id && t.limit.is_some());
-        let finished = has_finished(before, (after, has_limit));
-        let before = before.map(|(status, _)| status);
-        let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
-        if finished && self.selected.as_ref() != Some(id) {
-            self.unread.insert(id.clone());
-        }
-        if finished || needs_you {
-            let thread = self.workspace.threads.iter().find(|t| &t.id == id);
-            let title = thread.map(|t| self.title_of(t)).unwrap_or_default();
-            let agent = thread
-                .map(|t| crate::workspace::harness_name(&t.harness))
-                .unwrap_or("The agent");
-            // What it waits on, when the thread is loaded here.
-            let asks = self
-                .threads
-                .get(id)
-                .and_then(|t| t.read(cx).model.as_ref())
-                .and_then(|m| {
-                    // (`false` comes first: one that it waits for.)
-                    let first = m.open_requests().min_by_key(|r| r.is_held());
-                    first.map(|r| r.kind)
-                });
-            // A browser tab it handed over (ADR-0017 §9): what for.
-            let handover = thread.and_then(|t| t.handover.clone());
-            let headline = if needs_you {
-                match (asks, handover) {
-                    (Some(loft_protocol::RequestKind::Question), _) => {
-                        format!("{agent} has a question")
-                    }
-                    (Some(loft_protocol::RequestKind::Plan), _) => {
-                        format!("{agent} has a plan for you")
-                    }
-                    (Some(loft_protocol::RequestKind::Secret), _) => {
-                        format!("{agent} requests a secret")
-                    }
-                    (None, Some(reason)) => format!("{agent} needs you in the browser: {reason}"),
-                    _ => format!("{agent} needs your approval"),
-                }
-            } else if after == Error {
-                format!("{agent} stopped with an error")
-            } else {
-                format!("{agent} finished")
-            };
-            crate::attention::request(cx, &headline, &title, id.as_str());
-        }
-        self.refresh_badge();
-    }
-
     /// Dock badge: threads waiting for approval.
     fn refresh_badge(&self) {
         let waiting = self
@@ -2599,7 +2596,12 @@ impl AppStore {
             .cloned()
             .collect();
         for id in gone {
-            self.forget_thread(&id, cx);
+            // (With none left, whoever called shows the one used last.)
+            if self.selected.as_ref() == Some(&id) {
+                self.take_pane(&id);
+                self.selected = self.panes().first().cloned();
+            }
+            self.forget_thread(&id, None, cx);
         }
         self.ws_ready = true;
         let Some(client) = &self.client else {
@@ -2614,6 +2616,11 @@ impl AppStore {
     }
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if id.is_there().is_some() {
+            return self.open_there(&id, cx);
+        }
+        self.leave_place(cx);
+        self.unfold_here(cx);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         // Somewhere else than where it was going: it stays where it is.
         if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
@@ -2629,7 +2636,8 @@ impl AppStore {
         self.inbox_open = false;
         self.board_open = false;
         self.ensure_thread(&id, cx);
-        self.unread.remove(&id);
+        self.note_opened(&id);
+        self.see(vec![id.clone()], cx);
         // Into a pane: its own if open, else a new one when asked (beside
         // the focused one while columns fit, else under it), else the
         // focused pane's place.
@@ -2651,20 +2659,30 @@ impl AppStore {
             }
         }
         self.next_in_new_pane = false;
+        if self.selected.as_ref() != Some(&id) {
+            self.beside_was_left();
+        }
         self.selected = Some(id);
         cx.notify();
     }
 
-    /// Ask (once) which commands `harness` offers in `cwd`.
-    pub fn ensure_commands(&mut self, harness: &str, cwd: &str, cx: &mut Context<Self>) {
-        let key = (harness.to_owned(), cwd.to_owned());
+    /// By what [`Self::commands`] has those for `thread`.
+    pub fn commands_key(thread: &Thread) -> (String, String, ProjectId) {
+        let harness = thread.harness.as_str().to_owned();
+        (harness, thread.cwd.clone(), thread.project_id.clone())
+    }
+
+    /// Ask (once) which commands its agent offers `thread`.
+    pub fn ensure_commands(&mut self, thread: &Thread, cx: &mut Context<Self>) {
+        let key = Self::commands_key(thread);
         if self.commands.contains_key(&key) || self.client.is_none() {
             return;
         }
         self.commands.insert(key.clone(), None);
         let body = Request::ListCommands {
-            harness: HarnessId(harness.to_owned()),
-            cwd: cwd.to_owned(),
+            harness: thread.harness.clone(),
+            cwd: thread.cwd.clone(),
+            thread_id: Some(thread.id.clone()),
         };
         // Background discovery: don't flash an error toast if an agent isn't
         // installed or signed in yet.
@@ -2728,7 +2746,7 @@ impl AppStore {
     }
 
     pub fn mark_inbox_read(&mut self, id: ThreadId, stamp: i64, cx: &mut Context<Self>) {
-        self.unread.remove(&id);
+        self.see(vec![id.clone()], cx);
         self.inbox_read.insert(id, stamp);
         self.save_sidebar();
         cx.notify();
@@ -2742,7 +2760,7 @@ impl AppStore {
     }
 
     pub fn mark_all_inbox_read(&mut self, items: Vec<(ThreadId, i64)>, cx: &mut Context<Self>) {
-        self.unread.clear();
+        self.see(self.unread.iter().cloned().collect(), cx);
         for (id, stamp) in items {
             self.inbox_read.insert(id, stamp);
         }
@@ -2767,6 +2785,8 @@ impl AppStore {
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
             "folded_threads": threads, "pinned_projects": pinned,
             "pinned_threads": pinned_threads, "inbox_read": inbox_read, "set_aside": set_aside,
+            (named_projects::FOLDER_MODE): self.chat_folders.mode(),
+            (named_projects::FOLDERS): self.kept_folders(),
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }
@@ -2783,6 +2803,32 @@ impl AppStore {
     /// Every thread shown, column by column.
     pub fn panes(&self) -> Vec<ThreadId> {
         self.layout.iter().flatten().cloned().collect()
+    }
+
+    /// Nothing of this computer's is on the screen: what is open is on another one.
+    pub(crate) fn leave_selected(&mut self) -> Shown {
+        self.next_in_new_pane = false;
+        Shown {
+            selected: self.selected.take(),
+            layout: std::mem::take(&mut self.layout),
+        }
+    }
+
+    /// What was on the screen before, as far as it is still there.
+    pub(crate) fn come_back(&mut self, before: Shown, cx: &mut Context<Self>) {
+        let is_there = |id: &ThreadId| {
+            let thread = self.workspace.thread(id);
+            thread.is_some_and(|t| t.status != ThreadStatus::Archived)
+        };
+        let mut layout = before.layout;
+        layout.iter_mut().for_each(|column| column.retain(is_there));
+        layout.retain(|column| !column.is_empty());
+        let selected = before.selected.filter(is_there);
+        self.selected = selected.or_else(|| Some(layout.first()?.first()?.clone()));
+        self.layout = layout;
+        for id in self.panes() {
+            self.ensure_thread(&id, cx);
+        }
     }
 
     /// Take `thread` out of the layout (dropping a column left empty).
@@ -2916,6 +2962,10 @@ impl AppStore {
     }
 
     pub fn open_file(&mut self, thread_id: ThreadId, rel_path: String, cx: &mut Context<Self>) {
+        // Its files aren't here.
+        if thread_id.is_there().is_some() {
+            return;
+        }
         cx.emit(StoreEvent::OpenFile {
             thread_id,
             rel_path,
@@ -3102,48 +3152,6 @@ impl AppStore {
         });
     }
 
-    /// Use the image at `path` as the project's icon (`None`: automatic).
-    /// A chosen file is copied into ~/.agentloft/icons, so it stays put.
-    pub fn set_project_icon(
-        &mut self,
-        project_id: ProjectId,
-        path: Option<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let icon = match path {
-            None => None,
-            Some(src) => {
-                let dir = self.paths.home.join("icons");
-                let ext = src
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("png")
-                    .to_ascii_lowercase();
-                // A new name each time: images are cached by path.
-                let dest = dir.join(format!(
-                    "{}-{}.{ext}",
-                    project_id.as_str(),
-                    web_time::SystemTime::now()
-                        .duration_since(web_time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
-                ));
-                match std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&src, &dest)) {
-                    Ok(_) => Some(dest.to_string_lossy().into_owned()),
-                    Err(e) => {
-                        self.fail(format!("Couldn't use that image: {e}"), cx);
-                        return;
-                    }
-                }
-            }
-        };
-        crate::host::forget_project_icons();
-        self.request(
-            Request::SetProjectIcon { project_id, icon },
-            cx,
-            |_, _, _| {},
-        );
-    }
-
     /// What new threads in a project start with.
     pub fn set_project_defaults(
         &mut self,
@@ -3161,6 +3169,21 @@ impl AppStore {
         );
     }
 
+    /// The person wants to hear nothing of this project's threads outside the
+    /// app.
+    pub fn is_muted(&self, project: &ProjectId) -> bool {
+        let project = self.workspace.projects.iter().find(|p| p.id == *project);
+        project.is_some_and(|project| project.is_muted)
+    }
+
+    pub fn mute_project(&mut self, project_id: ProjectId, is_muted: bool, cx: &mut Context<Self>) {
+        let request = Request::MuteProject {
+            project_id,
+            is_muted,
+        };
+        self.request(request, cx, |_, _, _| {});
+    }
+
     pub fn rename_project(&mut self, project_id: ProjectId, name: String, cx: &mut Context<Self>) {
         self.request(
             Request::RenameProject { project_id, name },
@@ -3169,51 +3192,48 @@ impl AppStore {
         );
     }
 
-    /// Remove a project from Agentloft (its threads too; files stay).
-    pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        self.pinned_projects.retain(|p| *p != project_id);
-        self.save_sidebar();
-        self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
-    }
-
-    pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
-        self.request(Request::AddProject { path, name: None }, cx, |_, _, _| {});
-    }
-
     /// The built-in "Chats" project (threads without a project): its root
     /// is Agentloft's chats folder.
     pub fn is_chats(&self, project: &loft_protocol::Project) -> bool {
+        let root = std::path::Path::new(&project.root_path);
+        self.chats_dirs().iter().any(|dir| root == dir)
+    }
+
+    /// Its folder, as it is called and as it really is.
+    fn chats_dirs(&self) -> [std::path::PathBuf; 2] {
         let dir = self.daemon_paths().chats_dir();
-        let canonical = if self.remote.is_some() {
-            dir.clone()
-        } else {
-            loft_config::canonicalize(&dir).unwrap_or(dir.clone())
-        };
-        std::path::Path::new(&project.root_path) == dir
-            || std::path::Path::new(&project.root_path) == canonical
+        if self.remote.is_some() {
+            return [dir.clone(), dir];
+        }
+        // (This is asked for with every frame: the disk is looked at once, when the folder is there.)
+        let known = self.chats_really.get().cloned();
+        let really = known.or_else(|| {
+            let really = loft_config::canonicalize(&dir).ok()?;
+            Some(self.chats_really.get_or_init(|| really).clone())
+        });
+        [dir.clone(), really.unwrap_or(dir)]
     }
 
     /// A chat: a thread without a project (an unsent one is reused).
     /// What is typed in the chat `from` goes along.
     pub fn new_chat(&mut self, from: Option<ThreadId>, cx: &mut Context<Self>) {
-        let chats: Vec<ProjectId> = self
-            .workspace
-            .projects
-            .iter()
-            .filter(|p| self.is_chats(p))
-            .map(|p| p.id.clone())
-            .collect();
+        let chats = self.chats_projects();
         let from = from.filter(|from| self.is_unstarted(from));
         self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
             .iter()
+            .filter(|t| !self.begins_once_placed(&t.id))
             .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
         // What was begun elsewhere gets a fresh one: this may be set up
         // already.
         if let Some(id) = blank.filter(|_| from.is_none()) {
+            // Where the last one would have worked isn't where this one does.
+            if (self.workspace.thread(&id)).is_some_and(|chat| chat.folder.is_some()) {
+                self.set_chat_folder(id.clone(), None, None, cx);
+            }
             self.select_thread(id, cx);
             return;
         }
@@ -3222,6 +3242,8 @@ impl AppStore {
         self.request(
             Request::CreateChat {
                 harness: self.default_harness.clone(),
+                folder: None,
+                own_copy: false,
             },
             cx,
             move |store, resp, cx| {
@@ -3256,11 +3278,16 @@ impl AppStore {
             .workspace
             .threads
             .iter()
+            .filter(|t| !self.begins_once_placed(&t.id))
             .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
         // What was begun elsewhere gets a fresh one: this may be set up
         // already.
         if let Some(id) = blank.filter(|_| from.is_none()) {
+            // Where the last one would have worked isn't where this one does.
+            if (self.workspace.thread(&id)).is_some_and(|chat| chat.folder.is_some()) {
+                self.set_chat_folder(id.clone(), None, None, cx);
+            }
             self.select_thread(id, cx);
             return;
         }
@@ -3287,6 +3314,81 @@ impl AppStore {
                 }
             },
         );
+    }
+
+    /// A new chat with the same agent, on the same model, in the same place ("/new"). `words`: what it begins with.
+    pub fn new_chat_like(&mut self, thread_id: &ThreadId, words: String, cx: &mut Context<Self>) {
+        let Some(like) = self.workspace.thread(thread_id).cloned() else {
+            return;
+        };
+        let is_plain =
+            (self.workspace.projects.iter()).any(|p| p.id == like.project_id && self.is_chats(p));
+        let harness = like.harness.clone();
+        let request = if is_plain {
+            Request::CreateChat {
+                harness,
+                folder: like.folder.clone(),
+                own_copy: like.workspace.is_apart(),
+            }
+        } else {
+            Request::CreateThread {
+                project_id: like.project_id.clone(),
+                harness,
+                title: None,
+            }
+        };
+        let revision = self.selection_revision;
+        let like_copy = like.workspace != loft_protocol::ThreadWorkspace::Local;
+        self.request_result(request, cx, move |store, result, cx| {
+            let thread = match result {
+                Ok(Response::Thread { thread }) => thread,
+                Ok(_) => return,
+                Err(err) => {
+                    store.fail(err.message, cx);
+                    // What it was to begin with isn't lost.
+                    if !words.is_empty() {
+                        store.give_back(like.id, Outgoing::new(words, Vec::new()), cx);
+                    }
+                    return;
+                }
+            };
+            let thread_id = thread.id.clone();
+            if like.model != thread.model {
+                let agent = Some(like.harness);
+                let (thread_id, model) = (thread_id.clone(), like.model);
+                let set = Request::SetModel {
+                    thread_id,
+                    model,
+                    agent,
+                };
+                store.request(set, cx, |_, _, _| {});
+            }
+            // Its own copy of the folder, if this one had that.
+            let is_copy = thread.workspace != loft_protocol::ThreadWorkspace::Local;
+            if !is_plain && like_copy != is_copy {
+                store.set_thread_workspace(thread_id.clone(), like_copy, None, cx);
+            }
+            let select = move |store: &mut Self, cx: &mut Context<Self>| {
+                if store.selection_revision == revision {
+                    store.select_thread(thread_id, cx);
+                }
+            };
+            if words.is_empty() {
+                return select(store, cx);
+            }
+            // There before it opens.
+            let set = Request::SetDraft {
+                thread_id: thread.id.clone(),
+                text: words.clone(),
+            };
+            store.request_result(set, cx, move |store, result, cx| {
+                select(store, cx);
+                if result.is_err() {
+                    let words = Outgoing::new(words, Vec::new());
+                    store.give_back(thread.id, words, cx);
+                }
+            });
+        });
     }
 
     /// The chat that plans `project`'s work, once there is one.
@@ -3353,6 +3455,9 @@ impl AppStore {
         crate::items::built::one(&thread_id, "answer");
         let now = cx.background_executor().now();
         self.requests_just_came.borrow_mut().start_over(now);
+        if thread_id.is_there().is_some() {
+            return self.press_there(&project_id, &thread_id, &request_id, press, cx, not_taken);
+        }
         let request = Request::PressCard {
             project_id,
             thread_id,
@@ -3363,6 +3468,55 @@ impl AppStore {
             if let Err(err) = result {
                 store.fail(err.message, cx);
                 not_taken(cx);
+            }
+        });
+    }
+
+    /// The person starts what is on a plan's card in `chat`: one `step`, or all.
+    pub(crate) fn start_planned(
+        &mut self,
+        chat: Entity<ThreadState>,
+        project_id: ProjectId,
+        card: ItemId,
+        step: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed = (card.clone(), step);
+        let is_new = chat.update(cx, |chat, cx| {
+            cx.notify();
+            chat.plans_starting.insert(pressed.clone())
+        });
+        if !is_new {
+            return;
+        }
+        let there = chat.read(cx).model.as_ref().and_then(|model| {
+            model.thread.id.is_there()?;
+            let item = model.items.iter().find(|item| item.id == card)?;
+            let ItemBody::Card { card, .. } = &item.body else {
+                return None;
+            };
+            Some((model.thread.id.clone(), card.clone()))
+        });
+        if let Some((id, card)) = there {
+            return self.start_planned_there(&id, &card, step, cx, move |cx| {
+                chat.update(cx, |chat, cx| {
+                    chat.plans_starting.remove(&pressed);
+                    cx.notify();
+                });
+            });
+        }
+        let request = Request::StartPlanned {
+            project_id,
+            card,
+            step,
+        };
+        self.request_result(request, cx, move |store, result, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.plans_starting.remove(&pressed);
+                cx.notify();
+            });
+            if let Err(err) = result {
+                store.fail(err.message, cx);
             }
         });
     }
@@ -3398,14 +3552,19 @@ impl AppStore {
             return;
         }
         if resolved && thread.is_some_and(|t| t.number().is_none()) {
-            self.archive_thread(thread_id, false, cx);
+            self.close_chat(thread_id, false, cx);
             return;
         }
         let request = Request::SetThreadResolved {
-            thread_id,
+            thread_id: thread_id.clone(),
             resolved,
         };
-        self.request(request, cx, |_, _, _| {});
+        self.request(request, cx, move |store, _, cx| {
+            // Done with it: the list is there again. (One that its agent resolves while it is read stays.)
+            if resolved && store.thread_beside() == Some(&thread_id) {
+                cx.emit(StoreEvent::DoneBeside);
+            }
+        });
     }
 
     /// Another window may have set some aside meanwhile.
@@ -3842,16 +4001,6 @@ impl AppStore {
         });
     }
 
-    pub fn unarchive_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        let body = Request::UnarchiveThread {
-            thread_id: thread_id.clone(),
-        };
-        self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => store.select_thread(thread_id, cx),
-            Err(err) => store.notify_result(Err(err), cx),
-        });
-    }
-
     /// Restore the thread's files to before `turn_id`.
     /// Ask what a failed turn asked again, as a new turn.
     pub fn retry_turn(
@@ -3911,44 +4060,16 @@ impl AppStore {
         );
     }
 
-    pub fn archive_thread(&mut self, thread_id: ThreadId, force: bool, cx: &mut Context<Self>) {
-        let body = Request::ArchiveThread {
-            thread_id: thread_id.clone(),
-            force,
-        };
-        self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => {
-                store.on_archived(&thread_id, cx);
-                store.notify_result(Ok("Thread archived".into()), cx);
-            }
-            Err(err) if err.code == loft_protocol::ErrorCode::Conflict && !force => {
-                cx.emit(StoreEvent::ConfirmArchive {
-                    thread_id,
-                    reason: err.message,
-                });
-            }
-            Err(err) => store.notify_result(Err(err), cx),
-        });
-    }
-
-    /// Delete a thread for good (after the user confirmed).
-    pub fn delete_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        let body = Request::DeleteThread {
-            thread_id: thread_id.clone(),
-        };
-        self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => {
-                store.forget_thread(&thread_id, cx);
-                store.notify_result(Ok("Thread deleted".into()), cx);
-            }
-            Err(err) => store.notify_result(Err(err), cx),
-        });
-    }
-
     /// A thread is gone for good: close its pane and drop what we held for
     /// it, so nothing asks the daemon about it again.
-    fn forget_thread(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        self.on_archived(thread_id, cx);
+    fn forget_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        next: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_instead(thread_id, next, cx);
+        self.opened.retain(|id| id != thread_id);
         self.threads.remove(thread_id);
         self.unread.remove(thread_id);
         self.unsent.remove(thread_id);
@@ -3963,37 +4084,6 @@ impl AppStore {
             if let Some(client) = &self.client {
                 client.unsubscribe(sub);
             }
-        }
-        cx.notify();
-    }
-
-    /// Move the selection off an archived (or deleted) thread, and close
-    /// its pane.
-    fn on_archived(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        if self.selected.as_ref() != Some(thread_id) {
-            // Shown beside the focused thread: just that pane goes.
-            if self.take_pane(thread_id).is_some() {
-                cx.notify();
-            }
-            return;
-        }
-        let next = self
-            .workspace
-            .threads
-            .iter()
-            .find(|t| &t.id != thread_id && t.status != loft_protocol::ThreadStatus::Archived)
-            .map(|t| t.id.clone());
-        // Its pane goes too (or shows the next thread if it was the last).
-        if self.panes().len() > 1 {
-            self.take_pane(thread_id);
-            self.selected = self.panes().first().cloned();
-            cx.notify();
-            return;
-        }
-        self.take_pane(thread_id);
-        self.selected = None;
-        if let Some(id) = next {
-            self.select_thread(id, cx);
         }
         cx.notify();
     }
@@ -4069,6 +4159,11 @@ impl AppStore {
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::send(&body);
+        #[cfg(all(test, feature = "test-support"))]
+        if (self.stand_in.as_ref()).is_some_and(|engine| engine(&body).is_ok()) {
+            cx.emit(StoreEvent::Sent { thread_id });
+            return;
+        }
         let Some(client) = self.client.clone() else {
             self.give_back(thread_id, message, cx);
             return;
@@ -4077,11 +4172,12 @@ impl AppStore {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = fut.await;
             let _ = this.update(cx, |store, cx| {
-                if let Err(err) = result {
-                    store.fail(err.message, cx);
-                    if !otherwise(store, thread_id.clone(), message.clone(), cx) {
-                        store.give_back(thread_id, message, cx);
-                    }
+                let Err(err) = result else {
+                    return cx.emit(StoreEvent::Sent { thread_id });
+                };
+                store.fail(err.message, cx);
+                if !otherwise(store, thread_id.clone(), message.clone(), cx) {
+                    store.give_back(thread_id, message, cx);
                 }
             });
         })
@@ -4119,10 +4215,55 @@ impl AppStore {
             .cloned()
     }
 
-    /// Take a queued message out of line.
+    /// Take a queued message out of line. (One that went in the meantime isn't there any more: nothing to say.)
     pub fn dequeue(&mut self, thread_id: &ThreadId, id: u64, cx: &mut Context<Self>) {
         let thread_id = thread_id.clone();
-        self.request(Request::Dequeue { thread_id, id }, cx, |_, _, _| {});
+        let body = Request::Dequeue { thread_id, id };
+        self.request_result(body, cx, |store, result, cx| match result {
+            Err(err) if err.code != loft_protocol::ErrorCode::NotFound => {
+                store.fail(err.message, cx)
+            }
+            _ => {}
+        });
+    }
+
+    /// Everything the person has in line goes now, message `first` before the rest. A turn that runs is stopped for it.
+    pub fn send_queue_now(
+        &mut self,
+        thread_id: ThreadId,
+        first: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.request(Request::SendQueueNow { thread_id, first }, cx, |_, _, _| {});
+    }
+
+    /// A message behind those that wait, and then all of them now.
+    pub fn enqueue_and_send(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = self.once_placed(&thread_id, message, cx) else {
+            return;
+        };
+        let body = Request::Enqueue {
+            thread_id: thread_id.clone(),
+            text: message.text.clone(),
+            attachments: message.attachments(),
+            answers: None,
+        };
+        self.request_result(body, cx, move |store, result, cx| match result {
+            Ok(_) => {
+                let sent = thread_id.clone();
+                cx.emit(StoreEvent::Sent { thread_id: sent });
+                store.send_queue_now(thread_id, None, cx);
+            }
+            Err(err) => {
+                store.fail(err.message, cx);
+                store.give_back(thread_id, message, cx);
+            }
+        });
     }
 
     /// Send a queued message now: into the running turn (the agent reads
@@ -4189,6 +4330,9 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
+        let Some(message) = self.once_placed(&thread_id, message, cx) else {
+            return;
+        };
         let body = Request::SendMessage {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
@@ -4250,25 +4394,6 @@ impl AppStore {
         cx.notify();
     }
 
-    /// New threads of `agent`, one of our own, start in `mode` (`None`: as it
-    /// works by itself).
-    pub fn set_usual_mode(
-        &mut self,
-        agent: &HarnessId,
-        mode: Option<loft_protocol::PermissionMode>,
-        cx: &mut Context<Self>,
-    ) {
-        let key = ["harness", agent.as_str(), "default_permission_mode"];
-        let value = usual_mode_setting(mode);
-        if let Err(err) = crate::host::write_setting(&self.paths, &key, value) {
-            self.fail(format!("Couldn't save: {err:#}"), cx);
-            return;
-        }
-        self.usual_modes.insert(agent.as_str().to_owned(), mode);
-        self.request(Request::ReloadConfig, cx, |_, _, _| {});
-        cx.notify();
-    }
-
     pub fn set_model(
         &mut self,
         thread_id: ThreadId,
@@ -4303,6 +4428,7 @@ impl AppStore {
 
     /// Save a thread's unsent composer text (empty clears it).
     pub fn set_draft(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
+        let text = self.draft_of(&thread_id, text);
         self.request(Request::SetDraft { thread_id, text }, cx, |_, _, _| {});
     }
 
@@ -4315,7 +4441,12 @@ impl AppStore {
         );
     }
 
+    /// Stops what runs in this chat, here or on another machine.
     pub fn interrupt(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some((machine, chat)) = thread_id.is_there() {
+            let act = loft_protocol::MachineAct::Stop { chat: chat.into() };
+            return self.do_there(machine, act, cx);
+        }
         self.request(Request::Interrupt { thread_id }, cx, |_, _, _| {});
     }
 
@@ -4755,6 +4886,10 @@ pub struct ThreadState {
     pub rows: Vec<Row>,
     pub scroller: Entity<MessageScrollerState>,
     pub markdown: HashMap<ItemId, Entity<TextViewState>>,
+    /// What the answers name, as links.
+    pub(crate) named: HashMap<ItemId, crate::named::Made>,
+    /// The pictures, videos and sounds the answers name.
+    pub(crate) media: crate::media::Shelf,
     /// The views agents drew (`show_ui`, ADR-0018): each one's page, and
     /// the watch kept on its height.
     views: HashMap<ItemId, (crate::view::Shown, gpui_kit::Subscription)>,
@@ -4763,15 +4898,18 @@ pub struct ThreadState {
     pub expanded: HashMap<ItemId, bool>,
     /// The forms of questions on cards from the project's threads.
     pub(crate) card_forms: HashMap<RequestId, Entity<crate::ask::AskForm>>,
+    /// What the person pressed Start for on a plan's card, `None` for all of it, until the engine answers.
+    pub(crate) plans_starting: std::collections::HashSet<(ItemId, Option<usize>)>,
     /// Goes up when a card from the project's threads comes or changes.
     pub(crate) card_changes: usize,
     /// Reports asked for in this window (`/context`, `/usage`); not saved.
     pub cards: Vec<InfoCard>,
     /// What a running turn's line says, and when to look at it again.
     pub(crate) now_line: NowLine,
+    stands_still: bool,
     /// How far the clock of the computer the engine is on is ahead of ours.
     engine_ahead_ms: Option<i64>,
-    ticker: Option<gpui_kit::Task<()>>,
+    pub(crate) ticker: Option<gpui_kit::Task<()>>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
     /// Threads this one's agent started that are still running: their
@@ -4803,6 +4941,30 @@ pub struct ThreadState {
 const OLDER_WITHIN_ROWS: usize = 8;
 
 impl ThreadState {
+    /// A chat on another machine: nothing it names is a file here.
+    pub(crate) fn of_another_machine(
+        id: ThreadId,
+        store: WeakEntity<AppStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            elsewhere: true,
+            ..Self::new(id, store, cx)
+        }
+    }
+
+    pub(crate) fn id(&self) -> &ThreadId {
+        &self.id
+    }
+
+    /// Nobody hears how it goes on there: nothing counts, until it is heard of again.
+    pub(crate) fn stands_still(&mut self, stands: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.stands_still, stands) != stands {
+            self.look_at_line(cx);
+            cx.notify();
+        }
+    }
+
     fn new(id: ThreadId, store: WeakEntity<AppStore>, cx: &mut Context<Self>) -> Self {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         // Near the top of what is here: the turns before come in.
@@ -4824,13 +4986,17 @@ impl ThreadState {
             rows: Vec::new(),
             scroller,
             markdown: HashMap::new(),
+            named: HashMap::new(),
+            media: Default::default(),
             views: HashMap::new(),
             expanded: HashMap::new(),
             now_line: NowLine::default(),
+            stands_still: false,
             engine_ahead_ms: None,
             ticker: None,
             cards: Vec::new(),
             card_forms: HashMap::new(),
+            plans_starting: Default::default(),
             card_changes: 0,
             reveal: None,
             live_spawned: Default::default(),
@@ -4933,7 +5099,7 @@ impl ThreadState {
             model.older = older;
         }
         for item in &items {
-            self.sync_markdown(&item.id, &item.body, cx);
+            self.sync_markdown(item, cx);
             self.sync_view(item, cx);
         }
         if items.iter().any(is_card) {
@@ -5034,7 +5200,7 @@ impl ThreadState {
         let bookmark = self.scroll_bookmark(top);
         self.merge_keeping_cards(items.clone());
         for item in &items {
-            self.sync_markdown(&item.id, &item.body, cx);
+            self.sync_markdown(item, cx);
             self.sync_view(item, cx);
         }
         tracing::debug!(items = items.len(), "a subagent's steps came");
@@ -5077,6 +5243,25 @@ impl ThreadState {
             }
         });
         cx.notify();
+    }
+
+    /// What the answers call `target` takes another room.
+    pub(crate) fn media_changed_size(&mut self, target: &str, cx: &mut Context<Self>) {
+        let Some(model) = &self.model else {
+            return;
+        };
+        // (An address in HTML has its signs written out.)
+        let names = |item: &&loft_protocol::Item| {
+            matches!(&item.body, ItemBody::AssistantMessage { text }
+            if text.contains(target) || text.contains("<img") && text.replace("&amp;", "&").replace("&quot;", "\"").contains(target))
+        };
+        let items = model.items.iter().filter(names);
+        let rows: Vec<_> = items.filter_map(|i| self.row_of_item(&i.id)).collect();
+        self.scroller.update(cx, |s, cx| {
+            for row in rows {
+                s.remeasure_items(row..row + 1, cx);
+            }
+        });
     }
 
     /// Scroll to a message: now if it's loaded, else once it is.
@@ -5250,19 +5435,11 @@ impl ThreadState {
                     behind,
                 };
                 // Over what was done; under what is being done, where the
-                // eye is, and not while it waits for an answer.
+                // eye is.
                 if !done {
-                    let has_line = !waits_itself(model);
-                    let behind = push_live_rows(
-                        &mut rows,
-                        items,
-                        &turn.id,
-                        units,
-                        has_line.then_some(open),
-                        &self.expanded,
-                        |i| has_open_approval(model, &items[i]),
-                    );
-                    rows.extend(has_line.then(|| line(behind)));
+                    let behind =
+                        push_live_rows(&mut rows, items, &turn.id, units, open, &self.expanded);
+                    rows.push(line(behind));
                     continue;
                 }
                 rows.push(line(Vec::new()));
@@ -5271,8 +5448,7 @@ impl ThreadState {
                     rows.extend(on_a_rail(steps.collect()));
                 } else {
                     let shown = shown_when_folded(items, &work, |i| {
-                        (is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned))
-                            || has_open_approval(model, &items[i])
+                        is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
                     });
                     push_runs(&mut rows, items, &shown);
                 }
@@ -5339,7 +5515,9 @@ impl ThreadState {
         {
             rows.push(Row::Worktree);
         }
-        rows.extend(model.queue.iter().map(|m| Row::Queued(m.id)));
+        // (The person's own wait over the message box.)
+        let from_agents = (model.queue.iter()).filter(|m| !crate::workspace::is_the_persons(m));
+        rows.extend(from_agents.map(|m| Row::Queued(m.id)));
         std::mem::replace(&mut self.rows, rows)
     }
 
@@ -5478,27 +5656,38 @@ impl ThreadState {
     /// when something on it may change, a second later at most.
     fn look_at_line(&mut self, cx: &mut Context<Self>) {
         self.ticker = None;
+        if self.stands_still {
+            self.now_line = NowLine::default();
+            return;
+        }
         let now_ms = self.engine_ms(cx);
         let running = self.model.as_ref().and_then(|model| {
             let turn = model.running_turn()?;
             Some((model, turn))
         });
-        // After a wait for the person it starts anew.
-        let has_line = running.is_some_and(|(model, _)| !waits_itself(model));
-        if !has_line || self.now_line.turn.as_ref() != running.map(|(_, turn)| &turn.id) {
-            self.now_line = NowLine::default();
+        if self.now_line.turn.as_ref() != running.map(|(_, turn)| &turn.id) {
+            self.now_line = NowLine {
+                // (The next turn doesn't begin with the words this one ended on.)
+                playful: std::mem::take(&mut self.now_line.playful),
+                ..NowLine::default()
+            };
         }
         let Some((model, turn)) = running else {
             return;
         };
         let mut wait = Duration::from_secs(1);
-        if has_line {
-            self.now_line.turn = Some(turn.id.clone());
+        self.now_line.turn = Some(turn.id.clone());
+        if !waits_itself(model) {
             let steps = running_steps(model, &turn.id);
             wait = self.now_line.look(now_ms, &steps, turn, cx);
-        } else if !(model.items.iter()).any(|i| i.status == ItemStatus::InProgress && is_agent(i)) {
+        } else {
+            self.now_line.waits(now_ms, cx);
+            let is_helper =
+                |i: &loft_protocol::Item| i.status == ItemStatus::InProgress && is_agent(i);
+            if !model.items.iter().any(is_helper) {
+                return;
+            }
             // (A helper's card counts its seconds.)
-            return;
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -5677,7 +5866,7 @@ impl ThreadState {
         });
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         let Some(model) = ThreadModel::from_snapshot(snapshot) else {
             return;
         };
@@ -5689,6 +5878,8 @@ impl ThreadState {
             (top, self.scroll_bookmark(top))
         });
         self.markdown.clear();
+        self.media.growing.clear();
+        self.named.clear();
         // What was fetched besides went with the old model.
         self.steps_asked.clear();
         self.loading_older = false;
@@ -5759,7 +5950,11 @@ impl ThreadState {
         cx.notify();
     }
 
-    fn apply_event(&mut self, env: &loft_protocol::EventEnvelope, cx: &mut Context<Self>) {
+    pub(crate) fn apply_event(
+        &mut self,
+        env: &loft_protocol::EventEnvelope,
+        cx: &mut Context<Self>,
+    ) {
         let Some(model) = self.model.as_mut() else {
             return;
         };
@@ -5776,9 +5971,14 @@ impl ThreadState {
         let changed = match &env.event {
             Event::ItemUpserted { item } => {
                 if self.markdown.contains_key(&item.id) || item.status == ItemStatus::InProgress {
-                    self.sync_markdown(&item.id, &item.body, cx);
+                    self.sync_markdown(item, cx);
                 }
                 self.sync_view(item, cx);
+                if item.status != ItemStatus::InProgress
+                    && crate::media::may_bring_files(&item.body)
+                {
+                    self.media.may_have_changed();
+                }
                 if is_card(item) {
                     self.cards_changed(cx);
                 }
@@ -5805,11 +6005,15 @@ impl ThreadState {
         // A turn's changes came in: its card appears under it.
         if let Event::TurnUpdated { turn } = &env.event {
             self.remeasure_turn_footer(&turn.id, cx);
+            // (What runs beside its steps can have written files too.)
+            if turn.status.is_terminal() {
+                self.media.may_have_changed();
+            }
         }
         cx.notify();
     }
 
-    fn apply_delta(&mut self, delta: &Delta, cx: &mut Context<Self>) {
+    pub(crate) fn apply_delta(&mut self, delta: &Delta, cx: &mut Context<Self>) {
         let Some(model) = self.model.as_mut() else {
             return;
         };
@@ -5825,7 +6029,10 @@ impl ThreadState {
         if let ItemBody::AssistantMessage { text } = &item.body {
             // `set_text` appends incrementally when the new text extends the old.
             let shown = crate::items::arrived(text);
-            Self::sync_markdown_text(&mut self.markdown, &item.id, shown, cx);
+            let growing = self.media.growing.entry(item.id.clone()).or_default();
+            if let Some(shown) = growing.grows(shown) {
+                Self::show_markdown(&mut self.markdown, &item.id, &shown, cx);
+            }
             // A chunk that may close an inline code span, on a daemon
             // elsewhere: what is in it might be a file there.
             if self.elsewhere && delta.text.contains('`') {
@@ -6004,9 +6211,15 @@ impl ThreadState {
     }
 
     /// Keep a markdown document per assistant message in sync with its text.
-    fn sync_markdown(&mut self, id: &ItemId, body: &ItemBody, cx: &mut Context<Self>) {
-        if let ItemBody::AssistantMessage { text } = body {
-            Self::sync_markdown_text(&mut self.markdown, id, text, cx);
+    fn sync_markdown(&mut self, item: &loft_protocol::Item, cx: &mut Context<Self>) {
+        let id = &item.id;
+        if let ItemBody::AssistantMessage { text } = &item.body {
+            if item.status == ItemStatus::InProgress {
+                self.grow_markdown(id, text, cx);
+            } else {
+                self.media.growing.remove(id);
+                Self::sync_markdown_text(&mut self.markdown, id, text, cx);
+            }
             self.ask_which_are_files(id, text, cx);
         }
     }
@@ -6018,7 +6231,7 @@ impl ThreadState {
     fn ask_which_are_files(&mut self, id: &ItemId, text: &str, cx: &mut Context<Self>) {
         // (Not the store's to say here: it may be mid-update, with this
         // thread inside it.)
-        if !self.elsewhere {
+        if !self.elsewhere || self.id.is_there().is_some() {
             return;
         }
         let Some(cwd) = self.model.as_ref().map(|m| m.thread.cwd.clone()) else {
@@ -6061,7 +6274,7 @@ impl ThreadState {
             return;
         };
         if let Some(md) = self.markdown.get(item) {
-            let text = crate::items::sized_images(&text).into_owned();
+            let text = crate::media::set_apart(&text).into_owned();
             md.update(cx, |md, cx| {
                 // Set to something else first: the same text is no change.
                 md.set_text("", cx);
@@ -6079,7 +6292,23 @@ impl ThreadState {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let text = &*crate::items::sized_images(text);
+        Self::show_markdown(markdown, id, &crate::media::set_apart(text), cx);
+    }
+
+    /// A reply that is still being written.
+    fn grow_markdown(&mut self, id: &ItemId, text: &str, cx: &mut Context<Self>) {
+        let growing = self.media.growing.entry(id.clone()).or_default();
+        if let Some(shown) = growing.grows(text) {
+            Self::show_markdown(&mut self.markdown, id, &shown, cx);
+        }
+    }
+
+    fn show_markdown(
+        markdown: &mut HashMap<ItemId, Entity<TextViewState>>,
+        id: &ItemId,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         match markdown.get(id) {
             Some(md) => md.update(cx, |md, cx| md.set_text(text, cx)),
             None => {
@@ -6233,6 +6462,7 @@ impl WorkUnit {
 pub(crate) struct NowLine {
     turn: Option<loft_protocol::TurnId>,
     line: aere_steps::Line,
+    playful: aere_steps::Playful,
     /// By GPUI's clock.
     verb_since: Option<Instant>,
     rest_since: Option<Instant>,
@@ -6249,7 +6479,24 @@ impl NowLine {
     ) -> Duration {
         let now = cx.background_executor().now();
         let before = self.line.shown().cloned();
-        let again = self.line.look(now_ms, steps, turn.started_at_ms);
+        let playful = || self.playful.next(now_ms as u64);
+        let again = (self.line).look(now_ms, steps, turn.started_at_ms, playful);
+        self.fade(before, now);
+        Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
+    }
+
+    /// The agent waits for the person: that stands there until they answered.
+    fn waits(&mut self, now_ms: i64, cx: &App) {
+        if self.shown().is_some_and(|shown| shown.is_still) {
+            return;
+        }
+        let before = self.line.shown().cloned();
+        self.line.waits(now_ms, "Waiting for you");
+        self.fade(before, cx.background_executor().now());
+    }
+
+    /// What is new on it fades in.
+    fn fade(&mut self, before: Option<aere_steps::Shown>, now: Instant) {
         let (before, shown) = (before.as_ref(), self.line.shown());
         if before.map(|s| &s.verb) != shown.map(|s| &s.verb) {
             self.verb_since = Some(now);
@@ -6258,7 +6505,6 @@ impl NowLine {
         if before.map(rest) != shown.map(rest) {
             self.rest_since = Some(now);
         }
-        Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
     }
 
     pub(crate) fn shown(&self) -> Option<&aere_steps::Shown> {
@@ -6389,7 +6635,7 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 /// The agent waits for an answer; a helper of its own doing so leaves it
 /// at work.
 fn waits_itself(model: &ThreadModel) -> bool {
-    let mut asked = model.open_requests().filter(|r| !r.is_held());
+    let mut asked = model.open_requests().filter(|r| !r.holds_no_turn());
     asked.any(|r| {
         let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
         item.is_none_or(|i| i.parent_id.is_none())
@@ -6408,12 +6654,6 @@ pub(crate) fn usual_mode_setting(
     let said = mode.and_then(|mode| serde_json::to_value(mode).ok());
     let said = said.as_ref().and_then(|mode| mode.as_str());
     loft_config::SettingValue::Str(said.unwrap_or("harness-default").to_owned())
-}
-
-fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
-    model
-        .open_requests_of(&item.id)
-        .any(|r| !crate::ask::is_form(r))
 }
 
 /// Pair each thought with the tool calls it immediately triggers; leave steers,
@@ -6499,16 +6739,14 @@ fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit])
 /// Emit rows for a running turn's work: what the agent said and its cards as
 /// they are, and the steps between them folded into one line each. Those
 /// since the last of them are answered instead: they are behind the line at
-/// the end, or on a rail over it when it is `open` (`None`: there is no such
-/// line now). A step that asks for permission is always there.
+/// the end, or on a rail over it when it is `open`.
 fn push_live_rows(
     rows: &mut Vec<Row>,
     items: &[loft_protocol::Item],
     turn_id: &loft_protocol::TurnId,
     units: Vec<WorkUnit>,
-    open: Option<bool>,
+    open: bool,
     expanded: &HashMap<ItemId, bool>,
-    open_approval: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     let members = |run: &[WorkUnit]| -> Vec<usize> {
         run.iter()
@@ -6542,21 +6780,19 @@ fn push_live_rows(
     let mut out: Vec<Row> = Vec::with_capacity(units.len());
     let mut run: Vec<WorkUnit> = Vec::new();
     for unit in units {
-        let folds = matches!(&unit, WorkUnit::Step { tools, .. }
-            if !tools.iter().any(|&i| open_approval(i)));
-        if folds {
+        if matches!(unit, WorkUnit::Step { .. }) {
             run.push(unit);
         } else {
             fold(&mut run, &mut out);
             out.push(unit.row(items, true));
         }
     }
-    let mut behind = Vec::new();
-    match open {
-        Some(true) => out.extend(steps(run)),
-        Some(false) => behind = members(&run),
-        None => fold(&mut run, &mut out),
-    }
+    let behind = if open {
+        out.extend(steps(run));
+        Vec::new()
+    } else {
+        members(&run)
+    };
     rows.extend(on_a_rail(out));
     behind
 }

@@ -53,11 +53,28 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in and of nowhere else, never Aere's own. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
+**The MCP servers the person added to a project** ("tools" in the app; `crates/loft-core/src/project_servers.rs`) are the engine's to run. An agent is told to start `agentloftd tool <number>`, which shows the agent's key and joins its input and output to the tool (`ClientMsg::Tool`; from then on that connection carries nothing else). The engine has the program running, or talks to the address, with the tool's keys and the person's sign-in. So an agent
+
+- is given no key of a tool's, and neither is what the agent writes down of how it was started. Keys and sign-ins are in `private/kits`, in files only the person's account can read.
+- gets only tools of its own project that are on. One that is turned off, taken out or signed out of ends for the agents that have it.
+- asks before it uses one as it does for any other server's tools: its own program does that, in its own way, and the engine isn't asked.
+- adds, changes, tries and signs in to none.
+
+A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
+
 A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
 
 A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread. So does one that offers a yes for good and none for once.
+
+**Always allow in this project** is the person's yes, on such a card, to what a thread asks for now and all that is like it (`crates/loft-core/src/allowed_here.rs`). Aere keeps it, in `<home>/private/allowed-in-projects.json`, and answers for them from then on; the agent hears a yes for once each time, so taking it back works at once. It is only for
+
+- reading, searching or changing files in the project's folder, the further ones an agent works right in, or the thread's own, links followed. Never the home folder, one that it is in, or Aere's private folder. Changes never to names that begin with a dot, nor to files that tell an agent how to work (`AGENTS.md`, `CLAUDE.md` and the like): those are asked about each time.
+- one exact command in one folder, with nothing beside it that changes how it runs. An agent that doesn't say where it runs one (Claude Code) is taken to be in the thread's folder until a step of its own could have moved its shell (`cd`, `eval`, a worktree, …), whatever became of that step. What Aere doesn't wholly understand counts as such a step (`crates/loft-core/src/shell_place.rs`). From then on it is asked about each time, for the rest of the chat, unless the command itself starts with `cd <whole path> &&`. So is what a helper of it runs.
+- the project's memory.
+
+Never for the web, for what deletes or moves files, or for another server's tools. A thread that only reads gets no yes to a change or a command from it, whatever others may; one that asks before everything does, since this is what the person answered. It holds while the thread's newest message is the person's own, not one that an agent wrote or added a note to (the memory always), and never for the coordinator. Each time, the thread says what was allowed. All changes to the project's files can be allowed on a card that doesn't show this one's words, since the yes isn't about them. The coordinator, a thread, a device and an agent can't make one.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
@@ -76,20 +93,22 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `interrupt` | |
 | `respond_request` | A phone: allows once, never for good, also what Codex's reviewer held back ([agents.md](agents.md)). No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a rule is made, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
-| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then |
+| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then. In a coordinator's chat it is the one its project has for coordinators, as it is here |
 | `set_effort` | The same |
 | `set_permission_mode` | It says whose mode was picked, and is refused if the thread has another agent by then. A phone: only modes of Claude Code and Codex known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
 | `set_thread_workspace` | For a new chat |
 | `rename_thread` | |
 | `archive_thread` | |
 | `unarchive_thread` | |
-| `delete_thread` | |
+| `delete_thread` | At once: a phone has no Undo |
 | `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
-| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once |
+| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once: nothing is allowed for good |
 | `start_planned` | On a plan's card in that chat. Its threads get at most the coordinator's mode, which can be full access if it was given that here |
 | `set_thread_resolved` | |
 | `rename_project` | |
-| `remove_project` | Its files stay |
+| `mute_project` | |
+| `remove_project` | At once. Its folder stays |
+| `archive_project` | |
 | `probe_harness` | |
 | `list_models` | |
 | `list_commands` | |
@@ -103,7 +122,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `make_artifact_latest` | As a new version |
 | `delete_artifact` | |
 
-Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting but one: a phone turns off and on whether chats outside projects remember (`Core::set_chats_remember`).
+Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting but two: a phone turns off and on whether chats outside projects remember (`Core::set_chats_remember`), and the model it picks for a coordinator stays with the project.
 
 A phone also sees what agents made: in every project and in the chats outside projects, with the versions, and what a chat it looks at has a card of. That is read through `crates/loft-core/src/device_shelf.rs`, not with a request. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk.
 
@@ -117,7 +136,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 
 ## The private folder
 
-`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the notes, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
+`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the notes, the settings with agents' variables, the person's own keys for services (`keys.json`), who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
 
 | Agent | How it is told | What it holds back |
 |---|---|---|
@@ -129,7 +148,9 @@ A phone also sees what agents made: in every project and in the chats outside pr
 - A program an agent starts reads what the person can read: a script that opens the file isn't held back by any of this.
 - The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
 - The agents' browser uploads nothing from it, and opens nothing in it below full access.
+- The copies of a project's skills that its agents are given lie in `<home>/skills`, not in it: another project's agent can read them there while a chat uses them.
 - A chat that goes on with another agent (`threads.when_low`, or by hand) keeps out of the folder only as far as that agent can be told: what holds for Claude Code no longer does once Codex has the chat.
+- The person's own keys are for OpenCode, which gets them in its environment, as it documents. So the commands that it runs can read them there, like a key in the person's shell profile. No other agent gets them, and no window, answer, argument or log has one.
 - A question asked on the side (a title, a suggestion) runs without this.
 - A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.
 - What the real programs make of it is tried by `crates/loftd/tests/real_agents.rs`, on each system, with the versions in `tools/real-agents`.
@@ -140,6 +161,7 @@ A phone also sees what agents made: in every project and in the chats outside pr
 - **A note reaches agents with more rights than its writer has.** A message from an agent waits for the person where the other one may do more; a note doesn't. An agent that a web page led astray can write one that a coordinator in full access reads later. It is marked as somebody's words, not as the person's, and what the reader makes of it is up to its model.
 - **A mode is as strict as the agent's own program makes it.** Aere Agents tells the program which mode it runs in and answers what it asks; it doesn't stand between the program and the computer.
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
+- A tool of the project's does what it is asked by whoever has an agent's key. The question before a call is put by the agent's own program, so a command that an agent may run, and that can connect to the engine, can use the tool without one.
 - What was asked for while the session ran may still finish after it, as a thread it started. A script may run on until its time is up, but its next step in the browser is refused, unless another session of the thread has begun by then.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
 - Programs that show no key, or a wrong one, may hold connections open for ten seconds each. How many isn't limited.
@@ -160,15 +182,33 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_project` | no | limits | The same |
 | `clone_project` | no | limits | The same |
 | `rename_project` | no | yes | |
+| `mute_project` | no | yes | |
+| `new_project` | no | limits | Folders only where new projects go in, or that are worked in already |
+| `edit_project` | no | limits | The same, and those it has |
+| `archive_project` | no | yes | |
+| `look_at_folder` | no | limits | As for `new_project` |
+| `find_folders` | no | no | Looking through this computer's folders |
 | `remove_project` | no | yes | |
+| `look_at_delete` | no | yes | What goes with a chat, thread or project, and which copies have changes |
+| `delete` | no | yes | It can be taken back for a while. The project's folder and copies with changes stay |
+| `undo_delete` | no | yes | |
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
+| `project_context` | no | yes | An agent was given what is on when it started. Without terminals, a browser sees of a tool only which program it runs or which site it is at |
+| `change_project_context` | no | limits | Folders and skills only from where projects are kept. Adding or changing a tool: only with terminals |
+| `check_tool_draft` | no | terminal | It starts the program, or asks the address |
+| `check_project_tool` | no | terminal | The same |
+| `stop_tool_check` | no | yes | |
+| `start_tool_sign_in` | no | no | Its page comes back to this computer |
+| `finish_tool_sign_in` | no | no | |
+| `stop_tool_sign_in` | no | yes | |
 | `list_notes` | no | yes | An agent has its `memory` tool |
 | `read_note` | no | yes | |
 | `save_note` | no | yes | As the person's |
 | `delete_note` | no | yes | It can be put back |
 | `restore_note` | no | yes | |
+| `forget_notes` | no | yes | For good, with their earlier versions |
 | `list_artifacts` | no | yes | An agent has its artifact tools |
 | `read_artifact` | no | yes | |
 | `artifact_open` | no | yes | A page that reaches nothing but the library sites |
@@ -205,10 +245,15 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `create_chat` | no | yes | |
+| `create_chat` | no | limits | Its folder as for `new_project` |
+| `set_chat_folder` | no | limits | The same |
+| `earlier_chats` | no | no | An agent's own chats, also from its terminal: they are from anywhere on this computer |
+| `open_earlier_chat` | no | no | Only one that was listed, in the folder the agent says it ran in |
+| `rename_earlier_chat` | no | no | |
+| `hide_earlier_chat` | no | no | Once Undo is over, the agent is asked to delete its own copy |
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
-| `press_card` | no | yes | The person's answer on a card in the coordinator's chat |
+| `press_card` | no | yes | The person's answer on a card in the coordinator's chat. Elsewhere: "Always allow in this project" only where a terminal is allowed |
 | `start_planned` | no | yes | The person's Start on a plan's card. Its threads get the coordinator's words and at most its mode |
 | `set_thread_resolved` | no | yes | |
 | `agent_tools` | yes | no | The project's tools its own chat has |
@@ -220,6 +265,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `dequeue` | no | yes | |
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
+| `send_queue_now` | no | yes | It stops the running turn first |
 | `resume_at_reset` | no | yes | |
 | `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
 | `interrupt` | no | yes | Stops the running turn; or, where the agent has to start again and only waits for its background work, that work |
@@ -233,6 +279,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `search_threads` | no | yes | |
 | `rename_thread` | no | yes | |
 | `set_draft` | no | yes | |
+| `mark_seen` | no | yes | |
 | `set_permission_mode` | no | yes | |
 | `set_model` | no | yes | |
 | `set_effort` | no | yes | |
@@ -254,9 +301,12 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `ask_once` | no | yes | |
 | `probe_harness` | yes | yes | An agent: without the person's account and where the program is |
 | `update_harness` | no | no | |
-| `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it |
+| `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it and out |
+| `agent_accounts` | no | no | Which accounts Codex and OpenCode are signed in to |
+| `service_keys` | no | no | Which of the person's own keys there are, without the keys |
+| `change_keys` | no | no | Keeping a key, checking it, deleting it. No answer holds one |
 | `list_models` | yes | yes | An agent: without what the person pays with |
-| `list_commands` | no | limits | In a project's or a thread's folder |
+| `list_commands` | no | limits | In a project's or a thread's folder. What was allowed to the thread it names counts, and to no other project |
 | `list_automations` | yes | yes | An agent: its project's, and those it made |
 | `save_automation` | project, asks | yes | An agent: with no more than its own mode |
 | `set_automation_enabled` | no | yes | |
@@ -270,7 +320,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits |
+| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits. Elsewhere: not the folder of a chat that ran in the person's home itself, here and in the next two |
 | `read_file` | no | yes | |
 | `write_file` | no | yes | |
 | `read_path` | no | yes | Elsewhere: work folders, and files an agent named |
@@ -288,11 +338,16 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_pull_request` | no | yes | |
 | `refresh_pull_request` | no | yes | |
 | `pull_request_details` | no | yes | |
+| `look_up_pulls` | no | yes | Elsewhere: those of the chat's own repository, and those whose address stands in one of its answers |
+| `find_media` | no | yes | It may ask the web for one picture, by the rules of `docs/network.md`. Whoever has the person's own key says themselves that the person pressed it or typed its address, a paired browser too. Elsewhere: files as for `read_path` |
 | `list_issues` | no | yes | |
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
-| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions, for the folders its `thread_id` works on (none: the project's first). Another folder of the project asks again |
+| `list_allowed` | no | yes | What the project's threads may do without asking: see *Always allow in this project* |
+| `take_back_allowed` | no | yes | |
+| `put_back_allowed` | no | terminal | The person's Undo of that |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |
@@ -347,6 +402,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_remove` | no | no | |
 | `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
+| `machine` | no | no | What the person does on another machine from here. That machine decides what this one may do there, as it does for an iPhone (below) |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

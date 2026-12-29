@@ -40,6 +40,10 @@ fn usage(more: Value) -> Value {
 fn with_a_chat(cx: &mut TestAppContext) -> Shown<'_> {
     let mut app = Shown::new(cx);
     app.cx.update(|_, cx| cx.set_reduce_motion(true));
+    let project = json!({"id": "p", "name": "Garden", "root_path": "/", "created_at_ms": 0});
+    app.store.update(app.cx, |store, _| {
+        store.workspace.projects = vec![serde_json::from_value(project).unwrap()];
+    });
     app.gets("chat", 3);
     app.opens("chat");
     app
@@ -123,6 +127,9 @@ fn only_codex_is_asked_for_the_days(cx: &mut TestAppContext) {
         let model = state.model.as_mut().unwrap();
         model.thread.harness = HarnessId(HarnessId::CODEX.into());
         cx.notify();
+    });
+    app.store.update(app.cx, |store, _| {
+        store.workspace.threads[0].harness = HarnessId(HarnessId::CODEX.into());
     });
     app.draws();
     assert_eq!(asked.get(), 0, "nobody looks");

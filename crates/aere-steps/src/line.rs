@@ -8,6 +8,8 @@ const HOLD: i64 = 800;
 const REST: i64 = 1300;
 /// From then on the seconds show.
 const CLOCK_FROM: i64 = 3000;
+/// So long the same playful words stay.
+const PHRASE: i64 = 4000;
 
 /// A step that runs now.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,7 +32,10 @@ pub struct Shown {
     to: Option<i64>,
     /// How many of a kind it speaks of.
     count: usize,
-    is_step: bool,
+    /// Playful words, in the pen's own hand: the agent thinks, or writes.
+    pub is_by_hand: bool,
+    /// It waits for the person: the pen rests, and no time is counted.
+    pub is_still: bool,
 }
 
 impl Shown {
@@ -43,27 +48,30 @@ impl Shown {
             from,
             to: None,
             count: 1,
-            is_step: true,
+            is_by_hand: false,
+            is_still: false,
         }
     }
 
-    /// The agent thinks, or writes: the turn's own time.
-    fn working(began: i64) -> Self {
+    /// With the turn's own time.
+    fn playful(words: &str, began: i64) -> Self {
         Self {
-            verb: "Working".to_owned(),
+            verb: words.to_owned(),
             link: "",
             rest: String::new(),
             more: 0,
             from: began,
             to: None,
             count: 0,
-            is_step: false,
+            is_by_hand: true,
+            is_still: false,
         }
     }
 
     /// How long it takes already. `None`: too short to say.
     pub fn clock(&self, now: i64) -> Option<i64> {
-        Some(self.to.unwrap_or(now).saturating_sub(self.from)).filter(|gone| *gone >= CLOCK_FROM)
+        let gone = self.to.unwrap_or(now).saturating_sub(self.from);
+        (!self.is_still && gone >= CLOCK_FROM).then_some(gone)
     }
 
     /// "and 2 more steps", which stands after `rest` and is never cut.
@@ -88,6 +96,8 @@ impl Shown {
 pub struct Line {
     shown: Option<Shown>,
     shown_at: i64,
+    /// Since when the playful words on it stand there.
+    phrase_at: Option<i64>,
     /// When it was looked at last.
     looked_at: i64,
     /// The step it is about: it stays named until it ends.
@@ -109,8 +119,30 @@ impl Line {
         self.shown.as_ref()
     }
 
-    /// What stands there now, with what runs (the oldest first). Answers when to look again if nothing happens before.
-    pub fn look(&mut self, now: i64, runs: &[Running], turn_began: i64) -> i64 {
+    /// The agent waits for the person. That is said at once, and what comes after it too.
+    pub fn waits(&mut self, now: i64, words: &str) {
+        let still = Shown {
+            is_by_hand: false,
+            is_still: true,
+            ..Shown::playful(words, now)
+        };
+        *self = Self {
+            shown: Some(still),
+            shown_at: now,
+            looked_at: now,
+            ..Self::default()
+        };
+    }
+
+    /// What stands there now, with what runs (the oldest first). Answers when to look again if nothing happens before. `playful` is asked for
+    /// words when there is no step to name.
+    pub fn look(
+        &mut self,
+        now: i64,
+        runs: &[Running],
+        turn_began: i64,
+        playful: impl FnOnce() -> &'static str,
+    ) -> i64 {
         // The clock was put back: nothing it remembers is of use.
         if now < self.looked_at {
             *self = Self::default();
@@ -177,17 +209,32 @@ impl Line {
                     to: Some(ended),
                     ..last
                 },
-                None => Shown::working(turn_began),
+                None => {
+                    let stay = (self.phrase_at).filter(|at| at + PHRASE > now);
+                    let same = self.shown.as_ref().filter(|shown| shown.is_by_hand);
+                    match (stay, same) {
+                        (Some(_), Some(same)) => Shown::playful(&same.verb, turn_began),
+                        _ => {
+                            self.phrase_at = Some(now);
+                            Shown::playful(playful(), turn_began)
+                        }
+                    }
+                }
             }
         };
         match self.shown.take() {
             Some(shown) if shown.says_the_same(&want) => {}
             // (Playful words too: gone within a blink, they'd be a flicker.)
-            Some(shown) if now - self.shown_at < HOLD => {
+            Some(shown) if !shown.is_still && now - self.shown_at < HOLD => {
                 look_at(self.shown_at + HOLD);
                 want = shown;
             }
             _ => self.shown_at = now,
+        }
+        match self.phrase_at {
+            Some(at) if want.is_by_hand => look_at(at + PHRASE),
+            // (The ones it asked for weren't seen.)
+            _ => self.phrase_at = None,
         }
         if want.to.is_none() {
             // Its next whole second.

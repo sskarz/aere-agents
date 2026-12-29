@@ -150,7 +150,18 @@ impl Paths {
         self.home.join("chats")
     }
 
-    /// New projects (made from a name) live here, a folder each.
+    /// Deleted threads' worktrees that had changes nobody committed.
+    pub fn kept_dir(&self) -> PathBuf {
+        self.home.join("kept")
+    }
+
+    /// Where projects without a folder work: one for each that Aere makes, and
+    /// in it one for each of its threads.
+    pub fn scratch_dir(&self) -> PathBuf {
+        self.home.join("scratch")
+    }
+
+    /// New repositories (made from a name) live here, a folder each.
     pub fn projects_dir(&self) -> PathBuf {
         self.home.join("projects")
     }
@@ -181,6 +192,17 @@ impl Paths {
     /// `crates/aere-notes`).
     pub fn notes_dir(&self) -> PathBuf {
         self.private_dir().join("notes")
+    }
+
+    /// What the person gave each project for its agents (private;
+    /// `crates/aere-kit`).
+    pub fn kits_dir(&self) -> PathBuf {
+        self.private_dir().join("kits")
+    }
+
+    /// Copies of projects' skills and instructions. Agents read them.
+    pub fn skills_dir(&self) -> PathBuf {
+        self.home.join("skills")
     }
 
     /// What agents made for the person, with their comments (private;
@@ -349,6 +371,23 @@ pub fn is_own_dir(dir: &Path) -> bool {
 #[cfg(not(unix))]
 pub fn is_own_dir(dir: &Path) -> bool {
     dir.is_dir()
+}
+
+/// Opens a file that somebody else may have put there: only a real one. (A
+/// pipe in its place would keep whoever opens it waiting.)
+pub fn open_real_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        how.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = how.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// [`private_temp_dir`] for any folder whose parent is safe.
@@ -524,6 +563,9 @@ impl VoiceConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThreadsConfig {
+    /// The mode new threads start in, whichever agent works in them. As
+    /// `default_permission_mode` of one agent, which goes before it.
+    pub start_in: String,
     /// Delete an archived thread (its conversation, worktree, checkpoints
     /// and attachments) this many days after it was archived; 0 = never.
     pub delete_archived_after_days: u32,
@@ -561,6 +603,7 @@ pub struct ThreadsConfig {
 impl Default for ThreadsConfig {
     fn default() -> Self {
         Self {
+            start_in: "auto".into(),
             delete_archived_after_days: 0,
             compact_when_idle: false,
             compact_idle_minutes: 60,
@@ -955,6 +998,9 @@ pub struct ProjectsConfig {
     /// Where new projects (made from a name) go; unset =
     /// `~/.agentloft/projects`.
     pub new_dir: Option<String>,
+    /// A project's coordinator may answer another project's without asking
+    /// the person first.
+    pub answer_others: bool,
 }
 
 /// `[worktrees]` in config.toml (PLAN §5.2).
@@ -1096,8 +1142,9 @@ pub struct HarnessConfig {
     pub default_model: String,
     /// One of the canonical modes: `"auto"` is the agent's own mode for
     /// working by itself, or what it has by itself if it lists none.
-    /// `"harness-default"` = always what it has by itself.
-    pub default_permission_mode: String,
+    /// `"harness-default"` = always what it has by itself. `None`: as
+    /// `threads.start_in` says for all of them.
+    pub default_permission_mode: Option<String>,
     /// Reasoning effort for new threads; `"auto"` = the model's default.
     pub default_effort: String,
     /// The agent's process is ended once its thread has had nothing to do
@@ -1118,7 +1165,7 @@ impl Default for HarnessConfig {
         Self {
             path: "auto".into(),
             default_model: "auto".into(),
-            default_permission_mode: "auto".into(),
+            default_permission_mode: None,
             default_effort: "auto".into(),
             idle_timeout_minutes: 10,
             extra_args: Vec::new(),

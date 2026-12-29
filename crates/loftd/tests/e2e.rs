@@ -309,6 +309,57 @@ async fn unknown_requests_are_answered_and_upgrade_waits_for_idle() {
     daemon.shutdown().await;
 }
 
+/// A daemon that makes way for a newer one leaves the person their Undo.
+#[tokio::test]
+async fn an_upgrade_waits_for_an_open_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    let daemon = start(&paths).await;
+    let (client, rx) = connect(&paths).await;
+    let new = Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
+    };
+    let Response::Thread { thread } = client.request(new).await.unwrap() else {
+        panic!()
+    };
+    let what = Doomed::Thread {
+        thread_id: thread.id,
+    };
+    let delete = Request::Delete {
+        what: what.clone(),
+        told: Loses::default(),
+        keep_copies: true,
+    };
+    let Response::Deletion { deletion } = client.request(delete).await.unwrap() else {
+        panic!()
+    };
+    let (other, _rx) = connect(&paths).await;
+    let upgrade = tokio::spawn(async move {
+        let reason = ShutdownReason::Upgrade;
+        other.request(Request::Shutdown { reason }).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!upgrade.is_finished());
+    let undo = Request::UndoDelete { id: deletion.id };
+    client.request(undo).await.unwrap();
+    let made_way = tokio::time::timeout(Duration::from_secs(5), upgrade).await;
+    made_way.expect("no longer than that").unwrap().unwrap();
+    daemon.shutdown().await;
+    // (As above: an old connection keeps a new daemon from the pipe on Windows.)
+    drop(client);
+    drop(rx);
+
+    let daemon = start(&paths).await;
+    let (client, _rx) = connect(&paths).await;
+    client
+        .request(Request::LookAtDelete { what })
+        .await
+        .unwrap();
+    daemon.shutdown().await;
+}
+
 /// A program that asks and never reads is hung up on in the end, the
 /// person's own too. Takes the half minute it is given.
 #[tokio::test]

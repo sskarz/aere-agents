@@ -12,7 +12,7 @@ use serde_json::json;
 
 use uuid::Uuid;
 
-use crate::engine::{Change, Engine, Made, MadeThing, NewChat, ServedFile};
+use crate::engine::{Change, Engine, Made, MadeThing, NewChat, NewProject, ServedFile};
 
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
@@ -131,7 +131,8 @@ pub fn numbered(mut thread: Thread, resolved: bool) -> Thread {
 }
 
 pub fn project(id: &str, name: &str, path: &str) -> Project {
-    let project = json!({ "id": id, "name": name, "root_path": path, "created_at_ms": 1 });
+    let folder = json!({ "path": path, "is_git": false, "own_copy": false });
+    let project = json!({ "id": id, "name": name, "root_path": path, "created_at_ms": 1, "folders": [folder] });
     serde_json::from_value(project).expect("a project")
 }
 
@@ -227,7 +228,15 @@ impl State {
                     *one = thread.clone();
                 }
             }
-            Event::ThreadDeleted { thread_id } => self.threads.retain(|it| it.id != *thread_id),
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id } => {
+                self.threads.retain(|it| it.id != *thread_id);
+            }
+            Event::ThreadBack { thread } => self.threads.push(thread.clone()),
+            Event::ProjectAside { project_id } => {
+                self.projects.retain(|it| it.id != *project_id);
+                self.threads.retain(|it| it.project_id != *project_id);
+            }
+            Event::ProjectBack { project } => self.projects.push(project.clone()),
             Event::ProjectAdded { project } => self.projects.push(project.clone()),
             Event::ItemUpserted { item } => {
                 self.items.retain(|one| one.id != item.id);
@@ -547,6 +556,10 @@ impl Engine for Fake {
             let project = new.project.map_or(CHATS.into(), |project| project.0);
             let mut made = thread(new.id.as_str(), &project);
             made.harness = new.agent;
+            if new.is_own_copy {
+                made.workspace = loft_protocol::ThreadWorkspace::NewWorktree { base: None };
+            }
+            made.folder = new.folder;
             let thread = made.clone();
             state.happen(Event::ThreadCreated { thread });
             Ok(Made::New(made))
@@ -554,14 +567,16 @@ impl Engine for Fake {
         .boxed()
     }
 
-    fn new_project(
-        &self,
-        id: ProjectId,
-        path: String,
-        name: Option<String>,
-    ) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
+    fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
         async move {
-            let made = project(id.as_str(), name.as_deref().unwrap_or("?"), &path);
+            let folder = new.folder.clone().unwrap_or_default();
+            let mut made = project(new.id.as_str(), &new.name, &folder);
+            if new.folder.is_none() {
+                made.folders.clear();
+            }
+            if let Some(NewIcon::Stamp { stamp }) = new.icon {
+                made.stamp = stamp;
+            }
             let project = made.clone();
             self.happen(Event::ProjectAdded { project });
             Ok(Made::New(made))

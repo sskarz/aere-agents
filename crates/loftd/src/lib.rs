@@ -2,6 +2,7 @@
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
+mod asker;
 pub mod attach;
 pub mod bridge;
 mod conn;
@@ -15,7 +16,9 @@ mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
 mod outbox;
+mod pictures;
 mod reaper;
+pub mod tool;
 pub mod web;
 
 use anyhow::{Context as _, Result};
@@ -42,8 +45,8 @@ pub struct DaemonOptions {
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
     /// Ask npm and Homebrew for the agents' latest releases, when an app
-    /// shows them, and Google for a browser when the person sets one up (off
-    /// in tests). Also puts Aere's skills into the agents' folders, if this is
+    /// shows them, Google for a browser when the person sets one up, and a
+    /// service about a key of theirs (off in tests). Also puts Aere's skills into the agents' folders, if this is
     /// the installed app.
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
@@ -70,7 +73,7 @@ pub fn browser_parts() -> loft_core::BrowserParts {
 /// The way to agents that aren't installed.
 pub fn agent_parts() -> loft_core::AgentParts {
     loft_core::AgentParts {
-        source: Some(Arc::new(downloads::Downloads::of_npm())),
+        source: Some(Arc::new(downloads::Programs::new())),
         ..Default::default()
     }
 }
@@ -101,6 +104,7 @@ pub struct Daemon {
     web_task: tokio::task::JoinHandle<()>,
     /// Does what projects' coordinators are to be told, when it is time.
     projects_task: tokio::task::JoinHandle<()>,
+    deletions_task: tokio::task::JoinHandle<()>,
     /// Deletes archived threads past `threads.delete_archived_after_days`.
     cleanup_task: tokio::task::JoinHandle<()>,
     /// Starts automations' runs when they are due.
@@ -148,6 +152,7 @@ impl Daemon {
                 mcp_bridge: opts.mcp_bridge.clone(),
                 worktrees_dir: paths.worktrees_dir(),
                 chats_dir: paths.chats_dir(),
+                scratch_dir: paths.scratch_dir(),
                 projects_dir: paths.projects_dir(),
                 notes_dir: Some(paths.notes_dir()),
                 artifacts_file: Some(paths.artifacts_file()),
@@ -170,6 +175,10 @@ impl Daemon {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
                 }),
+                pictures: opts.check_agent_updates.then(|| {
+                    std::sync::Arc::new(pictures::Pictures::new())
+                        as std::sync::Arc<dyn loft_core::PictureWeb>
+                }),
                 browser: if opts.check_agent_updates {
                     browser_parts()
                 } else {
@@ -180,6 +189,9 @@ impl Daemon {
                 } else {
                     Default::default()
                 },
+                web: opts
+                    .check_agent_updates
+                    .then(|| Arc::new(asker::Asker::new()) as Arc<dyn loft_core::Web>),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },
@@ -242,6 +254,7 @@ impl Daemon {
         // A chat goes back to its agent before what waits in it is sent.
         let limits_task = core.spawn_limit_resumes();
         let projects_task = core.spawn_projects();
+        let deletions_task = core.spawn_deletions();
         let cleanup_task = core.spawn_archive_cleanup();
         let automations_task = core.spawn_automations();
         let pull_requests_task = core.spawn_pull_requests();
@@ -253,6 +266,7 @@ impl Daemon {
             task,
             web_task,
             projects_task,
+            deletions_task,
             cleanup_task,
             automations_task,
             limits_task,
@@ -271,6 +285,7 @@ impl Daemon {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         self.projects_task.abort();
+        self.deletions_task.abort();
         self.cleanup_task.abort();
         self.automations_task.abort();
         self.limits_task.abort();

@@ -552,9 +552,14 @@ impl ThreadActor {
         true
     }
 
+    /// Nothing is to go on here, so nobody takes over.
+    fn rests(&self) -> bool {
+        self.thread.is_resolved() || self.core.is_put_away(&self.thread)
+    }
+
     fn look_at_usage(&mut self) {
         self.look_is_moot();
-        if self.thread.is_resolved() {
+        if self.rests() {
             #[cfg(test)]
             self.core.plan_use.looked();
             return;
@@ -640,7 +645,7 @@ impl ThreadActor {
     }
 
     fn act_on(&mut self, low: bool, found: Found) -> CoreResult<()> {
-        if self.thread.status == ThreadStatus::Archived || self.thread.is_resolved() {
+        if self.thread.status == ThreadStatus::Archived || self.rests() {
             return Ok(());
         }
         if low && let Some(to) = self.pick(&found) {
@@ -747,6 +752,10 @@ impl ThreadActor {
         let level = label(thread_level(mode.level));
         self.set_harness(to.clone(), None, None, mode, |this| {
             this.has_left(&before, was);
+            // Nobody chooses: opened again, the thread doesn't take it for that.
+            if let Some(left) = &mut this.thread.left {
+                left.picked_at_ms = 0;
+            }
         })?;
         self.look.in_a_row += u8::from(by_itself);
         self.restart_session = true;
@@ -759,9 +768,6 @@ impl ThreadActor {
             !by_itself || before.limit.is_some() && !self.core.is_stopped(&self.thread.id);
         if may_go_on && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
-        } else if let Some(left) = &mut self.thread.left {
-            // Nobody chooses: opened again, the thread doesn't take it for that.
-            left.picked_at_ms = 0;
         }
         self.save_quietly()
     }

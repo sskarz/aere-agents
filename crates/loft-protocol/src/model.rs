@@ -3,6 +3,7 @@
 
 use crate::ids::*;
 use crate::is_false;
+use crate::project_shape::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -10,21 +11,36 @@ use std::collections::BTreeMap;
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
+    /// Where it works: its first folder, or the one Aere made for it while
+    /// it has none. Read [`Project::folders`] for what the person gave it.
     pub root_path: String,
     pub created_at_ms: i64,
+    /// The folders the person gave it: none, one or several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<WorkFolder>,
+    /// Its icon, unless it has a picture (`icon`).
+    #[serde(default)]
+    pub stamp: Stamp,
+    /// Put away: it stays readable, and nothing new begins in it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_archived: bool,
     /// What new threads in this project start with (unset = the global
     /// defaults).
     #[serde(default, skip_serializing_if = "ProjectDefaults::is_empty")]
     pub defaults: ProjectDefaults,
-    /// An image chosen as its icon (else its favicon, else initials).
+    /// A picture chosen as its icon, instead of its stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The person wants no notifications of its threads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_muted: bool,
 }
 
 /// A project's own defaults for new threads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectDefaults {
-    /// The agent new threads use.
+    /// The agent new threads use. In a project with a coordinator, unset is
+    /// the coordinator's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<HarnessId>,
     /// Its model (for `agent`).
@@ -35,6 +51,13 @@ pub struct ProjectDefaults {
     /// `Some(true)`: a new worktree each; `Some(false)`: the checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
+    /// What the coordinator runs on, for each agent it was picked for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coordinator: BTreeMap<String, String>,
+    /// The models that were picked for threads with other agents than
+    /// `agent`: for a thread that is asked for with one of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, String>,
 }
 
 impl ProjectDefaults {
@@ -155,7 +178,16 @@ pub struct Thread {
     pub harness: HarnessId,
     /// Working directory the agent runs in (repo root or worktree).
     pub cwd: String,
+    /// The folder it works in or has its copy of, as it was when the thread
+    /// was made. `None`: its project's (threads from before), or a folder
+    /// Aere made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub model: Option<String>,
+    /// The model was picked for this chat alone: it doesn't follow what its
+    /// project has for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_model: bool,
     /// How much its agent may do. `None` = whatever the agent has by itself.
     /// With a `mode_id` whose level isn't known, the least there is.
     pub permission_mode: Option<PermissionMode>,
@@ -213,6 +245,14 @@ pub struct Thread {
     /// so it goes by what the thread was last written with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_person: bool,
+    /// When something was last done in it: a turn began or ended, or the
+    /// person wrote. The store sees to it, as to what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+    /// Its agent finished, and nobody has looked at it since
+    /// (`Request::MarkSeen`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unread: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +346,9 @@ pub enum StartedBy {
 /// Per-harness session state kept across cross-harness handoffs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessSessionState {
+    /// As in [`Thread::own_model`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_model: bool,
     /// Provider's native session id for this harness on this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
@@ -331,6 +374,10 @@ pub struct HarnessSessionState {
     /// the ones `ListModels` answers with (OpenCode's differ by project).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<crate::ModeInfo>,
+    /// Which of the project's instructions this conversation has, for a
+    /// harness that keeps the ones it began with: a hash of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl Thread {
@@ -352,6 +399,12 @@ impl Thread {
     /// `started_at_ms` have a native session by then).
     pub fn is_started(&self) -> bool {
         self.started_at_ms.is_some() || self.native_session_id.is_some()
+    }
+
+    /// When it was last used, for a list that has the newest first. Looking
+    /// at it or renaming it is no use of it.
+    pub fn last_used_ms(&self) -> i64 {
+        (self.used_at_ms).map_or(self.created_at_ms, |at| at.max(self.created_at_ms))
     }
 
     pub fn is_coordinator(&self) -> bool {
@@ -388,6 +441,7 @@ impl Thread {
             title,
             harness,
             cwd,
+            folder,
             model,
             permission_mode,
             mode_id,
@@ -407,6 +461,8 @@ impl Thread {
             waiting_on,
             starts_again,
             waits_for_person,
+            used_at_ms,
+            is_unread,
             limit,
             low,
             ran_low,
@@ -420,6 +476,7 @@ impl Thread {
             role,
             doing,
             stopped_at_ms,
+            own_model,
         } = self;
         Thread {
             id: id.clone(),
@@ -427,6 +484,7 @@ impl Thread {
             title: title.clone(),
             harness: harness.clone(),
             cwd: cwd.clone(),
+            folder: folder.clone(),
             model: model.clone(),
             permission_mode: *permission_mode,
             mode_id: mode_id.clone(),
@@ -446,6 +504,8 @@ impl Thread {
             waiting_on: waiting_on.clone(),
             starts_again: *starts_again,
             waits_for_person: *waits_for_person,
+            used_at_ms: *used_at_ms,
+            is_unread: *is_unread,
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
@@ -459,6 +519,7 @@ impl Thread {
             role: *role,
             doing: doing.clone(),
             stopped_at_ms: *stopped_at_ms,
+            own_model: *own_model,
         }
     }
 }
@@ -523,6 +584,31 @@ pub enum PullRequestState {
     Draft,
     Merged,
     Closed,
+}
+
+/// Most pull requests that are looked up at once ([`crate::Request::LookUpPulls`]).
+pub const MAX_NAMED_PULLS: usize = 40;
+
+/// A pull request on GitHub that an agent's words name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct NamedPull {
+    /// `owner/name`. `None`: of the repository that the chat works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub number: u32,
+}
+
+/// What GitHub says of one that was named.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeenPull {
+    /// `owner/name`, as it was named.
+    pub repo: String,
+    pub number: u32,
+    /// `None`: there is no such pull request, or the person can't see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PullRequestState>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 /// A pull request's checks, counted by how each stands. Skipped checks are
@@ -718,6 +804,16 @@ impl QueuedMessage {
     pub fn is_persons(&self) -> bool {
         self.from.is_none() && self.most.is_none()
     }
+
+    /// The person wrote it, answered with it or passed it on: it is theirs
+    /// to change and to send.
+    pub fn is_the_persons(&self) -> bool {
+        let theirs = matches!(
+            &self.from,
+            None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None })
+        );
+        theirs && self.most.is_none()
+    }
 }
 
 /// An agent that wrote to another, and the mode it was in then
@@ -774,6 +870,27 @@ pub struct ThreadParent {
     /// (still linked: who started it can follow it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// What a native fork goes on from, until its own first turn is done: the
+    /// parent may be deleted before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Box<ForkSource>>,
+}
+
+/// An agent's session as it was when a thread was forked from it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForkSource {
+    pub harness: HarnessId,
+    pub native_session_id: String,
+    /// The agent's marker of the last turn that belongs to the fork
+    /// (`None` = all of them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_turn: Option<String>,
+    /// A mode is, or was, picked for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_mode: bool,
+    /// As in [`HarnessSessionState::instructions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -840,6 +957,36 @@ pub enum ThreadWorkspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tip: Option<String>,
     },
+    /// A project with several folders: when the first message is sent, a
+    /// folder is made that holds them all.
+    NewWorkbench { parts: Vec<WorkFolder> },
+    /// A folder with an entry for each of the project's folders: a copy of
+    /// it, or a link to it.
+    Workbench {
+        path: String,
+        parts: Vec<WorkbenchPart>,
+    },
+}
+
+/// One entry of a workbench.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkbenchPart {
+    /// What it is called there.
+    pub name: String,
+    /// The project's folder it stands for.
+    pub folder: String,
+    /// It is a copy (a git worktree); else a link to the folder itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<PartCopy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartCopy {
+    /// The repository it is a copy of: the folder, or one it lies in.
+    pub repo: String,
+    pub branch: String,
+    /// Branch (or commit) it was created from.
+    pub base: String,
 }
 
 /// Where a new worktree starts: a branch, as the local copy has it or (with
@@ -856,6 +1003,10 @@ pub struct WorktreeBase {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeLeftover {
     pub project_id: ProjectId,
+    /// The repository it is of: a project can have several, and chats
+    /// outside projects have theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// The worktree's folder, if it still has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -897,6 +1048,18 @@ pub struct RemoteBranch {
 }
 
 impl ThreadWorkspace {
+    /// It works in a copy of its own, or in one that is yet to be made.
+    pub fn is_apart(&self) -> bool {
+        match self {
+            ThreadWorkspace::Local => false,
+            ThreadWorkspace::NewWorktree { .. }
+            | ThreadWorkspace::Worktree { .. }
+            | ThreadWorkspace::Released { .. } => true,
+            ThreadWorkspace::NewWorkbench { parts } => parts.iter().any(|f| f.own_copy && f.is_git),
+            ThreadWorkspace::Workbench { parts, .. } => parts.iter().any(|p| p.copy.is_some()),
+        }
+    }
+
     pub fn is_new_worktree(&self) -> bool {
         matches!(self, ThreadWorkspace::NewWorktree { .. })
     }
@@ -1203,6 +1366,174 @@ pub struct NotesOverview {
     pub gone: Vec<GoneNote>,
 }
 
+/// So many characters a project's instructions may have.
+pub const MAX_INSTRUCTIONS: usize = 4_000;
+
+/// What the person gave a project for its agents, beside its folder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectContext {
+    /// The person's words for every chat of the project; empty when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<ProjectFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<ProjectSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ProjectTool>,
+    /// Why some of it is missing here: it can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectFolder {
+    pub path: String,
+    pub added_at_ms: i64,
+    /// Not on a disk that was taken out, say. Then agents don't get it.
+    pub is_there: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectSkill {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub is_on: bool,
+    /// Why agents can't be given it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// The project's own copy of its folder, for the person to change.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextChange {
+    /// `over`: what the person was shown. `Conflict` if they are others by
+    /// now.
+    Instructions {
+        text: String,
+        over: String,
+    },
+    AddFolder {
+        path: String,
+    },
+    /// The folder itself stays. The last one can be put back.
+    RemoveFolder {
+        path: String,
+    },
+    RestoreFolder {
+        path: String,
+    },
+    /// The folder with the skill's SKILL.md, which is copied.
+    AddSkill {
+        path: String,
+    },
+    TurnSkill {
+        id: String,
+        is_on: bool,
+    },
+    /// The last one can be put back.
+    RemoveSkill {
+        id: String,
+    },
+    RestoreSkill {
+        id: String,
+    },
+    /// Adds the tool, or puts it in the place of the one with its id.
+    SaveTool {
+        draft: ToolDraft,
+    },
+    TurnTool {
+        id: String,
+        is_on: bool,
+    },
+    /// Its keys go with it. The last one can be put back.
+    RemoveTool {
+        id: String,
+    },
+    RestoreTool {
+        id: String,
+    },
+    /// Forgets the person's sign-in to it, and tells its service.
+    SignOutOfTool {
+        id: String,
+    },
+}
+
+/// One of a project's own MCP servers. Never with a key in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectTool {
+    pub id: String,
+    pub name: String,
+    /// What the person typed: a command line, or a web address.
+    pub target: String,
+    pub is_web: bool,
+    /// The variables or headers whose values are kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_names: Vec<String>,
+    pub is_on: bool,
+    /// How many tools it had when it was last tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
+    /// Why it couldn't start the last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub sign_in: ToolSignIn,
+}
+
+/// How it stands with the person's sign-in to a tool at a web address.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolSignIn {
+    pub is_done: bool,
+    /// It wants one, or another one.
+    pub is_wanted: bool,
+    /// The person is signed in, and it needs them to allow more.
+    pub wants_more: bool,
+    /// Its page is open, or about to be.
+    pub is_waiting: bool,
+    /// Whose page it is: "accounts.example.com".
+    pub at: Option<String>,
+}
+
+/// A tool as the person types it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDraft {
+    /// A new one's is made by the app (a UUID), and stays through its checks.
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<ToolKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolKey {
+    pub name: String,
+    /// `None`: the one that is saved stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<SecretString>,
+}
+
+/// What trying a tool came to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolFound {
+    /// The names of what it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Why it doesn't work, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Signing in would solve it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wants_sign_in: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NoteInfo {
     /// Its name among the project's notes: `release-flow.md`.
@@ -1420,6 +1751,95 @@ pub struct RuntimeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<RequestReply>,
 }
+
+/// What the threads of a project may do without asking, because the person
+/// picked "Always allow in this project". Aere keeps it: the agent hears a
+/// yes for once each time, so taking it back works at once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Allowed {
+    /// Files of the project.
+    Read,
+    Search,
+    Edit,
+    /// Exactly this one, in this folder.
+    Command {
+        command: String,
+        folder: String,
+    },
+    /// The project's memory.
+    Memory,
+}
+
+/// What an answer shows beside its words.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Picture,
+    Video,
+    Audio,
+}
+
+/// What a chat has for a picture, video or sound its agent named
+/// ([`crate::Request::FindMedia`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "found", rename_all = "snake_case")]
+pub enum MediaFound {
+    /// A file on the daemon's computer. `size`: a picture's, upright.
+    File {
+        path: String,
+        kind: MediaKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<(u32, u32)>,
+        /// Another number once the file was written again.
+        #[serde(default)]
+        version: u64,
+    },
+    /// A video or sound on the web, of which nothing was loaded.
+    Web {
+        address: String,
+        kind: MediaKind,
+    },
+    /// It is only looked for once the person presses it.
+    Asks,
+    /// On the web, and nothing to show here. It opens.
+    Link {
+        address: String,
+    },
+    /// A file of another kind.
+    Other {
+        path: String,
+    },
+    /// Nobody answered. It may later.
+    Offline,
+    Missing,
+}
+
+impl Allowed {
+    /// "Edit files". `line`: how its command and folder fit into a line of
+    /// so many characters.
+    pub fn words(&self, line: impl Fn(&str, usize) -> String) -> String {
+        match self {
+            Self::Read => "Read files".into(),
+            Self::Search => "Search files".into(),
+            Self::Edit => "Edit files".into(),
+            Self::Command { command, folder } => {
+                format!("Run `{}` in {}", line(command, 80), line(folder, 60))
+            }
+            Self::Memory => "Use the project\u{2019}s memory".into(),
+        }
+    }
+}
+
+/// In a step's input: the agent didn't say what it runs, and `command` holds
+/// what it calls the step.
+pub const COMMAND_IS_TITLE: &str = "_command_is_title";
+
+/// In the `detail` of a thread's request, from the daemon alone: the
+/// [`Allowed`] that "Always allow in this project" would add for it.
+pub const ALLOW_HERE: &str = "allow_here";
+/// The same: why that isn't offered this time, in words.
+pub const NOT_HERE: &str = "allow_here_not";
 
 /// In the `detail` of a request the daemon makes: a yes sets up a browser.
 /// Agents' own requests have nothing of theirs at this level.

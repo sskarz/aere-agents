@@ -3,9 +3,14 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
+mod earlier;
+pub use earlier::said_in;
+
 use crate::held::{MAX_REVIEW, Step, held, is_refusal};
 use loft_harness::counts::Counts;
-use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
+use loft_harness::{
+    Asked, Given, HandoffContext, HandoffRole, HarnessEvent, ToolResult, given, says_nothing,
+};
 use loft_protocol::{
     ChatCount, ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel,
     PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
@@ -13,6 +18,7 @@ use loft_protocol::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -81,6 +87,10 @@ enum Pending {
     Defaults(Option<Held>),
     /// Letting go of that thread.
     LetGo,
+    /// The project's skills, before the conversation opens.
+    GiveSkills,
+    /// The person's settings, for their own instructions.
+    OwnWords,
     /// What the person allowed after its reviewer refused it.
     AllowHeld,
     /// The commands Codex left running; an older Codex can't say.
@@ -125,6 +135,13 @@ const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
 /// A request that starts work and waits for something: its kind, method and
 /// params.
 type Held = Box<(Pending, &'static str, Value)>;
+
+#[derive(Debug)]
+enum OwnWords {
+    Read(Option<String>),
+    /// Then nothing is said in their place.
+    Unread,
+}
 
 /// The model, effort and mode (and Codex's own id for it) as picked.
 type Picks = (
@@ -255,9 +272,15 @@ pub struct Translator {
     pub fork_from: Option<String>,
     /// With `fork_from`: the last turn to keep (`lastTurnId`).
     pub fork_at: Option<String>,
-    /// Said next to Codex's own instructions (`developerInstructions`, in
-    /// place of any the user's config has). `None`: nothing is.
+    /// Said next to Codex's own instructions (`developerInstructions`), with
+    /// the project's (`given`) and those of the user's config, whose place
+    /// they take. `None`: nothing is.
     pub standing_note: Option<String>,
+    /// What the person gave the project.
+    pub given: Given,
+    gave_skills: bool,
+    /// `developer_instructions` of the user's config, once they are read.
+    own_words: Option<OwnWords>,
     /// The server answered `initialize` (other requests may go out).
     ready: bool,
     /// Status queries: the parts each wants and those that came so far, and
@@ -786,6 +809,12 @@ impl Translator {
 
     /// Put the picked model and mode into what opens a thread.
     fn choose(&self, params: &mut Value) {
+        // Said of a conversation that goes on in any case: Codex keeps those
+        // it had, and the person may have taken one away since.
+        let goes_on = self.resume.is_some() || self.fork_from.is_some();
+        if goes_on || !self.given.folders.is_empty() {
+            params["runtimeWorkspaceRoots"] = json!(self.roots());
+        }
         if let Some(model) = &self.model {
             params["model"] = json!(model);
         }
@@ -811,6 +840,14 @@ impl Translator {
             params["approvalsReviewer"] = own_reviewer(own);
             params["sandbox"] = json!(sandbox);
         }
+    }
+
+    /// The folders it works in.
+    fn roots(&self) -> Vec<&Path> {
+        let folders = self.given.folders.iter().map(PathBuf::as_path);
+        std::iter::once(Path::new(&self.cwd))
+            .chain(folders)
+            .collect()
     }
 
     fn picks(&self) -> Picks {
@@ -955,16 +992,62 @@ impl Translator {
         vec![Out::Send(request)]
     }
 
+    /// What Codex is told before it opens the conversation: one request, and
+    /// the next once that is answered.
+    fn tell_first(&mut self) -> Option<Value> {
+        if let Some(skills) = &self.given.skills
+            && !std::mem::replace(&mut self.gave_skills, true)
+        {
+            // For this process alone, which runs one conversation.
+            let params = json!({ "extraRoots": [skills.folder] });
+            return Some(self.request(Pending::GiveSkills, "skills/extraRoots/set", params));
+        }
+        if self.own_words.is_none()
+            && (self.standing_note.is_some() || self.given.instructions.is_some())
+        {
+            let params = json!({ "cwd": self.cwd });
+            return Some(self.request(Pending::OwnWords, "config/read", params));
+        }
+        None
+    }
+
+    /// The words that take the place of the person's own, with those. A
+    /// conversation that goes on has the ones it began with in its history,
+    /// and gets these once Codex shortens that (0.180.0).
+    fn instructions(&self) -> Option<String> {
+        let Some(OwnWords::Read(own)) = &self.own_words else {
+            return None;
+        };
+        let project = self.given.instructions.as_ref().map(|i| &i.text);
+        let all = [self.standing_note.as_ref(), project, own.as_ref()];
+        let all: Vec<&str> = all.into_iter().flatten().map(String::as_str).collect();
+        Some(all.join("\n\n"))
+    }
+
+    /// Said once in a conversation, as it begins.
+    fn goes_without(&self, what: &str) -> Option<Out> {
+        let text = given::goes_without("Codex", &[what]).filter(|_| self.resume.is_none())?;
+        Some(Out::Event(HarnessEvent::Notice {
+            level: NoticeLevel::Warning,
+            text,
+        }))
+    }
+
     fn open_thread(&mut self) -> Vec<Out> {
+        if let Some(first) = self.tell_first() {
+            return vec![Out::Send(first)];
+        }
         // A conversation may go on by itself (toward a goal) once it is
         // open: Codex's own mode is known before that.
         if (self.resume.is_some() || self.fork_from.is_some()) && self.needs_defaults() {
             return self.ask_defaults(None);
         }
-        let instructions = self.standing_note.clone();
+        let instructions = self.instructions();
         let request = match (self.resume.clone(), self.fork_from.clone()) {
             (Some(id), _) => {
-                let mut params = json!({ "threadId": id });
+                // Not where it ran before: that folder may be gone, and this
+                // is the one whose files the person was asked about.
+                let mut params = json!({ "threadId": id, "cwd": self.cwd });
                 if let Some(text) = instructions {
                     params["developerInstructions"] = json!(text);
                 }
@@ -1721,6 +1804,32 @@ impl Translator {
                 return out;
             }
             Pending::LetGo => return vec![],
+            Pending::GiveSkills => {
+                let mut out = Vec::new();
+                if v.get("error").is_some() {
+                    out.extend(self.goes_without("skills"));
+                }
+                out.extend(self.open_thread());
+                return out;
+            }
+            Pending::OwnWords => {
+                let mut out = Vec::new();
+                self.own_words = Some(match v.pointer("/result/config") {
+                    Some(config) => {
+                        let own = config["developer_instructions"].as_str();
+                        let own = own.filter(|own| !own.trim().is_empty());
+                        OwnWords::Read(own.map(str::to_owned))
+                    }
+                    None => {
+                        if self.given.instructions.is_some() {
+                            out.extend(self.goes_without("instructions"));
+                        }
+                        OwnWords::Unread
+                    }
+                });
+                out.extend(self.open_thread());
+                return out;
+            }
             Pending::AllowHeld => {
                 let failed = v.get("error").is_some();
                 let notice = failed.then(|| HarnessEvent::Notice {
@@ -1893,6 +2002,8 @@ impl Translator {
                 | Pending::Settings(_)
                 | Pending::Defaults(_)
                 | Pending::LetGo
+                | Pending::GiveSkills
+                | Pending::OwnWords
                 | Pending::AllowHeld
                 | Pending::Terminals
                 | Pending::GoalShow
@@ -1992,6 +2103,8 @@ impl Translator {
             | Pending::Settings(_)
             | Pending::Defaults(_)
             | Pending::LetGo
+            | Pending::GiveSkills
+            | Pending::OwnWords
             | Pending::AllowHeld
             | Pending::Terminals
             | Pending::GoalShow
@@ -2124,6 +2237,11 @@ impl Translator {
                     self.compacting = item.get("id").and_then(Value::as_str).map(str::to_owned);
                 }
                 self.passes(item);
+                if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+                    let text = item.pointer("/content/0/text").and_then(Value::as_str);
+                    let read = text.map(|t| Out::Event(HarnessEvent::Read(t.to_owned())));
+                    return read.into_iter().collect();
+                }
                 item_started(item, &self.cwd)
                     .map(|e| vec![Out::Event(e)])
                     .unwrap_or_default()
@@ -2366,6 +2484,10 @@ impl Translator {
                         input[key] = v.clone();
                     }
                 }
+                // Words for a command that runs, not a command.
+                if let Some(kind) = p.get("kind").filter(|v| !v.is_null() && **v != "command") {
+                    input["kind"] = kind.clone();
+                }
                 let mut detail =
                     json!({ "tool": "Shell", "input": input, "decision_reason": reason });
                 // Codex keeps this rule for good, not for the session.
@@ -2404,7 +2526,11 @@ impl Translator {
                 }
                 let item = (str_at(p, "/threadId"), str_at(p, "/itemId"));
                 let changes = self.changes.get(&item).cloned().unwrap_or_default();
-                let paths: Vec<String> = changes.iter().map(|c| str_at(c, "/path")).collect();
+                // Where a file is moved to as well.
+                let places = changes
+                    .iter()
+                    .flat_map(|c| [str_at(c, "/path"), moved_to(c)]);
+                let paths: Vec<String> = places.filter(|p| !p.is_empty()).collect();
                 shown = paths.iter().any(|path| !path.trim().is_empty());
                 let title = match paths.as_slice() {
                     [] => String::new(),
@@ -2415,6 +2541,22 @@ impl Translator {
                     [] => {}
                     [one] => input["file_path"] = json!(one),
                     all => input["files"] = json!(all),
+                }
+                // What is gone from its place after it: a yes to edits is none to that.
+                // (And so is what doesn't say which file it is about.)
+                let is_gone = |c: &&Value| {
+                    let kinds = [str_at(c, "/kind/type"), str_at(c, "/kind")];
+                    kinds.iter().any(|kind| kind == "delete")
+                        || !moved_to(c).is_empty()
+                        || str_at(c, "/path").is_empty()
+                };
+                let removes: Vec<String> = changes
+                    .iter()
+                    .filter(is_gone)
+                    .map(|c| str_at(c, "/path"))
+                    .collect();
+                if !removes.is_empty() {
+                    input["removes"] = json!(removes);
                 }
                 let mut detail =
                     json!({ "tool": "Edit", "input": input, "decision_reason": reason });
@@ -2560,7 +2702,8 @@ pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
     for c in changes {
         let kind = str_at(c, "/kind/type");
         out.push_str(&format!("{kind} {}", str_at(c, "/path")));
-        if let Some(to) = c.pointer("/kind/move_path").and_then(Value::as_str) {
+        let to = moved_to(c);
+        if !to.is_empty() {
             out.push_str(&format!(" → {to}"));
         }
         out.push_str(&format!("\n{}\n", str_at(c, "/diff").trim_end()));
@@ -2575,6 +2718,16 @@ pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
         text: out.trim_end().to_owned(),
         is_cut,
     }
+}
+
+/// Where a file change moves its file; nothing if it doesn't.
+fn moved_to(change: &Value) -> String {
+    let names = ["/kind/move_path", "/kind/movePath"];
+    let places = names.iter().map(|name| str_at(change, name));
+    places
+        .into_iter()
+        .find(|to| !to.is_empty())
+        .unwrap_or_default()
 }
 
 fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
@@ -3605,8 +3758,15 @@ mod tests {
             t.fork_from = fork.map(str::to_owned);
             t.standing_note = note.map(str::to_owned);
             t.initialize();
-            let out = t.on_line(r#"{"id":1,"result":{}}"#);
-            let Out::Send(start) = &out[1] else { panic!() };
+            let mut out = t.on_line(r#"{"id":1,"result":{}}"#);
+            if note.is_some() {
+                let Out::Send(asks) = &out[1] else { panic!() };
+                assert_eq!(asks["method"], "config/read");
+                out = t.on_line(r#"{"id":2,"result":{"config":{}}}"#);
+            }
+            let Some(Out::Send(start)) = out.last() else {
+                panic!()
+            };
             (start["method"].clone(), start["params"].clone())
         };
         for (resume, fork, method) in [
@@ -3616,12 +3776,115 @@ mod tests {
         ] {
             let (called, params) = started(None, resume, fork);
             assert_eq!(called, method);
+            // Not where a conversation ran before.
+            assert_eq!(params["cwd"], "/w");
             // Nor which mode to run in, unless one was picked.
             assert!(params.get("approvalPolicy").is_none(), "{params}");
             assert!(params.get("developerInstructions").is_none(), "{params}");
             let (_, params) = started(Some("Be brief."), resume, fork);
             assert_eq!(params["developerInstructions"], "Be brief.");
         }
+    }
+
+    /// What is asked of Codex until the conversation is open, when each
+    /// question is answered with what `answers` has for it.
+    fn opens(t: &mut Translator, answers: impl Fn(&str) -> Value) -> (Vec<Value>, Vec<String>) {
+        let (mut asked, mut said) = (Vec::new(), Vec::new());
+        let mut next = Some(t.initialize());
+        while let Some(request) = next.take() {
+            let method = request["method"].as_str().unwrap().to_owned();
+            if method.starts_with("thread/") {
+                asked.push(request);
+                break;
+            }
+            let mut answer = answers(&method);
+            answer["id"] = request["id"].clone();
+            asked.push(request);
+            for out in t.on_line(&answer.to_string()) {
+                match out {
+                    Out::Send(v) if v.get("id").is_some() => next = Some(v),
+                    Out::Event(HarnessEvent::Notice { text, .. }) => said.push(text),
+                    _ => {}
+                }
+            }
+        }
+        (asked, said)
+    }
+
+    #[test]
+    fn what_the_person_gave_a_project_is_said_before_the_conversation_opens() {
+        let translator = |resume: Option<&str>, fork: Option<&str>| {
+            let mut t = Translator::new("/w".into(), None, None, resume.map(str::to_owned));
+            t.fork_from = fork.map(str::to_owned);
+            t.standing_note = Some("The note.".into());
+            t.given = Given {
+                instructions: Some(given::Instructions {
+                    text: "Use tabs.".into(),
+                    file: None,
+                }),
+                folders: vec!["/docs".into()],
+                skills: Some(given::Skills {
+                    root: "/copy".into(),
+                    folder: "/copy/.agents/skills".into(),
+                }),
+            };
+            t
+        };
+        let methods = |asked: &[Value]| -> Vec<String> {
+            let all = asked
+                .iter()
+                .map(|a| a["method"].as_str().unwrap().to_owned());
+            all.collect()
+        };
+        let fine = |method: &str| match method {
+            "config/read" => {
+                json!({ "result": { "config": { "developer_instructions": "Mine." } } })
+            }
+            _ => json!({ "result": {} }),
+        };
+        for (resume, fork, method) in [
+            (None, None, "thread/start"),
+            (Some("T"), None, "thread/resume"),
+            (None, Some("T"), "thread/fork"),
+        ] {
+            let mut t = translator(resume, fork);
+            let (asked, said) = opens(&mut t, fine);
+            assert_eq!(
+                methods(&asked),
+                ["initialize", "skills/extraRoots/set", "config/read", method]
+            );
+            assert_eq!(said, [""; 0]);
+            assert_eq!(
+                asked[1]["params"],
+                json!({ "extraRoots": ["/copy/.agents/skills"] })
+            );
+            let params = &asked[3]["params"];
+            assert_eq!(params["runtimeWorkspaceRoots"], json!(["/w", "/docs"]));
+            assert_eq!(
+                params["developerInstructions"],
+                "The note.\n\nUse tabs.\n\nMine."
+            );
+
+            // A Codex that can't: it opens all the same, and that is said as
+            // it begins. The person's own words are never written over.
+            let mut t = translator(resume, fork);
+            let error = |_: &str| json!({ "error": { "code": -32601, "message": "no" } });
+            let refuses = |method: &str| match method {
+                "initialize" => json!({ "result": {} }),
+                method => error(method),
+            };
+            let (asked, said) = opens(&mut t, refuses);
+            let params = &asked[3]["params"];
+            assert!(params.get("developerInstructions").is_none(), "{params}");
+            assert_eq!(said.len(), if resume.is_none() { 2 } else { 0 }, "{said:?}");
+        }
+        // One that goes on keeps no folder that was taken away.
+        let mut t = Translator::new("/w".into(), None, None, Some("T".into()));
+        let (asked, _) = opens(&mut t, fine);
+        assert_eq!(asked[1]["params"]["runtimeWorkspaceRoots"], json!(["/w"]));
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let (asked, _) = opens(&mut t, fine);
+        assert!(asked[1]["params"].get("runtimeWorkspaceRoots").is_none());
     }
 
     #[test]
@@ -3963,6 +4226,12 @@ mod tests {
             "a.example"
         );
         assert!(detail.get("always").is_none());
+        // Words typed into a command that runs already.
+        let typed = json!({"command": "yes", "cwd": "/w", "kind": "writeStdin"});
+        assert_eq!(ask(typed).1["input"]["kind"], "writeStdin");
+        let plain = json!({"command": "ls", "cwd": "/w", "kind": "command"});
+        let plain = ask(plain).1["input"].take();
+        assert_eq!(plain, json!({"command": "ls", "cwd": "/w"}));
         // Only a connection.
         let (title, detail) = ask(json!({"networkApprovalContext": {"host": "a.example"}}));
         assert_eq!(title, "Network: a.example");
@@ -4014,14 +4283,32 @@ mod tests {
         };
         t.on_line(&item("item/started", json!([one, two])));
         let (title, detail) = ask(&mut t, 1);
-        assert_eq!(title, "Edit: /w/a.rs +1 more");
-        assert_eq!(detail["input"]["files"], json!(["/w/a.rs", "/w/b.rs"]));
+        assert_eq!(title, "Edit: /w/a.rs +2 more");
+        assert_eq!(
+            detail["input"]["files"],
+            json!(["/w/a.rs", "/w/b.rs", "/etc/c"])
+        );
+        assert_eq!(detail["input"]["removes"], json!(["/w/b.rs"]));
         assert_eq!(
             detail["diff"],
             "add /w/a.rs\n+x\nupdate /w/b.rs → /etc/c\n+x"
         );
         t.on_line(&item("item/started", json!([one])));
-        assert_eq!(ask(&mut t, 2).1["input"]["file_path"], "/w/a.rs");
+        let input = ask(&mut t, 2).1["input"].take();
+        assert_eq!(input, json!({ "file_path": "/w/a.rs" }));
+        // However it is said that a file is gone from its place.
+        for kind in [
+            json!({"type": "update", "movePath": "/etc/c"}),
+            json!({"type": "delete"}),
+            json!("delete"),
+        ] {
+            t.on_line(&item("item/started", json!([change("/w/b.rs", kind)])));
+            let input = ask(&mut t, 2).1["input"].take();
+            assert_eq!(input["removes"], json!(["/w/b.rs"]), "{input}");
+        }
+        let unnamed = json!({"kind": {"type": "update"}, "diff": "x"});
+        t.on_line(&item("item/started", json!([one, unnamed])));
+        assert!(!ask(&mut t, 2).1["input"]["removes"].is_null());
         // Done: nothing of it stays.
         t.on_line(&item("item/completed", json!([one])));
         assert!(t.changes.is_empty());
@@ -4461,6 +4748,24 @@ echo two"###,
             Out::Send(v) if v["method"] == method => Some(v),
             _ => None,
         })
+    }
+
+    #[test]
+    fn codex_says_which_message_it_read() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T".into());
+        t.turn_id = Some("U".into());
+        let read = json!({"method": "item/started", "params": {"threadId": "T", "turnId": "U", "item":
+            {"type": "userMessage", "id": "m", "content": [{"type": "text", "text": "and this"}]}}});
+        let out = t.on_value(&read);
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Read(text))] if text == "and this"),
+            "{out:?}"
+        );
+        // One with only a picture has no words to go by.
+        let picture = json!({"method": "item/started", "params": {"threadId": "T", "turnId": "U", "item":
+            {"type": "userMessage", "id": "n", "content": [{"type": "localImage", "path": "/a.png"}]}}});
+        assert!(t.on_value(&picture).is_empty());
     }
 
     #[test]

@@ -9,24 +9,39 @@ mod agent_setup;
 mod agent_updates;
 mod agent_versions;
 mod allowed_commands;
+mod allowed_here;
+mod asks;
 mod automations;
 mod browser;
 mod browser_app;
+mod chat_media;
 mod cleanup;
 mod context;
+mod deleting;
 mod device_role;
 mod device_shelf;
 pub mod devices;
+mod earlier_chats;
+mod first_words;
+mod folder_finder;
 mod forks;
 mod handoff;
 mod item_pages;
+mod keys;
 mod limits;
+mod named_projects;
+mod named_pulls;
+mod opencode_accounts;
 mod pages;
 mod plan_use;
 mod ports;
 mod project_artifacts;
+mod project_context;
 mod project_files;
+mod project_models;
 mod project_notes;
+mod project_servers;
+pub use project_servers::OpenTool;
 mod project_tools;
 mod projects;
 mod prompts;
@@ -35,6 +50,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod shell_place;
 mod sign_in;
 mod sites;
 mod suggestions;
@@ -45,6 +61,7 @@ mod usage;
 mod voice;
 mod who_pays;
 mod workbench;
+mod workbenches;
 mod worktrees;
 
 pub use automations::{describe as describe_schedule, local_text, parse_local};
@@ -53,12 +70,12 @@ pub use agent_role::{AgentPass, MAX_UNREAD};
 use anyhow::Result;
 use loft_harness::{Harness, modes};
 use loft_protocol::{
-    Delta, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
+    Delta, Doomed, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
     Project, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
     ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::{Store, now_ms};
-pub use projects::{AppHere, ChatSeen, Notice};
+pub use projects::{AppHere, ChatSeen};
 pub use remote::RemotePolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -137,6 +154,9 @@ pub enum BusMsg {
         pages: Vec<loft_protocol::PageInfo>,
     },
 }
+
+/// The longest title of a chat, in characters.
+const NAME: usize = 200;
 
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
@@ -217,7 +237,7 @@ fn write_executable(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 /// Slash commands per (harness, folder), with when they were asked.
 type CommandCache =
-    HashMap<(String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
+    HashMap<(String, String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
 
 pub struct CoreOptions {
     /// Initial environment; callers inside `Core` must read [`Core::env`] or
@@ -239,6 +259,8 @@ pub struct CoreOptions {
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
     /// Where chats (threads without a project) work.
     pub chats_dir: PathBuf,
+    /// Where projects without a folder work.
+    pub scratch_dir: PathBuf,
     /// Where new projects (made from a name) go.
     pub projects_dir: PathBuf,
     pub worktrees_dir: PathBuf,
@@ -248,10 +270,15 @@ pub struct CoreOptions {
     /// The person's home folder, where their agents read skills. `None`: Aere
     /// puts none there.
     pub skills_home: Option<PathBuf>,
+    /// The person's home folder, for what may be shown and allowed of the
+    /// files in it. `None`: there is none.
+    pub persons_home: Option<PathBuf>,
     /// What agents make for the person. `None`: nothing can be made.
     pub artifacts_file: Option<PathBuf>,
     /// How long a deleted one can be had back.
     pub artifact_undo: Duration,
+    /// The same for a chat, a thread or a project.
+    pub undo_wait: Duration,
     /// The home folder: its `config.toml` is re-read on
     /// `Request::ReloadConfig`, and agents are told to keep out of what is
     /// private in it. `None`: nothing is read or kept there (tests).
@@ -262,10 +289,16 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
+    /// The way to pictures on the web that agents name in their answers.
+    /// `None`: none is loaded.
+    pub pictures: Option<Arc<dyn PictureWeb>>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
     pub agents: AgentParts,
+    /// Asks services about the person's own keys, and OpenCode's service
+    /// about its accounts. `None`: nobody is asked (tests).
+    pub web: Option<Arc<dyn asks::Web>>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -287,7 +320,10 @@ pub struct CoreOptions {
 
 pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
+pub use asks::{Answer, Ask, LONGEST_ANSWER, NoAnswer, Web};
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
+use chat_media::Said;
+pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use pages::Installed;
 
 impl Default for CoreOptions {
@@ -303,17 +339,22 @@ impl Default for CoreOptions {
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
+            scratch_dir: std::env::temp_dir().join("agentloft-scratch"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
             notes_dir: None,
             skills_home: None,
+            persons_home: std::env::home_dir().filter(|home| home.is_absolute()),
             artifacts_file: None,
             artifact_undo: Duration::from_secs(30),
+            undo_wait: Duration::from_secs(8),
             paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
+            pictures: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
+            web: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -327,9 +368,16 @@ impl Default for CoreOptions {
 pub struct Core {
     store: Mutex<Store>,
     projects: projects::Projects,
+    /// Where the things are that the person gave each project.
+    places: Option<project_context::Places>,
+    /// What is under way with projects' tools.
+    servers: project_servers::Servers,
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
+    /// Held while a folder's project is looked for and made, or two that ask
+    /// at once would get two.
+    finding_projects: Mutex<()>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -341,12 +389,16 @@ pub struct Core {
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
     /// What agents made for the person.
+    /// What the person deleted and can still take back, or is going now.
+    deleting: deleting::Deleting,
     shelf: project_artifacts::Shelf,
     /// Held while what was said before is read for an agent.
     earlier: tokio::sync::Mutex<()>,
     setup: Arc<browser_app::Setup>,
     /// Agents that are being set up or signed in to.
     setups: agent_setup::Setups,
+    /// The person's own keys, for OpenCode.
+    keys: Arc<keys::Keys>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
     /// Simulators and emulators (ADR-0020).
@@ -355,6 +407,8 @@ pub struct Core {
     worktree_lock: tokio::sync::Mutex<()>,
     /// Which threads' pull requests are followed, and when each is due.
     pull_requests: pull_requests::PullRequests,
+    named_pulls: named_pulls::NamedPulls,
+    media: chat_media::ChatMedia,
     /// Live config (starts as `opts.config`; replaced on reload).
     config: std::sync::RwLock<loft_config::Config>,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
@@ -372,6 +426,8 @@ pub struct Core {
     /// Harnesses whose `list_models` answered (with effort levels, which a
     /// session's own list lacks).
     models_listed: Mutex<std::collections::HashSet<String>>,
+    /// When a chat last had to wait for an agent's list (`project_models`).
+    models_asked: Mutex<HashMap<String, std::time::Instant>>,
     who_pays: who_pays::WhoPays,
     /// Slash commands per (harness, folder), with when they were asked.
     commands: Mutex<CommandCache>,
@@ -389,6 +445,12 @@ pub struct Core {
     /// what agents may take from its files, kept
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
+    allowed_here: Mutex<allowed_here::AllowedHere>,
+    /// Of the threads whose agent asked for a command. Comes after the store.
+    shell_places: Mutex<HashMap<ThreadId, shell_place::ShellPlace>>,
+    earlier_chats: Mutex<earlier_chats::EarlierChats>,
+    /// Held while a chat of an agent's becomes a thread.
+    opening_chats: Mutex<()>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
@@ -405,6 +467,8 @@ pub struct Core {
     /// Threads to carry on when their usage limit resets, and when that is
     /// (`limits.rs`).
     limit_resumes: Mutex<HashMap<ThreadId, i64>>,
+    /// What the person gave their projects, that agents who run have.
+    agents_folders: Mutex<HashMap<ThreadId, Vec<PathBuf>>>,
     limit_wake: Arc<tokio::sync::Notify>,
     /// The id the next queued message gets.
     queued_ids: std::sync::atomic::AtomicU64,
@@ -569,6 +633,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A turn of its runs.
+fn is_at_work(thread: &Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
+}
+
 impl Core {
     pub fn new(store: Store, harnesses: Vec<Arc<dyn Harness>>, opts: CoreOptions) -> Arc<Self> {
         let (bus, _) = broadcast::channel(4096);
@@ -594,11 +666,20 @@ impl Core {
         let setup = Arc::new(browser_app::Setup::new(&opts.browser, chrome));
         let agents = opts.paths.as_ref().map(|p| p.agents_dir());
         let setups = agent_setup::Setups::new(&opts.agents, agents, opts.env.clone());
+        let file = opts
+            .paths
+            .as_ref()
+            .map(|p| p.private_dir().join("keys.json"));
+        let keys = Arc::new(keys::Keys::new(file, opts.web.clone()));
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
+            places: opts.paths.as_ref().map(project_context::Places::of),
+            servers: Default::default(),
             starting_threads: Mutex::default(),
+            finding_projects: Mutex::default(),
+            deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
             setup,
@@ -613,9 +694,12 @@ impl Core {
             live: Mutex::new(HashMap::new()),
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::new(programs),
+            keys,
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
+            named_pulls: Default::default(),
+            media: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
@@ -623,18 +707,24 @@ impl Core {
             modes: Mutex::default(),
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
+            models_asked: Mutex::default(),
             who_pays: Default::default(),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
+            allowed_here: Default::default(),
+            shell_places: Default::default(),
+            earlier_chats: Default::default(),
+            opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
+            agents_folders: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
@@ -677,6 +767,22 @@ impl Core {
         self.commit_step(events, None)
     }
 
+    /// The person looked at these threads.
+    fn mark_seen(&self, threads: &[ThreadId]) -> CoreResult<Response> {
+        /// More than a window ever shows.
+        const MOST: usize = 1_000;
+        if threads.len() > MOST {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "too many threads"));
+        }
+        self.with_store(|store| {
+            // Sent before anybody else writes, so that all is told in order.
+            for envelope in store.mark_seen(threads)? {
+                let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
+            }
+            Ok(Response::Ok)
+        })
+    }
+
     pub(crate) fn publish_delta(&self, delta: Delta) {
         let _ = self.bus.send(BusMsg::Delta(delta));
     }
@@ -696,9 +802,19 @@ impl Core {
         Some(private.join("setup-approved.json"))
     }
 
-    /// Whether the user allowed exactly `cmd` as `project`'s worktree setup.
-    pub(crate) fn setup_approved(&self, project: &ProjectId, cmd: &str) -> bool {
+    /// Whether the user allowed exactly `cmd` as the worktree setup of what a
+    /// thread works on ([`Core::works_on`]).
+    pub(crate) fn setup_approved(&self, works_on: &str, cmd: &str) -> bool {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
+        approved.get(works_on).is_some_and(|c| c == cmd)
+    }
+
+    /// `approved` with what was saved.
+    fn saved_setups<'a>(
+        &self,
+        approved: &'a mut HashMap<String, String>,
+    ) -> &'a mut HashMap<String, String> {
         if approved.is_empty()
             && let Some(file) = self.setup_approvals_file()
             && let Ok(text) = std::fs::read_to_string(file)
@@ -706,20 +822,25 @@ impl Core {
         {
             *approved = saved;
         }
-        approved.get(project.as_str()).is_some_and(|c| c == cmd)
+        approved
     }
 
-    /// Remember that the user allowed `cmd` as `project`'s setup (until the
-    /// project's config names another command).
-    pub(crate) fn approve_setup(&self, project: &ProjectId, cmd: &str) {
-        let mut approved = lock(&self.setup_approved);
-        approved.insert(project.as_str().to_owned(), cmd.to_owned());
+    fn save_setups(&self, approved: &HashMap<String, String>) {
         if let Some(file) = self.setup_approvals_file()
-            && let Ok(json) = serde_json::to_vec_pretty(&*approved)
+            && let Ok(json) = serde_json::to_vec_pretty(approved)
             && let Err(err) = loft_config::replace_private(&file, &json)
         {
-            tracing::warn!(%err, "couldn't save the setup command's approval");
+            tracing::warn!(%err, "couldn't save the setup commands' approvals");
         }
+    }
+
+    /// Remember that the user allowed `cmd` as the setup there (until the
+    /// project's config names another command).
+    pub(crate) fn approve_setup(&self, works_on: &str, cmd: &str) {
+        let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
+        approved.insert(works_on.to_owned(), cmd.to_owned());
+        self.save_setups(approved);
     }
 
     pub(crate) fn take_pending_note(&self, thread: &ThreadId) -> Option<(String, String)> {
@@ -782,7 +903,7 @@ impl Core {
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
                 if !text.trim().is_empty() {
                     texts.push(match from {
-                        Some(_) if !is_same => projects::delivered(from.as_ref(), &text),
+                        Some(_) if !is_same => self.delivered(from.as_ref(), &text),
                         _ => text,
                     });
                 }
@@ -811,6 +932,7 @@ impl Core {
             from: by.flatten(),
             most: None,
             answers: None,
+            is_typed: false,
         })
     }
 
@@ -835,7 +957,7 @@ impl Core {
 
     /// The person wrote a message. `answers`: the question they had before
     /// them as they typed it.
-    async fn person_sends(
+    pub(crate) async fn person_sends(
         self: &Arc<Self>,
         id: &ThreadId,
         text: String,
@@ -864,7 +986,7 @@ impl Core {
             };
         }
         let mut message = Outgoing::typed(text, attachments);
-        message.answers = answers;
+        (message.answers, message.is_typed) = (answers, true);
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -886,8 +1008,9 @@ impl Core {
         message: Outgoing,
         way: Way,
     ) -> CoreResult<Response> {
+        self.check_thread_goes_on(id)?;
         let _ = self.env_async().await;
-        self.ensure_workspace(id, &message.text).await?;
+        Box::pin(self.ensure_workspace(id, &message.text)).await?;
         self.thread_call(id, |reply| match way {
             Way::Send | Way::Scheduled => ThreadCmd::SendMessage {
                 message,
@@ -1150,7 +1273,8 @@ impl Core {
                 });
             let mut auth = probe_harness_auth(&id, &path, &env);
             if let Some(auth) = &mut auth {
-                auth.in_app = sign_in::Way::of(&HarnessId(id), false).is_some();
+                auth.in_app =
+                    id == HarnessId::OPENCODE || sign_in::Way::of(&HarnessId(id), false).is_some();
             }
             loft_protocol::HarnessStatus {
                 installed: true,
@@ -1261,6 +1385,26 @@ impl Core {
         self.forget_agent(harness);
         self.take_new_version(harness).await;
         self.probe_harness(harness).await
+    }
+
+    /// [`agent_env`], with the person's own keys for the agent that takes them.
+    fn env_with_keys(
+        &self,
+        agent: &HarnessId,
+        base: &HashMap<String, String>,
+        hcfg: &loft_config::HarnessConfig,
+    ) -> HashMap<String, String> {
+        let mut env = agent_env(base, hcfg);
+        self.add_keys(agent, &mut env);
+        env
+    }
+
+    /// Those it isn't given anyway.
+    pub(crate) fn add_keys(&self, agent: &HarnessId, env: &mut HashMap<String, String>) {
+        if agent.as_str() == HarnessId::OPENCODE {
+            let keys = self.keys.for_opencode(env);
+            env.extend(keys);
+        }
     }
 
     /// Its program or its account changed, and either may offer other models.
@@ -1381,18 +1525,19 @@ impl Core {
         Ok((modes::Picked::by_id(&mode), thread.harness))
     }
 
-    /// Slash commands a live session reported for `(harness, cwd)`.
+    /// Slash commands a live session of `thread` reported.
     pub(crate) fn set_commands(
         &self,
-        harness: &HarnessId,
-        cwd: &str,
+        thread: &Thread,
         commands: Vec<loft_protocol::SlashCommandInfo>,
     ) {
         if !commands.is_empty() {
-            lock(&self.commands).insert(
-                (harness.as_str().to_owned(), cwd.to_owned()),
-                (std::time::Instant::now(), commands),
+            let key = (
+                thread.harness.as_str().to_owned(),
+                thread.cwd.clone(),
+                self.works_on(thread),
             );
+            lock(&self.commands).insert(key, (std::time::Instant::now(), commands));
         }
     }
 
@@ -1554,16 +1699,17 @@ impl Core {
         if models.is_empty() {
             return Ok(cached.unwrap_or_default());
         }
-        if pays_by_model {
-            // As it was said last, until it is asked again.
-            self.who_pays.say(harness, &mut models);
-        } else {
+        if !pays_by_model {
             for m in &mut models {
                 m.pay = (m.pay.take()).map(|pay| self.with_source(harness, pay));
             }
         }
         let (had, is_new) = {
             let mut all = lock(&self.models);
+            if pays_by_model {
+                // As it was said last, until it is asked again.
+                self.who_pays.say(harness, &mut models);
+            }
             let is_new = self.who_pays.changed(harness) == before;
             if is_new {
                 lock(&self.models_listed).insert(harness.as_str().to_owned());
@@ -1582,15 +1728,27 @@ impl Core {
         Ok(models)
     }
 
-    /// The commands `harness` offers in `cwd` (asked without a session;
-    /// kept for a few minutes, as skills can change on disk).
+    /// The commands `harness` offers in `cwd` to `thread`, if it works there
+    /// (asked without a session; kept for a few minutes, as skills can change
+    /// on disk).
     async fn list_commands(
         self: &Arc<Self>,
         harness: &HarnessId,
         cwd: String,
+        thread: Option<ThreadId>,
     ) -> CoreResult<Response> {
         const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let key = (harness.as_str().to_owned(), cwd.clone());
+        let thread = match thread {
+            Some(id) => self.with_store(|s| s.thread(&id))?,
+            None => None,
+        };
+        let thread = thread.filter(|thread| thread.cwd == cwd);
+        let works_on = thread.map(|thread| self.works_on(&thread));
+        let key = (
+            harness.as_str().to_owned(),
+            cwd.clone(),
+            works_on.clone().unwrap_or_default(),
+        );
         if let Some((at, commands)) = lock(&self.commands).get(&key)
             && at.elapsed() < FRESH_FOR
         {
@@ -1610,7 +1768,8 @@ impl Core {
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
         let core = self.clone();
-        let list = move || match core.project_files_unasked(&*h, cwd.as_ref()) {
+        let list = move || match core.project_files_unasked(&*h, cwd.as_ref(), works_on.as_deref())
+        {
             Some(files) => h.list_commands(&env, binary, &cwd, files),
             None => Ok(Vec::new()),
         };
@@ -1711,6 +1870,7 @@ impl Core {
     /// Crash recovery (PLAN §5.6): turns left running become interrupted,
     /// open approvals expire, streaming items are closed, threads go idle.
     pub fn recover(&self) -> CoreResult<usize> {
+        self.take_up_deletions()?;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let (turns, requests, items, threads) = self.with_store(|s| {
             Ok((
@@ -1787,6 +1947,7 @@ impl Core {
         events.extend(resumed);
         self.commit(events)?;
         self.number_old_threads()?;
+        self.give_old_projects_folders()?;
         Ok(recovered_turns)
     }
 
@@ -1841,7 +2002,10 @@ impl Core {
                 replay: replay.into(),
             });
         }
-        if matches!(topic, Topic::Door | Topic::DoorPage | Topic::DoorAsks) {
+        if matches!(
+            topic,
+            Topic::Door | Topic::DoorPage | Topic::DoorAsks | Topic::Machines
+        ) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
                 "the door for other machines is the daemon's",
@@ -1901,6 +2065,7 @@ impl Core {
                 | Topic::Door
                 | Topic::DoorPage
                 | Topic::DoorAsks
+                | Topic::Machines
                 | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
@@ -2055,17 +2220,17 @@ impl Core {
     /// How an agent's browser commands run for `thread`.
     fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
-        // Its workspace: where it works (a worktree, say), and its
-        // project's folder. The folder all chats are in isn't one.
-        let project_root = thread
-            .and_then(|t| self.with_store(|s| s.project(&t.project_id)).ok().flatten())
-            .filter(|p| !self.is_chats(p))
-            .map(|p| p.root_path);
+        // Its workspace: where it works (a worktree, say), and the folders
+        // the person gave it or its project. The one all chats are in isn't
+        // one.
+        let given = thread.map_or_else(Vec::new, |t| {
+            let project = self.with_store(|s| s.project(&t.project_id)).ok().flatten();
+            self.given_to(t, project.as_ref())
+        });
         let file_roots = thread
-            .map(|t| t.cwd.clone())
+            .map(|t| std::path::PathBuf::from(&t.cwd))
             .into_iter()
-            .chain(project_root)
-            .map(std::path::PathBuf::from)
+            .chain(given)
             .filter(|p| p.is_absolute())
             .collect();
         let any_local_file = thread.is_some_and(|t| {
@@ -2244,11 +2409,57 @@ impl Core {
         })
     }
 
+    /// A message goes its own way: some of the others end in one, and what
+    /// answers all of them takes so much room on the stack (0.7 MB in a debug
+    /// build) that it mustn't be there twice.
     pub async fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
+        self.check_goes_on(&req)?;
+        match req {
+            Request::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                self.person_sends(&thread_id, text, attachments, Way::Send, None)
+                    .await
+            }
+            other => Box::pin(self.handle_other(other)).await,
+        }
+    }
+
+    async fn handle_other(self: &Arc<Self>, req: Request) -> CoreResult<Response> {
         match req {
             Request::Ping => Ok(Response::Pong),
-            Request::AddProject { path, name } => self.add_project(path, name),
-            Request::CreateChat { harness } => self.create_chat(harness),
+            Request::AddProject { path, name } => {
+                self.make_room_at(&path).await;
+                self.add_project(path, name)
+            }
+            Request::EarlierChats { harness, after } => {
+                let page = self.earlier_chats(harness, after).await?;
+                Ok(Response::EarlierChats { page })
+            }
+            Request::OpenEarlierChat { harness, id } => self.open_earlier_chat(harness, id).await,
+            Request::RenameEarlierChat { harness, id, title } => {
+                self.rename_earlier_chat(harness, id, &title).await
+            }
+            Request::HideEarlierChat {
+                harness,
+                id,
+                hidden,
+                at_agent,
+            } => {
+                self.hide_earlier_chat(harness, id, hidden, at_agent)?;
+                Ok(Response::Ok)
+            }
+            // (Together, and boxed: each arm here takes room on the stack of
+            // whoever asks for anything.)
+            Request::NewProject { .. }
+            | Request::EditProject { .. }
+            | Request::ArchiveProject { .. }
+            | Request::LookAtFolder { .. }
+            | Request::FindFolders { .. }
+            | Request::CreateChat { .. }
+            | Request::SetChatFolder { .. } => Box::pin(self.handle_named(req)).await,
             Request::CreateProject {
                 parent,
                 name,
@@ -2262,10 +2473,10 @@ impl Core {
                 Ok(Response::Text { text: login })
             }
             Request::RenameProject { project_id, name } => {
-                let name = name.trim().to_owned();
-                if name.is_empty() {
+                if name.trim().is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty name"));
                 }
+                let name = loft_protocol::project_name(&name);
                 let mut project = self
                     .with_store(|s| s.project(&project_id))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
@@ -2275,7 +2486,24 @@ impl Core {
                 }])?;
                 Ok(Response::Project { project })
             }
-            Request::RemoveProject { project_id } => self.remove_project(&project_id).await,
+            Request::MuteProject {
+                project_id,
+                is_muted,
+            } => {
+                let mut project = self
+                    .with_store(|s| s.project(&project_id))?
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+                if project.is_muted != is_muted {
+                    project.is_muted = is_muted;
+                    self.commit(vec![Event::ProjectUpdated {
+                        project: project.clone(),
+                    }])?;
+                }
+                Ok(Response::Project { project })
+            }
+            Request::RemoveProject { project_id } => {
+                self.delete_now(Doomed::Project { project_id }).await
+            }
             Request::GetSettings => self.get_settings(),
             Request::UsageReport {
                 utc_offset_min,
@@ -2327,27 +2555,23 @@ impl Core {
                             .map_err(internal)?;
                         Some(dest.to_string_lossy().into_owned())
                     }
-                    (icon, _) => icon,
+                    // By its real name, however it was written.
+                    (icon, _) => icon.map(|icon| {
+                        loft_config::canonicalize(&icon)
+                            .map_or(icon, |real| real.to_string_lossy().into_owned())
+                    }),
                 };
-                project.icon = icon;
+                let before = std::mem::replace(&mut project.icon, icon);
                 self.commit(vec![Event::ProjectUpdated {
                     project: project.clone(),
                 }])?;
+                self.drop_picture(before);
                 Ok(Response::Project { project })
             }
             Request::SetProjectDefaults {
                 project_id,
                 defaults,
-            } => {
-                let mut project = self
-                    .with_store(|s| s.project(&project_id))?
-                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-                project.defaults = defaults;
-                self.commit(vec![Event::ProjectUpdated {
-                    project: project.clone(),
-                }])?;
-                Ok(Response::Project { project })
-            }
+            } => self.set_project_defaults(&project_id, defaults).await,
             Request::CloneProject {
                 parent,
                 source,
@@ -2358,14 +2582,7 @@ impl Core {
                 harness,
                 title,
             } => self.create_thread(project_id, harness, title),
-            Request::SendMessage {
-                thread_id,
-                text,
-                attachments,
-            } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send, None)
-                    .await
-            }
+            message @ Request::SendMessage { .. } => Box::pin(self.handle(message)).await,
             Request::Steer {
                 thread_id,
                 text,
@@ -2396,6 +2613,30 @@ impl Core {
                 self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
             }
+            Request::ProjectContext { project_id } => self.project_context(&project_id).await,
+            Request::ChangeProjectContext { project_id, change } => {
+                self.change_project_context(&project_id, change).await
+            }
+            Request::CheckToolDraft { project_id, draft } => {
+                self.check_tool_draft(&project_id, draft).await
+            }
+            Request::CheckProjectTool {
+                project_id,
+                tool_id,
+            } => self.check_project_tool(&project_id, &tool_id).await,
+            Request::StopToolCheck {
+                project_id,
+                tool_id,
+            } => self.stop_tool_check(&project_id, &tool_id),
+            Request::StartToolSignIn {
+                project_id,
+                tool_id,
+            } => self.start_tool_sign_in(&project_id, &tool_id).await,
+            Request::FinishToolSignIn { tool_id, .. } => self.finish_tool_sign_in(&tool_id).await,
+            Request::StopToolSignIn {
+                project_id,
+                tool_id,
+            } => self.stop_tool_sign_in(&project_id, &tool_id),
             Request::StartPlanned {
                 project_id,
                 card,
@@ -2414,6 +2655,7 @@ impl Core {
                 file,
                 version,
             } => self.restore_note(&project_id, file, version).await,
+            Request::ForgetNotes { project_id } => self.forget_all_notes(&project_id).await,
             Request::ListArtifacts { project_id } => self.list_artifacts(&project_id).await,
             Request::ReadArtifact { artifact_id } => self.read_artifact(&artifact_id).await,
             Request::RenameArtifact { artifact_id, title } => {
@@ -2518,6 +2760,8 @@ impl Core {
                     .await
             }
             Request::SendQueued { thread_id, id } => {
+                let _ = self.env_async().await;
+                self.ensure_workspace(&thread_id, "").await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendQueued { id, reply })
                     .await
             }
@@ -2540,6 +2784,23 @@ impl Core {
                 }
                 self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
                     .await
+            }
+            Request::SendQueueNow { thread_id, first } => {
+                let _ = self.env_async().await;
+                self.ensure_workspace(&thread_id, "").await?;
+                let (stops, mut stopped) = oneshot::channel();
+                let sent = self
+                    .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow {
+                        first,
+                        stops,
+                        reply,
+                    })
+                    .await?;
+                // It was stopped for that, and its threads as with any stop.
+                if stopped.try_recv().is_ok() {
+                    self.stop_below(&thread_id).await?;
+                }
+                Ok(sent)
             }
             Request::ResumeAtReset { thread_id, on } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::ResumeAtReset { on, reply })
@@ -2624,7 +2885,8 @@ impl Core {
             | Request::DoorAnswer { .. }
             | Request::DoorRemove { .. }
             | Request::DoorConnect { .. }
-            | Request::DoorConfirm { .. } => Err(ErrorBody::new(
+            | Request::DoorConfirm { .. }
+            | Request::Machine { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "the door for other machines is handled by the daemon",
             )),
@@ -2640,12 +2902,16 @@ impl Core {
                     .map_err(internal)??;
                 Ok(Response::File { file })
             }
-            Request::ProjectActions { project_id } => {
+            Request::ProjectActions {
+                project_id,
+                thread_id,
+            } => {
                 let core = self.clone();
-                let actions =
-                    tokio::task::spawn_blocking(move || core.project_actions(&project_id))
-                        .await
-                        .map_err(internal)??;
+                let actions = tokio::task::spawn_blocking(move || {
+                    core.project_actions(&project_id, thread_id.as_ref())
+                })
+                .await
+                .map_err(internal)??;
                 Ok(Response::Actions { actions })
             }
             Request::ReadPath {
@@ -2708,6 +2974,7 @@ impl Core {
                 rows,
                 key,
                 command,
+                folder,
             } => {
                 let command = command.filter(|c| !c.trim().is_empty());
                 if let Some(terminal) = key
@@ -2721,7 +2988,10 @@ impl Core {
                     }
                     return Ok(Response::Terminal { terminal });
                 }
-                let dir = self.root_dir(&root)?;
+                let dir = match folder {
+                    Some(name) => self.entry_dir(&root, &name)?,
+                    None => self.root_dir(&root)?,
+                };
                 let env = self.env_async().await;
                 let terminal = self.terminals.open(
                     &dir,
@@ -2950,14 +3220,7 @@ impl Core {
                 thread_id,
                 model,
                 agent,
-            } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel {
-                    model,
-                    agent,
-                    reply,
-                })
-                .await
-            }
+            } => self.set_model(&thread_id, model, agent).await,
             Request::SetEffort {
                 thread_id,
                 effort,
@@ -2975,15 +3238,7 @@ impl Core {
                 harness,
                 model,
                 effort,
-            } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetHarness {
-                    harness,
-                    model,
-                    effort,
-                    reply,
-                })
-                .await
-            }
+            } => self.set_agent(&thread_id, harness, model, effort).await,
             Request::SetThreadWorkspace {
                 thread_id,
                 worktree,
@@ -3004,10 +3259,19 @@ impl Core {
             }
             Request::ReloadConfig => self.reload_config(),
             Request::ListModels { harness, refresh } => self.list_models(&harness, refresh).await,
-            Request::ListCommands { harness, cwd } => self.list_commands(&harness, cwd).await,
+            Request::ListCommands {
+                harness,
+                cwd,
+                thread_id,
+            } => self.list_commands(&harness, cwd, thread_id).await,
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,
             Request::SetUpAgent { harness, action } => self.set_up_agent(&harness, action).await,
+            Request::AgentAccounts { harness } => self.agent_accounts(&harness).await,
+            Request::ServiceKeys => Ok(Response::ServiceKeys {
+                keys: self.service_keys().await,
+            }),
+            Request::ChangeKeys { change } => self.change_keys(change).await,
             Request::FindFiles { root, query, limit } => {
                 let dir = self.root_dir(&root)?;
                 let files = self.file_index(dir).await?;
@@ -3028,9 +3292,18 @@ impl Core {
                 self.send_in(&thread_id, message, Way::Send).await
             }
             Request::DeleteThread { thread_id } => {
-                self.check_no_coordinator(&thread_id)?;
-                self.delete_thread(&thread_id).await
+                self.delete_now(Doomed::Thread { thread_id }).await
             }
+            Request::LookAtDelete { what } => {
+                let takes = self.look_at_delete(&what).await?;
+                Ok(Response::Takes { takes })
+            }
+            Request::Delete {
+                what,
+                told,
+                keep_copies,
+            } => self.delete(what, told, keep_copies).await,
+            Request::UndoDelete { id } => self.undo_delete(&id).await,
             Request::CleanUpWorktree { thread_id } => {
                 self.clean_up_worktree(&thread_id, true).await
             }
@@ -3053,13 +3326,9 @@ impl Core {
                     .await
             }
             Request::RenameThread { thread_id, title } => {
-                let title = title.trim().to_owned();
-                if title.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
-                }
-                self.thread_call(&thread_id, |reply| ThreadCmd::Rename { title, reply })
-                    .await
+                self.rename_thread(&thread_id, &title).await
             }
+            Request::MarkSeen { thread_ids } => self.mark_seen(&thread_ids),
             Request::UnarchiveThread { thread_id } => self.unarchive_thread(&thread_id).await,
             Request::ArchiveThread { thread_id, force } => {
                 self.check_no_coordinator(&thread_id)?;
@@ -3218,6 +3487,19 @@ impl Core {
                 self.git_file_action(&thread_id, &path, action).await?;
                 Ok(Response::Ok)
             }
+            Request::LookUpPulls { thread_id, pulls } => {
+                self.look_up_pulls(&thread_id, pulls, false).await
+            }
+            Request::FindMedia {
+                thread_id,
+                target,
+                pressed,
+                typed,
+            } => Ok(Response::Media {
+                found: self
+                    .find_media(&thread_id, &target, Said { pressed, typed })
+                    .await?,
+            }),
             Request::PullRequestDetails { thread_id } => Ok(Response::PullRequestDetails {
                 details: self.pull_request_details(&thread_id).await?,
             }),
@@ -3313,17 +3595,78 @@ impl Core {
             }
             Request::AllowCommands {
                 project_id,
+                thread_id,
                 commands,
             } => {
-                self.allow_commands(&project_id, commands)?;
+                self.allow_commands(&project_id, thread_id.as_ref(), commands)?;
+                Ok(Response::Ok)
+            }
+            Request::ListAllowed { project_id } => {
+                self.project(&project_id)?;
+                Ok(Response::Allowed {
+                    allowed: self.allowed_in(&project_id),
+                })
+            }
+            Request::TakeBackAllowed {
+                project_id,
+                allowed,
+            } => {
+                self.project(&project_id)?;
+                self.take_back_here(&project_id, &allowed)?;
+                Ok(Response::Ok)
+            }
+            Request::PutBackAllowed {
+                project_id,
+                allowed,
+                at,
+            } => {
+                self.allow_here(&project_id, allowed, Some(at))?;
                 Ok(Response::Ok)
             }
         }
     }
 
+    pub(crate) async fn rename_thread(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        title: &str,
+    ) -> CoreResult<Response> {
+        let title = agent_limits::one_line(title, NAME);
+        if title.is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
+        }
+        self.thread_call(id, |reply| ThreadCmd::Rename { title, reply })
+            .await
+    }
+
     fn add_project(&self, path: String, name: Option<String>) -> CoreResult<Response> {
-        let (project, _) = self.project_at(ProjectId::new(), path, name)?;
+        let (project, _) = self.project_at(ProjectId::new(), path, name, false)?;
         Ok(Response::Project { project })
+    }
+
+    /// The project for a repository that was made or cloned for it: each of
+    /// its threads gets a copy, unless the settings say otherwise.
+    fn add_repository(&self, dir: &std::path::Path, name: Option<String>) -> CoreResult<Response> {
+        let copies = self.config().worktrees.mode != "local";
+        let path = dir.to_string_lossy().into_owned();
+        let (project, _) = self.project_at(ProjectId::new(), path, name, copies)?;
+        Ok(Response::Project { project })
+    }
+
+    /// The project of this folder that was deleted a moment ago makes room for
+    /// a new one: it can't come back beside that.
+    pub(crate) async fn make_room_at(&self, path: &str) {
+        let Ok(path) = loft_config::canonicalize(expand_tilde(path)) else {
+            return;
+        };
+        let path = path.to_string_lossy();
+        let there = self.with_store(|s| match s.project_by_path(&path)? {
+            Some(_) => Ok(None),
+            None => s.project_by_path_even_aside(&path),
+        });
+        if let Ok(Some(project)) = there {
+            self.finish_deletions(&project.id, None).await;
+        }
     }
 
     /// The project with this folder, and whether it is a new one, which
@@ -3333,33 +3676,47 @@ impl Core {
         id: ProjectId,
         path: String,
         name: Option<String>,
+        own_copy: bool,
     ) -> CoreResult<(Project, bool)> {
-        let path = expand_tilde(&path);
-        let canonical = loft_config::canonicalize(&path).map_err(|e| {
-            ErrorBody::new(ErrorCode::BadRequest, format!("{}: {e}", path.display()))
-        })?;
-        if !canonical.is_dir() {
-            return Err(ErrorBody::new(
-                ErrorCode::BadRequest,
-                format!("{} is not a directory", canonical.display()),
-            ));
-        }
-        let root_path = canonical.to_string_lossy().into_owned();
-        if let Some(project) = self.with_store(|s| s.project_by_path(&root_path))? {
+        let chats = loft_config::canonicalize(&self.opts().chats_dir).ok();
+        let is_chats = chats.is_some_and(|chats| {
+            loft_config::canonicalize(expand_tilde(&path)).is_ok_and(|path| path == chats)
+        });
+        let root_path = match is_chats {
+            true => (loft_config::canonicalize(expand_tilde(&path)).map_err(internal)?)
+                .to_string_lossy()
+                .into_owned(),
+            false => self.picked(&path)?,
+        };
+        let is_git = !is_chats && named_projects::is_git(&root_path);
+        let _alone = lock(&self.finding_projects);
+        // One that is put away stays so: the folder gets a new one.
+        let there = self.with_store(|s| s.projects())?;
+        let mut there = there
+            .into_iter()
+            .filter(|p| p.root_path == root_path && !p.is_archived);
+        if let Some(project) = there.next() {
             return Ok((project, false));
         }
+        let folder = loft_protocol::WorkFolder {
+            path: root_path.clone(),
+            own_copy: is_git && (own_copy || self.config().worktrees.mode == "worktree"),
+            is_git,
+        };
         let project = Project {
-            id,
-            name: name.unwrap_or_else(|| {
-                canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| root_path.clone())
-            }),
+            name: name.map_or_else(
+                || named_projects::named_after(&root_path),
+                |name| loft_protocol::project_name(&name),
+            ),
             root_path,
             created_at_ms: now_ms(),
+            folders: if is_chats { Vec::new() } else { vec![folder] },
+            stamp: named_projects::some_star(&id),
+            is_archived: false,
             defaults: Default::default(),
             icon: None,
+            is_muted: false,
+            id,
         };
         self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
@@ -3371,13 +3728,18 @@ impl Core {
     /// and works in an empty folder of its own.
     /// Delete every thread of the project (stopping them, removing their
     /// worktrees and checkpoints), then its entry. Files stay on disk.
-    async fn remove_project(self: &Arc<Self>, id: &ProjectId) -> CoreResult<Response> {
+    /// `copies`: what becomes of the worktrees.
+    pub(crate) async fn remove_project_with(
+        self: &Arc<Self>,
+        id: &ProjectId,
+        copies: &mut deleting::Copies,
+    ) -> CoreResult<()> {
         let project = self
-            .with_store(|s| s.project(id))?
+            .with_store(|s| s.project_even_aside(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         // Its automations first: they would start threads in it.
         let gone: Vec<Event> = self
-            .with_store(|s| s.automations())?
+            .with_store(|s| s.automations_and_aside())?
             .into_iter()
             .filter(|a| &a.spec.project_id == id)
             .map(|a| Event::AutomationDeleted {
@@ -3385,22 +3747,31 @@ impl Core {
             })
             .collect();
         self.commit(gone)?;
-        let threads = self.with_store(|s| s.threads())?;
-        for t in threads.iter().filter(|t| &t.project_id == id) {
-            self.delete_thread(&t.id).await?;
+        let threads = self.with_store(|s| s.threads_of_and_aside(id))?;
+        for t in threads {
+            self.delete_thread_with(&t.id, copies).await?;
         }
         self.forget_notes(&project).await?;
+        self.forget_allowed_here(id)?;
         // (Its chats are gone already: this is no reason to keep it.)
         if let Err(err) = self.forget_artifacts(&project, false).await {
             tracing::warn!(project = %id, err = %err.message, "its artifacts stay");
         }
+        if let Err(err) = self.forget_context(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "its context stays");
+        }
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        self.drop_picture(project.icon.clone());
+        self.remove_made_folder(&project);
         // Somebody may have saved one in between. Who does from here on sees
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {
             tracing::warn!(project = %id, err = %err.message, "some of its notes stay");
+        }
+        if let Err(err) = self.forget_context(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "some of its context stays");
         }
         if let Err(err) = self.forget_artifacts(&project, true).await {
             tracing::warn!(project = %id, err = %err.message, "some of its artifacts stay");
@@ -3409,7 +3780,8 @@ impl Core {
         if let Some(profile) = self.browser_profile(id) {
             self.pages.remove_profile(&profile).await;
         }
-        Ok(Response::Ok)
+        self.forget_allowed(id);
+        Ok(())
     }
 
     async fn create_project(
@@ -3443,7 +3815,7 @@ impl Core {
             loft_git::first_commit(&at, &title, &env)
         })
         .await?;
-        let added = self.add_project(dir.to_string_lossy().into_owned(), Some(name))?;
+        let added = self.add_repository(&dir, Some(name))?;
         if github {
             let repo = dir
                 .file_name()
@@ -3493,7 +3865,7 @@ impl Core {
         let dest = expand_tilde(&parent).join(source.name());
         let (at, env) = (dest.clone(), self.env_async().await);
         worktrees::blocking(move || loft_git::clone_repo(&source, &at, &env)).await?;
-        self.add_project(dest.to_string_lossy().into_owned(), None)
+        self.add_repository(&dest, None)
     }
 
     /// The built-in "Chats" project (created on first use).
@@ -3506,20 +3878,30 @@ impl Core {
         }
     }
 
-    fn create_chat(&self, harness: HarnessId) -> CoreResult<Response> {
+    pub(crate) fn create_chat(
+        &self,
+        harness: HarnessId,
+        folder: Option<&str>,
+        own_copy: bool,
+    ) -> CoreResult<Response> {
         let project = self.chats_project()?;
         let harness = self.projects_harness(&project, harness);
-        self.new_chat(ThreadId::new(), project, harness)
+        self.new_chat(ThreadId::new(), project, harness, folder, own_copy)
             .map(|thread| Response::Thread { thread })
     }
 
-    fn new_chat(&self, id: ThreadId, project: Project, harness: HarnessId) -> CoreResult<Thread> {
-        let mut thread = self.create_in(id, &project, harness, None)?;
-        let own = std::path::Path::new(&project.root_path).join(thread.id.as_str());
-        std::fs::create_dir_all(&own).map_err(internal)?;
-        thread.cwd = own.to_string_lossy().into_owned();
-        thread.workspace = loft_protocol::ThreadWorkspace::Local;
-        self.commit(vec![Event::ThreadUpdated {
+    /// A chat, in `folder` or in one of its own.
+    pub(crate) fn new_chat(
+        &self,
+        id: ThreadId,
+        project: Project,
+        harness: HarnessId,
+        folder: Option<&str>,
+        own_copy: bool,
+    ) -> CoreResult<Thread> {
+        let place = self.place_of_chat(&id, folder, own_copy)?;
+        let thread = self.new_thread_at(place, id, &project, harness, None)?;
+        self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
         Ok(thread)
@@ -3539,7 +3921,10 @@ impl Core {
         title: Option<String>,
     ) -> CoreResult<Response> {
         let project = self.project(&project_id)?;
-        let harness = self.projects_harness(&project, harness);
+        let harness = match self.is_chats(&project) {
+            true => self.projects_harness(&project, harness),
+            false => self.threads_agent(&project, harness),
+        };
         self.create_in(ThreadId::new(), &project, harness, title)
             .map(|thread| Response::Thread { thread })
     }
@@ -3554,6 +3939,7 @@ impl Core {
     ) -> CoreResult<Thread> {
         let mut thread = self.new_thread(id, project, harness, title)?;
         thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+        self.seat_new(project, &mut thread);
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
@@ -3593,6 +3979,8 @@ impl Core {
                 continue;
             };
             thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+            // From before a project had a say in it.
+            thread.own_model = thread.model.is_some();
             if thread.role.is_some() {
                 self.commit(vec![Event::ThreadUpdated { thread }])?;
             }
@@ -3608,6 +3996,20 @@ impl Core {
         harness: HarnessId,
         title: Option<String>,
     ) -> CoreResult<Thread> {
+        // (Before a folder is made for it.)
+        self.check_not_archived(project)?;
+        let place = self.place_in(project, &id, None)?;
+        self.new_thread_at(place, id, project, harness, title)
+    }
+
+    pub(crate) fn new_thread_at(
+        &self,
+        place: named_projects::Place,
+        id: ThreadId,
+        project: &Project,
+        harness: HarnessId,
+        title: Option<String>,
+    ) -> CoreResult<Thread> {
         let d = &project.defaults;
         if self.harness(&harness).is_none() {
             return Err(ErrorBody::new(
@@ -3615,27 +4017,23 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             ));
         }
+        self.check_not_archived(project)?;
         let now = now_ms();
-        let workspace = match d.worktree {
-            Some(true)
-                if loft_git::repo_root(std::path::Path::new(&project.root_path)).is_some() =>
-            {
-                loft_protocol::ThreadWorkspace::NewWorktree { base: None }
-            }
-            Some(_) => loft_protocol::ThreadWorkspace::Local,
-            None => self.default_workspace(&project.root_path),
-        };
+        self.say_at_start(&id, place.notice);
         let (model, permission_mode, effort) = thread_defaults(&self.config(), &harness);
-        // A model and effort set for the project's agent.
+        // An effort set for the project's agent. (Its model comes with the
+        // thread's part in the project: `seat_new`.)
         let own = d.agent.as_ref() == Some(&harness);
-        let model = d.model.clone().filter(|_| own).or(model);
+        let is_chat = own && self.is_chats(project);
+        let model = d.model.clone().filter(|_| is_chat).or(model);
         let effort = d.effort.clone().filter(|_| own).or(effort);
         Ok(Thread {
             id,
             project_id: project.id.clone(),
             title: title.unwrap_or_else(|| "New thread".into()),
             harness,
-            cwd: project.root_path.clone(),
+            cwd: place.cwd,
+            folder: place.folder,
             model,
             permission_mode,
             mode_id: None,
@@ -3646,7 +4044,7 @@ impl Core {
             status: ThreadStatus::Idle,
             created_at_ms: now,
             updated_at_ms: now,
-            workspace,
+            workspace: place.workspace,
             parent: None,
             slash_commands: Vec::new(),
             command_info: Vec::new(),
@@ -3660,6 +4058,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -3668,6 +4068,7 @@ impl Core {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         })
     }
 
@@ -3676,8 +4077,21 @@ impl Core {
     /// Not the ones it started as threads of their own (`detached`).
     pub(crate) async fn interrupt(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<Response> {
         let own = self
-            .thread_call(thread_id, |reply| ThreadCmd::Interrupt { reply })
+            .thread_call(thread_id, |reply| ThreadCmd::Interrupt {
+                by_person: true,
+                reply,
+            })
             .await;
+        // Nothing of its own to stop, but something it started was.
+        if self.stop_below(thread_id).await? {
+            Ok(Response::Ok)
+        } else {
+            own
+        }
+    }
+
+    /// Stop the turns of the threads its agent started, and theirs. Whether any ran.
+    async fn stop_below(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<bool> {
         let threads = self.with_store(|s| s.threads())?;
         let mut stopped = false;
         let mut parents = vec![thread_id.clone()];
@@ -3690,21 +4104,18 @@ impl Core {
                 })
             }) {
                 parents.push(child.id.clone());
-                if matches!(
-                    child.status,
-                    ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) || child.starts_again
-                    || self.plan_use.is_changing(&child.id)
-                {
+                if is_at_work(child) || child.starts_again || self.plan_use.is_changing(&child.id) {
                     stopped |= self
-                        .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
+                        .thread_call(&child.id, |reply| ThreadCmd::Interrupt {
+                            by_person: false,
+                            reply,
+                        })
                         .await
                         .is_ok();
                 }
             }
         }
-        // Nothing of its own to stop, but something it started was.
-        if stopped { Ok(Response::Ok) } else { own }
+        Ok(stopped)
     }
 
     async fn thread_call(
@@ -3745,6 +4156,7 @@ impl Core {
 
     /// Stop all harness sessions and terminals (daemon shutdown).
     pub async fn shutdown(&self) {
+        self.hand_on_deletions();
         self.terminals.shutdown();
         self.setup.cancel();
         let mut signing_in = self.setups.shutdown();
@@ -3887,7 +4299,7 @@ impl Core {
         };
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), &harness);
-        let env = agent_env(&base_env, &hcfg);
+        let env = self.env_with_keys(&harness, &base_env, &hcfg);
         let name = match harness.as_str() {
             HarnessId::CLAUDE => "claude",
             HarnessId::CODEX => "codex",
@@ -4137,7 +4549,9 @@ fn quick_cli_output(
         .stderr(std::process::Stdio::piped());
     in_no_project(&mut cmd, env);
     let mut child = cmd.spawn().ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // (In a test the machine may be busy with all the others.)
+    let within = if cfg!(test) { 60 } else { 2 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(within);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().ok(),
@@ -4307,43 +4721,40 @@ fn probe_harness_auth(
             })
         }
         HarnessId::ANTIGRAVITY => {
-            let has_creds = home.as_ref().is_some_and(|h| {
-                h.join(".gemini/antigravity-cli").is_dir()
-                    || h.join(".gemini/oauth_creds.json").is_file()
-                    || h.join(".config/antigravity").is_dir()
+            // (Its folder is there as soon as it ran once.)
+            let out = quick_cli_output(binary, &["login", "--status"], env)?;
+            let said = [&*out.stdout, &*out.stderr].map(String::from_utf8_lossy);
+            let signed_in = out.status.success();
+            if !signed_in
+                && !said
+                    .iter()
+                    .any(|t| t.to_lowercase().contains("not signed in"))
+            {
+                // One too old to say.
+                return None;
+            }
+            let account = said.iter().flat_map(|t| t.lines()).find_map(|line| {
+                let (_, whose) = line.split_once("Signed in as")?;
+                let whose = whose.trim_matches([':', '.', ' ']);
+                (signed_in && !whose.is_empty()).then(|| loft_harness::modes::line(whose, 120))
             });
             Some(loft_protocol::HarnessAuth {
-                signed_in: has_creds,
-                account: has_creds.then(|| "Google Antigravity".into()),
-                login_command: Some("agy acp --login".into()),
-                hint: (!has_creds).then(|| "Run `agy acp --login` to sign in.".into()),
-                in_app: false,
-            })
-        }
-        HarnessId::OPENCODE => {
-            let has_key = has_env("OPENAI_API_KEY")
-                || has_env("ANTHROPIC_API_KEY")
-                || has_env("OPENROUTER_API_KEY")
-                || has_env("GEMINI_API_KEY");
-            let auth_file = home
-                .as_ref()
-                .is_some_and(|h| h.join(".local/share/opencode/auth.json").is_file());
-            let signed_in = has_key || auth_file;
-            Some(loft_protocol::HarnessAuth {
                 signed_in,
-                account: signed_in.then(|| {
-                    if auth_file {
-                        "OpenCode auth".into()
-                    } else {
-                        "Provider API key".into()
-                    }
-                }),
-                login_command: Some("opencode auth login".into()),
-                hint: (!signed_in)
-                    .then(|| "Run `opencode auth login` to configure providers.".into()),
+                account,
+                login_command: Some("agy login".into()),
+                hint: (!signed_in).then(|| "Run `agy login` to sign in.".into()),
                 in_app: false,
             })
         }
+        // It works without an account. `Request::AgentAccounts` says which
+        // there are.
+        HarnessId::OPENCODE => Some(loft_protocol::HarnessAuth {
+            signed_in: true,
+            account: None,
+            login_command: Some("opencode auth login".into()),
+            hint: None,
+            in_app: false,
+        }),
         HarnessId::COPILOT => {
             // With a provider of the person's own there is nothing to sign in to.
             if has_env("COPILOT_PROVIDER_BASE_URL") {
@@ -4438,7 +4849,9 @@ pub(crate) fn thread_defaults(
 ) {
     let h = harness_config(config, harness);
     let set = |v: &str| (v != "auto" && !v.is_empty()).then(|| v.to_owned());
-    let mode = serde_json::from_value(serde_json::json!(h.default_permission_mode)).ok();
+    let mode = h.default_permission_mode.as_ref();
+    let mode = mode.unwrap_or(&config.threads.start_in);
+    let mode = serde_json::from_value(serde_json::json!(mode)).ok();
     (set(&h.default_model), mode, set(&h.default_effort))
 }
 
@@ -4536,6 +4949,10 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod named_places_tests;
+#[cfg(test)]
+mod named_projects_tests;
 #[cfg(test)]
 mod project_tests;
 #[cfg(test)]

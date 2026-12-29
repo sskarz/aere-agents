@@ -3,7 +3,7 @@
 //! ([`Out`]). `door.rs` does it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
 use crate::chat::{LiveChat, engine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
+use crate::folders;
 use crate::jobs::{
     self, GONE, Message, NO_AGENT, NO_PROJECT, Offers, Place, Problem, Start, Typed,
 };
@@ -847,6 +848,14 @@ impl Host {
             EngineEvent::ModelsChanged { harness } => self.look_at_models(harness),
             _ => {}
         }
+        // (Said before they are forgotten.)
+        let gone = match &envelope.event {
+            EngineEvent::ThreadDeleted { thread_id } | EngineEvent::ThreadAside { thread_id } => {
+                vec![thread_id.clone()]
+            }
+            EngineEvent::ProjectAside { project_id } => self.work.threads_of(project_id),
+            _ => Vec::new(),
+        };
         if !self.work.hear(envelope, &*self.engine, is_watched) {
             return;
         }
@@ -855,10 +864,14 @@ impl Host {
         if let Some(thread) = thread {
             self.is_different(thread, now);
         }
-        if let EngineEvent::ThreadDeleted { thread_id } = &envelope.event {
-            self.live.remove(thread_id);
-            self.coming.remove(thread_id);
-            self.say_gone(thread_id);
+        for thread in gone {
+            self.live.remove(&thread);
+            self.coming.remove(&thread);
+            self.say_gone(&thread);
+        }
+        // What happened there meanwhile was said to nobody.
+        if let EngineEvent::ThreadBack { .. } | EngineEvent::ProjectBack { .. } = &envelope.event {
+            self.start_over(now);
         }
     }
 
@@ -1066,7 +1079,7 @@ impl Host {
             // Whoever wanted it left.
             return;
         } else {
-            let wire = wire(&self.work, &mut chat, now);
+            let wire = wire(&self.work, &mut chat, &self.machine.home, now);
             let live = Live {
                 chat,
                 stream: Stream::new(wire),
@@ -1223,9 +1236,9 @@ impl Host {
         };
         live.is_changed = false;
         // Also when nothing did: how long the turn runs already is for whoever opens it now.
-        let change = live
-            .stream
-            .update_fitted(wire(&self.work, &mut live.chat, now));
+        let change =
+            live.stream
+                .update_fitted(wire(&self.work, &mut live.chat, &self.machine.home, now));
         for (conn, _) in self.all_in() {
             let mut watches = self.conns[&conn].watches.iter();
             if !watches.any(|it| it.thread == *thread) {
@@ -1325,9 +1338,11 @@ impl Host {
             return;
         }
         let known: Option<Vec<Row>> = one.projects.as_ref().and_then(|it| it.chats.clone());
+        let had = one.projects.clone().filter(|_| is_phone);
         let whole = all.clone();
         if is_phone {
             all.leave_out_chats(known.as_deref());
+            all.leave_out_icons(had.as_ref());
         }
         if let Some(one) = self.conns.get_mut(&conn) {
             one.projects = Some(whole);
@@ -1647,7 +1662,12 @@ impl Host {
         let job = async move {
             let offers = jobs::offers(&*engine, kind.clone()).await;
             let harness = kind.clone();
-            let commands = match engine.ask(Request::ListCommands { harness, cwd }).await {
+            let ask = Request::ListCommands {
+                harness,
+                cwd,
+                thread_id: None,
+            };
+            let commands = match engine.ask(ask).await {
                 Ok(Response::Commands { commands }) => commands,
                 _ => Vec::new(),
             };
@@ -2000,7 +2020,9 @@ impl Host {
             if let Some((wish, project)) = begins {
                 // Another one is only taken when the first is known not to be there.
                 let wish = wish.map(HarnessId);
-                let first = wish.or_else(|| self.usual_agents(project).next());
+                let is_new_chat = matches!(next, Some(Asked::NewChat { .. }));
+                let of_threads = || self.agent_of_threads(project.filter(|_| is_new_chat));
+                let first = wish.or_else(of_threads).or_else(|| self.last_agent());
                 if !first.is_some_and(|kind| self.is_ready(kind.as_str())) {
                     return;
                 }
@@ -2101,7 +2123,7 @@ impl Host {
                 let chat = self.coordinator(project);
                 let agent = match chat {
                     Some(thread) => Some(thread.harness.clone()),
-                    None => self.agent_for(None, Some(project)),
+                    None => self.any_agent(),
                 };
                 let Some(agent) = agent else {
                     return Begun::no(NO_AGENT);
@@ -2170,6 +2192,16 @@ impl Host {
                     (None, Some(folder)) => Place::Folder(self.typed(folder, is_phone)),
                     (None, None) => Place::Nowhere,
                 };
+                let picked = match agent {
+                    None => self.picked_for_threads(project),
+                    Some(_) => None,
+                };
+                if let Some(picked) = picked.filter(|kind| !self.is_ready(kind.as_str())) {
+                    let name = agent_name(picked.as_str());
+                    return Begun::no(&format!(
+                        "{name} is this project\u{2019}s agent for threads, and it isn\u{2019}t set up on that machine. Pick another one."
+                    ));
+                }
                 let Some(agent) = self.agent_for(agent, project) else {
                     return Begun::no(NO_AGENT);
                 };
@@ -2430,16 +2462,19 @@ impl Host {
     }
 
     fn typed(&self, path: String, is_phone: bool) -> Typed {
-        let projects = self.work.projects.iter();
-        let one = |project: &loft_protocol::Project| {
-            let folder = PathBuf::from(&project.root_path);
-            (project.id.clone(), project.name.clone(), folder)
-        };
+        let projects = self.work.shown_projects();
+        let folders = projects.flat_map(|project| {
+            let of = |folder: &loft_protocol::WorkFolder| {
+                let path = PathBuf::from(&folder.path);
+                (project.id.clone(), project.name.clone(), path)
+            };
+            project.folders.iter().map(of).collect::<Vec<_>>()
+        });
         Typed {
             path,
             home: self.machine.home.clone(),
             recent: self.work.recent(),
-            projects: projects.map(one).collect(),
+            projects: folders.collect(),
             is_phone,
         }
     }
@@ -2449,17 +2484,25 @@ impl Host {
             .coordinator(&self.work.project(&engine_id(project))?.id)
     }
 
-    /// The one that was asked for, if it is there; without a wish the project's own, then the one used last.
+    /// The one that was asked for, if it is there; without a wish the one of the project's threads, then the one used last.
     fn agent_for(&self, wish: Option<String>, project: Option<Id>) -> Option<HarnessId> {
         if let Some(wish) = wish {
             return self.is_ready(&wish).then_some(HarnessId(wish));
         }
-        let mut usual = self.usual_agents(project);
-        usual.find(|kind| self.is_ready(kind.as_str())).or_else(|| {
-            let mut kinds = self.agents.keys();
-            let kind = kinds.find(|kind| self.is_ready(kind));
-            kind.cloned().map(HarnessId)
-        })
+        let of_threads = self.agent_of_threads(project);
+        let of_threads = of_threads.filter(|kind| self.is_ready(kind.as_str()));
+        of_threads.or_else(|| self.any_agent())
+    }
+
+    /// The one used last, if it is there, else any.
+    fn any_agent(&self) -> Option<HarnessId> {
+        let last = self.last_agent();
+        last.filter(|kind| self.is_ready(kind.as_str()))
+            .or_else(|| {
+                let mut kinds = self.agents.keys();
+                let kind = kinds.find(|kind| self.is_ready(kind));
+                kind.cloned().map(HarnessId)
+            })
     }
 
     fn is_ready(&self, kind: &str) -> bool {
@@ -2467,12 +2510,21 @@ impl Host {
         agent.is_some_and(|agent| agent.is_installed)
     }
 
-    /// The project's own, then the one used last.
-    fn usual_agents(&self, project: Option<Id>) -> impl Iterator<Item = HarnessId> + use<> {
-        let project = project.and_then(|project| self.work.project(&engine_id(project)));
-        let own = project.and_then(|project| project.defaults.agent.clone());
+    fn last_agent(&self) -> Option<HarnessId> {
         let last = self.work.threads.values().max_by_key(|it| it.created_at_ms);
-        own.into_iter().chain(last.map(|it| it.harness.clone()))
+        last.map(|it| it.harness.clone())
+    }
+
+    /// What the person picked for the project's threads. Another one never does their work unasked.
+    fn picked_for_threads(&self, project: Option<Id>) -> Option<HarnessId> {
+        let project = self.work.project(&engine_id(project?))?;
+        project.defaults.agent.clone()
+    }
+
+    /// That, or the coordinator's.
+    fn agent_of_threads(&self, project: Option<Id>) -> Option<HarnessId> {
+        let coordinator = || self.coordinator(project?).map(|it| it.harness.clone());
+        self.picked_for_threads(project).or_else(coordinator)
     }
 
     fn change_project(&mut self, change: ProjectChange, is_phone: bool, now: Now) -> Begun {
@@ -2481,12 +2533,16 @@ impl Host {
         const NOT_OPEN: &str = "This project isn\u{2019}t open on that machine any more.";
         match change {
             ProjectChange::Add {
-                folder, name, id, ..
+                folder,
+                name,
+                id,
+                icon,
+                ..
             } => {
                 let id = id.filter(|id| *id != Id::NO_PROJECT);
                 let id = id.map_or_else(ProjectId::new, |id| ProjectId(engine_id(id)));
                 let typed = self.typed(folder, is_phone);
-                Begun::job(jobs::add_project(engine, id, typed, name))
+                Begun::job(jobs::add_project(engine, id, typed, name, icon))
             }
             ProjectChange::Rename { project, name } => {
                 let Some(project) = known(project) else {
@@ -2519,10 +2575,32 @@ impl Host {
                 self.list_at.get_or_insert(now.steady);
                 Begun::Done(None)
             }
-            ProjectChange::Mute { .. }
-            | ProjectChange::Archive { .. }
-            | ProjectChange::Instruct { .. }
-            | ProjectChange::Model { .. } => Begun::no(CANT),
+            ProjectChange::Mute { project, muted } => {
+                let Some(project) = known(project) else {
+                    return Begun::no(NOT_OPEN);
+                };
+                let request = Request::MuteProject {
+                    project_id: project.id.clone(),
+                    is_muted: muted,
+                };
+                Begun::job(jobs::ask(engine, request))
+            }
+            ProjectChange::Archive { project } => {
+                // (Asked once more after a line that broke, or archived there meanwhile.)
+                let Some(project) = known(project) else {
+                    return Begun::Done(None);
+                };
+                let project_id = project.id.clone();
+                let archived = true;
+                Begun::job(jobs::ask(
+                    engine,
+                    Request::ArchiveProject {
+                        project_id,
+                        archived,
+                    },
+                ))
+            }
+            ProjectChange::Instruct { .. } | ProjectChange::Model { .. } => Begun::no(CANT),
         }
     }
 }
@@ -2562,9 +2640,13 @@ fn names(chat: &aere_wire::Chat, artifact: Id) -> bool {
     })
 }
 
-fn wire(work: &Work, chat: &mut LiveChat, now: Now) -> aere_wire::Chat {
+fn wire(work: &Work, chat: &mut LiveChat, home: &Path, now: Now) -> aere_wire::Chat {
     let project = work.project_of(&chat.thread);
     let asks = work.asks.of(&chat.thread.id);
     let is_unseen = work.is_unseen(&chat.thread.id);
-    chat.wire(project, asks, is_unseen, now.unix.saturating_mul(1_000))
+    let folder = chat.thread.folder.as_ref();
+    let folder = folder.map(|folder| folders::short(Path::new(folder), home));
+    let mut wire = chat.wire(project, asks, is_unseen, now.unix.saturating_mul(1_000));
+    wire.state.folder = folder;
+    wire
 }

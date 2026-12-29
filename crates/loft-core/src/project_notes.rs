@@ -476,6 +476,18 @@ impl Core {
         self.read_note(project, back.file).await
     }
 
+    /// All of them and all that is kept of them. The project stays.
+    pub(crate) async fn forget_all_notes(&self, project: &ProjectId) -> CoreResult<Response> {
+        let of = self.project(project)?;
+        if self.is_chats(&of) {
+            return Err(isnt_there());
+        }
+        let (notebook, owner) = (self.notebook()?, owner_of(&of)?);
+        blocking(move || Ok(notebook.tidy(owner).forget(false)?)).await?;
+        self.notes_changed(&of).await;
+        self.list_notes(project).await
+    }
+
     /// The project is being removed, and its chats are gone already.
     pub(crate) async fn forget_notes(&self, project: &Project) -> CoreResult<()> {
         // What the chats remember is the person's, not that entry's.

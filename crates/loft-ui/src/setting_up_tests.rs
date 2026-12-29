@@ -101,7 +101,7 @@ impl Shown<'_> {
     }
 
     /// The window shows Settings instead, at this page.
-    fn settings(&mut self, section: Section) -> Entity<SettingsView> {
+    pub(super) fn settings(&mut self, section: Section) -> Entity<SettingsView> {
         let store = self.store.clone();
         let view = self.cx.update(|window, cx| {
             let view = cx.new(|cx| {
@@ -250,6 +250,10 @@ fn some_project() -> loft_protocol::Project {
         created_at_ms: 0,
         defaults: Default::default(),
         icon: None,
+        is_muted: false,
+        folders: Vec::new(),
+        stamp: Default::default(),
+        is_archived: false,
     }
 }
 
@@ -281,7 +285,7 @@ fn the_first_chat_is_with_the_usual_agent_if_it_can_answer(cx: &mut TestAppConte
     let usual = |app: &mut Shown| {
         app.clicks("first-start");
         let begun = asked(&engine);
-        let [Request::CreateChat { harness }] = &begun[..] else {
+        let [Request::CreateChat { harness, .. }] = &begun[..] else {
             panic!("{begun:?}");
         };
         harness.clone()
@@ -847,3 +851,6 @@ fn an_update_says_what_becomes_of_open_chats() {
     let broken = "The new version of Codex doesn't start: no such library. Open chats stay on the one before.";
     assert_eq!(said(&status, true), (broken.to_owned(), true));
 }
+
+#[path = "agents_page_tests.rs"]
+mod agents_page;

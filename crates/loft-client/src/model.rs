@@ -48,13 +48,16 @@ impl WorkspaceModel {
                     self.projects.push(project.clone());
                 }
             }
-            Event::ProjectUpdated { project } => {
+            Event::ProjectUpdated { project } | Event::ProjectBack { project } => {
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
                     Some(p) => *p = project.clone(),
-                    None => self.projects.push(project.clone()),
+                    None => {
+                        self.projects.push(project.clone());
+                        self.projects.sort_by_key(|p| p.created_at_ms);
+                    }
                 }
             }
-            Event::ProjectRemoved { project_id } => {
+            Event::ProjectRemoved { project_id } | Event::ProjectAside { project_id } => {
                 self.projects.retain(|p| &p.id != project_id);
                 self.threads.retain(|t| &t.project_id != project_id);
                 self.automations
@@ -63,20 +66,25 @@ impl WorkspaceModel {
             Event::AutomationUpdated { automation } => {
                 match self.automations.iter_mut().find(|a| a.id == automation.id) {
                     Some(a) => *a = automation.clone(),
-                    None => self.automations.push(automation.clone()),
+                    None => {
+                        self.automations.push(automation.clone());
+                        self.automations.sort_by_key(|a| a.created_at_ms);
+                    }
                 }
             }
             Event::AutomationDeleted { automation_id } => {
                 self.automations.retain(|a| &a.id != automation_id);
             }
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => {
                 match self.threads.iter_mut().find(|t| t.id == thread.id) {
                     Some(t) => *t = thread.clone(),
                     None => self.threads.push(thread.clone()),
                 }
                 self.sort();
             }
-            Event::ThreadDeleted { thread_id } => {
+            Event::ThreadDeleted { thread_id } | Event::ThreadAside { thread_id } => {
                 self.threads.retain(|t| &t.id != thread_id);
             }
             _ => return false,
@@ -150,7 +158,9 @@ impl ThreadModel {
         }
         self.seq = env.seq;
         match &env.event {
-            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+            Event::ThreadCreated { thread }
+            | Event::ThreadUpdated { thread }
+            | Event::ThreadBack { thread } => {
                 if thread.id != self.thread.id {
                     return false;
                 }
@@ -178,12 +188,20 @@ impl ThreadModel {
             Event::ProjectAdded { .. }
             | Event::ProjectUpdated { .. }
             | Event::ProjectRemoved { .. }
+            | Event::ProjectAside { .. }
+            | Event::ProjectBack { .. }
             | Event::ThreadDeleted { .. }
+            | Event::ThreadAside { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
-            | Event::ArtifactsChanged { .. } => return false,
+            | Event::ProjectContextChanged { .. }
+            | Event::ArtifactsChanged { .. }
+            | Event::DeleteSettled { .. }
+            | Event::NoticeShown { .. }
+            | Event::NoticeGone { .. } => return false,
         }
         true
     }
@@ -333,17 +351,6 @@ impl ThreadModel {
         self.only_open_request().is_some_and(|only| only.id == *id)
     }
 
-    /// The request a shortcut's `decision` answers: the only one open, when
-    /// its card is on the screen and offers that.
-    pub fn request_for_key(
-        &self,
-        on_screen: &std::collections::HashSet<loft_protocol::RequestId>,
-        decision: loft_protocol::DecisionKind,
-    ) -> Option<&RuntimeRequest> {
-        self.only_open_request()
-            .filter(|req| on_screen.contains(&req.id) && req.options.contains(&decision))
-    }
-
     /// An agent can ask more than once about one step.
     pub fn open_requests_of(&self, item: &ItemId) -> impl Iterator<Item = &RuntimeRequest> {
         self.open_requests()
@@ -375,6 +382,7 @@ mod tests {
             title: "t".into(),
             harness: HarnessId::claude(),
             cwd: "/".into(),
+            folder: None,
             model: None,
             permission_mode: None,
             mode_id: None,
@@ -399,6 +407,8 @@ mod tests {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -407,6 +417,7 @@ mod tests {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         };
         let item = Item {
             id: ItemId::new(),
@@ -534,38 +545,6 @@ mod tests {
         assert!(m.is_only_request(&held.id));
         m.requests.push(held);
         assert!(m.only_open_request().is_none());
-    }
-
-    #[test]
-    fn a_shortcut_answers_the_only_request_and_only_on_the_screen() {
-        let (mut m, _) = model_with_item("");
-        let ask = |id: &RequestId| RuntimeRequest {
-            id: id.clone(),
-            thread_id: ThreadId::new(),
-            turn_id: None,
-            item_id: None,
-            kind: RequestKind::ToolApproval,
-            title: String::new(),
-            detail: Default::default(),
-            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
-            status: RequestStatus::Open,
-            decision: None,
-            opened_at_ms: 0,
-            reply: None,
-        };
-        let (one, two) = (RequestId::new(), RequestId::new());
-        let once = DecisionKind::AllowOnce;
-        let mut on_screen = std::collections::HashSet::from([two.clone()]);
-        m.requests = vec![ask(&one)];
-        assert!(m.request_for_key(&on_screen, once).is_none());
-        on_screen.insert(one.clone());
-        assert_eq!(m.request_for_key(&on_screen, once).unwrap().id, one);
-        // Not offered.
-        let always = DecisionKind::AllowSession;
-        assert!(m.request_for_key(&on_screen, always).is_none());
-        // Two open: which one is meant?
-        m.requests.push(ask(&two));
-        assert!(m.request_for_key(&on_screen, once).is_none());
     }
 
     fn delta(m: &ThreadModel, id: &ItemId, offset: usize, text: &str) -> Delta {

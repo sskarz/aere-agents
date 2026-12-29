@@ -1,53 +1,104 @@
 // Changed for Aere Agents.
-//! Settings → Agents: every agent in a list (logo, version, on/off), and
-//! for the selected one its defaults for new threads (model, reasoning,
-//! permissions), how it runs (binary, arguments, environment) and which of
-//! its models the pickers offer.
+//! Settings → Agents: how it stands with every agent (`agent_row.rs`), the
+//! person's own keys (`agent_keys.rs`), and what agents may do. An agent has
+//! a page of its own for the rest: its model and effort for new threads, how
+//! it runs (binary, arguments, environment) and which of its models the
+//! pickers offer.
 
 use super::SettingsView;
+use super::agent_keys::KeysView;
+use super::agent_row::RowEvent;
+use crate::agent_setup::AgentCard;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_config::{HarnessConfig, SettingValue};
-use loft_protocol::{HarnessId, ModelInfo, PermissionMode};
+use loft_protocol::{HarnessId, ModelInfo};
 
 pub(super) const AGENTS: [(&str, &str); 6] = [
     (HarnessId::CLAUDE, "Claude Code"),
     (HarnessId::CODEX, "Codex"),
-    (HarnessId::OPENCODE, "OpenCode"),
     (HarnessId::ANTIGRAVITY, "Antigravity"),
-    (HarnessId::KIRO, "Kiro"),
     (HarnessId::COPILOT, "GitHub Copilot"),
+    (HarnessId::OPENCODE, "OpenCode"),
+    (HarnessId::KIRO, "Kiro"),
 ];
 
-/// Per-agent text fields, rebuilt when another agent is selected.
+/// What a new chat may do at first: the value in `config.toml`, its name, and what it means.
+const START_IN: [(&str, &str, &str); 5] = [
+    (
+        "auto",
+        "Auto",
+        "Works on its own, asks only when something is risky",
+    ),
+    (
+        "accept-edits",
+        "Accept edits",
+        "Edits files on its own, asks before anything else",
+    ),
+    (
+        "ask-all",
+        "Manual",
+        "Asks before it changes or runs anything",
+    ),
+    ("read-only", "Plan", "Plans and reads, changes nothing"),
+    (
+        "harness-default",
+        "The agent\u{2019}s own default",
+        "Whatever the agent\u{2019}s own settings say",
+    ),
+];
+
+/// The value in `config` that new chats start in, or `None` where an agent
+/// was given another one than the rest.
+fn starts_in(config: &loft_config::Config) -> Option<String> {
+    let usual = &config.threads.start_in;
+    let of = |id: &&(&str, &str)| agent_config(config, id.0).default_permission_mode;
+    let all = AGENTS.iter().map(|id| of(&id));
+    let mut others = all.map(|mode| mode.unwrap_or(usual.clone()));
+    let first = others.next()?;
+    others.all(|mode| mode == first).then_some(first)
+}
+
+/// The page, and the fields of the agent whose own page is open.
 pub(super) struct AgentsPage {
-    pub(super) selected: &'static str,
+    /// Whose page is open instead of all of them.
+    pub(super) open: Option<&'static str>,
+    selected: &'static str,
+    rows: Vec<(Entity<AgentCard>, Subscription)>,
+    keys: Option<Entity<KeysView>>,
+    /// The window comes to the front.
+    comes_back: Option<Subscription>,
+    /// "More" is open.
+    shows_more: bool,
     built_for: Option<&'static str>,
     path: Option<Entity<InputState>>,
     args: Option<Entity<InputState>>,
     env: Vec<(Entity<InputState>, Entity<InputState>)>,
-    /// Whether it is there and signed in to.
-    card: Option<Entity<crate::agent_setup::AgentCard>>,
 }
 
 impl AgentsPage {
     pub(super) fn new() -> Self {
         Self {
+            open: None,
             selected: HarnessId::CLAUDE,
+            rows: Vec::new(),
+            keys: None,
+            comes_back: None,
+            shows_more: false,
             built_for: None,
             path: None,
             args: None,
             env: Vec::new(),
-            card: None,
         }
     }
 }
@@ -115,6 +166,67 @@ fn stacked(label: &str, hint: &str, control: AnyElement, p: &Palette) -> AnyElem
                 }),
         )
         .child(control)
+        .into_any_element()
+}
+
+/// A part of the page: its heading, and a sheet with what belongs to it.
+fn group(
+    title: &'static str,
+    at_its_end: Option<AnyElement>,
+    content: impl IntoElement,
+    p: &Palette,
+) -> AnyElement {
+    let heading = h_flex()
+        .min_h(px(30.))
+        .px(px(5.))
+        .pb(px(6.))
+        .items_end()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.muted_foreground)
+                .child(title),
+        )
+        .children(at_its_end);
+    v_flex()
+        .w_full()
+        .pt_4()
+        .when(!title.is_empty(), |d| d.child(heading))
+        .child(
+            div()
+                .w_full()
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.elevated)
+                .child(content),
+        )
+        .into_any_element()
+}
+
+/// A setting in such a part.
+fn plain_row(label: &'static str, note: &str, control: AnyElement, p: &Palette) -> AnyElement {
+    h_flex()
+        .min_h(px(44.))
+        .py(px(6.))
+        .gap_4()
+        .items_center()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_size(px(13.)).child(label))
+                .when(!note.is_empty(), |d| {
+                    let note = note.to_owned();
+                    let words = div().text_size(px(12.)).text_color(p.muted_foreground);
+                    d.child(words.child(note))
+                }),
+        )
+        .child(div().flex_none().child(control))
         .into_any_element()
 }
 
@@ -229,11 +341,6 @@ impl SettingsView {
         self.agents.path = Some(path);
         self.agents.args = Some(args);
         self.agents.env = env;
-        let store = self.store.clone();
-        self.agents.card =
-            Some(cx.new(|cx| {
-                crate::agent_setup::AgentCard::new(&store, HarnessId(id.into()), true, cx)
-            }));
         self.agents.built_for = Some(id);
     }
 
@@ -295,7 +402,299 @@ impl SettingsView {
         }
     }
 
+    /// Another section is shown: what was begun here is given up.
+    pub(super) fn leaves_agents(&mut self) {
+        if !self.agents.rows.is_empty() {
+            self.agents = AgentsPage {
+                shows_more: self.agents.shows_more,
+                ..AgentsPage::new()
+            };
+        }
+    }
+
+    /// The rows and the keys, as the page opens. They look how things stand.
+    fn ensure_agent_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agents.rows.is_empty() {
+            return;
+        }
+        for (id, _) in AGENTS {
+            let row = cx.new(|cx| AgentCard::new(&self.store, HarnessId(id.into()), true, cx));
+            let follows = cx.subscribe(&row, move |this, _, event, cx| match event {
+                RowEvent::More => {
+                    this.opens_agent(id, cx);
+                }
+                RowEvent::Turn(on) => {
+                    let value = match on {
+                        true => SettingValue::Unset,
+                        false => SettingValue::Bool(false),
+                    };
+                    this.write(&["harness", id, "enabled"], value, false, cx);
+                }
+            });
+            self.agents.rows.push((row, follows));
+        }
+        // (A browser neither sees nor changes them.)
+        if !crate::host::IS_WEB {
+            self.agents.keys = Some(cx.new(|cx| KeysView::new(&self.store, cx)));
+        }
+        self.agents.comes_back = Some(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.looks_at_agents(cx);
+            }
+        }));
+        let here = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = here.update(cx, |this, cx| this.looks_at_agents(cx));
+        });
+    }
+
+    /// Somebody looks at the page. An agent may have been signed in to elsewhere meanwhile.
+    fn looks_at_agents(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            for (id, _) in AGENTS {
+                let agent = HarnessId(id.into());
+                store.ask_accounts(&agent, false, cx);
+                let status = store.harness_status.get(&agent);
+                let is_out = |status: &loft_protocol::HarnessStatus| {
+                    status.installed && !crate::agent_setup::is_ready(status, &agent)
+                };
+                if status.is_some_and(is_out) {
+                    store.probe_harness(agent, cx);
+                }
+            }
+        });
+    }
+
+    fn opens_agent(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.agents.open = Some(id);
+        self.store
+            .update(cx, |s, cx| s.ensure_models(HarnessId(id.into()), cx));
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
     pub(super) fn agents_page(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_agent_rows(window, cx);
+        if let Some(id) = self.agents.open {
+            self.agents.selected = id;
+            return self.agent_page(p, window, cx);
+        }
+        let store = self.store.read(cx);
+        let said = store.agent_setups.said.clone();
+        // (Few have Kiro: it is under "More" until it is there.)
+        let is_usual = |card: &AgentCard| {
+            let status = store.harness_status.get(card.agent());
+            card.agent().as_str() != HarnessId::KIRO || status.is_some_and(|it| it.installed)
+        };
+        let (usual, others): (Vec<_>, Vec<_>) = (self.agents.rows.iter())
+            .map(|(card, _)| card.clone())
+            .partition(|card| is_usual(card.read(cx)));
+        let check = Button::new("agents-check")
+            .small()
+            .outline()
+            .cursor_pointer()
+            .label("Check again")
+            .debug_selector(|| "agents-check".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                for (row, _) in &this.agents.rows {
+                    row.update(cx, |row, cx| row.looks_again(cx));
+                }
+                if let Some(keys) = &this.agents.keys {
+                    keys.update(cx, |keys, cx| keys.looks(cx));
+                }
+            }));
+        let agents = v_flex()
+            .children(usual)
+            .children(self.custom_agents(p, cx))
+            .children(said.map(|said| {
+                let said = div().pt(px(6.)).pb_1().text_size(px(12.)).child(said);
+                crate::agent_setup::opens("agents-said", said.into_any_element())
+            }));
+        let shows_more = self.agents.shows_more;
+        let more = Button::new("agents-more")
+            .small()
+            .outline()
+            .cursor_pointer()
+            .label(if shows_more { "Hide" } else { "Show" })
+            .debug_selector(|| "agents-more".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.agents.shows_more ^= true;
+                cx.notify();
+            }));
+        let under_more = v_flex()
+            .children(others)
+            .children(self.add_custom_agent(p, cx));
+        v_flex()
+            .child(group(
+                "Your agents",
+                Some(check.into_any_element()),
+                agents,
+                p,
+            ))
+            .children(self.agents.keys.clone().map(|keys| {
+                let keys = v_flex().py_2().child(keys);
+                group("Your own keys", None, keys, p)
+            }))
+            .child(group(
+                "What agents can do",
+                None,
+                v_flex()
+                    .child(self.starts_in_row(p, cx))
+                    .child(self.answers_row(p, cx)),
+                p,
+            ))
+            .child(group(
+                "",
+                None,
+                v_flex()
+                    .child(plain_row("More", "", more.into_any_element(), p))
+                    .when(shows_more, |d| {
+                        d.child(crate::agent_setup::opens(
+                            "agents-under-more",
+                            under_more.into_any_element(),
+                        ))
+                    }),
+                p,
+            ))
+            .into_any_element()
+    }
+
+    /// "New chats start in", for every agent.
+    fn starts_in_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let now = starts_in(&self.config);
+        let known = START_IN.iter().find(|it| now.as_deref() == Some(it.0));
+        let (label, detail) = match (known, now.as_deref()) {
+            (Some((_, name, detail)), _) => (*name, format!("{detail}.")),
+            (None, Some("full-access")) => ("Full access", String::new()),
+            (None, Some(_)) => ("Auto", String::new()),
+            (None, None) => ("Different for each agent", String::new()),
+        };
+        let view = cx.entity();
+        let said = format!("New chats start in: {label}");
+        let picks = Button::new("agents-start-in")
+            .small()
+            .outline()
+            .cursor_pointer()
+            .label(label)
+            .debug_selector(|| "agents-start-in".into())
+            .dropdown_menu(move |menu, _, _| {
+                START_IN.iter().fold(menu, |menu, (value, name, _)| {
+                    let view = view.clone();
+                    let item = PopupMenuItem::new(*name)
+                        .checked(now.as_deref() == Some(*value))
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| this.start_in(value, cx));
+                        });
+                    menu.item(item)
+                })
+            });
+        let picks = div().debug_selector(move || said).child(picks);
+        plain_row("New chats start in", &detail, picks.into_any_element(), p)
+    }
+
+    /// The same for all of them: what one had of its own goes.
+    fn start_in(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.set_str(&["threads", "start_in"], value, true, cx);
+        for (id, _) in AGENTS {
+            if agent_config(&self.config, id)
+                .default_permission_mode
+                .is_some()
+            {
+                let key = ["harness", id, "default_permission_mode"];
+                self.write(&key, SettingValue::Unset, true, cx);
+            }
+        }
+    }
+
+    fn answers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let answers = Switch::new("agents-answer-others")
+            .checked(self.config.projects.answer_others)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let value = match on {
+                    true => SettingValue::Bool(true),
+                    false => SettingValue::Unset,
+                };
+                this.write(&["projects", "answer_others"], value, true, cx);
+            }));
+        let answers = div()
+            .debug_selector(|| "agents-answer-others".into())
+            .child(answers);
+        let note = "Agents may answer without asking you first. They are told to still ask before sharing passwords or private details.";
+        plain_row(
+            "Answer your other projects",
+            note,
+            answers.into_any_element(),
+            p,
+        )
+    }
+
+    /// The agents that the person added themselves.
+    fn custom_agents(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let statuses = &self.store.read(cx).harness_status;
+        let row = |custom: &loft_config::CustomAcpConfig| {
+            let status = statuses.get(&HarnessId(custom.id.clone()));
+            let name = match custom.name.trim() {
+                "" => custom.id.clone(),
+                name => name.to_owned(),
+            };
+            let words = match status {
+                None => "Checking…".to_owned(),
+                Some(status) if status.installed => "✓ Ready".to_owned(),
+                Some(_) => format!("`{}` not found", custom.command),
+            };
+            h_flex()
+                .min_h(px(52.))
+                .items_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(42.))
+                        .child(Icon::new(IconName::Bot).size(px(28.))),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted_foreground)
+                                .child(words),
+                        ),
+                )
+                .into_any_element()
+        };
+        self.config.harness.acp.iter().map(row).collect()
+    }
+
+    fn add_custom_agent(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if crate::host::IS_WEB {
+            return None;
+        }
+        let path = self.store.read(cx).paths().config_file();
+        let open = Button::new("agents-custom")
+            .small()
+            .outline()
+            .cursor_pointer()
+            .label("Open config.toml")
+            .on_click(move |_, _, cx| cx.open_with_system(&path));
+        let note = "Any agent that speaks ACP: add [[harness.acp]].";
+        Some(plain_row("Another agent", note, open.into_any_element(), p))
+    }
+
+    /// What else can be set for one agent.
+    fn agent_page(
         &mut self,
         p: &Palette,
         window: &mut Window,
@@ -305,11 +704,8 @@ impl SettingsView {
         let id = self.agents.selected;
         let store = self.store.read(cx);
         let statuses = store.harness_status.clone();
-        let updates: std::collections::HashMap<&str, loft_protocol::HarnessUpdate> = AGENTS
-            .iter()
-            .filter_map(|(a, _)| Some((*a, store.agent_update(&HarnessId((*a).into()))?.clone())))
-            .collect();
-        let updating = store.updating_harnesses.clone();
+        let update = store.agent_update(&HarnessId(id.into())).cloned();
+        let is_updating = store.updating_harnesses.contains(&HarnessId(id.into()));
         let models: Vec<ModelInfo> = store
             .models
             .get(&HarnessId(id.into()))
@@ -317,206 +713,7 @@ impl SettingsView {
             .unwrap_or_default();
         let models_loading = store.is_models_loading(&HarnessId(id.into()));
         let models_note = store.models_note(&HarnessId(id.into()));
-
-        // The list (sidebar on desktop, wrapped chip selector on mobile).
         let narrow = self.narrow;
-        let mut mobile_chips = h_flex().gap_1p5().flex_wrap();
-        let mut list = v_flex().w(px(176.)).flex_none().gap_1();
-        for (aid, name) in AGENTS {
-            let h = agent_config(&self.config, aid);
-            let status = statuses.get(&HarnessId(aid.into()));
-            let (line, ok) = match status {
-                None => ("Checking…".to_owned(), true),
-                Some(s) if s.installed => (
-                    s.version
-                        .as_deref()
-                        .and_then(short_version)
-                        .map(|v| format!("v{v}"))
-                        .unwrap_or_else(|| "Installed".into()),
-                    true,
-                ),
-                Some(_) => ("Not installed".to_owned(), false),
-            };
-            let active = aid == id;
-            let update = updates.get(aid).filter(|_| h.enabled);
-            let dot_color = if !h.enabled {
-                p.border
-            } else if update.is_some() {
-                p.accent
-            } else if ok {
-                p.success
-            } else {
-                p.warning
-            };
-            if narrow {
-                mobile_chips = mobile_chips.child(
-                    h_flex()
-                        .id(SharedString::from(format!("agent-{aid}")))
-                        .gap_1p5()
-                        .items_center()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(if active { p.accent } else { p.border })
-                        .cursor_pointer()
-                        .when(active, |d| d.bg(p.selected))
-                        .when(!active, |d| d.bg(p.elevated).hover(|d| d.bg(p.hover)))
-                        .child(crate::brand::agent_logo(aid, px(15.), p))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .when(!h.enabled, |d| d.text_color(p.muted_foreground))
-                                .child(name),
-                        )
-                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.agents.selected = aid;
-                            this.store
-                                .update(cx, |s, cx| s.ensure_models(HarnessId(aid.into()), cx));
-                            cx.notify();
-                        })),
-                );
-                continue;
-            }
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!("agent-{aid}")))
-                    .gap_2p5()
-                    .items_center()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(p.selected))
-                    .when(!active, |d| d.hover(|d| d.bg(p.hover)))
-                    .child(crate::brand::agent_logo(aid, px(18.), p))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .when(!h.enabled, |d| d.text_color(p.muted_foreground))
-                                    .child(name),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(p.muted_foreground)
-                                    .child(div().size(px(6.)).rounded_full().bg(dot_color))
-                                    .child(match update {
-                                        _ if !h.enabled => "Off".to_owned(),
-                                        Some(u) => format!("{line} → v{}", u.version),
-                                        None => line,
-                                    }),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.agents.selected = aid;
-                        this.store
-                            .update(cx, |s, cx| s.ensure_models(HarnessId(aid.into()), cx));
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let custom_acp = self.config.harness.acp.clone();
-        if !custom_acp.is_empty() || !crate::host::IS_WEB {
-            list = list.child(
-                div()
-                    .mt_3()
-                    .pt_2()
-                    .px_3()
-                    .border_t_1()
-                    .border_color(p.border.opacity(0.6))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.faint_foreground)
-                    .child("Custom ACP"),
-            );
-            if custom_acp.is_empty() {
-                let config_path = self.store.read(cx).paths().config_file();
-                list = list.child(
-                    div()
-                        .id("custom-acp-hint")
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(8.))
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .when(!crate::host::IS_WEB, |d| {
-                            d.cursor_pointer()
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .on_click(move |_, _, cx| cx.open_with_system(&config_path))
-                        })
-                        .child("Add [[harness.acp]] in config.toml"),
-                );
-            } else {
-                for custom in &custom_acp {
-                    let st = statuses.get(&HarnessId(custom.id.clone()));
-                    let ok = st.is_some_and(|s| s.installed);
-                    let display = if custom.name.trim().is_empty() {
-                        custom.id.clone()
-                    } else {
-                        custom.name.clone()
-                    };
-                    let sub = match st {
-                        None => "Checking…".to_owned(),
-                        Some(s) if s.installed => s
-                            .version
-                            .as_deref()
-                            .and_then(short_version)
-                            .map(|v| format!("v{v}"))
-                            .unwrap_or_else(|| custom.command.clone()),
-                        Some(_) => format!("`{}` not found", custom.command),
-                    };
-                    list = list.child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(10.))
-                            .child(Icon::new(IconName::Bot).small())
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(display),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .text_xs()
-                                            .text_color(p.muted_foreground)
-                                            .child(div().size(px(6.)).rounded_full().bg(if ok {
-                                                p.success
-                                            } else {
-                                                p.warning
-                                            }))
-                                            .child(div().truncate().child(sub)),
-                                    ),
-                            ),
-                    );
-                }
-            }
-        }
 
         // The selected agent.
         let name = AGENTS.iter().find(|(a, _)| *a == id).map_or("", |(_, n)| n);
@@ -526,26 +723,26 @@ impl SettingsView {
             .and_then(|s| s.error.as_deref())
             .map(|why| format!("It doesn't start: {}", sentence(why)));
         let enabled = h.enabled;
-        let update = updates.get(id).cloned();
-        let is_updating = updating.contains(&HarnessId(id.into()));
         let is_ours = status.as_ref().is_some_and(|s| s.is_ours);
-        // What Aere downloaded, it can delete.
-        let remove = (is_ours && !crate::host::IS_WEB).then(|| {
-            let button = gpui_kit::component::button::Button::new("agent-remove")
-                .small()
-                .ghost()
-                .cursor_pointer()
-                .label(format!("Remove {name}"));
-            h_flex()
-                .pt_5()
-                .ml(px(-8.))
-                .child(button.on_click(cx.listener(move |this, _, _, cx| {
-                    let action = loft_protocol::AgentAction::Remove;
-                    this.store.update(cx, |s, cx| {
-                        s.agent_action(&HarnessId(id.into()), action, cx)
-                    });
-                })))
-        });
+        let back = h_flex()
+            .id("agent-back")
+            .debug_selector(|| "agent-back".into())
+            .gap_1()
+            .items_center()
+            .ml(px(-6.))
+            .px(px(6.))
+            .py_1()
+            .rounded(px(6.))
+            .text_sm()
+            .text_color(p.muted_foreground)
+            .cursor_pointer()
+            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .child(Icon::new(IconName::ChevronLeft).small())
+            .child("Agents")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.agents.open = None;
+                cx.notify();
+            }));
         let header = h_flex()
             .gap_3()
             .items_center()
@@ -725,8 +922,10 @@ impl SettingsView {
         };
 
         // Permissions: the modes as in the menu under a message.
-        let usual_mode: Option<PermissionMode> =
-            serde_json::from_value(serde_json::json!(h.default_permission_mode)).ok();
+        let usual_mode = h.default_permission_mode.as_ref();
+        let usual_mode = usual_mode.unwrap_or(&self.config.threads.start_in);
+        let usual_mode: Option<loft_protocol::PermissionMode> =
+            serde_json::from_value(serde_json::json!(usual_mode)).ok();
         let permissions = {
             let view = cx.weak_entity();
             crate::mode_menu::usual(
@@ -936,7 +1135,6 @@ impl SettingsView {
             .border_color(p.border)
             .bg(p.muted.opacity(0.4))
             .child(header)
-            .children(self.agents.card.clone())
             .when(!enabled, |d| {
                 d.child(
                     div()
@@ -1061,25 +1259,13 @@ impl SettingsView {
                         ),
                 )
                 .child(model_rows)
-            })
-            .children(remove);
-
-        if narrow {
-            v_flex()
-                .gap_3()
-                .pt_1()
-                .child(mobile_chips)
-                .child(detail)
-                .into_any_element()
-        } else {
-            h_flex()
-                .items_start()
-                .gap_4()
-                .pt_2()
-                .child(list)
-                .child(detail)
-                .into_any_element()
-        }
+            });
+        v_flex()
+            .gap_2()
+            .items_start()
+            .child(back)
+            .child(detail)
+            .into_any_element()
     }
 
     fn default_model_menu(
@@ -1089,8 +1275,6 @@ impl SettingsView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use gpui_kit::component::button::Button;
-        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
         let label = match current {
             Some(m) => models
                 .iter()

@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub mod contents;
 pub mod worktree;
 
 pub const REF_PREFIX: &str = "refs/agentloft/checkpoints";
@@ -113,6 +114,46 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     let out = run(git(dir).args(["rev-parse", "--show-toplevel"])).ok()?;
     let root = out.trim();
     (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// What git has of a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Versions {
+    /// It is in no git project.
+    NoGit,
+    /// It is, and nothing was ever committed there.
+    Nothing,
+    /// There is something that a worktree could start from.
+    Some,
+}
+
+/// What git has of `dir`. An error says that git couldn't tell (a drive that
+/// answers badly, a folder that belongs to somebody else): that is neither.
+pub fn versions(dir: &Path) -> Result<Versions> {
+    // Without one there is nothing to ask git, which may not be installed.
+    if !(dir.ancestors()).any(|d| d.join(".git").symlink_metadata().is_ok()) {
+        return Ok(Versions::NoGit);
+    }
+    match run(git(dir).args(["rev-parse", "--show-toplevel"])) {
+        Ok(_) => {}
+        Err(err) => {
+            let why = err.to_string();
+            let is_none = why.contains("not a git repository") || why.contains("in a work tree");
+            return if is_none {
+                Ok(Versions::NoGit)
+            } else {
+                Err(err)
+            };
+        }
+    }
+    if head(dir).is_some() {
+        return Ok(Versions::Some);
+    }
+    let any = run(git(dir).args(["rev-list", "--all", "-n", "1"]))?;
+    Ok(match any.trim() {
+        "" => Versions::Nothing,
+        _ => Versions::Some,
+    })
 }
 
 /// Whether there is something that a worktree could start from.
@@ -754,6 +795,32 @@ mod tests {
         ]))
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn a_folder_has_versions_or_none_or_git_cant_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(versions(d).unwrap(), Versions::NoGit);
+        // Git passes over a folder of that name with nothing in it.
+        std::fs::create_dir(d.join(".git")).unwrap();
+        assert_eq!(versions(d).unwrap(), Versions::NoGit);
+        test_repo(d);
+        assert_eq!(versions(d).unwrap(), Versions::Nothing);
+        assert_eq!(versions(&d.join(".git")).unwrap(), Versions::NoGit);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let commit = ["commit", "--allow-empty", "-qm", "init"];
+        run(git(d).args(who).args(commit)).unwrap();
+        assert_eq!(versions(d).unwrap(), Versions::Some);
+        // On a branch without any, there are those of the others.
+        run(git(d).args(["checkout", "-q", "--orphan", "new"])).unwrap();
+        assert_eq!(versions(d).unwrap(), Versions::Some);
+        let inside = d.join("a/b");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(versions(&inside).unwrap(), Versions::Some);
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join(".git"), "no git file").unwrap();
+        assert!(versions(broken.path()).is_err());
     }
 
     #[test]

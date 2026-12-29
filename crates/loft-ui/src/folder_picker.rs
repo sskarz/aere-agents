@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Add Project without the system dialog: browse folders in place, with
 //! git repositories (and their branch) called out and the places your
 //! projects already live one click away.
@@ -36,6 +37,8 @@ pub struct Entry {
 
 pub struct FolderPicker {
     store: Entity<AppStore>,
+    /// It is for a project that is there: any folder will do.
+    is_plain: bool,
     dir: PathBuf,
     entries: Vec<Entry>,
     loading: bool,
@@ -71,6 +74,7 @@ impl FolderPicker {
         let start = store.read(cx).projects_base();
         let mut this = Self {
             store,
+            is_plain: false,
             dir: start.clone(),
             entries: Vec::new(),
             loading: true,
@@ -85,6 +89,18 @@ impl FolderPicker {
         };
         this.navigate(start, window, cx);
         this
+    }
+
+    /// For a folder that a project gets beside its own.
+    pub(crate) fn for_a_project(
+        store: Entity<AppStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            is_plain: true,
+            ..Self::new(store, window, cx)
+        }
     }
 
     /// Type into the filter (dev hook / tests).
@@ -179,9 +195,11 @@ impl FolderPicker {
             .map(|e| (e.name.clone(), e.path.clone()));
         if looks_like_path(&self.query) {
             let typed = self.query.trim_start().to_owned();
-            let next = match (&target, typed.rfind('/')) {
+            let next = match (&target, typed.rfind(std::path::is_separator)) {
                 (Some((name, _)), Some(slash)) => format!("{}{name}/", &typed[..=slash]),
-                _ if expand(&typed).is_dir() && !typed.ends_with('/') => format!("{typed}/"),
+                _ if expand(&typed).is_dir() && !typed.ends_with(std::path::is_separator) => {
+                    format!("{typed}/")
+                }
                 _ => return,
             };
             let end = next.len();
@@ -249,21 +267,20 @@ impl FolderPicker {
             .min_w_0()
             .overflow_hidden();
         // `~` stands for home; everything above it is shown as-is.
-        let (root_label, root, rest) = match self.dir.strip_prefix(&home) {
-            Ok(rest) => ("~".to_owned(), home.clone(), rest.to_path_buf()),
-            Err(_) => ("/".to_owned(), PathBuf::from("/"), {
-                self.dir
-                    .strip_prefix("/")
-                    .unwrap_or(&self.dir)
-                    .to_path_buf()
-            }),
-        };
-        let mut crumbs = vec![(root_label, root.clone())];
-        let mut acc = root;
-        for part in rest.components() {
-            acc = acc.join(part);
-            crumbs.push((part.as_os_str().to_string_lossy().into_owned(), acc.clone()));
+        let mut crumbs = Vec::new();
+        for dir in self.dir.ancestors() {
+            let is_home = dir == home;
+            let label = match dir.file_name() {
+                _ if is_home => "~".to_owned(),
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => dir.to_string_lossy().into_owned(),
+            };
+            crumbs.push((label, dir.to_path_buf()));
+            if is_home {
+                break;
+            }
         }
+        crumbs.reverse();
         let last = crumbs.len() - 1;
         for (ix, (label, path)) in crumbs.into_iter().enumerate() {
             if ix > 0 {
@@ -309,7 +326,8 @@ impl FolderPicker {
             .workspace
             .projects
             .iter()
-            .filter_map(|p| Path::new(&p.root_path).parent().map(Path::to_path_buf))
+            .flat_map(|p| &p.folders)
+            .filter_map(|folder| Path::new(&folder.path).parent().map(Path::to_path_buf))
             .collect();
         parents.sort();
         parents.dedup();
@@ -387,7 +405,9 @@ impl Render for FolderPicker {
             .workspace
             .projects
             .iter()
-            .map(|p| PathBuf::from(&p.root_path))
+            .filter(|_| !self.is_plain)
+            .flat_map(|p| &p.folders)
+            .map(|folder| PathBuf::from(&folder.path))
             .collect();
         let rows: Vec<Entry> = self.visible().into_iter().cloned().collect();
         if self.highlighted >= rows.len() {
@@ -622,11 +642,7 @@ impl Render for FolderPicker {
                             .cursor_pointer()
                             .hover(|d| d.text_color(p.foreground))
                             .child("System picker…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let dir = this.dir.clone();
-                                cx.emit(FolderPickerEvent::Close);
-                                system_picker(this.store.clone(), dir, cx);
-                            })),
+                            .on_click(cx.listener(|_, _, window, cx| system_picker(window, cx))),
                     ),
             )
     }
@@ -649,23 +665,41 @@ fn key(k: &'static str, what: &'static str, p: &Palette) -> AnyElement {
 }
 
 /// The macOS folder dialog, for when it's really wanted.
-fn system_picker(store: Entity<AppStore>, _from: PathBuf, cx: &mut Context<FolderPicker>) {
+fn system_picker(window: &mut Window, cx: &mut Context<FolderPicker>) {
     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("Add project".into()),
+        prompt: Some("Add".into()),
     });
-    cx.spawn(async move |_, cx| {
-        if let Ok(Ok(Some(paths))) = rx.await
-            && let Some(path) = paths.into_iter().next()
-        {
-            store.update(cx, |s, cx| {
-                s.add_project(path.to_string_lossy().into_owned(), cx)
-            });
+    cx.spawn_in(window, async move |this, cx| {
+        let paths = chosen(rx, cx).await.unwrap_or_default();
+        if let Some(path) = paths.into_iter().next() {
+            _ = this.update(cx, |_, cx| cx.emit(FolderPickerEvent::Pick(path)));
         }
     })
     .detach();
+}
+
+/// What was picked in the system's own file window. `None`, and the person is
+/// told, where there is no such window: some Linux desktops come without.
+pub(crate) async fn chosen(
+    panel: futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> Option<Vec<PathBuf>> {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::Notification;
+    let err = match panel.await {
+        Ok(Err(err)) => err,
+        Ok(Ok(Some(paths))) => return Some(paths),
+        _ => return Some(vec![]),
+    };
+    tracing::warn!("no file window: {err:#}");
+    _ = cx.update(|window, cx| {
+        let words = "The file window didn't open.";
+        window.push_notification(Notification::error(words), cx);
+    });
+    None
 }
 
 pub fn home() -> PathBuf {
@@ -679,7 +713,7 @@ fn split_path_query(text: &str) -> Option<(PathBuf, String)> {
         return None;
     }
     let text = text.trim_start();
-    let slash = text.rfind('/')?;
+    let slash = text.rfind(std::path::is_separator)?;
     let (dir, partial) = text.split_at(slash + 1);
     Some((expand(dir), partial.to_owned()))
 }
@@ -690,13 +724,14 @@ fn tilde_text(path: &Path) -> String {
 
 fn looks_like_path(query: &str) -> bool {
     let q = query.trim();
-    q.starts_with('/') || q.starts_with('~')
+    let is_drive = cfg!(windows) && q.get(1..).is_some_and(|rest| rest.starts_with(':'));
+    q.starts_with(std::path::is_separator) || q.starts_with('~') || is_drive
 }
 
 fn expand(query: &str) -> PathBuf {
     let q = query.trim();
     match q.strip_prefix('~') {
-        Some(rest) => home().join(rest.trim_start_matches('/')),
+        Some(rest) => home().join(rest.trim_start_matches(std::path::is_separator)),
         None => PathBuf::from(q),
     }
 }

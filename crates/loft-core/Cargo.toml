@@ -14,10 +14,13 @@ aere-programs.workspace = true
 # Projects (projects.rs): what a coordinator hears, and its agents' tools.
 aere-artifacts.workspace = true
 aere-inbox.workspace = true
+aere-kit.workspace = true
+aere-servers.workspace = true
 aere-notes.workspace = true
 aere-tools.workspace = true
 aere-wire.workspace = true
 aere-limits.workspace = true
+aere-box.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
 loft-page-script.workspace = true
@@ -47,12 +50,16 @@ tempfile.workspace = true
 subtle = "2"
 # What the person allowed of a project's files (project_files.rs).
 sha2 = "0.10"
+# Which names belong to one site: whoever registered "github.io" isn't who
+# has "alice.github.io". The list is in the crate, nothing is fetched.
+psl = "2"
 base64.workspace = true
+unicode-normalization.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Agents' capture tools (pages/capture): screenshots with labels and diffs,
 # and recordings kept at one size. Agents also look at artifacts that are
 # pictures (project_artifacts.rs).
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff"] }
 regex = "1"
 # Android emulators' gRPC control service (devices/android/grpc.rs): plain
 # HTTP/2 on localhost, messages written by hand.

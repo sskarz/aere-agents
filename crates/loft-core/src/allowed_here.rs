@@ -1,0 +1,595 @@
+// Added for Aere Agents.
+//! "Always allow in this project": what the person said the threads of a
+//! project may do without asking them again.
+//!
+//! It is kept here alone. The agent hears a yes for once each time, so that
+//! taking one back works at once. A yes covers files of the project, or one
+//! exact command in one folder, or the project's memory: never the web, what
+//! deletes or moves files, nor another server's tools. It holds while the
+//! thread works on the person's own words, and never for the coordinator,
+//! which has more to say than a thread.
+
+use crate::shell_place::{Shell, ShellPlace};
+use crate::{Core, CoreResult, internal};
+use loft_protocol::{
+    ALLOW_HERE, Allowed, DecisionKind, ErrorBody, ErrorCode, Event, ItemBody, MessageFrom,
+    NOT_HERE, PermissionMode, ProjectId, RequestKind, RuntimeRequest, Thread, ThreadRole, ToolKind,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+/// The project's memory, as the agents know our tool.
+const MEMORY_TOOL: &str = "mcp__agentloft__memory";
+
+const MAX_COMMAND: usize = 1_000;
+/// In one project. Nobody reads a longer list.
+const MOST: usize = 200;
+
+/// By the project's id. `None` until the file was read.
+#[derive(Default)]
+pub(crate) struct AllowedHere(Option<HashMap<String, Vec<Allowed>>>);
+
+/// What a thread's question gets.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Here {
+    /// The person is asked, and can only allow it once.
+    Ask,
+    /// They may allow this for good.
+    Offers(Allowed),
+    /// They could, had they written last.
+    Withheld(&'static str),
+    /// They did.
+    Yes(Allowed),
+}
+
+impl AllowedHere {
+    /// A file that is missing or can't be read allows nothing.
+    fn saved(&mut self, file: Option<&Path>) -> &mut HashMap<String, Vec<Allowed>> {
+        self.0.get_or_insert_with(|| {
+            file.and_then(|file| std::fs::read(file).ok())
+                .and_then(|json| serde_json::from_slice(&json).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read(&mut self, file: &Path, project: &ProjectId) -> Vec<Allowed> {
+        let saved = self.saved(Some(file));
+        saved.get(project.as_str()).cloned().unwrap_or_default()
+    }
+}
+
+impl Core {
+    fn allowed_here_file(&self) -> Option<PathBuf> {
+        let private = self.opts().paths.as_ref()?.private_dir();
+        Some(private.join("allowed-in-projects.json"))
+    }
+
+    pub(crate) fn allowed_in(&self, project: &ProjectId) -> Vec<Allowed> {
+        let file = self.allowed_here_file();
+        let mut allowed = crate::lock(&self.allowed_here);
+        let saved = allowed.saved(file.as_deref());
+        saved.get(project.as_str()).cloned().unwrap_or_default()
+    }
+
+    /// `change` says whether there is something to write down. A yes that
+    /// can't be written down isn't one.
+    fn change_allowed(
+        &self,
+        project: &ProjectId,
+        change: impl FnOnce(&mut Vec<Allowed>) -> bool,
+    ) -> CoreResult<bool> {
+        let file = self.allowed_here_file();
+        let mut allowed = crate::lock(&self.allowed_here);
+        let saved = allowed.saved(file.as_deref());
+        let list = saved.entry(project.as_str().to_owned()).or_default();
+        let before = list.clone();
+        let is_changed = change(list);
+        let is_more = list.len() > before.len();
+        if list.is_empty() {
+            saved.remove(project.as_str());
+        }
+        if is_changed && let Some(file) = file {
+            let json = serde_json::to_vec_pretty(saved).map_err(internal)?;
+            if let Err(err) = loft_config::replace_private(&file, &json) {
+                if is_more {
+                    saved.insert(project.as_str().to_owned(), before);
+                }
+                return Err(internal(err));
+            }
+        }
+        Ok(is_changed)
+    }
+
+    /// The person allows `what` in `project` from now on. `at`: its place in
+    /// the list.
+    pub(crate) fn allow_here(
+        &self,
+        project: &ProjectId,
+        what: Allowed,
+        at: Option<usize>,
+    ) -> CoreResult<()> {
+        self.project(project)?;
+        let no = |why: &str| Err(ErrorBody::new(ErrorCode::BadRequest, why));
+        if !is_valid(&what) {
+            return no("that can't be allowed for good");
+        }
+        if self.allowed_in(project).len() >= MOST {
+            return no("too much is allowed in this project already");
+        }
+        let changed = self.change_allowed(project, |list| {
+            let is_new = !list.contains(&what);
+            if is_new {
+                list.insert(at.unwrap_or(list.len()).min(list.len()), what);
+            }
+            is_new
+        })?;
+        self.allowed_changed(project, changed)
+    }
+
+    /// The person is asked again. Should that not get written down, it holds
+    /// until the engine stops, and they are told.
+    pub(crate) fn take_back_here(&self, project: &ProjectId, what: &Allowed) -> CoreResult<()> {
+        let changed = self.change_allowed(project, |list| {
+            let before = list.len();
+            list.retain(|one| one != what);
+            list.len() != before
+        })?;
+        self.allowed_changed(project, changed)
+    }
+
+    /// The project is gone.
+    pub(crate) fn forget_allowed_here(&self, project: &ProjectId) -> CoreResult<()> {
+        self.change_allowed(project, |list| !std::mem::take(list).is_empty())
+            .map(|_| ())
+    }
+
+    fn allowed_changed(&self, project: &ProjectId, is_changed: bool) -> CoreResult<()> {
+        if is_changed {
+            let project_id = project.clone();
+            self.commit(vec![Event::AllowedChanged { project_id }])?;
+        }
+        Ok(())
+    }
+
+    /// What `request`, which `thread`'s agent makes, gets. It looks at the
+    /// disk.
+    pub(crate) fn here(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<Here> {
+        let is_thread = matches!(thread.role, Some(ThreadRole::Thread { .. }));
+        if !is_thread || !request.options.contains(&DecisionKind::AllowOnce) {
+            return Ok(Here::Ask);
+        }
+        let Some(what) = self.would_be(thread, request)? else {
+            return Ok(Here::Ask);
+        };
+        // Nothing said for other threads makes one do more than read that the
+        // person told to do no more.
+        let is_reading = matches!(what, Allowed::Read | Allowed::Search | Allowed::Memory);
+        if thread.permission_mode == Some(PermissionMode::ReadOnly) && !is_reading {
+            return Ok(Here::Ask);
+        }
+        let is_allowed = self.allowed_in(&thread.project_id).contains(&what);
+        if !is_allowed && !self.would_last(thread, request, &what) {
+            return Ok(Here::Ask);
+        }
+        // Aere's own tool, which reaches no file and no page.
+        if what != Allowed::Memory {
+            let why = self.with_store(|s| {
+                s.find_item_newest_first(&thread.id, |item| match item.body {
+                    ItemBody::UserMessage { from, .. } if item.parent_id.is_none() => {
+                        not_the_persons(from.as_ref())
+                    }
+                    _ => None,
+                })
+            })?;
+            match why {
+                Some(None) => {}
+                Some(Some(why)) => return Ok(Here::Withheld(why)),
+                None => return Ok(Here::Ask),
+            }
+        }
+        Ok(if is_allowed {
+            Here::Yes(what)
+        } else {
+            Here::Offers(what)
+        })
+    }
+
+    /// How the shell of `thread`'s agent reads, and where it stood at first.
+    fn shell_of(&self, thread: &Thread) -> Shell {
+        let agents = crate::harness_config(&self.config(), &thread.harness);
+        Shell::new(&thread.cwd, &crate::agent_env(&self.env(), &agents))
+    }
+
+    /// Whether the agent's shell may be somewhere else than in the thread's
+    /// folder by now. The chat is read once; from then on its steps are noted
+    /// as they come (`commit_step`).
+    fn has_moved(&self, thread: &Thread, request: &RuntimeRequest) -> CoreResult<bool> {
+        let shell = self.shell_of(thread);
+        self.with_store(|s| {
+            // (Under the store's lock, so that no step is missed between.)
+            let mut places = crate::lock(&self.shell_places);
+            let known = places.get(&thread.id).filter(|place| place.is_of(&shell));
+            if known.is_none() {
+                let mut place = ShellPlace::new(shell);
+                s.find_item_newest_first(&thread.id, |item| {
+                    place.note(&item);
+                    place.has_left().then_some(())
+                })?;
+                places.insert(thread.id.clone(), place);
+            }
+            let place = &places[&thread.id];
+            Ok(place.may_have_left(request.item_id.as_ref()))
+        })
+    }
+
+    /// What was just written down. (Under the store's lock.)
+    pub(crate) fn note_steps<'a>(&self, events: impl Iterator<Item = &'a Event>) {
+        let mut places = crate::lock(&self.shell_places);
+        if places.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                Event::ItemUpserted { item } => {
+                    if let Some(place) = places.get_mut(&item.thread_id) {
+                        place.note(item);
+                    }
+                }
+                Event::ThreadDeleted { thread_id } => {
+                    places.remove(thread_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a yes to `what` would hold the next time too: a command that
+    /// leaves the folder itself would be asked about again.
+    fn would_last(&self, thread: &Thread, request: &RuntimeRequest, what: &Allowed) -> bool {
+        let Allowed::Command { command, .. } = what else {
+            return true;
+        };
+        let shell = self.shell_of(thread);
+        !request.detail["input"]["cwd"].is_null()
+            || shell.names_its_folder(command)
+            || !shell.leaves(command)
+    }
+
+    /// What the person would allow with a yes to `request` that lasts;
+    /// `None` when no such yes can be given.
+    pub(crate) fn would_be(
+        &self,
+        thread: &Thread,
+        request: &RuntimeRequest,
+    ) -> CoreResult<Option<Allowed>> {
+        if !matches!(
+            request.kind,
+            RequestKind::ToolApproval | RequestKind::FileChangeApproval
+        ) {
+            return Ok(None);
+        }
+        let tool = request.detail["tool"].as_str().unwrap_or_default();
+        // The kind of step it is about: a tool's name can be anything.
+        let step = match &request.item_id {
+            Some(id) => self.with_store(|s| s.item(&thread.id, id))?,
+            None => None,
+        };
+        let is_helpers = step.as_ref().is_some_and(|step| step.parent_id.is_some());
+        let kind = step.and_then(|step| match step.body {
+            ItemBody::ToolCall {
+                tool: its,
+                tool_kind,
+                ..
+            } if its == tool => Some(tool_kind),
+            _ => None,
+        });
+        let input = &request.detail["input"];
+        let what = match kind {
+            _ if tool == MEMORY_TOOL && matches!(kind, None | Some(ToolKind::Mcp)) => {
+                return Ok(Some(Allowed::Memory));
+            }
+            Some(ToolKind::Command) => {
+                // It would reach where the agent's program holds it back.
+                let is_held = !request.detail["blocked_path"].is_null();
+                let what = command(input, &thread.cwd).filter(|c| !is_held && is_valid(c));
+                let Some(Allowed::Command { command, .. }) = &what else {
+                    return Ok(None);
+                };
+                // Without a word about its folder it runs where the agent's
+                // shell is by now, and a helper may have a folder of its own.
+                let is_unsure = input["cwd"].is_null()
+                    && (is_helpers
+                        || !self.shell_of(thread).names_its_folder(command)
+                            && self.has_moved(thread, request)?);
+                return Ok(what.filter(|_| !is_unsure));
+            }
+            Some(ToolKind::FileRead) => Allowed::Read,
+            Some(ToolKind::Search) => Allowed::Search,
+            // (Codex says in the same question what it deletes and moves.)
+            Some(ToolKind::FileChange)
+                if !matches!(tool, "Delete" | "Move") && input["removes"].is_null() =>
+            {
+                Allowed::Edit
+            }
+            _ => return Ok(None),
+        };
+        let project = self.project(&thread.project_id)?;
+        let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
+        let further = crate::named_projects::further_folders(thread, &project);
+        folders.extend(further.into_iter().map(|folder| folder.path));
+        let roots = roots(&folders, self.opts().persons_home.clone());
+        let private = self.opts().paths.as_ref().map(|p| p.private_dir());
+        let private = private.and_then(|dir| resolved(&dir));
+        let is_change = what == Allowed::Edit;
+        let is_inside = |path: &str| {
+            resolved(Path::new(path)).is_some_and(|path| {
+                !private.as_ref().is_some_and(|dir| is_in(&path, dir))
+                    && roots.iter().any(|root| covers(root, &path, is_change))
+            })
+        };
+        let paths = paths(&request.detail);
+        let all = paths.is_some_and(|all| !all.is_empty() && all.iter().all(|p| is_inside(p)));
+        Ok(all.then_some(what))
+    }
+}
+
+/// Why the newest message isn't the person's own: `None` for one that says
+/// nothing about it, `Some(None)` for theirs.
+fn not_the_persons(from: Option<&MessageFrom>) -> Option<Option<&'static str>> {
+    Some(match from {
+        None | Some(MessageFrom::Forwarded { note: None }) => None,
+        // What they said to an agent's question changes nothing about whose
+        // work it does.
+        Some(MessageFrom::Answer) => return None,
+        Some(MessageFrom::Forwarded { note: Some(_) }) => Some(
+            "Your message came with a note from the coordinator, so there\u{2019}s no Always allow.",
+        ),
+        Some(MessageFrom::Coordinator) => Some(
+            "Asked after a message from the coordinator, not you, so there\u{2019}s no Always allow.",
+        ),
+        Some(_) => Some(
+            "Asked after a message that wasn\u{2019}t yours, so there\u{2019}s no Always allow.",
+        ),
+    })
+}
+
+fn is_valid(what: &Allowed) -> bool {
+    match what {
+        Allowed::Command { command, folder } => {
+            !command.trim().is_empty()
+                && command.chars().count() <= MAX_COMMAND
+                && Path::new(folder).is_absolute()
+        }
+        _ => true,
+    }
+}
+
+/// The command in `input`, for the folder it runs in: `cwd` unless it says.
+/// With anything beside it that could change what it does (outside the
+/// sandbox, in the background), it is asked about each time.
+fn command(input: &Value, cwd: &str) -> Option<Allowed> {
+    let input = input.as_object()?;
+    let command = input.get("command")?.as_str()?;
+    let is_plain = input.iter().all(|(key, value)| match key.as_str() {
+        "command" | "cwd" | "description" | "timeout" => true,
+        "cmd" => value.as_str() == Some(command),
+        _ => false,
+    });
+    let folder = match input.get("cwd") {
+        None | Some(Value::Null) => cwd,
+        Some(folder) => folder.as_str().filter(|f| Path::new(f).is_absolute())?,
+    };
+    is_plain.then(|| Allowed::Command {
+        command: command.to_owned(),
+        folder: folder.to_owned(),
+    })
+}
+
+/// Every file and folder a request names. `None`: one of them can't be told.
+pub(crate) fn paths(detail: &Value) -> Option<Vec<String>> {
+    const ONE: [&str; 10] = [
+        "file_path",
+        "filePath",
+        "path",
+        "absolute_path",
+        "Path",
+        "TargetFile",
+        "notebook_path",
+        "directory",
+        "dir",
+        "cwd",
+    ];
+    const MANY: [&str; 3] = ["files", "paths", "locations"];
+    let input = detail["input"].as_object()?;
+    // A yes to more than this step, or to one that does something else too.
+    let does_more = ["grantRoot", "command", "cmd", "script"];
+    if does_more.iter().any(|key| input.contains_key(*key)) {
+        return None;
+    }
+    let is_known = |key: &str| ONE.contains(&key) || MANY.contains(&key);
+    let names_one = |key: &str| {
+        let key = key.to_lowercase();
+        let ends = [
+            "path",
+            "paths",
+            "file",
+            "files",
+            "dir",
+            "directory",
+            "folder",
+            "destination",
+            "root",
+            "uri",
+            "url",
+        ];
+        ends.iter().any(|end| key.ends_with(end))
+    };
+    // What is said deeper inside isn't looked through. (Claude's MultiEdit
+    // and Codex have their changes there, for the files named beside them.)
+    let is_deep = |(key, what): (&String, &Value)| {
+        let has_names = |all: &serde_json::Map<String, Value>| {
+            all.iter()
+                .any(|(key, what)| names_one(key) || what.is_object() || what.is_array())
+        };
+        !is_known(key)
+            && match what {
+                Value::Object(all) => has_names(all),
+                Value::Array(all) => all.iter().any(|one| match one {
+                    Value::Object(all) => has_names(all),
+                    other => other.is_array(),
+                }),
+                _ => false,
+            }
+    };
+    if input.iter().any(is_deep) {
+        return None;
+    }
+    if input.keys().any(|key| names_one(key) && !is_known(key)) {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for key in ONE {
+        match input.get(key) {
+            None | Some(Value::Null) => {}
+            Some(path) => paths.push(path.as_str()?.to_owned()),
+        }
+    }
+    for path in MANY.iter().filter_map(|key| input.get(*key)) {
+        for path in path.as_array()? {
+            paths.push(path.as_str()?.to_owned());
+        }
+    }
+    // What to look for may itself lead somewhere else.
+    for key in ["pattern", "glob", "include"] {
+        let looks = input.get(key).and_then(Value::as_str).unwrap_or_default();
+        if key != "pattern" || detail["tool"] != "Grep" {
+            let leaves = looks.starts_with(['/', '~', '\\'])
+                || looks.split(['/', '\\', ',', '{', '}']).any(|p| p == "..")
+                || looks.contains(':');
+            if leaves {
+                return None;
+            }
+        }
+    }
+    if let Some(held) = detail["blocked_path"].as_str() {
+        paths.push(held.to_owned());
+    }
+    paths.dedup();
+    Some(paths)
+}
+
+/// The folders a yes may cover, links followed. Never the whole disk, the
+/// person's home or a folder it is in: their shell, their keys and their
+/// agents' own settings are there.
+fn roots(folders: &[PathBuf], home: Option<PathBuf>) -> Vec<PathBuf> {
+    // Not known, nothing is safe to cover.
+    let Some(home) = home.and_then(|home| resolved(&home)) else {
+        return Vec::new();
+    };
+    let folders = folders.iter().filter_map(|folder| resolved(folder));
+    folders.filter(|root| !is_in(&home, root)).collect()
+}
+
+/// Where `path` really is, links followed. For one that isn't there yet, its
+/// deepest folder that is, and the rest. `None`: that can't be told.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let is_plain = |c: Component| !matches!(c, Component::ParentDir | Component::CurDir);
+    if !path.is_absolute() || !path.components().all(is_plain) {
+        return None;
+    }
+    let mut there = path;
+    let mut rest = Vec::new();
+    loop {
+        // Also a link to something that isn't there yet: what is written
+        // through it goes to wherever it leads.
+        match std::fs::symlink_metadata(there) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        rest.push(there.file_name()?);
+        there = there.parent()?;
+    }
+    let mut real = loft_config::canonicalize(there).ok()?;
+    real.extend(rest.into_iter().rev());
+    Some(real)
+}
+
+/// A name as disks that don't tell case apart see it.
+fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+fn parts(path: &Path) -> Vec<String> {
+    let parts = path.components();
+    let parts = parts.map(|part| part.as_os_str().to_string_lossy().into_owned());
+    // On Linux such names are different folders.
+    if cfg!(target_os = "linux") {
+        parts.collect()
+    } else {
+        parts.map(|part| folded(&part)).collect()
+    }
+}
+
+fn is_in(path: &Path, folder: &Path) -> bool {
+    parts(path).starts_with(&parts(folder))
+}
+
+/// Files that tell an agent how to work. (Those of most agents have a dot in
+/// front, as the folders with git's hooks and an editor's tasks do.)
+const TELL_AGENTS: [&str; 8] = [
+    "claude.md",
+    "claude.local.md",
+    "agents.md",
+    "agent.md",
+    "agents.override.md",
+    "gemini.md",
+    "opencode.json",
+    "opencode.jsonc",
+];
+
+/// Whether a yes to `root` covers `path`. A change never does to what runs by
+/// itself, or changes how an agent works.
+fn covers(root: &Path, path: &Path, is_change: bool) -> bool {
+    if !is_in(path, root) {
+        return false;
+    }
+    if !is_change {
+        return true;
+    }
+    let inside = path.components().skip(root.components().count());
+    let names: Vec<String> = inside
+        .map(|part| folded(&part.as_os_str().to_string_lossy()))
+        .collect();
+    let is_hidden = names.iter().any(|name| name.starts_with('.'));
+    // Windows drops what a name ends with, and opens parts of a file by
+    // `name:part` and a short form with `~`.
+    let is_odd = |name: &String| cfg!(windows) && name.contains([':', '~']);
+    let last = names.last().map_or("", String::as_str);
+    let last = last.trim_end_matches(['.', ' ']);
+    !is_hidden && !names.iter().any(is_odd) && !TELL_AGENTS.contains(&last)
+}
+
+/// `request` says what [`Core::here`] made of it.
+pub(crate) fn say(request: &mut RuntimeRequest, here: &Here) {
+    let Some(detail) = request.detail.as_object_mut() else {
+        return;
+    };
+    detail.remove(ALLOW_HERE);
+    detail.remove(NOT_HERE);
+    match here {
+        Here::Offers(what) => {
+            let what = serde_json::to_value(what).unwrap_or_default();
+            detail.insert(ALLOW_HERE.into(), what);
+        }
+        Here::Withheld(why) => {
+            detail.insert(NOT_HERE.into(), Value::from(*why));
+        }
+        Here::Ask | Here::Yes(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests;

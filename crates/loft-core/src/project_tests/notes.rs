@@ -100,7 +100,15 @@ impl Mate {
 
 pub(super) async fn new_chat(core: &Arc<Core>) -> Mate {
     let harness = HarnessId(LEAD.into());
-    match core.handle(Request::CreateChat { harness }).await.unwrap() {
+    match core
+        .handle(Request::CreateChat {
+            harness,
+            folder: None,
+            own_copy: false,
+        })
+        .await
+        .unwrap()
+    {
         Response::Thread { thread } => Mate::of(core, &thread.id),
         other => panic!("{other:?}"),
     }
@@ -591,6 +599,11 @@ async fn each_change_is_told_once() {
     };
     lead.note(back).await;
     assert_eq!(told().await, 1);
+    let forget = Request::ForgetNotes {
+        project_id: lead.project.clone(),
+    };
+    lead.core().handle(forget).await.unwrap();
+    assert_eq!(told().await, 1);
     let saved = lead.mate().create("release-flow.md", RELEASES).await;
     assert!(!saved.is_error);
     assert_eq!(told().await, 1);
@@ -600,6 +613,61 @@ async fn each_change_is_told_once() {
     };
     let list = lead.list().await;
     assert_eq!(by(&list, "release-flow.md"), "coordinator (Claude Code)");
+}
+
+/// All notes go with their earlier versions, and the project remembers anew.
+/// What the chats remember is another notebook.
+#[tokio::test]
+async fn a_project_forgets_everything() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let first = new_chat(core).await;
+    assert!(!first.create("release-flow.md", RELEASES).await.is_error);
+    let project_id = lead.project.clone();
+    for (file, name) in [
+        ("release-flow.md", "Release flow"),
+        ("colours.md", "Colours"),
+    ] {
+        let text = RELEASES.replace("Release flow", name);
+        assert!(!lead.mate().create(file, &text).await.is_error);
+    }
+    lead.note(lead.save(
+        NoteDraft {
+            name: "Mine".into(),
+            body: "Words".into(),
+            ..NoteDraft::default()
+        },
+        None,
+    ))
+    .await;
+    core.handle(lead.delete("colours.md")).await.unwrap();
+    let before = lead.list().await;
+    assert_eq!((before.notes.len(), before.gone.len()), (2, 1));
+
+    let forget = Request::ForgetNotes { project_id };
+    let Response::Notes { notes } = core.handle(forget.clone()).await.unwrap() else {
+        panic!("its notes")
+    };
+    assert_eq!((notes.notes.len(), notes.gone.len()), (0, 0));
+    assert_eq!(lead.list().await, notes);
+    // Forgotten twice is fine, and a new note is kept again.
+    core.handle(forget).await.unwrap();
+    assert!(
+        !lead
+            .mate()
+            .create("release-flow.md", RELEASES)
+            .await
+            .is_error
+    );
+    assert_eq!(lead.list().await.notes.len(), 1);
+
+    let chats = core.load_thread(&first.chat).unwrap().project_id;
+    let theirs = Request::ForgetNotes { project_id: chats };
+    assert_eq!(
+        core.handle(theirs).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert!(first.view().await.contains("release-flow.md"));
 }
 
 /// The entry goes, what the person wanted remembered doesn't. And nobody gets
@@ -625,7 +693,7 @@ async fn what_chats_remember_outlives_their_entry() {
     let id = ProjectId("61657265-6368-4174-8000-6e6f74657331".to_owned());
     let folder = lead.machine.path("sly");
     std::fs::create_dir(&folder).unwrap();
-    let sly = core.device_project(id, folder.to_string_lossy().into_owned(), None);
+    let sly = core.device_project(id, "sly", Some(folder.to_string_lossy().into_owned()), None);
     assert_eq!(sly.unwrap_err().code, ErrorCode::BadRequest);
 }
 

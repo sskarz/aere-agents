@@ -4,6 +4,9 @@
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
 //! in tests. Unknown message types are ignored (tolerant parsing, PLAN §2.10).
 
+mod earlier;
+pub use earlier::{Backwards, spoken};
+
 use loft_harness::counts::{Counts, add_models, claude_models, dollars};
 use loft_harness::modes::{Picked, fits, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};
@@ -71,6 +74,8 @@ pub struct Translator {
     /// A plan was approved, so it leaves the mode for planning, and where to
     /// it is told next.
     plan_approved: bool,
+    /// Said to Claude next to its own system prompt.
+    pub(crate) instructions: Option<String>,
     /// Our `initialize`, until it is answered: with the mode it started in.
     init_query: Option<String>,
     /// Switches to a mode that aren't answered, oldest first.
@@ -250,7 +255,12 @@ impl Translator {
     pub fn initialize(&mut self) -> Value {
         let id = self.next_request_id();
         self.init_query = Some(id.clone());
-        json!({"type": "control_request", "request_id": id, "request": {"subtype": "initialize", "hooks": null}})
+        let mut request = json!({"subtype": "initialize", "hooks": null});
+        // Not in its arguments, which every account on the computer can read.
+        if let Some(text) = &self.instructions {
+            request["appendSystemPrompt"] = json!(text);
+        }
+        json!({"type": "control_request", "request_id": id, "request": request})
     }
 
     /// Ask what the session has cost so far. Sent once, before the first
