@@ -4569,6 +4569,11 @@ impl AppStore {
         self.request(Request::Interrupt { thread_id }, cx, |_, _, _| {});
     }
 
+    /// Stops what works on in this chat though its answer is over.
+    pub fn stop_work(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.request(Request::StopWork { thread_id }, cx, |_, _, _| {});
+    }
+
     pub fn respond(
         &mut self,
         thread_id: ThreadId,

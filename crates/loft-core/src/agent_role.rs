@@ -430,6 +430,7 @@ impl Core {
             | Request::ListThreads { .. }
             | Request::Steer { .. }
             | Request::Interrupt { .. }
+            | Request::StopWork { .. }
             | Request::CreateChat { .. }
             | Request::EarlierChats { .. }
             | Request::OpenEarlierChat { .. }

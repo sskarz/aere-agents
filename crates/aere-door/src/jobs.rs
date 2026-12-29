@@ -59,7 +59,8 @@ pub(crate) async fn ask(engine: Arc<dyn Engine>, request: Request) -> Problem {
         .map(|error| why(&error, CANT_DO))
 }
 
-/// `None` as an answer, whatever became of it: a turn that ended meanwhile needn't be stopped.
+/// `None` as an answer, whatever became of it: a turn that ended meanwhile needn't be stopped, and what works on without
+/// one isn't.
 pub(crate) async fn stop(engine: Arc<dyn Engine>, thread_id: ThreadId) -> Problem {
     engine.ask(Request::Interrupt { thread_id }).await.ok();
     None

@@ -432,6 +432,12 @@ pub enum Request {
     Interrupt {
         thread_id: ThreadId,
     },
+    /// The same, or where no turn runs what the agent left at work in the
+    /// background (`Thread::waiting_on`): with its process, if it has no other
+    /// way to end that.
+    StopWork {
+        thread_id: ThreadId,
+    },
     /// Ask the thread's agent for a report (`Response::AgentInfo`): its
     /// context window, or plan usage and limits.
     AgentInfo {

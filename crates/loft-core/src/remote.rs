@@ -696,6 +696,7 @@ impl Core {
             | Request::ResumeAtReset { .. }
             | Request::HandOff { .. }
             | Request::Interrupt { .. }
+            | Request::StopWork { .. }
             | Request::AgentInfo { .. }
             | Request::PlanLimits { .. }
             | Request::StopSubagent { .. }

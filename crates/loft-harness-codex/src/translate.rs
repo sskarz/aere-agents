@@ -2534,11 +2534,11 @@ impl Translator {
         if method == "serverRequest/resolved" {
             let id = p.get("requestId").map(id_string).unwrap_or_default();
             let withdrawn = self.approvals.withdraw(&id);
-            if let Some(name) = &withdrawn {
+            if let Some((name, _)) = &withdrawn {
                 self.answered(name);
             }
             return withdrawn
-                .map(|native_id| Out::Event(HarnessEvent::RequestResolved { native_id }))
+                .map(|(native_id, _)| Out::Event(HarnessEvent::RequestResolved { native_id }))
                 .into_iter()
                 .collect();
         }

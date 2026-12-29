@@ -469,9 +469,9 @@ fn build(
                 move |v, window, cx| v.quote_text(&text, window, cx),
             ));
         }
-        if running || t.starts_again {
+        if running || t.starts_again || !t.waiting_on.is_empty() {
             items.push(entry(
-                "Stop turn",
+                "Stop",
                 IconName::Square,
                 Some(Box::new(Interrupt)),
                 |v, window, cx| v.interrupt(window, cx),

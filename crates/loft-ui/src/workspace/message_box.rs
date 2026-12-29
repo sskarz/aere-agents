@@ -12,7 +12,7 @@ use gpui_kit::component::input::{BufferPoint, TextareaState};
 use gpui_kit::{Context, Entity, Focusable as _, KeyBinding, Window, actions};
 use loft_client::model::ThreadModel;
 use loft_protocol::{QueuedMessage, ThreadId, TurnId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +45,8 @@ const COMPOSER: Option<&str> = Some("Composer > Input");
 const LEADER: Duration = Duration::from_secs(2);
 /// Two presses of Esc are one after the other within this.
 const TWICE: Duration = Duration::from_millis(500);
+/// So long after an answer ended a stop is still meant for it.
+const JUST_RESTED: Duration = Duration::from_secs(1);
 /// Its settings are a few lines.
 const MOST_SETTINGS: u64 = 1024 * 1024;
 
@@ -101,6 +103,9 @@ pub(super) struct MessageBox {
     /// The chat whose turn was stopped here: what waits in it comes back into the box, also what the agent had but hadn't
     /// read when it stopped.
     comes_back: Option<ThreadId>,
+    /// The chats that worked when they were last looked at, and the one that came to rest last.
+    busy: HashSet<ThreadId>,
+    rested: Option<(ThreadId, web_time::Instant)>,
     /// In a test: where its settings are.
     #[cfg(all(test, feature = "test-support"))]
     pub(super) antigravity: Option<PathBuf>,
@@ -608,6 +613,16 @@ impl WorkspaceView {
         starts_again || self.is_running(thread_id, cx)
     }
 
+    /// The same, or subagents and commands work on though its answer is over.
+    pub(super) fn can_stop(&self, thread_id: &ThreadId, cx: &gpui_kit::App) -> bool {
+        let store = self.store.read(cx);
+        let works_on = (store.threads.get(thread_id))
+            .and_then(|t| t.read(cx).model.as_ref())
+            .is_some_and(|m| !m.thread.waiting_on.is_empty());
+        // (Another machine is only told to stop an answer.)
+        (works_on && thread_id.is_there().is_none()) || self.is_busy(thread_id, cx)
+    }
+
     /// Stops the turn. What waits goes next where the agent's terminal does that (the engine sees to it); with the others
     /// it comes back into the box.
     pub(super) fn stop(
@@ -617,6 +632,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let id = thread_id.clone();
+        if !self.is_busy(thread_id, cx) {
+            // A press that was meant for the answer, or the second one of a double-click, isn't for what works on.
+            let now = cx.background_executor().now();
+            let rested = self.message_box.rested.as_ref();
+            if !rested.is_some_and(|(of, at)| *of == id && now.duration_since(*at) < JUST_RESTED) {
+                self.store.update(cx, |s, cx| s.stop_work(id, cx));
+            }
+            return;
+        }
         self.store.update(cx, |s, cx| s.interrupt(id, cx));
         let comes_back = (self.ways(thread_id, cx)).is_some_and(|ways| !ways.goes_after_stop);
         if comes_back {
@@ -639,7 +663,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.message_box.comes_back.as_ref() == Some(thread_id) && !self.is_busy(thread_id, cx) {
+        let is_busy = self.is_busy(thread_id, cx);
+        if is_busy {
+            self.message_box.busy.insert(thread_id.clone());
+        } else if self.message_box.busy.remove(thread_id) {
+            let now = cx.background_executor().now();
+            self.message_box.rested = Some((thread_id.clone(), now));
+        }
+        if self.message_box.comes_back.as_ref() == Some(thread_id) && !is_busy {
             self.message_box.comes_back = None;
             self.bring_back(thread_id, window, cx);
         }
