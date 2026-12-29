@@ -85,7 +85,8 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
             // Something it left running has it begin a turn by itself.
             "later" => {
                 let me = me.clone();
-                let how = match with {
+                let with = with.to_owned();
+                let how = match with.as_str() {
                     "fail" => TurnStatus::Failed,
                     _ => TurnStatus::Completed,
                 };
@@ -101,7 +102,9 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     .await;
                     let start = json!({ "agent": HAND, "title": "More", "task": "More", "pass_on": "none" });
                     let started = me.call("start_thread", start).await;
-                    me.ends(how);
+                    if with != "on" {
+                        me.ends(how);
+                    }
                     crate::lock(&me.log).heard.push(started.text);
                 });
                 std::future::pending::<()>().await;
@@ -1953,6 +1956,27 @@ async fn a_turn_the_agent_begins_by_itself_does_not_bring_on_what_was_stopped() 
         until("it is done", || lead.is_free(&thread)).await;
         assert_eq!(lead.turns(&thread).len(), 5, "{task}, {words}");
     }
+}
+
+/// Nor does the engine's end in the middle of such a turn.
+#[tokio::test]
+async fn a_cut_off_turn_of_its_own_does_not_bring_on_what_was_stopped() {
+    let lead = Lead::with(rest, obey).await;
+    lead.log(|log| log.holds = true);
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("do: later on").await.id;
+    until("it works", || lead.log(|log| log.heard.len() > 1)).await;
+    let more = json!({ "thread": "t1", "text": "More." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    until("it waits", || lead.waiting(&thread).len() == 1).await;
+    lead.stops(&thread).await;
+    lead.log(|log| log.holds = false);
+    until("its own turn runs", || lead.turns(&thread).len() == 2).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 1);
+    assert_eq!(lead.turns(&thread).len(), 2);
 }
 
 /// Stopped while no turn ran, but it was about to go on.

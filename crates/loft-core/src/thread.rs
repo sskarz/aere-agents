@@ -1960,10 +1960,18 @@ impl ThreadActor {
             if was_waiting {
                 self.thread.limit = None;
             }
+            // Nor does it go on at a reset that is still to come. (An agent
+            // that has the chat back waits for its own, as before.)
+            let was_armed = starts_again
+                && !was_changing
+                && self.thread.limit.is_some_and(|limit| limit.resume);
+            if was_armed && let Some(limit) = &mut self.thread.limit {
+                limit.resume = false;
+            }
             self.thread.stopped_at_ms = Some(now_ms());
             match self.save_quietly() {
                 Ok(_) => {}
-                Err(err) if was_waiting => {
+                Err(err) if was_waiting || was_armed => {
                     // It isn't stopped until that is written down.
                     (self.thread.limit, self.thread.stopped_at_ms) = before;
                     return Err(err);
@@ -1976,6 +1984,9 @@ impl ThreadActor {
             if was_waiting {
                 (self.reset_waits, self.reset_again) = (false, None);
                 self.core.limit_changed(&self.thread.id, None);
+            }
+            if was_armed {
+                self.core.limit_changed(&self.thread.id, self.thread.limit);
             }
             self.core.line_stopped(&self.thread.id);
         }

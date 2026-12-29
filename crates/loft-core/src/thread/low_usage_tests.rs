@@ -3416,6 +3416,27 @@ async fn nothing_goes_on_at_the_reset_after_a_stop() {
     d.until(|t, _| t.limit.is_some()).await;
     assert!(!d.thread().limit.unwrap().resume);
     assert!(d.core.is_stopped(&d.thread));
+    d.core.resume_due(reset() + 60_000);
+    d.is_through().await;
+    d.turns(3).await;
+}
+
+/// Nor at the reset that was to come when it was stopped.
+#[tokio::test]
+async fn a_stop_before_it_starts_again_stops_the_reset_too() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.starts_again_after("background and a limit").await;
+    assert!(d.thread().limit.unwrap().resume);
+    d.stop().await;
+    d.heard("claude: ended").await;
+    assert!(!d.thread().limit.unwrap().resume);
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    d.turns(1).await;
 }
 
 /// Stopped while its agent was about to start again: that is a stop too.

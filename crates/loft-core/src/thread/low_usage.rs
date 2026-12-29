@@ -759,6 +759,9 @@ impl ThreadActor {
             !by_itself || before.limit.is_some() && !self.core.is_stopped(&self.thread.id);
         if may_go_on && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
+        } else if let Some(left) = &mut self.thread.left {
+            // Nobody chooses: opened again, the thread doesn't take it for that.
+            left.picked_at_ms = 0;
         }
         self.save_quietly()
     }
