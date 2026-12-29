@@ -485,6 +485,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_model: None,
         pending_note: None,
         unheard: None,
+        yes_on_its_way: Vec::new(),
         core,
         thread,
         session: None,
@@ -579,6 +580,9 @@ struct ThreadActor {
     /// The note in this turn's prompt, until the agent does something: said
     /// again with the next one if the turn ends without that.
     unheard: Option<String>,
+    /// What the person allowed that went out with this turn's prompt, as it
+    /// was before: a turn the agent never began hasn't told it.
+    yes_on_its_way: Vec<RuntimeRequest>,
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
@@ -3742,6 +3746,8 @@ impl ThreadActor {
                 None,
                 Some("The agent session closed before the turn started.".into()),
             );
+        } else {
+            self.yes_on_its_way = yes;
         }
     }
 
@@ -5028,6 +5034,7 @@ impl ThreadActor {
         self.goes_ahead = false;
         self.pending_handoff_ctx = None;
         let was_turn_started = std::mem::take(&mut self.turn_started);
+        let on_its_way = std::mem::take(&mut self.yes_on_its_way);
         let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
@@ -5136,14 +5143,22 @@ impl ThreadActor {
             events.extend(self.drop_held(None).unwrap_or_default());
             // A yes that came while it was being stopped, too.
             events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
-        } else if !self.yes_waits() {
-            // Its message went with this turn, which may never have begun.
-            let unheard = if status == TurnStatus::Failed {
-                self.ask_again()
+        } else {
+            let never_began = status == TurnStatus::Failed && !was_turn_started;
+            let unheard = on_its_way.into_iter().filter(|_| never_began);
+            if self.yes_waits() {
+                // That message tells of these too.
+                events.extend(unheard.map(|request| Event::RequestUpdated { request }));
             } else {
-                self.forget_yes()
-            };
-            events.extend(unheard.inspect_err(unread).unwrap_or_default());
+                events.extend(held::asked_again(unheard));
+                // Its message went with this turn, which may never have begun.
+                let unsaid = if status == TurnStatus::Failed {
+                    self.ask_again()
+                } else {
+                    self.forget_yes()
+                };
+                events.extend(unsaid.inspect_err(unread).unwrap_or_default());
+            }
         }
         // Else it would be called failed until it is known who goes on.
         self.thread.status = match self.may_change(status) {

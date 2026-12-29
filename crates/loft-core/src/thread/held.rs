@@ -6,7 +6,7 @@ use super::{Outgoing, StepDone, ThreadActor};
 use crate::{CoreResult, now_ms};
 use loft_protocol::{
     DecisionKind, ErrorBody, ErrorCode, Event, HELD, MessageFrom, QueuedMessage, RequestId,
-    RequestKind, RequestStatus, Response, RuntimeRequest,
+    RequestKind, RequestStatus, Response, RuntimeRequest, ThreadId, Turn,
 };
 use serde_json::Value;
 
@@ -207,12 +207,14 @@ fn unsaid(requests: Vec<RuntimeRequest>) -> impl Iterator<Item = RuntimeRequest>
     })
 }
 
-fn asked_again(requests: impl Iterator<Item = RuntimeRequest>) -> Vec<Event> {
+/// Opened anew, so that whoever was told of the yes shows the card again.
+pub(super) fn asked_again(requests: impl Iterator<Item = RuntimeRequest>) -> Vec<Event> {
     requests
         .map(|mut request| {
             request.status = RequestStatus::Open;
             request.decision = None;
-            Event::RequestUpdated { request }
+            request.opened_at_ms = now_ms();
+            Event::RequestOpened { request }
         })
         .collect()
 }
@@ -224,6 +226,35 @@ pub(crate) fn cut_off(requests: Vec<RuntimeRequest>, line: &[QueuedMessage]) -> 
         return Vec::new();
     }
     asked_again(unsaid(requests))
+}
+
+/// The chat with these requests is put away: no yes of before is given in it
+/// when it comes back.
+pub(crate) fn put_away(
+    id: &ThreadId,
+    requests: Vec<RuntimeRequest>,
+    line: &[QueuedMessage],
+) -> Vec<Event> {
+    let mut events: Vec<Event> = said(unsaid(requests).collect()).collect();
+    let mut queue = line.to_vec();
+    queue.retain(|m| m.from != Some(MessageFrom::Allowed));
+    if queue.len() < line.len() {
+        let thread_id = id.clone();
+        events.push(Event::QueueUpdated { thread_id, queue });
+    }
+    events
+}
+
+/// Whether turn `last` never told the agent of the yes it was for: that is
+/// asked for again.
+pub(crate) fn is_asked_again(requests: &[RuntimeRequest], last: &Turn) -> bool {
+    requests.iter().any(|r| {
+        r.status == RequestStatus::Open
+            && r.is_held()
+            && last
+                .ended_at_ms
+                .is_some_and(|ended| r.opened_at_ms >= ended)
+    })
 }
 
 pub(super) fn approvals(yes: &[RuntimeRequest]) -> Vec<Value> {

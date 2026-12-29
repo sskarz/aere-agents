@@ -2888,6 +2888,17 @@ impl Core {
             Request::RetryTurn { thread_id, turn_id } => {
                 let _ = self.env_async().await;
                 let message = self.turn_prompt(&thread_id, &turn_id)?;
+                if message.from == Some(loft_protocol::MessageFrom::Allowed) {
+                    let (turns, requests) =
+                        self.with_store(|s| Ok((s.turns(&thread_id)?, s.requests(&thread_id)?)))?;
+                    let turn = turns.iter().find(|turn| turn.id == turn_id);
+                    if turn.is_some_and(|turn| thread::held::is_asked_again(&requests, turn)) {
+                        return Err(ErrorBody::new(
+                            ErrorCode::Conflict,
+                            "the agent didn't hear what you allowed: allow it again",
+                        ));
+                    }
+                }
                 self.send_in(&thread_id, message, Way::Send).await
             }
             Request::DeleteThread { thread_id } => {

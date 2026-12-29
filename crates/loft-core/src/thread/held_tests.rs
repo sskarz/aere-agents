@@ -8,10 +8,10 @@ use super::{
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{Core, CoreOptions};
 use loft_harness::fake::FakeHarness;
-use loft_harness::{Brought, Capabilities, Harness, SessionConfig, SessionHandle};
+use loft_harness::{Brought, Capabilities, Harness, SessionCommand, SessionConfig, SessionHandle};
 use loft_protocol::{
     DecisionKind, Event, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
-    RequestStatus, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, TurnStatus,
+    RequestStatus, Response, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::Store;
 use std::collections::HashMap;
@@ -23,6 +23,8 @@ const OTHER: &str = "other";
 const ASKS: &str = "asks";
 /// With this one it hears nothing.
 const DEAF: &str = "deaf";
+/// With this one it ends at the first message, before it begins with it.
+const ENDS: &str = "ends";
 
 /// The same agent under another name.
 struct Other;
@@ -39,6 +41,17 @@ impl Harness for Other {
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
         if cfg.cwd.join(DEAF).exists() {
             return Ok(SessionHandle::pair().0);
+        }
+        if cfg.cwd.join(ENDS).exists() {
+            let (handle, mut ends) = SessionHandle::pair();
+            tokio::spawn(async move {
+                while let Some(command) = ends.commands.recv().await {
+                    if matches!(command, SessionCommand::StartTurn(_)) {
+                        break;
+                    }
+                }
+            });
+            return Ok(handle);
         }
         FakeHarness.open_session(cfg)
     }
@@ -71,6 +84,7 @@ fn core(dir: &Path) -> Arc<Core> {
         vec![Arc::new(FakeHarness), Arc::new(Other)],
         CoreOptions {
             secrets_dir: dir.join("secrets"),
+            chats_dir: dir.join("chats"),
             ..Default::default()
         },
     )
@@ -89,6 +103,21 @@ impl Room {
         let core = core(self.dir.path());
         core.recover().unwrap();
         Self { core, ..self }
+    }
+
+    /// Another chat, outside projects.
+    async fn chat(mut self) -> Self {
+        let harness = HarnessId(HarnessId::FAKE.into());
+        let new = self.core.handle(Request::CreateChat { harness }).await;
+        let Ok(Response::Thread { thread }) = new else {
+            panic!("{new:?}")
+        };
+        self.id = thread.id;
+        self
+    }
+
+    fn folder(&self) -> std::path::PathBuf {
+        thread_snapshot(&self.core, &self.id).0.cwd.into()
     }
 
     async fn other(&self) {
@@ -459,7 +488,7 @@ async fn a_yes_that_was_cut_off_is_not_lost() {
     let line = room.line();
     assert_eq!(line.len(), 1, "{line:?}");
     assert_eq!(cut_off(room.requests(), &line), []);
-    let [Event::RequestUpdated { request }] = &cut_off(room.requests(), &[])[..] else {
+    let [Event::RequestOpened { request }] = &cut_off(room.requests(), &[])[..] else {
         panic!("{:?}", room.requests())
     };
     assert_eq!(request.title, "Shell: push");
@@ -477,20 +506,62 @@ async fn a_yes_that_was_cut_off_is_not_lost() {
 /// The agent couldn't be told: the person can say it again.
 #[tokio::test]
 async fn a_yes_the_agent_never_heard_is_asked_for_again() {
-    let room = Room::new().await;
+    for never_hears in [DEAF, ENDS] {
+        let room = Room::new().await;
+        room.other().await;
+        room.say("held:push").await;
+        std::fs::write(room.dir.path().join(never_hears), "").unwrap();
+        let room = room.again();
+        room.allow(0).await;
+        room.done(2).await;
+        let unheard = thread_snapshot(&room.core, &room.id).1.remove(1);
+        assert_eq!(unheard.status, TurnStatus::Failed);
+        assert_eq!(room.open().len(), 1, "{never_hears}");
+        std::fs::remove_file(room.dir.path().join(never_hears)).unwrap();
+        // Not told of a yes that nobody has given again.
+        let retry = Request::RetryTurn {
+            thread_id: room.id.clone(),
+            turn_id: unheard.id,
+        };
+        assert!(room.core.handle(retry).await.is_err());
+        room.allow(0).await;
+        room.done(3).await;
+        assert!(room.heard().contains("push"));
+    }
+}
+
+/// Aere ended before the message went, and nothing gives it again.
+#[tokio::test]
+async fn a_yes_with_no_message_left_is_asked_for_again() {
+    let room = Room::new().await.chat().await;
     room.other().await;
     room.say("held:push").await;
-    std::fs::write(room.dir.path().join(DEAF), "").unwrap();
+    std::fs::write(room.folder().join(ASKS), "").unwrap();
     let room = room.again();
     room.allow(0).await;
-    room.done(2).await;
-    let turns = thread_snapshot(&room.core, &room.id).1;
-    assert_eq!(turns[1].status, TurnStatus::Failed);
-    std::fs::remove_file(room.dir.path().join(DEAF)).unwrap();
-    assert_eq!(room.open().len(), 1);
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 1).await;
+    std::fs::remove_file(room.folder().join(ASKS)).unwrap();
+    let room = room.again();
+    assert_eq!(room.line(), []);
+    let open = room.open();
+    assert!(open.len() == 1 && open[0].is_held(), "{open:?}");
+}
+
+/// Put away, the chat has no yes left in it.
+#[tokio::test]
+async fn a_yes_does_not_outlive_the_archive() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
     room.allow(0).await;
-    room.done(3).await;
-    assert!(room.heard().contains("push"));
+    assert_eq!(room.line().len(), 1);
+    let thread_id = room.id.clone();
+    room.ask(Request::ArchiveThread {
+        thread_id: thread_id.clone(),
+        force: true,
+    })
+    .await;
+    room.ask(Request::UnarchiveThread { thread_id }).await;
+    room.heard_nothing().await;
 }
 
 /// One message for all that is allowed by then, also the one of a turn that

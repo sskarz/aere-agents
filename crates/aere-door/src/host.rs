@@ -2074,7 +2074,7 @@ impl Host {
                 Some(thread) if self.work.project_of(thread) == project => {
                     let id = thread.id.clone();
                     let asks = self.work.asks.of(&id);
-                    let was_read = !asks.iter().any(|ask| ask.just_came(now));
+                    let was_read = !asks.iter().any(|ask| !ask.is_held() && ask.just_came(now));
                     let is_answer = was_read
                         && files.as_ref().is_none_or(Vec::is_empty)
                         && loft_protocol::can_be_answer(&text);

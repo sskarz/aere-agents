@@ -1011,6 +1011,50 @@ impl Lead {
     }
 }
 
+/// The agent never heard of a yes: the project asks for it again.
+#[tokio::test]
+async fn a_card_that_is_back_is_back_in_the_project() {
+    use loft_protocol::{Event, HELD, RequestId, RequestKind, RequestStatus, RuntimeRequest};
+    let it = Lead::new(rest).await;
+    it.person_writes("Begin.").await;
+    assert!(!it.start("one").await.is_error);
+    let core = &it.daemon.core;
+    let mut request = RuntimeRequest {
+        id: RequestId::new(),
+        thread_id: it.threads().remove(0).id,
+        turn_id: None,
+        item_id: None,
+        kind: RequestKind::ToolApproval,
+        title: "Shell: push".into(),
+        detail: json!({ "tool": "Shell", "input": { "command": "push" }, HELD: { "a": 1 } }),
+        options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+        status: RequestStatus::Open,
+        decision: None,
+        opened_at_ms: 1,
+        reply: None,
+    };
+    let open = || {
+        let cards = it.cards();
+        let of_it = |card: &&String| card.contains("push") && !card.contains("Allowed");
+        cards.iter().filter(of_it).count()
+    };
+    let opened = Event::RequestOpened {
+        request: request.clone(),
+    };
+    core.commit(vec![opened]).unwrap();
+    until("the card is open", || open() == 1).await;
+    request.status = RequestStatus::Resolved;
+    request.decision = Some(DecisionKind::AllowOnce);
+    let allowed = Event::RequestUpdated {
+        request: request.clone(),
+    };
+    core.commit(vec![allowed]).unwrap();
+    until("the card is answered", || open() == 0).await;
+    core.commit(crate::thread::held::cut_off(vec![request], &[]))
+        .unwrap();
+    until("the card is open", || open() == 1).await;
+}
+
 /// Aere's tools are allowed without asking, so through them a coordinator
 /// gives no thread more than it has itself.
 #[tokio::test]
