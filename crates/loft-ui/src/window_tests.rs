@@ -779,6 +779,8 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
         (says(&app).as_str(), rows(&app).as_str()),
         ("Working", "line 0")
     );
+    // (No words go within a blink.)
+    app.waits(900);
     steps(&mut app, "chat", "a", "in_progress", read("src/a.rs"));
     assert_eq!(
         (says(&app).as_str(), rows(&app).as_str()),

@@ -97,20 +97,35 @@ fn the_seconds_are_the_steps_own_from_three_on_and_stand_still_once_it_is_over()
 #[test]
 fn quick_steps_do_not_flicker() {
     let mut turn = Turn::default();
-    turn.reads(0, "a.rs");
-    turn.ends(100, "a.rs");
-    turn.reads(200, "b.rs");
-    turn.ends(300, "b.rs");
-    turn.reads(400, "c.rs");
-    assert_eq!(turn.at(799), "Reading a.rs");
-    assert_eq!(turn.at(800), "Reading c.rs");
-    turn.ends(900, "c.rs");
-    turn.reads(1000, "d.rs");
-    turn.ends(1100, "d.rs");
+    turn.reads(1000, "a.rs");
+    turn.ends(1100, "a.rs");
+    turn.reads(1200, "b.rs");
+    turn.ends(1300, "b.rs");
+    turn.reads(1400, "c.rs");
+    assert_eq!(turn.at(1799), "Reading a.rs");
+    assert_eq!(turn.at(1800), "Reading c.rs");
+    turn.ends(1900, "c.rs");
+    turn.reads(2000, "d.rs");
+    turn.ends(2100, "d.rs");
     // What ran last is named, though it is over already.
-    assert_eq!(turn.at(1599), "Reading c.rs");
-    assert_eq!(turn.at(1600), "Reading d.rs");
-    assert_eq!(turn.at(2400), "Working");
+    assert_eq!(turn.at(2599), "Reading c.rs");
+    assert_eq!(turn.at(2600), "Reading d.rs");
+    assert_eq!(turn.at(3400), "Working 3");
+}
+
+#[test]
+fn playful_words_do_not_flicker_either() {
+    let mut turn = Turn::default();
+    assert_eq!(turn.at(100), "Working");
+    turn.reads(200, "a.rs");
+    assert_eq!(turn.at(799), "Working");
+    assert_eq!(turn.at(800), "Reading a.rs");
+    turn.ends(1500, "a.rs");
+    assert_eq!(turn.at(2800), "Working");
+    turn.reads(2850, "b.rs");
+    turn.ends(2900, "b.rs");
+    assert_eq!(turn.at(3599), "Working 3");
+    assert_eq!(turn.at(3600), "Reading b.rs");
 }
 
 #[test]
@@ -142,9 +157,9 @@ fn of_different_ones_the_longest_running_is_named_until_it_ends() {
     let mut turn = Turn::default();
     turn.starts(0, "c", Kind::Command, &json!({ "command": "cargo test" }));
     turn.reads(1000, "a.rs");
-    assert_eq!(turn.at(1000), "Running the tests and 1 more step");
-    turn.reads(1500, "b.rs");
-    assert_eq!(turn.at(2000), "Running the tests and 2 more steps");
+    assert_eq!(turn.at(1600), "Running the tests and 1 more step");
+    turn.reads(1700, "b.rs");
+    assert_eq!(turn.at(2400), "Running the tests and 2 more steps");
     turn.ends(4000, "c");
     assert_eq!(turn.at(4000), "Reading 2 files 3");
     // A new kind counts anew.
@@ -189,17 +204,17 @@ fn the_one_that_is_named_stays_named_until_it_ends() {
     turn.reads(200, "a.rs");
     assert_eq!(turn.at(1300), "Reading a.rs");
     // The older one has waited long enough for a name, and is said beside it.
-    assert_eq!(turn.at(1500), "Reading a.rs and 1 more step");
+    assert_eq!(turn.at(1600), "Reading a.rs and 1 more step");
 }
 
 #[test]
 fn a_step_that_gets_its_name_is_said_at_once() {
     let mut turn = Turn::default();
-    turn.starts(100, "x", Kind::Command, &json!({}));
-    assert_eq!(turn.at(600), "Working");
+    turn.starts(1100, "x", Kind::Command, &json!({}));
+    assert_eq!(turn.at(1600), "Working");
     turn.runs[0].words = named(Kind::Command, &json!({ "command": "ls" }));
-    turn.look(600);
-    assert_eq!(turn.at(600), "Listing files");
+    turn.look(1600);
+    assert_eq!(turn.at(1600), "Listing files");
 }
 
 #[test]

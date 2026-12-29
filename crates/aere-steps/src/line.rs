@@ -182,7 +182,8 @@ impl Line {
         };
         match self.shown.take() {
             Some(shown) if shown.says_the_same(&want) => {}
-            Some(shown) if shown.is_step && now - self.shown_at < HOLD => {
+            // (Playful words too: gone within a blink, they'd be a flicker.)
+            Some(shown) if now - self.shown_at < HOLD => {
                 look_at(self.shown_at + HOLD);
                 want = shown;
             }

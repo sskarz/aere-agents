@@ -1580,24 +1580,52 @@ fn render_work_header(
     }
 }
 
+fn is_failed(item: &Item) -> bool {
+    item.status == ItemStatus::Failed
+        || matches!(&item.body, ItemBody::ToolCall { is_error: true, .. })
+}
+
+/// Stop ended this step. Agents say then that it failed, or that it was
+/// refused, and end the turn right after.
+fn was_stopped(model: &ThreadModel, item: &Item) -> bool {
+    const AFTER: i64 = 2000;
+    if item.status != ItemStatus::Declined && !is_failed(item) {
+        return false;
+    }
+    let turn = (model.turns.iter().rev()).find(|turn| Some(&turn.id) == item.turn_id.as_ref());
+    let ended = turn.filter(|turn| turn.status == TurnStatus::Interrupted);
+    let asked = (model.request_for_item(&item.id)).and_then(|request| request.decision);
+    ended
+        .and_then(|turn| turn.ended_at_ms)
+        .is_some_and(|ended| item.updated_at_ms.saturating_add(AFTER) >= ended)
+        && !matches!(asked, Some(DecisionKind::Deny | DecisionKind::DenyAndStop))
+}
+
 /// "Read 2 files, ran 1 command · 1 failed · 12s".
-fn folded_label(tools: &[&Item]) -> String {
-    let is_failed = |item: &&Item| {
-        item.status == ItemStatus::Failed
-            || matches!(&item.body, ItemBody::ToolCall { is_error: true, .. })
-    };
-    let of = |status: ItemStatus| tools.iter().filter(move |item| item.status == status);
-    let declined = of(ItemStatus::Declined).count();
-    let runs = of(ItemStatus::InProgress).count();
-    let failed = (tools.iter())
-        .filter(|item| item.status != ItemStatus::Declined && is_failed(item))
+fn folded_label(model: &ThreadModel, tools: &[&Item]) -> String {
+    let runs = (tools.iter())
+        .filter(|item| item.status == ItemStatus::InProgress)
         .count();
+    let (mut stopped, mut declined, mut failed) = (0, 0, 0);
+    for item in tools {
+        if was_stopped(model, item) {
+            stopped += 1;
+        } else if item.status == ItemStatus::Declined {
+            declined += 1;
+        } else if is_failed(item) {
+            failed += 1;
+        }
+    }
     let done: Vec<&Item> = (tools.iter().copied())
-        .filter(|item| !matches!(item.status, ItemStatus::Declined | ItemStatus::InProgress))
+        .filter(|item| match item.status {
+            ItemStatus::Declined => was_stopped(model, item),
+            status => status != ItemStatus::InProgress,
+        })
         .collect();
     let mut said = vec![summarize(&done)];
     for (n, what) in [
         (failed, "failed"),
+        (stopped, "stopped"),
         (declined, "not allowed"),
         (runs, "running"),
     ] {
@@ -1646,7 +1674,12 @@ fn render_work_rollup(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
-        .child(div().min_w_0().truncate().child(folded_label(&tools)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(folded_label(model, &tools)),
+        )
         .child(chevron(expanded))
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
@@ -2986,8 +3019,9 @@ pub(crate) fn tool_line(
     }
     let cwd = model.thread.cwd.as_str();
     let running = item.status == ItemStatus::InProgress;
-    let failed = matches!(item.status, ItemStatus::Failed) || *is_error;
-    let declined = item.status == ItemStatus::Declined;
+    let stopped = was_stopped(model, item);
+    let failed = !stopped && (matches!(item.status, ItemStatus::Failed) || *is_error);
+    let declined = !stopped && item.status == ItemStatus::Declined;
     let output = output.as_ref().filter(|o| !o.trim().is_empty());
     // Read/Edit/Write open the file in the panel; others expand their output.
     let file = matches!(tool_kind, ToolKind::FileRead | ToolKind::FileChange)
@@ -3119,7 +3153,7 @@ pub(crate) fn tool_line(
         .text_sm()
         .min_w_0()
         .rounded(px(6.))
-        .child(status_icon(running, failed, declined, p))
+        .child(status_icon(running, failed, declined || stopped, p))
         .child(
             div()
                 .flex_shrink_0()
@@ -3144,6 +3178,10 @@ pub(crate) fn tool_line(
         )
         .when(declined, |d| {
             d.child(div().text_xs().text_color(p.warning).child("denied"))
+        })
+        .when(stopped, |d| {
+            let word = div().text_xs().text_color(p.muted_foreground);
+            d.child(word.child("stopped"))
         });
     let row = if clickable {
         let thread = thread.clone();
@@ -4682,6 +4720,62 @@ mod tests {
         assert_eq!(summarize(&[&tool(ToolKind::FileChange)]), "Edited 1 file");
     }
 
+    /// A chat with one turn.
+    fn chat(status: &str, ended: i64) -> ThreadModel {
+        use serde_json::json;
+        let thread = json!({
+            "id": "chat", "project_id": "p", "title": "", "cwd": "/", "harness": "fake", "status": "idle",
+            "created_at_ms": 0, "updated_at_ms": 0,
+        });
+        let turn = json!({
+            "id": "turn", "thread_id": "chat", "ordinal": 0, "status": status, "started_at_ms": 0, "ended_at_ms": ended,
+        });
+        ThreadModel::from_snapshot(loft_protocol::Snapshot::Thread {
+            seq: 1,
+            thread: serde_json::from_value(thread).unwrap(),
+            turns: vec![serde_json::from_value(turn).unwrap()],
+            items: vec![],
+            requests: vec![],
+            queue: vec![],
+            older: false,
+            outline: vec![],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_step_that_stop_ended_is_no_failure() {
+        let step = |status, ended| {
+            let mut item = tool(ToolKind::Command);
+            (item.status, item.updated_at_ms) = (status, ended);
+            item.turn_id = Some(serde_json::from_value("turn".into()).unwrap());
+            item
+        };
+        let mut model = chat("interrupted", 20_000);
+        for status in [ItemStatus::Failed, ItemStatus::Declined] {
+            let last = step(status, 19_900);
+            assert_eq!(folded_label(&model, &[&last]), "Ran 1 command · 1 stopped");
+        }
+        // Those that ended long before did so by themselves.
+        let (failed, last) = (
+            step(ItemStatus::Failed, 3000),
+            step(ItemStatus::Failed, 19_900),
+        );
+        assert_eq!(
+            folded_label(&model, &[&failed, &last]),
+            "Ran 2 commands · 1 failed · 1 stopped"
+        );
+        // The person's no is one, also when it ends the turn.
+        let refused = step(ItemStatus::Declined, 19_900);
+        let mut request = asks(RequestKind::ToolApproval, "", serde_json::Value::Null);
+        request.item_id = Some(refused.id.clone());
+        request.decision = Some(DecisionKind::DenyAndStop);
+        model.requests = vec![request];
+        assert_eq!(folded_label(&model, &[&refused]), "1 not allowed");
+        let model = chat("completed", 20_000);
+        assert_eq!(folded_label(&model, &[&last]), "Ran 1 command · 1 failed");
+    }
+
     #[test]
     fn a_fold_says_what_did_not_go_well() {
         let step = |status, began, ended| {
@@ -4690,7 +4784,8 @@ mod tests {
             (item.started_at_ms, item.updated_at_ms) = (Some(began), ended);
             item
         };
-        let label = |items: &[Item]| folded_label(&items.iter().collect::<Vec<_>>());
+        let model = chat("completed", 13_000);
+        let label = |items: &[Item]| folded_label(&model, &items.iter().collect::<Vec<_>>());
         let mut items = vec![step(ItemStatus::Completed, 1000, 1900)];
         assert_eq!(label(&items), "Ran 1 command");
         items.push(step(ItemStatus::Failed, 2000, 13_000));

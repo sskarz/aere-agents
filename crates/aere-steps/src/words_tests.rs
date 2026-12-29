@@ -301,6 +301,10 @@ fn a_command_is_said_in_plain_words() {
         ("bash -c \"cargo test -p a\"", "Running the tests"),
         ("cat > 'my notes.md' << 'EOF'", "Writing my notes.md"),
         ("cat src/main.rs", "Reading main.rs"),
+        ("cat heron.txt swift.txt wren.txt", "Reading 3 files"),
+        ("tail +5 log.txt", "Reading log.txt"),
+        ("bat -l rust a.rs", "Reading a.rs"),
+        ("touch a.txt b.txt", "Creating 2 files"),
         ("rm -rf /a/build", "Deleting build"),
         (
             "curl -H 'Authorization: Bearer abc' https://api.aere.app/v1?key=1",

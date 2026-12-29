@@ -311,7 +311,7 @@ pub(crate) fn described(sentence: &str, group: Group) -> Words {
 
 /// Verbs a sentence of an agent's often starts with, as something that goes on.
 #[rustfmt::skip]
-const VERBS: [(&str, &str); 73] = [
+const VERBS: [(&str, &str); 74] = [
     ("add", "Adding"), ("analyze", "Analyzing"), ("apply", "Applying"), ("ask", "Asking"), ("build", "Building"), ("change", "Changing"),
     ("check", "Checking"), ("clean", "Cleaning"), ("clone", "Cloning"), ("close", "Closing"), ("commit", "Committing"), ("compare", "Comparing"),
     ("compile", "Compiling"), ("confirm", "Confirming"), ("copy", "Copying"), ("count", "Counting"), ("create", "Creating"),
@@ -322,7 +322,7 @@ const VERBS: [(&str, &str); 73] = [
     ("move", "Moving"), ("open", "Opening"), ("pack", "Packing"), ("print", "Printing"), ("pull", "Pulling"), ("push", "Pushing"),
     ("read", "Reading"), ("remove", "Removing"), ("rename", "Renaming"), ("restart", "Restarting"), ("resume", "Resuming"),
     ("review", "Reviewing"), ("run", "Running"), ("save", "Saving"), ("search", "Searching"), ("send", "Sending"), ("set", "Setting"),
-    ("show", "Showing"), ("sort", "Sorting"), ("spawn", "Starting"), ("stage", "Staging"), ("start", "Starting"), ("stop", "Stopping"),
+    ("show", "Showing"), ("sleep", "Sleeping"), ("sort", "Sorting"), ("spawn", "Starting"), ("stage", "Staging"), ("start", "Starting"), ("stop", "Stopping"),
     ("switch", "Switching"), ("test", "Testing"), ("try", "Trying"), ("update", "Updating"), ("upgrade", "Upgrading"), ("use", "Using"),
     ("verify", "Verifying"), ("view", "Viewing"), ("wait", "Waiting"), ("watch", "Watching"), ("write", "Writing"),
 ];
