@@ -5,7 +5,8 @@
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::{self, Palette};
-use crate::workspace::{WorkspaceView, confirm_delete, harness_name, tilde_path_str};
+use crate::workspace::deleting::delete_threads;
+use crate::workspace::{WorkspaceView, harness_name, tilde_path_str};
 use crate::{ink, items};
 use aere_ink::Corners;
 use gpui_kit::assets::IconName;
@@ -598,10 +599,8 @@ impl EarlierChats {
                 };
                 let store = this.read(cx).store.clone();
                 this.update(cx, |this, cx| this.closes(cx));
-                let (id, title) = (thread.id.clone(), thread.title.clone());
-                window.defer(cx, move |window, cx| {
-                    confirm_delete(store, id, title, window, cx);
-                });
+                let id = thread.id.clone();
+                window.defer(cx, move |_, cx| delete_threads(&store, vec![id], cx));
             }))
     }
 

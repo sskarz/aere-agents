@@ -247,7 +247,7 @@ impl Shown<'_> {
         self.catches_up(engine);
     }
 
-    fn asked(&self) -> Option<String> {
+    fn question(&self) -> Option<String> {
         self.cx.read(|cx| self.view.read(cx).asks_to_delete(cx))
     }
 
@@ -290,9 +290,10 @@ fn waits(name: &str, reason: &str) -> Thread {
 fn a_chat_goes_at_once_and_undo_brings_it_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has(vec![plain("a", 1), plain("b", 9)]);
+    app.opens("a");
     app.opens("b");
     app.deletes_chats(&["b"], &engine);
-    assert_eq!(app.asked(), None);
+    assert_eq!(app.question(), None);
     assert_eq!(app.lines(), ["Deleted “b” [Undo · 8]"]);
     assert_eq!(app.open_now(), "a");
     assert!(!app.sees("chat b") && app.sees("undo toast"));
@@ -390,7 +391,7 @@ fn a_no_leaves_them_picked(cx: &mut TestAppContext) {
     app.deletes_chats(&["a", "b"], &engine);
     app.cx.simulate_keystrokes("escape");
     app.draws();
-    assert!(app.asked().is_none());
+    assert!(app.question().is_none());
     assert_eq!(picked(&app), 2);
     app.deletes_chats(&["a", "b"], &engine);
     app.plays(701);
@@ -405,30 +406,30 @@ fn what_undo_cant_bring_back_is_asked_about(cx: &mut TestAppContext) {
     engine.borrow_mut().takes.insert("b".into(), busy());
     app.opens("b");
     app.deletes_chats(&["b"], &engine);
-    let question = app.asked().unwrap();
+    let question = app.question().unwrap();
     assert!(question.starts_with("Delete “b”? "), "{question}");
     assert!(question.ends_with("is working on it. Undo brings the chat back, but not this work."));
     assert!(app.sees("chat b") && app.lines().is_empty());
 
     // A press that was on its way to something else is no yes.
     app.answers_with("delete yes", &engine);
-    assert!(app.asked().is_some() && app.sees("chat b"));
+    assert!(app.question().is_some() && app.sees("chat b"));
 
     // Esc is a no, and so is a press beside it.
     app.cx.simulate_keystrokes("escape");
     app.draws();
-    assert!(app.asked().is_none() && app.sees("chat b"));
+    assert!(app.question().is_none() && app.sees("chat b"));
     assert!(!app.sees("delete question"));
     app.deletes_chats(&["b"], &engine);
     let beside = gpui::point(px(1190.), px(790.));
     app.cx.simulate_click(beside, gpui::Modifiers::default());
     app.draws();
-    assert!(app.asked().is_none() && app.sees("chat b"));
+    assert!(app.question().is_none() && app.sees("chat b"));
     // The close-window key closes the question and nothing under it.
     app.deletes_chats(&["b"], &engine);
     app.cx.simulate_keystrokes("secondary-w");
     app.catches_up(&engine);
-    assert!(app.asked().is_none() && app.open_now() == "b");
+    assert!(app.question().is_none() && app.open_now() == "b");
     let sent = built::sent();
     let is_delete =
         |r: &Request| matches!(r, Request::Delete { .. } | Request::ArchiveThread { .. });
@@ -449,11 +450,11 @@ fn it_is_asked_again_when_more_would_be_lost(cx: &mut TestAppContext) {
     (takes.loses.working, takes.loses.background) = (0, 1);
     engine.borrow_mut().takes.insert("b".into(), takes);
     app.deletes_chats(&["b"], &engine);
-    assert!(app.asked().unwrap().contains("in the background"));
+    assert!(app.question().unwrap().contains("in the background"));
     app.plays(701);
     engine.borrow_mut().takes.insert("b".into(), busy());
     app.answers_with("delete yes", &engine);
-    assert!(app.asked().unwrap().contains("is working on it"));
+    assert!(app.question().unwrap().contains("is working on it"));
     assert!(app.sees("chat b") && app.lines().is_empty());
 }
 
@@ -524,7 +525,7 @@ fn a_project_is_deleted_by_its_own_sheet(cx: &mut TestAppContext) {
         project_id: project_id.clone(),
     };
     app.deletes(vec![garden()], &engine);
-    let sheet = app.asked().unwrap();
+    let sheet = app.question().unwrap();
     assert!(sheet.contains("Delete “Garden”?"), "{sheet}");
     // It is no small question: a press beside it does nothing.
     let beside = gpui::point(px(1190.), px(790.));
@@ -541,7 +542,7 @@ fn a_project_is_deleted_by_its_own_sheet(cx: &mut TestAppContext) {
         _ => None,
     });
     assert_eq!(deletes, Some(false));
-    assert!(!app.sees("project Garden") && app.open_now() == "a");
+    assert!(!app.sees("project Garden") && app.open_now() == "new");
     app.answers_with("undo delete", &engine);
     assert!(app.sees("project Garden"));
     assert_eq!(app.open_now(), COORDINATOR);

@@ -705,11 +705,7 @@ impl ThreadsView {
             },
             Press::Delete => match pointed {
                 Target::Thread(id) => {
-                    let title = self.store.read(cx).workspace.thread(&id);
-                    if let Some(title) = title.map(|t| super::thread_row::one_line(&t.title)) {
-                        let store = self.store.clone();
-                        crate::workspace::confirm_delete(store, id, title, window, cx);
-                    }
+                    crate::workspace::deleting::delete_threads(&self.store, vec![id], cx);
                 }
                 Target::Artifact(id) => self.made.update(cx, |made, cx| made.delete(id, cx)),
             },

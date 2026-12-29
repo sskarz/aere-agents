@@ -433,7 +433,7 @@ impl WorkspaceView {
             "escape" => to_box(self, window, cx),
             "enter" => self.rename_in(id, Renames::Recent, window, cx),
             "backspace" | "delete" => {
-                confirm_delete(self.store.clone(), id, row.title.clone(), window, cx);
+                super::deleting::delete_threads(&self.store, vec![id], cx);
             }
             _ => return,
         }

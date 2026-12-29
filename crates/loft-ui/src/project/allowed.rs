@@ -4,6 +4,7 @@
 
 use super::{Asking, went_away};
 use crate::press::ClaimsPress as _;
+use crate::settings::project_card::nothing;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -204,7 +205,7 @@ impl Render for AllowedView {
             list = list.child(self.row(at, what, &p, cx));
         }
         if self.allowed.is_some() && allowed.is_empty() {
-            list = list.child(quiet("Threads ask before they act.".into()));
+            list = list.child(nothing("Threads ask before they act.", &p));
         }
         if let Some((what, _)) = &self.taken_back {
             let words = what.words(crate::command_text::words_on_a_line);

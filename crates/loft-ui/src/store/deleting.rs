@@ -612,23 +612,19 @@ impl AppStore {
         cx.notify();
     }
 
-    /// None of these are shown any more: what is left stays, or the chat used last comes.
+    /// None of these are shown any more: what is left stays, or a new chat comes.
     fn leave(&mut self, threads: &[ThreadId], cx: &mut Context<Self>) {
         let had = self
             .selected
             .as_ref()
             .is_some_and(|id| threads.contains(id));
-        let next = self.last_chat(None).filter(|id| !threads.contains(id));
         for id in threads {
             self.take_pane(id);
         }
         if had {
             self.selected = self.panes().first().cloned();
             if self.selected.is_none() {
-                match next {
-                    Some(id) => self.select_thread(id, cx),
-                    None => self.new_chat(None, cx),
-                }
+                self.new_chat(None, cx);
             }
         }
         cx.notify();

@@ -132,6 +132,7 @@ impl Kept {
             Request::ListNotes { .. }
                 | Request::ListArtifacts { .. }
                 | Request::ProjectContext { .. }
+                | Request::ListAllowed { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -177,7 +178,9 @@ impl Kept {
                 self.notes.push(self.gone.remove(at));
                 Ok(self.one(file))
             }
-            Request::RemoveProject { .. } => Ok(Response::Ok),
+            Request::ListAllowed { .. } => Ok(Response::Allowed {
+                allowed: Vec::new(),
+            }),
             Request::ForgetNotes { .. } => {
                 self.notes.clear();
                 self.gone.clear();

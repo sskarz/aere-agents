@@ -930,7 +930,7 @@ pub(super) fn title(thread: &loft_protocol::Thread) -> String {
 }
 
 /// Asks to delete these chats and threads.
-pub(super) fn delete_threads(store: &Entity<AppStore>, ids: Vec<ThreadId>, cx: &mut App) {
+pub(crate) fn delete_threads(store: &Entity<AppStore>, ids: Vec<ThreadId>, cx: &mut App) {
     let what = |thread_id| Doomed::Thread { thread_id };
     delete(store, ids.into_iter().map(what).collect(), cx);
 }

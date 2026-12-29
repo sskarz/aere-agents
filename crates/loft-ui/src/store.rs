@@ -3151,12 +3151,6 @@ impl AppStore {
         );
     }
 
-    /// It isn't at the top of the sidebar any more.
-    pub(crate) fn forget_pin(&mut self, project: &ProjectId, _: &mut Context<Self>) {
-        self.pinned_projects.retain(|p| p != project);
-        self.save_sidebar();
-    }
-
     pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
         self.request(Request::AddProject { path, name: None }, cx, |_, _, _| {});
     }

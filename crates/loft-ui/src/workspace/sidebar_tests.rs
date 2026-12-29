@@ -393,7 +393,7 @@ fn a_deleted_chat_makes_room_for_its_neighbour(cx: &mut TestAppContext) {
     for name in ["a", "b"] {
         app.opens(name);
     }
-    // Here, then in another window: both ways the engine says that it is gone.
+    // (From here: `deleting_tests`.)
     let gone = |app: &mut Shown, name: &str| {
         let thread_id = id(name);
         let request = Request::DeleteThread { thread_id };
@@ -406,8 +406,7 @@ fn a_deleted_chat_makes_room_for_its_neighbour(cx: &mut TestAppContext) {
     gone(&mut app, HELPER);
     assert_eq!(app.open(), COORDINATOR);
     app.opens("a");
-    (app.store).update(app.cx, |s, cx| s.delete_thread(id("a"), cx));
-    app.hears_all(&engine);
+    gone(&mut app, "a");
     assert_eq!(app.open(), "new 1");
     assert_eq!(engine.borrow().made, 1);
 }

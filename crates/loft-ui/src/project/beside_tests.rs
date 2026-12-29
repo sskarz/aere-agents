@@ -3,7 +3,7 @@
 
 use super::page_tests::{Heard, created, running, two};
 use super::*;
-use loft_protocol::{ErrorBody, ErrorCode, Response};
+use loft_protocol::{Doomed, ErrorBody, ErrorCode, Response};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -14,11 +14,6 @@ impl Shown<'_> {
         let left = gpui::point(beside.left() - px(200.), px(400.));
         self.cx.simulate_click(left, gpui::Modifiers::default());
         self.draws();
-    }
-
-    fn has_dialog(&mut self) -> bool {
-        use gpui_kit::component::WindowExt as _;
-        self.cx.update(|window, cx| window.has_active_dialog(cx))
     }
 
     /// The person is done with a thread, and the engine heard it.
@@ -253,14 +248,18 @@ fn a_panel_that_is_put_away_leaves_the_keys_to_the_chat(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn a_thread_is_deleted_from_the_list_only_when_the_person_says_so(cx: &mut TestAppContext) {
+fn the_thread_that_was_meant_is_deleted_from_the_list(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.shows_project(two());
     app.clicks("search threads");
     app.keys("down");
-    let deletes = |sent: Vec<Request>| {
-        let of = sent.into_iter().filter_map(|r| match r {
-            Request::DeleteThread { thread_id, .. } => Some(thread_id),
+    // (What becomes of it from there on: `deleting_tests`.)
+    let deletes = || {
+        let sent = built::sent().into_iter();
+        let of = sent.filter_map(|r| match r {
+            Request::LookAtDelete {
+                what: Doomed::Thread { thread_id },
+            } => Some(thread_id),
             _ => None,
         });
         of.collect::<Vec<_>>()
@@ -274,14 +273,9 @@ fn a_thread_is_deleted_from_the_list_only_when_the_person_says_so(cx: &mut TestA
         prefer_character_input: false,
     });
     app.draws();
-    assert!(!app.has_dialog());
+    assert_eq!(deletes(), []);
     app.keys("backspace");
-    assert!(app.has_dialog());
-    assert_eq!(deletes(built::sent()), []);
-    app.keys("escape");
-    app.waits(1_000);
-    assert!(!app.has_dialog());
-    assert_eq!(deletes(built::sent()), []);
+    assert_eq!(deletes(), [id("one")]);
     // What it was meant for goes just before: not the one that comes in its place.
     if !app.sees("focus on one") {
         app.clicks("search threads");
@@ -293,10 +287,11 @@ fn a_thread_is_deleted_from_the_list_only_when_the_person_says_so(cx: &mut TestA
     });
     app.cx.simulate_keystrokes("backspace");
     app.draws();
-    assert!(app.sees("focus on two") && !app.has_dialog());
+    assert!(app.sees("focus on two"));
+    assert_eq!(deletes(), []);
     app.waits(1_000);
     app.keys("backspace");
-    assert!(app.has_dialog(), "now it is seen");
+    assert_eq!(deletes(), [id("two")], "now it is seen");
 }
 
 #[gpui::test]
