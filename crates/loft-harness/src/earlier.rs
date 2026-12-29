@@ -152,6 +152,7 @@ pub fn page(chats: impl IntoIterator<Item = EarlierChat>, next: &Value) -> Earli
     EarlierPage {
         next: next.map(str::to_owned),
         chats,
+        ..Default::default()
     }
 }
 

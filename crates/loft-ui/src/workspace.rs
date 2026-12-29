@@ -5016,11 +5016,11 @@ impl WorkspaceView {
             let ask = thread.read(cx).model.as_ref().and_then(|m| {
                 (m.thread.harness.as_str() != loft_protocol::HarnessId::FAKE
                     && m.thread.command_info.is_empty())
-                .then(|| (m.thread.harness.as_str().to_owned(), m.thread.cwd.clone()))
+                .then(|| m.thread.clone())
             });
-            if let Some((harness, cwd)) = ask {
+            if let Some(thread) = ask {
                 self.store
-                    .update(cx, |s, cx| s.ensure_commands(&harness, &cwd, cx));
+                    .update(cx, |s, cx| s.ensure_commands(&thread, cx));
             }
         }
         let quote_button = {

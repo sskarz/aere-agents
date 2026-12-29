@@ -234,7 +234,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 ### 29. An agent's earlier chats
 
 - **Rows:** the history clock: the agent's own earlier chats, also those from its terminal, by folder, searched, opened and gone on with; `/resume`.
-- **Its files:** new `loft-core/src/earlier_chats.rs`, listing and loading in each `loft-harness-*`, new `ui/earlier_chats.rs`. Whose files an agent keeps are read, never changed.
+- **Its files:** new `loft-core/src/earlier_chats.rs`, listing and loading in each `loft-harness-*`, new `ui/earlier_chats.rs`. The files an agent keeps are read, never changed: a deleted chat is one the agent is asked to delete.
 
 ### 30. Taking back, and being told
 

@@ -92,7 +92,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Has it** since piece 28 (`ui/ask/answered.rs`) | – | no |
 | Aere's own `ask_person` for every agent | **Has it** | – | no |
 | What Codex's reviewer held back | Has it (`loft-core/src/thread/held.rs`) | small | no |
-| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Has it** (`ui/earlier_chats.rs`, `core/src/earlier_chats.rs`), and typing searches them. Deleting one that is a chat here asks first, as everywhere in the app | – | no |
+| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Has it** (`ui/earlier_chats.rs`, `core/src/earlier_chats.rs`), and typing searches them. Delete also has the agent delete its own copy, as today. Deleting one that is a chat here asks first, as everywhere in the app | – | no |
 | An agent can look up earlier chats (`earlier-chat-and-memory.md`) | **Has it** (`earlier_chat`) | – | no |
 
 ## 5. Deleting, archiving, undo

@@ -76,7 +76,9 @@ One that can't open a conversation again in a new process isn't ended (`HarnessE
 
 ## An agent's earlier chats
 
-The clock over a chat lists what the agent itself keeps, also from its terminal, and `/resume` opens the same list. Aere reads it when the person opens the list, and changes, renames and deletes nothing of it: a new name and a deletion are Aere's own (`<home>/private/earlier-chats.json`).
+The clock over a chat lists what the agent itself keeps, also from its terminal, and `/resume` opens the same list. Aere reads it when the person opens the list. The agent's files are never changed, and a new name is Aere's own (`<home>/private/earlier-chats.json`).
+
+Delete deletes, as in today's app: straight from this list and for a chat that was opened from it, also when it began in a terminal. Once Undo is over, the agent itself is asked to delete its own copy (`Harness::delete_chats`: Codex `thread/delete`, ACP `session/delete`); one that can't keeps it, and the person is told so. Until then nothing was asked of it, and an engine that is killed has deleted nothing. A session that another thread still has isn't deleted.
 
 | | Lists and reads by | Goes on in another folder if its own is gone |
 | --- | --- | --- |

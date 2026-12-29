@@ -82,6 +82,8 @@ pub(crate) struct EarlierChats {
     from: Option<ThreadId>,
     chats: Vec<EarlierChat>,
     next: Option<String>,
+    /// The agent can delete its own copy of a deleted chat.
+    deletes_copies: bool,
     /// The first page came.
     is_listed: bool,
     loading: bool,
@@ -141,6 +143,7 @@ impl EarlierChats {
             from: None,
             chats: Vec::new(),
             next: None,
+            deletes_copies: false,
             is_listed: false,
             loading: false,
             error: None,
@@ -226,7 +229,12 @@ impl EarlierChats {
     fn hears(&mut self, more: bool, answer: Result<Response, ErrorBody>, cx: &mut Context<Self>) {
         match answer {
             Ok(Response::EarlierChats { page }) => {
-                let EarlierPage { chats, next } = page;
+                let EarlierPage {
+                    chats,
+                    next,
+                    deletes_copies,
+                } = page;
+                self.deletes_copies = deletes_copies;
                 if !more {
                     self.chats.clear();
                     self.widths.clear();
@@ -493,7 +501,7 @@ impl EarlierChats {
         });
     }
 
-    /// Takes a chat off the list, or back onto it.
+    /// Deletes a chat, or brings it back.
     fn hides(
         &mut self,
         chat: EarlierChat,
@@ -506,6 +514,7 @@ impl EarlierChats {
             harness: harness.clone(),
             id: chat.id.clone(),
             hidden,
+            at_agent: true,
         };
         if hidden {
             self.chats.retain(|other| other.id != chat.id);
@@ -513,6 +522,7 @@ impl EarlierChats {
             self.changed(cx);
         }
         let window = window.window_handle();
+        let keeps = !self.deletes_copies;
         request_in(&self.store, body, cx, move |this, answer, cx| {
             if let Err(err) = &answer {
                 let why = err.message.clone();
@@ -523,7 +533,7 @@ impl EarlierChats {
                 let list = cx.entity();
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| {
-                        says_deleted(list, harness, chat, window, cx);
+                        says_deleted(list, harness, chat, keeps, window, cx);
                     });
                 });
                 return;
@@ -857,26 +867,36 @@ fn asks_name(list: Entity<EarlierChats>, chat: EarlierChat, window: &mut Window,
     });
 }
 
-/// "Deleted “Fix the build”. Codex keeps its own copy.", with Undo for a while.
-fn says_deleted(
-    list: Entity<EarlierChats>,
-    harness: HarnessId,
-    chat: EarlierChat,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    use gpui_kit::component::notification::Notification;
-    let agent = harness_name(&harness);
-    let shown = items::single_line(&chat.title, SAID_CHARS);
+/// "Deleted “Fix the build”", and if the agent can't delete its own copy, that
+/// it keeps it.
+pub(crate) fn said_of(title: &str, agent: &str, keeps: bool) -> String {
+    let shown = items::single_line(title, SAID_CHARS);
     let first = if shown.is_empty() {
         "Deleted the chat".to_owned()
     } else {
         format!("Deleted “{shown}”")
     };
+    if keeps {
+        format!("{first}. {agent} keeps its own copy.")
+    } else {
+        first
+    }
+}
+
+/// Says so, with Undo for a while.
+fn says_deleted(
+    list: Entity<EarlierChats>,
+    harness: HarnessId,
+    chat: EarlierChat,
+    keeps: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::notification::Notification;
     let key = SharedString::from(chat.id.clone());
     let note = Notification::new()
         .id1::<DeletedToast>(key.clone())
-        .message(format!("{first}. {agent} keeps its own copy."))
+        .message(said_of(&chat.title, harness_name(&harness), keeps))
         // (Not over the list, which is still open.)
         .placement(gpui_kit::Anchor::BottomRight)
         .action(move |_, _, cx| {
@@ -895,6 +915,7 @@ fn says_deleted(
                         harness: harness.clone(),
                         id: chat.id.clone(),
                         hidden: false,
+                        at_agent: true,
                     };
                     store.update(cx, |store, cx| store.request(body, cx, |_, _, _| {}));
                 }

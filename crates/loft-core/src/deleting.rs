@@ -31,7 +31,7 @@ use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio::time::Instant;
 
 /// Somebody who takes it back at the last moment hears of it a little later.
-const MARGIN: Duration = Duration::from_millis(250);
+pub(crate) const MARGIN: Duration = Duration::from_millis(250);
 /// How often an agent that doesn't start is asked to delete its own copies,
 /// once for each start of the daemon.
 const START_TRIES: u32 = 3;
@@ -393,7 +393,7 @@ impl Core {
         keepers
     }
 
-    fn keeps_chats(&self, agent: &HarnessId) -> bool {
+    pub(crate) fn keeps_chats(&self, agent: &HarnessId) -> bool {
         let said = self.deleting_saved(|saved| (saved.keeps.get(agent.as_str()).copied(), false));
         said.unwrap_or_else(|| self.harness(agent).is_some_and(|it| it.keeps_chats()))
     }
@@ -876,7 +876,7 @@ impl Core {
             None => s.threads_of_and_aside(&ending.project),
         });
         let threads: Vec<Thread> = threads.unwrap_or_default();
-        self.owe(&threads);
+        self.owe(threads.iter().flat_map(sessions_of));
         let cards = match (new, &ending.thread) {
             (Some(_), Some(old)) => {
                 let items = self.with_store(|s| s.items(old)).unwrap_or_default();
@@ -1010,6 +1010,8 @@ impl Core {
     /// The daemon stops: nobody can take anything back any more, and the next
     /// one finishes it.
     pub(crate) fn hand_on_deletions(&self) {
+        let chats = self.chats_that_go().into_iter();
+        self.owe(chats.map(|(agent, id)| (agent.as_str().to_owned(), id)));
         let open = std::mem::take(&mut *lock(&self.deleting.open));
         if !open.is_empty() {
             let endings = open.into_values().map(|open| open.ending);
@@ -1117,8 +1119,8 @@ impl Core {
     // MARK: The agents' own copies
 
     /// Their agents are to delete their own copies of these chats.
-    fn owe(&self, threads: &[Thread]) {
-        let sessions: BTreeSet<_> = threads.iter().flat_map(sessions_of).collect();
+    fn owe(&self, sessions: impl IntoIterator<Item = (String, String)>) {
+        let sessions: BTreeSet<_> = sessions.into_iter().collect();
         if sessions.is_empty() {
             return;
         }
@@ -1137,6 +1139,27 @@ impl Core {
             saved.owed.drain(..many);
             ((), true)
         });
+    }
+
+    /// The chats that `agent` is still to delete.
+    pub(crate) fn owed_by(&self, agent: &HarnessId) -> HashSet<String> {
+        self.deleting_saved(|saved| {
+            let of_it = (saved.owed.iter()).filter(|one| one.agent == agent.as_str());
+            (of_it.map(|one| one.chat.clone()).collect(), false)
+        })
+    }
+
+    /// `agent` is to delete its chat `id`, which was deleted from the list of
+    /// its own chats.
+    pub(crate) async fn agent_deletes(self: &Arc<Self>, agent: HarnessId, id: String) {
+        // (Whoever deleted it was told if the agent keeps it.)
+        let told: Vec<HarnessId> = (self.keeps_chats(&agent))
+            .then(|| agent.clone())
+            .into_iter()
+            .collect();
+        self.owe([(agent.as_str().to_owned(), id)]);
+        let said = self.ask_agents(&told, false).await;
+        self.say_settled(None, said);
     }
 
     /// Ask the agents to delete what they still have of deleted chats. What
