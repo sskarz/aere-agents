@@ -56,6 +56,8 @@ pub(super) fn names<'a>(
 
 /// What is off in the project, by the agent.
 type Off = BTreeMap<String, BTreeSet<String>>;
+/// How many of its chats have one of those still: by the agent, then the tool.
+type Still = BTreeMap<String, BTreeMap<String, u32>>;
 
 /// How one stands in a project.
 struct Stands<'a> {
@@ -63,11 +65,13 @@ struct Stands<'a> {
     stay: Vec<&'a HarnessId>,
     /// The project's chats with them go without it.
     without: Vec<&'a HarnessId>,
+    /// So many of these have it still, until they are done.
+    still: u32,
     is_on: bool,
 }
 
 impl<'a> Stands<'a> {
-    fn of(tool: &'a AgentsTool, off: &Off) -> Self {
+    fn of(tool: &'a AgentsTool, off: &Off, still: &Still) -> Self {
         let (stay, can): (Vec<_>, Vec<_>) =
             (tool.agents.iter()).partition(|id| tool.always.contains(id));
         let is_off = |id: &&HarnessId| {
@@ -75,7 +79,12 @@ impl<'a> Stands<'a> {
             names.is_some_and(|names| names.contains(&tool.name))
         };
         let without: Vec<_> = can.iter().copied().filter(is_off).collect();
+        let still = without.iter().filter_map(|id| {
+            let names = still.get(id.as_str())?;
+            names.get(&tool.name)
+        });
         Self {
+            still: still.sum(),
             is_on: can.is_empty() || without.len() < can.len(),
             stay,
             without,
@@ -88,14 +97,23 @@ impl<'a> Stands<'a> {
 
     fn line(&self, tool: &AgentsTool, name: impl Fn(&[&HarnessId]) -> String) -> String {
         let agents = name(&tool.agents.iter().collect::<Vec<_>>());
+        let once = match self.still {
+            0 => String::new(),
+            1 => " once 1 chat is done".into(),
+            n => format!(" once {n} chats are done"),
+        };
+        let comma = if once.is_empty() { "" } else { "," };
         match self.is_on {
             _ if !self.can_turn(tool) => format!("{agents} · can’t be turned off for one project"),
             true if self.without.is_empty() => agents,
-            true => format!("{agents} · Off here for {} only", name(&self.without)),
-            false if self.stay.is_empty() => format!("{agents} · Off in this project"),
+            true => format!(
+                "{agents} · Off here for {} only{comma}{once}",
+                name(&self.without)
+            ),
+            false if self.stay.is_empty() => format!("{agents} · Off in this project{once}"),
             false => {
                 let stay = name(&self.stay);
-                format!("Off in this project, but {stay} can’t leave it out")
+                format!("Off in this project{once}, but {stay} can’t leave it out")
             }
         }
     }
@@ -185,7 +203,7 @@ impl AgentsHave {
 /// "From your agents". `turns`: the person wants the project's chats to have one, or not.
 pub(super) fn from_agents(
     have: &AgentsHave,
-    off: &Off,
+    (off, still): (&Off, &Still),
     is_away: bool,
     turns: impl Fn(&AgentsTool, bool, &mut Window, &mut App) + 'static,
     p: &Palette,
@@ -196,7 +214,7 @@ pub(super) fn from_agents(
     let found = have.found.iter();
     let tools = found.flat_map(|found| found.tools.iter());
     let rows = tools.enumerate().map(|(ix, tool)| {
-        let stands = Stands::of(tool, off);
+        let stands = Stands::of(tool, off, still);
         let line = stands.line(tool, |agents| names(agents.iter().copied(), store));
         let name = called(&tool.name);
         let (turns, of, is_on) = (turns.clone(), tool.clone(), stands.is_on);
@@ -641,7 +659,7 @@ mod tests {
     #[test]
     fn a_tool_of_the_agents_says_where_it_is_off() {
         let id = |id: &str| HarnessId(id.to_owned());
-        let says = |agents: &[&str], off: &[&str]| {
+        let says = |agents: &[&str], off: &[&str], still: &[(&str, u32)]| {
             let tool = AgentsTool {
                 name: "GitHub".into(),
                 agents: agents.iter().map(|agent| id(agent)).collect(),
@@ -652,8 +670,13 @@ mod tests {
             // (Of another tool nothing is said.)
             let of = |agent: &&str| ((*agent).to_owned(), ["GitHub".to_owned()].into());
             let mut off: Off = off.iter().map(of).collect();
+            let has = |(agent, chats): &(&str, u32)| {
+                let names = [("GitHub".to_owned(), *chats), ("Other".to_owned(), 7)];
+                ((*agent).to_owned(), names.into())
+            };
+            let still: Still = still.iter().map(has).collect();
             off.entry("a".into()).or_default().insert("Other".into());
-            let stands = Stands::of(&tool, &off);
+            let stands = Stands::of(&tool, &off, &still);
             let name =
                 |ids: &[&HarnessId]| listed(&ids.iter().map(|id| id.0.clone()).collect::<Vec<_>>());
             (
@@ -694,7 +717,35 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(says(agents, off), (line.to_owned(), is_on, can_turn));
+            assert_eq!(says(agents, off, &[]), (line.to_owned(), is_on, can_turn));
+        }
+        for (agents, off, still, line) in [
+            (
+                &["a", "b"][..],
+                &["a", "b"][..],
+                &[("a", 1)][..],
+                "a and b · Off in this project once 1 chat is done",
+            ),
+            (
+                &["a", "b"],
+                &["a", "b"],
+                &[("a", 1), ("b", 2)],
+                "a and b · Off in this project once 3 chats are done",
+            ),
+            (
+                &["a", "b"],
+                &["b"],
+                &[("a", 1), ("b", 1)],
+                "a and b · Off here for b only, once 1 chat is done",
+            ),
+            (
+                &["a", "z"],
+                &["a"],
+                &[("a", 1)],
+                "Off in this project once 1 chat is done, but z can’t leave it out",
+            ),
+        ] {
+            assert_eq!(says(agents, off, still).0, line);
         }
     }
 }

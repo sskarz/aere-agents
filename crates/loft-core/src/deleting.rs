@@ -805,14 +805,38 @@ impl Core {
         if let Ok(Response::Notes { notes, .. }) = self.list_notes(id).await {
             takes.notes = notes.notes.len() as u32;
         }
-        if let Ok(kit) = self.kit_of(id)
-            && let Ok(tools) = kit.tools()
-        {
-            takes.moved_tools = tools.iter().filter(|it| it.origin.is_some()).count() as u32;
+        match self.moved_tools(id) {
+            Ok(tools) => takes.moved_tools = tools,
+            Err(_) => takes.tools_unread = true,
         }
         if let Ok((count, bytes)) = self.count_artifacts(&doom.project).await {
             (takes.artifacts, takes.artifact_bytes) = (count, bytes);
         }
+    }
+
+    /// The tools of the project that are in no agent's settings any more since
+    /// they moved there. An error: they can't be read.
+    fn moved_tools(&self, project: &ProjectId) -> CoreResult<u32> {
+        let Some(places) = &self.places else {
+            return Ok(0);
+        };
+        let id = uuid::Uuid::parse_str(project.as_str()).map_err(internal)?;
+        let tools = places.kits().of(id).tools();
+        let tools = tools.map_err(|why| ErrorBody::new(ErrorCode::Conflict, why.0))?;
+        Ok(tools.iter().filter(|it| it.origin.is_some()).count() as u32)
+    }
+
+    /// A project that goes with no Undo takes no tool along that is nowhere
+    /// else: whoever asks from another device isn't told of it first.
+    fn check_no_moved_tools(&self, project: &ProjectId) -> CoreResult<()> {
+        let why = match self.moved_tools(project) {
+            Ok(0) => return Ok(()),
+            Ok(1) => "It has a tool that moved into it from your agents.",
+            Ok(_) => "It has tools that moved into it from your agents.",
+            Err(_) => "Its tools can’t be read.",
+        };
+        let why = format!("{why} Delete the project on its own computer.");
+        Err(ErrorBody::new(ErrorCode::Conflict, why))
     }
 
     /// The copies that `thread` has: its worktree, or those in its workbench.
@@ -1375,6 +1399,7 @@ impl Core {
     async fn delete_with_no_undo(self: &Arc<Self>, what: Doomed) -> CoreResult<Response> {
         let doom = self.doom(&what)?;
         if doom.is_project {
+            self.check_no_moved_tools(&doom.project.id)?;
             self.finish_deletions(&doom.project.id, None).await;
         }
         let agents = doom.threads.iter().flat_map(sessions_of);
@@ -1410,6 +1435,13 @@ impl Core {
                 project_id: ending.project.clone(),
             },
         }])?;
+        // (One may have come until then. None does from here on.)
+        if ending.thread.is_none()
+            && let Err(why) = self.check_no_moved_tools(&ending.project)
+        {
+            self.put_back(ending, Vec::new())?;
+            return Err(why);
+        }
         self.deleting_saved(|saved| (saved.ending.push(ending.clone()), true));
         let (said, done) = self.finish_one(ending).await;
         self.say_settled(None, said);

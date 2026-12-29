@@ -43,6 +43,8 @@ impl Places {
     }
 }
 
+type StillHave = std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>;
+
 fn of(project: &ProjectId) -> CoreResult<Uuid> {
     Uuid::parse_str(project.as_str()).map_err(internal)
 }
@@ -68,12 +70,18 @@ pub(crate) struct Gives {
     pub held: Vec<Held>,
 }
 
-/// The further folders of its project, as a running agent was started.
+/// What a running agent was started with of its project.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StartedWith {
+    /// The further folders.
     pub folders: Vec<PathBuf>,
     /// The person said no to what is in these.
     pub left_out: Vec<PathBuf>,
+    pub agent: String,
+    /// The servers in the person's own settings that it hasn't.
+    pub without: Vec<String>,
+    /// It is to start again, and isn't done.
+    pub is_late: bool,
 }
 
 /// What a running agent has of it, for as long as this is kept.
@@ -427,6 +435,54 @@ impl Core {
         }
     }
 
+    /// The thread's agent is to start again once it is done.
+    pub(crate) fn agent_is_late(&self, thread: &ThreadId) {
+        if let Some(has) = crate::lock(&self.agents_folders).get_mut(thread) {
+            has.is_late = true;
+        }
+    }
+
+    pub(crate) fn has_late_agents(&self, threads: &[ThreadId]) -> bool {
+        let all = crate::lock(&self.agents_folders);
+        let is_late = |id| all.get(id).is_some_and(|has: &StartedWith| has.is_late);
+        threads.iter().any(is_late)
+    }
+
+    /// The agent of a chat in `project` ended. Whoever shows what such a one
+    /// still had looks again.
+    pub(crate) fn late_agent_ended(&self, project: &ProjectId, given: Option<GivenNow>) {
+        let Some(given) = given else { return };
+        let was_late = {
+            let all = crate::lock(&self.agents_folders);
+            all.get(&given.thread).is_some_and(|has| has.is_late)
+        };
+        drop(given);
+        if was_late && self.project(project).is_ok() {
+            self.tools_changed(project);
+        }
+    }
+
+    /// Which of those that are `off` in the project its chats have still: see
+    /// `ProjectContext::agents_tools_still`.
+    fn still_have(&self, project: &ProjectId, off: &aere_kit::ByAgent) -> CoreResult<StillHave> {
+        let mut still = StillHave::new();
+        if off.is_empty() {
+            return Ok(still);
+        }
+        let threads = self.with_store(|store| store.threads_of(project))?;
+        let all = crate::lock(&self.agents_folders);
+        let late = threads.iter().filter_map(|thread| all.get(&thread.id));
+        for has in late.filter(|has| has.is_late) {
+            for name in off.get(&has.agent).into_iter().flatten() {
+                if !has.without.contains(name) {
+                    let of = still.entry(has.agent.clone()).or_default();
+                    *of.entry(name.clone()).or_default() += 1;
+                }
+            }
+        }
+        Ok(still)
+    }
+
     /// The folders of [`Self::given_to`], but for those with files the person
     /// was to say yes to for this thread's agent, and didn't. Blocking.
     pub(crate) fn agreed_folders(&self, thread: &Thread, project: &Project) -> Vec<PathBuf> {
@@ -506,7 +562,7 @@ impl Core {
         if self.is_chats(&of) {
             return Err(not_for_chats());
         }
-        let core = self.clone();
+        let (core, id) = (self.clone(), project.clone());
         let context = self.with_kit(project, move |kit| {
             // What can't be read leaves the rest.
             let mut problems = Vec::new();
@@ -539,12 +595,18 @@ impl Core {
                 or_say(why);
                 Default::default()
             });
+            let still = core.still_have(&id, &agents_tools_off);
+            let agents_tools_still = still.unwrap_or_else(|why| {
+                or_say(Refusal(why.message));
+                Default::default()
+            });
             Ok(ProjectContext {
                 instructions,
                 skills: skills.collect(),
                 tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
                 plugins: core.shown_plugins(plugins),
                 agents_tools_off,
+                agents_tools_still,
                 problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });

@@ -993,6 +993,9 @@ impl ThreadActor {
                         if self.session_harness.as_ref() == Some(&agent) {
                             self.rests_soon = true;
                             self.rest_if_free().await;
+                            if self.session.is_some() {
+                                self.core.agent_is_late(&self.thread.id);
+                            }
                         }
                         let _ = done.send(());
                     }
@@ -1154,7 +1157,8 @@ impl ThreadActor {
     }
 
     async fn rest_if_free(&mut self) {
-        if self.rests_soon && self.can_rest() {
+        // (What it said and wasn't read yet may be that it has begun something.)
+        if self.rests_soon && self.can_rest() && self.is_silent() {
             self.stop_session().await;
         }
     }
@@ -5079,6 +5083,10 @@ impl ThreadActor {
             false => gives.given,
         };
         folders.folders = given.folders.clone();
+        folders.agent = self.thread.harness.0.clone();
+        // (It has the project's own of a name, whatever its settings say.)
+        let ours = gives.tools.iter().map(|(name, _)| name);
+        folders.without = given.without.iter().chain(ours).cloned().collect();
         if harness.takes().instructions == Some(Words::Text) {
             self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
         }
@@ -5287,7 +5295,8 @@ impl ThreadActor {
                 // would end it.
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
             }
-            self.session_given = None;
+            let given = self.session_given.take();
+            self.core.late_agent_ended(&self.thread.project_id, given);
             self.yes_not_told.append(&mut self.yes_on_its_way);
             if self.turn.is_none() {
                 self.say_not_told();
@@ -5880,7 +5889,9 @@ impl ThreadActor {
         self.say_what_ends("The agent's process ended.");
         self.core.session_pays_no_more(&self.thread.id);
         self.session = None;
-        self.session_given = None;
+        self.rests_soon = false;
+        let given = self.session_given.take();
+        self.core.late_agent_ended(&self.thread.project_id, given);
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
