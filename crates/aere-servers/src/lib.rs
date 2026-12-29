@@ -13,6 +13,7 @@
 //! - [`address`]: where a tool may be.
 //! - [`launch`]: what is to be started or reached.
 //! - `program`, `web`, `without`: the three kinds of [`Server`].
+//! - [`recipe`]: how one that came in a plugin is started.
 //! - [`check`]: trying one, as an agent would.
 //! - [`sign_in`]: the person's sign-in to one at a web address.
 //! - [`words`]: a command line's words, and what a tool says in a sentence for the person, without its keys.
@@ -22,6 +23,9 @@ pub mod check;
 mod events;
 pub mod launch;
 mod program;
+pub mod recipe;
+#[cfg(test)]
+mod recipe_tests;
 pub mod sign_in;
 #[cfg(test)]
 mod sign_in_tests;
@@ -32,6 +36,7 @@ mod without;
 pub mod words;
 
 pub use launch::Launch;
+pub use recipe::Recipe;
 pub use web::{Ask, Renew, Renewal, Wanted};
 
 use bytes::Bytes;
@@ -117,13 +122,15 @@ impl Server {
                 command,
                 args,
                 keys,
+                vars,
                 path,
                 folder,
+                secrets: _,
             } => {
                 let start = program::Start {
                     command: &command,
                     args: &args,
-                    keys,
+                    vars: vars.into_iter().chain(keys).collect(),
                     path: path.as_deref(),
                     folder,
                     secrets,
@@ -131,7 +138,7 @@ impl Server {
                 program::Program::start(name, start, env, hooks)
                     .map_or_else(Self::Without, Self::Program)
             }
-            Launch::Web { url, headers } => Self::Web(web::Web::new(url, headers, hooks)),
+            Launch::Web { url, headers, .. } => Self::Web(web::Web::new(url, headers, hooks)),
         }
     }
 

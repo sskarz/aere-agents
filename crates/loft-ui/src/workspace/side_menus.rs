@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
 //! The menus of the rows on the window's left side: a chat's and a project's. The words and their order are those of the Mac app; what only
-//! this app has is under "More".
+//! this app has is under "More", which `ui.extras` shows. Without it that is in the command bar.
 
 use super::deleting::{self, delete, delete_threads};
 use super::*;
@@ -13,20 +13,21 @@ type MenuCx<'a> = Context<'a, PopupMenu>;
 
 /// What a chat outside projects made, when it is on this computer and there is any.
 fn files_of(thread: &loft_protocol::Thread, store: &AppStore) -> Option<PathBuf> {
-    let folder = Path::new(&thread.cwd);
+    let folder = PathBuf::from(&thread.cwd);
     let is_its_own = folder.file_name().is_some_and(|n| n == thread.id.as_str());
     if store.is_elsewhere() || !is_its_own {
         return None;
     }
-    if !is_a_folder(folder) {
-        return None;
-    }
+    // A disk that takes its time doesn't hold the menu: it comes without that.
+    let (says, hears) = std::sync::mpsc::channel();
+    std::thread::spawn(move || says.send(has_files(&folder).then_some(folder)));
+    hears.recv_timeout(SOON).ok().flatten()
+}
+
+fn has_files(folder: &Path) -> bool {
     let is_seen = |entry: std::fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
-    let files = std::fs::read_dir(folder).ok()?.flatten();
-    files
-        .take(LOOKED_AT)
-        .any(is_seen)
-        .then(|| folder.to_owned())
+    is_a_folder(folder)
+        && std::fs::read_dir(folder).is_ok_and(|files| files.flatten().take(LOOKED_AT).any(is_seen))
 }
 
 /// A folder itself, not something an agent put in its place that leads elsewhere.
@@ -36,6 +37,8 @@ fn is_a_folder(path: &Path) -> bool {
 
 /// So many things in a folder are looked at before the menu comes.
 const LOOKED_AT: usize = 1_000;
+/// And waited for so long.
+const SOON: std::time::Duration = std::time::Duration::from_millis(100);
 
 const SHOW_FILES: &str = if cfg!(target_os = "macos") {
     "Show Files in Finder"
@@ -77,9 +80,15 @@ pub(super) fn chat_menu(
         if let Some(folder) = files {
             let show = PopupMenuItem::new(SHOW_FILES);
             menu = menu.item(show.on_click(move |_, _, cx| {
-                if is_a_folder(&folder) {
-                    cx.open_with_system(&folder);
-                }
+                let at = folder.clone();
+                let look = cx.background_spawn(async move { is_a_folder(&at) });
+                let folder = folder.clone();
+                cx.spawn(async move |cx| {
+                    if look.await {
+                        cx.update(|cx| cx.open_with_system(&folder));
+                    }
+                })
+                .detach();
             }));
         }
         if !is_closed {
@@ -101,7 +110,10 @@ pub(super) fn chat_menu(
             }
         };
         if !is_closed {
-            menu = menu.submenu("More", window, cx, more).separator();
+            if theme::extras(cx) {
+                menu = menu.submenu("More", window, cx, more);
+            }
+            menu = menu.separator();
             let close = to(|s, id, cx| s.close_chat(id, false, cx));
             menu = menu.item(PopupMenuItem::new("Close Chat").on_click(close));
         }
@@ -111,6 +123,31 @@ pub(super) fn chat_menu(
                 .on_click(move |_, _, cx| delete_threads(&store, vec![id.clone()], cx)),
         )
     }
+}
+
+/// "Hand to ▸" of a project's thread, as in today's app: another agent goes on with the work, in a thread of its own.
+pub(super) fn hand_to(
+    menu: PopupMenu,
+    store: &Entity<AppStore>,
+    id: &ThreadId,
+    current: &HarnessId,
+    window: &mut Window,
+    cx: &mut MenuCx,
+) -> PopupMenu {
+    let agents = store.read(cx).available_harnesses();
+    let (store, id, current) = (store.clone(), id.clone(), current.clone());
+    menu.submenu("Hand to", window, cx, move |mut sub, _, _| {
+        for &(agent, name) in &agents {
+            let (store, id) = (store.clone(), id.clone());
+            if agent != current.as_str() {
+                sub = sub.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                    let agent = HarnessId(agent.into());
+                    store.update(cx, |s, cx| s.fork_thread(id.clone(), agent, None, cx));
+                }));
+            }
+        }
+        sub
+    })
 }
 
 /// Up to the top of the list, beside the open chat, and its id to point an agent at it.
@@ -137,21 +174,23 @@ pub(super) fn pin_pane_and_id(
     let pane = PopupMenuItem::new("Open in New Pane")
         .icon(IconName::Columns2)
         .on_click(move |_, _, cx| s.update(cx, |s, cx| s.open_pane(t.clone(), cx)));
-    let raw = id.0.clone();
+    let t = id.clone();
     let copy = PopupMenuItem::new("Copy Thread ID")
         .icon(IconName::Hash)
-        .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(raw.clone()));
-            use gpui_kit::component::WindowExt as _;
-            use gpui_kit::component::notification::{Notification, NotificationType};
-            window.push_notification(
-                Notification::new()
-                    .message("Thread ID copied")
-                    .with_type(NotificationType::Success),
-                cx,
-            );
-        });
+        .on_click(move |_, window, cx| copy_id(&t, window, cx));
     menu.item(pin).item(pane).item(copy)
+}
+
+pub(crate) fn copy_id(id: &ThreadId, window: &mut Window, cx: &mut App) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(id.0.clone()));
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::{Notification, NotificationType};
+    window.push_notification(
+        Notification::new()
+            .message("Thread ID copied")
+            .with_type(NotificationType::Success),
+        cx,
+    );
 }
 
 /// A project: its ··· button's, a right-click's, and the one behind the name over its page. `rename` is for where the name stands.
@@ -270,9 +309,11 @@ pub(crate) fn project_menu(
             .item(folders)
             .item(mutes)
             .item(away)
-            .item(PopupMenuItem::new("Rename…").on_click(rename))
-            .submenu("More", window, cx, more)
-            .separator();
+            .item(PopupMenuItem::new("Rename…").on_click(rename));
+        if theme::extras(cx) {
+            menu = menu.submenu("More", window, cx, more);
+        }
+        menu = menu.separator();
         if is_open {
             let view = view.clone();
             let close = PopupMenuItem::new("Close Project").on_click(move |_, _, cx| {

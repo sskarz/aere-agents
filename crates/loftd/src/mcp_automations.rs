@@ -32,14 +32,14 @@ fn spec_properties(create: bool) -> Value {
         "name": { "type": "string", "description": "Short name; it is also each run's thread title" },
         "prompt": { "type": "string", "description": "What the agent is asked on each run. Each run is a fresh thread that sees nothing else, so it must stand alone" },
         "agent": { "type": "string", "description": "claude | codex | opencode | antigravity | kiro | copilot (default: this thread's)" },
-        "model": { "type": "string", "description": "Model id (default: this thread's). Only when the user named one" },
+        "model": { "type": "string", "description": "Model id (default: this thread's)" },
         "effort": { "type": "string", "description": "Reasoning effort (default: this thread's)" },
         "permission_mode": {
             "type": "string",
             "enum": ["read-only", "ask-all", "accept-edits", "auto", "full-access"],
             "description": "Default: this thread's. Runs start with nobody watching: a mode that asks before acting leaves them waiting for the user"
         },
-        "worktree": { "type": "boolean", "description": "Each run in a new git worktree of its own instead of the project checkout (use when runs edit files)" },
+        "worktree": { "type": "boolean", "description": "Each run in a new git worktree of its own instead of the project checkout, so that runs that edit files don't meet" },
         "reuse_thread": { "type": "boolean", "description": "Send each run as a new turn in the previous run's thread instead of starting a fresh thread every time" },
         "enabled": { "type": "boolean", "description": "false pauses it (default when creating: true)" }
     });
@@ -53,17 +53,19 @@ fn spec_properties(create: bool) -> Value {
     p
 }
 
-pub(crate) fn tools() -> Vec<Value> {
+/// Everything there is to do with automations, under the name of a tool of
+/// its own (as [`crate::mcp::browser_actions`]).
+pub(crate) fn actions() -> Vec<Value> {
     vec![
         tool(
             "list_automations",
-            "List this project's automations (prompts Agentloft runs on a schedule, each run in a new thread): id, name, prompt, project, schedule (in words too), agent settings, whether it's on, its next and last run, and the thread its last run started.",
+            "List this project's automations (prompts Aere runs on a schedule, each run in a new thread): id, name, prompt, project, schedule (in words too), agent settings, whether it's on, its next and last run, and the thread its last run started.",
             json!({}),
             &[],
         ),
         tool(
             "create_automation",
-            "Create an automation for the user: Agentloft starts a new thread with `prompt` on a schedule (local time), even when nobody is looking. Give exactly one of every_minutes, time (+ days), cron or once_at. Only when the user asks for something recurring or scheduled.",
+            "Create an automation in this project, only when the user asked for one (another project's is theirs to make): Aere starts a new thread with `prompt` on a schedule (local time), even when nobody is looking. Give exactly one of every_minutes, time (+ days), cron or once_at.",
             spec_properties(true),
             &["name", "prompt"],
         ),
@@ -75,7 +77,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "delete_automation",
-            "Delete an automation (by id or name). The threads its runs started stay. Only when the user asks.",
+            "Delete an automation (by id or name). Only when the user asked for it. The threads its runs started stay.",
             json!({ "automation": { "type": "string" } }),
             &["automation"],
         ),

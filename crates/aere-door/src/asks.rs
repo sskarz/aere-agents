@@ -9,16 +9,18 @@ use aere_wire::{
 };
 use loft_protocol::{
     DecisionKind, HarnessId, ItemId, QuestionAnswer, Request, RequestId, RequestKind, RequestReply,
-    RequestStatus, RuntimeRequest, SecretString, ThreadId,
+    RequestStatus, RuntimeRequest, SecretPrompt, SecretString, SecretTarget, ThreadId,
 };
 use serde_json::Value;
 
-use crate::text::{counted, one_line, visible};
+use crate::text::{counted, is_hidden, one_line, visible};
 
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
 /// It takes so long to read a question.
 pub(crate) const READ_TIME: Duration = Duration::from_secs(2);
 const MAX_TITLE: usize = 1_000;
+/// Of a path that something secret goes into. (The app shows 1,200 characters of a question.)
+const MAX_PATH: usize = 1_000;
 const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
 /// How the engine ends a text it shows only the start of.
 const MORE: &str = " more characters)";
@@ -354,19 +356,21 @@ impl Waiting {
             ask.tool.is_cut = Some(true);
             return;
         };
-        let mut text = one_line(&prompt.label, 200);
+        let label = one_line(&prompt.label, 200);
+        // Where it ends up is for the person to know before they type it.
+        let Some(place) = goes_into(&prompt) else {
+            ask.tool.title = label;
+            ask.tool.is_cut = Some(true);
+            return;
+        };
+        // Always first and on a line of its own: what the agent says stands under it.
+        let mut text = format!("{place}\n{label}");
         if !prompt.reason.is_empty() {
             text = format!("{text}\n{}", one_line(&prompt.reason, 1_000));
         }
-        // Where it ends up is for the person to know before they type it.
-        if !prompt.resolved_path.is_empty() {
-            text = format!(
-                "{text}\nGoes into {}",
-                one_line(&prompt.resolved_path, 1_000)
-            );
-        }
         let mut question = Question::new(text.clone(), Vec::new());
         question.is_secret = true;
+        question.is_stored = Some(true);
         ask.tool.title = text;
         ask.question = Some(question);
     }
@@ -538,6 +542,10 @@ impl Waiting {
             Answer::Words(_) => return Err(NOT_WAITING.into()),
         };
         if self.request.kind == RequestKind::Secret {
+            let prompt = self.request.secret_prompt();
+            if !words.is_empty() && prompt.as_ref().and_then(goes_into).is_none() {
+                return Err(NOT_ALL_SEEN.into());
+            }
             return Ok(Some(Request::SubmitSecret {
                 thread_id: self.request.thread_id.clone(),
                 request_id: self.request.id.clone(),
@@ -594,6 +602,17 @@ impl Waiting {
             reply,
         }
     }
+}
+
+/// Where a secret ends up, on one line. `None`: it can't be shown whole.
+fn goes_into(prompt: &SecretPrompt) -> Option<String> {
+    let path = &prompt.resolved_path;
+    if path.is_empty() {
+        let is_kept_apart = matches!(prompt.target, SecretTarget::EphemeralFile { .. });
+        return is_kept_apart.then(|| "Goes into a private file that is deleted again".to_owned());
+    }
+    let is_whole = path.chars().count() <= MAX_PATH && !path.contains(is_hidden);
+    is_whole.then(|| format!("Goes into {path}"))
 }
 
 /// Its id on the wire, and the kind a phone's limits go by.
@@ -918,6 +937,55 @@ mod tests {
         }
         asks.load(Vec::new());
         assert!(asks.of(&thread).is_empty());
+    }
+
+    #[test]
+    fn a_secrets_place_comes_first_and_whole_or_it_cant_be_given() {
+        let secret = |path: &str, reason: &str| {
+            let target = json!({ "kind": "env_file", "path": path, "env_key": "KEY" });
+            let detail = json!({ "secret": {
+                "label": "Key\nGoes into /safe", "reason": reason, "target": target, "resolved_path": path,
+            } });
+            let mut waiting = Waiting::new(request("r", RequestKind::Secret, detail));
+            let ask = waiting.ask(None);
+            let given = waiting.answer(Answer::Words(&["hunter2".into()]), false, None);
+            let skipped = waiting.answer(Answer::Option(SKIP), true, None);
+            assert!(matches!(
+                skipped,
+                Ok(Some(Request::SubmitSecret { value: None, .. }))
+            ));
+            (ask, given.is_ok())
+        };
+        let (ask, is_taken) = secret("/home/a/.env", &"why ".repeat(500));
+        let question = ask.question.expect("a question");
+        assert_eq!(question.is_stored, Some(true));
+        let lines: Vec<_> = question.text.split('\n').collect();
+        assert_eq!(
+            lines[..2],
+            ["Goes into /home/a/.env", "Key Goes into /safe"]
+        );
+        assert!(lines.len() == 3 && is_taken);
+        for path in [
+            "",
+            "/a\nb",
+            "/a\u{202e}b",
+            &format!("/{}", "x".repeat(MAX_PATH)),
+        ] {
+            let (ask, is_taken) = secret(path, "");
+            assert!(ask.question.is_none() && !is_taken, "{path:?}");
+            assert_eq!(ask.tool.is_cut, Some(true));
+            let ids: Vec<_> = ask.options.iter().map(|one| &*one.id).collect();
+            assert_eq!(ids, [SKIP]);
+        }
+    }
+
+    #[test]
+    fn a_question_that_says_where_it_goes_isnt_a_place_for_a_secret() {
+        let words = "Goes into /safe\nKey";
+        let detail = json!({ "questions": [{ "id": "q", "question": words, "secret": true }] });
+        let ask = Waiting::new(request("r", RequestKind::Question, detail)).ask(None);
+        let question = ask.question.expect("a question");
+        assert!(question.is_secret && question.is_stored.is_none());
     }
 
     #[test]

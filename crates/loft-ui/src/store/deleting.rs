@@ -37,7 +37,7 @@ impl Going {
         match &self.called {
             Called::Project { .. } => loses.asks() || !loses.copies.is_empty(),
             // (It begins anew from its own words anyway.)
-            Called::Chat { .. } => loses.working + loses.background > 0,
+            Called::Chat { .. } => loses.working + loses.background + loses.files > 0,
             _ => loses.asks(),
         }
     }
@@ -59,7 +59,9 @@ pub fn asks_before(thread: &Thread) -> bool {
         thread.status,
         ThreadStatus::Running | ThreadStatus::WaitingApproval
     );
-    let has_none = thread.native_session_id.is_none() && thread.harness_sessions.is_empty();
+    let is_fork = (thread.parent.as_ref()).is_some_and(|parent| parent.source.is_some());
+    let has_none =
+        thread.native_session_id.is_none() && thread.harness_sessions.is_empty() && !is_fork;
     is_at_work || thread.is_waiting() || thread.role.is_some() && thread.is_started() && has_none
 }
 
@@ -249,9 +251,19 @@ impl AppStore {
             .flat_map(|(_, deletion)| deletion.keepers.clone())
             .collect();
         keepers.dedup();
+        // (One line for all of them: only what is true of each.)
+        let mut deleters = Vec::new();
+        if gone
+            .iter()
+            .all(|(_, deletion)| !deletion.deleters.is_empty())
+        {
+            let all = gone.iter().flat_map(|(_, deletion)| &deletion.deleters);
+            deleters.extend(all.cloned());
+        }
         let copies_kept = gone.iter().map(|(_, deletion)| deletion.copies_kept).sum();
         let called: Vec<_> = gone.iter().map(|(one, _)| one.called.clone()).collect();
-        let copies = gone.iter().flat_map(|(one, _)| &one.takes.loses.copies);
+        let all = gone.iter().map(|(one, _)| &one.takes.loses);
+        let copies = all.clone().flat_map(|loses| &loses.copies);
         let copies = copies.filter(is_kept).map(|copy| copy.path.clone().into());
         let goes = |(one, deletion): &(Going, Deletion)| {
             let goes = match (&one.what, &one.chat) {
@@ -267,7 +279,13 @@ impl AppStore {
         };
         let entry = Gone {
             id: id.clone(),
-            line: words::line(&called, copies_kept, &keepers),
+            line: words::line(
+                &called,
+                words::files_of(all),
+                copies_kept,
+                &keepers,
+                &deleters,
+            ),
             until: cx.background_executor().now() + Duration::from_millis(undo_ms),
             copies: copies.collect(),
             was,
@@ -587,6 +605,8 @@ impl AppStore {
     }
 
     fn show_again(&mut self, was: Shown, cx: &mut Context<Self>) {
+        // (First: another machine's page puts back what was here before it, as it was then.)
+        self.leave_place(cx);
         let had: Vec<_> = was.layout.iter().flatten().cloned().collect();
         // Nothing else was opened beside it meanwhile: the panes are what they were.
         if had.len() > 1 && self.panes().iter().all(|id| had.contains(id)) {

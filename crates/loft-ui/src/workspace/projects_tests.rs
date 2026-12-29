@@ -90,14 +90,23 @@ impl Engine {
                 folders: vec![FoundFolder {
                     path: path.clone(),
                     is_git: path.contains("site"),
+                    changed_at_ms: None,
                 }],
             },
             Request::FindFolders { .. } => Response::Folders {
                 folders: vec![FoundFolder {
                     path: "/code/site".into(),
                     is_git: true,
+                    changed_at_ms: None,
                 }],
             },
+            Request::SetChatFolder {
+                folder: Some(folder),
+                ..
+            } if folder == "/broken" => {
+                let why = "That folder isn't there.";
+                return Err(ErrorBody::new(loft_protocol::ErrorCode::BadRequest, why));
+            }
             Request::SetChatFolder {
                 thread_id,
                 folder,
@@ -192,6 +201,34 @@ impl Shown<'_> {
     fn is_told(&mut self) -> usize {
         use gpui_kit::component::WindowExt as _;
         (self.cx).update(|window, cx| window.notifications(cx).len())
+    }
+
+    /// How often the engine was asked to change a chat's folder.
+    fn folder_picks(&self, engine: &Rc<RefCell<Engine>>) -> usize {
+        let is_pick = |r: &&Request| matches!(r, Request::SetChatFolder { .. });
+        engine.borrow().asked.iter().filter(is_pick).count()
+    }
+
+    /// The messages sent in this chat since it was asked last.
+    fn words_sent(&self, chat: &str) -> Vec<String> {
+        let words = built::sent().into_iter().filter_map(|r| match r {
+            Request::SendMessage {
+                thread_id, text, ..
+            } if thread_id == id(chat) => Some(text),
+            _ => None,
+        });
+        words.collect()
+    }
+
+    /// Opens the menu of a row and presses these keys in it.
+    fn picks_in_menu(&mut self, row: &'static str, keys: &str) {
+        let at = self.hovers(row);
+        let (button, modifiers) = (gpui::MouseButton::Right, gpui::Modifiers::default());
+        self.cx.simulate_mouse_down(at, button, modifiers);
+        self.cx.simulate_mouse_up(at, button, modifiers);
+        self.draws();
+        self.cx.simulate_keystrokes(keys);
+        self.draws();
     }
 
     fn folder_now(&self) -> Option<String> {
@@ -424,7 +461,7 @@ fn a_folder_nobody_can_look_at_is_asked_about_once(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppContext) {
-    use crate::items::built::{arrives, is_on_its_way, sent};
+    use crate::items::built::{arrives, is_on_its_way};
     let mut app = Shown::new(cx);
     let engine = app.works_on(vec![]);
     app.opens("blank");
@@ -436,17 +473,76 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
         s.set_chat_folder(id("blank"), Some("/papers".into()), None, cx)
     });
     app.draws();
+    built::sent();
     app.cx.simulate_keystrokes("enter");
     app.draws();
-    let has_sent = || {
-        let is_message = |r: &Request| matches!(r, Request::SendMessage { .. });
-        sent().iter().any(is_message)
+    let sent = built::sent();
+    let is_message = |r: &Request| matches!(r, Request::SendMessage { .. });
+    assert!(!sent.iter().any(is_message));
+    let drafts = |sent: Vec<Request>| -> Vec<String> {
+        let texts = sent.into_iter().filter_map(|r| match r {
+            Request::SetDraft { text, .. } => Some(text),
+            _ => None,
+        });
+        texts.collect()
     };
-    assert!(!has_sent());
-    assert_eq!(app.message("blank").trim(), "look around");
+    // Whoever quits now finds it there again.
+    assert_eq!(drafts(sent), ["look around"]);
+    // It has left the box: what is typed now is for later, and another chat may be shown.
+    assert_eq!(app.message("blank").trim(), "");
+    app.cx.simulate_input("not yet");
+    app.waits(1_000);
+    assert_eq!(drafts(built::sent()), ["look around\n\nnot yet"]);
+    app.store.update(app.cx, |s, cx| s.new_chat(None, cx));
+    app.draws();
+    assert_eq!(app.folder_picks(&engine), 1, "that chat isn't an empty one");
+    built::sent();
     arrives();
     app.is_told_all(&engine);
-    assert!(has_sent());
+    assert_eq!(app.words_sent("blank"), ["look around"]);
+    assert_eq!(app.message("blank").trim(), "not yet");
+    // The draft went with the message: what is in the box is kept anew.
+    app.waits(1_000);
+    assert_eq!(drafts(built::sent()), ["not yet"]);
+}
+
+/// All that is sent before it is there begins the chat, and it comes back when the chat can't work there.
+#[gpui::test]
+fn what_waits_for_a_folder_goes_as_one_or_comes_back(cx: &mut TestAppContext) {
+    use crate::items::built::{arrives, is_on_its_way};
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    let sends_two = |app: &mut Shown, folder: &str| {
+        app.waits(2_000);
+        is_on_its_way();
+        app.store.update(app.cx, |s, cx| {
+            s.set_chat_folder(id("blank"), Some(folder.into()), None, cx)
+        });
+        for words in ["one", "two"] {
+            app.cx.simulate_input(words);
+            app.cx.simulate_keystrokes("enter");
+            app.draws();
+        }
+        built::sent();
+        arrives();
+        app.is_told_all(&engine);
+    };
+    sends_two(&mut app, "/broken");
+    assert!(app.words_sent("blank").is_empty());
+    assert_eq!(app.message("blank").trim(), "one\n\ntwo");
+    app.cx.simulate_keystrokes("secondary-a backspace");
+    sends_two(&mut app, "/papers");
+    assert_eq!(app.words_sent("blank"), ["one\n\ntwo"]);
+    // The engine keeps no order: the draft may be written down after its message went.
+    app.store.update(app.cx, |s, _| {
+        let mut chats = s.workspace.threads.iter_mut();
+        let chat = chats.find(|t| t.id == id("blank")).unwrap();
+        chat.draft = Some("one\n\ntwo".into());
+    });
+    app.waits(1_000);
+    let is_emptied = |r: &Request| matches!(r, Request::SetDraft { text, .. } if text.is_empty());
+    assert!(built::sent().iter().any(is_emptied));
 }
 
 #[gpui::test]
@@ -512,10 +608,17 @@ fn only_one_real_folder_can_be_dropped(cx: &mut TestAppContext) {
     std::fs::write(&file, "words").unwrap();
     app.works_on(vec![]);
     let can = |app: &mut Shown, paths: &[std::path::PathBuf]| {
-        let drop = |view: &mut WorkspaceView, cx: &mut Context<WorkspaceView>| {
-            view.folder_drop(paths, cx).is_some()
-        };
-        app.view.update(app.cx, drop)
+        built::sent();
+        app.view.update_in(app.cx, |view, window, cx| {
+            let paths = gpui::ExternalPaths(paths.iter().cloned().collect());
+            view.drop_folders(&paths, window, cx)
+        });
+        app.draws();
+        let has_sheet = app.has_sheet();
+        app.cx.simulate_keystrokes("escape");
+        app.waits(500);
+        assert!(!app.has_sheet());
+        has_sheet
     };
     assert!(can(&mut app, std::slice::from_ref(&one)));
     assert!(!can(&mut app, std::slice::from_ref(&file)));
@@ -668,4 +771,28 @@ fn the_folder_picked_last_counts(cx: &mut TestAppContext) {
     assert_eq!(app.folder_now().as_deref(), Some("/code/site"));
     let is_placing = |s: &AppStore, _: &App| s.is_placing(&id("blank"));
     assert!(!app.store.read_with(app.cx, is_placing));
+}
+
+#[gpui::test]
+fn a_projects_notifications_are_muted_and_come_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works_on(vec![project("Garden", &[])]);
+    for (is_muted, now) in [(false, true), (true, false)] {
+        app.store.update(app.cx, |s, cx| {
+            s.workspace.projects[0].is_muted = is_muted;
+            cx.notify();
+        });
+        app.draws();
+        built::sent();
+        // (From the end: Delete, Rename, Archive, Mute.)
+        app.picks_in_menu("project Garden", "up up up up enter");
+        let sent = built::sent().into_iter().filter_map(|r| match r {
+            Request::MuteProject {
+                project_id,
+                is_muted,
+            } => Some((project_id.0, is_muted)),
+            _ => None,
+        });
+        assert_eq!(sent.collect::<Vec<_>>(), [("Garden".to_owned(), now)]);
+    }
 }

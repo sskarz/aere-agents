@@ -71,6 +71,16 @@ pub struct Loses {
     /// Threads' own copies of the project with changes that aren't committed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<UnsavedCopy>,
+    /// Files in the folder that was made for the chat alone. They go with it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub files: u32,
+    /// There are more files than that.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_more_files: bool,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl Loses {
@@ -83,8 +93,8 @@ impl Loses {
             || self.unsaved > told.unsaved
     }
 
-    /// Whether the person is asked before a chat or thread goes. One's files
-    /// are kept in any case.
+    /// Whether the person is asked before a chat or thread goes. (What isn't
+    /// committed in a thread's copy is kept in any case.)
     pub fn asks(&self) -> bool {
         self.working > 0 || self.coordinator_works || self.background > 0 || self.unsaved > 0
     }
@@ -99,6 +109,10 @@ pub struct UnsavedCopy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u32>,
     pub title: String,
+    /// Which of the project's folders it is a copy of, if the thread works in
+    /// several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     /// Where it is, as long as Undo is there.
     pub path: String,
     pub files: u32,
@@ -127,6 +141,10 @@ pub struct Deletion {
     /// The agents that keep their own copy of a chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keepers: Vec<HarnessId>,
+    /// The agents that are asked to delete their own copy once Undo is over,
+    /// and are known to do it. Only if that goes for every copy there is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleters: Vec<HarnessId>,
 }
 
 #[cfg(test)]

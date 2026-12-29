@@ -59,7 +59,14 @@ impl Repo {
     }
 
     fn settle(&self, copy: &Path, keep: bool, told: Option<String>) -> Option<Kept> {
-        settle(&self.root(), copy, &self.kept(), keep, told)
+        let copy = OwnCopy {
+            repo: self.root(),
+            dir: copy.to_owned(),
+            branch: String::new(),
+            base: String::new(),
+            part: None,
+        };
+        settle(&copy, &self.kept(), keep, told)
     }
 }
 
@@ -157,6 +164,19 @@ fn a_folder_that_isnt_the_projects_worktree_is_left_alone() {
         std::os::unix::fs::symlink(&folder, &link).unwrap();
         assert!(repo.settle(&link, false, None).is_some());
         assert!(folder.join("a").exists() && link.symlink_metadata().is_ok());
+        // Not even if that is a copy, but another thread's.
+        let others = repo.copy("others", &["new.txt"]);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&others, &link).unwrap();
+        for keep in [true, false] {
+            assert!(repo.settle(&link, keep, None).unwrap().is_problem);
+        }
+        let list = git(&repo.root(), &["worktree", "list"]);
+        assert!(
+            list.contains("/others ") && !list.contains("/link "),
+            "{list}"
+        );
+        assert!(others.join("new.txt").exists());
     }
 }
 
@@ -173,6 +193,7 @@ fn a_kept_folder_has_a_name_every_system_takes() {
 fn the_first_problem_is_said_and_the_rest_counted() {
     let kept = |path: &str, is_problem| Kept {
         path: path.into(),
+        what: THREADS,
         because: "couldn't be moved".into(),
         is_problem,
     };
@@ -181,6 +202,7 @@ fn the_first_problem_is_said_and_the_rest_counted() {
         folder: String::new(),
         keep: true,
         told: HashMap::new(),
+        files: FilesTold::default(),
         kept: Vec::new(),
     };
     assert_eq!(copies.notice(), None);
@@ -206,6 +228,8 @@ struct Told {
     takes: Takes,
     /// The chats it was asked to delete.
     asked: Vec<String>,
+    /// The chats it was started to go on from in a new one.
+    forked: Vec<String>,
 }
 
 /// The fake agent, with own copies of its chats.
@@ -216,9 +240,13 @@ impl Harness for Agent {
         HarnessId(HarnessId::FAKE.into())
     }
     fn capabilities(&self) -> Capabilities {
-        FakeHarness.capabilities()
+        Capabilities {
+            native_fork: true,
+            ..FakeHarness.capabilities()
+        }
     }
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        lock(&self.0).forked.extend(cfg.fork_from.clone());
         FakeHarness.open_session(cfg)
     }
     fn keeps_chats(&self) -> bool {
@@ -293,6 +321,35 @@ impl Machine {
         core
     }
 
+    /// A folder of the person's, with git or without.
+    fn folder(&self, name: &str, has_git: bool) -> String {
+        let at = self.dir.path().join(name);
+        if has_git {
+            make_repo(&at);
+        } else {
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("a.txt"), "one\n").unwrap();
+        }
+        let at = loft_config::canonicalize(&at).unwrap();
+        at.to_string_lossy().into_owned()
+    }
+
+    /// Everything that was kept, by its path in there.
+    fn all_kept(&self) -> Vec<String> {
+        let days = std::fs::read_dir(self.kept()).into_iter().flatten();
+        let mut kept: Vec<_> = days
+            .flat_map(|day| std::fs::read_dir(day.unwrap().path()).unwrap())
+            .map(|one| one.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        kept
+    }
+
+    fn kept_at(&self, name: &str) -> PathBuf {
+        let mut days = std::fs::read_dir(self.kept()).unwrap();
+        days.next().unwrap().unwrap().path().join(name)
+    }
+
     async fn project(&self, core: &Arc<Core>) -> ProjectId {
         let path = self.dir.path().join("work").to_string_lossy().into_owned();
         let add = Request::AddProject { path, name: None };
@@ -331,6 +388,34 @@ impl Machine {
         }
         id
     }
+}
+
+/// A fork of `chat` that works in the same folder.
+async fn fork(core: &Arc<Core>, chat: &ThreadId) -> Thread {
+    let fork = Request::ForkThread {
+        thread_id: chat.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    match core.handle(fork).await.unwrap() {
+        Response::Forked { thread, .. } => thread,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A chat outside projects, with a folder of its own.
+async fn own_chat(core: &Arc<Core>) -> Thread {
+    let new = Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
+    };
+    let Response::Thread { thread } = core.handle(new).await.unwrap() else {
+        panic!("no chat")
+    };
+    write(core, &thread.id, "hello").await;
+    core.load_thread(&thread.id).unwrap()
 }
 
 async fn write(core: &Arc<Core>, chat: &ThreadId, text: &str) {
@@ -602,6 +687,41 @@ async fn what_an_agent_keeps_is_said_once() {
     );
 }
 
+/// Only what is known, and true of every copy that there is.
+#[tokio::test]
+async fn it_is_said_before_that_the_agents_own_goes_too() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let fake = HarnessId(HarnessId::FAKE.into());
+    let id = machine.chat(&core, &project, "hello").await;
+    let first = delete(&core, chat(&id), true).await;
+    assert!(first.deleters.is_empty(), "nobody knows yet");
+    ends(&core, &project).await;
+    drop(core.deleting.asks.lock().await);
+    // From then on it is known.
+    let id = machine.chat(&core, &project, "hello").await;
+    let second = delete(&core, chat(&id), true).await;
+    assert_eq!(second.deleters, std::slice::from_ref(&fake));
+    undo(&core, &second).await.unwrap();
+    // Another chat goes on with the same one: it stays.
+    let other = machine.chat(&core, &project, "hello").await;
+    let session = core.load_thread(&id).unwrap().native_session_id;
+    let mut thread = core.load_thread(&other).unwrap();
+    thread.native_session_id = session;
+    thread.harness_sessions.clear();
+    core.commit(vec![Event::ThreadUpdated { thread }]).unwrap();
+    let third = delete(&core, chat(&id), true).await;
+    assert!(third.deleters.is_empty());
+    ends(&core, &project).await;
+    drop(core.deleting.asks.lock().await);
+    assert_eq!(machine.asked().len(), 1);
+    // One that can't any more.
+    core.deleting_saved(|saved| (saved.keeps.insert(fake.to_string(), true), true));
+    let last = delete(&core, chat(&other), true).await;
+    assert_eq!((last.deleters, last.keepers), (vec![], vec![fake]));
+}
+
 #[tokio::test]
 async fn an_agent_that_doesnt_start_is_asked_three_times() {
     let machine = Machine::new();
@@ -841,6 +961,9 @@ async fn a_project_goes_with_all_that_is_its_own() {
     let odd = machine.in_copy(&core, &project, "odd.txt").await;
     let copies = [&clean, &dirty, &odd].map(|id| copy_of(&core, id));
     git(&copies[2], &["checkout", "-q", "--detach"]);
+    let repo = machine.dir.path().join("work").display().to_string();
+    let done = lands(&repo, &copies[0]);
+    assert!(refs(&repo) > 0);
     let takes = look_at(&core, &what).await;
     assert_eq!((takes.threads, takes.has_coordinator), (4, false));
     assert_eq!(takes.keepers, [HarnessId(HarnessId::FAKE.into())]);
@@ -868,6 +991,7 @@ async fn a_project_goes_with_all_that_is_its_own() {
     let there = core.with_store(|s| s.project_even_aside(&project));
     assert!(there.unwrap().is_none());
     assert!(copies.iter().all(|copy| !copy.exists()));
+    assert!(refs(&repo) == 0 && !has_branch(&repo, &done));
     // The folder is the person's, and more than files stays.
     assert!(machine.dir.path().join("work/a.txt").exists());
     let folder = std::fs::read_dir(machine.kept()).unwrap().next().unwrap();
@@ -981,4 +1105,723 @@ async fn automations_of_a_deleted_project_rest() {
     assert_eq!(automations(), 0);
     undo(&core, &deletion).await.unwrap();
     assert_eq!(automations(), 1);
+}
+
+// MARK: Where several things meet
+
+fn picked(folder: &str) -> loft_protocol::PickedFolder {
+    loft_protocol::PickedFolder {
+        path: folder.into(),
+        own_copy: None,
+    }
+}
+
+async fn thread_in(core: &Arc<Core>, new: Request) -> Thread {
+    let Response::Thread { thread } = core.handle(new).await.unwrap() else {
+        panic!("no thread")
+    };
+    write(core, &thread.id, "hello").await;
+    core.load_thread(&thread.id).unwrap()
+}
+
+fn bench_of(thread: &Thread) -> PathBuf {
+    match &thread.workspace {
+        ThreadWorkspace::Workbench { path, .. } => path.into(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn worktrees(repo: &str) -> usize {
+    let list = git(Path::new(repo), &["worktree", "list"]);
+    list.lines().count()
+}
+
+/// Work is done in `copy`, and gets into the branch it is from. Its own.
+fn lands(repo: &str, copy: &Path) -> String {
+    std::fs::write(copy.join("done.txt"), "done").unwrap();
+    git(copy, &["add", "."]);
+    git(copy, &["commit", "-qm", "done"]);
+    let branch = git(copy, &["branch", "--show-current"]);
+    git(Path::new(repo), &["merge", "-q", "--ff-only", &branch]);
+    branch
+}
+
+fn has_branch(repo: &str, branch: &str) -> bool {
+    loft_git::worktree::has_branch(Path::new(repo), branch)
+}
+
+/// What is remembered of threads in there.
+fn refs(repo: &str) -> usize {
+    let all = git(Path::new(repo), &["for-each-ref", loft_git::REF_PREFIX]);
+    all.lines().count()
+}
+
+/// A thread that works in several folders has a copy of each that has git.
+#[tokio::test]
+async fn a_thread_in_several_folders_goes_with_all_its_copies() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let (app, site) = (machine.folder("app", true), machine.folder("site", true));
+    let notes = machine.folder("notes", false);
+    let new = Request::NewProject {
+        name: "All".into(),
+        folders: [&app, &site, &notes].map(|f| picked(f)).into(),
+        icon: None,
+    };
+    let Response::Project { project } = core.handle(new).await.unwrap() else {
+        panic!("no project")
+    };
+    let project = project.id;
+    let new = || Request::CreateThread {
+        project_id: project.clone(),
+        harness: HarnessId(HarnessId::FAKE.into()),
+        title: None,
+    };
+
+    // With nothing of its own in it, all of it goes but the person's folders.
+    let clean = thread_in(&core, new()).await;
+    assert_eq!((worktrees(&app), worktrees(&site)), (2, 2));
+    let done = lands(&app, &bench_of(&clean).join("app"));
+    assert!(
+        look_at(&core, &chat(&clean.id))
+            .await
+            .loses
+            .copies
+            .is_empty()
+    );
+    delete(&core, chat(&clean.id), true).await;
+    assert!(bench_of(&clean).exists(), "nothing yet");
+    ends(&core, &project).await;
+    assert!(!bench_of(&clean).exists() && !machine.kept().exists());
+    for repo in [&app, &site] {
+        assert_eq!((worktrees(repo), refs(repo)), (1, 0));
+    }
+    assert!(!has_branch(&app, &done));
+
+    // What is only in there is told, and kept.
+    let busy = thread_in(&core, new()).await;
+    let bench = bench_of(&busy);
+    std::fs::write(bench.join("app/wip.txt"), "mine").unwrap();
+    std::fs::write(bench.join("notes/new.txt"), "mine").unwrap();
+    std::fs::create_dir(bench.join("plans")).unwrap();
+    std::fs::write(bench.join("plans/a.md"), "mine").unwrap();
+    std::fs::write(bench.join("plans/b.md"), "mine").unwrap();
+    let copies = look_at(&core, &chat(&busy.id)).await.loses.copies;
+    let told: Vec<_> = (copies.iter())
+        .map(|copy| (copy.part.as_deref(), copy.files, copy.always_kept))
+        .collect();
+    assert_eq!(told, [(Some("app"), 1, false), (None, 2, true)]);
+    let deletion = delete(&core, chat(&busy.id), true).await;
+    assert_eq!(deletion.copies_kept, 2);
+    ends(&core, &project).await;
+    assert!(!bench.exists());
+    let name = bench.file_name().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(machine.all_kept(), [name.clone(), format!("{name}-app")]);
+    let kept = machine.kept_at(&format!("{name}-app"));
+    assert_eq!(git(&kept, &["status", "--porcelain"]), "?? wip.txt");
+    let beside = machine.kept_at(&name);
+    assert!(beside.join("plans/b.md").exists());
+    assert!(beside.join("notes").symlink_metadata().is_err());
+    assert!(Path::new(&notes).join("new.txt").exists());
+    assert_eq!(worktrees(&site), 1);
+
+    // With the project, and without its copies.
+    let last = thread_in(&core, new()).await;
+    let fork = Request::ForkThread {
+        thread_id: last.id.clone(),
+        harness: None,
+        share_workspace: false,
+        at_turn: None,
+    };
+    let Response::Forked { thread: fork, .. } = core.handle(fork).await.unwrap() else {
+        panic!("no fork")
+    };
+    assert!(refs(&app) > 0 && refs(&site) > 0);
+    let done = lands(&site, &bench_of(&last).join("site"));
+    std::fs::write(bench_of(&last).join("site/wip.txt"), "mine").unwrap();
+    let project_id = project.clone();
+    delete(&core, Doomed::Project { project_id }, false).await;
+    ends(&core, &project).await;
+    assert!(!bench_of(&last).exists() && !bench_of(&fork).exists());
+    assert_eq!(machine.all_kept().len(), 2);
+    // (The kept copy is one still.)
+    assert_eq!((worktrees(&app), refs(&app)), (2, 0));
+    assert_eq!((worktrees(&site), refs(&site)), (1, 0));
+    assert!(!has_branch(&site, &done));
+    for folder in [&app, &site, &notes] {
+        assert!(Path::new(folder).join("a.txt").exists());
+    }
+}
+
+/// One of its copies isn't what the repository says: all of it stays.
+#[tokio::test]
+async fn a_workbench_that_git_cant_read_stays_where_it_is() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let mut news = core.subscribe();
+    let (app, site) = (machine.folder("app", true), machine.folder("site", true));
+    let new = Request::NewProject {
+        name: "All".into(),
+        folders: vec![picked(&app), picked(&site)],
+        icon: None,
+    };
+    let Response::Project { project } = core.handle(new).await.unwrap() else {
+        panic!("no project")
+    };
+    let new = Request::CreateThread {
+        project_id: project.id.clone(),
+        harness: HarnessId(HarnessId::FAKE.into()),
+        title: None,
+    };
+    let thread = thread_in(&core, new).await;
+    let bench = bench_of(&thread);
+    std::fs::write(bench.join("app/.git"), "gitdir: /nowhere\n").unwrap();
+    std::fs::write(bench.join("app/wip.txt"), "mine").unwrap();
+    std::fs::write(bench.join("plan.md"), "mine").unwrap();
+    delete(&core, chat(&thread.id), true).await;
+    ends(&core, &project.id).await;
+    let (_, said) = settled(&mut news).await;
+    assert!(
+        said.contains(&*bench.join("app").to_string_lossy()),
+        "{said}"
+    );
+    assert!(bench.join("app/wip.txt").exists() && bench.join("plan.md").exists());
+}
+
+struct Bench {
+    repo: Repo,
+    parts: Vec<WorkbenchPart>,
+}
+
+/// A workbench with one copy and a link, made by hand.
+impl Bench {
+    fn new() -> Self {
+        let repo = Repo::new();
+        let copy = loft_protocol::PartCopy {
+            repo: repo.root().display().to_string(),
+            branch: String::new(),
+            base: String::new(),
+        };
+        let part = |name: &str, copy| WorkbenchPart {
+            name: name.into(),
+            folder: String::new(),
+            copy,
+        };
+        let parts = vec![part("app", Some(copy)), part("notes", None)];
+        std::fs::create_dir(repo.root().with_file_name("notes")).unwrap();
+        Self { repo, parts }
+    }
+
+    fn at(&self, name: &str, files: &[&str]) -> PathBuf {
+        let bench = self.repo.root().with_file_name(name);
+        std::fs::create_dir(&bench).unwrap();
+        self.repo.copy(&format!("{name}/app"), files);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bench.with_file_name("notes"), bench.join("notes")).unwrap();
+        bench
+    }
+
+    /// All of it goes, with nothing said before.
+    fn settle(&self, bench: &Path) -> Vec<Kept> {
+        let copy = OwnCopy {
+            repo: self.repo.root(),
+            dir: bench.join("app"),
+            branch: String::new(),
+            base: String::new(),
+            part: Some("app".into()),
+        };
+        let kept = self.repo.kept();
+        let app = settle(&copy, &kept, false, None);
+        // Nothing of it waits in there to be deleted.
+        if app.is_none() && workbenches::is_real(bench) {
+            for left in std::fs::read_dir(bench).unwrap().flatten() {
+                let name = left.file_name().into_string().unwrap();
+                assert!(!name.contains(".removing-"), "{name}");
+            }
+        }
+        let rest = settle_bench(bench, &self.parts, &kept, false);
+        app.into_iter().chain(rest).collect()
+    }
+}
+
+#[test]
+fn an_empty_folder_beside_the_copies_is_nobodys_work() {
+    let made = Bench::new();
+    let bench = made.at("bench", &[]);
+    std::fs::create_dir_all(bench.join("tmp/deep")).unwrap();
+    assert_eq!(made.settle(&bench), []);
+    assert!(!bench.exists() && !made.repo.kept().exists());
+}
+
+/// A link stands where the thread worked, and leads to where another does.
+#[cfg(unix)]
+#[test]
+fn another_threads_workbench_isnt_taken_for_this_ones() {
+    let made = Bench::new();
+    let (bench, others) = (made.at("bench", &[]), made.at("others", &["new.txt"]));
+    std::fs::rename(&bench, bench.with_file_name("moved")).unwrap();
+    std::os::unix::fs::symlink(&others, &bench).unwrap();
+    let kept = made.settle(&bench);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].is_problem && kept[0].path == bench);
+    assert!(others.join("app/new.txt").exists());
+    assert!(others.join("notes").symlink_metadata().is_ok());
+}
+
+/// An agent made one more copy beside the thread's own.
+#[test]
+fn a_worktree_beside_the_copies_isnt_torn_from_its_repository() {
+    let made = Bench::new();
+    let bench = made.at("bench", &[]);
+    let other = bench.join("other");
+    let path = other.display().to_string();
+    git(
+        &bench.join("app"),
+        &["worktree", "add", "-q", "--detach", &path],
+    );
+    std::fs::write(other.join("new.txt"), "mine").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-qm", "mine"]);
+    let kept = made.settle(&bench);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!((&kept[0].path, kept[0].is_problem), (&bench, false));
+    git(&made.repo.root(), &["worktree", "prune"]);
+    assert_eq!(git(&other, &["log", "-1", "--format=%s"]), "mine");
+    // One that knows nothing of where it is goes with the files.
+    let bench = made.at("second", &[]);
+    make_repo(&bench.join("cloned"));
+    let kept = made.settle(&bench);
+    assert_eq!(kept[0].path, made.repo.kept().join("second"));
+    assert_eq!(git(&kept[0].path.join("cloned"), &["status", "-s"]), "");
+}
+
+/// Two that work in one folder are over at the same moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_that_go_at_once_one_is_the_last() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.in_copy(&core, &project, "new.txt").await;
+    let copy = copy_of(&core, &id);
+    let fork = Request::ForkThread {
+        thread_id: id.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    let Response::Forked { thread: fork, .. } = core.handle(fork).await.unwrap() else {
+        panic!("no fork")
+    };
+    for id in [&id, &fork.id] {
+        delete(&core, chat(id), true).await;
+    }
+    ends(&core, &project).await;
+    assert!(!copy.exists());
+    assert_eq!(machine.all_kept().len(), 1);
+}
+
+/// Its copy is of the folder it was made from, wherever its project is now.
+#[tokio::test]
+async fn a_copy_is_looked_for_in_the_folder_it_is_from() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let (one, two) = (machine.folder("one", true), machine.folder("two", true));
+    // A chat outside projects, in a folder the person picked.
+    let new = || Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+        folder: Some(one.clone()),
+        own_copy: true,
+    };
+    let clean = thread_in(&core, new()).await;
+    let busy = thread_in(&core, new()).await;
+    let project = busy.project_id.clone();
+    std::fs::write(copy_of(&core, &busy.id).join("wip.txt"), "mine").unwrap();
+    let copies = look_at(&core, &chat(&busy.id)).await.loses.copies;
+    assert_eq!((copies.len(), copies[0].files), (1, 1));
+    let done = lands(&one, &copy_of(&core, &clean.id));
+    for id in [&clean.id, &busy.id] {
+        delete(&core, chat(id), true).await;
+    }
+    ends(&core, &project).await;
+    assert_eq!((machine.all_kept().len(), worktrees(&one)), (1, 2));
+    assert!(!has_branch(&one, &done) && refs(&one) == 0);
+    assert!(!Path::new(&clean.cwd).exists() && !Path::new(&busy.cwd).exists());
+
+    // A project's thread from before it had another folder.
+    let new = Request::NewProject {
+        name: "Moves".into(),
+        folders: vec![loft_protocol::PickedFolder {
+            own_copy: Some(true),
+            ..picked(&two)
+        }],
+        icon: None,
+    };
+    let Response::Project { project } = core.handle(new).await.unwrap() else {
+        panic!("no project")
+    };
+    let new = Request::CreateThread {
+        project_id: project.id.clone(),
+        harness: HarnessId(HarnessId::FAKE.into()),
+        title: None,
+    };
+    let thread = thread_in(&core, new).await;
+    let edit = Request::EditProject {
+        project_id: project.id.clone(),
+        name: None,
+        folders: Some(vec![picked(&one)]),
+        over: None,
+        icon: None,
+    };
+    core.handle(edit).await.unwrap();
+    let done = lands(&two, &copy_of(&core, &thread.id));
+    std::fs::write(copy_of(&core, &thread.id).join("wip.txt"), "mine").unwrap();
+    let project_id = project.id.clone();
+    let what = Doomed::Project { project_id };
+    assert_eq!(look_at(&core, &what).await.loses.copies.len(), 1);
+    delete(&core, what, false).await;
+    ends(&core, &project.id).await;
+    assert!(!Path::new(&thread.cwd).exists());
+    assert_eq!((worktrees(&two), refs(&two)), (1, 0));
+    assert!(!has_branch(&two, &done));
+}
+
+/// Two chats that work in the folder that was made for the first.
+#[tokio::test]
+async fn a_chats_own_folder_goes_with_the_last_who_works_in_it() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let new = Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
+    };
+    let first = thread_in(&core, new).await;
+    let fork = Request::ForkThread {
+        thread_id: first.id.clone(),
+        harness: None,
+        share_workspace: false,
+        at_turn: None,
+    };
+    let Response::Forked { thread: fork, .. } = core.handle(fork).await.unwrap() else {
+        panic!("no fork")
+    };
+    assert_eq!(fork.cwd, first.cwd);
+    let file = Path::new(&first.cwd).join("mine.txt");
+    std::fs::write(&file, "mine").unwrap();
+    let archive = Request::ArchiveThread {
+        thread_id: fork.id.clone(),
+        force: false,
+    };
+    core.handle(archive).await.unwrap();
+    delete(&core, chat(&first.id), true).await;
+    ends(&core, &first.project_id).await;
+    assert!(!is_stored(&core, &first.id) && file.exists());
+    delete(&core, chat(&fork.id), true).await;
+    ends(&core, &first.project_id).await;
+    assert!(!Path::new(&first.cwd).exists());
+}
+
+/// Whatever the person allowed in a project is counted, and gone with it.
+#[tokio::test]
+async fn what_was_allowed_in_a_project_goes_with_it() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let (project, other) = (machine.project(&core).await, machine.folder("other", true));
+    let add = Request::AddProject {
+        path: other,
+        name: None,
+    };
+    let Response::Project { project: other } = core.handle(add).await.unwrap() else {
+        panic!("no project")
+    };
+    let agent = HarnessId(HarnessId::FAKE.into());
+    let brought = [loft_harness::Brought {
+        file: ".mcp.json".into(),
+        name: "db".into(),
+        what: "db".into(),
+        whole: Some("db".into()),
+        is_cut: false,
+    }];
+    let mut on = Vec::new();
+    for id in [&project, &other.id] {
+        let thread = machine.chat(&core, id, "hello").await;
+        let works_on = core.works_on(&core.load_thread(&thread).unwrap());
+        let allow = Request::AllowCommands {
+            project_id: id.clone(),
+            thread_id: Some(thread),
+            commands: vec!["make test".into(), "make".into()],
+        };
+        core.handle(allow).await.unwrap();
+        core.approve_files(&works_on, &agent, &brought);
+        core.approve_setup(&works_on, "make deps");
+        on.push(works_on);
+    }
+    // (As the next daemon reads it.)
+    let core = machine.start(FOREVER);
+    let project_id = project.clone();
+    let what = Doomed::Project { project_id };
+    assert_eq!(look_at(&core, &what).await.allowed, 4);
+    delete(&core, what, true).await;
+    ends(&core, &project).await;
+    let core = machine.start(FOREVER);
+    for (on, is_there) in on.iter().zip([false, true]) {
+        assert_eq!(core.is_allowed(on, "make"), is_there);
+        assert_eq!(core.files_approved(on, &agent, &brought), is_there);
+        assert_eq!(core.setup_approved(on, "make deps"), is_there);
+    }
+}
+
+// MARK: What the second reader found
+
+/// A fork reads the chat it is from only with its first message.
+#[tokio::test]
+async fn a_fork_goes_on_from_a_chat_that_is_gone() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let session = core.load_thread(&id).unwrap().native_session_id.unwrap();
+    let first = fork(&core, &id).await;
+    // One of a fork that hasn't begun, and one that never will.
+    let second = fork(&core, &first.id).await;
+    let third = fork(&core, &id).await;
+    let kinds = [&first, &second, &third].map(|t| t.parent.as_ref().unwrap().kind);
+    assert_eq!(kinds, [loft_protocol::ForkKind::Native; 3]);
+    assert_eq!(look_at(&core, &chat(&first.id)).await.loses.unsaved, 0);
+
+    delete(&core, chat(&id), true).await;
+    // Out of sight or gone, it is the same.
+    write(&core, &first.id, "And then?").await;
+    ends(&core, &project).await;
+    write(&core, &second.id, "And then?").await;
+    assert_eq!(
+        lock(&machine.told).forked,
+        [session.clone(), session.clone()]
+    );
+    core.ask_agents(&[], false).await;
+    assert!(machine.asked().is_empty(), "the third may still begin");
+
+    // Also in the next daemon.
+    core.shutdown().await;
+    drop(core);
+    let core = machine.start(FOREVER);
+    core.spawn_deletions().await.unwrap();
+    assert!(machine.asked().is_empty());
+    write(&core, &third.id, "And then?").await;
+    assert_eq!(lock(&machine.told).forked.last(), Some(&session));
+    // Nothing needs it any more.
+    until("the agent is asked", || machine.asked().contains(&session)).await;
+    assert_eq!(machine.asked().len(), 1);
+    let begun = core.load_thread(&third.id).unwrap();
+    assert!(begun.parent.unwrap().source.is_none());
+}
+
+/// One that never begins doesn't keep it for ever.
+#[tokio::test]
+async fn what_only_a_deleted_fork_would_have_read_goes_too() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let session = core.load_thread(&id).unwrap().native_session_id.unwrap();
+    let fork = fork(&core, &id).await;
+    // The first one is still there, and its agent's chat with it.
+    let look = look_at(&core, &chat(&fork.id)).await;
+    assert!(look.keepers.is_empty() && !look.loses.asks());
+    delete(&core, chat(&id), true).await;
+    ends(&core, &project).await;
+    core.ask_agents(&[], false).await;
+    assert!(machine.asked().is_empty());
+    delete(&core, chat(&fork.id), true).await;
+    ends(&core, &project).await;
+    until("the agent is asked", || {
+        machine.asked() == [session.clone()]
+    })
+    .await;
+}
+
+/// The folder made for a chat goes with it, if the person knows what is in
+/// it.
+#[tokio::test]
+async fn files_in_a_chats_own_folder_are_named_before_they_go() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let empty = own_chat(&core).await;
+    let project = empty.project_id.clone();
+    let loses = look_at(&core, &chat(&empty.id)).await.loses;
+    assert_eq!((loses.files, loses.has_more_files), (0, false));
+    delete(&core, chat(&empty.id), true).await;
+    ends(&core, &project).await;
+    assert!(!Path::new(&empty.cwd).exists());
+
+    let named = own_chat(&core).await;
+    let folder = PathBuf::from(&named.cwd);
+    std::fs::create_dir(folder.join("site")).unwrap();
+    std::fs::write(folder.join("notes.md"), "mine").unwrap();
+    std::fs::write(folder.join("site/index.html"), "mine").unwrap();
+    assert_eq!(look_at(&core, &chat(&named.id)).await.loses.files, 2);
+    let deletion = delete(&core, chat(&named.id), true).await;
+    undo(&core, &deletion).await.unwrap();
+    assert!(folder.join("site/index.html").exists());
+    delete(&core, chat(&named.id), true).await;
+    ends(&core, &project).await;
+    assert!(!folder.exists() && !machine.kept().exists());
+
+    // Its agent went on in the background, and made another one.
+    let mut news = core.subscribe();
+    let grows = own_chat(&core).await;
+    std::fs::write(Path::new(&grows.cwd).join("one.txt"), "mine").unwrap();
+    delete(&core, chat(&grows.id), true).await;
+    std::fs::write(Path::new(&grows.cwd).join("two.txt"), "mine").unwrap();
+    ends(&core, &project).await;
+    let (_, said) = settled(&mut news).await;
+    let is_said = "A chat's folder got more files after you were asked, so it's kept in ";
+    assert!(said.starts_with(is_said), "{said}");
+    assert!(!Path::new(&grows.cwd).exists());
+    assert!(machine.kept_at("hello").join("two.txt").exists());
+}
+
+/// Old archived chats go by themselves, but not files that nobody was asked
+/// about.
+#[tokio::test]
+async fn files_of_old_archived_chats_are_kept_and_the_person_is_told_where() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    core.window_listens();
+    let mut news = core.subscribe();
+    let mut old = Vec::new();
+    for file in [None, Some("one.txt"), Some("two.txt")] {
+        let mut chat = own_chat(&core).await;
+        if let Some(file) = file {
+            std::fs::write(Path::new(&chat.cwd).join(file), "mine").unwrap();
+        }
+        chat.status = ThreadStatus::Archived;
+        chat.updated_at_ms = 1;
+        let is_old = Event::ThreadUpdated {
+            thread: chat.clone(),
+        };
+        core.commit(vec![is_old]).unwrap();
+        old.push(chat);
+    }
+    core.config
+        .write()
+        .unwrap()
+        .threads
+        .delete_archived_after_days = 7;
+    assert_eq!(core.delete_expired_archived().await, 3);
+    assert!(old.iter().all(|chat| !Path::new(&chat.cwd).exists()));
+    assert_eq!(machine.all_kept(), ["hello", "hello-2"]);
+    let (_, said) = settled(&mut news).await;
+    assert!(said.starts_with("A chat's folder has files in it, so it's kept in "));
+    assert!(said.ends_with(" 1 more is kept too."), "{said}");
+}
+
+/// A new daemon wouldn't know that this one hadn't said it yet.
+#[tokio::test]
+async fn what_is_kept_is_said_before_another_daemon_takes_over() {
+    let machine = Machine::new();
+    let core = machine.start(Duration::from_millis(100));
+    let mut news = core.subscribe();
+    let grows = own_chat(&core).await;
+    delete(&core, chat(&grows.id), true).await;
+    std::fs::write(Path::new(&grows.cwd).join("one.txt"), "mine").unwrap();
+    core.wait_for_undo().await;
+    let mut has_said = false;
+    while let Ok(new) = news.try_recv() {
+        has_said |=
+            matches!(new, BusMsg::Event(e) if matches!(e.event, Event::DeleteSettled { .. }));
+    }
+    assert!(has_said && !Path::new(&grows.cwd).exists());
+}
+
+/// Whoever lets another daemon take over leaves the person their Undo.
+#[tokio::test]
+async fn an_open_undo_is_waited_for() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let short = Duration::from_millis(100);
+    let is_free = async || {
+        tokio::time::timeout(short, core.wait_for_undo())
+            .await
+            .is_ok()
+    };
+    assert!(is_free().await);
+    let deletion = delete(&core, chat(&id), true).await;
+    assert!(!is_free().await);
+    let wait = tokio::spawn({
+        let core = core.clone();
+        async move { core.wait_for_undo().await }
+    });
+    undo(&core, &deletion).await.unwrap();
+    tokio::time::timeout(HUNG, wait).await.unwrap().unwrap();
+    assert_eq!(listed(&core), std::slice::from_ref(&id));
+    delete(&core, chat(&id), true).await;
+    assert!(!is_free().await);
+    ends(&core, &project).await;
+    assert!(is_free().await);
+}
+
+/// It is gone for good while git still makes its copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_is_being_made_goes_with_its_thread() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let repo = machine.dir.path().join("work");
+    let (begun, goes_on) = (
+        machine.dir.path().join("begun"),
+        machine.dir.path().join("go"),
+    );
+    std::fs::write(repo.join(".gitattributes"), "*.slow filter=slow\n").unwrap();
+    std::fs::write(repo.join("a.slow"), "one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "slow"]);
+    let waits = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; cat",
+        begun.display(),
+        goes_on.display()
+    );
+    git(&repo, &["config", "filter.slow.smudge", &waits]);
+
+    let id = machine.chat(&core, &project, "").await;
+    let set = Request::SetThreadWorkspace {
+        thread_id: id.clone(),
+        worktree: true,
+        base: None,
+    };
+    core.handle(set).await.unwrap();
+    let send = Request::SendMessage {
+        thread_id: id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    };
+    let sends = tokio::spawn({
+        let core = core.clone();
+        async move { core.handle(send).await }
+    });
+    until("git makes it", || begun.exists()).await;
+    delete(&core, chat(&id), true).await;
+    let over = tokio::spawn({
+        let (core, project) = (core.clone(), project.clone());
+        async move { ends(&core, &project).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&goes_on, "").unwrap();
+    over.await.unwrap();
+    let _ = tokio::time::timeout(HUNG, sends)
+        .await
+        .expect("it is answered");
+    assert!(!is_stored(&core, &id));
+    assert_eq!(worktrees(&repo.to_string_lossy()), 1);
+    let left = std::fs::read_dir(machine.dir.path().join("home/worktrees"));
+    let left = left.into_iter().flatten().flatten();
+    let left: Vec<_> = left
+        .flat_map(|project| std::fs::read_dir(project.path()).into_iter().flatten())
+        .map(|copy| copy.unwrap().file_name())
+        .filter(|name| !name.to_string_lossy().contains(".removing-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }

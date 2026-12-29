@@ -87,7 +87,7 @@ pub(super) fn new_menu(
 }
 
 /// An empty chat there, unless nothing can be started there now: then that is said.
-fn new_chat(store: &Entity<AppStore>, machine: &str, cx: &mut App) {
+pub(in crate::workspace) fn new_chat(store: &Entity<AppStore>, machine: &str, cx: &mut App) {
     store.update(cx, |s, cx| {
         let Some(there) = s.other_machines.get(machine) else {
             if machine == HERE {

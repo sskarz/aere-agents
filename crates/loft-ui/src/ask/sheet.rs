@@ -6,8 +6,8 @@
 //! Keys: a number or ↑ ↓ only puts the mark on a choice, Return picks the marked one, any other key takes the mark away, so typing meant for
 //! something else never answers. ⌘Return sends what is picked or typed. ← → are ‹ ›. Esc stops the turn.
 
-use super::AskForm;
 use super::run::{Step, split_recommended};
+use super::{AskForm, Goes};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
@@ -38,7 +38,7 @@ const COMES: Duration = Duration::from_millis(160);
 /// A number so soon after other typing belongs to that ("use option 2").
 const TYPING: Duration = Duration::from_millis(500);
 /// A row that agents could make as long as they like shows so many characters.
-const TEXT: usize = 1200;
+pub(crate) const TEXT: usize = 1200;
 const LABEL: usize = 200;
 const DETAIL: usize = 400;
 const HEADER: usize = 80;
@@ -456,7 +456,64 @@ impl AskForm {
         self.stepped(from, step, window, cx);
     }
 
+    /// Which question it is, and of how many.
+    fn place(&self) -> (usize, usize) {
+        match &self.among {
+            Some(among) => (among.at, among.count),
+            None => (self.run.at(), self.run.count()),
+        }
+    }
+
+    fn is_last(&self) -> bool {
+        let (at, count) = self.place();
+        at + 1 >= count
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.place().0 > 0
+    }
+
+    fn can_go_on(&self, own: &str) -> bool {
+        match &self.among {
+            Some(among) => among.was_asked && !self.is_last(),
+            None => self.run.can_go_on(own),
+        }
+    }
+
+    /// To the question before or after it, which that machine shows then.
+    fn turn_there(&mut self, back: bool, cx: &mut Context<Self>) {
+        let chat = self.request.thread_id.clone();
+        let (Some(among), Some((machine, chat))) = (&self.among, chat.is_there()) else {
+            return;
+        };
+        let act = loft_protocol::MachineAct::Move {
+            chat: chat.into(),
+            request: among.request.clone(),
+            back,
+        };
+        self.sent = true;
+        self.open_again(cx);
+        let form = cx.weak_entity();
+        self.store.update(cx, |s, cx| {
+            s.act_there(machine, act, cx, move |s, result, cx| {
+                let Err(why) = result else { return };
+                s.fail(why, cx);
+                _ = form.update(cx, |form, cx| {
+                    form.sent = false;
+                    cx.notify();
+                });
+            });
+        });
+        cx.notify();
+    }
+
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.among.is_some() {
+            if self.can_go_back() && !self.sent {
+                self.turn_there(true, cx);
+            }
+            return;
+        }
         let from = self.run.at();
         if self.sent || self.run.back().is_none() {
             return;
@@ -470,8 +527,15 @@ impl AskForm {
 
     fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let own = self.own(cx);
-        if self.sent || !self.run.can_go_on(&own) {
+        if self.sent || !self.can_go_on(&own) {
             return;
+        }
+        if self.among.is_some() {
+            // Changed since: that is the answer now, as below.
+            return match self.run.words(&own).is_empty() {
+                true => self.turn_there(false, cx),
+                false => self.press_send(window, cx),
+            };
         }
         let from = self.run.at();
         let words = self.run.words(&own);
@@ -492,8 +556,10 @@ impl AskForm {
     fn mark(&mut self, option: Option<usize>, cx: &mut Context<Self>) {
         self.marked = option;
         if let Some(option) = option {
-            // (The question's own words are the first there.)
-            self.rows.scroll_to_item(option + 1);
+            // (The question's own words are the first there, or the second.)
+            let goes = (self.among.as_ref()).map_or(Goes::Open, |among| among.goes);
+            let before = 1 + usize::from(matches!(goes, Goes::ToAgent | Goes::ToTool));
+            self.rows.scroll_to_item(option + before);
         }
         cx.notify();
     }
@@ -561,7 +627,7 @@ impl AskForm {
         if self.run.was_asked() && question.secret {
             return vec!["› keeps your earlier answer".into()];
         }
-        let send = match self.run.is_last() {
+        let send = match self.is_last() {
             true => "to send",
             false => "to go on",
         };
@@ -594,7 +660,7 @@ impl AskForm {
         let title = words_on_a_line(&question.question, TEXT);
         let topic = words_on_a_line(&question.header, HEADER);
         let own = self.own(cx);
-        let count = self.run.count();
+        let (at, count) = self.place();
         let asker = div()
             .min_w_0()
             .truncate()
@@ -635,9 +701,9 @@ impl AskForm {
                     .when(topic != title, |d| d.child(topic)),
             )
             .when(count > 1, |d| {
-                let place = format!("{} of {count}", self.run.at() + 1);
-                let back = arrow_button(IconName::ChevronLeft, self.run.can_go_back(), p);
-                let on = arrow_button(IconName::ChevronRight, self.run.can_go_on(&own), p);
+                let place = format!("{} of {count}", at + 1);
+                let back = arrow_button(IconName::ChevronLeft, self.can_go_back(), p);
+                let on = arrow_button(IconName::ChevronRight, self.can_go_on(&own), p);
                 #[cfg(all(test, feature = "test-support"))]
                 let (back, on) = (
                     back.debug_selector(|| "question back".into()),
@@ -849,7 +915,7 @@ impl AskForm {
         let id = &self.request.id;
         let is_multi = self.run.question().is_some_and(|q| q.multi_select);
         let count = self.run.words(&own).len();
-        let verb = match self.run.is_last() {
+        let verb = match self.is_last() {
             true => "Send",
             false => "Next",
         };
@@ -939,7 +1005,28 @@ impl AskForm {
         if !has_keys {
             self.marked = None;
         }
-        let text = without_marks(&words_on_a_line(&question.question, TEXT));
+        // (Where another machine puts a secret is a line of its own. What the agent says doesn't run on from it.)
+        let goes = (self.among.as_ref()).map_or(Goes::Open, |among| among.goes);
+        let its_words = || without_marks(&words_on_a_line(&question.question, TEXT));
+        let lines: Vec<String> = match goes {
+            Goes::Stored => (question.question.split('\n'))
+                .map(|line| words_on_a_line(line, TEXT))
+                .collect(),
+            _ => vec![its_words()],
+        };
+        // Said by us, before words that may say something else.
+        let to_agent = match goes {
+            Goes::ToAgent => Some("Goes to the agent"),
+            Goes::ToTool => Some("Goes to the agent\u{2019}s tool"),
+            Goes::Stored | Goes::Open => None,
+        };
+        let to_agent = to_agent.map(|words| {
+            (div().flex_none().px(px(1.)).pb(px(2.)))
+                .debug_selector(|| "goes to the agent".into())
+                .text_size(px(12.))
+                .text_color(p.muted_foreground)
+                .child(words)
+        });
         let hint = self.fitting(self.hints(has_keys, in_field, &question), window);
         let mut rows = v_flex()
             .id(SharedString::from(format!("ask-rows-{}", self.request.id)))
@@ -947,12 +1034,21 @@ impl AskForm {
             .max_h(most)
             .overflow_y_scroll()
             .track_scroll(&self.rows)
+            .children(to_agent)
             .child(
                 crate::ink::title(17.)
                     .flex_none()
                     .px(px(1.))
                     .pb(px(5.))
-                    .child(text),
+                    .children(lines.into_iter().enumerate().map(|(at, line)| {
+                        let line = div().w_full().child(line);
+                        line.when(goes == Goes::Stored && at == 0, |d| {
+                            d.debug_selector(|| "where it goes".into())
+                                .font_family(p.mono.clone())
+                                .text_size(p.mono_size)
+                                .not_italic()
+                        })
+                    })),
             );
         for option in 0..question.options.len() {
             rows = rows.child(self.choice(option, &question, paint, p, cx));
@@ -984,7 +1080,8 @@ impl AskForm {
             .child(self.header(&question, p, cx))
             .child(rows.mt(px(4.)))
             .child(self.footer(hint, p, cx).mt(px(6.)));
-        let behind = (self.run.count() - self.run.at() - 1).min(BEHIND);
+        let (at, count) = self.place();
+        let behind = (count.saturating_sub(at + 1)).min(BEHIND);
         let sheets = div()
             .relative()
             .w_full()

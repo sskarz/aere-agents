@@ -156,9 +156,12 @@ fn is_agents_own(at: &Path) -> bool {
 
 /// What lies in the workbench that Aere didn't put there and no agent keeps for itself.
 pub(crate) fn loose_files(bench: &Path, parts: &[WorkbenchPart]) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(bench) else {
-        return Vec::new();
-    };
+    find_loose(bench, parts).unwrap_or_default()
+}
+
+/// The same, or why that can't be told.
+pub(crate) fn find_loose(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Result<Vec<PathBuf>> {
+    let entries: Vec<_> = std::fs::read_dir(bench)?.collect::<Result<_, _>>()?;
     let own = |path: &Path| {
         let name = path.file_name().and_then(|n| n.to_str());
         name == Some(".DS_Store")
@@ -166,11 +169,67 @@ pub(crate) fn loose_files(bench: &Path, parts: &[WorkbenchPart]) -> Vec<PathBuf>
                 .any(|p| name == Some(p.name.as_str()) && (p.copy.is_some() || is_link(path)))
             || (!is_link(path) && is_agents_own(path))
     };
-    let mut loose: Vec<PathBuf> = (entries.flatten().map(|e| e.path()))
+    let mut loose: Vec<PathBuf> = (entries.iter().map(|e| e.path()))
         .filter(|path| !own(path))
         .collect();
     loose.sort();
-    loose
+    Ok(loose)
+}
+
+/// What was put into a workbench beside the project's folders, with all that is in it.
+#[derive(Default)]
+pub(crate) struct Beside {
+    pub files: u32,
+    /// It was too much to look through.
+    pub has_more: bool,
+    /// git remembers where something in there is: it can't be moved like files.
+    pub is_known_to_git: bool,
+}
+
+/// So much of it is looked through.
+const MAX_BESIDE: u32 = 50_000;
+
+/// (No link is followed.)
+pub(crate) fn look_beside(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Result<Beside> {
+    let mut look = find_loose(bench, parts)?;
+    let mut found = Beside::default();
+    let mut seen = 0;
+    while let Some(at) = look.pop() {
+        seen += 1;
+        if seen > MAX_BESIDE {
+            found.has_more = true;
+            break;
+        }
+        let is_dir = at.symlink_metadata()?.is_dir();
+        if at.file_name().is_some_and(|name| name == ".git") {
+            // (A repository of its own knows only the worktrees it has.)
+            found.is_known_to_git |= !is_dir || at.join("worktrees").exists();
+            found.files += 1;
+        } else if is_dir {
+            for entry in std::fs::read_dir(&at)? {
+                look.push(entry?.path());
+            }
+        } else {
+            found.files += 1;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the workbench itself is there still, and no link that somebody put in its place.
+pub(crate) fn is_real(bench: &Path) -> bool {
+    std::fs::symlink_metadata(bench).is_ok_and(|is| is.is_dir())
+}
+
+/// Takes the links to the project's folders out of a workbench, before anything else of it goes: nothing that comes after may lead out of here.
+pub(crate) fn unlink_all(bench: &Path, parts: &[WorkbenchPart]) -> std::io::Result<()> {
+    for part in parts.iter().filter(|p| p.copy.is_none()) {
+        let at = bench.join(&part.name);
+        if is_link(&at) {
+            unlink(&at)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether there is work in it that is nowhere else.
@@ -432,13 +491,7 @@ pub(crate) fn remove(
         })
         .collect();
     if bench.exists() {
-        // The links first: nothing that comes after may lead out of here.
-        for part in parts.iter().filter(|p| p.copy.is_none()) {
-            let at = bench.join(&part.name);
-            if is_link(&at) {
-                unlink(&at)?;
-            }
-        }
+        unlink_all(bench, parts)?;
         wt::set_aside(bench)?;
     }
     for (part, landed) in parts.iter().zip(landed) {

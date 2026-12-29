@@ -693,6 +693,7 @@ impl Harness for AcpHarness {
         Takes {
             instructions,
             skills,
+            plugins: false,
             // Or it says that it doesn't.
             folders: true,
         }
@@ -807,9 +808,7 @@ impl Harness for AcpHarness {
         let cwd = loft_config::ask_dir()?;
         let mut probe = AcpProbe::spawn(&binary, &args, env, &cwd, self.auth_hint)?;
         let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
-        // Not only named: `false` and `null` are a no.
-        let can = init.pointer("/agentCapabilities/sessionCapabilities/delete");
-        if !can.is_some_and(serde_json::Value::is_object) {
+        if !earlier::deletes(&init) {
             return Ok(None);
         }
         let mut done = Vec::new();

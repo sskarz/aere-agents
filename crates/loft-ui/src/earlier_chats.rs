@@ -5,7 +5,7 @@
 use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::{self, Palette};
-use crate::workspace::deleting::delete_threads;
+use crate::workspace::deleting::{delete_threads, title as delete_title};
 use crate::workspace::{WorkspaceView, harness_name, tilde_path_str};
 use crate::{ink, items};
 use aere_ink::Corners;
@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
+use web_time::Instant;
 
 const LEAST_WIDTH: f32 = 200.;
 const LEAST_WIDTH_SEARCHING: f32 = 264.;
@@ -82,6 +83,8 @@ pub(crate) struct EarlierChats {
     from: Option<ThreadId>,
     chats: Vec<EarlierChat>,
     next: Option<String>,
+    /// The agent can delete its own copy of a deleted chat.
+    deletes_copies: bool,
     /// The first page came.
     is_listed: bool,
     loading: bool,
@@ -141,6 +144,7 @@ impl EarlierChats {
             from: None,
             chats: Vec::new(),
             next: None,
+            deletes_copies: false,
             is_listed: false,
             loading: false,
             error: None,
@@ -226,7 +230,12 @@ impl EarlierChats {
     fn hears(&mut self, more: bool, answer: Result<Response, ErrorBody>, cx: &mut Context<Self>) {
         match answer {
             Ok(Response::EarlierChats { page }) => {
-                let EarlierPage { chats, next } = page;
+                let EarlierPage {
+                    chats,
+                    next,
+                    deletes_copies,
+                } = page;
+                self.deletes_copies = deletes_copies;
                 if !more {
                     self.chats.clear();
                     self.widths.clear();
@@ -493,7 +502,7 @@ impl EarlierChats {
         });
     }
 
-    /// Takes a chat off the list, or back onto it.
+    /// Deletes a chat, or brings it back.
     fn hides(
         &mut self,
         chat: EarlierChat,
@@ -506,6 +515,7 @@ impl EarlierChats {
             harness: harness.clone(),
             id: chat.id.clone(),
             hidden,
+            at_agent: true,
         };
         if hidden {
             self.chats.retain(|other| other.id != chat.id);
@@ -513,6 +523,9 @@ impl EarlierChats {
             self.changed(cx);
         }
         let window = window.window_handle();
+        let deletes = self.deletes_copies;
+        // (The engine counts from when it is asked, however late it answers.)
+        let until = cx.background_executor().now() + UNDO;
         request_in(&self.store, body, cx, move |this, answer, cx| {
             if let Err(err) = &answer {
                 let why = err.message.clone();
@@ -523,7 +536,8 @@ impl EarlierChats {
                 let list = cx.entity();
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| {
-                        says_deleted(list, harness, chat, window, cx);
+                        let said = said_of(&chat.title, harness_name(&harness), deletes);
+                        says_deleted(list, harness, chat, said, until, window, cx);
                     });
                 });
                 return;
@@ -573,7 +587,7 @@ impl EarlierChats {
         }
         let (this, that) = (list.clone(), chat.clone());
         menu = menu.item(
-            PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+            PopupMenuItem::new("Rename Chat…").on_click(move |_, window, cx| {
                 let (this, that) = (this.clone(), that.clone());
                 // After the menu gave the keys back.
                 window.defer(cx, move |window, cx| asks_name(this, that, window, cx));
@@ -585,14 +599,15 @@ impl EarlierChats {
         });
         if let Some(thread) = listed {
             let this = list.clone();
-            menu = menu.item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
+            menu = menu.item(PopupMenuItem::new("Close Chat").on_click(move |_, _, cx| {
                 let store = this.read(cx).store.clone();
                 store.update(cx, |store, cx| store.set_done(thread.id.clone(), true, cx));
             }));
         }
         let (this, that) = (list.clone(), chat.clone());
+        let delete = (thread.as_ref()).map_or_else(|| "Delete Chat".to_owned(), delete_title);
         menu.separator()
-            .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
+            .item(PopupMenuItem::new(delete).on_click(move |_, window, cx| {
                 let Some(thread) = &thread else {
                     this.update(cx, |this, cx| this.hides(that.clone(), true, window, cx));
                     return;
@@ -857,29 +872,42 @@ fn asks_name(list: Entity<EarlierChats>, chat: EarlierChat, window: &mut Window,
     });
 }
 
-/// "Deleted “Fix the build”. Codex keeps its own copy.", with Undo for a while.
-fn says_deleted(
-    list: Entity<EarlierChats>,
-    harness: HarnessId,
-    chat: EarlierChat,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    use gpui_kit::component::notification::Notification;
-    let agent = harness_name(&harness);
-    let shown = items::single_line(&chat.title, SAID_CHARS);
+/// "Deleted “Fix the build”. Codex deletes its own copy too.", or that the
+/// agent keeps it.
+pub(crate) fn said_of(title: &str, agent: &str, deletes: bool) -> String {
+    let shown = items::single_line(title, SAID_CHARS);
     let first = if shown.is_empty() {
         "Deleted the chat".to_owned()
     } else {
         format!("Deleted “{shown}”")
     };
+    if deletes {
+        format!("{first}. {agent} deletes its own copy too.")
+    } else {
+        format!("{first}. {agent} keeps its own copy.")
+    }
+}
+
+/// Says so, with Undo for a while.
+fn says_deleted(
+    list: Entity<EarlierChats>,
+    harness: HarnessId,
+    chat: EarlierChat,
+    said: String,
+    until: Instant,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::notification::Notification;
     let key = SharedString::from(chat.id.clone());
-    let note = Notification::new()
+    let left = until.saturating_duration_since(cx.background_executor().now());
+    let mut note = Notification::new()
         .id1::<DeletedToast>(key.clone())
-        .message(format!("{first}. {agent} keeps its own copy."))
+        .message(said)
         // (Not over the list, which is still open.)
-        .placement(gpui_kit::Anchor::BottomRight)
-        .action(move |_, _, cx| {
+        .placement(gpui_kit::Anchor::BottomRight);
+    if !left.is_zero() {
+        note = note.action(move |_, _, cx| {
             let (list, harness, chat) = (list.clone(), harness.clone(), chat.clone());
             let note = cx.entity().downgrade();
             let undo = Button::new("undo-delete").small().ghost().label("Undo");
@@ -895,16 +923,26 @@ fn says_deleted(
                         harness: harness.clone(),
                         id: chat.id.clone(),
                         hidden: false,
+                        at_agent: true,
                     };
-                    store.update(cx, |store, cx| store.request(body, cx, |_, _, _| {}));
+                    store.update(cx, |store, cx| {
+                        store.request_result(body, cx, |store, answer, cx| {
+                            if let Err(err) = answer {
+                                store.toast_error(err.message, cx);
+                            }
+                        });
+                    });
                 }
                 let _ = note.update(cx, |note, cx| note.dismiss(window, cx));
             })
         });
+    }
     window.push_notification(note, cx);
     window
         .spawn(cx, async move |cx| {
-            cx.background_executor().timer(UNDO).await;
+            // (One that came too late for Undo is still read.)
+            let shown = left.max(Duration::from_secs(2));
+            cx.background_executor().timer(shown).await;
             let _ = cx.update(|window, cx| {
                 window.remove_notification1::<DeletedToast>(key, cx);
             });

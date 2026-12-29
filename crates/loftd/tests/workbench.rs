@@ -664,8 +664,30 @@ impl Bridge {
         serde_json::from_str(&reply).unwrap()
     }
 
-    /// Call a tool; its result.
+    /// Call a tool as agents are offered it (`device_tap` is an action of
+    /// `device`); its result.
     async fn tool(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let automation = || {
+            let one = name.strip_suffix("_automation");
+            one.or_else(|| name.strip_suffix("_automations"))
+        };
+        let (tool, action) = if name == "browser_execute" {
+            return self.by_name(name, arguments).await;
+        } else if let Some(action) = name.strip_prefix("browser_") {
+            ("browser_act", action)
+        } else if let Some(action) = name.strip_prefix("device_") {
+            ("device", action)
+        } else if let Some(action) = automation() {
+            ("automation", action)
+        } else {
+            return self.by_name(name, arguments).await;
+        };
+        let call = serde_json::json!({ "action": action, "args": arguments });
+        self.by_name(tool, call).await
+    }
+
+    /// Call the tool with this very name; its result.
+    async fn by_name(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
         let reply = self
             .rpc(serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
             .await;
@@ -731,7 +753,33 @@ async fn agents_drive_the_browser_through_the_mcp_bridge() {
     let list = bridge
         .rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
         .await;
-    assert!(list["result"]["tools"].as_array().unwrap().len() >= 12);
+    // Few, and of the browser only these: an agent carries them in every
+    // request.
+    let listed = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names[..7],
+        [
+            "browser_execute",
+            "browser_act",
+            "device",
+            "automation",
+            "secret",
+            "read_chat",
+            "get_thread_diff"
+        ]
+    );
+    let old = |name: &&str| name.starts_with("browser_") || name.starts_with("device_");
+    assert_eq!(
+        names.iter().filter(|name| old(name)).count(),
+        2,
+        "{names:?}"
+    );
+    // What they take is told when asked for.
+    let help = bridge.by_name("device", serde_json::json!({})).await;
+    assert_eq!(help["isError"], false, "{help}");
+    let help = help["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(help.contains("\ntap {x, y, hold_ms?, id}\n"), "{help}");
     let nav = bridge
         .tool(
             "browser_navigate",
@@ -746,6 +794,28 @@ async fn agents_drive_the_browser_through_the_mcp_bridge() {
             .contains("No browser at"),
         "{nav}"
     );
+    // Agents that know the tools as they were get the same answers.
+    for (name, args, says) in [
+        (
+            "browser_navigate",
+            serde_json::json!({"url": "https://example.com"}),
+            "No browser at",
+        ),
+        ("list_automations", serde_json::json!({}), "[]"),
+        ("request_secret", serde_json::json!({}), "label is required"),
+        ("delete_secret", serde_json::json!({}), "path is required"),
+        // What isn't an object has an answer too.
+        ("secret", serde_json::json!("Key"), "label is required"),
+        (
+            "browser_act",
+            serde_json::json!([]),
+            "`?`: may be left out.",
+        ),
+    ] {
+        let reply = bridge.by_name(name, args).await;
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(says), "{name}: {reply}");
+    }
     let threads = bridge.tool("list_threads", serde_json::json!({})).await;
     assert_ne!(threads["isError"], true, "{threads}");
 
@@ -806,8 +876,15 @@ async fn agents_use_devices_through_the_mcp_bridge() {
     failed(&tap, "boot it first");
     failed(
         &bridge.tool("device_tap", json!({"x": 1, "y": 1})).await,
+        "tap needs `id`",
+    );
+    // An agent that knows it by its old name gets the same answers.
+    failed(
+        &bridge.by_name("device_tap", json!({"x": 1, "y": 1})).await,
         "id is required",
     );
+    let tap = json!({"id": id, "x": 10, "y": 10});
+    failed(&bridge.by_name("device_tap", tap).await, "boot it first");
 
     // Booting waits until it runs, and the thread's windows are told an
     // agent is using it.
@@ -1161,6 +1238,15 @@ async fn agents_pinch_fold_and_change_settings_through_the_mcp_bridge() {
                 json!({"id": id, "appearance": "light", "volume": 3}),
             )
             .await,
+        "set takes no `volume`",
+    );
+    failed(
+        &bridge
+            .by_name(
+                "device_set",
+                json!({"id": id, "appearance": "light", "volume": 3}),
+            )
+            .await,
         "Unknown setting `volume`",
     );
     failed(
@@ -1170,7 +1256,7 @@ async fn agents_pinch_fold_and_change_settings_through_the_mcp_bridge() {
                 json!({"id": id, "appearance": "light", "network": "maybe"}),
             )
             .await,
-        "network is on or off",
+        "`network` of set has to be true or false.",
     );
     assert_eq!(phone.log().len(), before);
 
@@ -1339,7 +1425,7 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
     let (code, said, _) = cli(&["tap", &id, "195", "211"]).await;
     assert_eq!(
         (code, said.trim()),
-        (Some(0), "Done. Take a new screenshot to see the result.")
+        (Some(0), "Done. Your latest screenshot is from before this.")
     );
     let touch = |phase, x, y| FakeEvent::Input(DeviceInput::Touch { phase, x, y });
     assert_eq!(
@@ -2079,6 +2165,8 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
         .tool("browser_snapshot", serde_json::json!({"tab": "nope"}))
         .await;
     assert_eq!(missing["isError"], true, "{missing}");
+    let why = missing["content"][0]["text"].as_str().unwrap();
+    assert!(why.contains("no browser tab `nope`"), "{missing}");
 
     // Every window showing the thread hears of the agent's tab.
     let docs = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2180,6 +2268,113 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
     env.daemon.shutdown().await;
 }
 
+/// The person's phone, and the apps on any device, are asked about, however
+/// the agent's tool is called.
+#[tokio::test]
+async fn an_action_on_a_device_is_asked_about_as_ever() {
+    use loft_core::devices::fake::{FakeBackend, FakeEvent};
+    use serde_json::json;
+    let phone = Arc::new(FakeBackend::phone("FAKE-USB", false));
+    let ios = Arc::new(FakeBackend::new(
+        loft_protocol::DevicePlatform::Ios,
+        Duration::ZERO,
+    ));
+    let mut env = setup_with(vec![phone.clone(), ios.clone()]).await;
+    let thread = fake_thread(&env).await;
+    env.client
+        .request(Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(PermissionMode::AcceptEdits),
+            id: None,
+            agent: None,
+        })
+        .await
+        .unwrap();
+    env.client.subscribe(Topic::Thread(thread.id.clone()));
+    let mut bridge = Bridge::start(&env, &thread.id).await;
+    let id = ios.id();
+    let booted = bridge.tool("device_boot", json!({ "id": id })).await;
+    assert_eq!(booted["isError"], false, "{booted}");
+    for (action, args) in [
+        ("tap", json!({ "id": phone.id(), "x": 1, "y": 1 })),
+        (
+            "app",
+            json!({ "id": id, "action": "uninstall", "app": "com.example.App" }),
+        ),
+    ] {
+        let call = json!({ "action": action, "args": args });
+        let (refused, asked) = tokio::join!(
+            bridge.by_name("device", call),
+            answer_agent_ask(&env.client, &mut env.rx, DecisionKind::Deny),
+        );
+        assert_eq!(refused["isError"], true, "{action} {asked:?}: {refused}");
+    }
+    assert_eq!(phone.log(), []);
+    assert_eq!(ios.log(), [FakeEvent::Boot]);
+    bridge.stop().await;
+    env.daemon.shutdown().await;
+}
+
+/// `secret` from the agent's call to the file: the value reaches the file and
+/// nobody else.
+#[tokio::test]
+async fn a_secret_goes_into_its_file_and_nowhere_else() {
+    use loft_protocol::{RequestKind, SecretString};
+    use serde_json::json;
+    const VALUE: &str = "made-up-7f3a";
+    let mut env = setup().await;
+    let thread = fake_thread(&env).await;
+    env.client.subscribe(Topic::Thread(thread.id.clone()));
+    let mut bridge = Bridge::start(&env, &thread.id).await;
+    let mut heard = String::new();
+    // The next secret that is asked for, given (or not).
+    let mut answer = async |value: Option<&str>| {
+        loop {
+            let ClientEvent::Event { event, .. } = next(&mut env.rx).await else {
+                continue;
+            };
+            heard.push_str(&serde_json::to_string(&event).unwrap());
+            let Event::RequestOpened { request } = event.event else {
+                continue;
+            };
+            assert_eq!(request.kind, RequestKind::Secret);
+            let submit = Request::SubmitSecret {
+                thread_id: request.thread_id,
+                request_id: request.id,
+                value: value.map(SecretString::new),
+            };
+            env.client.request(submit).await.unwrap();
+            return;
+        }
+    };
+    let call = json!({ "label": "Key", "delete": "" });
+    let (given, ()) = tokio::join!(bridge.by_name("secret", call), answer(Some(VALUE)));
+    assert_eq!(given["isError"], false, "{given}");
+    assert!(!given.to_string().contains(VALUE), "{given}");
+    let said = given["content"][0]["text"].as_str().unwrap();
+    let said: serde_json::Value = serde_json::from_str(said).unwrap();
+    let file = said["target"]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), VALUE);
+
+    // A file of the project isn't one it may delete.
+    let mine = env.repo.join("mine.txt");
+    std::fs::write(&mine, "mine").unwrap();
+    let refused = bridge.by_name("secret", json!({ "delete": mine })).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(mine.exists());
+    let gone = bridge.by_name("secret", json!({ "delete": file })).await;
+    assert_eq!(gone["isError"], false, "{gone}");
+    assert!(!std::path::Path::new(file).exists());
+
+    let call = json!({ "label": "Key", "path": "key.txt" });
+    let (declined, ()) = tokio::join!(bridge.by_name("secret", call), answer(None));
+    assert_eq!(declined["isError"], true, "{declined}");
+    assert!(!env.repo.join("key.txt").exists());
+    assert!(!heard.contains(VALUE));
+    bridge.stop().await;
+    env.daemon.shutdown().await;
+}
+
 /// The next approval the agent's own tools asked about in a thread that
 /// `rx` is subscribed to, answered with `decision`.
 async fn answer_agent_ask(
@@ -2275,9 +2470,15 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
     // It is told that there is no starting anything elsewhere, rather than
     // finding it here.
     let there = json!({ "name": "x", "prompt": "x", "every_minutes": 60, "project": "Elsewhere" });
-    let r = bridge.tool("create_automation", there).await;
+    let r = bridge.tool("create_automation", there.clone()).await;
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text(&r).contains("project"), "{r}");
+    assert!(text(&r).starts_with("create takes no `project`."), "{r}");
+    assert!(text(&r).contains("another project's is theirs"), "{r}");
+    let r = bridge.by_name("create_automation", there).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("there is no `project` here"), "{r}");
+    let listed = bridge.tool("list_automations", json!({})).await;
+    assert_eq!(text(&listed), "[]", "{listed}");
 
     // An automation it can't raise above its own mode, created or changed;
     // within it, it is asked about.
@@ -2296,6 +2497,10 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         )
         .await;
     assert_eq!(raised["isError"], true, "{raised}");
+    let why = "an agent can't give more permissions than it has";
+    assert!(text(&raised).contains(why), "{raised}");
+    let listed = bridge.tool("list_automations", json!({})).await;
+    assert!(!text(&listed).contains("full-access"), "{listed}");
     // Declined, it isn't deleted.
     let nightly = json!({ "automation": "Nightly" });
     let (deleted, asked) = tokio::join!(

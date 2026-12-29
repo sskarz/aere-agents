@@ -45,7 +45,7 @@ impl WorkspaceView {
             true => bare_commands(&t.slash_commands),
             false => t.command_info.clone(),
         };
-        let asked = (store.commands).get(&(thread.harness.as_str().to_owned(), thread.cwd.clone()));
+        let asked = (store.commands).get(&crate::AppStore::commands_key(thread));
         let is_codex = thread.harness.as_str() == HarnessId::CODEX;
         let mut listed = Some(of(thread))
             .filter(|l| !l.is_empty())

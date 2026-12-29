@@ -427,7 +427,12 @@ fn body(entry: &Entry) -> ItemBody {
             ItemBody::UserMessage {
                 text,
                 attachments: names.take(aere_wire::MAX_MEDIA).map(file).collect(),
-                from: entry.from.as_deref().map(written_by),
+                from: entry.from.as_deref().map(|from| match written_by(from) {
+                    MessageFrom::Updates { .. } => MessageFrom::Updates {
+                        folds_answer: entry.folds_answer == Some(true),
+                    },
+                    from => from,
+                }),
             }
         }
         "card" => {
@@ -462,7 +467,9 @@ fn written_by(from: &str) -> MessageFrom {
     }
     match from {
         "the coordinator, forwarding your message" => MessageFrom::Forwarded { note: None },
-        Entry::THREAD_UPDATES => MessageFrom::Updates,
+        Entry::THREAD_UPDATES => MessageFrom::Updates {
+            folds_answer: false,
+        },
         Entry::CARD_ANSWERS | YOUR_QUESTION => MessageFrom::Answer,
         "the coordinator" | "the coordinator's plan" => MessageFrom::Coordinator,
         "an agent's automation" => MessageFrom::Automation,

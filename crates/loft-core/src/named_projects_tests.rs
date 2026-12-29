@@ -77,6 +77,7 @@ impl Home {
             project_id: project.id.clone(),
             name: None,
             folders: Some(folders),
+            over: None,
             icon: None,
         };
         project_in(self.core.handle(edit).await.unwrap())
@@ -433,6 +434,137 @@ async fn a_folder_that_isnt_there_any_more_stops_no_thread() {
 }
 
 #[tokio::test]
+async fn a_folder_that_was_taken_out_comes_back_though_its_disk_is_away() {
+    let place = Home::new();
+    let (site, notes) = (place.repo("site"), place.folder("notes"));
+    let project = place.project("Garden", &[&site, &notes]).await;
+    let right_in = PickedFolder {
+        own_copy: Some(false),
+        ..picked(&site)
+    };
+    let project = place
+        .edit(&project, vec![right_in.clone(), picked(&notes)])
+        .await;
+    let had = project.folders.clone();
+    let project = place.edit(&project, vec![picked(&notes)]).await;
+    std::fs::rename(&site, format!("{site}-away")).unwrap();
+    let look = Request::LookAtFolder { path: site.clone() };
+    let Ok(Response::Folders { folders }) = place.core.handle(look).await else {
+        panic!("it can be asked");
+    };
+    assert!(folders.is_empty());
+    let project = place.edit(&project, vec![right_in, picked(&notes)]).await;
+    assert_eq!(project.folders, had);
+    // Somebody who adds it again gets it like any other.
+    std::fs::rename(format!("{site}-away"), &site).unwrap();
+    let project = place.edit(&project, vec![picked(&notes)]).await;
+    let project = place
+        .edit(&project, vec![picked(&notes), picked(&site)])
+        .await;
+    assert!(project.folders[1].own_copy);
+    // It is asked for again once Undo is long gone.
+    let project = place.edit(&project, vec![picked(&notes)]).await;
+    std::fs::rename(&site, format!("{site}-away")).unwrap();
+    for out in crate::lock(&place.core.folders_taken_out)
+        .get_mut(&project.id)
+        .unwrap()
+    {
+        out.until = std::time::Instant::now();
+    }
+    let back = Request::EditProject {
+        project_id: project.id.clone(),
+        name: None,
+        folders: Some(vec![project_folder(&had[0]), picked(&notes)]),
+        over: None,
+        icon: None,
+    };
+    assert!(place.core.handle(back).await.is_err());
+    // One it never had can't be added like that.
+    let edit = Request::EditProject {
+        project_id: project.id,
+        name: None,
+        folders: Some(vec![picked("/not/there")]),
+        over: None,
+        icon: None,
+    };
+    assert!(place.core.handle(edit).await.is_err());
+}
+
+fn project_folder(folder: &WorkFolder) -> PickedFolder {
+    PickedFolder {
+        path: folder.path.clone(),
+        own_copy: Some(folder.own_copy),
+    }
+}
+
+/// Two windows change the folders at once: the second hears what they are by now, and nothing of the first is lost.
+#[tokio::test]
+async fn folders_that_were_changed_meanwhile_are_not_written_over() {
+    let place = Home::new();
+    let [site, notes, more] = ["site", "notes", "more"].map(|name| place.folder(name));
+    let project = place.project("Garden", &[&site]).await;
+    let adds = |folder: &str, over: &Project| {
+        let mut folders: Vec<_> = over.folders.iter().map(project_folder).collect();
+        folders.push(picked(folder));
+        place.core.handle(Request::EditProject {
+            project_id: project.id.clone(),
+            name: None,
+            folders: Some(folders),
+            over: Some(over.folders.clone()),
+            icon: None,
+        })
+    };
+    let first = project_in(adds(&notes, &project).await.unwrap());
+    let Ok(Response::ProjectChanged { project: now }) = adds(&more, &project).await else {
+        panic!("the other window was first");
+    };
+    assert_eq!(now.folders, first.folders);
+    assert_eq!(place.core.project(&project.id).unwrap(), first);
+    let both = project_in(adds(&more, &now).await.unwrap());
+    let paths: Vec<_> = both.folders.iter().map(|f| &*f.path).collect();
+    assert_eq!(paths, [&*site, &*notes, &*more]);
+}
+
+/// A folder that is found under another name is still the one the project had.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_folder_by_two_names_keeps_how_threads_work_in_it() {
+    let place = Home::new();
+    let (site, notes) = (place.repo("site"), place.repo("notes"));
+    let link = format!("{notes}-link");
+    std::os::unix::fs::symlink(&notes, &link).unwrap();
+    let project = place.project("Garden", &[&site, &notes]).await;
+    let by_link = PickedFolder {
+        own_copy: Some(false),
+        ..picked(&link)
+    };
+    for folders in [
+        vec![by_link.clone(), project_folder(&project.folders[1])],
+        vec![project_folder(&project.folders[1]), by_link.clone()],
+    ] {
+        let edited = place.edit(&project, folders).await;
+        assert_eq!(edited.folders, project.folders[1..]);
+        let all = project.folders.iter().map(project_folder).collect();
+        assert_eq!(place.edit(&project, all).await.folders, project.folders);
+    }
+}
+
+#[tokio::test]
+async fn a_folder_says_when_something_in_it_changed() {
+    let place = Home::new();
+    let at = place.repo("site");
+    let look = Request::LookAtFolder { path: at.clone() };
+    let Ok(Response::Folders { folders }) = place.core.handle(look).await else {
+        panic!("it can be asked");
+    };
+    assert_eq!((folders[0].path.as_str(), folders[0].is_git), (&*at, true));
+    let changed = std::fs::metadata(Path::new(&at).join(".git/index")).unwrap();
+    let changed = changed.modified().unwrap();
+    let changed = changed.duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert!(folders[0].changed_at_ms.unwrap() >= changed.as_millis() as i64);
+}
+
+#[tokio::test]
 async fn an_archived_project_is_only_read() {
     let home = Home::new();
     let project = home.project("Old", &[]).await;
@@ -525,6 +657,19 @@ async fn aeres_own_folder_is_given_to_nobody() {
     std::fs::create_dir_all(&inside).unwrap();
     let mut ways = vec![private.clone(), inside, home.dir.path().join("nowhere")];
     ways.push(home.dir.path().join("db.sqlite"));
+    // Programs that Aere starts, what was sent to be kept secret, and the like.
+    let own = home.dir.path().join("home");
+    for name in [
+        "",
+        "agents",
+        "agents/codex",
+        "run/secrets",
+        "bin",
+        "chats/a",
+    ] {
+        std::fs::create_dir_all(own.join(name)).unwrap();
+        ways.push(own.join(name));
+    }
     #[cfg(unix)]
     {
         let link = home.dir.path().join("link");
@@ -550,6 +695,13 @@ async fn aeres_own_folder_is_given_to_nobody() {
     }
     let shown = home.core.with_store(|s| s.projects()).unwrap();
     assert!(shown.iter().all(|p| p.name != "x"));
+    // What was made or kept for the person is theirs.
+    for name in ["projects/site", "kept/site", "received/pictures"] {
+        std::fs::create_dir_all(own.join(name)).unwrap();
+        let folder = real(&own.join(name));
+        let project = home.project("y", &[&folder]).await;
+        assert_eq!(project.folders[0].path, folder);
+    }
 }
 
 #[tokio::test]
@@ -561,6 +713,7 @@ async fn an_icon_is_a_stamp_or_a_small_picture() {
         project_id: project.id.clone(),
         name: None,
         folders: None,
+        over: None,
         icon: Some(icon),
     };
     let stamp = Stamp {
@@ -625,6 +778,10 @@ async fn projects_from_before_have_their_one_folder() {
     };
     assert_eq!(now.folders, [folder]);
     assert_eq!(now.root_path, repo);
+    // What the folder says counts, whatever new projects start with.
+    home.core.config.write().unwrap().worktrees.mode = "worktree".into();
+    let thread = home.thread(&now).await;
+    assert_eq!(thread.workspace, ThreadWorkspace::Local);
 }
 
 #[test]

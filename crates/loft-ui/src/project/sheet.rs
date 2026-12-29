@@ -497,6 +497,7 @@ impl ProjectSheet {
                 project_id: was.id.clone(),
                 name: (name != was.name).then_some(name),
                 folders: (self.folders != was.folders).then_some(folders),
+                over: None,
                 icon: self.has_new_icon.then(|| self.icon()),
             },
         };
@@ -752,10 +753,21 @@ impl ProjectSheet {
                     .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
             )
             .drag_over::<ExternalPaths>(move |d, _, _, _| d.border_color(red))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                for path in paths.paths().iter().filter(|path| path.is_dir()) {
-                    this.add_folder(path.to_string_lossy().into_owned(), window, cx);
-                }
+            .on_drop(cx.listener(|_, paths: &ExternalPaths, window, cx| {
+                let mut paths = paths.paths().to_vec();
+                let look = cx.background_spawn(async move {
+                    paths.retain(|path| path.is_dir());
+                    paths
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let folders = look.await;
+                    _ = this.update_in(cx, |this, window, cx| {
+                        for path in folders {
+                            this.add_folder(path.to_string_lossy().into_owned(), window, cx);
+                        }
+                    });
+                })
+                .detach();
             }))
             .into_any_element()
     }

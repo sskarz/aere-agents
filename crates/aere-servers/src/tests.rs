@@ -138,10 +138,13 @@ fn what_is_started_never_prints_a_key() {
         keys: keys.clone(),
         path: None,
         folder: None,
+        vars: BTreeMap::new(),
+        secrets: Vec::new(),
     };
     let web = Launch::Web {
         url: url("https://example.com/secret-token"),
         headers: keys,
+        secrets: Vec::new(),
     };
     for launch in [program, web] {
         let printed = format!("{launch:?}");
@@ -293,6 +296,8 @@ mod programs {
             keys: BTreeMap::from([("TOKEN".into(), "secret-token".into())]),
             path: Some("/usr/bin:/bin".into()),
             folder: None,
+            vars: BTreeMap::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -344,6 +349,8 @@ mod programs {
             keys: BTreeMap::new(),
             path: None,
             folder: None,
+            vars: BTreeMap::new(),
+            secrets: Vec::new(),
         };
         let gone = check("Tool", gone, &env(), None, LONG, &Stop::default());
         assert_eq!(
@@ -480,7 +487,8 @@ mod programs {
     }
 }
 
-/// What npm puts beside a program: a script that isn't one, for Windows.
+/// What npm puts beside a program: a script that isn't one, for Windows. It is asked one thing at a time, since a batch file that reads a line
+/// takes every line that waits already.
 #[cfg(windows)]
 #[test]
 fn a_tool_may_be_a_batch_file() {
@@ -488,11 +496,10 @@ fn a_tool_may_be_a_batch_file() {
     let script = [
         "@echo off",
         "set /p a=",
-        r#"echo {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+        r#"echo {"jsonrpc":"2.0","id":1,"result":{}}"#,
         "set /p b=",
+        r#"echo {"jsonrpc":"2.0","id":2,"result":{}}"#,
         "set /p c=",
-        r#"echo {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"one"}]}}"#,
-        "set /p d=",
     ];
     std::fs::write(dir.path().join("some-tool.cmd"), script.join("\r\n")).unwrap();
     let launch = Launch::Program {
@@ -501,10 +508,16 @@ fn a_tool_may_be_a_batch_file() {
         keys: BTreeMap::new(),
         path: Some(dir.path().to_string_lossy().into_owned()),
         folder: None,
+        vars: BTreeMap::new(),
+        secrets: Vec::new(),
     };
     let env = std::env::vars().collect();
-    let found = check("Tool", launch, &env, None, LONG, &Stop::default());
-    assert_eq!(found.tools, ["one"], "{found:?}");
+    let (hooks, heads) = hooks(None);
+    let server = Server::open("Tool", launch, &env, hooks);
+    for id in [1, 2] {
+        server.say(call(id));
+        assert_eq!(heads.line()["id"], id);
+    }
 }
 
 // A web address.
@@ -609,6 +622,7 @@ fn web(there: &Url, headers: &[(&str, &str)]) -> Launch {
     Launch::Web {
         url: there.clone(),
         headers: headers.collect(),
+        secrets: Vec::new(),
     }
 }
 
@@ -956,6 +970,8 @@ fn what_looks_like_a_key_is_one() {
         keys: BTreeMap::new(),
         path: None,
         folder: None,
+        vars: BTreeMap::new(),
+        secrets: Vec::new(),
     };
     for (args, secret) in [
         (&["--api-key", "hunter22"][..], "hunter22"),
@@ -1034,12 +1050,16 @@ fn a_call_too_many_is_refused_and_holds_nothing_up() {
 fn one_that_is_ended_lets_go_of_whoever_waits() {
     let (says, begun) = channel();
     let says = Mutex::new(says);
+    // Neither the server nor the wait for it ends by itself before the test gives up.
+    let (held, never) = channel::<()>();
+    let never = Mutex::new(never);
     let there = site(move |_, _| {
         says.lock().unwrap().send(()).unwrap();
-        std::thread::sleep(LONG);
+        _ = never.lock().unwrap().recv();
     });
     let (hooks, heads) = hooks(None);
-    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    let web = web::Web::patient(there, BTreeMap::new(), hooks, LONG * 10);
+    let server = Server::Web(web);
     let ends = server.ender().unwrap();
     std::thread::scope(|scope| {
         let waits = scope.spawn(|| server.say(HELLO));
@@ -1050,13 +1070,15 @@ fn one_that_is_ended_lets_go_of_whoever_waits() {
             waits.join().unwrap();
             done.send(()).unwrap();
         });
-        is_done.recv_timeout(Duration::from_secs(5)).unwrap();
+        is_done.recv_timeout(LONG).unwrap();
     });
     assert_eq!(heads.hears.recv_timeout(LONG), Ok(Heard::Over));
     server.say(call(1));
     drop(server);
-    let after = heads.hears.recv_timeout(Duration::from_millis(300));
-    assert!(after.is_err(), "nothing after it");
+    drop(held);
+    // Nothing came after it, and nobody is left who could say something.
+    let after = heads.hears.recv_timeout(LONG);
+    assert_eq!(after, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
 }
 
 #[test]

@@ -166,9 +166,9 @@ impl Core {
                 ErrorBody::new(
                     ErrorCode::NotFound,
                     format!(
-                        "This thread has no browser tab `{handle}`. See its tabs with \
-                         browser_tabs; to open one with that name, call browser_tabs with action \
-                         `new` and name `{handle}`."
+                        "This thread has no browser tab `{handle}`. The browser's `tabs` \
+                         action lists them, and opens one with that name (action `new`, name \
+                         `{handle}`)."
                     ),
                 )
             });
@@ -179,8 +179,8 @@ impl Core {
         if !open {
             return Err(ErrorBody::new(
                 ErrorCode::NotFound,
-                "This thread has no browser tab open yet. Open one first, with \
-                 browser_navigate or browser_tabs new.",
+                "This thread has no browser tab open yet. `navigate` opens \
+                 one.",
             ));
         }
         let id = self.open_page(thread_id, pages::Which::Current).await?;
@@ -374,7 +374,7 @@ impl Core {
                     "None can be set up here. Ask the user to install Google Chrome \
                      (google.com/chrome), then try again."
                 } else {
-                    "Open a page with browser_navigate: the user is then asked whether a \
+                    "Open a page with `navigate`: the user is then asked whether a \
                      browser may be set up, and the page opens once it is."
                 });
             }
@@ -459,11 +459,11 @@ impl Core {
                      to keep waiting.",
             Some(HandoffOutcome::Continued) => match kind {
                 HandoffKind::Handoff => {
-                    "The user is done. The page has probably changed: read it again before acting."
+                    "The user is done. The page has probably changed since you read it."
                 }
                 HandoffKind::Demonstrate => {
-                    "The user has finished showing you. Repeat the steps with the browser tools, \
-                     taking refs from a new snapshot."
+                    "The user has finished showing you. Refs from before \
+                     may be out of date."
                 }
             },
             Some(HandoffOutcome::Closed) => "The tab closed before the user was done.",

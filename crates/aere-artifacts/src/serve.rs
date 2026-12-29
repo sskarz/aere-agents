@@ -13,7 +13,7 @@ use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
 use crate::render::{encoded, view_html};
 use crate::store::Artifacts;
-use crate::svg::{starts, stripped};
+use crate::svg::{alone, as_text, starts, stripped};
 use crate::words::is_unseen;
 
 const SCHEME: &str = "aere-artifact";
@@ -165,13 +165,7 @@ impl Shown {
         } else {
             ""
         };
-        format!(
-            "default-src 'none'; \
-             script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
-             style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
-             font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' data: blob:; \
-             connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
-        )
+        policy_of("'self'", kit)
     }
 
     fn asked(&self, address: &str) -> Asked {
@@ -244,12 +238,8 @@ impl Shown {
     /// head for a leading `<meta>` by itself.) The bytes of the `<meta>` read the same in every encoding that a page can be shown in.
     fn with_policy(&self, html: &[u8]) -> Vec<u8> {
         // (The header says it is UTF-8.)
-        let html = html.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(html);
-        let meta = format!(
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
-            self.page_policy()
-        );
-        let (before, after) = html.split_at(doctype_end(html));
+        let (before, after) = at_doctype(html);
+        let meta = policy_meta(&self.page_policy());
         [before, meta.as_bytes(), &self.with_kit(after)].concat()
     }
 
@@ -274,6 +264,54 @@ impl Shown {
         }
         out.extend_from_slice(rest);
         out.into()
+    }
+}
+
+/// `own`: where the page's own files are.
+fn policy_of(own: &str, kit: &str) -> String {
+    format!(
+        "default-src 'none'; \
+         script-src {own} 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
+         style-src {own} 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
+         font-src {own} data: https://fonts.gstatic.com; img-src {own} data: blob:; media-src {own} data: blob:; \
+         connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+    )
+}
+
+fn policy_meta(policy: &str) -> String {
+    format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">")
+}
+
+/// The page without a mark of UTF-8, before and after the end of its doctype.
+fn at_doctype(html: &[u8]) -> (&[u8], &[u8]) {
+    let html = html.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(html);
+    html.split_at(doctype_end(html))
+}
+
+/// A file for a browser that opens it without Aere, from a disk: in a page stands the policy, and in a drawing is nothing that runs. Another
+/// file stays as it is. `None`: a browser may take it for a page too, and Aere wouldn't, so it is to be saved as text.
+///
+/// Weaker than in a view: nobody keeps the page from going elsewhere, nor a drawing from loading a picture.
+pub(crate) fn for_browsers<'a>(name: &str, data: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    match extension(name).as_str() {
+        "html" | "htm" | "shtml" | "shtm" | "ehtml" => {
+            // (A mark of UTF-16 would overrule what the page says of itself.)
+            let data = if is_wide(data) {
+                as_text(data).into_bytes().into()
+            } else {
+                Cow::from(data)
+            };
+            // No header says that it is UTF-8, and what a page says of it has to be near its start.
+            let charset = b"<meta charset=\"utf-8\">";
+            // (`file:`, should a browser not take the files beside the page for its own.)
+            let meta = policy_meta(&policy_of("'self' file:", ""));
+            let (before, after) = at_doctype(&data);
+            Some([before, charset, meta.as_bytes(), after].concat().into())
+        }
+        "svg" => Some(alone(data).into()),
+        // XML of every kind, by whatever name a system knows it.
+        _ if mime(name) == OTHER && as_text(data).trim_start().starts_with('<') => None,
+        _ => Some(data.into()),
     }
 }
 
@@ -365,6 +403,9 @@ fn file_in(path: &str) -> Option<String> {
     (is_own || is_safe_name(&name)).then(|| name.into_owned())
 }
 
+/// Nothing that a view shows or runs.
+const OTHER: &str = "application/octet-stream";
+
 fn mime(file: &str) -> &'static str {
     match extension(file).as_str() {
         "html" | "htm" => "text/html",
@@ -384,7 +425,7 @@ fn mime(file: &str) -> &'static str {
         "webm" => "video/webm",
         "mp3" => "audio/mpeg",
         "md" | "mmd" | "txt" => "text/plain",
-        _ => "application/octet-stream",
+        _ => OTHER,
     }
 }
 
@@ -672,6 +713,54 @@ mod tests {
             (r"^https://cdn\.jsdelivr\.net/", "ignore-previous-rules")
         );
         assert_eq!(rules.len(), 2 + LIBRARIES.len());
+    }
+
+    #[test]
+    fn a_saved_page_has_its_policy_in_it() {
+        let page = "\u{FEFF}<!doctype html><html><script>a()</script><p>caf\u{e9}";
+        let wide: Vec<u8> = page.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (name, page) in [("a/B.HTM", page.as_bytes()), ("a.ehtml", &wide)] {
+            let page = for_browsers(name, page).unwrap().into_owned();
+            let page = String::from_utf8(page).unwrap();
+            let held =
+                page.strip_prefix("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=");
+            let held = held.unwrap_or_else(|| panic!("{page}"));
+            let (policy, rest) = held.split_once('>').unwrap();
+            assert!(policy.contains("connect-src 'none'") && !policy.contains("aere-artifact"));
+            assert_eq!(rest, "<html><script>a()</script><p>caf\u{e9}");
+        }
+    }
+
+    #[test]
+    fn what_a_browser_may_take_for_a_page_is_saved_as_text() {
+        let stays = |name: &str, data: &[u8]| {
+            let kept = for_browsers(name, data);
+            assert!(kept.as_deref().is_none_or(|kept| kept == data), "{name}");
+            kept.is_some()
+        };
+        for name in ["a.xhtml", "a.XML", "a.xsd", "a.svgz", "a"] {
+            for data in [
+                &b"<a/>"[..],
+                b"\n <a/>",
+                b"\xEF\xBB\xBF<a/>",
+                b"\xEF\xBB\xBF<a>\xE9</a>",
+                b"\xFF\xFE<\0a\0",
+                b"\0<\0a",
+            ] {
+                assert!(!stays(name, data), "{name}: {data:?}");
+            }
+        }
+        for (name, data) in [
+            ("a.js", &b"<script>"[..]),
+            ("a.txt", b"<script>"),
+            ("a.json", b"{}"),
+            ("a.csv", b"a,b"),
+            ("a.pdf", b"%PDF-1.7 http://www.w3.org/1999/xhtml <script>"),
+            ("a.svgz", b"\x1F\x8B"),
+            ("a.bin", b""),
+        ] {
+            assert!(stays(name, data), "{name}");
+        }
     }
 
     #[test]

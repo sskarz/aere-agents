@@ -2,7 +2,7 @@
 use super::*;
 use crate::{CoreOptions, RemotePolicy};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{HarnessId, ItemId, ProjectId, Request, Response};
+use loft_protocol::{HarnessId, ItemId, PartCopy, ProjectId, Request, Response, WorkbenchPart};
 use loft_store::Store;
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -979,4 +979,47 @@ async fn a_file_a_step_worked_with_shows() {
     assert_eq!(away, MediaFound::Missing);
     assert!(is_picture(&found(desk.core.handle(secret).await)));
     assert!(!desk.project.as_str().is_empty());
+}
+
+/// Which folder the thread was made for, and each that its workbench has a link to or a copy of.
+#[tokio::test]
+async fn the_folders_a_thread_works_in_are_its_own() {
+    // (One that is there on every computer, and not in a temporary folder.)
+    let system = ["/usr/lib", "C:\\Windows\\System32"];
+    let system = system.map(Path::new);
+    let system = system.into_iter().find(|folder| folder.is_dir()).unwrap();
+    let target = system.join("aere none.png").display().to_string();
+    let folder = system.display().to_string();
+    let part = |copy| WorkbenchPart {
+        name: "lib".into(),
+        folder: folder.clone(),
+        copy,
+    };
+    let copy = PartCopy {
+        repo: folder.clone(),
+        branch: "aere/a".into(),
+        base: "main".into(),
+    };
+    let bench = |part| ThreadWorkspace::Workbench {
+        path: "/not/there".into(),
+        parts: vec![part],
+    };
+    for (own, workspace) in [
+        (Some(folder.clone()), None),
+        (None, Some(bench(part(None)))),
+        (None, Some(bench(part(Some(copy))))),
+    ] {
+        let desk = Desktop::new(false).await;
+        assert_eq!(desk.finds(&target).await, MediaFound::Asks);
+        let mut thread = desk
+            .core
+            .with_store(|s| s.thread(&desk.chat))
+            .unwrap()
+            .unwrap();
+        thread.folder = own;
+        thread.workspace = workspace.unwrap_or(thread.workspace);
+        let core = &desk.core;
+        core.commit(vec![Event::ThreadUpdated { thread }]).unwrap();
+        assert_eq!(desk.finds(&target).await, MediaFound::Missing);
+    }
 }

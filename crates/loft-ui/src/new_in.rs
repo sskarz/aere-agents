@@ -639,7 +639,7 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
     };
     // Projects: a pin, shown on hover (always once pinned).
     let pin = match (&row.target, row.pinned) {
-        (Target::Project(id), Some(pinned)) => {
+        (Target::Project(id), Some(pinned)) if pinned || crate::theme::extras(cx) => {
             let (id, name) = (id.clone(), row.name.clone());
             let tip = format!(
                 "{} {name} ({})",

@@ -217,6 +217,7 @@ dependencies = [
 name = "aere-kit"
 version = "0.0.0"
 dependencies = [
+ "aere-fetch",
  "aere-servers",
  "cap-fs-ext",
  "cap-std",
@@ -225,6 +226,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "unicode-normalization",
+ "url",
  "uuid",
 ]
 
@@ -235,6 +238,26 @@ dependencies = [
  "chrono",
  "serde_json",
  "workspace-hack",
+]
+
+[[package]]
+name = "aere-market"
+version = "0.0.0"
+dependencies = [
+ "aere-kit",
+ "aere-servers",
+ "flate2",
+ "loft-config",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tracing",
+ "unicode-normalization",
+ "url",
+ "workspace-hack",
+ "zip",
 ]
 
 [[package]]
@@ -5522,6 +5545,7 @@ dependencies = [
  "aere-inbox",
  "aere-kit",
  "aere-limits",
+ "aere-market",
  "aere-notes",
  "aere-programs",
  "aere-servers",
@@ -5885,6 +5909,7 @@ dependencies = [
  "aere-chrome",
  "aere-door",
  "aere-fetch",
+ "aere-market",
  "aere-secure",
  "aere-servers",
  "aere-wire",
@@ -6075,8 +6100,6 @@ dependencies = [
 [[package]]
 name = "markdown"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
 dependencies = [
  "serde",
  "unicode-id",

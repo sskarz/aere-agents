@@ -329,6 +329,7 @@ fn a_refused_message_leaves_the_round_as_it_was() {
     }
     desk.hear(Event::CoordinatorFree);
     assert_eq!(desk.told.len(), 2);
+    desk.end(2, TurnEnd::Stopped);
     desk.hear(Event::CoordinatorFree);
     // One was counted so far.
     for left in (0..MOST - 1).rev() {

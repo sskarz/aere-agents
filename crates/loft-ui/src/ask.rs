@@ -10,6 +10,8 @@ pub(crate) mod permission;
 mod run;
 pub(crate) mod sheet;
 
+pub(crate) use sheet::TEXT as MOST_OF_A_LINE;
+
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -71,6 +73,34 @@ pub(crate) fn shown_as_box<E: gpui_kit::InteractiveElement>(of: E) -> E {
     of
 }
 
+/// How long another machine has to show what comes after an answer.
+const OPENS_AGAIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Where a question of another machine stands among those that were asked with it.
+#[derive(Clone)]
+pub(crate) struct Among {
+    pub at: usize,
+    pub count: usize,
+    /// They answered this one before.
+    pub was_asked: bool,
+    /// Its name there.
+    pub request: String,
+    pub goes: Goes,
+}
+
+/// Where the answer to a question of another machine goes, as far as it has to be said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goes {
+    /// It isn't hidden, so nothing has to be said.
+    Open,
+    /// Hidden as it is typed, and still for the agent, whatever its words say.
+    ToAgent,
+    /// The same for a tool server the agent asks for.
+    ToTool,
+    /// That machine puts it where the first line says.
+    Stored,
+}
+
 /// The open form for one question or plan request.
 pub struct AskForm {
     pub(crate) request: RuntimeRequest,
@@ -79,6 +109,8 @@ pub struct AskForm {
     agent: SharedString,
     /// The project whose coordinator's chat shows it, when it isn't the chat that asked.
     on_card_of: Option<loft_protocol::ProjectId>,
+    /// On another machine the questions come one by one: this is which of them it is.
+    among: Option<Among>,
     /// It stands in the chat that asked, where it has keys of its own.
     is_its_own: bool,
     /// Whose mark stands on it.
@@ -110,6 +142,8 @@ pub struct AskForm {
     clear_secret_on_render: bool,
     /// Answered; waiting for the request to close.
     sent: bool,
+    /// Until it takes answers again, if it is still the one that is asked.
+    opens_again: Option<gpui_kit::Task<()>>,
     /// What was written in the message box for it.
     said: Vec<String>,
     /// Keys for the form itself (`sheet.rs`).
@@ -230,6 +264,7 @@ impl AskForm {
             store,
             agent,
             on_card_of: None,
+            among: None,
             is_its_own: true,
             other,
             feedback,
@@ -237,6 +272,7 @@ impl AskForm {
             secret_error: None,
             clear_secret_on_render: false,
             sent: false,
+            opens_again: None,
             said: Vec::new(),
             _subs: subs,
         };
@@ -262,20 +298,11 @@ impl AskForm {
         }
     }
 
-    /// A question of a chat on another machine, in that chat.
-    pub(crate) fn from_there(
-        project: loft_protocol::ProjectId,
-        request: RuntimeRequest,
-        store: Entity<AppStore>,
-        agent: SharedString,
-        takes_keys: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self {
-            on_card_of: Some(project),
-            ..Self::new(request, store, agent, takes_keys, window, cx)
-        }
+    /// It is a question of a chat on another machine, and stands in that chat.
+    pub(crate) fn stands_there(mut self, project: loft_protocol::ProjectId, among: Among) -> Self {
+        self.on_card_of = Some(project);
+        self.among = Some(among);
+        self
     }
 
     /// What was typed and not sent, and whether the keys still go there.
@@ -330,6 +357,21 @@ impl AskForm {
         self.send(decision, reply, cx);
     }
 
+    /// A question of another machine that is still here after a while was brought back there, by somebody at that machine or on a phone. (An
+    /// answer to one that isn't asked any more is refused there.)
+    fn open_again(&mut self, cx: &mut Context<Self>) {
+        if self.among.is_none() {
+            return;
+        }
+        self.opens_again = Some(cx.spawn(async move |form, cx| {
+            cx.background_executor().timer(OPENS_AGAIN).await;
+            _ = form.update(cx, |form, cx| {
+                form.sent = false;
+                cx.notify();
+            });
+        }));
+    }
+
     fn send(
         &mut self,
         decision: DecisionKind,
@@ -337,6 +379,7 @@ impl AskForm {
         cx: &mut Context<Self>,
     ) {
         self.sent = true;
+        self.open_again(cx);
         let (thread_id, request_id) = (self.request.thread_id.clone(), self.request.id.clone());
         if let Some(project) = self.on_card_of.clone() {
             let press = self.pressed(decision);

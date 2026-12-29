@@ -21,15 +21,12 @@ const ABOUT: &str = "Use the iOS simulators and Android emulators on this comput
 phones plugged in): the ones the user watches in Agentloft's Device panel.";
 
 const AFTER: &str = "\
-Work in a loop: take a screenshot, act, then take a new screenshot to check, since a command \
-that returned proves nothing.
-
 Ids: `agent-device list` shows them: ios:<UDID>, android:<AVD name>, android:@<serial> for a \
 phone. The user is asked before you use a phone of theirs, or change a device's apps or their \
 permissions; the command waits for their answer.
 
 Coordinates: tap, swipe, pinch and gesture take pixels of your latest screenshot of that \
-device (0,0 top left), whether taken with `agent-device screenshot` or the device_screenshot \
+device (0,0 top left), whether taken with `agent-device screenshot` or the `device` \
 tool of the same thread. Screenshots are scaled so their longer side is at most 1000 pixels; \
 with none taken yet, points are pixels of the screen scaled that way. After the screen turns \
 or folds, take a new screenshot before tapping.
@@ -255,7 +252,7 @@ async fn go(paths: &Paths, cmd: Cmd, json: bool) -> Result<String, String> {
         (None, None) => Client::connect(paths, ClientKind::Cli, crate::BUILD).await,
         (None, Some(_)) => {
             return Err(format!(
-                "this shell belongs to an agent but doesn't have its key ({}): the agent keeps it from its commands. Use the device_* tools instead.",
+                "this shell belongs to an agent but doesn't have its key ({}): the agent keeps it from its commands. Use the `device` tool instead.",
                 loft_config::SESSION_PASS_ENV
             ));
         }

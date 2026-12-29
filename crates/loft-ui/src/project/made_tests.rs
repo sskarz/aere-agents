@@ -5,7 +5,7 @@
 use super::*;
 use loft_protocol::{
     ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
-    ProjectContext, ProjectFolder, ProjectSkill, Response,
+    ProjectContext, ProjectSkill, Response, WorkFolder,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -13,6 +13,8 @@ use std::{cell::RefCell, rc::Rc};
 mod card_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
+#[path = "market_tests.rs"]
+mod market_tests;
 #[path = "models_tests.rs"]
 mod models_tests;
 #[path = "tools_tests.rs"]
@@ -51,8 +53,11 @@ struct Kept {
     tools_gone: Vec<loft_protocol::ProjectTool>,
     /// What comes of trying a tool.
     found: loft_protocol::ToolFound,
-    /// The folder that was removed last, and its place.
-    folder_gone: Option<(usize, ProjectFolder)>,
+    /// Those the project works in, and those it did.
+    folders: Vec<WorkFolder>,
+    folders_gone: Vec<WorkFolder>,
+    /// The marketplace, and the plugins that were removed.
+    shop: market_tests::Shop,
     /// It knows nothing of what a project is given, or can't read any of it.
     is_without_context: bool,
     /// Every request but the lists.
@@ -86,8 +91,10 @@ impl Kept {
     fn note(&self, file: &str) -> Option<Value> {
         let at = self.notes.iter().position(|(f, _)| f == file)?;
         let name = file.trim_end_matches(".md");
+        // (Nobody described any: each has the line it starts with.)
+        let line = &self.notes[at].1;
         Some(
-            json!({"file": file, "name": name, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
+            json!({"file": file, "name": name, "description": line, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
         )
     }
 
@@ -139,6 +146,7 @@ impl Kept {
                 | Request::ListArtifacts { .. }
                 | Request::ProjectContext { .. }
                 | Request::ListAllowed { .. }
+                | Request::LookAtFolder { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -153,6 +161,10 @@ impl Kept {
                 Err(ErrorBody::new(ErrorCode::Unsupported, "it can't be read"))
             }
             Request::ProjectContext { .. } => Ok(self.given()),
+            Request::LookAtFolder { path } => Ok(self.look_at(path)),
+            Request::EditProject { folders, over, .. } => {
+                self.works_in(folders.as_deref(), over.as_deref())
+            }
             Request::ChangeProjectContext { change, .. } => {
                 self.changes(change)?;
                 Ok(self.given())
@@ -172,6 +184,14 @@ impl Kept {
                 url: "https://example.com/sign-in?state=1".into(),
             }),
             Request::StopToolSignIn { .. } | Request::StopToolCheck { .. } => Ok(Response::Ok),
+            Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::AddMarketplace { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => self.sells(request),
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -312,6 +332,7 @@ type Engine = Rc<RefCell<Kept>>;
 impl Shown<'_> {
     /// A project with these, its page on the screen.
     fn has_made(&mut self, kept: Kept) -> Engine {
+        let folders = kept.folders.clone();
         let engine = Rc::new(RefCell::new(kept));
         let answers = engine.clone();
         self.store.update(self.cx, |store, _| {
@@ -321,6 +342,10 @@ impl Shown<'_> {
             }));
         });
         self.has_project(3, vec![helper(json!({}))]);
+        self.store.update(self.cx, |store, cx| {
+            store.workspace.projects[0].folders = folders;
+            cx.notify();
+        });
         self.opens(COORDINATOR);
         self.plays(1_000);
         engine
@@ -343,7 +368,7 @@ impl Shown<'_> {
     /// By the menu of the Context tab.
     fn begins_a_note(&mut self) {
         self.clicks("add context");
-        self.cx.simulate_keystrokes("down enter");
+        self.cx.simulate_keystrokes("down down down enter");
         self.draws();
     }
 
@@ -381,8 +406,8 @@ impl Shown<'_> {
 
     /// As the button in the window's corner does.
     fn toggles_panel(&mut self) {
-        self.view.update(self.cx, |view, cx| {
-            view.toggle_panel(cx);
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.toggle_panel(window, cx);
             cx.notify();
         });
         self.plays(1_000);
@@ -463,6 +488,27 @@ fn a_note_is_read_and_changed_in_its_place(cx: &mut TestAppContext) {
     };
     assert_eq!(over, Some(seen));
     assert!(app.sees("note Newer"), "the list is back");
+}
+
+#[gpui::test]
+fn a_line_from_the_text_is_never_sent_as_an_older_one(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    app.clicks("note One");
+    app.types("My ");
+    built::is_on_its_way();
+    app.clicks("save note");
+    app.types("own ");
+    built::arrives();
+    app.draws();
+    asked(&engine);
+    app.clicks("save note");
+    let Some(Request::SaveNote { draft, .. }) = asked(&engine).pop() else {
+        panic!("what was written meanwhile isn't saved");
+    };
+    assert_eq!(draft.body, "My own About One");
+    assert_eq!(draft.description, "My About One");
 }
 
 #[gpui::test]

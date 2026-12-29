@@ -982,6 +982,11 @@ async fn a_failed_turn_is_asked_again_as_a_new_turn() {
     wait_for(&f.core, &thread.id, turn_done).await;
     let (_, turns, _, _) = thread_snapshot(&f.core, &thread.id);
     let failed = turns[0].id.clone();
+    let types = Request::SetDraft {
+        thread_id: thread.id.clone(),
+        text: "typed since".into(),
+    };
+    f.core.handle(types).await.unwrap();
     f.core
         .handle(Request::RetryTurn {
             thread_id: thread.id.clone(),
@@ -989,6 +994,9 @@ async fn a_failed_turn_is_asked_again_as_a_new_turn() {
         })
         .await
         .unwrap();
+    // Nothing left the message box.
+    let draft = thread_snapshot(&f.core, &thread.id).0.draft;
+    assert_eq!(draft.as_deref(), Some("typed since"));
     wait_for(&f.core, &thread.id, |_, turns| {
         turns.len() == 2 && turns[1].status.is_terminal()
     })
@@ -1894,14 +1902,17 @@ async fn fork_gets_own_worktree_and_saved_context() {
 }
 
 #[tokio::test]
-async fn config_reload_applies_to_new_threads() {
+async fn config_reload_applies_to_the_projects_opened_next() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@t"]);
-    git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
+    let [repo, next, last] = ["repo", "next", "last"].map(|name| {
+        let repo = dir.path().join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["commit", "-qm", "init", "--allow-empty"]);
+        repo
+    });
     let paths = scratch_paths(dir.path());
     let config = paths.config_file();
     let core = Core::new(
@@ -1917,14 +1928,17 @@ async fn config_reload_applies_to_new_threads() {
 
     std::fs::write(&config, "[worktrees]\nmode = \"worktree\"\n").unwrap();
     core.handle(Request::ReloadConfig).await.unwrap();
-    let t = new_thread(&core, &repo).await;
+    let t = new_thread(&core, &next).await;
     assert_eq!(t.workspace, ThreadWorkspace::NewWorktree { base: None });
+    // One that is there already says itself how threads work in its folder.
+    let t = new_thread(&core, &repo).await;
+    assert_eq!(t.workspace, ThreadWorkspace::Local);
 
     // A broken file is reported and the last good config stays.
     std::fs::write(&config, "[worktrees\n").unwrap();
     let err = core.handle(Request::ReloadConfig).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
-    let t = new_thread(&core, &repo).await;
+    let t = new_thread(&core, &last).await;
     assert_eq!(t.workspace, ThreadWorkspace::NewWorktree { base: None });
 }
 
@@ -3671,6 +3685,34 @@ async fn enqueue(core: &Arc<Core>, id: &ThreadId, text: &str) {
     })
     .await
     .unwrap();
+}
+
+/// Only what is sent from the box takes the draft with it.
+#[tokio::test]
+async fn what_is_typed_stays_the_draft_when_a_queued_message_goes() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let types = async |text: &str| {
+        let types = Request::SetDraft {
+            thread_id: thread.id.clone(),
+            text: text.into(),
+        };
+        f.core.handle(types).await.unwrap();
+    };
+    let draft = || thread_snapshot(&f.core, &thread.id).0.draft;
+    types("slow one").await;
+    enqueue(&f.core, &thread.id, "slow one two three four five six").await;
+    assert_eq!(draft(), None);
+    enqueue(&f.core, &thread.id, "second").await;
+    types("typed since").await;
+    wait_for(&f.core, &thread.id, |_, turns| {
+        turns.len() == 2
+            && turns
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Completed)
+    })
+    .await;
+    assert_eq!(draft().as_deref(), Some("typed since"));
 }
 
 #[tokio::test]
@@ -8509,6 +8551,97 @@ async fn a_fork_to_another_agent_may_do_no_more_than_its_thread() {
     assert_eq!(there, (Some(Auto), None, false));
     let there = fork(&p, HarnessId::CLAUDE).await;
     assert_eq!(there, (Some(Auto), Some("auto".into()), false));
+}
+
+async fn fork_of(p: &Played) -> Thread {
+    let fork = Request::ForkThread {
+        thread_id: p.thread.id.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    match p.core.handle(fork).await.unwrap() {
+        Response::Forked { thread, .. } => thread,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Where the turn ends that it was forked in, its agent says only later.
+#[tokio::test]
+async fn a_fork_of_a_thread_at_work_goes_on_from_the_end_of_that_turn() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    let at = |marker: &str| HarnessEvent::TurnMarker {
+        native_turn: marker.into(),
+    };
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("first");
+    let SessionCommand::StartTurn(_) = s.command().await else {
+        panic!("not a message")
+    };
+    s.says(vec![HarnessEvent::TurnStarted]);
+    p.until(|t, _| t.native_session_id.is_some()).await;
+    let forks = [fork_of(&p).await, fork_of(&p).await];
+    s.says(vec![at("end"), completed()]);
+    p.until(turn_done).await;
+    p.send("and more").await;
+    s.turn(vec![at("later")]).await;
+    p.until(|_, turns| turns.len() == 2 && turns[1].status.is_terminal())
+        .await;
+
+    // Also once that one is gone.
+    for (fork, is_there) in forks.iter().zip([true, false]) {
+        if !is_there {
+            p.core.delete_thread(&p.thread.id).await.unwrap();
+        }
+        p.core
+            .handle(says(&fork.id, "And then?", None))
+            .await
+            .unwrap();
+        let cfg = p.session().await.cfg;
+        let from = (cfg.fork_from.as_deref(), cfg.fork_at.as_deref());
+        assert_eq!(from, (Some("first"), Some("end")), "{is_there}");
+    }
+}
+
+/// A fork's agent has all of the chat, but another one was never there.
+#[tokio::test]
+async fn a_fork_that_gets_another_agent_first_brings_what_was_said() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("Paint the shed green").await;
+    let mut s = p.session().await;
+    s.ready("first");
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    let fork = fork_of(&p).await;
+    assert_eq!(
+        fork.parent.as_ref().unwrap().kind,
+        loft_protocol::ForkKind::Native
+    );
+    let other = Request::SetThreadHarness {
+        thread_id: fork.id.clone(),
+        harness: HarnessId(HarnessId::CLAUDE.into()),
+        model: None,
+        effort: None,
+    };
+    p.core.handle(other).await.unwrap();
+    let parent = p.core.load_thread(&fork.id).unwrap().parent.unwrap();
+    assert_eq!(
+        (parent.kind, parent.source),
+        (loft_protocol::ForkKind::Handoff, None)
+    );
+    p.core.delete_thread(&p.thread.id).await.unwrap();
+
+    p.core
+        .handle(says(&fork.id, "And the door?", None))
+        .await
+        .unwrap();
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.fork_from, None);
+    let told = s.turn(vec![]).await.text;
+    assert!(told.contains("Paint the shed green"), "{told}");
+    assert!(told.ends_with("And the door?"), "{told}");
 }
 
 /// Full access let the project's files in unasked. An agent that says it

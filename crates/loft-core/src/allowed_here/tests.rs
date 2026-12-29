@@ -53,49 +53,6 @@ fn a_command_is_its_words_and_its_folder() {
 }
 
 #[test]
-fn where_a_shell_is_after_a_command() {
-    for stays in [
-        "ls",
-        "npm test -- --cd",
-        "git -C src log -z",
-        "echo $HOME; cat a.txt",
-        "ls ./cd/x",
-        "FOO=1 make",
-        "for f in *; do echo $f; done",
-        "",
-    ] {
-        assert_eq!(moves(stays, "/w/a b"), None, "{stays}");
-    }
-    for goes in [
-        "cd src",
-        "make && cd src && make",
-        "(cd src; make)",
-        "\"c\"d src",
-        "c\\d src",
-        "pushd src",
-        "eval x",
-        ". ./env.sh",
-        "source env.sh",
-        "X=cd; $X src",
-        "$X src",
-        "A=1 $X src",
-        "true && . ./env",
-        "if true; then $X src; fi",
-        "`echo cd` src",
-        "ls() { :; }",
-        "cd '/w/a b/src'",
-        "cd '/w/a b' || cd src",
-        "cd '/w/a b' && cd src",
-        "cd '/w/a b'x",
-    ] {
-        assert_eq!(moves(goes, "/w/a b"), Some(true), "{goes}");
-    }
-    for back in ["cd '/w/a b'", "cd \"/w/a b/\" && ls", "cd /w/a\\ b; ls"] {
-        assert_eq!(moves(back, "/w/a b"), Some(false), "{back}");
-    }
-}
-
-#[test]
 fn every_path_of_a_request_is_found() {
     let of = |tool: &str, input| paths(&json!({ "tool": tool, "input": input }));
     let some = |all: &[&str]| Some(all.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
@@ -184,14 +141,14 @@ fn a_yes_covers_files_of_the_project_alone() {
     }
     let work = top.join("home/work");
     let home = Some(top.join("home"));
-    let of = |folder: &Path| roots(&[folder.to_str().unwrap()], home.clone());
+    let of = |folder: &Path| roots(&[folder.to_owned()], home.clone());
     // Not the home folder, nor one that it is in.
     assert_eq!(of(&work), std::slice::from_ref(&work));
     for not in [top.join("home"), top.clone(), top.join("home/work/..")] {
         assert!(of(&not).is_empty(), "{}", not.display());
     }
-    assert!(roots(&["", ".", "work"], home.clone()).is_empty());
-    assert!(roots(&[work.to_str().unwrap()], None).is_empty());
+    assert!(roots(&["", ".", "work"].map(PathBuf::from), home.clone()).is_empty());
+    assert!(roots(std::slice::from_ref(&work), None).is_empty());
 
     let is_covered = |path: &str, is_change| {
         let path = resolved(&work.join(path));
@@ -264,7 +221,12 @@ fn only_the_persons_own_words_count() {
             "Asked after a message that",
         ),
         (MessageFrom::Automation, "Asked after a message that"),
-        (MessageFrom::Updates, "Asked after a message that"),
+        (
+            MessageFrom::Updates {
+                folds_answer: false,
+            },
+            "Asked after a message that",
+        ),
     ] {
         let why = not_the_persons(Some(&from)).flatten().unwrap();
         assert!(why.starts_with(starts), "{why}");

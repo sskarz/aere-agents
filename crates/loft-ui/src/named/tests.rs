@@ -254,3 +254,24 @@ fn what_takes_long_to_read_is_left_as_it_is() {
     assert_eq!(links(&lines(MOST_MISSED + 1)), links("t3"));
     assert!(links("t3") > 0);
 }
+
+/// What the agent wrote decides, not what its pictures became, which is longer and has words of its own.
+#[test]
+fn an_answer_with_pictures_is_judged_as_it_was_written() {
+    let here = Here {
+        has_thread: &|_| true,
+        repo: None,
+        is_pull: &|_| None,
+    };
+    let picture = "![a](/a.png)\n\n".repeat(20);
+    let long = format!("{picture}{}see t3", "word ".repeat(6_400));
+    assert!(is_soon_read(&long) && !is_soon_read(&crate::media::set_apart(&long)));
+    let made = in_answer(&long, &here).unwrap();
+    assert!(made.text.contains("](thread:"));
+    // One that its pictures aren't looked for in, because it takes long to read.
+    for slow in ["[", "~a", "``\\", "<!"] {
+        let slow = format!("t3 {}", slow.repeat(8_000));
+        assert!(is_soon_read(&slow));
+        assert!(in_answer(&slow, &here).is_none());
+    }
+}

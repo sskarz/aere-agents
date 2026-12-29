@@ -245,6 +245,7 @@ impl Render for BranchPicker {
         };
         let mut body = v_flex()
             .id("branch-list")
+            .debug_selector(|| "branches".into())
             .max_h(px(300.))
             .p_1()
             .gap_px()

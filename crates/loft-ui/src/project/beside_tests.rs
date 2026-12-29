@@ -602,3 +602,30 @@ fn no_words_come_up_over_a_menu(cx: &mut TestAppContext) {
     }
     assert!(says_nothing(&mut app));
 }
+
+/// Its folder is on that computer: nothing here can show it.
+#[gpui::test]
+fn a_copy_on_another_computer_isnt_shown_in_a_file_window(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    // (With agentloft's own entries, which the one for the folder stands among.)
+    app.has_extras(true);
+    let mut threads = two();
+    for thread in &mut threads {
+        thread.status = loft_protocol::ThreadStatus::Idle;
+        thread.workspace = loft_protocol::ThreadWorkspace::Worktree {
+            path: "/w".into(),
+            branch: "aere/one".into(),
+            base: "main".into(),
+        };
+    }
+    app.shows_project(threads);
+    app.store
+        .update(app.cx, |store, _| store.remote = Some("shed".into()));
+    app.clicks("project thread One");
+    built::sent();
+    app.clicks("thread-beside-menu");
+    // (From the end: Delete, Resolve, Copy branch name.)
+    app.keys("up up up up enter");
+    let is_pull = |r: &Request| matches!(r, Request::CreatePullRequest { .. });
+    assert!(built::sent().iter().any(is_pull));
+}

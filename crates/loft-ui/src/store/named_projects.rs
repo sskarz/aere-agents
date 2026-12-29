@@ -1,7 +1,7 @@
 // Changed for Aere Agents: new here.
 //! What the person changes about a project, putting projects away, and the folder of a chat outside projects.
 
-use super::{AppStore, StoreEvent, load_list};
+use super::{AppStore, Outgoing, StoreEvent, load_list};
 use gpui_kit::Context;
 use loft_protocol::{NewIcon, Project, ProjectId, Request, Response, Thread, ThreadId};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,28 @@ pub(super) struct ChatFolders {
     recent: Vec<String>,
     /// Chats whose folder the engine was asked to change and hasn't yet, with what was picked since.
     placing: HashMap<ThreadId, Option<Place>>,
+    /// Sent meanwhile: it goes once the chat is there, for its agent would start in the folder before.
+    waits: HashMap<ThreadId, Waiting>,
+}
+
+struct Waiting {
+    message: Outgoing,
+    /// What is in the message box now.
+    typed: String,
+}
+
+impl Waiting {
+    /// The chat's draft meanwhile: whoever quits finds it all there again.
+    fn draft(&self) -> String {
+        joined([&self.message.text, &self.typed])
+    }
+}
+
+/// One below the other.
+fn joined(texts: [&String; 2]) -> String {
+    let texts = texts.into_iter().filter(|text| !text.trim().is_empty());
+    let texts: Vec<&str> = texts.map(|text| text.as_str()).collect();
+    texts.join("\n\n")
 }
 
 /// A folder, or none, and whether it is worked on in a copy.
@@ -40,6 +62,7 @@ impl ChatFolders {
             copies_own: !said.iter().any(|mode| mode == YOUR_FILES),
             recent,
             placing: HashMap::new(),
+            waits: HashMap::new(),
         }
     }
 
@@ -94,6 +117,7 @@ impl AppStore {
             project_id,
             name: None,
             folders: None,
+            over: None,
             icon: Some(icon),
         };
         self.request(change, cx, |_, _, _| {});
@@ -189,6 +213,49 @@ impl AppStore {
         self.chat_folders.placing.contains_key(thread)
     }
 
+    /// Keeps `message` until the chat is where it is to work, if that isn't settled yet. Else it comes back.
+    pub(super) fn once_placed(
+        &mut self,
+        thread: &ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) -> Option<Outgoing> {
+        if !self.is_placing(thread) {
+            return Some(message);
+        }
+        match self.chat_folders.waits.get_mut(thread) {
+            // Only one can begin a chat.
+            Some(Waiting { message: first, .. }) => {
+                first.text = joined([&first.text, &message.text]);
+                first.images.extend(message.images);
+            }
+            None => {
+                let typed = String::new();
+                let waiting = Waiting { message, typed };
+                self.chat_folders.waits.insert(thread.clone(), waiting);
+            }
+        }
+        // It has just left the box.
+        self.set_draft(thread.clone(), String::new(), cx);
+        None
+    }
+
+    /// What is kept as the draft of a chat with `typed` in its message box.
+    pub(super) fn draft_of(&mut self, thread: &ThreadId, typed: String) -> String {
+        match self.chat_folders.waits.get_mut(thread) {
+            Some(waiting) => {
+                waiting.typed = typed;
+                waiting.draft()
+            }
+            None => typed,
+        }
+    }
+
+    /// Something was sent in it, which hasn't gone yet: it is nobody's empty chat.
+    pub(super) fn begins_once_placed(&self, thread: &ThreadId) -> bool {
+        self.chat_folders.waits.contains_key(thread)
+    }
+
     /// Where a chat that hasn't begun works. `own_copy` is what the person picked, which new chats keep to.
     pub(crate) fn set_chat_folder(
         &mut self,
@@ -227,6 +294,8 @@ impl AppStore {
             if let Some(Some(next)) = store.chat_folders.placing.remove(&thread_id) {
                 return store.places_chat(thread_id, next, cx);
             }
+            let waited = store.chat_folders.waits.remove(&thread_id);
+            let is_there = answer.is_ok();
             match answer {
                 Ok(Response::Thread { thread }) => {
                     if let Some(folder) = &thread.folder {
@@ -235,6 +304,11 @@ impl AppStore {
                 }
                 Ok(_) => {}
                 Err(err) => store.fail(err.message, cx),
+            }
+            match waited.map(|waiting| waiting.message) {
+                Some(message) if is_there => store.send_outgoing(thread_id, message, cx),
+                Some(message) => store.give_back(thread_id, message, cx),
+                None => {}
             }
             cx.notify();
         });

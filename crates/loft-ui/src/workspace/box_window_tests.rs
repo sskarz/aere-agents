@@ -155,7 +155,7 @@ impl Shown<'_> {
     }
 
     /// What the window's toasts say from now on.
-    fn tells(&mut self) -> Rc<std::cell::RefCell<Vec<String>>> {
+    pub(crate) fn tells(&mut self) -> Rc<std::cell::RefCell<Vec<String>>> {
         let told = Rc::<std::cell::RefCell<Vec<String>>>::default();
         let (store, kept) = (self.store.clone(), told.clone());
         self.cx.update(|_, cx| {
@@ -953,4 +953,23 @@ fn an_agent_suggests_no_command(cx: &mut TestAppContext) {
         app.press_keys("tab");
         assert_eq!(app.holds(), taken);
     }
+}
+
+/// What comes back to a chat that isn't on the screen leaves the keyboard where the person types.
+#[gpui::test]
+fn what_comes_back_elsewhere_takes_no_keys(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    app.gets("another", 3);
+    app.opens("another");
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.goes_into_the_box(&id("another"), window, cx);
+    });
+    app.puts_in("hel");
+    let refused = crate::store::Outgoing::new("not sent".into(), Vec::new());
+    (app.store).update(app.cx, |store, cx| store.give_back(id(CHAT), refused, cx));
+    app.draws();
+    app.puts_in("lo");
+    assert_eq!(app.message("another"), "hello");
+    assert_eq!(app.holds(), "not sent");
 }

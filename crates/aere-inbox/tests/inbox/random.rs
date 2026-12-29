@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use aere_inbox::{
     Chat, Do, Event, Inbox, MAX_ALONG, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, MAX_WITHOUT_PERSON,
-    Press, Reported, Settled, Shown, Step, TurnEnd, Typed, Wants,
+    Outlook, Press, Reported, Settled, Shown, Step, TurnEnd, Typed, Wants,
 };
 use aere_wire::{CardKind, Id, Question};
 
@@ -36,6 +36,17 @@ impl Random {
     }
 }
 
+/// Of the coordinator's chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    Note {
+        folds: bool,
+    },
+    Person,
+    /// The coordinator's.
+    Words,
+}
+
 /// What is written down in one stroke each: the inbox, and everything a step does with its number.
 #[derive(Default)]
 struct Disk {
@@ -54,6 +65,7 @@ struct Disk {
     cut_off: usize,
     since_person: u32,
     is_busy: bool,
+    chat: Vec<Line>,
 }
 
 /// What happened, for the checks at the end.
@@ -95,6 +107,9 @@ struct Run {
     /// This one has nothing that takes a note away again: lines are only left out when there are too many.
     is_simple: bool,
     told: usize,
+    /// With nothing but how things stand.
+    owed: usize,
+    unfolded: usize,
     left_out: usize,
     /// Nothing is killed any more.
     is_winding_up: bool,
@@ -118,6 +133,8 @@ impl Run {
             is_rough: seed % 2 == 1,
             is_simple: seed.is_multiple_of(4),
             told: 0,
+            owed: 0,
+            unfolded: 0,
             left_out: 0,
             is_winding_up: false,
         };
@@ -181,7 +198,7 @@ impl Run {
                 return false;
             };
             assert!(step.number > self.disk.done, "{step:?} was done already");
-            if matches!(step.what, Do::Tell(_)) && self.random.one_in(5) {
+            if matches!(step.what, Do::Tell { .. }) && self.random.one_in(5) {
                 self.inbox.refused(self.now, step.number);
                 self.disk.is_busy = true;
                 continue;
@@ -210,6 +227,15 @@ impl Run {
                         self.disk.untold.push((thread.expect("a thread's"), text));
                     }
                 }
+                CardKind::Ended {
+                    thread, text, how, ..
+                } if how == "Stuck" => {
+                    let is_new = self.disk.reports.insert(text.clone());
+                    assert!(is_new, "a second card for {text}");
+                    if !self.disk.read.contains(&text) {
+                        self.disk.untold.push((thread.expect("a thread's"), text));
+                    }
+                }
                 CardKind::Ended { thread, text, .. } => {
                     self.disk.cut_off += usize::from(text.starts_with("Aere restarted"));
                     self.disk.ends.insert(text.clone());
@@ -222,7 +248,22 @@ impl Run {
                 }
                 _ => {}
             },
-            Do::Tell(text) => self.hear_as_coordinator(&text),
+            Do::Tell { text, folds } => {
+                self.disk.chat.push(Line::Note { folds });
+                self.hear_as_coordinator(&text);
+            }
+            Do::Unfold => {
+                let chat = &mut self.disk.chat;
+                let words = chat.iter().rposition(|line| *line == Line::Words);
+                let words = words.expect("something was written");
+                let note = chat[..words].iter().rposition(|line| *line != Line::Words);
+                let note = note.expect("a message");
+                let folded = Line::Note { folds: true };
+                assert_eq!(chat[note], folded, "it was seen already");
+                let later = chat[note..].iter_mut().filter(|line| **line == folded);
+                later.for_each(|line| *line = Line::Note { folds: false });
+                self.unfolded += 1;
+            }
             Do::Answer { request, .. } => {
                 let is_new = self.disk.answered.insert(request);
                 assert!(is_new, "a second answer to {request}");
@@ -238,7 +279,12 @@ impl Run {
         self.disk.since_person += 1;
         // Twice for each thread, and twice more along with another one's.
         let most = MAX_WITHOUT_PERSON.max(2 * THREADS) + MAX_ALONG * THREADS;
-        assert!(self.disk.since_person <= most);
+        // And once more after each of those, when the person waited long for what it wrote.
+        assert!(self.disk.since_person <= 2 * most);
+        if text.starts_with("No new thread updates. ") {
+            self.owed += 1;
+            return;
+        }
 
         let lines = lines(text);
         assert!(lines.len() <= MAX_REPORT_NOTES);
@@ -252,7 +298,9 @@ impl Run {
                 outcomes.push((id(number.expect("a thread's number")), outcome.to_owned()));
             }
         }
-        let is_about_something = some_left_out || !outcomes.is_empty();
+        // Lines about artifacts go along with word of how things stand.
+        let is_how_things_stand = text.contains("The person sees what you write now;");
+        let is_about_something = some_left_out || !outcomes.is_empty() || is_how_things_stand;
         assert!(is_about_something, "a message about nothing: {text}");
         // Each line is about something that happened and wasn't told yet, in the order it happened in. (Notes about a thread that
         // comes back may be late.)
@@ -301,17 +349,38 @@ impl Run {
         self.finish();
         // It goes to the chat after the cards that waited for it, if the engine still runs.
         self.disk.is_busy = typed == Typed::Message && self.restarts == restarts;
+        if typed == Typed::Message {
+            self.disk.chat.push(Line::Person);
+        }
     }
 
     fn coordinator_ends(&mut self) {
+        if self.disk.is_busy && (self.is_winding_up || self.random.one_in(2)) {
+            // Both are written down in one stroke.
+            let words = self.word("words");
+            self.inbox.hear(self.now, Event::CoordinatorSaid(words));
+            if let Some(bytes) = self.inbox.to_save() {
+                self.disk.inbox = bytes;
+                self.written = self.world.clone();
+            }
+            self.disk.chat.push(Line::Words);
+        }
+        if self.disk.is_busy && !self.is_winding_up && self.random.one_in(6) {
+            let is_stopped = self.random.one_in(2);
+            return self.hear(Event::CoordinatorRests { is_stopped });
+        }
         self.disk.is_busy = false;
         self.hear(Event::CoordinatorFree);
     }
 
     fn report(&mut self, thread: Id) {
         let text = self.word("report");
-        let is_done = self.random.one_in(4);
-        let reported = self.inbox.report(self.now, thread, &text, is_done, 0);
+        let outlook = match self.random.below(6) {
+            0 | 1 => Outlook::Done,
+            2 => Outlook::Stuck,
+            _ => Outlook::GoesOn,
+        };
+        let reported = self.inbox.report(self.now, thread, &text, outlook, 0);
         if reported == Reported::Taken {
             self.world.reports.push((thread, text));
             self.world.reported.insert(thread);
@@ -618,6 +687,12 @@ impl Run {
             self.hear(Event::Time);
         }
         self.finish();
+        // Whatever the coordinator wrote last, the person sees.
+        let chat = &self.disk.chat;
+        let words = chat.iter().rposition(|line| *line == Line::Words);
+        let words = words.expect("it wrote something");
+        let after = chat[..words].iter().rfind(|line| **line != Line::Words);
+        assert_ne!(after, Some(&Line::Note { folds: true }), "it is folded");
         let Self { disk, world, .. } = self;
         assert!(disk.untold.is_empty(), "never told: {:?}", disk.untold);
         for (_, report) in &world.reports {
@@ -660,6 +735,8 @@ fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         ("ends", run.world.ends.len()),
         ("answers", run.disk.answered.len()),
         ("left out", run.left_out),
+        ("only how things stand", run.owed),
+        ("unfolded", run.unfolded),
         ("restarts", usize::try_from(run.restarts).expect("few")),
     ])
 }
@@ -683,8 +760,12 @@ fn random_events_lose_nothing_and_repeat_nothing() {
     println!("{all:?}");
     if one.is_none() {
         assert!(
-            all.iter()
-                .all(|(what, count)| *count > if *what == "left out" { 20 } else { 150 }),
+            all.iter().all(|(what, count)| *count
+                > match *what {
+                    "only how things stand" | "unfolded" => 5,
+                    "left out" => 20,
+                    _ => 150,
+                }),
             "too little happened: {all:?}"
         );
     }

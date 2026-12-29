@@ -25,6 +25,8 @@ mod always;
 mod artifacts;
 mod given;
 mod many;
+#[cfg(unix)]
+mod market;
 mod models;
 mod notes;
 mod plans;
@@ -422,6 +424,8 @@ struct Machine {
     paths: Option<loft_config::Paths>,
     /// Where the agents read skills, for tests that have some.
     skills_home: Option<PathBuf>,
+    /// How much faster than the clock the inbox goes.
+    speed: u32,
     /// What turns wait for.
     turns: crate::TurnRules,
 }
@@ -440,6 +444,7 @@ impl Machine {
             undo: HUNG,
             paths: None,
             skills_home: None,
+            speed: SPEED,
             turns: crate::TurnRules::default(),
         }
     }
@@ -502,7 +507,7 @@ impl Machine {
             skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
-            inbox_speed: SPEED,
+            inbox_speed: self.speed,
             turns: self.turns.clone(),
             ..Default::default()
         };
@@ -734,7 +739,16 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
         let messages = of_turn(at).filter_map(|item| match &item.body {
             // The daemon's own word that it ended says nothing new.
             ItemBody::UserMessage { text, .. } if text == crate::projects::CUT_OFF => None,
-            ItemBody::UserMessage { text, from, .. } => Some((text.clone(), from.clone())),
+            ItemBody::UserMessage { text, from, .. } => {
+                // (Its mark may go later: it is the same message.)
+                let from = match from {
+                    Some(MessageFrom::Updates { .. }) => Some(MessageFrom::Updates {
+                        folds_answer: false,
+                    }),
+                    from => from.clone(),
+                };
+                Some((text.clone(), from))
+            }
             _ => None,
         });
         messages.collect()
@@ -759,7 +773,7 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
 /// All that the coordinator's agent was told of its threads.
 fn updates(core: &Core, lead: &ThreadId) -> String {
     let updates = delivered(core, lead).into_iter();
-    let updates = updates.filter(|(_, from)| *from == Some(MessageFrom::Updates));
+    let updates = updates.filter(|(_, from)| matches!(from, Some(MessageFrom::Updates { .. })));
     updates.map(|(text, _)| text).collect()
 }
 

@@ -51,6 +51,8 @@ pub(crate) struct NoteForm {
     filled: NoteDraft,
     /// The fields get what the engine has, the next time it is drawn.
     fills: bool,
+    /// The same for its description alone.
+    fills_line: bool,
     /// It was opened before its words were there: they get the keys when they come, unless the person went on to something else.
     keys: Option<Option<FocusHandle>>,
     is_busy: bool,
@@ -94,6 +96,7 @@ impl NoteForm {
             is_rule: false,
             filled: NoteDraft::default(),
             fills: false,
+            fills_line: false,
             keys: None,
             is_busy: false,
             problem: None,
@@ -266,7 +269,9 @@ impl NoteForm {
                 cx.emit(NoteEvent::Left { is_saved: true });
                 return;
             }
-            // More was written meanwhile, which isn't saved yet.
+            // More was written meanwhile, which isn't saved yet. (A line that came from the text is another one now.)
+            this.fills_line = there.note.description != sent.description
+                && this.draft(cx).description == sent.description;
             let file = there.note.file.clone();
             if this.file.as_ref() != Some(&file) {
                 cx.emit(NoteEvent::Named { file: file.clone() });
@@ -326,10 +331,18 @@ impl NoteForm {
     }
 
     fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(there) = self.there.as_ref().filter(|_| self.fills) else {
+        let Some(there) = &self.there else {
             return;
         };
-        self.fills = false;
+        if std::mem::take(&mut self.fills_line) && !self.fills {
+            let line = there.note.description.clone();
+            (self.description).update(cx, |field, cx| field.set_value(line, window, cx));
+            self.filled.description = self.draft(cx).description;
+            return;
+        }
+        if !std::mem::take(&mut self.fills) {
+            return;
+        }
         let (note, body) = (there.note.clone(), there.body.clone());
         self.is_rule = note.is_rule;
         let (name, description) = (note.name, note.description);

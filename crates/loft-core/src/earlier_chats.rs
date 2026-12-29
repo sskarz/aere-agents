@@ -1,19 +1,21 @@
 // Added for Aere Agents.
 //! An agent's own earlier chats: listed, named, taken off the list and opened
-//! as a chat here that goes on in the agent's own session. What the agent
-//! keeps is only ever read: names and what is hidden are ours
-//! (`<home>/private/earlier-chats.json`).
+//! as a chat here that goes on in the agent's own session. The files an agent
+//! keeps are only ever read: names and what is hidden are ours
+//! (`<home>/private/earlier-chats.json`). Of what the person deletes the agent
+//! itself is asked to delete its own copy (`deleting.rs`), as in today's app.
 //!
 //! The list says what a chat's id and folder are, so nobody can have an agent
 //! started with an id or in a folder that it didn't list itself.
 
+use crate::named_projects::Place;
 use crate::{Core, CoreResult, agent_env, first_words, harness_config, internal, lock};
 use loft_harness::earlier::{Gone, LONGEST_TITLE, ListsNone, Past, Said, is_placeholder, line};
 use loft_harness::{Harness, ToolResult};
 use loft_protocol::{
     EarlierChat, EarlierPage, ErrorBody, ErrorCode, Event, HarnessId, HarnessSessionState, Item,
-    ItemBody, ItemId, ItemStatus, NoticeLevel, Response, Thread, ThreadId, ThreadWorkspace, Turn,
-    TurnId, TurnStatus,
+    ItemBody, ItemId, ItemStatus, NoticeLevel, Response, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace, Turn, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,20 @@ pub(crate) struct EarlierChats {
     listed: HashMap<HarnessId, HashMap<String, EarlierChat>>,
     /// `None` until the file was read.
     ours: Option<HashMap<HarnessId, Ours>>,
+    /// Deleted from the list since the engine started, by the agent and its id
+    /// of the chat.
+    deleted: HashMap<(HarnessId, String), Fate>,
+    deletions: u64,
+}
+
+/// What becomes of a chat that was deleted from the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Undo can bring it back. (Which deletion it was: one that was taken
+    /// back can be deleted again.)
+    Waits(u64),
+    /// Its agent is asked to delete it.
+    Goes,
 }
 
 /// What we keep about an agent's chats.
@@ -43,7 +59,7 @@ pub(crate) struct EarlierChats {
 struct Ours {
     /// What the person calls a chat that isn't a thread here.
     names: Vec<(String, String)>,
-    /// Deleted by the person: the agent keeps them.
+    /// Deleted by the person. (Not every agent can delete its own copy.)
     hidden: Vec<String>,
 }
 
@@ -136,7 +152,9 @@ impl Core {
 
     /// What the agent listed as the person sees it, and remembered.
     fn as_shown(&self, harness: &HarnessId, mut page: EarlierPage) -> CoreResult<EarlierPage> {
-        let threads = self.with_store(|s| s.threads_and_aside())?;
+        let threads = self.with_store(|s| s.threads())?;
+        let mut goes = self.sessions_aside(harness)?;
+        goes.extend(self.owed_by(harness));
         let here: HashMap<&str, &Thread> = (threads.iter())
             .filter_map(|thread| Some((session_of(thread, harness)?, thread)))
             .collect();
@@ -145,6 +163,8 @@ impl Core {
         let file = self.earlier_chats_file();
         let mut kept = lock(&self.earlier_chats);
         let kept = &mut *kept;
+        let deleted = kept.deleted.keys().filter(|(of, _)| of == harness);
+        goes.extend(deleted.map(|(_, id)| id.clone()));
         kept.ours(file.as_deref());
         let ours = kept.ours.as_ref().and_then(|ours| ours.get(harness));
         let hidden: HashSet<&str> = (ours.iter())
@@ -154,6 +174,7 @@ impl Core {
             let folder = chat.folder.as_deref().map(Path::new);
             // Asked by us, not by the person.
             if hidden.contains(chat.id.as_str())
+                || goes.contains(&chat.id) && !here.contains_key(chat.id.as_str())
                 || folder.is_some_and(|f| asks.iter().any(|a| a == f))
             {
                 return false;
@@ -177,7 +198,36 @@ impl Core {
             listed.clear();
         }
         listed.extend((page.chats.iter()).map(|chat| (chat.id.clone(), chat.clone())));
+        if page.deletes_copies {
+            self.can_delete_chats(harness);
+        }
+        page.deletes_copies = self.deletes_chats(harness);
         Ok(page)
+    }
+
+    /// `harness`'s chats of threads that are deleted but for Undo: on no list
+    /// meanwhile, and not to be opened once more.
+    fn sessions_aside(&self, harness: &HarnessId) -> CoreResult<HashSet<String>> {
+        let ids = |threads: Vec<Thread>| -> HashSet<String> {
+            let of_it = |thread: &Thread| session_of(thread, harness).map(str::to_owned);
+            threads.iter().filter_map(of_it).collect()
+        };
+        let (all, there) = self.with_store(|s| Ok((s.threads_and_aside()?, s.threads()?)))?;
+        Ok(&ids(all) - &ids(there))
+    }
+
+    /// Whether the person deleted the chat, here or as a thread.
+    fn is_deleted_chat(&self, harness: &HarnessId, id: &str) -> CoreResult<bool> {
+        if self.sessions_aside(harness)?.contains(id) || self.owed_by(harness).contains(id) {
+            return Ok(true);
+        }
+        let file = self.earlier_chats_file();
+        let mut chats = lock(&self.earlier_chats);
+        if (chats.deleted).contains_key(&(harness.clone(), id.to_owned())) {
+            return Ok(true);
+        }
+        let ours = chats.ours(file.as_deref()).get(harness);
+        Ok(ours.is_some_and(|ours| ours.hidden.iter().any(|hidden| hidden == id)))
     }
 
     /// Where agents' programs are asked things that belong to no chat.
@@ -195,17 +245,18 @@ impl Core {
             .collect()
     }
 
-    /// The chat `id` as `harness` listed it.
+    /// The chat `id` as `harness` listed it, if nobody deleted it since.
     fn listed_chat(&self, harness: &HarnessId, id: &str) -> CoreResult<EarlierChat> {
+        if self.is_deleted_chat(harness, id)? {
+            return Err(not_listed());
+        }
         let chats = lock(&self.earlier_chats);
         let listed = chats.listed.get(harness).and_then(|listed| listed.get(id));
-        listed.cloned().ok_or_else(|| {
-            ErrorBody::new(ErrorCode::NotFound, "That chat isn't on the list any more.")
-        })
+        listed.cloned().ok_or_else(not_listed)
     }
 
     fn thread_of_session(&self, harness: &HarnessId, id: &str) -> CoreResult<Option<Thread>> {
-        let threads = self.with_store(|s| s.threads_and_aside())?;
+        let threads = self.with_store(|s| s.threads())?;
         Ok((threads.into_iter()).find(|thread| session_of(thread, harness) == Some(id)))
     }
 
@@ -229,34 +280,111 @@ impl Core {
         Ok(Response::Ok)
     }
 
+    /// Takes a chat off the list, or puts it back. `at_agent`: as with a
+    /// thread that is deleted, nothing is kept of that before Undo is over,
+    /// and the agent is asked to delete its own copy then.
     pub(crate) fn hide_earlier_chat(
-        &self,
-        harness: &HarnessId,
+        self: &Arc<Self>,
+        harness: HarnessId,
         id: String,
         hidden: bool,
+        at_agent: bool,
     ) -> CoreResult<()> {
-        if hidden {
-            self.listed_chat(harness, &id)?;
+        let key = (harness, id);
+        if !hidden {
+            let is_owed = self.owed_by(&key.0).contains(&key.1);
+            {
+                let mut chats = lock(&self.earlier_chats);
+                if is_owed || chats.deleted.get(&key) == Some(&Fate::Goes) {
+                    return Err(not_listed());
+                }
+                chats.deleted.remove(&key);
+            }
+            self.deleting.closes.notify_waiters();
+            return self.hides(&key.0, &key.1, false);
         }
+        self.listed_chat(&key.0, &key.1)?;
+        if self.thread_of_session(&key.0, &key.1)?.is_some() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "That chat was opened meanwhile. Open the list again to delete it.",
+            ));
+        }
+        if !at_agent {
+            return self.hides(&key.0, &key.1, true);
+        }
+        let deletion = {
+            let mut chats = lock(&self.earlier_chats);
+            chats.deletions += 1;
+            let deletion = chats.deletions;
+            chats.deleted.insert(key.clone(), Fate::Waits(deletion));
+            deletion
+        };
+        let core = Arc::downgrade(self);
+        let undo = self.opts().undo_wait + crate::deleting::MARGIN;
+        tokio::spawn(async move {
+            tokio::time::sleep(undo).await;
+            if let Some(core) = core.upgrade() {
+                core.undo_is_over(key, deletion).await;
+            }
+        });
+        Ok(())
+    }
+
+    async fn undo_is_over(self: &Arc<Self>, key: (HarnessId, String), deletion: u64) {
+        match lock(&self.earlier_chats).deleted.get_mut(&key) {
+            Some(fate) if *fate == Fate::Waits(deletion) => *fate = Fate::Goes,
+            // Taken back, or deleted once more since.
+            _ => return,
+        }
+        self.stays_hidden(&key.0, &key.1);
+        self.deleting.closes.notify_waiters();
+        self.agent_deletes(key.0, key.1).await;
+    }
+
+    fn stays_hidden(&self, harness: &HarnessId, id: &str) {
+        if let Err(err) = self.hides(harness, id, true) {
+            tracing::warn!(err = %err.message, "couldn't keep that a chat was deleted");
+        }
+    }
+
+    fn hides(&self, harness: &HarnessId, id: &str, hidden: bool) -> CoreResult<()> {
         self.keep_about_chats(harness, |ours| {
-            ours.hidden.retain(|other| *other != id);
+            ours.hidden.retain(|other| other != id);
             if hidden {
-                push(&mut ours.hidden, id);
+                push(&mut ours.hidden, id.to_owned());
             }
         })
+    }
+
+    /// Whether Undo can still bring one back.
+    pub(crate) fn has_chats_to_take_back(&self) -> bool {
+        let chats = lock(&self.earlier_chats);
+        chats.deleted.values().any(|fate| *fate != Fate::Goes)
+    }
+
+    /// The engine stops, and with it Undo: these go now.
+    pub(crate) fn chats_that_go(&self) -> Vec<(HarnessId, String)> {
+        let go: Vec<_> = {
+            let mut chats = lock(&self.earlier_chats);
+            let waiting = (chats.deleted.iter_mut()).filter(|(_, fate)| **fate != Fate::Goes);
+            let go = waiting.map(|(key, fate)| {
+                *fate = Fate::Goes;
+                key.clone()
+            });
+            go.collect()
+        };
+        for (harness, id) in &go {
+            self.stays_hidden(harness, id);
+        }
+        go
     }
 
     /// The person deleted `thread`: it doesn't come back as one of its
     /// agents' own.
     pub(crate) fn hide_sessions(&self, thread: &Thread) {
         for (harness, session) in sessions_of(thread) {
-            let session = session.to_owned();
-            if let Err(err) = self.keep_about_chats(&harness, |ours| {
-                ours.hidden.retain(|other| *other != session);
-                push(&mut ours.hidden, session);
-            }) {
-                tracing::warn!(err = %err.message, "couldn't keep that a chat was deleted");
-            }
+            self.stays_hidden(&harness, session);
         }
     }
 
@@ -270,7 +398,11 @@ impl Core {
     ) -> CoreResult<Response> {
         let agent = self.known_harness(&harness)?;
         if let Some(thread) = self.thread_of_session(&harness, &id)? {
-            // (Out of the archive, if it is there.)
+            // (Out of the archive, if it is there: but not in a project that
+            // was put away itself.)
+            if thread.status == ThreadStatus::Archived {
+                self.check_thread_goes_on(&thread.id)?;
+            }
             return self.unarchive_thread(&thread.id).await;
         }
         let chat = self.listed_chat(&harness, &id)?;
@@ -278,8 +410,12 @@ impl Core {
         let core = self.clone();
         let open = move || {
             let folder = core.folder_again(&chat);
-            let past = core.past_of(&*agent, asked, &chat, folder.as_deref());
-            core.as_thread(harness, chat, folder, past)
+            let place = folder
+                .as_deref()
+                .map(|folder| core.place_again(&chat, folder));
+            let there = folder.as_deref().zip(place.as_ref());
+            let past = core.past_of(&*agent, asked, &chat, there);
+            core.as_thread(harness, chat, place, past)
         };
         let thread = tokio::task::spawn_blocking(open)
             .await
@@ -304,6 +440,21 @@ impl Core {
         (folder.is_dir() && !self.is_the_engines_own(&folder)).then_some(folder)
     }
 
+    /// Where the chat goes on: as if the person had picked its folder, so that
+    /// a link put in its place later leads nowhere. (What nobody can pick is
+    /// only where it runs.)
+    fn place_again(&self, chat: &EarlierChat, folder: &Path) -> Place {
+        let folder = folder.to_string_lossy();
+        let picked = (!chat.own_folder).then(|| self.picked(&folder).ok());
+        let picked = picked.flatten();
+        Place {
+            cwd: picked.clone().unwrap_or_else(|| folder.into_owned()),
+            folder: picked,
+            workspace: ThreadWorkspace::Local,
+            notice: None,
+        }
+    }
+
     /// Where chats' own folders are made, by us or by today's app.
     fn places_of_own_folders(&self) -> Vec<PathBuf> {
         let env = self.env();
@@ -322,26 +473,30 @@ impl Core {
         agent: &dyn Harness,
         asked: Asked,
         chat: &EarlierChat,
-        folder: Option<&Path>,
+        there: Option<(&Path, &Place)>,
     ) -> anyhow::Result<Told> {
         anyhow::ensure!(
-            folder.is_some() || agent.goes_on_elsewhere(),
+            there.is_some() || agent.goes_on_elsewhere(),
             "the folder it ran in can't be found"
         );
         let mut files = loft_harness::ProjectFiles::BringNothing;
         // Its program runs for that: not where the person would be asked
         // first what the folder's files may start.
         if agent.reads_earlier_chats_in_their_folder()
-            && let Some(folder) = folder
+            && let Some((_, place)) = there
         {
-            match self.project_files_unasked(agent, folder) {
+            let project = self.chats_project();
+            let project = project.map_err(|err| anyhow::anyhow!(err.message))?;
+            let folder = place.folder.as_ref().unwrap_or(&place.cwd);
+            let works_on = crate::allowed_commands::works_on(&project.id, &[folder]);
+            match self.project_files_unasked(agent, Path::new(&place.cwd), Some(&works_on)) {
                 Some(allowed) => files = allowed,
                 None => return Ok(Told::NotYet),
             }
         }
         let elsewhere;
-        let cwd = match folder {
-            Some(folder) => folder,
+        let cwd = match there {
+            Some((folder, _)) => folder,
             None => {
                 elsewhere = loft_config::ask_dir()?;
                 &elsewhere
@@ -356,7 +511,7 @@ impl Core {
         &self,
         harness: HarnessId,
         chat: EarlierChat,
-        folder: Option<PathBuf>,
+        place: Option<Place>,
         past: anyhow::Result<Told>,
     ) -> CoreResult<Thread> {
         let agent = crate::forks::harness_display(&harness);
@@ -368,10 +523,15 @@ impl Core {
             _ => None,
         });
         let title = title.filter(|title| !title.is_empty());
-        let mut thread = self.new_thread(ThreadId::new(), &project, harness.clone(), title)?;
-        thread.workspace = ThreadWorkspace::Local;
-        let mut story = Story::new(&thread, chat.updated_at_ms.unwrap_or_else(now_ms));
+        let id = ThreadId::new();
         let is_there = past.is_ok();
+        // (One of its own is only made if it needs it.)
+        let place = match place.filter(|_| is_there) {
+            Some(place) => place,
+            None => self.place_of_chat(&id, None, false)?,
+        };
+        let mut thread = self.new_thread_at(place, id, &project, harness.clone(), title)?;
+        let mut story = Story::new(&thread, chat.updated_at_ms.unwrap_or_else(now_ms));
         match past {
             Ok(Told::Past(past)) => {
                 if past.is_cut() {
@@ -402,21 +562,6 @@ impl Core {
                 story.notice(NoticeLevel::Warning, text);
             }
         }
-        let own = Path::new(&project.root_path).join(thread.id.as_str());
-        let cwd = match folder.filter(|_| is_there) {
-            // As if the person had picked it: a link put in its place later
-            // leads nowhere. (What nobody can pick is only where it runs.)
-            Some(folder) if !chat.own_folder => {
-                thread.folder = self.picked(&folder.to_string_lossy()).ok();
-                thread.folder.as_ref().map_or(folder, PathBuf::from)
-            }
-            Some(folder) => folder,
-            None => {
-                std::fs::create_dir_all(&own).map_err(internal)?;
-                own
-            }
-        };
-        thread.cwd = cwd.to_string_lossy().into_owned();
         let (turns, items) = story.end();
         if is_there {
             thread.native_session_id = Some(chat.id.clone());
@@ -440,13 +585,25 @@ impl Core {
         events.extend(items.into_iter().map(|item| Event::ItemUpserted { item }));
         // Opened twice at the same time, the first one is it.
         let _one_at_a_time = lock(&self.opening_chats);
-        if is_there && let Some(first) = self.thread_of_session(&harness, &chat.id)? {
-            let _ = std::fs::remove_dir_all(self.opts().attachments_dir.join(thread.id.as_str()));
-            return Ok(first);
+        if is_there {
+            let first = self.thread_of_session(&harness, &chat.id)?;
+            if first.is_some() || self.is_deleted_chat(&harness, &chat.id)? {
+                let images = self.opts().attachments_dir.join(thread.id.as_str());
+                let _ = std::fs::remove_dir_all(images);
+                // (The empty one that was made for it, if one was.)
+                if Path::new(&thread.cwd).ends_with(thread.id.as_str()) {
+                    let _ = std::fs::remove_dir(&thread.cwd);
+                }
+                return first.ok_or_else(not_listed);
+            }
         }
         self.commit(events)?;
         Ok(thread)
     }
+}
+
+fn not_listed() -> ErrorBody {
+    ErrorBody::new(ErrorCode::NotFound, "That chat isn't on the list any more.")
 }
 
 /// How a harness's program is started.

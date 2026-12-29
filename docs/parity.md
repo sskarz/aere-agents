@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 89 | 0 |
-| Differs | 20 | 6 |
-| Missing | 11 | 5 |
+| Has it | 97 | 0 |
+| Differs | 14 | 1 |
+| Missing | 9 | 3 |
 | In work | 0 | 0 |
-| **All** | **120** | **11** |
+| **All** | **120** | **4** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -60,14 +60,14 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Differs**: one button that picks files; paste and drop work; no Screenshot, no Photos | small | yes |
-| Up to 10 files of 50 MB each | **Differs**: 10 of 20 MB (`ui/attachments.rs`) | small | no |
-| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Missing** | small | yes |
-| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Differs**: the agent's commands plus one set for all agents (/model, /diff, /verify, /inbox, /issues, /prompts, /pr, /board, /skills, /rules, /btw, /new, /fork, /context, /usage, /cost), and /resume by each agent's own name for it. /rename, /copy, /permissions, /login, /help and /exit are missing | medium | yes |
-| Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Differs**: one rule for all: Return queues, ⌘Return steers | medium | yes |
+| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since piece 27: Files and Photos (`ui/workspace/box_parts.rs`, `ui/attachments.rs`). Screenshot there is one of the browser's page, which this app hasn't; its Browser tab sends one to the box itself | – | no |
+| Up to 10 files of 50 MB each | **Has it**: 10, each up to 50 MB; what is handed over from a browser or another computer goes up to 20 MB (`ui/attachments.rs`) | – | no |
+| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** since piece 27 (`aere-box/src/lists.rs`) | – | no |
+| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Has it** since piece 27: each agent's own (`aere-box/src/commands.rs`, `ui/workspace/slash.rs`) | – | no |
+| Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Has it** since piece 27 (`aere-box/src/queue.rs`, `ui/workspace/message_box.rs`) | – | no |
 | Queued messages: Edit, Remove, send now (`Pane/UI/AgentPaneQueue.swift`) | **Has it**, and they can be moved up and down (`ui/items.rs`) | – | no |
-| Esc stops the agent | **Differs**: ⌘. or the button; Esc doesn't | small | yes |
-| ↑ in an empty box brings back a queued message, by agent | **Differs**: ↑ goes through what was sent before (`ui/recall.rs`) | small | yes |
+| Esc stops the agent | **Has it** since piece 27, by each agent's own rule (`aere-box/src/queue.rs`) | – | no |
+| ↑ in an empty box brings back a queued message, by agent | **Has it** since piece 27 (`ui/workspace/message_box.rs`) | – | no |
 | Edit or resend an older message | **Has it** as today: neither has a plain Edit on a sent message; Rust can fork or undo from a turn instead | – | no |
 | A message that couldn't be sent: words come back, "Try again" | **Has it** in the main: Retry on the failed turn | – | no |
 | Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | **Has it as today's app does since PR 461** (`loft-core/src/turns.rs`): no limit on their number; while the computer is short on memory turns go one at a time, and the chat says "Waiting for memory to free up" | – | no |
@@ -92,14 +92,14 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Has it** since piece 28 (`ui/ask/answered.rs`) | – | no |
 | Aere's own `ask_person` for every agent | **Has it** | – | no |
 | What Codex's reviewer held back | Has it (`loft-core/src/thread/held.rs`) | small | no |
-| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Has it** (`ui/earlier_chats.rs`, `core/src/earlier_chats.rs`), and typing searches them. Deleting one that is a chat here asks first, as everywhere in the app | – | no |
+| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Has it** (`ui/earlier_chats.rs`, `core/src/earlier_chats.rs`), and typing searches them. Delete also has the agent delete its own copy, as today. Deleting one that is a chat here asks first, as everywhere in the app | – | no |
 | An agent can look up earlier chats (`earlier-chat-and-memory.md`) | **Has it** (`earlier_chat`) | – | no |
 
 ## 5. Deleting, archiving, undo
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Has it** (`loft-core/src/deleting.rs`, `ui/workspace/deleting.rs`), also for several picked rows. The Undo button has no flourish of its own | – | no |
+| Delete a chat or thread at once, with Undo for 8 seconds; it asks only if something would be lost (`project-delete.md`) | **Has it** (`loft-core/src/deleting.rs`, `ui/workspace/deleting.rs`), also for several picked rows. It also names the files in a chat's own folder, which today's app deletes without a word. The Undo button has no flourish of its own | – | no |
 | Delete Project…: exact numbers, keep the copies, Undo (`Projects/ProjectDeleteSheet.swift`) | **Has it** (`ui/workspace/deleting.rs`); it also counts automations, which today's app doesn't have | – | no |
 | Start a New Coordinator Chat | **Has it** (the project's menu) | – | no |
 | Resolve and reopen a thread | **Has it** | – | no |
@@ -134,8 +134,8 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Differs**: Forget Everything is there, in the project's settings (`ui/settings/project_memory.rs`); nothing tidies them yet, so there are no earlier sets, and no Show in Finder | medium | no |
 | Instructions and skills of a project | Has it (`ui/project/given.rs`) | large | no |
 | A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **Has it** (`ui/project/given.rs`): in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
-| Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Missing**: same | large | yes |
-| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`). Stamps, several folders and Archive come with piece 22, a project's tools with 32. Beside "Made …" the artifacts are counted, their size isn't said | – | no |
+| Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Has it** (`ui/project/market.rs`, `plugin_card.rs`, `plugins.rs`): in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
+| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`, `ui/project/folders.rs`). Beside "Made …" the artifacts are counted, their size isn't said | – | no |
 | Models: coordinator and threads apart, "Automatic" (`project-models.md`) | Has it (`ui/settings/project_models.rs`) | medium | no |
 | Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
 | Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |
@@ -192,7 +192,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 
 These came with agentloft unless it says otherwise. For exactly the same app the owner may want them hidden, or kept on purpose.
 
-**Seen without looking for them**, so they change the first impression:
+**Seen without looking for them**, so they change the first impression. Since piece 34 they show by themselves only with Settings ▸ General ▸ "Show all tools" (`[ui] extras`, off at first); else they are in the command bar. Not hidden: the "Needs you" list, nested forks and the low-usage card.
 
 - Panel tabs Files, Changes (stage, discard, commit, review comments, checks), Terminal, Browser, Device.
 - Sidebar: "Needs you" list, pinned projects and threads, selecting several rows, nested forks.

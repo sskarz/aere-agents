@@ -149,10 +149,12 @@ struct ThreadPanel {
 }
 
 impl ThreadPanel {
-    fn always(&self) -> &'static [Tab] {
+    /// `extras`: agentloft's own tabs are there unasked too. Without them the panel beside a chat has what was opened in it.
+    fn always(&self, extras: bool) -> &'static [Tab] {
         match self.project {
             Some(_) => BESIDE_A_PROJECT,
-            None => BESIDE_A_CHAT,
+            None if extras => BESIDE_A_CHAT,
+            None => &[],
         }
     }
 
@@ -1240,7 +1242,8 @@ impl WorkbenchPanel {
                     Some(ix) => self.activate(thread_id, ix, window, cx),
                     None => {
                         let store = self.store.clone();
-                        let tab = Open::Context(cx.new(|cx| ContextView::new(store, project, cx)));
+                        let view = cx.new(|cx| ContextView::new(store, project, window, cx));
+                        let tab = Open::Context(view);
                         let panel = self.threads.get_mut(thread_id).expect("ensured above");
                         panel.tabs.push(tab);
                         panel.active = panel.tabs.len() - 1;
@@ -1552,6 +1555,14 @@ impl WorkbenchPanel {
         tab.is_some_and(|tab| !BESIDE_A_PROJECT.contains(&tab))
     }
 
+    /// Whether the selected chat has anything to show here. (A project's page always has.)
+    pub(crate) fn has_tabs(&self, cx: &gpui_kit::App) -> bool {
+        let id = self.store.read(cx).selected.as_ref();
+        let panel = id.and_then(|id| self.threads.get(id));
+        panel.is_some_and(|panel| !panel.tabs.is_empty())
+            || self.store.read(cx).project_shown().is_some()
+    }
+
     /// The kind of tab showing for the selected thread.
     pub fn active_tab(&self, cx: &gpui_kit::App) -> Option<Tab> {
         let id = self.store.read(cx).selected.clone()?;
@@ -1592,7 +1603,7 @@ impl WorkbenchPanel {
         if kinds.get(ix).is_some_and(stays) {
             return;
         }
-        let right = right_of(&kinds, panel.always(), ix);
+        let right = right_of(&kinds, panel.always(crate::theme::extras(cx)), ix);
         let all: Vec<usize> = (0..kinds.len()).filter(|i| !stays(&kinds[*i])).collect();
         let panel = cx.weak_entity();
         let item = |label: &str, icon: IconName, close: Vec<usize>| {
@@ -1676,7 +1687,7 @@ impl WorkbenchPanel {
         let tab = &panel.tabs[ix];
         // There anyway: nothing to close, and its name says it all.
         let kind = tab.kind();
-        let always = kind != Tab::Browser && panel.always().contains(&kind);
+        let always = kind != Tab::Browser && panel.always(crate::theme::extras(cx)).contains(&kind);
         let is_device = matches!(tab, Open::Device { .. });
         let (icon, label) = tab_face(tab, p, cx);
         let label = match renaming {
@@ -2013,9 +2024,12 @@ impl Render for WorkbenchPanel {
         let tab_scroll = self.tab_scroll.clone();
         self.ensure(&thread_id, &thread, window, cx);
         // Nothing opened yet, or the last tab closed.
-        if self.threads[&thread_id].tabs.is_empty() {
-            let first = self.threads[&thread_id].always()[0].clone();
-            self.add(&thread_id, first, window, cx);
+        let extras = crate::theme::extras(cx);
+        let panel = &self.threads[&thread_id];
+        if panel.tabs.is_empty()
+            && let Some(first) = panel.always(extras).first()
+        {
+            self.add(&thread_id, first.clone(), window, cx);
         }
         let renaming: Vec<_> = self.threads[&thread_id]
             .tabs
@@ -2038,7 +2052,7 @@ impl Render for WorkbenchPanel {
             .overflow_x_scroll()
             .when(on_project, |d| d.gap(px(18.)))
             .track_scroll(&tab_scroll);
-        let strip = strip_order(&kinds(&panel.tabs), panel.always());
+        let strip = strip_order(&kinds(&panel.tabs), panel.always(extras));
         let place = strip.iter().position(|at| *at == Ok(active));
         let touch = window.last_input_was_touch();
         let faces: Vec<AnyElement> = strip
@@ -2196,12 +2210,12 @@ impl Render for WorkbenchPanel {
                 None => d.pr_2(),
             })
             .child(tabs)
-            .when(!on_project, |d| d.children(add.take()))
+            .when(!on_project && extras, |d| d.children(add.take()))
             .child(div().flex_1())
             .child(port_pills)
             .when(on_project, |d| d.children(add.take()))
             // (There the keys and the + menu bring a terminal up.)
-            .when(!on_project || self.dock_open, |d| {
+            .when(!on_project && extras || self.dock_open, |d| {
                 d.child(
                     tool("panel-terminal")
                         .when(self.dock_open, |d| d.bg(p.selected))

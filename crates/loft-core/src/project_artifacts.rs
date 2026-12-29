@@ -180,7 +180,6 @@ struct By {
     /// When its call came, and the turn it runs in.
     began_ms: i64,
     turn_began_ms: Option<i64>,
-    reads: Folders,
     wrongs: Wrongs,
 }
 
@@ -197,11 +196,7 @@ struct Folders {
 }
 
 impl Folders {
-    fn read(&self, content: &Content, kind: Kind) -> Result<Payload, Problem> {
-        let path = match content {
-            Content::Text(text) => return Payload::from_content(text, kind),
-            Content::Path(path) => path,
-        };
+    fn read(&self, path: &str, kind: Kind) -> Result<Payload, Problem> {
         let mut roots = Vec::new();
         for (chosen, place) in &self.roots {
             // One that leads elsewhere by now was put there by somebody else.
@@ -744,13 +739,15 @@ impl Core {
 
     /// Reads what an agent hands over, for no longer than it can wait.
     async fn handed_over(
-        &self,
-        reads: &Folders,
+        self: &Arc<Self>,
+        me: &Thread,
+        project: &Project,
         content: Content,
         kind: Kind,
         turn: Turn,
     ) -> Result<Payload, Problem> {
-        let (reads, readers) = (reads.clone(), self.shelf.reading.clone());
+        let (core, readers) = (self.clone(), self.shelf.reading.clone());
+        let (me, project) = (me.clone(), project.clone());
         let read = async {
             // Both stay with the reading, however long that takes.
             let reader = match content {
@@ -759,7 +756,10 @@ impl Core {
             };
             let read = tokio::task::spawn_blocking(move || {
                 let _until_read = (turn, reader);
-                reads.read(&content, kind)
+                match content {
+                    Content::Text(text) => Payload::from_content(&text, kind),
+                    Content::Path(path) => core.folders_of(&me, &project).read(&path, kind),
+                }
             });
             let failed = || Problem::Failed("Aere couldn't read that.".to_owned());
             read.await.unwrap_or_else(|_| Err(failed()))
@@ -806,7 +806,7 @@ impl Core {
 
     // MARK: The agents
 
-    /// Where files of `me`'s agent may come from.
+    /// Where files of `me`'s agent may come from. Blocking.
     fn folders_of(&self, me: &Thread, project: &Project) -> Folders {
         let base = PathBuf::from(&me.cwd);
         let opts = self.opts();
@@ -818,8 +818,7 @@ impl Core {
             roots.push((base.clone(), own));
         }
         // Without links since the person chose them.
-        let given = self.given_to(me, Some(project)).into_iter();
-        for given in given.chain(self.agents_folders(me)) {
+        for given in self.agreed_folders(me, project) {
             if roots.iter().all(|(_, root)| *root != given) {
                 roots.push((given.clone(), given));
             }
@@ -851,7 +850,6 @@ impl Core {
             },
             began_ms,
             turn_began_ms: turns.last().map(|turn| turn.started_at_ms),
-            reads: self.folders_of(me, project),
             wrongs: self.shelf.wrongs.clone(),
         };
         let turn = self.shelf.turn_of(by.maker.chat).await;
@@ -883,7 +881,7 @@ impl Core {
         };
         let files = match content.zip(kind) {
             Some((content, kind)) => {
-                let files = self.handed_over(&by.reads, content, kind, turn.clone());
+                let files = self.handed_over(me, project, content, kind, turn.clone());
                 let files = files.await;
                 Some(files.map_err(for_agent)?)
             }
@@ -1354,6 +1352,11 @@ impl Core {
             None => None,
         };
         let saved = tokio::task::spawn_blocking(move || {
+            let mut payload = payload;
+            if let ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg = format {
+                // A browser opens these.
+                payload = Arc::new(Arc::unwrap_or_clone(payload).for_browsers());
+            }
             if format == ArtifactFormat::Folder {
                 return aere_artifacts::write_folder(&payload, &to, Uuid::new_v4());
             }

@@ -85,6 +85,8 @@ pub enum Call {
     Report {
         text: String,
         done: bool,
+        /// It can't go on without help. Then it isn't done, whatever it says.
+        stuck: bool,
     },
     AskPerson(PersonQuestion),
     Memory(Command),
@@ -307,6 +309,7 @@ pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
         Name::Report => Ok(Call::Report {
             text: given.needed_said("text", limits::MESSAGE)?,
             done: given.flag("done")?,
+            stuck: given.flag("stuck")?,
         }),
         Name::AskPerson => question(&mut given).map(Call::AskPerson),
         Name::Memory => memory(&mut given).map(Call::Memory),

@@ -866,26 +866,38 @@ impl Core {
             }
             // The same for what a project's agents get into or read.
             Request::ChangeProjectContext { change, .. } => match change {
-                ContextChange::AddFolder { path }
-                | ContextChange::RestoreFolder { path }
-                | ContextChange::AddSkill { path } => {
+                ContextChange::AddSkill { path } => {
                     inside(path, &self.project_parents(), "Adding a folder from elsewhere")
                 }
                 ContextChange::Instructions { .. }
-                | ContextChange::RemoveFolder { .. }
                 | ContextChange::TurnSkill { .. }
                 | ContextChange::RemoveSkill { .. }
                 | ContextChange::RestoreSkill { .. }
                 | ContextChange::TurnTool { .. }
                 | ContextChange::RemoveTool { .. }
                 | ContextChange::RestoreTool { .. }
-                | ContextChange::SignOutOfTool { .. } => Ok(()),
+                | ContextChange::SignOutOfTool { .. }
+                | ContextChange::TurnPlugin { .. }
+                | ContextChange::RemovePlugin { .. }
+                | ContextChange::RestorePlugin { .. } => Ok(()),
                 // It runs on this computer, outside any sandbox, or has
                 // this computer ask an address.
-                ContextChange::SaveTool { .. } => tools(policy),
+                ContextChange::SaveTool { .. } | ContextChange::SavePluginKeys { .. } => {
+                    tools(policy)
+                }
             },
             Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
-            Request::StopToolCheck { .. } | Request::StopToolSignIn { .. } => Ok(()),
+            // The same: a plugin's tools and scripts run here.
+            Request::FindPlugins { .. }
+            | Request::LookAtPlugin { .. }
+            | Request::AddPlugin { .. }
+            | Request::AddMarketplace { .. } => tools(policy),
+            Request::StopToolCheck { .. }
+            | Request::StopToolSignIn { .. }
+            | Request::StopLookingAtPlugin { .. }
+            | Request::PluginIcon { .. }
+            | Request::RemoveMarketplace { .. }
+            | Request::RestoreMarketplace { .. } => Ok(()),
             // Its page comes back to this computer, not to the browser's.
             Request::StartToolSignIn { .. } | Request::FinishToolSignIn { .. } => {
                 Err(forbidden("Signing in to a tool"))
@@ -907,15 +919,25 @@ impl Core {
                 self.check_remote_folders(folders.iter().map(|f| f.path.as_str()))
             }
             Request::EditProject { project_id, folders, .. } => {
-                // (What it has stays, also when its disk isn't there now.)
-                let had = self.project(project_id)?.folders;
-                let picked = folders.iter().flatten().map(|f| f.path.as_str());
+                // (What it has stays, also when its disk isn't there now, and
+                // so comes back what the person took out of it.)
+                let mut had = self.project(project_id)?.folders;
+                let picked = folders.as_deref().unwrap_or_default();
+                had.extend(self.taken_out(project_id, picked));
+                let picked = picked.iter().map(|f| f.path.as_str());
                 self.check_remote_folders(picked.filter(|path| had.iter().all(|f| f.path != *path)))
             }
             Request::CreateChat { folder, .. } | Request::SetChatFolder { folder, .. } => {
                 self.check_remote_folders(folder.as_deref())
             }
             Request::LookAtFolder { path } => {
+                // One of a project's may be on a disk that is away.
+                let is_gone = !Path::new(path).exists();
+                let projects = self.with_store(|s| s.projects())?;
+                let mut folders = projects.iter().flat_map(|p| &p.folders);
+                if is_gone && folders.any(|f| f.path == *path) {
+                    return Ok(());
+                }
                 self.check_remote_folders([path.as_str()])
             }
             // Browsing folders is the desktop app's (ADR-0016).
@@ -1376,6 +1398,47 @@ mod tests {
         assert!(!files[loft_protocol::MAX_FILES_EXIST]);
     }
 
+    /// A project's folder on a disk that is away can be asked about, taken
+    /// out and put back. Another folder can't be.
+    #[tokio::test]
+    async fn a_projects_folder_that_is_away_stays_the_projects() {
+        let (f, _) = fixture().await;
+        let [notes, other] = ["notes", "other"].map(|name| {
+            let folder = f.dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let folder = loft_config::canonicalize(folder).unwrap();
+            folder.to_string_lossy().into_owned()
+        });
+        let app = f.core.project(&f.project_id).unwrap().root_path;
+        let edit = |folders: &[&String]| Request::EditProject {
+            project_id: f.project_id.clone(),
+            name: None,
+            folders: Some(
+                (folders.iter())
+                    .map(|path| loft_protocol::PickedFolder {
+                        path: path.to_string(),
+                        own_copy: Some(false),
+                    })
+                    .collect(),
+            ),
+            over: None,
+            icon: None,
+        };
+        f.core.handle(edit(&[&app, &notes])).await.unwrap();
+        for path in [&notes, &other] {
+            std::fs::remove_dir(path).unwrap();
+        }
+        let look = |path: &String| Request::LookAtFolder { path: path.clone() };
+        let Ok(Response::Folders { folders }) = remote(&f, look(&notes)).await else {
+            panic!("it is the project's")
+        };
+        assert!(folders.is_empty());
+        assert!(is_forbidden(&remote(&f, look(&other)).await));
+        remote(&f, edit(&[&app])).await.unwrap();
+        remote(&f, edit(&[&app, &notes])).await.unwrap();
+        assert!(is_forbidden(&remote(&f, edit(&[&app, &other])).await));
+    }
+
     #[tokio::test]
     async fn reads_stay_inside_work_folders_and_agentloft_files() {
         let (f, thread) = fixture().await;
@@ -1540,6 +1603,7 @@ mod tests {
                 Request::ListCommands {
                     harness: HarnessId(HarnessId::FAKE.into()),
                     cwd: "/".into(),
+                    thread_id: None,
                 }
             )
             .await

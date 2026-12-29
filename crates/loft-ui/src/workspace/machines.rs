@@ -16,6 +16,7 @@
 
 mod ask;
 mod dialogs;
+pub(super) use dialogs::new_chat;
 mod make;
 mod page;
 mod picture;
@@ -478,7 +479,7 @@ impl AppStore {
     }
 
     /// Does something on that machine. What goes wrong is told in the person's words.
-    fn act_there(
+    pub(crate) fn act_there(
         &mut self,
         machine: &str,
         act: MachineAct,
@@ -492,7 +493,7 @@ impl AppStore {
     }
 
     /// As [`Self::act_there`], where only a failure needs a word.
-    fn do_there(&mut self, machine: &str, act: MachineAct, cx: &mut Context<Self>) {
+    pub(crate) fn do_there(&mut self, machine: &str, act: MachineAct, cx: &mut Context<Self>) {
         self.act_there(machine, act, cx, |s, result, cx| {
             if let Err(why) = result {
                 s.fail(why, cx);
@@ -802,9 +803,10 @@ impl super::WorkspaceView {
             (false, true) => 20.,
             (false, false) => 14.,
         };
+        let corner = self.corner_width(cx);
         let inside = page.update(cx, |page, cx| {
             page.width = room;
-            page.header(corner_width(), p, window, cx)
+            page.header(corner, p, window, cx)
         });
         h_flex()
             .id("titlebar")

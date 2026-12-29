@@ -15,9 +15,9 @@ use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, says_nothing};
 use loft_protocol::{
-    ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, ModeInfo,
-    NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind, RequestReply, Tokens,
-    ToolKind, TurnStatus, Usage,
+    COMMAND_IS_TITLE, ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody,
+    ItemStatus, ModeInfo, NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind,
+    RequestReply, Tokens, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2923,6 +2923,9 @@ impl Translator {
         // A call that carries a command is shown with it, whatever kind of
         // step the agent says it is. One the agent only names is no command.
         let command = command_of(&asked.raw_input);
+        if asked.raw_input.get(COMMAND_IS_TITLE).is_none() {
+            input.remove(COMMAND_IS_TITLE);
+        }
         match &command {
             Some(command) => put(&mut input, "command", json!(command)),
             None if asked.raw_input.get("command").is_none() => {
@@ -3847,6 +3850,7 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     // and inspect the whole command.
     if tool_kind == ToolKind::Command && !generic && !input.contains_key("command") {
         input.insert("command".into(), json!(tool.title.clone()));
+        input.insert(COMMAND_IS_TITLE.into(), json!(true));
     }
     let title = if generic {
         match tool_kind {
@@ -7137,6 +7141,7 @@ mod tests {
             t.id = id.into();
             t.is_antigravity = id == HarnessId::ANTIGRAVITY;
             t.given = Given {
+                plugins: Vec::new(),
                 instructions: Some(loft_harness::given::Instructions {
                     text: "Use tabs.".into(),
                     file: None,
@@ -7612,6 +7617,7 @@ mod tests {
             ".venv/bin/python - <<'PY' from PIL import Image print('ok') PY"
         );
         assert_eq!(input["command"], script);
+        assert_eq!(input[COMMAND_IS_TITLE], true);
 
         // `CommandLine` in `rawInput` (Antigravity `run_command`) is normalized
         // to `input["command"]`.
@@ -7632,6 +7638,7 @@ mod tests {
         };
         assert!(!title.contains('\n'), "title must be one line: {title:?}");
         assert_eq!(input["command"], script);
+        assert!(input.get(COMMAND_IS_TITLE).is_none());
     }
 
     fn antigravity_translator() -> Translator {

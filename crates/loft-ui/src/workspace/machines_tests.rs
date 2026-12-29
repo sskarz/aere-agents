@@ -7,13 +7,13 @@ use loft_protocol::{Machine, MachineAct, MachineFolder, MachineFolders};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const MINI: &str = "mini-key";
+pub(super) const MINI: &str = "mini-key";
 
-fn there(chat: &str) -> ThreadId {
+pub(super) fn there(chat: &str) -> ThreadId {
     ThreadId::there(MINI, chat)
 }
 
-fn row(name: &str, more: Value) -> Value {
+pub(super) fn row(name: &str, more: Value) -> Value {
     let mut row = json!({
         "id": name, "title": name, "agent": "fake", "agent_name": "Fake", "group": "idle", "line": "Idle", "at_ms": 1,
     });
@@ -23,7 +23,7 @@ fn row(name: &str, more: Value) -> Value {
     row
 }
 
-fn machine(more: Value) -> Machine {
+pub(super) fn machine(more: Value) -> Machine {
     let mut machine = json!({
         "id": MINI, "name": "Mac mini", "kind": "macMini", "state": {"kind": "on"},
         "agents": [{"kind": "fake", "name": "Fake"}], "projects": [], "chats": [],
@@ -87,7 +87,7 @@ impl Shown<'_> {
         answers
     }
 
-    fn hears_machines(&mut self, machines: Vec<Machine>) {
+    pub(super) fn hears_machines(&mut self, machines: Vec<Machine>) {
         self.store
             .update(self.cx, |store, cx| store.hears_of_machines(machines, cx));
         self.draws();
@@ -266,8 +266,217 @@ fn a_chat_there_is_read_and_written_to(cx: &mut TestAppContext) {
         "c",
         json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "working"}),
     );
+    let mut works = said("c", "chats");
+    if let Snapshot::Thread { turns, .. } = &mut works {
+        let turn = json!({"id": "t", "thread_id": there("c"), "ordinal": 0, "status": "running", "started_at_ms": 1_000});
+        turns.push(serde_json::from_value(turn).unwrap());
+    }
+    app.hears_chat("c", works);
+    app.acts();
+    app.clicks("stop there");
+    assert_eq!(app.acts(), [MachineAct::Stop { chat: "c".into() }]);
     app.strikes("escape");
     assert!(app.place().is_some(), "a page isn't left by Esc");
+}
+
+/// Its files aren't on this computer, and a picture on the web is a link.
+#[gpui::test]
+fn pictures_in_a_chat_there_are_only_named(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let store = app.store.clone();
+    (app.cx).update(|window, cx| crate::windows::has_store(window, &store, cx));
+    app.has_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
+    app.clicks("chat c on Mac mini");
+    let mut chat = said("c", "chats");
+    let Snapshot::Thread { items, .. } = &mut chat else {
+        unreachable!()
+    };
+    let text = "![Mine](/work/a.png)\n\n![One](https://a.example/1.png)";
+    items[1].body = ItemBody::AssistantMessage { text: text.into() };
+    app.hears_chat("c", chat);
+    app.stands_there(
+        "c",
+        json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "ready"}),
+    );
+    app.clicks("media line /work/a.png");
+    assert_eq!(app.cx.opened_url(), None);
+    app.clicks("media line https://a.example/1.png");
+    let opened = app.cx.opened_url();
+    assert_eq!(opened.as_deref(), Some("https://a.example/1.png"));
+    let sent = built::sent();
+    let asked = |request: &&Request| matches!(request, Request::FindMedia { .. });
+    assert_eq!(sent.iter().filter(asked).count(), 0);
+}
+
+/// Its agent waits there, not here.
+#[gpui::test]
+fn escape_on_a_question_stops_the_agent_on_its_own_machine(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    app.stands_there("c", question("q.0", 0, false));
+    app.waits_a_while();
+    app.clicks("choice 0");
+    assert_eq!(app.acts().len(), 1);
+    for (id, way_in) in [("r", "question"), ("s", "its field")] {
+        app.stands_there("c", question(id, 0, false));
+        app.waits_a_while();
+        if way_in == "its field" {
+            app.clicks("own words");
+        } else {
+            app.strikes("tab");
+        }
+        built::sent();
+        app.strikes("escape");
+        app.cx.run_until_parked();
+        let sent = built::sent();
+        let stop = |request: &Request| matches!(request, Request::Machine { machine, act: MachineAct::Stop { chat } } if machine == MINI && chat == "c");
+        assert_eq!(sent.iter().filter(|it| stop(it)).count(), 1, "{way_in}");
+        let here = |request: &Request| matches!(request, Request::Interrupt { .. });
+        assert!(!sent.iter().any(here), "{way_in}");
+    }
+}
+
+#[gpui::test]
+fn the_arrows_of_a_question_there_turn_it_on_its_machine(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    app.stands_there("c", question("q.0", 0, false));
+    app.waits_a_while();
+    app.clicks("question back");
+    app.clicks("question on");
+    assert_eq!(app.acts(), [], "nothing before it, and it isn't answered");
+    let turned = |request: &str, back| MachineAct::Move {
+        chat: "c".into(),
+        request: request.into(),
+        back,
+    };
+    app.stands_there("c", question("q.1", 1, true));
+    app.waits_a_while();
+    app.clicks("question on");
+    assert_eq!(app.acts(), [], "it is the last");
+    app.clicks("question back");
+    app.clicks("question back");
+    assert_eq!(app.acts(), [turned("q.1", true)], "once");
+    app.stands_there("c", question("q.0", 0, true));
+    app.waits_a_while();
+    app.clicks("question on");
+    assert_eq!(app.acts(), [turned("q.0", false)]);
+}
+
+/// The engine there knows them apart; the words, once they are cut, don't.
+#[gpui::test]
+fn of_two_choices_that_read_alike_the_pressed_one_is_sent(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let long = "x".repeat(300);
+    let mut alike = question("q", 0, false);
+    alike["ask"]["question"]["options"] =
+        json!([{"label": format!("{long} a")}, {"label": format!("{long} b")}]);
+    app.stands_there("c", alike);
+    app.waits_a_while();
+    app.clicks("choice 1");
+    let acts = app.acts();
+    assert!(
+        matches!(&acts[..], [MachineAct::Answer { option: Some(option), .. }] if option == "choice.1"),
+        "{acts:?}"
+    );
+}
+
+/// Its words may look like ours. Only the machine's own mark makes a line the place something goes.
+#[gpui::test]
+fn an_agents_question_there_cant_pass_for_a_place_that_keeps_a_secret(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let hides = |id: &str, more: Value| {
+        let mut asks = question(id, 0, false);
+        let words = "Goes into /safe\nKey";
+        let mut more = more.as_object().unwrap().clone();
+        more.extend(
+            json!({"text": words, "options": []})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        asks["ask"]["question"]
+            .as_object_mut()
+            .unwrap()
+            .extend(more);
+        asks
+    };
+    for (id, more, is_place) in [
+        ("a", json!({"isSecret": true}), false),
+        ("b", json!({"isSecret": true, "isStored": false}), false),
+        ("c", json!({"source": "shed", "isStored": true}), false),
+        ("d", json!({"isSecret": true, "isStored": true}), true),
+    ] {
+        app.stands_there("c", hides(id, more));
+        assert!(app.sees("own words"), "{id}");
+        assert_eq!(app.sees("where it goes"), is_place, "{id}");
+        assert_eq!(app.sees("goes to the agent"), !is_place, "{id}");
+    }
+    app.stands_there("c", question("e", 0, false));
+    assert!(!app.sees("goes to the agent"), "nothing is hidden");
+}
+
+/// Somebody at that machine, or on a phone, brought it back while nobody looked here.
+#[gpui::test]
+fn a_question_that_is_brought_back_there_takes_an_answer_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let second = || question("q.1", 1, false);
+    app.stands_there("c", second());
+    app.waits_a_while();
+    app.clicks("question back");
+    assert_eq!(app.acts().len(), 1);
+    app.clicks("choice 0");
+    assert_eq!(app.acts(), [], "that machine shows another one now");
+    app.waits_a_while();
+    app.waits_a_while();
+    app.stands_there("c", second());
+    app.clicks("choice 0");
+    assert_eq!(app.acts().len(), 1, "after a turn");
+    app.waits_a_while();
+    app.waits_a_while();
+    app.clicks("choice 1");
+    assert_eq!(app.acts().len(), 1, "after an answer");
+    // Answered, and shown once more: there is a way on now.
+    app.stands_there("c", question("q.0", 0, false));
+    app.stands_there("c", question("q.0", 0, true));
+    app.waits_a_while();
+    app.clicks("question on");
+    assert_eq!(app.acts().len(), 1, "on past it");
+}
+
+/// Before something secret is typed, it is said where it goes.
+#[gpui::test]
+fn a_secret_there_says_first_where_it_goes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let secret = |path: &str| {
+        let mut asks = question("q", 0, false);
+        let words = format!("Goes into {path}\nKey\n{}", "why ".repeat(400));
+        let more = json!({"text": words, "options": [], "isSecret": true, "isStored": true, "positionCount": 1});
+        let more = more.as_object().unwrap().clone();
+        asks["ask"]["question"]
+            .as_object_mut()
+            .unwrap()
+            .extend(more);
+        asks["ask"]["options"] = json!([{"id": "skip", "name": "Skip", "kind": "reject_once"}]);
+        asks
+    };
+    app.stands_there("c", secret("/home/a/.env"));
+    assert!(app.sees("where it goes") && app.sees("own words"));
+    let line = app.cx.debug_bounds("where it goes").unwrap();
+    assert!(line.size.height < px(30.), "a line of its own: {line:?}");
+    app.stands_there("c", secret(&"x".repeat(2_000)));
+    app.waits_a_while();
+    assert!(!app.sees("own words"), "not all of it can be shown");
+    app.clicks("answer Skip");
+    let acts = app.acts();
+    assert!(
+        matches!(&acts[..], [MachineAct::Answer { option: Some(option), .. }] if option == "skip"),
+        "{acts:?}"
+    );
 }
 
 #[gpui::test]
@@ -489,6 +698,32 @@ fn a_new_chat_there_begins_with_its_first_message(cx: &mut TestAppContext) {
         (agent.as_ref().map(|a| a.as_str()), &**text, folder),
         (Some("fake"), "Look around", &None)
     );
+}
+
+/// "New Thread" is never one in a project of this machine then.
+#[gpui::test]
+fn a_new_thread_while_something_there_is_open_isnt_made_here(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_machines(vec![machine(
+        json!({"projects": [notes()], "chats": [row("alone", json!({}))]}),
+    )]);
+    let is_here =
+        |r: &Request| matches!(r, Request::CreateThread { .. } | Request::CreateChat { .. });
+    for (chat, opens_another) in [("alone", true), ("own", false)] {
+        app.store
+            .update(app.cx, |store, cx| store.open_there(&there(chat), cx));
+        app.draws();
+        let before = app.place();
+        assert!(before.is_some());
+        built::sent();
+        app.view.update(app.cx, |view, cx| view.new_pane(cx));
+        app.draws();
+        assert!(!built::sent().iter().any(is_here), "{chat}");
+        let next_in_new_pane = |s: &AppStore, _: &App| s.next_in_new_pane;
+        assert!(!app.store.read_with(app.cx, next_in_new_pane), "{chat}");
+        assert!(app.place().is_some());
+        assert_eq!(app.place() != before, opens_another, "{chat}");
+    }
 }
 
 #[gpui::test]

@@ -1,6 +1,6 @@
 //! Threads that start, end and leave work in the background.
 
-use aere_inbox::{Chat, Event, MAX_CARDS, Shown, TurnEnd};
+use aere_inbox::{Chat, Event, MAX_CARDS, Outlook, Shown, TurnEnd};
 use aere_wire::CardKind;
 
 use crate::desk::{Desk, id, lines, named};
@@ -518,7 +518,7 @@ fn a_deleted_thread_takes_its_steps_along() {
         let thread = id(number);
         let (at, press) = (Chat::Thread(thread), aere_inbox::Press::Skip);
         assert!(desk.inbox.pressed(now, at, (at, named("q")), press));
-        desk.inbox.report(now, thread, "one", true, 0);
+        desk.inbox.report(now, thread, "one", Outlook::Done, 0);
         let (how, is_quiet) = (TurnEnd::Finished, false);
         desk.inbox.hear(
             now,
@@ -689,8 +689,9 @@ fn a_failure_that_another_agent_goes_on_after_is_no_news() {
 fn the_person_hears_of_the_end_after_a_failure_that_was_gone_on_after() {
     let mut desk = Desk::with_threads(1);
     desk.hear(Event::Left);
+    desk.hear(Event::CoordinatorRests { is_stopped: false });
     desk.end(1, TurnEnd::Failed("At its limit".into()));
-    assert_eq!(desk.notices.len(), 1);
+    assert_eq!(desk.notices.len(), 2);
     desk.notices.clear();
     desk.hear(Event::GoesOn { thread: id(1) });
     desk.turn(1);
@@ -708,8 +709,9 @@ fn the_person_hears_of_the_others_when_a_thread_goes_on() {
         desk.end(2, TurnEnd::Finished);
         desk.end(3, TurnEnd::Finished);
         desk.hear(Event::Left);
+        desk.hear(Event::CoordinatorRests { is_stopped: false });
         desk.end(1, TurnEnd::Failed("At its limit".into()));
-        assert_eq!(desk.notices.len(), 1);
+        assert_eq!(desk.notices.len(), 2);
         desk.notices.clear();
         desk.turn(3);
         desk.turn(2);

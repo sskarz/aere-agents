@@ -7,12 +7,13 @@ use crate::settings::project_card::Page;
 use crate::store::StoreEvent;
 use loft_protocol::{ContextChange, ProjectTool, SecretString, ToolDraft, ToolSignIn};
 
-fn tool(name: &str) -> ProjectTool {
+pub(super) fn tool(name: &str) -> ProjectTool {
     ProjectTool {
         id: name.to_lowercase(),
         name: name.into(),
         target: "npx some-server".into(),
         is_web: false,
+        plugin: None,
         key_names: Vec::new(),
         is_on: true,
         tool_count: Some(2),
@@ -83,7 +84,7 @@ impl Shown<'_> {
         assert!(self.sees("save tool"));
     }
 
-    fn clicks_right(&mut self, what: &'static str) {
+    pub(super) fn clicks_right(&mut self, what: &'static str) {
         let at = self.hovers(what);
         let (right, plain) = (gpui::MouseButton::Right, gpui::Modifiers::default());
         self.cx.simulate_mouse_down(at, right, plain);
@@ -303,6 +304,22 @@ fn a_tool_is_turned_off_and_had_back(cx: &mut TestAppContext) {
     assert!(app.sees("options Discord"));
 }
 
+/// What a project that was put away has can be seen and taken out, not changed.
+#[gpui::test]
+fn an_archived_projects_tool_stays_as_it_is(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(with_tools(vec![tool("Discord")]));
+    app.becomes(|projects| projects[0].is_archived = true);
+    app.clicks("tab Context");
+    app.clicks("tool Discord");
+    app.settles();
+    assert!(!app.sees("save tool") && !app.is_set_up());
+    app.clicks_right("tool Discord");
+    app.cx.simulate_keystrokes("down enter");
+    app.draws();
+    assert!(engine.borrow().context.tools.is_empty());
+}
+
 /// From its picture, in the Context tab.
 #[gpui::test]
 fn a_tool_that_was_taken_out_there_can_be_had_back(cx: &mut TestAppContext) {
@@ -316,4 +333,24 @@ fn a_tool_that_was_taken_out_there_can_be_had_back(cx: &mut TestAppContext) {
     app.clicks("undo folder");
     app.draws();
     assert!(app.sees("tool Discord") && !app.sees("undo folder"));
+}
+
+/// A press beside the card isn't a wish to lose what was typed, and a key's line that goes leaves the keys to the card.
+#[gpui::test]
+fn what_was_typed_of_a_tool_stays(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(with_tools(Vec::new()));
+    app.clicks("tab Context");
+    app.adds_a_tool();
+    app.has_typed_a_tool();
+    let beside = gpui::point(gpui::px(4.), gpui::px(300.));
+    app.cx.simulate_click(beside, gpui::Modifiers::default());
+    app.settles();
+    assert!(app.sees("save tool"));
+    app.clicks("add key");
+    app.clicks("remove key");
+    app.types(" two");
+    app.cx.simulate_keystrokes("enter");
+    app.draws();
+    assert_eq!(drafts(&engine).1[0].name, "Discord two");
 }

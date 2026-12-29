@@ -10,7 +10,7 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, div,
@@ -72,8 +72,10 @@ impl ProjectCard {
             Seat::Coordinator => "coordinator-model",
             Seat::Threads => "threads-model",
         };
+        let is_away = project.is_archived;
         let (store, project) = (self.store.clone(), project.id.clone());
         let button = Button::new(id).small().outline().label(value);
+        let button = button.disabled(is_away);
         let button = button.dropdown_caret(true).dropdown_menu({
             let (store, project) = (store.clone(), project.clone());
             move |menu, window, cx| {

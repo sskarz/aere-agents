@@ -4,7 +4,8 @@
 use super::*;
 use crate::settings::project_card::{self, Page};
 use gpui_kit::component::WindowExt as _;
-use loft_protocol::{ContextChange, Event, ProjectId};
+use loft_protocol::{ContextChange, Event, PickedFolder, ProjectId};
+use std::path::PathBuf;
 
 pub(super) fn skill(name: &str) -> ProjectSkill {
     ProjectSkill {
@@ -17,24 +18,26 @@ pub(super) fn skill(name: &str) -> ProjectSkill {
     }
 }
 
-fn folder(path: &str, added_at_ms: i64) -> ProjectFolder {
-    ProjectFolder {
+/// A `Site` has saved versions.
+pub(super) fn folder(path: &str) -> WorkFolder {
+    let is_git = path.contains("Site");
+    WorkFolder {
         path: path.into(),
-        added_at_ms,
-        is_there: true,
+        own_copy: is_git,
+        is_git,
     }
 }
 
 pub(super) fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Kept {
-    let folders = folders.iter().zip(1..).map(|(path, at)| folder(path, at));
     Kept {
         context: ProjectContext {
             instructions: instructions.into(),
-            folders: folders.collect(),
             skills: skills.iter().map(|name| skill(name)).collect(),
             tools: Vec::new(),
+            plugins: Vec::new(),
             problem: None,
         },
+        folders: folders.iter().map(|path| folder(path)).collect(),
         ..Kept::default()
     }
 }
@@ -44,6 +47,59 @@ impl Kept {
         Response::ProjectContext {
             context: self.context.clone(),
         }
+    }
+
+    /// (What is on a disk that is `away` isn't there.)
+    pub(super) fn look_at(&self, path: &str) -> Response {
+        let place = self.folders.iter().position(|folder| folder.path == path);
+        let found = loft_protocol::FoundFolder {
+            path: path.into(),
+            is_git: path.contains("Site"),
+            changed_at_ms: place.map(|place| place as i64 + 1),
+        };
+        let folders = (!path.contains("away")).then_some(found);
+        Response::Folders {
+            folders: folders.into_iter().collect(),
+        }
+    }
+
+    pub(super) fn works_in(
+        &mut self,
+        picked: Option<&[PickedFolder]>,
+        over: Option<&[WorkFolder]>,
+    ) -> Result<Response, ErrorBody> {
+        let Some(picked) = picked else {
+            return Ok(self.project());
+        };
+        if over.is_some_and(|over| *over != *self.folders) {
+            let Response::Project { project } = self.project() else {
+                unreachable!()
+            };
+            return Ok(Response::ProjectChanged { project });
+        }
+        let had = std::mem::take(&mut self.folders);
+        let known: Vec<_> = had.iter().chain(&self.folders_gone).cloned().collect();
+        let mut now = Vec::new();
+        for one in picked {
+            let known = known.iter().find(|folder| folder.path == one.path);
+            // (As the engine: one that is away can't be added, only put back.)
+            if self.refuses || known.is_none() && one.path.contains("away") {
+                self.folders = had;
+                return Err(ErrorBody::new(ErrorCode::Conflict, "it isn't there"));
+            }
+            let mut folder = known.cloned().unwrap_or_else(|| folder(&one.path));
+            folder.own_copy = one.own_copy.unwrap_or(folder.own_copy) && folder.is_git;
+            now.push(folder);
+        }
+        self.folders_gone.extend(had);
+        self.folders = now;
+        Ok(self.project())
+    }
+
+    fn project(&self) -> Response {
+        read(json!({"kind": "project", "project": {
+            "id": "p", "name": "Garden", "root_path": "/", "created_at_ms": 0, "folders": self.folders,
+        }}))
     }
 
     pub(super) fn changes(&mut self, change: &ContextChange) -> Result<(), ErrorBody> {
@@ -57,23 +113,6 @@ impl Kept {
                     return Err(ErrorBody::new(ErrorCode::Conflict, "somebody else did"));
                 }
                 has.instructions = text.clone();
-            }
-            ContextChange::AddFolder { path } => {
-                // (As the engine: one that is away can't be added, only put back.)
-                if path.contains("away") || has.folders.iter().any(|f| f.path == *path) {
-                    return Err(ErrorBody::new(ErrorCode::Conflict, "it isn't there"));
-                }
-                has.folders.push(folder(path, 1_000));
-            }
-            ContextChange::RemoveFolder { path } => {
-                let at = has.folders.iter().position(|f| f.path == *path).unwrap();
-                self.folder_gone = Some((at, has.folders.remove(at)));
-            }
-            ContextChange::RestoreFolder { path } => {
-                let gone = self.folder_gone.take().filter(|(_, f)| f.path == *path);
-                let (at, folder) =
-                    gone.ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "another one was"))?;
-                has.folders.insert(at, folder);
             }
             ContextChange::AddSkill { path } => has.skills.push(skill(path)),
             ContextChange::TurnSkill { id, is_on } => {
@@ -92,6 +131,10 @@ impl Kept {
             | ContextChange::RemoveTool { .. }
             | ContextChange::RestoreTool { .. }
             | ContextChange::SignOutOfTool { .. } => self.changes_tools(change),
+            ContextChange::TurnPlugin { .. }
+            | ContextChange::RemovePlugin { .. }
+            | ContextChange::RestorePlugin { .. }
+            | ContextChange::SavePluginKeys { .. } => self.changes_plugins(change),
         }
         Ok(())
     }
@@ -235,20 +278,47 @@ fn a_folder_that_was_taken_out_can_be_had_back(cx: &mut TestAppContext) {
     // It may be on a disk that is away.
     let engine = app.has_made(given("", &["/w/Garden", "/away/House"], &[]));
     app.clicks("tab Context");
-    app.hovers("folder House");
-    app.clicks("remove folder House");
-    assert_eq!(engine.borrow().context.folders.len(), 1);
+    app.clicks("options House");
+    app.keys_and_waits("up enter");
+    assert_eq!(engine.borrow().folders.len(), 1);
     assert!(!app.sees("folder House"));
     // It is offered where it was.
-    assert!(app.top_of("undo folder") < app.top_of("folder Garden"));
+    assert!(app.top_of("undo folder") > app.top_of("folder Garden"));
     // Not while the engine is away, but then it can be tried again.
     engine.borrow_mut().is_away = true;
     app.clicks("undo folder");
     engine.borrow_mut().is_away = false;
     app.clicks("undo folder");
     // As it was: it isn't a new one.
-    assert_eq!(engine.borrow().context.folders[1], folder("/away/House", 2));
+    assert_eq!(engine.borrow().folders[1], folder("/away/House"));
     assert!(app.sees("folder House") && !app.sees("undo folder"));
+}
+
+#[gpui::test]
+fn folders_dropped_on_the_tab_are_added(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("", &["/w/House"], &[]));
+    app.clicks("tab Context");
+    // One can't be added, and a file isn't one.
+    let place = tempfile::tempdir().unwrap();
+    let paths = ["away", "Site", "file"].map(|name| place.path().join(name));
+    std::fs::create_dir(&paths[0]).unwrap();
+    std::fs::create_dir(&paths[1]).unwrap();
+    std::fs::write(&paths[2], "").unwrap();
+    let position = app.cx.debug_bounds("folder House").unwrap().center();
+    let dropped = gpui::ExternalPaths(paths.iter().cloned().collect());
+    app.cx.simulate_event(gpui::FileDropEvent::Entered {
+        position,
+        paths: dropped,
+    });
+    app.cx
+        .simulate_event(gpui::FileDropEvent::Submit { position });
+    app.settles();
+    let now: Vec<_> = (engine.borrow().folders.iter())
+        .map(|f| PathBuf::from(&f.path))
+        .collect();
+    assert_eq!(now, [PathBuf::from("/w/House"), paths[1].clone()]);
+    assert!(app.sees("folder Site") && !app.sees("folder away"));
 }
 
 #[gpui::test]
@@ -256,8 +326,8 @@ fn a_folder_can_be_had_back_for_a_while_only(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_made(given("", &["/w/House"], &[]));
     app.clicks("tab Context");
-    app.hovers("folder House");
-    app.clicks("remove folder House");
+    app.clicks("options House");
+    app.keys_and_waits("up enter");
     app.waits(9_000);
     app.draws();
     assert!(!app.sees("undo folder"));
@@ -269,11 +339,13 @@ fn what_couldnt_be_had_back_can_be_tried_for_as_long_again(cx: &mut TestAppConte
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &["/w/House"], &["Letters"]));
     for (page, name) in [
-        (Page::Folders, "remove House"),
-        (Page::Tools, "remove Letters"),
+        (Page::Folders, "options House"),
+        (Page::Tools, "options Letters"),
     ] {
         app.sets_up(page);
         app.clicks(name);
+        app.cx.simulate_keystrokes("up enter");
+        app.draws();
         app.waits(6_000);
         engine.borrow_mut().is_away = true;
         app.clicks("undo removal");
@@ -493,9 +565,15 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
     app.sets_up(Page::Tools);
     app.clicks("turn Letters");
     assert!(!engine.borrow().context.skills[0].is_on);
-    app.clicks("remove Letters");
+    app.clicks("options Letters");
+    app.cx.simulate_keystrokes("up up enter");
+    app.draws();
+    assert!(engine.borrow().context.skills[0].is_on);
+    app.clicks("options Letters");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
     assert_eq!(engine.borrow().context.skills.len(), 1);
-    assert!(app.top_of("undo removal") < app.top_of("remove Maths"));
+    assert!(app.top_of("undo removal") < app.top_of("options Maths"));
     app.clicks("undo removal");
     let has = |name: &str| {
         engine
@@ -505,20 +583,51 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
             .iter()
             .any(|s| s.name == name)
     };
-    assert!(has("Letters") && app.sees("remove Letters") && !app.sees("undo removal"));
+    assert!(has("Letters") && app.sees("options Letters") && !app.sees("undo removal"));
     app.clicks("page Folders");
     app.plays(1_000);
-    app.clicks("remove House");
-    assert!(engine.borrow().context.folders.is_empty());
+    app.clicks("options House");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
+    assert!(engine.borrow().folders.is_empty());
     app.clicks("undo removal");
-    assert_eq!(engine.borrow().context.folders.len(), 1);
+    assert_eq!(engine.borrow().folders.len(), 1);
+}
+
+/// By a right-click in the Context tab, as on the Mac.
+#[gpui::test]
+fn instructions_and_a_skill_are_taken_out_there_and_had_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(given("Be kind", &[], &["Letters"]));
+    app.clicks("tab Context");
+    let does = |app: &mut Shown, what: &'static str, keys: &str| {
+        app.clicks_right(what);
+        app.cx.simulate_keystrokes(keys);
+        app.draws();
+    };
+    does(&mut app, "instructions", "up enter");
+    assert_eq!(engine.borrow().context.instructions, "");
+    app.clicks("undo folder");
+    assert_eq!(engine.borrow().context.instructions, "Be kind");
+    does(&mut app, "skill Letters", "up up enter");
+    assert!(!engine.borrow().context.skills[0].is_on);
+    does(&mut app, "skill Letters", "up enter");
+    assert!(engine.borrow().context.skills.is_empty());
+    app.clicks("undo folder");
+    assert!(app.sees("skill Letters"));
+    // With nothing to delete, the menu's only line leads to the settings.
+    engine.borrow_mut().context.instructions = String::new();
+    app.is_given();
+    does(&mut app, "instructions", "up enter");
+    app.plays(1_000);
+    assert!(app.is_set_up());
 }
 
 /// The card goes by the window's own engine: another computer's project is set up as one from here is.
 #[gpui::test]
 fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    let engine = app.has_made(given("One", &[], &["Letters"]));
+    let engine = app.has_made(given("One", &["/w/House"], &["Letters"]));
     app.store
         .update(app.cx, |store, _| store.remote = Some("box".into()));
     app.clicks("tab Context");
@@ -534,6 +643,19 @@ fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     app.plays(1_000);
     app.clicks("turn Letters");
     assert!(!engine.borrow().context.skills[0].is_on);
+    // Nothing there opens or shows what is on that one's disk: the menus begin with what else can be done.
+    let first = |app: &mut Shown| {
+        app.cx.simulate_keystrokes("down enter");
+        app.draws();
+    };
+    app.clicks("options Letters");
+    first(&mut app);
+    assert!(engine.borrow().context.skills[0].is_on);
+    app.clicks("page Folders");
+    app.plays(1_000);
+    app.clicks("options House");
+    first(&mut app);
+    assert!(engine.borrow().folders.is_empty());
 }
 
 /// The window with the settings was closed, say.
@@ -580,7 +702,7 @@ fn a_folder_of_another_computer_is_named_by_its_path(cx: &mut TestAppContext) {
     app.types("/srv/photos");
     app.cx.simulate_keystrokes("enter");
     app.plays(1_000);
-    assert_eq!(engine.borrow().context.folders[0].path, "/srv/photos");
+    assert_eq!(engine.borrow().folders[0].path, "/srv/photos");
     assert!(app.sees("folder photos"));
 }
 
@@ -597,9 +719,9 @@ fn a_folder_of_this_computer_is_picked(cx: &mut TestAppContext) {
         app.cx.simulate_keystrokes("down down enter");
         app.plays(1_000);
         app.types(&path);
-        assert!(engine.borrow().context.folders.is_empty());
+        assert!(engine.borrow().folders.is_empty());
         app.cx.simulate_keystrokes(keys);
         app.plays(1_000);
     }
-    assert_eq!(engine.borrow().context.folders[0].path, path);
+    assert_eq!(engine.borrow().folders[0].path, path);
 }

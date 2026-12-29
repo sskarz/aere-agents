@@ -287,11 +287,16 @@ async fn changes_are_allowed_for_the_projects_files() {
     pretends["kind"] = json!("other");
     let mut moves = edit("c.txt");
     moves["input"]["removes"] = json!(["c.txt"]);
+    // (Codex names where a file goes among the files.)
+    let mut moves_out = edit("c.txt");
+    moves_out["input"] = json!({ "files": [Path::new(&folder).join("c.txt"),
+                                           Path::new(&folder).join("../c.txt")] });
     for step in [
         edit("AGENTS.md"),
         edit("../c.txt"),
         deletes,
         moves,
+        moves_out,
         pretends,
     ] {
         room.person(&step).await;
@@ -367,29 +372,130 @@ async fn a_thread_that_only_reads_keeps_to_that() {
     assert!(room.goes_on(&read).await);
 }
 
-/// The agent's shell stays where a command took it, and the next one runs
-/// there.
+/// Once the agent's shell may have left the thread's folder, what would run
+/// where it stands is asked about for the rest of the chat.
 #[tokio::test]
 async fn a_command_is_allowed_where_the_shell_still_is() {
     let room = Room::new().await;
     let folder = room.core().load_thread(&room.hand).unwrap().cwd;
     let run = |command: &str| json!({ "tool": "Bash", "kind": "command", "input": { "command": command } });
-    let allowed = Allowed::Command {
-        command: "ls".into(),
+    let allowed = |command: &str| Allowed::Command {
+        command: command.into(),
         folder: folder.clone(),
     };
-    room.allows(allowed.clone()).await;
+    room.allows(allowed("ls")).await;
     assert!(room.goes_on(&ls()).await);
     room.rests().await;
-    room.offers(&run("cd vendor && make")).await;
+    // What leaves it itself would be asked about again.
+    let make = run("make && cd vendor");
+    room.person(&make).await;
+    let request = room.asked().await;
+    assert!(request.detail.get(ALLOW_HERE).is_none());
+    assert!(request.detail.get(NOT_HERE).is_none());
+    // Denied or not, it isn't known where it stands.
+    let deny = room.press(&request, CardPress::Deny);
+    room.core().handle(deny).await.unwrap();
+    room.rests().await;
     assert_eq!(room.offers(&ls()).await, None);
     let mut here = ls();
     here["input"]["cwd"] = json!(folder);
     assert!(room.goes_on(&here).await, "it says where it runs");
     room.rests().await;
     if cfg!(unix) {
-        room.offers(&run(&format!("cd '{folder}' && make"))).await;
-        assert!(room.goes_on(&ls()).await);
+        let there = format!("cd '{folder}' && make");
+        assert_eq!(room.offers(&run(&there)).await, Some(allowed(&there)));
+        assert_eq!(room.offers(&ls()).await, None, "that brings nothing back");
+        room.allows(allowed(&there)).await;
+        assert!(room.goes_on(&run(&there)).await);
+    }
+}
+
+/// A long chat is read once, not at each question.
+#[tokio::test]
+async fn the_chat_is_read_once_for_where_the_shell_is() {
+    let room = Room::new().await;
+    let offered = room.offers(&ls()).await;
+    assert!(offered.is_some());
+    let step = |command: &str| {
+        let items = room.core().with_store(|s| s.items(&room.hand)).unwrap();
+        let is_step = |item: &loft_protocol::Item| matches!(item.body, ItemBody::ToolCall { .. });
+        let mut item = items.into_iter().rfind(is_step).unwrap();
+        item.id = loft_protocol::ItemId::new();
+        item.ordinal += 1_000;
+        if let ItemBody::ToolCall { input, .. } = &mut item.body {
+            *input = json!({ "command": command });
+        }
+        vec![loft_protocol::Event::ItemUpserted { item }]
+    };
+    let forget = || crate::lock(&room.core().shell_places).clear();
+    // Written behind its back: only a new look at the chat finds it.
+    let unseen = step("cd vendor");
+    room.core().with_store(|s| s.commit(unseen)).unwrap();
+    assert_eq!(room.offers(&ls()).await, offered);
+    // As after a start of the engine.
+    forget();
+    assert_eq!(room.offers(&ls()).await, None);
+}
+
+/// That the shell left is kept with the chat: also when the step was seen
+/// before anything was asked, and calls itself something else in the end.
+#[tokio::test]
+async fn that_a_shell_left_outlives_the_engine() {
+    let room = Room::new().await;
+    let edit = json!({ "tool": "Edit", "kind": "file_change", "input": { "file_path": "/x" } });
+    room.offers(&edit).await;
+    let items = room.core().with_store(|s| s.items(&room.hand)).unwrap();
+    let is_step = |item: &loft_protocol::Item| matches!(item.body, ItemBody::ToolCall { .. });
+    let mut item = items.into_iter().rfind(is_step).unwrap();
+    item.id = loft_protocol::ItemId::new();
+    item.ordinal += 1_000;
+    let mut say = |kind: ToolKind, command: &str, status| {
+        if let ItemBody::ToolCall {
+            tool_kind, input, ..
+        } = &mut item.body
+        {
+            (*tool_kind, *input) = (kind, json!({ "command": command }));
+        }
+        item.status = status;
+        let event = loft_protocol::Event::ItemUpserted { item: item.clone() };
+        room.core().commit(vec![event]).unwrap();
+    };
+    let left = || {
+        let kept = room.core().with_store(|s| s.has_shell_left(&room.hand));
+        kept.unwrap()
+    };
+    say(ToolKind::Command, "cd vendor", ItemStatus::InProgress);
+    assert!(!left(), "it hasn't ended");
+    say(ToolKind::FileRead, "", ItemStatus::Completed);
+    assert!(left());
+    crate::lock(&room.core().shell_places).clear();
+    assert_eq!(room.offers(&ls()).await, None);
+}
+
+/// What an agent asks for beside the command isn't covered (Codex: more
+/// permissions, a connection, words for a command that runs).
+#[tokio::test]
+async fn a_command_with_more_is_allowed_once() {
+    let room = Room::new().await;
+    let folder = room.core().load_thread(&room.hand).unwrap().cwd;
+    let shell = |more: Option<(&str, Value)>| {
+        let mut input = json!({ "command": "ls", "cwd": folder });
+        if let Some((name, what)) = more {
+            input[name] = what;
+        }
+        json!({ "tool": "Shell", "kind": "command", "input": input })
+    };
+    assert!(room.offers(&shell(None)).await.is_some());
+    for more in [
+        ("additionalPermissions", json!({ "network": null })),
+        ("networkApprovalContext", json!({ "host": "a.example" })),
+        ("kind", json!("writeStdin")),
+    ] {
+        assert_eq!(
+            room.offers(&shell(Some(more.clone()))).await,
+            None,
+            "{more:?}"
+        );
     }
 }
 
@@ -488,4 +594,35 @@ async fn it_outlives_the_engine_and_not_the_project() {
     assert!(read().is_empty());
     // Nothing is allowed in a project that is gone.
     assert!(core.handle(put(Allowed::Read, 0)).await.is_err());
+}
+
+/// A yes covers every folder of the project that the thread works right in,
+/// and none beside them.
+#[tokio::test]
+async fn a_yes_covers_the_projects_further_folders() {
+    let mut room = Room::new().await;
+    let machine = &room.lead.machine;
+    let (work, more) = (machine.path("work"), machine.path("more"));
+    std::fs::create_dir_all(&more).unwrap();
+    let edit = |file: &Path| json!({ "tool": "Edit", "kind": "file_change", "input": { "path": file.join("a.txt") } });
+    let (in_more, beside) = (edit(&more), edit(&machine.path("other")));
+    assert_eq!(room.offers(&in_more).await, None, "it isn't the project's");
+    let folder = |at: &Path| loft_protocol::PickedFolder {
+        path: at.to_string_lossy().into_owned(),
+        own_copy: Some(false),
+    };
+    let set = Request::EditProject {
+        project_id: room.lead.project.clone(),
+        name: None,
+        folders: Some(vec![folder(&work), folder(&more)]),
+        over: None,
+        icon: None,
+    };
+    room.core().handle(set).await.unwrap();
+    let started = room.lead.start("Look again").await;
+    assert!(!started.is_error, "{}", started.text);
+    room.hand = newest_thread(room.core(), &room.lead.project).id;
+    room.rests().await;
+    assert_eq!(room.offers(&in_more).await, Some(Allowed::Edit));
+    assert_eq!(room.offers(&beside).await, None);
 }

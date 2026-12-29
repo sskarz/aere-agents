@@ -161,7 +161,10 @@ async fn a_folder_that_git_cant_read_is_never_worked_in_instead_of_a_copy() {
     let bench = home.thread(&both).await;
     assert!(home.send(&bench.id, "hello").await.is_err());
     let worktrees = home.dir.path().join("home/worktrees/p");
-    let left = std::fs::read_dir(worktrees).map_or(0, |entries| entries.count());
+    // (What was taken away has a hidden name until all of it is deleted, which takes its time.)
+    let is_left = |entry: &std::fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
+    let left =
+        std::fs::read_dir(worktrees).map_or(0, |entries| entries.flatten().filter(is_left).count());
     assert_eq!(left, 0, "nothing half made stays");
 
     // It can again: the same thread goes on.
@@ -292,6 +295,17 @@ async fn threads_from_before_keep_their_folder() {
         assert_eq!(back.cwd, path);
         assert_eq!(git(Path::new(&path), &["branch", "--show-current"]), branch);
     }
+    // Whoever deletes it is told of what nobody committed there.
+    let new = Path::new(&path).join("new.txt");
+    std::fs::write(&new, "").unwrap();
+    let project_id = project.id.clone();
+    let what = loft_protocol::Doomed::Project { project_id };
+    let look = home.core.handle(Request::LookAtDelete { what });
+    let Ok(Response::Takes { takes }) = look.await else {
+        panic!("it can be asked")
+    };
+    assert_eq!(takes.loses.copies.len(), 1);
+    std::fs::remove_file(new).unwrap();
     let remove = Request::RemoveProject {
         project_id: project.id.clone(),
     };
@@ -354,6 +368,10 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
         Request::SendQueued {
             thread_id: thread_id.clone(),
             id: one,
+        },
+        Request::SendQueueNow {
+            thread_id: thread_id.clone(),
+            first: None,
         },
         Request::RetryTurn {
             thread_id: thread_id.clone(),
@@ -621,7 +639,9 @@ async fn an_archived_project_is_told_nothing_until_it_is_back() {
     let news = async || {
         let message = crate::Outgoing {
             text: "a thread is done".into(),
-            from: Some(loft_protocol::MessageFrom::Updates),
+            from: Some(loft_protocol::MessageFrom::Updates {
+                folds_answer: false,
+            }),
             ..Default::default()
         };
         let told = home
@@ -733,4 +753,88 @@ async fn a_coordinator_isnt_led_elsewhere_nor_is_a_fork() {
     let bare = home.project("Bare", &[]).await;
     let lead = crate::project_tests::coordinator(&home.core, &bare.id).await;
     assert!(home.core.check_place(&lead).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_asked_for_at_once_gets_one_project() {
+    let home = Home::new();
+    let folder = home.folder("shed");
+    let ask = |_| {
+        let (core, path) = (home.core.clone(), folder.clone());
+        tokio::spawn(async move {
+            let add = Request::AddProject { path, name: None };
+            let chat = Request::CreateChat {
+                harness: fake(),
+                folder: None,
+                own_copy: false,
+            };
+            core.handle(chat).await.unwrap();
+            project_in(core.handle(add).await.unwrap()).id
+        })
+    };
+    let mut ids = Vec::new();
+    for asked in (0..12).map(ask).collect::<Vec<_>>() {
+        ids.push(asked.await.unwrap());
+    }
+    ids.dedup();
+    assert_eq!(ids.len(), 1);
+    // That one, and the one all chats are in.
+    let all = home.core.with_store(|s| s.projects()).unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+}
+
+/// The words that wait for the folder are kept as the chat's draft at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_typed_while_a_chat_moves_is_kept() {
+    let home = Home::new();
+    let folders = [home.folder("one"), home.folder("two")];
+    let chat = home.chat(None, false).await;
+    for n in 0..40 {
+        let (folder, text) = (&folders[n % 2], format!("words {n}"));
+        let moves = Request::SetChatFolder {
+            thread_id: chat.id.clone(),
+            folder: Some(folder.clone()),
+            own_copy: false,
+        };
+        let types = Request::SetDraft {
+            thread_id: chat.id.clone(),
+            text: text.clone(),
+        };
+        let (moving, typing) = (home.core.clone(), home.core.clone());
+        let moving = tokio::spawn(async move { moving.handle(moves).await });
+        let typing = tokio::spawn(async move { typing.handle(types).await });
+        moving.await.unwrap().unwrap();
+        typing.await.unwrap().unwrap();
+        let now = home.now(&chat.id);
+        assert_eq!(now.folder.as_ref(), Some(folder));
+        assert_eq!(&now.cwd, folder);
+        assert_eq!(now.draft, Some(text));
+    }
+}
+
+/// Another window sends while this one asks for a copy: the message was let through for the folder before.
+#[tokio::test]
+async fn a_message_on_its_way_never_begins_beside_the_copy_that_was_asked_for() {
+    let home = Home::new();
+    let folder = home.repo("one");
+    let chat = home.chat(Some(&folder), false).await;
+    let copy = Request::SetChatFolder {
+        thread_id: chat.id.clone(),
+        folder: Some(folder),
+        own_copy: true,
+    };
+    home.core.handle(copy).await.unwrap();
+    let sent = (home.core).thread_call(&chat.id, |reply| crate::ThreadCmd::SendMessage {
+        message: crate::thread::Outgoing {
+            text: "hello".into(),
+            ..Default::default()
+        },
+        by_person: true,
+        reply,
+    });
+    let err = sent.await.unwrap_err();
+    assert!(err.message.contains("Send it once more"), "{err:?}");
+    assert!(thread_snapshot(&home.core, &chat.id).1.is_empty());
+    let there = home.say(&chat.id, "hello").await;
+    assert!(matches!(there.workspace, ThreadWorkspace::Worktree { .. }));
 }

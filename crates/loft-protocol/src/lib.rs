@@ -12,6 +12,7 @@ pub mod deleting;
 pub mod devices;
 pub mod door;
 pub mod earlier;
+pub mod folding;
 pub mod ids;
 pub mod machines;
 pub mod model;
@@ -30,6 +31,7 @@ pub use deleting::*;
 pub use devices::*;
 pub use door::*;
 pub use earlier::*;
+pub use folding::*;
 pub use ids::*;
 pub use machines::*;
 pub use model::*;
@@ -224,13 +226,17 @@ pub enum Request {
     },
     /// Change a project's name, folders or icon; what is left out stays as
     /// it is. Threads that have begun stay where they work. Answers
-    /// `Response::Project`.
+    /// `Response::Project`. `over`: the folders it had when `folders` was
+    /// made of them. If it has others by now nothing is changed, and the
+    /// answer is `Response::ProjectChanged`.
     EditProject {
         project_id: ProjectId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folders: Option<Vec<PickedFolder>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<Vec<WorkFolder>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<NewIcon>,
     },
@@ -331,12 +337,16 @@ pub enum Request {
         id: String,
         title: String,
     },
-    /// Leave a chat out of Aere's lists, or (`hidden: false`) take that back.
-    /// The agent keeps its copy.
+    /// Take a listed chat off Aere's lists, or (`hidden: false`) put it back.
     HideEarlierChat {
         harness: HarnessId,
         id: String,
         hidden: bool,
+        /// Delete it: once Undo is over, which `hidden: false` is, the agent
+        /// is asked to delete its own copy too. (An older window doesn't say
+        /// this, and tells the person that the agent keeps it.)
+        #[serde(default, skip_serializing_if = "is_false")]
+        at_agent: bool,
     },
     CreateThread {
         project_id: ProjectId,
@@ -691,6 +701,10 @@ pub enum Request {
     ListCommands {
         harness: HarnessId,
         cwd: String,
+        /// The thread they are for, which works there. Without one, what the
+        /// folder's own files bring stays out unless it is harmless.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
     },
     /// Ask the daemon to exit (graceful shutdown or upgrade).
     Shutdown {
@@ -1453,6 +1467,50 @@ pub enum Request {
         project_id: ProjectId,
         tool_id: String,
     },
+    /// What the marketplaces have for a project. It is answered at once with
+    /// what is known; what is due is read then, and
+    /// `Event::MarketplacesChanged` says that there is more
+    /// (`Response::PluginsFound`).
+    FindPlugins {
+        project_id: ProjectId,
+        search: PluginSearch,
+    },
+    /// Fetches a plugin, and says what is in it (`Response::PluginLook`).
+    /// `look`: a number of the app's own, for `StopLookingAtPlugin`.
+    /// `Conflict`: why it can't be had.
+    LookAtPlugin {
+        project_id: ProjectId,
+        look: String,
+        at: PluginAt,
+    },
+    /// Nobody looks any more: what was fetched goes.
+    StopLookingAtPlugin {
+        look: String,
+    },
+    /// Adds what the person looked at, or puts it in the place of the
+    /// version the project has (`Response::PluginAdded`).
+    AddPlugin {
+        project_id: ProjectId,
+        look: String,
+        keys: Vec<ToolKey>,
+    },
+    /// The picture that a marketplace or a project's plugin names
+    /// (`Response::PluginIcon`).
+    PluginIcon {
+        project_id: ProjectId,
+        logo: String,
+    },
+    /// Another marketplace: a repository on GitHub, for every project.
+    AddMarketplace {
+        repo: String,
+    },
+    /// The last one can be put back. Its plugins stay in the projects.
+    RemoveMarketplace {
+        repo: String,
+    },
+    RestoreMarketplace {
+        repo: String,
+    },
     /// What a project's agents made, the newest change first; of the "Chats"
     /// project, what those chats made (`Response::Artifacts`).
     ListArtifacts {
@@ -1829,6 +1887,11 @@ pub enum Response {
     Project {
         project: Project,
     },
+    /// Another window was first: nothing was changed, and this is what the
+    /// project is now.
+    ProjectChanged {
+        project: Project,
+    },
     Thread {
         thread: Thread,
     },
@@ -1975,6 +2038,25 @@ pub enum Response {
     },
     ToolSignInPage {
         url: String,
+    },
+    PluginsFound {
+        found: PluginsFound,
+    },
+    PluginLook {
+        look: Box<PluginLook>,
+    },
+    PluginAdded {
+        plugin_id: String,
+        context: ProjectContext,
+    },
+    /// A PNG or an SVG. `None`: there is none to be had.
+    PluginIcon {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Bytes>,
+    },
+    MarketplaceAdded {
+        /// "owner/name"
+        repo: String,
     },
     ProjectContext {
         context: ProjectContext,
@@ -2302,6 +2384,9 @@ pub enum Event {
     ProjectContextChanged {
         project_id: ProjectId,
     },
+    /// The marketplaces have something `Request::FindPlugins` didn't answer
+    /// before, or stopped having it. Whoever shows them asks again.
+    MarketplacesChanged,
     /// This agent's models, or what pays for them, are no longer what
     /// `Request::ListModels` last answered. Whoever shows them asks again.
     ModelsChanged {
@@ -2331,6 +2416,7 @@ impl Event {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::MarketplacesChanged
             | Event::AllowedChanged { .. }
             | Event::ModelsChanged { .. }
             | Event::ProjectContextChanged { .. }
@@ -2369,6 +2455,7 @@ impl Event {
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
+                | Event::MarketplacesChanged
                 | Event::AllowedChanged { .. }
                 | Event::ModelsChanged { .. }
                 | Event::ProjectContextChanged { .. }

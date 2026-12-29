@@ -8,6 +8,8 @@
 
 #[path = "workspace/deleting_tests.rs"]
 mod deleting;
+#[path = "workspace/extras_tests.rs"]
+mod extras;
 #[path = "workspace/machines_tests.rs"]
 mod machines;
 #[path = "workspace/box_window_tests.rs"]
@@ -148,6 +150,12 @@ impl<'a> Shown<'a> {
         }
     }
 
+    /// The switch in Settings ▸ General.
+    pub(crate) fn has_extras(&mut self, on: bool) {
+        self.cx.update(|_, cx| crate::theme::set_extras(on, cx));
+        self.draws();
+    }
+
     /// The engine sent a chat.
     fn gets(&mut self, name: &str, rows: usize) {
         self.store.update(self.cx, |store, cx| {
@@ -176,8 +184,12 @@ impl<'a> Shown<'a> {
 
     /// The agent goes on writing its answer in this chat.
     fn writes(&mut self, name: &str, words: usize) {
+        self.writes_this(name, &vec![" more"; words]);
+    }
+
+    fn writes_this(&mut self, name: &str, words: &[&str]) {
         let state = self.state(name);
-        for _ in 0..words {
+        for word in words {
             state.update(self.cx, |state, cx| {
                 let last = state.model.as_ref().unwrap().items.last().unwrap();
                 let ItemBody::AssistantMessage { text } = &last.body else {
@@ -188,7 +200,7 @@ impl<'a> Shown<'a> {
                     item_id: last.id.clone(),
                     channel: DeltaChannel::Text,
                     offset: text.len(),
-                    text: " more".into(),
+                    text: (*word).into(),
                 };
                 state.apply_delta(&delta, cx);
             });
@@ -318,6 +330,8 @@ impl<'a> Shown<'a> {
 #[gpui::test]
 fn only_what_is_on_the_screen_is_built_however_long_the_chat(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    // (With the ticks beside it.)
+    app.has_extras(true);
     app.gets("short", SHORT);
     app.gets("long", LONG);
     let rows = |app: &Shown, name| {

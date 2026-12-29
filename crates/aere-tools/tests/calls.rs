@@ -620,7 +620,24 @@ fn a_thread_reports_and_asks() {
         Call::Report {
             text: "Done.".to_owned(),
             done: true,
+            stuck: false,
         },
+    );
+    reads(
+        THREAD,
+        "report",
+        json!({"text": "No key.", "stuck": true}),
+        Call::Report {
+            text: "No key.".to_owned(),
+            done: false,
+            stuck: true,
+        },
+    );
+    refuses(
+        THREAD,
+        "report",
+        json!({"text": "No key.", "stuck": "yes"}),
+        "report: stuck must be true or false.",
     );
     refuses(
         THREAD,
@@ -880,6 +897,7 @@ fn what_does_not_show_is_left_out_of_a_message() {
         Call::Report {
             text: clean(),
             done: false,
+            stuck: false,
         },
     );
     reads(

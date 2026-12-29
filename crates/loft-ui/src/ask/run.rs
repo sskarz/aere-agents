@@ -40,6 +40,8 @@ pub(super) enum Step {
 struct Answered {
     /// What was given. `None`: skipped, or not asked yet.
     given: Option<Vec<String>>,
+    /// Which choices these are, if there is nothing else among them. (Two choices may read alike, so their words don't say it.)
+    chosen: Option<Vec<usize>>,
     /// Answered or skipped once.
     was_asked: bool,
     /// Ticked, or the one picked before.
@@ -114,22 +116,26 @@ impl Run {
             .is_some_and(|a| (&a.picked, own.trim()) != (&a.before.0, &a.before.1))
     }
 
-    fn ticked(&self) -> Vec<String> {
+    fn ticked(&self) -> Vec<usize> {
         let (Some(question), Some(answer)) = (self.question(), self.answers.get(self.at)) else {
             return Vec::new();
         };
         let mut picked = answer.picked.clone();
+        picked.retain(|option| question.multi_select && *option < question.options.len());
         picked.sort_unstable();
-        (picked.iter())
-            .filter(|_| question.multi_select)
-            .filter_map(|&option| Some(question.options.get(option)?.label.clone()))
-            .collect()
+        picked
+    }
+
+    fn label(&self, option: usize) -> Option<&String> {
+        Some(&self.question()?.options.get(option)?.label)
     }
 
     /// What Send would give: the ticked choices and the person's own words.
     pub fn words(&self, own: &str) -> Vec<String> {
         let own = Some(own.trim().to_owned()).filter(|own| !own.is_empty());
-        self.ticked().into_iter().chain(own).collect()
+        let ticked = self.ticked().into_iter();
+        let ticked = ticked.filter_map(|option| self.label(option).cloned());
+        ticked.chain(own).collect()
     }
 
     /// What is ticked or typed and not sent, for an answer that was written in the message box: it goes with that one. (Not an answer from
@@ -155,7 +161,8 @@ impl Run {
         let question = self.questions.get(self.at)?;
         let label = question.options.get(option)?.label.clone();
         if !question.multi_select {
-            return self.answer(vec![label]);
+            self.settle(Some(vec![label]), vec![option]);
+            return Some(self.next());
         }
         let picked = &mut self.answers[self.at].picked;
         match picked.iter().position(|one| *one == option) {
@@ -170,7 +177,13 @@ impl Run {
         if words.is_empty() || self.questions.is_empty() {
             return None;
         }
-        self.settle(Some(words));
+        // What is ticked comes first in it (`words`).
+        let mut ticked = self.ticked();
+        let is_in = |(at, option): (usize, &usize)| words.get(at) == self.label(*option);
+        if !ticked.iter().enumerate().all(is_in) {
+            ticked.clear();
+        }
+        self.settle(Some(words), ticked);
         Some(self.next())
     }
 
@@ -178,7 +191,7 @@ impl Run {
         if self.questions.is_empty() {
             return None;
         }
-        self.settle(None);
+        self.settle(None, Vec::new());
         Some(self.next())
     }
 
@@ -202,20 +215,26 @@ impl Run {
         Step::Moved
     }
 
-    /// The answer stands, and is what shows when the person comes back.
-    fn settle(&mut self, given: Option<Vec<String>>) {
+    /// The answer stands, and is what shows when the person comes back. `picked`: the choices that the first of its words are.
+    fn settle(&mut self, given: Option<Vec<String>>, mut picked: Vec<usize>) {
         let question = &self.questions[self.at];
-        let (mut picked, mut own) = (Vec::new(), Vec::new());
-        // (A secret that was given is never shown again.)
-        for word in given.iter().flatten().filter(|_| !question.secret) {
+        let mut own = Vec::new();
+        for word in given.iter().flatten().skip(picked.len()) {
             match question.options.iter().position(|o| o.label == *word) {
                 Some(option) if !picked.contains(&option) => picked.push(option),
                 _ => own.push(word.as_str()),
             }
         }
-        let own = own.join(" ").trim().to_owned();
+        let chosen = (given.is_some() && own.is_empty()).then(|| picked.clone());
+        let mut own = own.join(" ").trim().to_owned();
+        // (A secret that was given is never shown again.)
+        if question.secret {
+            picked.clear();
+            own.clear();
+        }
         self.answers[self.at] = Answered {
             given,
+            chosen,
             was_asked: true,
             picked: picked.clone(),
             before: (picked, own),
@@ -229,12 +248,13 @@ impl Run {
 
     /// What the first question got: the choices picked, or all of it as words when some are the person's own.
     pub fn first_given(&self) -> (Vec<usize>, Option<String>) {
-        let given = self.answers.first().and_then(|a| a.given.as_deref());
-        let given = given.unwrap_or_default();
-        let options = self.questions.first().map_or(&[][..], |q| &q.options);
-        let picked = |word: &String| options.iter().position(|o| o.label == *word);
-        match given.iter().map(picked).collect::<Option<Vec<usize>>>() {
-            Some(picked) => (picked, None),
+        let Some(answer) = self.answers.first() else {
+            return (Vec::new(), None);
+        };
+        let given = answer.given.as_deref().unwrap_or_default();
+        match &answer.chosen {
+            Some(picked) => (picked.clone(), None),
+            None if given.is_empty() => (Vec::new(), None),
             None => (Vec::new(), Some(given.join(", "))),
         }
     }
@@ -309,6 +329,21 @@ mod tests {
         assert_eq!(run.first_given(), (vec![0, 1], None));
         run.answer(vec!["y".into(), "but slowly".into()]);
         assert_eq!(run.first_given(), (vec![], Some("y, but slowly".into())));
+    }
+
+    #[test]
+    fn of_two_choices_that_read_alike_the_pressed_one_counts() {
+        let mut run = Run::new(vec![question("a", &["x", "x"], false)]);
+        run.pick(1);
+        assert_eq!(run.first_given(), (vec![1], None));
+        let mut run = Run::new(vec![question("a", &["x", "x", "y"], true)]);
+        run.pick(1);
+        run.answer(run.words(""));
+        assert_eq!(run.first_given(), (vec![1], None));
+        assert!(run.is_picked(1) && !run.is_picked(0));
+        run.pick(2);
+        run.answer(run.words("own"));
+        assert_eq!(run.first_given(), (vec![], Some("x, y, own".into())));
     }
 
     #[test]

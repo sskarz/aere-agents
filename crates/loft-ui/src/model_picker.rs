@@ -63,8 +63,9 @@ impl Menu {
     }
 }
 
-/// As many models as are listed at once. The search goes through all there are.
-const MOST: usize = 300;
+/// As many models as are listed at once. The search goes through all there are. (OpenRouter alone has hundreds; only those in sight are
+/// drawn.)
+const MOST: usize = 5000;
 /// How much of a name and of what is said of it is shown: they come from the agent.
 const NAME: usize = 80;
 const SAID: usize = 200;
@@ -95,8 +96,10 @@ pub struct ModelPicker {
     /// The last ⏎ in the search field.
     enter: Option<Instant>,
     scroll: ScrollHandle,
+    /// The list is still to be scrolled to the choice in use.
+    opens_at: Rc<Cell<bool>>,
     /// The room the four words had when they were drawn last.
-    pub(crate) room: Rc<Cell<f32>>,
+    pub(crate) room: Rc<Cell<Room>>,
     _subs: Vec<Subscription>,
 }
 
@@ -435,6 +438,55 @@ fn first_with_its_heading(rows: &[Row], line: usize) -> usize {
     if is_first { 0 } else { line }
 }
 
+impl Row {
+    /// How high it is, but for a note: that takes the lines it needs.
+    fn high(&self, line: usize) -> Option<f32> {
+        match self {
+            Row::Heading(_) => Some(24.),
+            Row::Paid(..) => Some(26.),
+            Row::Group(..) => Some(crate::pay::heading_high(line > 1)),
+            Row::Pick(pick) => Some(if pick.detail.is_some() { 40. } else { 28. }),
+            Row::Note(_) => None,
+        }
+    }
+}
+
+/// Which lines a list scrolled down by `down` draws: those in sight and as many again over and under them.
+fn drawn(rows: &[Row], down: f32) -> std::ops::Range<usize> {
+    let mut top = 0.;
+    let tops: Vec<f32> = (rows.iter().enumerate())
+        .map(|(line, row)| {
+            top += row.high(line).unwrap_or(26.);
+            top
+        })
+        .collect();
+    let first = tops.partition_point(|&bottom| bottom < down - HIGHEST);
+    let last = tops.partition_point(|&bottom| bottom < down + 2. * HIGHEST);
+    first..(last + 1).min(rows.len())
+}
+
+/// More lines than are in sight at once.
+const NEAR: usize = 16;
+
+/// What stands over the models of `line`: whom they come from, and what pays for them. Without that, itself.
+fn heading_over(rows: &[Row], line: usize) -> usize {
+    let over = rows[..line]
+        .iter()
+        .rposition(|row| matches!(row, Row::Heading(_) | Row::Paid(..) | Row::Group(..)));
+    over.unwrap_or(line)
+}
+
+/// How far a list `room` high is scrolled when it opens: as little as shows the choice in use with its heading, from the `top` of
+/// that to the `bottom` of the choice, or the choice alone (`high`) where both don't fit.
+fn opening((top, bottom): (f32, f32), high: f32, room: f32) -> f32 {
+    let top = if bottom - top <= room {
+        top
+    } else {
+        bottom - high
+    };
+    (bottom - room).max(0.).min(top)
+}
+
 fn agent_line(id: &str, is_last: bool) -> &'static str {
     match id {
         _ if is_last => "Last used · ready",
@@ -474,8 +526,7 @@ fn paid_heading(words: &str, pay: &Pay, agent: &str, p: &Palette) -> AnyElement 
     let tip = crate::pay::tip(agent, Some(pay));
     h_flex()
         .id("picker-pays")
-        .flex_none()
-        .h(px(26.))
+        .h_full()
         .px(px(12.))
         .pt(px(4.))
         .gap(px(8.))
@@ -514,7 +565,8 @@ impl ModelPicker {
                 if matches!(event, InputEvent::Change) {
                     this.query = state.read(cx).value().trim().to_lowercase();
                     this.highlighted = None;
-                    this.scroll.scroll_to_item(0);
+                    this.opens_at.set(false);
+                    this.scroll.set_offset(gpui_kit::Point::default());
                     cx.notify();
                 }
             }),
@@ -535,6 +587,7 @@ impl ModelPicker {
             opened: cx.background_executor().now(),
             enter: None,
             scroll: ScrollHandle::new(),
+            opens_at: Rc::default(),
             room: Rc::default(),
             _subs: subs,
         }
@@ -568,19 +621,13 @@ impl ModelPicker {
             .flatten();
         self.highlighted = None;
         self.has_stepped = false;
-        self.shows_the_choice(&snap);
+        self.scroll.set_offset(gpui_kit::Point::default());
+        self.opens_at.set(true);
         // What a press on its word gave the keys to may be the field of the list before.
         self.list_focus(cx).focus(window, cx);
         let harness = snap.harness.clone();
         self.store.update(cx, |s, cx| s.ensure_models(harness, cx));
         cx.notify();
-    }
-
-    fn shows_the_choice(&self, snap: &Snapshot) {
-        let rows = snap.rows(self.menu, "", self.new_chats);
-        let line = at(&rows, self.highlighted.as_ref(), false).unwrap_or(0);
-        self.scroll
-            .scroll_to_item(first_with_its_heading(&rows, line));
     }
 
     fn snapshot(&self, cx: &App) -> Snapshot {
@@ -683,6 +730,7 @@ impl ModelPicker {
         let (line, pick) = picks[next];
         self.highlighted = Some(pick.does.clone());
         self.has_stepped = true;
+        self.opens_at.set(false);
         let line = first_with_its_heading(&rows, line);
         self.scroll.scroll_to_item(line);
         cx.notify();
@@ -720,7 +768,9 @@ impl ModelPicker {
                 s.set_permission_mode(id, level, mode, agent, cx)
             }),
             Does::Effort(effort) => {
-                self.keep("default_effort", effort.clone(), &snap, cx);
+                if snap.place == Place::Chat {
+                    self.keep("default_effort", effort.clone(), &snap, cx);
+                }
                 self.store
                     .update(cx, |s, cx| s.set_effort(id, effort, agent, cx));
             }
@@ -809,7 +859,7 @@ impl ModelPicker {
         });
         row.relative()
             .mx(px(4.))
-            .h(px(if detail.is_some() { 40. } else { 28. }))
+            .h_full()
             .pl(px(26.))
             .pr(px(10.))
             .gap(px(8.))
@@ -879,6 +929,7 @@ impl ModelPicker {
                         let does = does.clone();
                         d.on_mouse_move(cx.listener(move |this, _, _, cx| {
                             this.highlighted = Some(does.clone());
+                            this.opens_at.set(false);
                             cx.notify();
                         }))
                     })
@@ -900,49 +951,60 @@ impl Render for ModelPicker {
             if self.focus.is_focused(window) {
                 self.list_focus(cx).focus(window, cx);
             }
-            self.shows_the_choice(&snap);
+            self.opens_at.set(true);
         }
         let on = at(&rows, self.highlighted.as_ref(), !self.query.is_empty());
+        let opens_at = on.filter(|_| self.opens_at.get());
+        let opens_at = opens_at.map(|line| (line, heading_over(&rows, line)));
         let came = self.came.update(true, window, cx);
-        let mut list = v_flex()
+        let list = v_flex()
             .id("picks")
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
+        #[cfg(all(test, feature = "test-support"))]
+        let list = list.debug_selector(|| "picks".into());
+        let mut list = list;
         // One child to a row: the list is scrolled to one by its number.
+        // (Where the keys go next is drawn too: the list is scrolled there only once it is laid out.)
+        let down = -f32::from(self.scroll.offset().y);
+        let is_drawn = drawn(&rows, down);
+        let is_near = |line: usize| on.is_some_and(|on| line.abs_diff(on) < NEAR);
         for (line, row) in rows.into_iter().enumerate() {
-            list = list.child(match row {
-                Row::Heading(words) => div()
-                    .flex_none()
-                    .h(px(24.))
-                    .px(px(12.))
-                    .pt(px(7.))
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.muted_foreground)
-                    .child(words.to_uppercase())
-                    .into_any_element(),
-                Row::Paid(words, pay) => paid_heading(&words, &pay, &snap.agent, &p),
-                Row::Group(from, pay) => div()
-                    .flex_none()
-                    .px(px(4.))
-                    .child(crate::pay::group_heading(&from, pay.as_ref(), line > 1, &p))
-                    .into_any_element(),
-                Row::Note(words) => div()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .text_size(px(10.5))
-                    .line_height(px(14.))
-                    .text_color(p.muted_foreground)
-                    .child(words)
-                    .into_any_element(),
-                Row::Pick(pick) => {
-                    let row = self.pick_row(pick, on == Some(line), &p, cx);
-                    div().flex_none().child(row).into_any_element()
-                }
-            });
+            let high = row.high(line).map(px);
+            let place = div().flex_none().when_some(high, |d, high| d.h(high));
+            if high.is_some() && !is_drawn.contains(&line) && !is_near(line) {
+                list = list.child(place);
+                continue;
+            }
+            list = list.child(
+                place.child(match row {
+                    Row::Heading(words) => div()
+                        .h_full()
+                        .px(px(12.))
+                        .pt(px(7.))
+                        .text_size(px(10.))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.muted_foreground)
+                        .child(words.to_uppercase())
+                        .into_any_element(),
+                    Row::Paid(words, pay) => paid_heading(&words, &pay, &snap.agent, &p),
+                    Row::Group(from, pay) => div()
+                        .px(px(4.))
+                        .child(crate::pay::group_heading(&from, pay.as_ref(), line > 1, &p))
+                        .into_any_element(),
+                    Row::Note(words) => div()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(p.muted_foreground)
+                        .child(words)
+                        .into_any_element(),
+                    Row::Pick(pick) => self.pick_row(pick, on == Some(line), &p, cx),
+                }),
+            );
         }
         v_flex()
             .relative()
@@ -996,6 +1058,40 @@ impl Render for ModelPicker {
                 )
             })
             .child(list)
+            // (Once the list is laid out, which it is before this.)
+            .children(opens_at.map(|(line, heading)| {
+                let (scroll, opens_at) = (self.scroll.clone(), self.opens_at.clone());
+                let shows = move |_, window: &mut Window, _: &mut App| {
+                    let of = |line| scroll.bounds_for_item(line);
+                    let (Some(row), Some(heading)) = (of(line), of(heading)) else {
+                        return;
+                    };
+                    opens_at.set(false);
+                    let list = scroll.bounds();
+                    let lines = (heading.top() - list.top(), row.bottom() - list.top());
+                    let lines = (f32::from(lines.0), f32::from(lines.1));
+                    let high = f32::from(row.size.height);
+                    let to = opening(lines, high, f32::from(list.size.height));
+                    let now = scroll.offset();
+                    if (f32::from(now.y) + to).abs() > 0.5 {
+                        scroll.set_offset(gpui_kit::point(now.x, px(-to)));
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                };
+                gpui_kit::canvas(shows, |_, _, _, _| {}).absolute().size_0()
+            }))
+            // It went elsewhere than where it was drawn for.
+            .child({
+                let scroll = self.scroll.clone();
+                let follows = move |_, window: &mut Window, _: &mut App| {
+                    if (f32::from(scroll.offset().y) + down).abs() > HIGHEST {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                };
+                gpui_kit::canvas(follows, |_, _, _, _| {})
+                    .absolute()
+                    .size_0()
+            })
     }
 }
 
@@ -1087,18 +1183,35 @@ pub(crate) fn choices(
             Some(id) => modes.iter().find(|m| m.id.as_deref() == Some(id)),
             None => picked_mode(modes, level, None),
         };
+        // (One the agent doesn't list, or not yet, too.)
+        let is_unsure = thread.mode_unsure
+            || match runs_in {
+                Some(mode) => mode.at_least || mode.level.is_none(),
+                None => mode.is_some(),
+            };
         let runs_in = runs_in.and_then(|mode| mode.level);
         let never_asks = [level, runs_in].contains(&Some(PermissionMode::FullAccess));
-        let short = match level {
+        let long = match level {
             _ if never_asks => {
                 crate::workspace::mode_label(Some(PermissionMode::FullAccess)).to_owned()
             }
             None => "Default".to_owned(),
             Some(_) => short_name(&name),
         };
+        let short = match runs_in.or(level) {
+            // One of which it isn't known how far it goes is called by its name alone.
+            _ if name.chars().count() <= 11 || is_unsure => long.clone(),
+            _ if never_asks => "Full".to_owned(),
+            None => long.clone(),
+            Some(PermissionMode::ReadOnly) => "Read".to_owned(),
+            Some(PermissionMode::AskAll) => "Ask".to_owned(),
+            Some(PermissionMode::AcceptEdits) => "Edit".to_owned(),
+            Some(PermissionMode::Auto) => "Auto".to_owned(),
+            Some(PermissionMode::FullAccess) => "Full".to_owned(),
+        };
         all.push(Choice {
             warns: never_asks,
-            ..word(Menu::Permissions, short.clone(), short, name)
+            ..word(Menu::Permissions, long, short, name)
         });
     }
     let has_levels = model.is_some_and(|m| !m.efforts.is_empty());
@@ -1127,6 +1240,21 @@ pub(crate) struct Wide {
 
 pub(crate) const LOGO: f32 = 16.;
 pub(crate) const CHEVRON: f32 = 8.;
+/// What the four have to themselves.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Room {
+    /// Beside the send button.
+    pub last: f32,
+    /// Over that, where they are two lines.
+    pub first: f32,
+}
+
+impl Room {
+    pub fn is_other(self, than: Self) -> bool {
+        (self.last - than.last).abs() > 0.5 || (self.first - than.first).abs() > 0.5
+    }
+}
+
 /// Between two of them.
 pub(crate) const BETWEEN: f32 = 2.;
 /// The model's name is cut down to this before a second line is begun.
@@ -1169,10 +1297,10 @@ pub(crate) struct Plan {
 }
 
 /// They say less so that they stay on one line: first how hard it thinks ("High"), then the agent (its logo), then the model (without its
-/// maker). Still too wide, they stand closer together, then the model's name alone is cut. When even that isn't enough they take a second
-/// line, in short words, and never a third.
-pub(crate) fn plan(all: &[Wide], room: f32) -> Plan {
-    let order = [Menu::Thinking, Menu::Agent, Menu::Model];
+/// maker), then what it may do ("Ask"). Still too wide, they stand closer together, then the model's name alone is cut. When even that
+/// isn't enough they take a second line, in short words, and never a third. (The send button is beside the last one only.)
+pub(crate) fn plan(all: &[Wide], Room { last, first }: Room) -> Plan {
+    let order = [Menu::Thinking, Menu::Agent, Menu::Model, Menu::Permissions];
     let total = |some: &[Wide], short: &[Menu], is_tight: bool| -> f32 {
         let gaps = some.len().saturating_sub(1) as f32 * BETWEEN;
         let widths = (some.iter()).map(|it| it.width(short.contains(&it.menu), is_tight));
@@ -1186,7 +1314,7 @@ pub(crate) fn plan(all: &[Wide], room: f32) -> Plan {
         });
         total(some, &order, is_tight) - spare
     };
-    let line = |some: &[Wide], short: &[Menu], is_tight: bool| -> Vec<(Menu, f32)> {
+    let line = |some: &[Wide], short: &[Menu], is_tight: bool, room: f32| -> Vec<(Menu, f32)> {
         let mut line: Vec<_> = (some.iter())
             .map(|it| {
                 let width = it.width(short.contains(&it.menu), is_tight);
@@ -1227,38 +1355,41 @@ pub(crate) fn plan(all: &[Wide], room: f32) -> Plan {
     if all.is_empty() {
         return Plan::default();
     }
-    if all.len() == 1 || least(all, true) <= room {
+    if all.len() == 1 || least(all, true) <= last {
         for n in 0..=order.len() {
             let short = &order[..n];
-            if total(all, short, false) <= room {
+            if total(all, short, false) <= last {
                 return Plan {
                     short: short.to_vec(),
                     is_tight: false,
-                    lines: vec![line(all, short, false)],
+                    lines: vec![line(all, short, false, last)],
                 };
             }
         }
         return Plan {
             short: order.to_vec(),
             is_tight: true,
-            lines: vec![line(all, &order, true)],
+            lines: vec![line(all, &order, true, last)],
         };
     }
     // As many as fit on the first line, best with the model's name whole.
     let fits = |width: &dyn Fn(&[Wide]) -> f32| {
         (1..all.len()).rev().find(|&at| {
-            let (first, second) = all.split_at(at);
-            width(first) <= room && width(second) <= room
+            let (over, under) = all.split_at(at);
+            width(over) <= first && width(under) <= last
         })
     };
     let at = fits(&|some| total(some, &order, false))
         .or_else(|| fits(&|some| least(some, false)))
         .unwrap_or(2.min(all.len() - 1));
-    let (first, second) = all.split_at(at);
+    let (over, under) = all.split_at(at);
     Plan {
         short: order.to_vec(),
         is_tight: false,
-        lines: vec![line(first, &order, false), line(second, &order, false)],
+        lines: vec![
+            line(over, &order, false, first),
+            line(under, &order, false, last),
+        ],
     }
 }
 
@@ -1435,16 +1566,21 @@ mod tests {
         vec![
             wide(Menu::Agent, 82., 0.),
             wide(Menu::Model, 140., 90.),
-            wide(Menu::Permissions, 80., 80.),
+            wide(Menu::Permissions, 110., 24.),
             wide(Menu::Thinking, 76., 30.),
         ]
+    }
+
+    /// As much on the first of two lines as on the last.
+    fn room(last: f32) -> Room {
+        Room { last, first: last }
     }
 
     #[test]
     fn the_four_say_less_one_after_the_other() {
         use Menu::*;
         let all = four();
-        let of = |room| plan(&all, room);
+        let of = |last| plan(&all, room(last));
         assert_eq!(of(900.).short, []);
         let mut before = 0;
         let mut steps = vec![];
@@ -1465,11 +1601,12 @@ mod tests {
                 assert!(wide <= room as f32 + 0.6, "{room}: {wide}");
             }
         }
-        let all = vec![Thinking, Agent, Model];
+        let all = vec![Thinking, Agent, Model, Permissions];
         let wanted = vec![
             (vec![], false, 1),
             (vec![Thinking], false, 1),
             (vec![Thinking, Agent], false, 1),
+            (vec![Thinking, Agent, Model], false, 1),
             (all.clone(), false, 1),
             (all.clone(), true, 1),
             (all, false, 2),
@@ -1480,19 +1617,19 @@ mod tests {
     #[test]
     fn only_the_models_name_is_cut_on_one_line() {
         let all = four();
-        let widths = |room: f32| {
-            let plan = plan(&all, room);
-            assert_eq!(plan.lines.len(), 1, "{room}");
+        let widths = |last: f32| {
+            let plan = plan(&all, room(last));
+            assert_eq!(plan.lines.len(), 1, "{last}");
             plan.lines[0].clone()
         };
-        let whole = widths(310.);
-        let less = widths(290.);
+        let whole = widths(250.);
+        let less = widths(230.);
         for ((menu, before), (_, now)) in whole.into_iter().zip(less) {
             assert_eq!(now < before, menu == Menu::Model, "{menu:?}");
         }
-        assert_eq!(plan(&[], 100.), Plan::default());
+        assert_eq!(plan(&[], room(100.)), Plan::default());
         // In no room at all it still ends.
-        assert_eq!(plan(&all, 0.).lines.len(), 2);
+        assert_eq!(plan(&all, room(0.)).lines.len(), 2);
     }
 
     /// What pays for it can be read however little room there is; the name gives way.
@@ -1502,12 +1639,87 @@ mod tests {
         let mut all = four();
         let model = all.iter_mut().find(|it| it.menu == Menu::Model).unwrap();
         model.tag = tag;
-        for room in 220..700 {
-            let plan = plan(&all, room as f32);
+        for last in 220..700 {
+            let plan = plan(&all, room(last as f32));
             let mut words = plan.lines.iter().flatten();
             let (_, width) = words.find(|(menu, _)| *menu == Menu::Model).unwrap();
-            assert!(*width >= tag + LEAST, "{room}: {width}");
+            assert!(*width >= tag + LEAST, "{last}: {width}");
         }
+    }
+
+    /// Nothing is beside the first of two lines, so more fits there.
+    #[test]
+    fn the_first_of_two_lines_is_as_wide_as_the_box() {
+        let all = four();
+        let names = |plan: &Plan| -> Vec<Vec<Menu>> {
+            let of = |line: &Vec<(Menu, f32)>| line.iter().map(|(menu, _)| *menu).collect();
+            plan.lines.iter().map(of).collect()
+        };
+        let same = plan(&all, room(170.));
+        assert_eq!(same.lines[0].len(), 2);
+        let wider = Room {
+            last: 170.,
+            first: 240.,
+        };
+        let wider = plan(&all, wider);
+        use Menu::*;
+        assert_eq!(
+            names(&wider),
+            [vec![Agent, Model, Permissions], vec![Thinking]]
+        );
+        // How many lines there are goes by the narrower one alone.
+        let wide = Room {
+            last: 310.,
+            first: 900.,
+        };
+        assert_eq!(plan(&all, wide).lines.len(), 1);
+    }
+
+    #[test]
+    fn of_a_long_list_only_what_is_in_sight_is_drawn() {
+        let mut snap = snap();
+        snap.models = (0..1000)
+            .map(|n| model(&format!("m{n}"), None, false))
+            .collect();
+        let rows = snap.model_rows("");
+        assert!(rows.len() > 1000);
+        let top = drawn(&rows, 0.);
+        assert_eq!(top.start, 0);
+        assert!((27..32).contains(&top.end), "{top:?}");
+        // The 500th begins 24 + 500 * 28 down.
+        let middle = drawn(&rows, 14_024.);
+        assert!(middle.start < 489 && middle.end > 514, "{middle:?}");
+        assert!(middle.len() < 50, "{middle:?}");
+        assert_eq!(drawn(&rows, 1e6).end, rows.len());
+        assert_eq!(drawn(&[], 0.), 0..0);
+    }
+
+    #[test]
+    fn a_list_opens_with_the_heading_over_the_choice() {
+        // In sight already.
+        assert_eq!(opening((0., 100.), 28., 300.), 0.);
+        // No further than it takes.
+        assert_eq!(opening((250., 400.), 28., 300.), 100.);
+        // Both don't fit: the choice alone.
+        assert_eq!(opening((100., 900.), 28., 300.), 600.);
+        // Hardly any room.
+        assert_eq!(opening((100., 128.), 28., 10.), 100.);
+        assert_eq!(opening((60., 128.), 28., 10.), 100.);
+        let mut snap = snap();
+        snap.models = (0..4)
+            .map(|n| model(&format!("m{n}"), None, false))
+            .collect();
+        for (n, model) in snap.models.iter_mut().enumerate() {
+            model.group = Some(["One", "Two"][n / 2].into());
+            model.pay = Some(Pay::free());
+        }
+        let rows = snap.model_rows("");
+        let line = |title: &str| {
+            let is_it = |row: &Row| matches!(row, Row::Pick(pick) if pick.title == title);
+            rows.iter().position(is_it).unwrap()
+        };
+        let over = heading_over(&rows, line("m3"));
+        assert!(matches!(&rows[over], Row::Group(name, _) if name == "Two"));
     }
 
     #[test]
@@ -1771,19 +1983,77 @@ mod tests {
         let said = |thread: &loft_protocol::Thread| {
             let all = choices(thread, "Mine", &[], &modes, None);
             let it = all.into_iter().find(|it| it.menu == Menu::Permissions);
-            it.map(|it| (it.short, it.warns)).unwrap()
+            it.map(|it| (it.long, it.short, it.warns)).unwrap()
         };
+        let red = ("Full access".into(), "Full".into(), true);
         (thread.permission_mode, thread.mode_id) = (None, Some("Careful".into()));
-        assert_eq!(said(&thread), ("Full access".into(), true));
+        let long = "Full access".to_owned();
+        assert_eq!(said(&thread), (long.clone(), long, true));
         thread.permission_mode = Some(PermissionMode::FullAccess);
-        assert_eq!(said(&thread), ("Full access".into(), true));
+        assert_eq!(said(&thread), red);
         thread.permission_mode = Some(PermissionMode::AskAll);
         thread.mode_id = Some("Ask".into());
-        assert_eq!(said(&thread), ("Ask".into(), false));
+        assert_eq!(said(&thread), ("Ask".into(), "Ask".into(), false));
+        // A longer name has a short word, and is as red.
+        let modes = [mode("Bypass permissions", PermissionMode::FullAccess)];
+        (thread.permission_mode, thread.mode_id) = (None, Some("Bypass permissions".into()));
+        let all = choices(&thread, "Mine", &[], &modes, None);
+        let it = all.iter().find(|it| it.menu == Menu::Permissions).unwrap();
+        assert_eq!(
+            (&*it.long, &*it.short, it.warns),
+            ("Full access", "Full", true)
+        );
         let mut snap = snap();
         snap.modes = modes.to_vec();
         let rows = self::said(snap.mode_rows(None));
         assert!(rows[1].ends_with("never asks"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_long_mode_has_a_short_word() {
+        use PermissionMode::*;
+        let mut thread = crate::board::tests::thread(loft_protocol::ThreadStatus::Idle);
+        let mut short = |name: &str, level: Option<PermissionMode>, at_least| {
+            let id = Some(name.to_owned());
+            let name = name.into();
+            // (As the engine keeps one it knows nothing of.)
+            thread.permission_mode = level.or(Some(ReadOnly));
+            thread.mode_id = id.clone();
+            let mode = ModeInfo {
+                id,
+                name,
+                level,
+                at_least,
+                ..Default::default()
+            };
+            let all = choices(&thread, "Mine", &[], &[mode], None);
+            all.into_iter()
+                .find(|it| it.menu == Menu::Permissions)
+                .unwrap()
+                .short
+        };
+        assert_eq!(short("Read and plan only", Some(ReadOnly), false), "Read");
+        assert_eq!(short("Ask for approval", Some(AskAll), false), "Ask");
+        assert_eq!(short("Accept all edits", Some(AcceptEdits), false), "Edit");
+        assert_eq!(short("Checks by itself", Some(Auto), false), "Auto");
+        // As short as it needs to be.
+        assert_eq!(
+            short("Accept some", Some(AcceptEdits), false),
+            "Accept some"
+        );
+        // It may do more than ask: that isn't said of it.
+        assert_eq!(short("release-manager", None, false), "release-manager");
+        assert_eq!(
+            short("Build everything", Some(AskAll), true),
+            "Build everything"
+        );
+        // Nor of one that isn't listed yet, or not any more.
+        for (level, id) in [(ReadOnly, "release-manager"), (AskAll, "default-of-mine")] {
+            (thread.permission_mode, thread.mode_id) = (Some(level), Some(id.into()));
+            let all = choices(&thread, "Mine", &[], &[], None);
+            let it = all.iter().find(|it| it.menu == Menu::Permissions);
+            assert_eq!(it.unwrap().short, id);
+        }
     }
 
     #[test]

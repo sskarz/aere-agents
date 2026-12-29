@@ -8,10 +8,12 @@ use crate::worktrees::{blocking, slug_or};
 use crate::{Core, CoreResult, handoff};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    DiffScope, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, Item, ItemBody, ItemId,
-    ItemStatus, Response, StartedBy, Thread, ThreadId, ThreadParent, ThreadStatus, ThreadWorkspace,
+    DiffScope, ErrorBody, ErrorCode, Event, ForkKind, ForkSource, HarnessId, Item, ItemBody,
+    ItemId, ItemStatus, Response, StartedBy, Thread, ThreadId, ThreadParent, ThreadStatus,
+    ThreadWorkspace, Turn, TurnId,
 };
 use loft_store::now_ms;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,6 +48,16 @@ pub(crate) struct SpawnSpec {
     pub worktree: bool,
     pub top_level: bool,
     pub chat: bool,
+}
+
+/// Of a chat's `items`, those up to the end of its turn `last`.
+fn through(turns: &[Turn], items: Vec<Item>, last: &Turn) -> Vec<Item> {
+    let kept: HashSet<_> = (turns.iter())
+        .filter(|t| t.ordinal <= last.ordinal)
+        .map(|t| t.id.clone())
+        .collect();
+    let is_in = |i: &Item| i.turn_id.as_ref().is_none_or(|t| kept.contains(t));
+    items.into_iter().filter(is_in).collect()
 }
 
 impl Core {
@@ -181,6 +193,7 @@ impl Core {
                 turn_id: None,
                 kind: ForkKind::Spawned,
                 detached,
+                source: None,
             }),
             slash_commands: Vec::new(),
             command_info: Vec::new(),
@@ -214,6 +227,54 @@ impl Core {
         Box::pin(self.person_sends(&id, prompt, Vec::new(), crate::Way::Send, None)).await?;
         let thread = self.with_store(|s| s.thread(&id))?.unwrap_or(thread);
         Ok(Response::Thread { thread })
+    }
+
+    /// What a fork of `thread` for `agent`, through its turn `turn`, goes on
+    /// from: the agent's session, or, as long as `thread` is itself a fork
+    /// that hasn't begun, what that goes on from.
+    pub(crate) fn fork_source(
+        &self,
+        thread: &Thread,
+        agent: &HarnessId,
+        turn: Option<&TurnId>,
+    ) -> CoreResult<Option<ForkSource>> {
+        let session = thread.harness_sessions.get(agent.as_str());
+        let now = (thread.harness == *agent).then_some(thread.native_session_id.as_ref());
+        let id = session.and_then(|s| s.native_session_id.as_ref());
+        let Some(id) = id.or(now.flatten()) else {
+            let from = thread.parent.as_ref().and_then(|p| p.source.as_deref());
+            return Ok(from.filter(|from| from.harness == *agent).cloned());
+        };
+        let turns = self.with_store(|s| s.turns(&thread.id))?;
+        let last = turn.and_then(|turn| turns.into_iter().find(|t| t.id == *turn));
+        Ok(Some(ForkSource {
+            harness: agent.clone(),
+            native_session_id: id.clone(),
+            native_turn: last.and_then(|turn| turn.native_turn),
+            had_mode: thread.permission_mode.is_some() || session.is_some_and(|s| s.left_mode),
+            instructions: session.and_then(|s| s.instructions.clone()),
+        }))
+    }
+
+    /// What another agent is told of the chat `from` through its turn `turn`,
+    /// if that is still there and there is something to tell.
+    pub(crate) fn fork_summary(
+        &self,
+        from: &ThreadId,
+        turn: Option<&TurnId>,
+    ) -> CoreResult<Option<String>> {
+        let Some(from) = self.with_store(|s| s.thread_even_aside(from))? else {
+            return Ok(None);
+        };
+        let (turns, items) = self.with_store(|s| Ok((s.turns(&from.id)?, s.items(&from.id)?)))?;
+        let items = handoff::without_held(&turns, items);
+        let last = turn.and_then(|turn| turns.iter().find(|t| t.id == *turn));
+        let items = match last {
+            Some(last) => through(&turns, items, last),
+            None => items,
+        };
+        let name = harness_display(&from.harness);
+        Ok((!items.is_empty()).then(|| handoff::digest(&from, &name, &items, &[])))
     }
 
     pub(crate) async fn fork_thread(
@@ -250,17 +311,7 @@ impl Core {
         let at = at.filter(|t| turns.last().map(|l| &l.id) != Some(&t.id));
         let items = handoff::without_held(&turns, items);
         let items = match &at {
-            Some(at) => {
-                let kept: std::collections::HashSet<_> = turns
-                    .iter()
-                    .filter(|t| t.ordinal <= at.ordinal)
-                    .map(|t| t.id.clone())
-                    .collect();
-                items
-                    .into_iter()
-                    .filter(|i| i.turn_id.as_ref().is_none_or(|t| kept.contains(t)))
-                    .collect()
-            }
+            Some(at) => through(&turns, items, at),
             None => items,
         };
         let source_harness = at
@@ -268,23 +319,16 @@ impl Core {
             .and_then(|t| t.harness.as_ref())
             .or_else(|| turns.last().and_then(|t| t.harness.as_ref()))
             .unwrap_or(&parent.harness);
-        let source_has_native = parent
-            .harness_sessions
-            .get(source_harness.as_str())
-            .and_then(|s| s.native_session_id.as_ref())
-            .or_else(|| {
-                (source_harness == &parent.harness)
-                    .then_some(parent.native_session_id.as_ref())
-                    .flatten()
-            })
-            .is_some();
-        let same = harness == *source_harness;
+        let through = at.as_ref().or(turns.last()).map(|turn| turn.id.clone());
         // A native fork from an earlier turn needs the agent's marker for it.
-        let native = same
-            && source_has_native
+        let can_be_native = harness == *source_harness
             && h.capabilities().native_fork
             && at.as_ref().is_none_or(|t| t.native_turn.is_some());
-        let context = if native || items.is_empty() {
+        let source = match can_be_native {
+            true => self.fork_source(&parent, &harness, through.as_ref())?,
+            false => None,
+        };
+        let context = if source.is_some() || items.is_empty() {
             None
         } else {
             let files = match &at {
@@ -362,16 +406,14 @@ impl Core {
             workspace,
             parent: Some(ThreadParent {
                 thread_id: parent.id.clone(),
-                turn_id: at
-                    .as_ref()
-                    .map(|t| t.id.clone())
-                    .or_else(|| turns.last().map(|t| t.id.clone())),
-                kind: if native {
+                turn_id: through,
+                kind: if source.is_some() {
                     ForkKind::Native
                 } else {
                     ForkKind::Handoff
                 },
                 detached: false,
+                source: source.map(Box::new),
             }),
             slash_commands: if same {
                 parent.slash_commands.clone()

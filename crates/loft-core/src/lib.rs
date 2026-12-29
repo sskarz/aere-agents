@@ -38,6 +38,7 @@ mod ports;
 mod project_artifacts;
 mod project_context;
 mod project_files;
+mod project_market;
 mod project_models;
 mod project_notes;
 mod project_servers;
@@ -50,6 +51,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod shell_place;
 mod sign_in;
 mod sites;
 mod suggestions;
@@ -237,7 +239,7 @@ fn write_executable(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 /// Slash commands per (harness, folder), with when they were asked.
 type CommandCache =
-    HashMap<(String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
+    HashMap<(String, String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
 
 pub struct CoreOptions {
     /// Initial environment; callers inside `Core` must read [`Core::env`] or
@@ -299,6 +301,9 @@ pub struct CoreOptions {
     /// Asks services about the person's own keys, and OpenCode's service
     /// about its accounts. `None`: nobody is asked (tests).
     pub web: Option<Arc<dyn asks::Web>>,
+    /// The way to the plugin marketplaces and what is in them. `None`:
+    /// there is no marketplace.
+    pub market_web: Option<Arc<dyn aere_market::Web>>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -358,6 +363,7 @@ impl Default for CoreOptions {
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             web: None,
+            market_web: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -374,10 +380,15 @@ pub struct Core {
     projects: projects::Projects,
     /// Where the things are that the person gave each project.
     places: Option<project_context::Places>,
+    /// The marketplace, once somebody opened it.
+    shop: std::sync::OnceLock<project_market::Shop>,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
     /// Held while a project's thread is made with its number.
     starting_threads: Mutex<()>,
+    /// Held while a folder's project is looked for and made, or two that ask
+    /// at once would get two.
+    finding_projects: Mutex<()>,
     /// Which turns may run now, and which wait.
     turns: Arc<turns::Turns>,
     /// Lists of threads look into this many copies at once, together.
@@ -450,12 +461,17 @@ pub struct Core {
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
+    /// Of the threads whose agent did something since the start; `None` for
+    /// one that isn't a project's. Comes after the store.
+    shell_places: Mutex<HashMap<ThreadId, Option<shell_place::ShellPlace>>>,
     earlier_chats: Mutex<earlier_chats::EarlierChats>,
     /// Held while a chat of an agent's becomes a thread.
     opening_chats: Mutex<()>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
+    /// Folders that projects had since the start: they can be had back, also when their disk isn't there now.
+    folders_taken_out: Mutex<HashMap<ProjectId, Vec<named_projects::TakenOut>>>,
     /// File lists per directory for `FindFiles`, briefly cached.
     file_index: Mutex<HashMap<PathBuf, FileIndex>>,
     /// Held while a directory is walked for `file_index`, so that the key
@@ -469,8 +485,8 @@ pub struct Core {
     /// Threads to carry on when their usage limit resets, and when that is
     /// (`limits.rs`).
     limit_resumes: Mutex<HashMap<ThreadId, i64>>,
-    /// What the person gave their projects, that agents who run have.
-    agents_folders: Mutex<HashMap<ThreadId, Vec<PathBuf>>>,
+    /// The further folders of their projects that running agents were started with.
+    agents_folders: Mutex<HashMap<ThreadId, project_context::StartedWith>>,
     limit_wake: Arc<tokio::sync::Notify>,
     /// The id the next queued message gets.
     queued_ids: std::sync::atomic::AtomicU64,
@@ -679,7 +695,9 @@ impl Core {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
+            shop: Default::default(),
             starting_threads: Mutex::default(),
+            finding_projects: Mutex::default(),
             turns: Arc::new(turns::Turns::new(opts.turns.clone())),
             git_looks: Arc::new(tokio::sync::Semaphore::new(project_tools::LOOKS_AT_ONCE)),
             deleting: Default::default(),
@@ -718,15 +736,17 @@ impl Core {
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             allowed_here: Default::default(),
+            shell_places: Default::default(),
             earlier_chats: Default::default(),
             opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
+            folders_taken_out: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
             automation_wake: Arc::new(tokio::sync::Notify::new()),
-            limit_resumes: Mutex::new(HashMap::new()),
             agents_folders: Mutex::new(HashMap::new()),
+            limit_resumes: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
@@ -808,6 +828,15 @@ impl Core {
     /// thread works on ([`Core::works_on`]).
     pub(crate) fn setup_approved(&self, works_on: &str, cmd: &str) -> bool {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
+        approved.get(works_on).is_some_and(|c| c == cmd)
+    }
+
+    /// `approved` with what was saved.
+    fn saved_setups<'a>(
+        &self,
+        approved: &'a mut HashMap<String, String>,
+    ) -> &'a mut HashMap<String, String> {
         if approved.is_empty()
             && let Some(file) = self.setup_approvals_file()
             && let Ok(text) = std::fs::read_to_string(file)
@@ -815,20 +844,25 @@ impl Core {
         {
             *approved = saved;
         }
-        approved.get(works_on).is_some_and(|c| c == cmd)
+        approved
+    }
+
+    fn save_setups(&self, approved: &HashMap<String, String>) {
+        if let Some(file) = self.setup_approvals_file()
+            && let Ok(json) = serde_json::to_vec_pretty(approved)
+            && let Err(err) = loft_config::replace_private(&file, &json)
+        {
+            tracing::warn!(%err, "couldn't save the setup commands' approvals");
+        }
     }
 
     /// Remember that the user allowed `cmd` as the setup there (until the
     /// project's config names another command).
     pub(crate) fn approve_setup(&self, works_on: &str, cmd: &str) {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
         approved.insert(works_on.to_owned(), cmd.to_owned());
-        if let Some(file) = self.setup_approvals_file()
-            && let Ok(json) = serde_json::to_vec_pretty(&*approved)
-            && let Err(err) = loft_config::replace_private(&file, &json)
-        {
-            tracing::warn!(%err, "couldn't save the setup command's approval");
-        }
+        self.save_setups(approved);
     }
 
     pub(crate) fn take_pending_note(&self, thread: &ThreadId) -> Option<(String, String)> {
@@ -920,6 +954,7 @@ impl Core {
             from: by.flatten(),
             most: None,
             answers: None,
+            is_typed: false,
         })
     }
 
@@ -973,7 +1008,7 @@ impl Core {
             };
         }
         let mut message = Outgoing::typed(text, attachments);
-        message.answers = answers;
+        (message.answers, message.is_typed) = (answers, true);
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -1512,18 +1547,19 @@ impl Core {
         Ok((modes::Picked::by_id(&mode), thread.harness))
     }
 
-    /// Slash commands a live session reported for `(harness, cwd)`.
+    /// Slash commands a live session of `thread` reported.
     pub(crate) fn set_commands(
         &self,
-        harness: &HarnessId,
-        cwd: &str,
+        thread: &Thread,
         commands: Vec<loft_protocol::SlashCommandInfo>,
     ) {
         if !commands.is_empty() {
-            lock(&self.commands).insert(
-                (harness.as_str().to_owned(), cwd.to_owned()),
-                (std::time::Instant::now(), commands),
+            let key = (
+                thread.harness.as_str().to_owned(),
+                thread.cwd.clone(),
+                self.works_on(thread),
             );
+            lock(&self.commands).insert(key, (std::time::Instant::now(), commands));
         }
     }
 
@@ -1685,16 +1721,17 @@ impl Core {
         if models.is_empty() {
             return Ok(cached.unwrap_or_default());
         }
-        if pays_by_model {
-            // As it was said last, until it is asked again.
-            self.who_pays.say(harness, &mut models);
-        } else {
+        if !pays_by_model {
             for m in &mut models {
                 m.pay = (m.pay.take()).map(|pay| self.with_source(harness, pay));
             }
         }
         let (had, is_new) = {
             let mut all = lock(&self.models);
+            if pays_by_model {
+                // As it was said last, until it is asked again.
+                self.who_pays.say(harness, &mut models);
+            }
             let is_new = self.who_pays.changed(harness) == before;
             if is_new {
                 lock(&self.models_listed).insert(harness.as_str().to_owned());
@@ -1713,15 +1750,27 @@ impl Core {
         Ok(models)
     }
 
-    /// The commands `harness` offers in `cwd` (asked without a session;
-    /// kept for a few minutes, as skills can change on disk).
+    /// The commands `harness` offers in `cwd` to `thread`, if it works there
+    /// (asked without a session; kept for a few minutes, as skills can change
+    /// on disk).
     async fn list_commands(
         self: &Arc<Self>,
         harness: &HarnessId,
         cwd: String,
+        thread: Option<ThreadId>,
     ) -> CoreResult<Response> {
         const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let key = (harness.as_str().to_owned(), cwd.clone());
+        let thread = match thread {
+            Some(id) => self.with_store(|s| s.thread(&id))?,
+            None => None,
+        };
+        let thread = thread.filter(|thread| thread.cwd == cwd);
+        let works_on = thread.map(|thread| self.works_on(&thread));
+        let key = (
+            harness.as_str().to_owned(),
+            cwd.clone(),
+            works_on.clone().unwrap_or_default(),
+        );
         if let Some((at, commands)) = lock(&self.commands).get(&key)
             && at.elapsed() < FRESH_FOR
         {
@@ -1741,7 +1790,8 @@ impl Core {
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
         let core = self.clone();
-        let list = move || match core.project_files_unasked(&*h, cwd.as_ref()) {
+        let list = move || match core.project_files_unasked(&*h, cwd.as_ref(), works_on.as_deref())
+        {
             Some(files) => h.list_commands(&env, binary, &cwd, files),
             None => Ok(Vec::new()),
         };
@@ -2418,8 +2468,9 @@ impl Core {
                 harness,
                 id,
                 hidden,
+                at_agent,
             } => {
-                self.hide_earlier_chat(&harness, id, hidden)?;
+                self.hide_earlier_chat(harness, id, hidden, at_agent)?;
                 Ok(Response::Ok)
             }
             // (Together, and boxed: each arm here takes room on the stack of
@@ -2608,6 +2659,24 @@ impl Core {
                 project_id,
                 tool_id,
             } => self.stop_tool_sign_in(&project_id, &tool_id),
+            Request::FindPlugins { project_id, search } => {
+                self.find_plugins(&project_id, search).await
+            }
+            Request::LookAtPlugin {
+                project_id,
+                look,
+                at,
+            } => self.look_at_plugin(&project_id, look, at).await,
+            Request::StopLookingAtPlugin { look } => Ok(self.stop_looking(&look)),
+            Request::AddPlugin {
+                project_id,
+                look,
+                keys,
+            } => self.add_plugin(&project_id, look, keys).await,
+            Request::PluginIcon { project_id, logo } => self.plugin_icon(&project_id, logo).await,
+            Request::AddMarketplace { repo } => self.add_marketplace(repo).await,
+            Request::RemoveMarketplace { repo } => self.remove_marketplace(repo).await,
+            Request::RestoreMarketplace { repo } => self.restore_marketplace(repo).await,
             Request::StartPlanned {
                 project_id,
                 card,
@@ -2731,6 +2800,8 @@ impl Core {
                     .await
             }
             Request::SendQueued { thread_id, id } => {
+                let _ = self.env_async().await;
+                self.ensure_workspace(&thread_id, "").await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendQueued { id, reply })
                     .await
             }
@@ -2755,6 +2826,8 @@ impl Core {
                     .await
             }
             Request::SendQueueNow { thread_id, first } => {
+                let _ = self.env_async().await;
+                self.ensure_workspace(&thread_id, "").await?;
                 let (stops, mut stopped) = oneshot::channel();
                 let sent = self
                     .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow {
@@ -3226,7 +3299,11 @@ impl Core {
             }
             Request::ReloadConfig => self.reload_config(),
             Request::ListModels { harness, refresh } => self.list_models(&harness, refresh).await,
-            Request::ListCommands { harness, cwd } => self.list_commands(&harness, cwd).await,
+            Request::ListCommands {
+                harness,
+                cwd,
+                thread_id,
+            } => self.list_commands(&harness, cwd, thread_id).await,
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,
             Request::SetUpAgent { harness, action } => self.set_up_agent(&harness, action).await,
@@ -3623,9 +3700,9 @@ impl Core {
             return;
         };
         let path = path.to_string_lossy();
-        let there = self.with_store(|s| {
-            let there = s.project_by_path_even_aside(&path)?;
-            Ok(there.filter(|it| s.project(&it.id).is_ok_and(|seen| seen.is_none())))
+        let there = self.with_store(|s| match s.project_by_path(&path)? {
+            Some(_) => Ok(None),
+            None => s.project_by_path_even_aside(&path),
         });
         if let Ok(Some(project)) = there {
             self.finish_deletions(&project.id, None).await;
@@ -3651,6 +3728,8 @@ impl Core {
                 .into_owned(),
             false => self.picked(&path)?,
         };
+        let is_git = !is_chats && named_projects::is_git(&root_path);
+        let _alone = lock(&self.finding_projects);
         // One that is put away stays so: the folder gets a new one.
         let there = self.with_store(|s| s.projects())?;
         let mut there = there
@@ -3659,7 +3738,6 @@ impl Core {
         if let Some(project) = there.next() {
             return Ok((project, false));
         }
-        let is_git = !is_chats && named_projects::is_git(&root_path);
         let folder = loft_protocol::WorkFolder {
             path: root_path.clone(),
             own_copy: is_git && (own_copy || self.config().worktrees.mode == "worktree"),
@@ -3680,14 +3758,9 @@ impl Core {
             is_muted: false,
             id,
         };
-        let added = self.commit(vec![Event::ProjectAdded {
+        self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
-        }]);
-        if let Err(err) = added {
-            // Asked for twice at once: the other one was first.
-            let there = self.with_store(|s| s.project_by_path(&project.root_path))?;
-            return there.map(|project| (project, false)).ok_or(err);
-        }
+        }])?;
         Ok((project, true))
     }
 
@@ -3732,6 +3805,7 @@ impl Core {
         }])?;
         self.drop_picture(project.icon.clone());
         self.remove_made_folder(&project);
+        lock(&self.folders_taken_out).remove(id);
         // Somebody may have saved one in between. Who does from here on sees
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {

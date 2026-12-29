@@ -195,7 +195,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Rows:** new project with only a name, folders optional and several, no git needed; the twelve stamps in six inks, or a picture; archived projects; a chat in any folder, with recent ones, search, "Own copy" or "Your files".
 - **Its files:** `Project` in `loft-protocol` and `loft-store` (with the way over from projects that are a folder), making projects in `loft-core`, `ui/folder_picker.rs`, `ui/project_icon.rs`, `ui/new_in.rs`, `ui/branch_picker.rs`, new `ui/project/sheet.rs`.
 - **Beware:** whatever takes `root_path` for granted: worktrees, checks, actions, the terminal, files, project settings, what agents may read. A project without a folder works in a folder of its own that Aere makes. The iPhone's "new project" (`aere-door`) becomes the same thing.
-- **Done**, reviewed, Linux only. Left for whoever joins it with piece 16: `ThreadWorkspace::Workbench`'s linked folders have to be given to the agent as folders it may write in (`given.rs`); until then an agent with a sandbox of its own asks for each file there.
+- **Done**, reviewed, Linux only. A project's further folders reach its agents through `further_folders` (`named_projects.rs`). The Context tab and the project's settings show and change that one list; there is no second one beside it.
 - **Left:** a thread with several folders has no view of its changes, no merge, no pull request and no way back to before a turn in the app.
 
 ### 23. The sidebar
@@ -234,7 +234,7 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 ### 29. An agent's earlier chats
 
 - **Rows:** the history clock: the agent's own earlier chats, also those from its terminal, by folder, searched, opened and gone on with; `/resume`.
-- **Its files:** new `loft-core/src/earlier_chats.rs`, listing and loading in each `loft-harness-*`, new `ui/earlier_chats.rs`. Whose files an agent keeps are read, never changed.
+- **Its files:** new `loft-core/src/earlier_chats.rs`, listing and loading in each `loft-harness-*`, new `ui/earlier_chats.rs`. The files an agent keeps are read, never changed: a deleted chat is one the agent is asked to delete.
 
 ### 30. Taking back, and being told
 
@@ -248,30 +248,138 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Its files:** `ui/settings/agents.rs`, `ui/settings/projects.rs`, `ui/agent_setup.rs`, `loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`, `crates/aere-programs`, new `loft-core/src/keys.rs`.
 - **Reviews:** security: a key is kept like the secrets that exist, and is in no log, argument or answer.
 
-**In:** Settings ▸ Agents as one page (`settings/agents.rs`), with the person's own keys (`loft-core/src/keys.rs`, each tried where it belongs before it is kept), signing in to Antigravity and OpenCode, and "New chats start in". A project's settings are a card over the window (`settings/project_card.rs`): General, Memory (`project_memory.rs`, over `project/notebook.rs`), Tools and skills, Folders, Allowed. It is the same card over a window on another computer. New in the engine for it: muting a project (`MuteProject`), and forgetting all it remembers (`ForgetNotes`). **Not in:** what other pieces bring to the card once they are joined: stamps, more than one folder and Archive (22), what is always allowed (28), Undo for a deleted project (30), a project's own tools (32).
+**In:** Settings ▸ Agents as one page (`settings/agents.rs`), with the person's own keys (`loft-core/src/keys.rs`, each tried where it belongs before it is kept), signing in to Antigravity and OpenCode, and "New chats start in". A project's settings are a card over the window (`settings/project_card.rs`): General, Memory (`project_memory.rs`, over `project/notebook.rs`), Tools and skills, Folders, Allowed. It is the same card over a window on another computer. New in the engine for it: muting a project (`MuteProject`), and forgetting all it remembers (`ForgetNotes`). A project has one kind of folder, those it works in: the Folders page and the Context tab show, add, locate and remove the same ones (`ui/project/folders.rs`, `ui/store/work_folders.rs`). How threads work in a folder is what is picked beside it: one that is added starts with a copy for each thread if it is a git folder, and Settings ▸ Worktrees says only what the folder of a project that is opened by its path starts with. Two windows that change the folders at once don't write over each other (`EditProject`'s `over`). A project that was put away can be read there, and its Archive row brings it back. **Not in:** tidying notes and their earlier sets, which the engine doesn't do yet.
 
 ### 32. A project's own tools
 
 - **Rows:** a project's tools (server, keys, sign-in, "Try"); the marketplace.
 - After the Context tab, by the same thread.
-- The tools are there: `crates/aere-servers` talks to one, `aere-kit` keeps them, `loft-core/src/project_servers.rs` gives them to the agents (`docs/who-may.md` says how), `loft-ui/src/project/tools.rs` shows them. The marketplace isn't yet.
+- The tools are there: `crates/aere-servers` talks to one, `aere-kit` keeps them, `loft-core/src/project_servers.rs` gives them to the agents (`docs/who-may.md` says how), `loft-ui/src/project/tools.rs` shows them.
+- The marketplace is there: `crates/aere-market` reads the agents' lists, a plugin's files and what they would run; `aere-kit` (`plugins.rs`, `contents.rs`) keeps a project's plugins; `loft-core/src/project_market.rs` connects them; `loft-ui/src/project/market.rs`, `plugin_card.rs` and `plugins.rs` show them. What a plugin's card says of what it runs is read from its files, and a plugin with something in it that Aere can't read or show is refused. On Linux downloads trust only the certificates that come with Aere, so they fail behind a company's proxy that signs anew.
 - Today's app keeps the keys in the Mac's keychain. Here they are in files that only the person's account can read (`private/kits`), on every system. Whether the installed app on a Mac uses the keychain is decided with piece 18, which signs it.
 - Differs from today's app: a tool that is turned off or taken out ends at once for the agents that have it, and a tool's own error page or key never shows in a chat.
 
 ### 33. Artifacts as reworked
 
-- **Rows:** page width, filters, Library. Built from the new design once the owner has said yes to it, not from today's app.
+- **Rows:** page width, filters, Library. Built from the new design, which the owner has approved, not from today's app.
+- **A new kind, "design":** a folder with `design.json` (one item a line) and one HTML file for each frame. Several frames on a canvas, moved, sized and written in by hand.
+- **The canvas's files are shared.** They are taken unchanged from aere-browser ("Aere Browser/Agents/Artifacts/Canvas"), as is `design-cases.json` with its cases: designs, merges, file names. The spec is `docs/features/designs.md` there; the page and the app speak as it says (`ready`, `changed`, `load`, `waits`, `free`).
+- **Joining changes:** a frame without a page stays unless this change took its page away; a frame that an agent removed stays when the person wrote in it; two new things with one id become two. An agent may write over a file that the person changed only after it has read that very file.
+- Comments keep their number and place. "Build This" hands the picked frames to a thread that codes.
+- **What agents are told** is `SKILL.md`, and `designs.md` beside it for one who makes a design (`ArtifactSkill.designs`). Take the short texts there: they say what there is, not how to work.
+- **Slides** are a design with `"slides": true` in `design.json`: pages of 1280×720 in the order of `frames`. `canvas-slides.js` loads between `canvas-hands.js` and `canvas-parts.js`, and the canvas also says `slide`. As PowerPoint: `slide-words.js` reads the words, `SlidesFile.swift` writes the file.
+- **Documents** are written in by the person on the page itself. The page is made from the Markdown, each block with its place in the file (`data-at`) and its text (`data-md`); `#aere-state` holds the Markdown and the file's name. `doc.js` does nothing until `load({canEdit: true})`, then says `ready`, `changed`, `picked`, `ask`, `free` and `escape`. `ArtifactDoc.merged` joins the person's changes with an agent's; its cases are in `tools/canvas/doc.test.mjs` (`--fuzz` for made-up ones).
+- The sandbox stays as strict as it is (`crates/loft-core/src/pages/artifact.rs`).
+- Starts when aere-browser's pull request 462 is merged: until then the canvas may still change.
+
+## Only what today's app has
+
+### 34. Only what today's app has, at first look
+
+- **Rows:** `parity.md`, "In the Rust app, not in today's", the first list. One switch, `[ui] extras`, Settings ▸ General ▸ "Show all tools", off unless the person turns it on.
+- **Easy to turn back.** That these are hidden was picked for a first look like today's app, not asked for by the owner, who was told and hasn't said yes or no yet. No code went away: with `extras: true` in `UiConfig`'s `Default` (`loft-config/src/lib.rs`) everything shows again, for everyone.
+- **Off:** a chat's side panel is there once something was opened in it, and goes with its last tab; under an answer there is only whether it stopped or failed, and Retry for a message that never got to the agent; no ticks, pickers for worktree and branch (a new chat that gets a worktree still says so, with its branch), Merge, Create PR or clean-up offers, pull request mark, details, microphone, pins; "More" in a thread's menu; Shift-click picks one row. The suggested next message has a switch of its own, which is off too.
+- **Everything is in the command bar** (`ui/palette.rs`, `ui/palette/extras.rs`), and its key still works. What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` before it shows by itself, and has an entry there.
+- **Stays, since today's app has it:** Hand to and Merge into in a project's thread menu (there "Bring In…"), the thread's folder in the file manager, the folder line of a chat outside projects, "Try again".
+- **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder unless the command bar says otherwise.
+- **Left as it was:** "Needs you", nested forks, the low-usage card, a row dragged beside a chat.
+
+## Little, and never steering
+
+The owner's rule (12-29): nothing of ours makes an agent behave in a certain way, fills its context, or leans on more of a harness than it must, so that Aere lives on as agents and harnesses change. What we tell an agent says what there is, never how to work. Each piece is held to it, and each review looks for it.
+
+### 44. What every chat carries: `crates/loftd/src/mcp*.rs`, `docs/agent-tools.md`
+
+- **Built.** agentloft's 54 tools, about 13,500 tokens and 1,125 of notes in every chat, are seven of about 950 and 50 ([agent-tools.md](agent-tools.md#ours-or-agentlofts)). Today's app carries about 1,480 in a plain chat, all in all.
+- What an action takes is told when it is asked for. A test holds the list to its limit.
+- Not tried: a real model with them. The programs of Codex, Claude Code and OpenCode are, with a stand-in for the model.
 
 ## New in today's app meanwhile
 
-What is added to today's app is added here too. Not yet given to anyone; none is built before its design is settled there.
+What is added to today's app is added here too. Built already: the coordinator hears at once (`tells_at` in `crates/aere-inbox/src/inbox.rs`): 1 s after a thread is done when no other works, 5 s after a failure or a question, and at most 20 s while others work (`MAX_WAIT_FOR_OTHERS`).
 
-- **No fixed number of agents at work** (done: `aere-inbox`, `aere-tools`, `crates/loft-core/src/turns.rs`). The limit on how many threads run at once is gone. While the computer is short of memory, turns start one at a time and idle agents rest. Still to come, with the checks of what threads change alike: they are asked for one round at a time and kept per pair of commits, and a note names at most six threads.
-- **The coordinator hears at once: built** (`tells_at` in `crates/aere-inbox/src/inbox.rs`). A note goes 1 s after its thread is done when no other thread works, instead of 20 s. If it works on, 20 s after its first note. A failure or a question waits for no thread: 5 s after the newest, at most 20 s after the first. While others work, routine notes wait up to 20 s (`MAX_WAIT_FOR_OTHERS`; the Mac's PR 466).
-- **Alerts between phone and Mac** go another way since the Mac's PR 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`): `crates/aere-wire` follows when the door gets alerts.
-- **Projects' agents write to each other: built** (piece 36; `crates/loft-core/src/project_tools/across.rs`, `docs/who-may.md`). Coordinators, threads and chats outside projects write to another project's coordinator by its name, and get the answer back, as `docs/features/project-to-project.md` in aere-browser has it. Stricter here: a first message goes only to one that may do no more than the writer. Not tried with real agents yet.
-- **Another agent for a chat from the iPhone,** new folders from there, and the coordinator's models: what `aere-wire` and `aere-door` need is in aere-browser's pull request 460.
-- **Agents set themselves up,** and work on other machines over the secure line, each change shown and taken back; **each agent's plugins and skills in Settings,** from its own marketplace; **another computer's screen and terminal.** Designs are being looked at.
+### 35. No fixed number of threads: `crates/aere-tools`, `aere-inbox`, `loft-core`
+
+- The limit on how many of a project's threads run at once goes, and with it every refusal, counter and line that names it. The agents decide.
+- What stays keeps the computer from running out of memory, by looking at the memory: while the system says it is short, turns go one at a time, oldest first; one always works, and none that runs is stopped.
+- What was sized for six grows with the threads: messages a minute (for each sender and receiver), exchanges without the person, notes that wait, checks before merging.
+- **Not counted as another round:** after a message that counted, one more within 2 minutes about each other thread that was at work then. The same thread again counts. A line about another thread's branch doesn't say who a message is about. The person's own message starts everything again.
+- `skills/aere-projects.md` is the same file as in aere-browser.
+- **Built** (`crates/loft-core/src/turns.rs`). Still to come, with the checks of what threads change alike: they are asked for one round at a time and kept per pair of commits, and a note names at most six threads.
+- **Done when** forty threads of stand-in agents start, work and report side by side, and a thread for every note still comes to an end.
+
+### 36. Projects' agents write to each other: `crates/aere-tools`, `aere-inbox`, `loft-core`
+
+- After 35. Coordinators, threads and chats outside projects write to another project's coordinator by its name and get the answer back.
+- The chat shows only the words, with "From the coordinator of “Browser”" over them. It is never the person's yes.
+- Whether a project answers others unasked is a setting; taking a permission to answer back keeps the sender's address.
+- **Built** (`crates/loft-core/src/project_tools/across.rs`, `docs/who-may.md`). Stricter here: a first message goes only to one that may do no more than the writer. Not tried with real agents yet.
+- OpenCode's instruction line names the tool too. The spec is `docs/features/project-to-project.md` in aere-browser.
+
+### 37. Agents that set themselves up: `crates/loft-core`, `crates/loft-ui`
+
+- After the Mac has it. An agent proposes its own tools, skills and instructions for a project, and works on another of the person's machines over the secure line.
+- It asks once in each chat before it works on another machine, and each time before it changes a project ("By themselves" and "Never" can be picked for a project). Every change shows, and can be taken back.
+- It never changes its own permission mode. A key the person types never reaches the chat.
+
+### 38. Each agent's plugins and skills: `crates/loft-ui/src/settings`, `crates/loft-harness*`
+
+- After the Mac has tried it with the real agents. One tab for each agent, from its own marketplace, for all its chats; in a project "From your agents", where each can be turned off as far as that agent allows it.
+- The spec is `docs/features/agent-plugins.md` in aere-browser.
+
+### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
+
+- After aere-browser's pull request 460 is merged. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
+- Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
+
+### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
+
+- After aere-browser's pull request 464 is merged: until then the wire may change. The next three too.
+- Several streams of bytes at once on the line a device has already, each with words beside the bytes, an end for each direction, and a sender that waits while the other side is slow.
+- A stream has a kind, `terminal` or `screen`, and each kind a yes of its own for each device: off until the person at this computer allows it, never part of letting a device in, looked up again at every message, over at once when it is taken back or the device is removed.
+- The yes is signed with the engine's key together with a stamp that changes with every change, so that a list from before gives nothing back.
+- A device may ask. The card here takes no key, and no press in its first half second; after three no's only the person begins. Agents get none of it.
+- **Done when** a device without the yes gets nothing, and `RemoteBytesUnitTests` of today's app has its like here. New rows in `docs/who-may.md`.
+
+### 41. This computer's terminals on the person's devices: `crates/aere-door`, `loft-core/src/terminals.rs`, `crates/loft-ui`
+
+- After 40. The engine's terminals outlive a window and replay what was written already; this puts them on a stream.
+- New: a terminal in a chat's or project's folder is named by the chat and never by a path; it has the size of whoever used it last; one device only answers a program's questions, never for output from before it came. No pictures, no clipboard, and only web links from what a program writes.
+- **Done when** today's iPhone app opens, uses and closes one here, also after its line was gone in between.
+
+### 42. This computer's screen on the person's devices, to look at: a new crate, `crates/loft-ui`
+
+- After 40. H.264 pictures on a stream, made only when the line has room for one. While somebody looks: a red line around the display and a pill with the device's name and Stop, neither in the picture. Two devices at most, nothing behind the log-in screen, no picture kept.
+- macOS first (ScreenCaptureKit, VideoToolbox), then Linux (PipeWire through the desktop's portal) and Windows (Graphics Capture, Media Foundation).
+- **Done when** today's iPhone app sees it, and a screen that stands still costs nothing.
+
+### 43. Using that screen: mouse and keyboard
+
+- After 42, and after the Mac has it. A yes of its own: Off, Look, Control. Presses that come from a device never answer Aere's own questions about devices.
+
+### 45. One message when the work is done: `crates/aere-inbox`, `loft-core/src/projects.rs`, `crates/loft-ui`, `aere-wire`
+
+- As aere-browser has it (8902c2d9; `docs/features/coordinator-inbox.md`, sections 1 and 5; `ProjectInbox.swift`).
+- The first line of a note to the coordinator says facts only: who still works, who waits for the person's answer, whether the person sees what is written now. No words tell it what to write.
+- While others work, the engine marks its own note (`foldsAnswer`, kept, sent to the iPhone), and what the coordinator writes up to the next message or an answered question folds into that thread's line. Never by what the words say.
+- **Owed:** from the first folded note until a turn of the coordinator's told the person, over a restart too; a turn that failed keeps it owed without asking again at once. When the last thread ends with nothing said, the newest folded answer unfolds, without another turn; only when there is none is the coordinator woken.
+- After 10 minutes with some still at work one note, not while the person is away. A failure, or a thread that is stuck, is told at once. Away and all done: one notification.
+- **Done when** the cases of `testThePersonHearsOnceWhenTheWorkIsDone`, `testAStuckThreadIsToldAtOnce`, `testAwayModeCatchesUpOnceAndQuestionsStillNotify`, `ProjectNoteLineUnitTests` and `PhoneChatRowsTests` have their like here.
+
+## What today's Mac app still needs
+
+What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.
+
+- **Undo says what else goes** (piece 29): when the agent of a deleted chat deletes its own copy of it once Undo is over, the line says so: "Deleted “x”. Codex deletes its own copy too." Only when that is really so.
+- **A question that only sounds like ours** (piece 24; the iPhone app too): the engine marks its own request for a secret with `isStored` (`aere-wire/src/question.rs`). Only then may the first line look like a place where the secret goes; an agent's own hidden question says that it goes to the agent.
+
+## To try when the two are compared
+
+From today's apps, for whoever compares:
+
+- **A chat follows its end until the reader moves it up** (aere-browser PR 456, bugs-and-lessons #2486): after that no broken line, question, failed message or new text pulls the reader down.
+- **On the phone** (PR 456): Allow and Don't Allow are there at once; a request that was cut can't be allowed there, so `isCut` and the whole text keep being sent. Face ID before allowing is the phone's own switch: the engine never counts on it.
+- **The working mark** is the ink trail "Paper Feed" on the Mac and the phone: the pen stays at the right, the paper slides, it rests while something waits for the person and stands still with Reduce Motion.
 
 ## Later
 

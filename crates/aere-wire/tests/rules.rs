@@ -306,3 +306,15 @@ fn an_id_is_read_in_any_case_and_written_in_capitals() {
         assert!(serde_json::from_str::<Id>(other).is_err(), "{other}");
     }
 }
+
+/// The name that the apps read it by.
+#[test]
+fn news_says_that_its_answer_is_folded() {
+    let mut entry = Entry::new(1, "user", "t1 is done.");
+    let written = |entry: &Entry| serde_json::to_value(entry).unwrap();
+    assert!(written(&entry).get("foldsAnswer").is_none());
+    entry.folds_answer = Some(true);
+    assert_eq!(written(&entry)["foldsAnswer"], true);
+    let read: Entry = serde_json::from_value(written(&entry)).unwrap();
+    assert_eq!(read.folds_answer, Some(true));
+}

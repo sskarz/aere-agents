@@ -20,7 +20,7 @@ use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
 use crate::allowed_here::{self, Here};
 use crate::forks::harness_display;
-use crate::project_context::{GivenNow, Gives};
+use crate::project_context::{GivenNow, Gives, StartedWith};
 use crate::project_files::{Answers, Brings};
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
@@ -32,10 +32,10 @@ use loft_harness::{
 };
 use loft_protocol::{
     Allowed, AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event,
-    ForkKind, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus,
-    LeftAgent, LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode, QueuedMessage,
-    RequestId, RequestKind, RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole,
-    ThreadStatus, ToolKind, Turn, TurnId, TurnStatus, Writer,
+    ForkKind, ForkSource, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId,
+    ItemStatus, LeftAgent, LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode,
+    QueuedMessage, RequestId, RequestKind, RequestStatus, Response, RuntimeRequest, StartedBy,
+    Thread, ThreadRole, ThreadStatus, ToolKind, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -70,6 +70,9 @@ pub(crate) struct Outgoing {
     /// The question it is the answer to, if that still waits
     /// ([`ThreadActor::question_for`]).
     pub answers: Option<RequestId>,
+    /// Straight from the person's message box, so the draft that was kept of
+    /// it goes. (One from the queue left the box long before.)
+    pub is_typed: bool,
 }
 
 impl Outgoing {
@@ -95,6 +98,7 @@ impl From<QueuedMessage> for Outgoing {
             from: message.from,
             most: message.most,
             answers: None,
+            is_typed: false,
         }
     }
 }
@@ -133,6 +137,11 @@ pub(crate) enum ThreadCmd {
         agent: HarnessId,
         done: oneshot::Sender<()>,
     },
+    /// The chat, which hasn't begun, works there. An agent that was started for its list of commands ends.
+    Place {
+        place: crate::named_projects::Place,
+        reply: Reply,
+    },
     /// The turn that waited in line may begin.
     Go,
     /// Memory is short and a turn waits: if this chat's process has nothing
@@ -149,6 +158,11 @@ pub(crate) enum ThreadCmd {
     },
     /// Try again to write down that a turn ended.
     WriteEnd,
+    /// The chat this one was forked from goes for good: keep what it still
+    /// needs of that.
+    KeepSource {
+        reply: Reply,
+    },
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
     /// answer, one of `options`, before anything else happens in the thread
@@ -195,6 +209,12 @@ pub(crate) enum ThreadCmd {
         id: ItemId,
         body: ItemBody,
         step: Option<StepDone>,
+        reply: Reply,
+    },
+    /// What the coordinator wrote last to news of its threads, and that was
+    /// folded, stands in the chat.
+    Unfold {
+        step: StepDone,
         reply: Reply,
     },
     /// The agent made or changed an artifact: its card, one for a turn.
@@ -752,7 +772,7 @@ struct ThreadActor {
     /// what the person gave the project, as it was found just now
     /// ([`Self::find_files`]).
     files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
-    /// What the running agent was given copies of: they stay as long.
+    /// What the running agent was given: copies stay as long.
     session_given: Option<GivenNow>,
     /// What the person was told that this chat goes on without.
     warned: std::collections::HashSet<String>,
@@ -909,6 +929,24 @@ impl ThreadActor {
                         }
                         let _ = done.send(());
                         return;
+                    }
+                    Some(ThreadCmd::Place { place, reply }) => {
+                        let core = self.core.clone();
+                        let put = if self.turn.is_some() || self.pending_start.is_some() {
+                            Err(crate::named_projects::has_begun())
+                        } else {
+                            core.put_chat(&mut self.thread, place)
+                        };
+                        let is_put = put.is_ok();
+                        if is_put {
+                            // (What ends below has nothing left to write then: whoever is answered may go on without this actor.)
+                            self.forget_unprompted(self.session_harness.clone());
+                        }
+                        // (First, for whoever asked holds up the worktrees of every other thread. What comes next waits here anyway.)
+                        let _ = reply.send(put);
+                        if is_put {
+                            self.stop_session().await;
+                        }
                     }
                     Some(ThreadCmd::Rest { agent, done }) => {
                         // (One at work does once it has nothing left to do.)
@@ -1221,6 +1259,9 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res);
             }
+            ThreadCmd::KeepSource { reply } => {
+                let _ = reply.send(self.keep_source());
+            }
             ThreadCmd::PutCard {
                 id,
                 body,
@@ -1228,6 +1269,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::Unfold { step, reply } => {
+                let _ = reply.send(self.unfold(step));
             }
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
@@ -1647,7 +1691,10 @@ impl ThreadActor {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
             ThreadCmd::Go => self.goes_now(),
-            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } | ThreadCmd::MakeRoom => {
+            ThreadCmd::Shutdown { .. }
+            | ThreadCmd::Rest { .. }
+            | ThreadCmd::Place { .. }
+            | ThreadCmd::MakeRoom => {
                 unreachable!("handled in run loop")
             }
         }
@@ -2254,6 +2301,22 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    fn unfold(&mut self, step: StepDone) -> CoreResult<Response> {
+        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
+        let marked = loft_protocol::to_unfold(&items);
+        let unmarked = marked.into_iter().filter_map(|id| {
+            let mut item = items.iter().find(|item| item.id == *id)?.clone();
+            if let ItemBody::UserMessage { from, .. } = &mut item.body {
+                let folds_answer = false;
+                *from = Some(MessageFrom::Updates { folds_answer });
+            }
+            item.updated_at_ms = now_ms();
+            Some(Event::ItemUpserted { item })
+        });
+        self.core.commit_step(unmarked.collect(), Some(step))?;
+        Ok(Response::Ok)
+    }
+
     /// Several changes of one artifact in a turn are one card, where the first
     /// was.
     fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
@@ -2436,6 +2499,7 @@ impl ThreadActor {
             from: Some(MessageFrom::Answer),
             most: None,
             answers: None,
+            is_typed: false,
         };
         self.answer_goes_out(request, message, step)
     }
@@ -2557,9 +2621,13 @@ impl ThreadActor {
     /// agent's: if the thread may do more by now, the person says so.
     fn send_go_on(&mut self, attachments: Vec<AttachmentRef>) -> CoreResult<()> {
         let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
+        // What it goes on with was folded, or not.
+        let folds_answer = self.thread.is_coordinator()
+            && loft_protocol::Folding::after(&self.core.with_store(|s| s.items(&self.thread.id))?);
+        let is_in_project = self.thread.role.is_some();
         let message = Outgoing {
             // In a project the person's word allows more than going on.
-            from: self.thread.role.is_some().then_some(MessageFrom::Updates),
+            from: is_in_project.then_some(MessageFrom::Updates { folds_answer }),
             most: turns.into_iter().next_back().and_then(|turn| turn.most),
             ..Outgoing::typed(CARRY_ON.to_owned(), attachments)
         };
@@ -2711,6 +2779,12 @@ impl ThreadActor {
             // agent runs.
             entry.left_mode |= self.thread.permission_mode.is_some();
         }
+        let (summary, source) = match started {
+            true => (None, None),
+            false => self.goes_on_from_summary()?,
+        };
+        let has_summary = summary.is_some();
+        events.extend(summary);
 
         let (default_model, _, default_effort) = self.core.defaults_for(&self.thread, &harness);
         let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
@@ -2743,6 +2817,10 @@ impl ThreadActor {
         if let Err(err) = self.core.commit(events) {
             self.thread = before;
             return Err(err);
+        }
+        self.handoff_pending |= has_summary;
+        if let Some(source) = source {
+            self.core.source_was_read(&source);
         }
         // It isn't the new one's reset.
         (self.reset_waits, self.reset_again) = (false, None);
@@ -3020,6 +3098,17 @@ impl ThreadActor {
                 "a turn is already running in this thread",
             ));
         }
+        // Another window can have asked for a copy after this one's folder was looked at: never in the person's own folder then.
+        if matches!(
+            self.thread.workspace,
+            loft_protocol::ThreadWorkspace::NewWorktree { .. }
+                | loft_protocol::ThreadWorkspace::NewWorkbench { .. }
+        ) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "The chat's folder has just changed. Send it once more.",
+            ));
+        }
         // That end can give the chat to another agent than the one that runs.
         if self.session.is_some() && (self.restart_session || !self.session_matches_harness()) {
             return Err(ErrorBody::new(
@@ -3087,9 +3176,12 @@ impl ThreadActor {
         if place.may_go() {
             self.ensure_session()?;
         }
-        if self.thread.started_at_ms.is_none() || self.thread.draft.is_some() {
+        let leaves_the_box = message.is_typed && self.thread.draft.is_some();
+        if self.thread.started_at_ms.is_none() || leaves_the_box {
             self.thread.started_at_ms.get_or_insert_with(now_ms);
-            self.thread.draft = None;
+            if message.is_typed {
+                self.thread.draft = None;
+            }
             self.save_thread()?;
         }
 
@@ -4553,43 +4645,81 @@ impl ThreadActor {
         session.is_some_and(|s| s.left_mode)
     }
 
-    /// For a native fork's first session: the parent's session, the turn
-    /// marker to fork through (`None` = all of it), and whether that session
-    /// has, or had, a mode picked for it.
-    fn native_fork_source(&self) -> (Option<String>, Option<String>, bool) {
-        let Some(parent) = self.thread.parent.as_ref() else {
-            return (None, None, false);
-        };
+    /// For a native fork's first session: what it goes on from.
+    fn native_fork_source(&self) -> Option<ForkSource> {
+        let parent = self.thread.parent.as_ref()?;
         if self.thread.native_session_id.is_some() || parent.kind != ForkKind::Native {
-            return (None, None, false);
+            return None;
         }
-        let from = self
-            .core
-            .with_store(|s| s.thread(&parent.thread_id))
+        let agent = &self.thread.harness;
+        let kept = (parent.source.as_deref())
+            .filter(|source| source.harness == *agent)
+            .cloned();
+        // The parent as it is now, also while Undo can bring it back.
+        let there = (self.core).with_store(|s| s.thread_even_aside(&parent.thread_id));
+        let turn = parent.turn_id.as_ref();
+        let now = there
             .ok()
-            .flatten();
-        let has_mode = from
-            .as_ref()
-            .is_some_and(|p| p.permission_mode.is_some() || self.left_mode(p));
-        let session = from.and_then(|p| {
-            p.harness_sessions
-                .get(self.thread.harness.as_str())
-                .and_then(|s| s.native_session_id.clone())
-                .or_else(|| {
-                    (p.harness == self.thread.harness)
-                        .then_some(p.native_session_id)
-                        .flatten()
-                })
+            .flatten()
+            .and_then(|there| self.core.fork_source(&there, agent, turn).ok()?);
+        let Some(mut source) = kept else { return now };
+        if let Some(now) = now {
+            source.had_mode |= now.had_mode;
+            // It may have been at that turn when this was forked from it.
+            if now.native_session_id == source.native_session_id && now.native_turn.is_some() {
+                source.native_turn = now.native_turn;
+            }
+        }
+        Some(source)
+    }
+
+    /// `ThreadCmd::KeepSource`
+    fn keep_source(&mut self) -> CoreResult<Response> {
+        let source = self.native_fork_source().map(Box::new);
+        let parent = self.thread.parent.as_mut();
+        if let Some(parent) = parent.filter(|p| source.is_some() && p.source != source) {
+            let before = std::mem::replace(&mut parent.source, source);
+            if let Err(err) = self.save_quietly() {
+                if let Some(parent) = self.thread.parent.as_mut() {
+                    parent.source = before;
+                }
+                return Err(err);
+            }
+        }
+        Ok(Response::Ok)
+    }
+
+    /// A native fork that hasn't begun gets another agent, which can't go on
+    /// from the first one's session: it gets the summary that a fork for
+    /// another agent has.
+    fn goes_on_from_summary(&mut self) -> CoreResult<(Option<Event>, Option<ForkSource>)> {
+        let Some(parent) = self.thread.parent.as_ref() else {
+            return Ok((None, None));
+        };
+        if parent.kind != ForkKind::Native || self.thread.native_session_id.is_some() {
+            return Ok((None, None));
+        }
+        let turn = parent.turn_id.as_ref();
+        let Some(text) = self.core.fork_summary(&parent.thread_id, turn)? else {
+            return Ok((None, None));
+        };
+        let item = Item {
+            started_at_ms: None,
+            ..self.new_item(
+                None,
+                ItemBody::ContextSummary { text },
+                ItemStatus::Completed,
+            )?
+        };
+        let parent = self.thread.parent.as_mut();
+        let source = parent.and_then(|parent| {
+            parent.kind = ForkKind::Handoff;
+            parent.source.take()
         });
-        let at = parent.turn_id.as_ref().and_then(|turn_id| {
-            self.core
-                .with_store(|s| s.turns(&parent.thread_id))
-                .ok()?
-                .into_iter()
-                .find(|t| &t.id == turn_id)?
-                .native_turn
-        });
-        (session, at, has_mode)
+        Ok((
+            Some(Event::ItemUpserted { item }),
+            source.map(|source| *source),
+        ))
     }
 
     /// Looks up what the project's files bring for the agent, when it may be
@@ -4603,13 +4733,12 @@ impl ThreadActor {
         };
         self.core.know_models_for(&self.thread).await;
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
-        let project = self.thread.project_id.clone();
         let works_on = core.works_on(&self.thread);
         let answers = self.files_answered.clone();
-        let workspace = self.thread.workspace.clone();
+        let thread = self.thread.clone();
         let find = move || {
-            let brought = core.project_files(&*harness, Path::new(&cwd), &workspace);
-            let gives = core.given(&*harness, &project, &works_on, &answers);
+            let brought = core.project_files(&*harness, Path::new(&cwd), &thread.workspace);
+            let gives = core.given(&*harness, &thread, &works_on, &answers);
             (harness.id(), cwd, brought, gives)
         };
         self.files_found = tokio::task::spawn_blocking(find).await.ok();
@@ -4635,8 +4764,8 @@ impl ThreadActor {
         let found = found.filter(|(agent, cwd, ..)| agent == id && *cwd == self.thread.cwd);
         let works_on = self.core.works_on(&self.thread);
         let give = || {
-            let (project, answers) = (&self.thread.project_id, &self.files_answered);
-            self.core.given(&*harness, project, &works_on, answers)
+            let answers = &self.files_answered;
+            self.core.given(&*harness, &self.thread, &works_on, answers)
         };
         let (own, mut gives) = match found {
             Some((_, _, brought, gives)) => (brought, gives),
@@ -4687,10 +4816,17 @@ impl ThreadActor {
             self.thread.model = model;
             self.save_thread()?;
         }
+        let mut folders = StartedWith::default();
         let given = match is_without {
-            true => gives.without,
+            true => {
+                let all = gives.given.folders.into_iter();
+                let left_out = all.filter(|folder| !gives.without.folders.contains(folder));
+                folders.left_out = left_out.collect();
+                gives.without
+            }
             false => gives.given,
         };
+        folders.folders = given.folders.clone();
         if harness.takes().instructions == Some(Words::Text) {
             self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
         }
@@ -4700,7 +4836,12 @@ impl ThreadActor {
         let new_session_id = (self.thread.native_session_id.is_none()
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
-        let (fork_from, fork_at, forks_mode) = self.native_fork_source();
+        let fork = self.native_fork_source();
+        let forks_mode = fork.as_ref().is_some_and(|source| source.had_mode);
+        let (fork_from, fork_at) = fork
+            .map(|source| (source.native_session_id, source.native_turn))
+            .unzip();
+        let fork_at = fork_at.flatten();
         let is_picked = self.thread.permission_mode.is_some() && !self.thread.mode_open;
         let left_mode = !is_picked && (forks_mode || self.left_mode(&self.thread));
         if forks_mode {
@@ -4792,7 +4933,6 @@ impl ThreadActor {
                 loft_config::canonicalize(&dir).unwrap_or(dir)
             }),
         };
-        let folders = cfg.given.folders.clone();
         // Before the start: one that is replaced meanwhile is another one.
         let program = self.core.program_of(&self.thread.harness);
         let session = harness
@@ -4804,6 +4944,8 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        // (Letting go of an old one after this would take the new one along.)
+        self.session_given = None;
         self.session_given = Some((self.core).agent_has(&self.thread.id, folders, gives.held));
         self.program = program;
         self.session_key = key;
@@ -4837,11 +4979,7 @@ impl ThreadActor {
         let agent = self.thread.harness.0.clone();
         let goes_on = match self.thread.native_session_id.is_some() {
             true => Some(has(&self.thread, &agent)),
-            false => self.native_fork_source().0.map(|_| {
-                let parent = self.thread.parent.as_ref();
-                let parent = parent.and_then(|p| self.core.load_thread(&p.thread_id).ok());
-                parent.and_then(|parent| has(&parent, &agent))
-            }),
+            false => self.native_fork_source().map(|source| source.instructions),
         };
         let print = now.map(crate::project_context::print_of);
         if goes_on.is_some_and(|had| had != print) {
@@ -5028,8 +5166,7 @@ impl ThreadActor {
                 }
             }
             HarnessEvent::CommandsAvailable(commands) => {
-                self.core
-                    .set_commands(&self.thread.harness, &self.thread.cwd, commands.clone());
+                self.core.set_commands(&self.thread, commands.clone());
                 if self.thread.command_info != commands {
                     self.thread.command_info = commands;
                     // Not activity: keep `updated_at_ms` (sidebar order).
@@ -5733,6 +5870,7 @@ impl ThreadActor {
             events.push(Event::ItemUpserted { item });
         }
         let mut finished = None;
+        let mut read = None;
         if let Some(mut turn) = self.turn.take() {
             turn.status = status;
             turn.error = error;
@@ -5779,6 +5917,11 @@ impl ThreadActor {
                 }
                 entry.model = turn.model.clone();
                 entry.effort = self.thread.effort.clone();
+                // What it was forked from can go from here on.
+                let agent = &self.thread.harness;
+                let parent = self.thread.parent.as_mut();
+                let is_its = |source: &mut Box<ForkSource>| source.harness == *agent;
+                read = parent.and_then(|parent| parent.source.take_if(is_its));
             }
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
@@ -5859,6 +6002,9 @@ impl ThreadActor {
             end.status = status;
             self.write_end_later();
             return Ok(());
+        }
+        if let Some(source) = read {
+            self.core.source_was_read(&source);
         }
         self.after_turn(finished, status);
         Ok(())
@@ -6496,7 +6642,10 @@ mod reply_tests {
     fn what_the_coordinator_passes_on_is_its_own_message_too() {
         let forwarded = MessageFrom::Forwarded { note: None };
         let coordinators = [Some(MessageFrom::Coordinator), Some(forwarded)];
-        let others = [None, Some(MessageFrom::Updates), Some(MessageFrom::Answer)];
+        let news = MessageFrom::Updates {
+            folds_answer: false,
+        };
+        let others = [None, Some(news), Some(MessageFrom::Answer)];
         for one in &coordinators {
             assert!(coordinators.iter().all(|other| is_same_sender(one, other)));
             assert!(!others.iter().any(|other| is_same_sender(one, other)));

@@ -13,6 +13,7 @@ use loft_protocol::{
 
 mod across;
 mod deleted;
+mod once;
 
 /// Does what the line `do: …` of a message says.
 fn obey(me: &Working, message: String) -> Doing<'_> {
@@ -1420,7 +1421,9 @@ async fn a_setup_that_did_not_begin_isnt_left_out() {
 }
 
 fn aere_reports(lead: &Lead, thread: &ThreadId, text: &str) -> bool {
-    let reported = lead.core().take_report(thread, text, false);
+    let reported = lead
+        .core()
+        .take_report(thread, text, aere_inbox::Outlook::GoesOn);
     reported == aere_inbox::Reported::Taken
 }
 
@@ -2106,7 +2109,12 @@ async fn going_on_after_a_limit_isnt_the_person() {
     lead.daemon.life.ends_after(usize::MAX);
     assert!(!is_planned);
     until("it went on", || lead.told(&lead.chat).len() == 2).await;
-    assert_eq!(lead.told(&lead.chat)[1].1, Some(MessageFrom::Updates));
+    assert_eq!(
+        lead.told(&lead.chat)[1].1,
+        Some(MessageFrom::Updates {
+            folds_answer: false
+        })
+    );
 }
 
 /// What an agent wrote and still waits doesn't keep the person from putting a
@@ -2153,4 +2161,23 @@ async fn the_person_puts_a_stopped_thread_away() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(lead.told(&thread.id).len(), 1);
     assert!(lead.core().load_thread(&thread.id).unwrap().is_resolved());
+}
+
+/// That isn't a line that is full, which would have the agent try again.
+#[tokio::test]
+async fn a_message_in_a_project_that_was_put_away_says_nobody_can_be_woken() {
+    let lead = Lead::new(rest).await;
+    let started = lead.start("Look").await;
+    assert!(!started.is_error, "{}", started.text);
+    let hand = lead.threads().remove(0).id;
+    until("the thread rests", || is_free(lead.core(), &hand)).await;
+    let put_away = Request::ArchiveProject {
+        project_id: lead.project.clone(),
+        archived: true,
+    };
+    lead.core().handle(put_away).await.unwrap();
+    let message = json!({ "thread": "t1", "text": "Hello" });
+    let sent = lead.call("message_thread", message).await;
+    assert!(sent.is_error);
+    assert!(!sent.text.contains("messages waiting"), "{}", sent.text);
 }

@@ -1784,7 +1784,9 @@ fn what_the_new_agent_is_told_fits_a_few_lines() {
         item(ItemBody::UserMessage {
             text: text.into(),
             attachments: vec![],
-            from: Some(MessageFrom::Updates),
+            from: Some(MessageFrom::Updates {
+                folds_answer: false,
+            }),
         })
     };
     let said = |text: &str| item(ItemBody::AssistantMessage { text: text.into() });
