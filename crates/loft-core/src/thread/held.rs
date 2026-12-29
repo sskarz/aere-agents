@@ -265,6 +265,7 @@ impl ThreadActor {
             from: Some(MessageFrom::Allowed),
             most: None,
             answers: None,
+            is_typed: false,
         };
         self.answer_goes_out(request, message, step)
     }

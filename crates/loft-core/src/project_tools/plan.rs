@@ -156,6 +156,7 @@ impl Core {
             from: Some(MessageFrom::Coordinator),
             most: Some(by),
             answers: None,
+            is_typed: false,
         };
         let mut is_there = false;
         let marked = |thread: &Thread| {

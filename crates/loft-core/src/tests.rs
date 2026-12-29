@@ -982,6 +982,11 @@ async fn a_failed_turn_is_asked_again_as_a_new_turn() {
     wait_for(&f.core, &thread.id, turn_done).await;
     let (_, turns, _, _) = thread_snapshot(&f.core, &thread.id);
     let failed = turns[0].id.clone();
+    let types = Request::SetDraft {
+        thread_id: thread.id.clone(),
+        text: "typed since".into(),
+    };
+    f.core.handle(types).await.unwrap();
     f.core
         .handle(Request::RetryTurn {
             thread_id: thread.id.clone(),
@@ -989,6 +994,9 @@ async fn a_failed_turn_is_asked_again_as_a_new_turn() {
         })
         .await
         .unwrap();
+    // Nothing left the message box.
+    let draft = thread_snapshot(&f.core, &thread.id).0.draft;
+    assert_eq!(draft.as_deref(), Some("typed since"));
     wait_for(&f.core, &thread.id, |_, turns| {
         turns.len() == 2 && turns[1].status.is_terminal()
     })

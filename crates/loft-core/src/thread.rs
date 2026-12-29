@@ -70,6 +70,9 @@ pub(crate) struct Outgoing {
     /// The question it is the answer to, if that still waits
     /// ([`ThreadActor::question_for`]).
     pub answers: Option<RequestId>,
+    /// Straight from the person's message box, so the draft that was kept of
+    /// it goes. (One from the queue left the box long before.)
+    pub is_typed: bool,
 }
 
 impl Outgoing {
@@ -95,6 +98,7 @@ impl From<QueuedMessage> for Outgoing {
             from: message.from,
             most: message.most,
             answers: None,
+            is_typed: false,
         }
     }
 }
@@ -124,8 +128,6 @@ struct With {
     written_at_ms: Option<i64>,
     /// The app goes on with a turn that was cut off: no word of the person's.
     goes_on: bool,
-    /// Straight from the person's message box, so the draft that was kept of it goes. (One from the queue left the box long before.)
-    is_typed: bool,
     also: Vec<Event>,
 }
 
@@ -872,6 +874,10 @@ impl ThreadActor {
                             core.put_chat(&mut self.thread, place)
                         };
                         let is_put = put.is_ok();
+                        if is_put {
+                            // (What ends below has nothing left to write then: whoever is answered may go on without this actor.)
+                            self.forget_unprompted(self.session_harness.clone());
+                        }
                         // (First, for whoever asked holds up the worktrees of every other thread. What comes next waits here anyway.)
                         let _ = reply.send(put);
                         if is_put {
@@ -1125,11 +1131,7 @@ impl ThreadActor {
                     };
                     Err(ErrorBody::new(ErrorCode::Conflict, why))
                 } else {
-                    let with = With {
-                        is_typed: by_person,
-                        ..With::default()
-                    };
-                    self.send(message, with)
+                    self.send(message, With::default())
                 };
                 let _ = reply.send(sent);
             }
@@ -1671,11 +1673,7 @@ impl ThreadActor {
     fn enqueue(&mut self, message: Outgoing) -> CoreResult<Response> {
         // Nothing to wait for (the turn ended as this was on its way).
         if self.turn.is_none() && self.is_clear() {
-            let with = With {
-                is_typed: message.from.is_none(),
-                ..With::default()
-            };
-            return self.send(message, with);
+            return self.send(message, With::default());
         }
         let message = self.queued(message);
         self.queue.push(message);
@@ -2364,6 +2362,7 @@ impl ThreadActor {
             from: Some(MessageFrom::Answer),
             most: None,
             answers: None,
+            is_typed: false,
         };
         self.answer_goes_out(request, message, step)
     }
@@ -3027,10 +3026,10 @@ impl ThreadActor {
         // Not started when the person has to be asked about the project's
         // files first: that comes last, right before the prompt.
         self.ensure_session()?;
-        let leaves_the_box = with.is_typed && self.thread.draft.is_some();
+        let leaves_the_box = message.is_typed && self.thread.draft.is_some();
         if self.thread.started_at_ms.is_none() || leaves_the_box {
             self.thread.started_at_ms.get_or_insert_with(now_ms);
-            if with.is_typed {
+            if message.is_typed {
                 self.thread.draft = None;
             }
             self.save_thread()?;
@@ -3304,7 +3303,6 @@ impl ThreadActor {
         let Some(turn) = self.turn.clone() else {
             let with = With {
                 left_queue,
-                is_typed: !left_queue && message.from.is_none(),
                 ..With::default()
             };
             return self.send(message, with);

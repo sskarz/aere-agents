@@ -550,6 +550,7 @@ impl Core {
                 from: Some(MessageFrom::Coordinator),
                 most: Some(writer(&caller.me)),
                 answers: None,
+                is_typed: false,
             },
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
