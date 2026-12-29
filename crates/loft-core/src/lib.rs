@@ -2755,6 +2755,7 @@ impl Core {
                 rows,
                 key,
                 command,
+                folder,
             } => {
                 let command = command.filter(|c| !c.trim().is_empty());
                 if let Some(terminal) = key
@@ -2768,7 +2769,10 @@ impl Core {
                     }
                     return Ok(Response::Terminal { terminal });
                 }
-                let dir = self.root_dir(&root)?;
+                let dir = match folder {
+                    Some(name) => self.entry_dir(&root, &name)?,
+                    None => self.root_dir(&root)?,
+                };
                 let env = self.env_async().await;
                 let terminal = self.terminals.open(
                     &dir,

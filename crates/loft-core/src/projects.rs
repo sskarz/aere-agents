@@ -2640,6 +2640,10 @@ impl Core {
     /// Send the first message that waits for a thread. Fails if its agent
     /// can't start.
     pub(crate) async fn begin_waiting(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
+        if self.check_thread_goes_on(id).is_err() {
+            // What is in line stays there.
+            return Ok(());
+        }
         let queue = self.with_store(|s| s.queue(id))?;
         let text = queue.first().map_or("", |m| m.text.as_str());
         self.ensure_workspace(id, text).await?;

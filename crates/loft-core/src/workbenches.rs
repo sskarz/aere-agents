@@ -329,6 +329,9 @@ fn fill_it(maker: &mut Maker, fill: Fill) -> anyhow::Result<Made> {
                 let at = maker.bench.join(&part.name);
                 let copy = match &part.copy {
                     Some(copy) => {
+                        if !is_there(&copy.repo) {
+                            anyhow::bail!("{} isn't where it was ({})", part.name, copy.repo);
+                        }
                         let repo = Path::new(&copy.repo);
                         wt::prune(repo)?;
                         if wt::has_branch(repo, &copy.branch) {

@@ -636,6 +636,9 @@ pub enum Request {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        /// In this one of the folders that the thread works on together.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     TerminalInput {
         id: TerminalId,

@@ -476,6 +476,7 @@ impl Core {
         let Some(repo) = self.repo_of(parent, &project) else {
             return Ok((parent.cwd.clone(), parent.workspace.clone()));
         };
+        self.check_place(parent)?;
         // A parent whose worktree was cleaned up: its work is in its base,
         // so the fork starts there (or at the turn it forks from).
         let released = matches!(parent.workspace, ThreadWorkspace::Released { .. });

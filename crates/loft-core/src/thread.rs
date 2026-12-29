@@ -4151,7 +4151,7 @@ impl ThreadActor {
                 format!("harness `{}` is not available", self.thread.harness),
             )
         })?;
-        crate::named_projects::check_place(&self.thread)?;
+        self.core.check_place(&self.thread)?;
         let full = self.thread.permission_mode == Some(PermissionMode::FullAccess);
         let id = &self.thread.harness;
         let found = self.files_found.take();

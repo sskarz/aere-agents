@@ -655,7 +655,7 @@ async fn a_chat_isnt_led_out_of_the_folder_that_was_picked() {
         std::fs::rename(&folder, &aside).unwrap();
         std::os::unix::fs::symlink(&secret, &folder).unwrap();
         let refused = home.send(&chat.id, "hello").await.unwrap_err();
-        let why = format!("{name} isn't where it was ({folder}).");
+        let why = format!("{name} isn't where it was. Put it back at {folder} to carry on here.");
         assert_eq!(refused.message, why);
         // It is put back.
         std::fs::remove_file(&folder).unwrap();
@@ -691,9 +691,45 @@ async fn an_action_runs_in_the_folder_it_is_from() {
     let all = actions().await;
     let names: Vec<_> = all.iter().map(|a| (&*a.name, a.allowed)).collect();
     assert_eq!(names, [("one: Dev", false), ("two: Dev", false)]);
-    let in_two = crate::workbenches::in_entry("two", "echo 2");
-    assert_eq!(all[1].command, in_two);
-    allow(&home, &thread, vec![in_two]).await;
+    let (command, folder) = (&*all[1].command, all[1].folder.as_deref());
+    assert_eq!((command, folder), ("echo 2", Some("two")));
+    let yes = loft_protocol::ProjectAction::allowed_as(command, folder);
+    allow(&home, &thread, vec![yes]).await;
     let allowed: Vec<_> = actions().await.iter().map(|a| a.allowed).collect();
     assert_eq!(allowed, [false, true]);
+    // Its terminal stands in that folder, and in no other than those.
+    let root = FsRoot::Thread(thread.id.clone());
+    let bench = home.core.root_dir(&root).unwrap();
+    let entry = |name| home.core.entry_dir(&root, name);
+    assert_eq!(entry("two").unwrap(), bench.join("two"));
+    assert!(entry("..").is_err() && entry("three").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_coordinator_isnt_led_elsewhere_nor_is_a_fork() {
+    let home = Home::new();
+    let app = home.repo("app");
+    let project = home.project("P", &[&app]).await;
+    let lead = crate::project_tests::coordinator(&home.core, &project.id).await;
+    let chat = home.chat(Some(&app), false).await;
+    for thread in [&lead, &chat] {
+        assert!(home.core.check_place(thread).is_ok());
+    }
+    home.say(&chat.id, "hello").await;
+    let secret = home.repo("secret");
+    std::fs::rename(&app, format!("{app}-aside")).unwrap();
+    std::os::unix::fs::symlink(&secret, &app).unwrap();
+    assert!(home.core.check_place(&lead).is_err());
+    let fork = Request::ForkThread {
+        thread_id: chat.id.clone(),
+        harness: None,
+        share_workspace: false,
+        at_turn: None,
+    };
+    assert!(home.core.handle(fork).await.is_err());
+    // Without a folder it is Aere's own place, however that is written.
+    let bare = home.project("Bare", &[]).await;
+    let lead = crate::project_tests::coordinator(&home.core, &bare.id).await;
+    assert!(home.core.check_place(&lead).is_ok());
 }

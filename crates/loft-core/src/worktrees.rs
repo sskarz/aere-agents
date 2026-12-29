@@ -177,7 +177,7 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
-        crate::named_projects::check_place(&thread)?;
+        self.check_place(&thread)?;
         let project = self.project(&thread.project_id)?;
         let repo = self.repo_of_id(&thread)?;
         let prefix = self.config().worktrees.branch_prefix.clone();

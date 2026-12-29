@@ -36,6 +36,7 @@ use std::rc::Rc;
 pub(crate) struct Action {
     pub name: String,
     pub command: String,
+    pub folder: Option<String>,
     pub preview_url: Option<String>,
     pub icon: IconName,
     /// Whether the person allowed this very command in this project.
@@ -48,6 +49,7 @@ impl From<ProjectAction> for Action {
             icon: icon_for(&action.name, action.icon.as_deref()),
             name: action.name,
             command: action.command,
+            folder: action.folder,
             preview_url: action.preview_url,
             allowed: action.allowed,
         }
@@ -194,9 +196,9 @@ impl AppStore {
 pub(crate) struct ActionsBar {
     /// Where the control is (its menu opens under it).
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The thread, and its last finished turn, the actions were last read
-    /// for: another of either and they are read again.
-    read_for: Option<(ThreadId, Option<TurnId>)>,
+    /// The thread, where it works, and its last finished turn, the actions
+    /// were last read for: another of them and they are read again.
+    read_for: Option<(ThreadId, String, Option<String>, Option<TurnId>)>,
 }
 
 impl ActionsBar {
@@ -225,7 +227,12 @@ impl WorkspaceView {
             .and_then(|t| t.read(cx).model.as_ref()?.last_turn())
             .filter(|turn| turn.status.is_terminal())
             .map(|turn| turn.id.clone());
-        let read_for = Some((thread.id.clone(), finished));
+        let read_for = Some((
+            thread.id.clone(),
+            thread.cwd.clone(),
+            thread.folder.clone(),
+            finished,
+        ));
         if self.actions_bar.read_for != read_for {
             self.actions_bar.read_for = read_for;
             let (project, id) = (thread.project_id.clone(), thread.id.clone());
@@ -396,7 +403,10 @@ impl WorkspaceView {
         let allowed = client.request(Request::AllowCommands {
             project_id,
             thread_id: Some(thread_id.clone()),
-            commands: vec![action.command.clone()],
+            commands: vec![ProjectAction::allowed_as(
+                &action.command,
+                action.folder.as_deref(),
+            )],
         });
         cx.spawn_in(window, async move |this, cx| {
             let allowed = allowed.await;
@@ -426,8 +436,9 @@ impl WorkspaceView {
             self.show_preview(thread_id, url, window, cx);
         }
         let (name, command) = (action.name.clone(), action.command.clone());
+        let folder = action.folder.clone();
         self.panel.update(cx, |panel, cx| {
-            panel.run_action(thread_id, &name, command, window, cx)
+            panel.run_action(thread_id, &name, command, folder, window, cx)
         });
         cx.notify();
     }
@@ -529,6 +540,7 @@ mod tests {
 
     fn action(name: &str, icon: Option<&str>) -> Action {
         ProjectAction {
+            folder: None,
             name: name.into(),
             command: "true".into(),
             icon: icon.map(str::to_owned),

@@ -63,28 +63,6 @@ fn leads_elsewhere(folder: &str) -> bool {
     Path::new(folder).exists() && !is_there(folder)
 }
 
-/// Whether the folders the person picked for `thread` are still those: it was a while ago, and agents may have moved things since.
-pub(crate) fn check_place(thread: &Thread) -> CoreResult<()> {
-    let gone = |folder: &str| {
-        let why = format!("{} isn't where it was ({folder}).", folder_name(folder));
-        Err(ErrorBody::new(ErrorCode::Conflict, why))
-    };
-    match (&thread.workspace, &thread.folder) {
-        // (A folder that is only gone is a link that leads nowhere.)
-        (ThreadWorkspace::Workbench { parts, .. }, _) => {
-            let mut linked = parts.iter().filter(|part| part.copy.is_none());
-            match linked.find(|part| leads_elsewhere(&part.folder)) {
-                Some(part) => gone(&part.folder),
-                None => Ok(()),
-            }
-        }
-        // It works in its copy.
-        (ThreadWorkspace::Worktree { .. }, _) => Ok(()),
-        (_, Some(folder)) if !is_there(folder) => gone(folder),
-        _ => Ok(()),
-    }
-}
-
 /// A folder of Aere's own, closed to other accounts of this computer.
 pub(crate) fn make_own_folder(folder: &Path) -> CoreResult<()> {
     let mut make = std::fs::DirBuilder::new();
@@ -96,6 +74,33 @@ pub(crate) fn make_own_folder(folder: &Path) -> CoreResult<()> {
 
 impl Core {
     // MARK: Where things work
+
+    /// Whether the folders the person picked for `thread` are still those: it was a while ago, and agents may have moved things since.
+    pub(crate) fn check_place(&self, thread: &Thread) -> CoreResult<()> {
+        let moved = match (&thread.workspace, &thread.folder) {
+            // (A folder that is only gone is a link that leads nowhere.)
+            (ThreadWorkspace::Workbench { parts, .. }, _) => (parts.iter())
+                .filter(|part| part.copy.is_none())
+                .map(|part| &part.folder)
+                .find(|folder| leads_elsewhere(folder)),
+            // It works in its copy.
+            (ThreadWorkspace::Worktree { .. }, _) => None,
+            (_, Some(folder)) => Some(folder).filter(|folder| !is_there(folder)),
+            // A coordinator works right in the project's first folder.
+            (_, None) if thread.is_coordinator() => {
+                let project = self.project(&thread.project_id)?;
+                let is_picked = project.folders.iter().any(|f| f.path == thread.cwd);
+                Some(&thread.cwd).filter(|cwd| is_picked && leads_elsewhere(cwd))
+            }
+            _ => None,
+        };
+        let Some(folder) = moved else {
+            return Ok(());
+        };
+        let name = folder_name(folder);
+        let why = format!("{name} isn't where it was. Put it back at {folder} to carry on here.");
+        Err(ErrorBody::new(ErrorCode::Conflict, why))
+    }
 
     /// The folder Aere made for `project`, which has none of its own.
     fn made_folder(&self, project: &ProjectId) -> PathBuf {

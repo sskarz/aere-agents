@@ -1617,6 +1617,7 @@ mod tests {
             found,
             vec![
                 loft_protocol::ProjectAction {
+                    folder: None,
                     name: "Dev".into(),
                     command: "npm run dev".into(),
                     icon: Some("play".into()),
@@ -1624,6 +1625,7 @@ mod tests {
                     allowed: false,
                 },
                 loft_protocol::ProjectAction {
+                    folder: None,
                     name: "Test".into(),
                     command: "npm test".into(),
                     icon: None,
@@ -1656,6 +1658,7 @@ mod tests {
             cols: 80,
             rows: 24,
             key: None,
+            folder: None,
             command: Some("id".into()),
         };
         assert!(is_forbidden(&remote(&f, open()).await));

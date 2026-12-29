@@ -901,7 +901,7 @@ impl WorkspaceView {
             && meant.map_or(is_new, |meant| meant == id)
         {
             self.panel.update(cx, |p, cx| {
-                p.run_action(&id, "Sign in", command, window, cx)
+                p.run_action(&id, "Sign in", command, None, window, cx)
             });
         }
     }

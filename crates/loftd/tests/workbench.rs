@@ -352,6 +352,7 @@ async fn terminals_stream_output_and_accept_input() {
             cols: 80,
             rows: 24,
             key: Some("main".into()),
+            folder: None,
             command: None,
         })
         .await
@@ -421,6 +422,7 @@ async fn terminals_stream_output_and_accept_input() {
             cols: 90,
             rows: 20,
             key: Some("main".into()),
+            folder: None,
             command: None,
         })
         .await
@@ -438,6 +440,7 @@ async fn terminals_stream_output_and_accept_input() {
             cols: 80,
             rows: 24,
             key: Some("main#2".into()),
+            folder: None,
             command: None,
         })
         .await
@@ -479,6 +482,7 @@ async fn a_terminal_runs_its_command_and_not_a_second_copy() {
         cols: 80,
         rows: 24,
         key: Some(key.clone()),
+        folder: None,
         command: Some(command.into()),
     };
     // `$((…))` so that only the command's output matches, never its echo.
