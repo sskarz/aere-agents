@@ -458,6 +458,53 @@ async fn whether_it_may_be_answered_is_looked_up_when_it_goes() {
     }
 }
 
+/// Nor what they wanted when it got in line for memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whether_it_may_be_answered_is_looked_up_when_its_turn_begins() {
+    use std::sync::atomic::Ordering;
+    let (machine, is_short) = many::with_memory(many::stays);
+    let lead = Lead::on(machine).await;
+    lead.person_writes("Begin.").await;
+    let (_, theirs) = lead.begun("Site").await;
+    let me = lead.agent(&lead.chat);
+    let set = |on| lead.core().config.write().unwrap().projects.answer_others = on;
+    for (nth, on) in [false, true].into_iter().enumerate() {
+        lead.rests(&lead.chat).await;
+        set(!on);
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        let works = lead.thread("Look.").await.id;
+        let words = format!("Which red? ({nth})");
+        went(&me.writes("Site", &words).await);
+        until("it waits", || lead.core().turns.is_held(&theirs)).await;
+        set(on);
+        lead.holds(false);
+        let from = lead.is_told(&theirs, &words).await;
+        assert!(
+            matches!(from, MessageFrom::OtherProject { may_answer, .. } if may_answer == on),
+            "{from:?}"
+        );
+        let heard = lead.as_heard(&words);
+        assert_eq!(heard.contains("The person themselves turned on"), on);
+        is_short.store(false, Ordering::SeqCst);
+        lead.rests(&works).await;
+    }
+}
+
+/// While one project's coordinator is being made, another's can be.
+#[tokio::test]
+async fn first_messages_to_two_projects_dont_wait_for_each_other() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    let site = other_project(&lead, "Site").await;
+    let shop = other_project(&lead, "Shop").await;
+    let me = lead.agent(&lead.chat);
+    let _opening = lead.core().projects.opening(&site).await;
+    let sent = tokio::time::timeout(HUNG, me.writes("Shop", "Which red?")).await;
+    went(&sent.expect("it waited"));
+    assert!(lead.core().coordinator_of(&shop).is_some());
+}
+
 /// An answer isn't a question: whoever got one may not go on from it to a chat that has more by now.
 #[tokio::test]
 async fn an_answer_opens_no_way_back() {
@@ -511,7 +558,7 @@ async fn two_first_messages_start_one_coordinator() {
     let thread = lead.thread("Look.").await.id;
     let site = other_project(&lead, "Site").await;
     let (one, two) = (lead.agent(&lead.chat), lead.agent(&thread));
-    let opening = lead.core().projects.opening.lock().await;
+    let opening = lead.core().projects.opening(&site).await;
     let mut both =
         Box::pin(async { tokio::join!(one.writes("Site", "One"), two.writes("Site", "Two")) });
     // Both have seen by then that there is none.

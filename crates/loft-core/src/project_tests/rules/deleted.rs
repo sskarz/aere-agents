@@ -285,7 +285,7 @@ async fn nobody_writes_in_a_chat_that_goes_as_the_old_one_comes_back() {
     lead.rests(&lead.chat).await;
     let deletion = lead.doom(lead.its_chat()).await;
     let new = lead.coordinator();
-    let hold = lead.core().projects.opening.lock().await;
+    let hold = lead.core().projects.opening(&lead.project).await;
     let undo = Request::UndoDelete {
         id: deletion.id.clone(),
     };

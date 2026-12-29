@@ -1719,7 +1719,7 @@ async fn an_answer_waits_for_a_program_that_doesnt_start() {
 }
 
 impl Lead {
-    async fn stops(&self, thread: &ThreadId) {
+    pub(super) async fn stops(&self, thread: &ThreadId) {
         let stop = Request::Interrupt {
             thread_id: thread.clone(),
         };

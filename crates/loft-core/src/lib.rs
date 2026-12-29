@@ -250,6 +250,8 @@ pub struct CoreOptions {
     pub flush_interval: Duration,
     /// How long an agent gets to stop by itself before it is ended.
     pub stop_wait: Duration,
+    /// How long git gets to say what nobody committed in a folder.
+    pub git_wait: Duration,
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
@@ -341,6 +343,7 @@ impl Default for CoreOptions {
             config: loft_config::Config::default(),
             flush_interval: Duration::from_millis(250),
             stop_wait: Duration::from_secs(8),
+            git_wait: Duration::from_secs(10),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
             version_wait: Duration::from_secs(8),

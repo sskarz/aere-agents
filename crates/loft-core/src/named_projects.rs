@@ -757,11 +757,7 @@ impl Core {
                 for thread in self.with_store(|s| s.threads_of(id))? {
                     if thread.status != ThreadStatus::Archived {
                         self.limit_changed(&thread.id, thread.limit);
-                        // Its message was about to begin when it was put away.
-                        let last = self.with_store(|s| s.last_turn(&thread.id))?;
-                        if last.as_ref().is_some_and(crate::projects::was_put_away) {
-                            self.start_later(&thread.id);
-                        }
+                        self.goes_on_with_project(&thread)?;
                     }
                 }
             }

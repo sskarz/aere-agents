@@ -38,7 +38,7 @@ use loft_store::{InboxWrite, Store, now_ms};
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -123,9 +123,26 @@ impl Clock {
 pub(crate) struct Projects {
     state: Mutex<State>,
     wake: Notify,
-    /// Held while a coordinator is looked for and made: two apps that ask at
-    /// once get the same one.
-    pub(crate) opening: tokio::sync::Mutex<()>,
+    /// Of each project whose coordinator is being looked for and made.
+    opening: Mutex<HashMap<ProjectId, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl Projects {
+    /// Held while the coordinator of `project` is looked for and made: two
+    /// apps that ask at once get the same one. Other projects don't wait.
+    pub(crate) async fn opening(&self, project: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
+        let its = {
+            let mut all = lock(&self.opening);
+            all.retain(|_, its| its.strong_count() > 0);
+            let there = all.get(project).and_then(Weak::upgrade);
+            there.unwrap_or_else(|| {
+                let its = Arc::default();
+                all.insert(project.clone(), Arc::downgrade(&its));
+                its
+            })
+        };
+        its.lock_owned().await
+    }
 }
 
 struct State {
@@ -350,7 +367,7 @@ fn stopped_at(store: &Store, id: &ThreadId, turns: &[Turn]) -> anyhow::Result<Op
 }
 
 /// Whether the person said this: typed, answered or allowed it.
-fn is_their_word(message: &QueuedMessage) -> bool {
+pub(crate) fn is_their_word(message: &QueuedMessage) -> bool {
     use MessageFrom::{Allowed, Answer};
     matches!(message.from, None | Some(Answer | Allowed))
 }
@@ -2210,7 +2227,7 @@ impl Core {
         project_id: ProjectId,
         harness: HarnessId,
     ) -> CoreResult<Response> {
-        let _opening = self.projects.opening.lock().await;
+        let _opening = self.projects.opening(&project_id).await;
         if let Some(id) = self.coordinator_of(&project_id)
             && let Some(thread) = self.with_store(|s| s.thread(&id))?
         {
@@ -2487,7 +2504,7 @@ impl Core {
     pub fn spawn_projects(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let core = self.clone();
         tokio::spawn(async move {
-            core.send_what_waited().await;
+            core.send_what_waited();
             loop {
                 let sleep = core.call_projects();
                 tokio::select! {
@@ -3039,7 +3056,7 @@ impl Core {
 
     /// Messages that were written down for a chat when the daemon ended, and
     /// that nobody holds back.
-    async fn send_what_waited(self: &Arc<Self>) {
+    fn send_what_waited(self: &Arc<Self>) {
         let waiting: Vec<(ThreadId, bool)> = {
             let state = self.projects.state();
             let chats = state.chats.iter();
@@ -3049,30 +3066,7 @@ impl Core {
                 .collect()
         };
         for (id, is_coordinator) in waiting {
-            let (mut last, mut wait) = (None, Duration::ZERO);
-            let held = self.with_store(|s| {
-                let turns = s.turns(&id)?;
-                wait = cut_off_wait(&turns);
-                last = turns.last().map(|turn| turn.id.clone());
-                let (stopped, line) = (stopped_at(s, &id, &turns)?, s.queue(&id)?);
-                let is_persons = has_persons(stopped, &line);
-                let is_stopped = stays_stopped(stopped, &line);
-                Ok(match turns.last() {
-                    None => false,
-                    // Its agent may have begun this one by itself.
-                    Some(turn) if turn.status == TurnStatus::Completed => is_stopped,
-                    // After a turn that failed or was stopped, what the
-                    // person wrote waits for them, unless it is given again.
-                    Some(turn) if turn.error.as_deref() == Some(RESTARTED) => {
-                        let role = s.thread(&id)?.and_then(|thread| thread.role);
-                        let after = role.map(|role| after_cut_off(s, &role, turn));
-                        let goes_on = after.transpose()? == Some(AfterCutOff::Again);
-                        is_stopped || is_persons && !is_coordinator && !goes_on
-                    }
-                    Some(_) => is_persons || is_stopped,
-                })
-            });
-            if matches!(held, Ok(false)) {
+            if let Ok(Some((last, wait))) = self.may_go_on(&id, is_coordinator) {
                 let core = self.clone();
                 let wait = wait / self.projects.state().clock.speed;
                 tokio::spawn(async move {
@@ -3093,6 +3087,55 @@ impl Core {
                 });
             }
         }
+    }
+
+    /// Its last turn and how long to wait, if what is in line for a chat that
+    /// was stopped by no person (but by the end of the daemon, or with its
+    /// project) may go.
+    fn may_go_on(
+        &self,
+        id: &ThreadId,
+        is_coordinator: bool,
+    ) -> CoreResult<Option<(Option<TurnId>, Duration)>> {
+        self.with_store(|s| {
+            let turns = s.turns(id)?;
+            let (stopped, line) = (stopped_at(s, id, &turns)?, s.queue(id)?);
+            let is_persons = has_persons(stopped, &line);
+            let is_stopped = stays_stopped(stopped, &line);
+            let is_held = match turns.last() {
+                None => false,
+                // Its agent may have begun this one by itself.
+                Some(turn) if turn.status == TurnStatus::Completed => is_stopped,
+                Some(turn) if was_put_away(turn) => is_stopped,
+                // After a turn that failed or was stopped, what the
+                // person wrote waits for them, unless it is given again.
+                Some(turn) if turn.error.as_deref() == Some(RESTARTED) => {
+                    let role = s.thread(id)?.and_then(|thread| thread.role);
+                    let after = role.map(|role| after_cut_off(s, &role, turn));
+                    let goes_on = after.transpose()? == Some(AfterCutOff::Again);
+                    is_stopped || is_persons && !is_coordinator && !goes_on
+                }
+                Some(_) => is_persons || is_stopped,
+            };
+            let last = turns.last().map(|turn| turn.id.clone());
+            Ok((!is_held).then(|| (last, cut_off_wait(&turns))))
+        })
+    }
+
+    /// The project of `thread` is back: what waited in it goes on.
+    pub(crate) fn goes_on_with_project(self: &Arc<Self>, thread: &Thread) -> CoreResult<()> {
+        let waits = {
+            let state = self.projects.state();
+            state.chats.get(&thread.id).is_some_and(Known::waits)
+        };
+        if waits
+            && self
+                .may_go_on(&thread.id, thread.is_coordinator())?
+                .is_some()
+        {
+            self.start_later(&thread.id);
+        }
+        Ok(())
     }
 
     /// Whether what waited after turn `last` does: it may have gone on, or
@@ -3262,6 +3305,14 @@ pub(crate) fn after_cut_off(
     };
     // One that the agent began by itself has none to give again.
     let has_message = of_turn().any(|i| matches!(i.body, ItemBody::UserMessage { .. }));
+    // What the agent did by itself while the message waited for memory (then
+    // this is said in other words) isn't about it.
+    let waits = of_turn().any(|i| {
+        matches!(&i.body, ItemBody::Notice { text, .. } if text == crate::thread::WAITS_FOR_MEMORY)
+    });
+    if has_message && waits {
+        return Ok(AfterCutOff::Again);
+    }
     let has_begun = turn.acted
         || !has_message
         || of_turn().any(|item| match &item.body {

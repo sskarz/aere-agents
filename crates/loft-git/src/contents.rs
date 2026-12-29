@@ -248,7 +248,7 @@ fn stamp(file: &Path) -> String {
 
 /// What git printed, up to `most` bytes, and whether there was more. After
 /// `until` it is ended.
-fn read(cmd: &mut Command, most: usize, until: Instant) -> Result<(Vec<u8>, bool)> {
+pub(crate) fn read(cmd: &mut Command, most: usize, until: Instant) -> Result<(Vec<u8>, bool)> {
     use std::io::Read as _;
     use std::process::Stdio;
     let mut child = cmd
@@ -270,10 +270,12 @@ fn read(cmd: &mut Command, most: usize, until: Instant) -> Result<(Vec<u8>, bool
     if has_more || !matches!(text, Ok(Ok(_))) {
         let _ = child.kill();
     }
-    let status = child.wait()?;
     let Ok(text) = text else {
+        // (One that hangs in a disk doesn't end when it is told to.)
+        std::thread::spawn(move || child.wait());
         bail!("git took too long");
     };
+    let status = child.wait()?;
     let mut text = text?;
     if has_more {
         text.truncate(most);

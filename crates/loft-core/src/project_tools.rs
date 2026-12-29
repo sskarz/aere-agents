@@ -26,7 +26,7 @@ use loft_protocol::{
     ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
 };
 use loft_store::now_ms;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -44,8 +44,6 @@ const LISTED: usize = 400;
 /// Copies that git looks into at once for all such lists: each look starts a
 /// program.
 pub(crate) const LOOKS_AT_ONCE: usize = 8;
-/// What git hasn't said by then isn't in the list.
-const LONGEST_LOOK: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Done, or why not: both are answers for the agent.
 pub(crate) type Done = Result<Answer, Refusal>;
@@ -390,8 +388,8 @@ impl Core {
         let open = open.split_off(older);
         let rests =
             (open.iter()).filter(|t| matches!(t.status, ThreadStatus::Idle | ThreadStatus::Error));
-        let copies = rests.flat_map(|t| copies_of(t)).collect();
-        let uncommitted = self.with_uncommitted(copies).await;
+        let copies: HashSet<_> = rests.flat_map(|t| copies_of(t)).collect();
+        let uncommitted = self.uncommitted(copies).await;
         for thread in open {
             let (state, _, turns) = self.state_of(thread).map_err(trouble)?;
             let changes = turns.iter().rev().flat_map(|t| t.changes.iter().flatten());
@@ -407,7 +405,9 @@ impl Core {
                 title: thread.title.clone(),
                 state,
                 place: Some(caller.place(thread)),
-                uncommitted: copies_of(thread).iter().any(|c| uncommitted.contains(c)),
+                uncommitted: copies_of(thread)
+                    .iter()
+                    .any(|c| uncommitted.contains_key(c)),
                 changed,
                 remarks: Vec::new(),
                 started_by: match thread.role {
@@ -574,23 +574,19 @@ impl Core {
         let caller = self.caller(&caller.me.id).map_err(trouble)?;
         let thread = self.load_thread(&thread.id).map_err(trouble)?;
         let place = caller.place(&thread);
-        let mut left_out = Vec::new();
-        for folder in &caller.project.folders {
-            let is_copied = match &thread.workspace {
-                ThreadWorkspace::Local => false,
-                ThreadWorkspace::Workbench { parts, .. } => {
-                    (parts.iter()).any(|part| part.copy.is_some() && part.folder == folder.path)
-                }
-                _ => true,
-            };
-            let files = match is_copied {
-                true => uncommitted(&folder.path).await,
-                false => Vec::new(),
-            };
-            if !files.is_empty() {
-                left_out.push((folder.path.clone(), files));
+        let is_copied = |folder: &str| match &thread.workspace {
+            ThreadWorkspace::Local => false,
+            ThreadWorkspace::Workbench { parts, .. } => {
+                (parts.iter()).any(|part| part.copy.is_some() && part.folder == folder)
             }
-        }
+            _ => true,
+        };
+        let folders = caller.project.folders.iter().map(|folder| &folder.path);
+        let copied: Vec<_> = folders.filter(|folder| is_copied(folder)).collect();
+        let mut files = self.uncommitted(copied.iter().map(PathBuf::from)).await;
+        let left_out: Vec<_> = (copied.into_iter())
+            .filter_map(|folder| Some((folder.clone(), files.remove(Path::new(folder))?)))
+            .collect();
         let other_folders = left_out.len().saturating_sub(1);
         let started = words::Started {
             thread: number(&thread),
@@ -679,30 +675,36 @@ impl Core {
         self.talk(|talk, now| talk.send(now, from, id(to.as_str()), None, text))
     }
 
-    /// Those of the folders with something that nobody committed.
-    async fn with_uncommitted(&self, folders: HashSet<PathBuf>) -> HashSet<PathBuf> {
+    /// The files that nobody committed, by the folders that have any. A folder
+    /// that git can't say in time has none.
+    pub(crate) async fn uncommitted(
+        &self,
+        folders: impl IntoIterator<Item = PathBuf>,
+    ) -> HashMap<PathBuf, Vec<String>> {
+        let patience = self.opts().git_wait;
         let mut looks = tokio::task::JoinSet::new();
         for folder in folders {
             let turns = self.git_looks.clone();
             looks.spawn(async move {
                 let turn = turns.acquire_owned().await;
                 let look = blocking(move || {
-                    // Kept while git runs, also when nobody waits any more.
+                    // Kept until git is over, also when nobody waits any more.
                     let _turn = turn;
-                    let files = loft_git::worktree::uncommitted(&folder)?;
-                    Ok((!files.is_empty()).then_some(folder))
+                    let files = loft_git::worktree::uncommitted(&folder, patience)?;
+                    Ok((!files.is_empty()).then_some((folder, files)))
                 });
                 look.await.ok().flatten()
             });
         }
-        let mut found = HashSet::new();
-        // A disk that doesn't answer keeps nobody from the list.
+        let mut found = HashMap::new();
+        // A disk that doesn't answer keeps nobody waiting. (Those that came
+        // after ones that git was ended for have as long again.)
         let all = async {
             while let Some(look) = looks.join_next().await {
                 found.extend(look.ok().flatten());
             }
         };
-        let _ = tokio::time::timeout(LONGEST_LOOK, all).await;
+        let _ = tokio::time::timeout(2 * patience, all).await;
         found
     }
 
@@ -916,7 +918,12 @@ impl Core {
         // One that can't go on isn't done.
         let done = done && !stuck;
         let left = match done {
-            true => uncommitted_in(&caller.me).await,
+            true => {
+                let copies = copies_of(&caller.me);
+                let mut files = self.uncommitted(copies.clone()).await;
+                let its = copies.iter().filter_map(|copy| files.remove(copy));
+                its.flatten().collect()
+            }
             false => Vec::new(),
         };
         // Said once: it may have its reasons.
@@ -1006,22 +1013,6 @@ impl Core {
         }
         Ok(is_apart)
     }
-}
-
-/// What nobody committed in the copies `thread` works in.
-async fn uncommitted_in(thread: &Thread) -> Vec<String> {
-    let mut files = Vec::new();
-    for copy in copies_of(thread) {
-        files.extend(uncommitted(copy).await);
-    }
-    files
-}
-
-/// The names of files that nobody committed; none if git can't say.
-async fn uncommitted(folder: impl AsRef<Path>) -> Vec<String> {
-    let folder = folder.as_ref().to_owned();
-    let files = blocking(move || loft_git::worktree::uncommitted(&folder)).await;
-    files.unwrap_or_default()
 }
 
 /// Whether a project with `name` is meant by `said`: a name as an answer gave
