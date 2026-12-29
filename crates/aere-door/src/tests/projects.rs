@@ -518,6 +518,7 @@ fn asks(answer: Option<&str>) -> CardKind {
         tool: "Run: ls".into(),
         tool_kind: "execute".into(),
         offers_always: true,
+        no_always: None,
         answer: answer.map(str::to_owned),
     }
 }
@@ -554,11 +555,15 @@ async fn cards_are_drawn_where_a_device_knows_them() {
     let mut room = with_coordinator();
     let conn = room.phone().await;
     let id = CARD.parse().expect("an id");
-    let card = Card {
+    let mut card = Card {
         id,
         kind: asks(None),
     };
     put(&room, COORDINATOR, 1, shown(&card));
+    // Nothing is allowed for good from there.
+    if let CardKind::Permission { offers_always, .. } = &mut card.kind {
+        *offers_always = false;
+    }
     let part = |standing| AwayPart {
         thread: OTHER.parse().expect("an id"),
         label: "t4".into(),

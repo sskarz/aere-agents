@@ -2263,7 +2263,11 @@ impl Translator {
                 }
                 let item = (str_at(p, "/threadId"), str_at(p, "/itemId"));
                 let changes = self.changes.get(&item).cloned().unwrap_or_default();
-                let paths: Vec<String> = changes.iter().map(|c| str_at(c, "/path")).collect();
+                // Where a file is moved to as well.
+                let places = changes
+                    .iter()
+                    .flat_map(|c| [str_at(c, "/path"), str_at(c, "/kind/move_path")]);
+                let paths: Vec<String> = places.filter(|p| !p.is_empty()).collect();
                 shown = paths.iter().any(|path| !path.trim().is_empty());
                 let title = match paths.as_slice() {
                     [] => String::new(),
@@ -2274,6 +2278,18 @@ impl Translator {
                     [] => {}
                     [one] => input["file_path"] = json!(one),
                     all => input["files"] = json!(all),
+                }
+                // What is gone from its place after it: a yes to edits is none to that.
+                let is_gone = |c: &&Value| {
+                    str_at(c, "/kind/type") == "delete" || !str_at(c, "/kind/move_path").is_empty()
+                };
+                let removes: Vec<String> = changes
+                    .iter()
+                    .filter(is_gone)
+                    .map(|c| str_at(c, "/path"))
+                    .collect();
+                if !removes.is_empty() {
+                    input["removes"] = json!(removes);
                 }
                 let mut detail =
                     json!({ "tool": "Edit", "input": input, "decision_reason": reason });
@@ -3776,14 +3792,19 @@ mod tests {
         };
         t.on_line(&item("item/started", json!([one, two])));
         let (title, detail) = ask(&mut t, 1);
-        assert_eq!(title, "Edit: /w/a.rs +1 more");
-        assert_eq!(detail["input"]["files"], json!(["/w/a.rs", "/w/b.rs"]));
+        assert_eq!(title, "Edit: /w/a.rs +2 more");
+        assert_eq!(
+            detail["input"]["files"],
+            json!(["/w/a.rs", "/w/b.rs", "/etc/c"])
+        );
+        assert_eq!(detail["input"]["removes"], json!(["/w/b.rs"]));
         assert_eq!(
             detail["diff"],
             "add /w/a.rs\n+x\nupdate /w/b.rs → /etc/c\n+x"
         );
         t.on_line(&item("item/started", json!([one])));
-        assert_eq!(ask(&mut t, 2).1["input"]["file_path"], "/w/a.rs");
+        let input = ask(&mut t, 2).1["input"].take();
+        assert_eq!(input, json!({ "file_path": "/w/a.rs" }));
         // Done: nothing of it stays.
         t.on_line(&item("item/completed", json!([one])));
         assert!(t.changes.is_empty());

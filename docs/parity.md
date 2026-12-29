@@ -78,18 +78,18 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
 | Steps of an answer under one grey line that opens | **Has it** since pull request 27 (`aere-steps`, `ui/items.rs`) | – | no |
-| While working: playful phrases ("Sharpening pencils…") with what it does in plain words beside it (`Pane/UI/AgentPaneWorkingWords.swift`) | **Differs**: plain "Working" | small | yes |
+| While working: playful phrases ("Sharpening pencils…") with what it does in plain words beside it (`Pane/UI/AgentPaneWorkingWords.swift`) | **Has it** since piece 28 (`crates/aere-steps/src/playful.rs`) | – | no |
 | Pictures from the web, video and audio with a player in answers, under safe rules (`chat-media.md`) | **Differs**: only pictures on the computer and those from tools; local videos; nothing from the web, on purpose (`docs` security rules, `ui/pictures.rs`). Needs a decision, not only work | medium | yes |
 | Press a picture to see it large | **Has it** (`ui/image_preview.rs`) | – | no |
-| Threads and pull requests named in an answer become marks with their state (`Pane/UI/AereInlineRefs.swift`) | **Missing**: only web, mail and file links (`ui/file_links.rs`) | medium | yes |
+| Threads and pull requests named in an answer become marks with their state (`Pane/UI/AereInlineRefs.swift`) | **Has it** since piece 28 (`ui/named.rs`, `loft-core/src/named_pulls.rs`) | – | no |
 | Code boxes with colours and Copy; tables, lists | **Has it** (`ui/text.rs`) | – | no |
 | File links open in the Finder or the file's app | **Differs**: open in a panel of the app (`ui/panel/viewer.rs`) | small | no |
 | Long chats stay smooth (`long-chats.md`) | **Has it** by its build; not measured here | – | no |
-| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Differs**: the guard is there (`ui/just_came.rs`), but keys can answer: ⌘Return allows, ⇧⌘Return for the session, ⇧⌘⌫ denies | small | yes |
-| "Always allow in this project", with a list to take it back (`agents-redesign.md`, settings ▸ Allowed) | **Missing**: once, this session or the agent's own "Always allow"; no list of what was allowed (`ui/items.rs`) | medium | yes |
+| Permission card: the agent's choices, half a second guard, no key says yes (`Pane/UI/AgentPanePermissionCard.swift`) | **Has it** since piece 28 (`ui/ask/permission.rs`): no key allows | – | no |
+| "Always allow in this project", with a list to take it back (`agents-redesign.md`, settings ▸ Allowed) | **Has it** since piece 28 (`loft-core/src/allowed_here.rs`, `ui/project/allowed.rs`) | – | no |
 | A plan to approve is shown whole and scrolls (`Pane/UI/AgentPaneApprovalPlan.swift`) | **Has it**, with room for feedback (`ui/ask.rs`) | – | no |
-| Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Differs**: a form above the box; a number **answers at once**; Esc dismisses (`ui/ask.rs`) | medium | yes |
-| Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Differs**: "Answered" and "Asked N questions" | small | no |
+| Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Has it** since piece 28 (`ui/ask/sheet.rs`) | – | no |
+| Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Has it** since piece 28 (`ui/ask/answered.rs`) | – | no |
 | Aere's own `ask_person` for every agent | **Has it** | – | no |
 | What Codex's reviewer held back | **In work** | small | no |
 | History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Missing** | large | yes |

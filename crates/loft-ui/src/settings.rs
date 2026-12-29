@@ -184,11 +184,6 @@ pub fn overlay(cx: &App) -> Option<AnyElement> {
     )
 }
 
-/// Whether settings are drawn over the main window.
-pub(crate) fn covers_the_window(cx: &App) -> bool {
-    cx.has_global::<SettingsOverlay>()
-}
-
 /// Re-read `config.toml` into an open settings window (changed elsewhere).
 pub fn refresh(cx: &mut App) {
     if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {

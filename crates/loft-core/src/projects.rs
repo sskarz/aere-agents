@@ -24,14 +24,16 @@ use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
 use loft_protocol::{
-    CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, ItemBody,
-    ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage, RequestId,
-    RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy, Thread,
-    ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus, Writer,
+    ALLOW_HERE, Allowed, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope,
+    HarnessId, ItemBody, ItemId, ItemStatus, MessageFrom, NOT_HERE, ProjectId, Question,
+    QuestionAnswer, QueuedMessage, RequestId, RequestKind, RequestReply, RequestStatus, Response,
+    RuntimeRequest, StartedBy, Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId,
+    TurnStatus, Writer,
 };
 use loft_store::{InboxWrite, Store, now_ms};
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, broadcast};
@@ -408,13 +410,23 @@ fn answered_late(question: Option<&Question>, words: &str) -> String {
 /// line break makes the card one that takes only a no: what it doesn't show
 /// is allowed in the thread. `folder`: where the thread works.
 fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
+    let detail = &request.detail;
+    let offers = Allowed::deserialize(&detail[ALLOW_HERE]).ok();
+    let no_always = detail[NOT_HERE].as_str().map(str::to_owned);
+    if let Some((kind, tool)) = about_files(request, folder, offers.as_ref()) {
+        return Wants::Permission {
+            tool,
+            kind: kind.to_owned(),
+            offers_always: offers.is_some(),
+            no_always,
+        };
+    }
     let kind = match request.kind {
         RequestKind::Plan => PLAN_KIND,
         RequestKind::Secret => "secret",
         RequestKind::FileChangeApproval => "edit",
         RequestKind::ToolApproval | RequestKind::Question => "execute",
     };
-    let detail = &request.detail;
     let command = detail.pointer("/input/command").and_then(|c| c.as_str());
     let name = detail.get("tool").and_then(|t| t.as_str());
     let is_shell = matches!(name, Some("Bash" | "Shell"));
@@ -451,8 +463,10 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     // What a yes that lasts would cover: this one doesn't last. And an agent
     // may say why it wants to run a command.
     let is_beside = |key: &str| {
-        matches!(key, "tool" | "input" | "covers" | "always")
-            || key == "decision_reason" && command.is_some()
+        matches!(
+            key,
+            "tool" | "input" | "covers" | "always" | ALLOW_HERE | NOT_HERE
+        ) || key == "decision_reason" && command.is_some()
     };
     let has_more = detail.as_object().is_none_or(|all| {
         all.iter()
@@ -467,8 +481,73 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     Wants::Permission {
         tool,
         kind: kind.to_owned(),
-        offers_always: false,
+        offers_always: offers.is_some(),
+        no_always,
     }
+}
+
+/// The kind and the words of a step about files of the project, or its
+/// memory: which ones it is about. What a change does to them stands in the
+/// thread.
+fn about_files(
+    request: &RuntimeRequest,
+    folder: &str,
+    offers: Option<&Allowed>,
+) -> Option<(&'static str, String)> {
+    let detail = &request.detail;
+    let input = detail["input"].as_object()?;
+    if offers == Some(&Allowed::Memory) {
+        return Some((
+            "memory",
+            "Use the project\u{2019}s memory\n(more)".to_owned(),
+        ));
+    }
+    let kind = match (request.kind, detail["tool"].as_str()?) {
+        (RequestKind::FileChangeApproval, _) => "edit",
+        (RequestKind::ToolApproval, "Read") => "read",
+        (RequestKind::ToolApproval, "Grep" | "Glob" | "Search") => "search",
+        _ => return None,
+    };
+    let paths = crate::allowed_here::paths(detail).filter(|all| !all.is_empty())?;
+    let short = |path: &String| {
+        let inside = Path::new(path).strip_prefix(folder).ok();
+        let inside = inside.and_then(|p| p.to_str()).filter(|p| !p.is_empty());
+        inside.unwrap_or(path).to_owned()
+    };
+    let paths = paths.iter().map(short).collect::<Vec<_>>().join(", ");
+    let (words, said): (_, &[&str]) = match kind {
+        "edit" => (format!("Edit files: {paths}"), &[]),
+        // How much of it is read makes no difference.
+        "read" => (
+            format!("Read files: {paths}"),
+            &["file_path", "path", "offset", "limit"],
+        ),
+        _ => (
+            format!(
+                "Search files: {} in {paths}",
+                input.get("pattern").and_then(|p| p.as_str())?
+            ),
+            &["pattern", "path"],
+        ),
+    };
+    let has_more = !input
+        .iter()
+        .all(|(key, what)| what.is_null() || said.contains(&key.as_str()));
+    // Where the agent's program holds it back is one of the paths.
+    let is_beside = |key: &str| {
+        matches!(
+            key,
+            "tool" | "input" | "covers" | "always" | "blocked_path" | ALLOW_HERE | NOT_HERE
+        )
+    };
+    let more = detail.as_object()?;
+    let has_more = has_more
+        || more
+            .iter()
+            .any(|(key, what)| !is_beside(key) && !what.is_null())
+        || !request.options.contains(&DecisionKind::AllowOnce);
+    let more = if has_more { "\n(more)" } else { "" };
+    Some((kind, format!("{words}{more}")))
 }
 
 /// Whether a call's title is its tool's name and nothing else.
@@ -1806,6 +1885,10 @@ impl Core {
         press: &CardPress,
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
+        let for_good = match press {
+            CardPress::AllowHere => self.would_allow(project, thread, request)?,
+            _ => None,
+        };
         let is_taken = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(thread).filter(|k| k.project == *project)?;
@@ -1814,6 +1897,9 @@ impl Core {
             let at = Chat::Coordinator;
             let is_taken = match press {
                 CardPress::AllowOnce => inbox.pressed(now, at, ask, Press::AllowOnce),
+                CardPress::AllowHere => {
+                    for_good.is_some() && inbox.pressed(now, at, ask, Press::AllowHere)
+                }
                 CardPress::Deny => inbox.pressed(now, at, ask, Press::Deny),
                 CardPress::Skip => inbox.pressed(now, at, ask, Press::Skip),
                 CardPress::Choices { picked } => {
@@ -1848,8 +1934,32 @@ impl Core {
                 ErrorBody::new(ErrorCode::NotFound, "nothing asks that here")
             });
         }
+        // What waits is answered either way: it was allowed.
+        let kept = for_good.map_or(Ok(()), |what| self.allow_here(project, what, None));
         self.do_steps(project).await;
-        Ok(Response::Ok)
+        kept.map(|()| Response::Ok)
+    }
+
+    /// What the person allows for good with a press on the card of `request`.
+    fn would_allow(
+        &self,
+        project: &ProjectId,
+        thread: &ThreadId,
+        request: &RequestId,
+    ) -> CoreResult<Option<Allowed>> {
+        let found = self.with_store(|s| {
+            let requests = s.requests(thread)?;
+            let is_it = |r: &RuntimeRequest| r.id == *request && r.status == RequestStatus::Open;
+            Ok(s.thread(thread)?.zip(requests.into_iter().find(is_it)))
+        })?;
+        let found = found.filter(|(thread, _)| thread.project_id == *project);
+        let Some((thread, request)) = found else {
+            return Ok(None);
+        };
+        // What the card offered, and nothing that it has become since.
+        let offered = Allowed::deserialize(&request.detail[ALLOW_HERE]).ok();
+        let what = self.would_be(&thread, &request)?;
+        Ok(what.filter(|what| offered.as_ref() == Some(what)))
     }
 
     // MARK: The agents (`project_tools`)

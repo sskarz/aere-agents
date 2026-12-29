@@ -268,6 +268,7 @@ impl Desk {
                 tool: "Run rm -r build".into(),
                 kind: kind.into(),
                 offers_always: true,
+                no_always: None,
             },
             holds_turn: true,
         });

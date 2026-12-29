@@ -82,6 +82,15 @@ impl Core {
                 press: CardPress::AllowOnce,
                 ..
             } if self.asks_for_a_browser(thread_id, request_id)? => return Err(no(NOT_A_BROWSER)),
+            // A yes from a device counts once.
+            Request::PressCard {
+                press: CardPress::AllowHere,
+                ..
+            } => {
+                return Err(no(
+                    "Allowing something for good is done on the computer itself",
+                ));
+            }
             Request::PressCard {
                 project_id,
                 thread_id,

@@ -5,10 +5,12 @@
 //! No window code: whoever shows the line passes on the time and the steps that run.
 
 mod line;
+mod playful;
 mod shell;
 mod words;
 
 pub use line::{Line, Running, Shown};
+pub use playful::Playful;
 pub use words::{Kind, Step, Words, words};
 
 #[cfg(test)]

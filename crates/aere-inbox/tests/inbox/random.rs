@@ -382,6 +382,7 @@ impl Run {
                 tool: "Run it".into(),
                 kind: "execute".into(),
                 offers_always: false,
+                no_always: None,
             }
         };
         let holds_turn = self.random.one_in(2);

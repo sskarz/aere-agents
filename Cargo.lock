@@ -5753,6 +5753,7 @@ dependencies = [
  "loft-raster",
  "loft-terminal",
  "loft-view",
+ "markdown",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",

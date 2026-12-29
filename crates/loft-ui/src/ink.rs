@@ -182,14 +182,14 @@ pub(crate) fn needs_you(p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// Wet ink running along: an agent is at work in the chat that is open.
-pub(crate) fn wave(p: &Palette) -> AnyElement {
+/// Wet ink running along: an agent is at work in the chat that is open. It stands still while it waits for the person.
+pub(crate) fn wave(runs: bool, p: &Palette) -> AnyElement {
     const WIDTH: f32 = 50.;
     /// From one crest to the next.
     const CREST: f32 = 24.;
     const STEPS: u64 = 8;
     let color = p.red;
-    crate::spinner::stepping(move |step| {
+    let draw = move |step: u64| {
         let along = (step % STEPS) as f32 / STEPS as f32;
         div()
             .relative()
@@ -222,6 +222,9 @@ pub(crate) fn wave(p: &Palette) -> AnyElement {
                     .bg(color)
             })
             .into_any_element()
-    })
-    .into_any_element()
+    };
+    match runs {
+        true => crate::spinner::stepping(draw).into_any_element(),
+        false => draw(0),
+    }
 }

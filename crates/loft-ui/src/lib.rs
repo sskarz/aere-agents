@@ -38,6 +38,7 @@ mod items;
 mod just_came;
 pub mod keymap;
 mod model_picker;
+mod named;
 mod new_in;
 mod palette;
 pub mod panel;

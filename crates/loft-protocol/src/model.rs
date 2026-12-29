@@ -518,6 +518,31 @@ pub enum PullRequestState {
     Closed,
 }
 
+/// Most pull requests that are looked up at once ([`crate::Request::LookUpPulls`]).
+pub const MAX_NAMED_PULLS: usize = 40;
+
+/// A pull request on GitHub that an agent's words name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct NamedPull {
+    /// `owner/name`. `None`: of the repository that the chat works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub number: u32,
+}
+
+/// What GitHub says of one that was named.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeenPull {
+    /// `owner/name`, as it was named.
+    pub repo: String,
+    pub number: u32,
+    /// `None`: there is no such pull request, or the person can't see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PullRequestState>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
 /// A pull request's checks, counted by how each stands. Skipped checks are
 /// left out.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1410,6 +1435,47 @@ pub struct RuntimeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<RequestReply>,
 }
+
+/// What the threads of a project may do without asking, because the person
+/// picked "Always allow in this project". Aere keeps it: the agent hears a
+/// yes for once each time, so taking it back works at once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Allowed {
+    /// Files of the project.
+    Read,
+    Search,
+    Edit,
+    /// Exactly this one, in this folder.
+    Command {
+        command: String,
+        folder: String,
+    },
+    /// The project's memory.
+    Memory,
+}
+
+impl Allowed {
+    /// "Edit files". `line`: how its command and folder fit into a line of
+    /// so many characters.
+    pub fn words(&self, line: impl Fn(&str, usize) -> String) -> String {
+        match self {
+            Self::Read => "Read files".into(),
+            Self::Search => "Search files".into(),
+            Self::Edit => "Edit files".into(),
+            Self::Command { command, folder } => {
+                format!("Run `{}` in {}", line(command, 80), line(folder, 60))
+            }
+            Self::Memory => "Use the project\u{2019}s memory".into(),
+        }
+    }
+}
+
+/// In the `detail` of a thread's request, from the daemon alone: the
+/// [`Allowed`] that "Always allow in this project" would add for it.
+pub const ALLOW_HERE: &str = "allow_here";
+/// The same: why that isn't offered this time, in words.
+pub const NOT_HERE: &str = "allow_here_not";
 
 /// In the `detail` of a request the daemon makes: a yes sets up a browser.
 /// Agents' own requests have nothing of theirs at this level.

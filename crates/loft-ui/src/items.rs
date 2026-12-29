@@ -166,9 +166,13 @@ pub(crate) fn reply_text_view(
     code_blocks(view)
         .plugin(crate::file_links::FileLinks {
             cwd: cwd.clone(),
-            thread,
+            thread: thread.clone(),
         })
+        .plugin(crate::named::Marks { chat: thread })
         .on_link_click(move |url, _, window, cx| {
+            if crate::named::opens(url, link_thread.as_ref(), window, cx) {
+                return;
+            }
             let store = crate::windows::store_of(window, cx);
             // On another computer its files can't be looked at from here:
             // a path is taken at its word, and the panel says if it isn't
@@ -660,6 +664,7 @@ pub fn render_row(
     if thread.read(cx).needs_markdown_for_row(ix) {
         thread.update(cx, |s, cx| s.ensure_markdown_for_row(ix, cx));
     }
+    crate::named::see(thread, store, ix, cx);
     let state = thread.read(cx);
     let (Some(model), Some(row)) = (state.model.as_ref(), state.rows.get(ix)) else {
         return div().into_any_element();
@@ -1465,20 +1470,19 @@ fn render_now_line(
         .gap(px(10.))
         .items_center()
         .text_color(p.muted_foreground)
-        .child(ink::wave(p))
+        // (While it waits the pen rests.)
+        .child(ink::wave(!shown.is_still, p))
         .child(
             h_flex()
                 .min_w_0()
                 .gap(px(5.))
                 .when(!shown.verb.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.foreground)
-                            .opacity(verb)
-                            .child(shown.verb.clone()),
-                    )
+                    let said = match shown.is_by_hand {
+                        true => ink::title(15.),
+                        false => div().font_weight(FontWeight::SEMIBOLD),
+                    };
+                    let said = said.text_color(p.foreground).opacity(verb);
+                    d.child(said.flex_none().child(shown.verb.clone()))
                 })
                 .children(link.map(|link| div().flex_none().opacity(rest).child(link)))
                 .when(!shown.rest.is_empty(), |d| {
@@ -1496,7 +1500,7 @@ fn render_now_line(
             (shown.clock(state.engine_ms(cx)))
                 .map(|took| div().flex_none().child(human_duration(took))),
         )
-        .when(open || !behind.is_empty(), |d| {
+        .when(!shown.is_still && (open || !behind.is_empty()), |d| {
             d.child(chevron(open))
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
@@ -1702,7 +1706,6 @@ fn render_work_step(
         .iter()
         .any(|i| i.status == ItemStatus::InProgress);
     let tools_failed = (tool_items.iter()).any(|i| is_failed(i) && !was_stopped(model, i));
-    let open_requests = open_approvals(model, &tool_items);
 
     // Vertical timeline rail with dot aligned to the first line of content.
     let dot_center_y = 14.0_f32;
@@ -1809,10 +1812,7 @@ fn render_work_step(
         );
     }
 
-    // The card that asks says it all when it is about this one command.
-    let asked = tool_items.len() == 1 && open_requests.iter().any(|r| shows_its_command(r));
-    let bare = asked && reasoning.is_none();
-    if tool_items.len() == 1 && !asked {
+    if tool_items.len() == 1 {
         body = body.child(tool_line(thread, store, state, model, tool_items[0], p, cx));
     } else if tool_items.len() > 1 {
         let key = loft_protocol::ItemId(format!("group:{}", tool_items[0].id.0));
@@ -1874,26 +1874,12 @@ fn render_work_step(
     {
         body = body.child(pictures);
     }
-    let cards: Vec<_> = (open_requests.into_iter())
-        .map(|request| {
-            approval_card(
-                request,
-                model.only_open_request().is_some(),
-                store,
-                p,
-                cwd,
-                &model.thread.harness,
-                cx,
-            )
-        })
-        .collect();
 
-    v_flex()
+    h_flex()
         .w_full()
-        .when(!bare, |d| {
-            d.child(h_flex().w_full().items_stretch().child(rail).child(body))
-        })
-        .children(cards)
+        .items_stretch()
+        .child(rail)
+        .child(body)
         .into_any_element()
 }
 
@@ -1903,7 +1889,7 @@ fn render_doing(icon: IconName, what: String, p: &Palette) -> AnyElement {
         .gap(px(10.))
         .items_center()
         .text_color(p.muted_foreground)
-        .child(ink::wave(p))
+        .child(ink::wave(true, p))
         .child(Icon::new(icon).small())
         .child(what)
         .into_any_element()
@@ -2651,16 +2637,6 @@ fn reasoning_summary(text: &str) -> Option<String> {
 
 // -- tool activity -----------------------------------------------------------
 
-/// Every open approval of `items`: an agent can ask more than once about one
-/// step, and what has no card could be answered unseen.
-fn open_approvals<'a>(model: &'a ThreadModel, items: &[&Item]) -> Vec<&'a RuntimeRequest> {
-    items
-        .iter()
-        .flat_map(|i| model.open_requests_of(&i.id))
-        .filter(|r| !crate::ask::is_form(r))
-        .collect()
-}
-
 pub(crate) fn render_tool_group(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
@@ -2671,8 +2647,6 @@ pub(crate) fn render_tool_group(
     cx: &App,
 ) -> AnyElement {
     let cwd = model.thread.cwd.as_str();
-    // Questions and plans are answered in their form above the composer.
-    let open_requests = open_approvals(model, items);
     let running = items.iter().any(|i| i.status == ItemStatus::InProgress);
     // The group's own open state: not the first tool's (they used to share
     // a key, so opening one opened the other).
@@ -2721,17 +2695,6 @@ pub(crate) fn render_tool_group(
     }
     if let Some(pictures) = tool_pictures(items, cwd, p) {
         col = col.child(pictures);
-    }
-    for request in open_requests {
-        col = col.child(approval_card(
-            request,
-            model.only_open_request().is_some(),
-            store,
-            p,
-            cwd,
-            &model.thread.harness,
-            cx,
-        ));
     }
     col.into_any_element()
 }
@@ -3629,9 +3592,9 @@ pub(crate) fn first_line(text: &str) -> Option<String> {
     (!plain.is_empty()).then(|| plain.chars().take(160).collect())
 }
 
-/// How much of one field of a call an approval shows, and of its command.
-const ASKED_FIELD_CHARS: usize = 600;
-const ASKED_COMMAND_CHARS: usize = 6000;
+/// How much of one field of a call an approval shows, and of its command: it scrolls. What is left out between is counted.
+const ASKED_FIELD_CHARS: usize = 4_000;
+const ASKED_COMMAND_CHARS: usize = 20_000;
 const ASKED_FIELDS: usize = 20;
 
 /// `text` with the characters that hide or reorder what stands around them
@@ -3796,17 +3759,6 @@ pub(crate) fn asked_in_a_line(req: &RuntimeRequest, cwd: &str) -> Option<String>
     (!what.contains('\n') && what.chars().count() <= FITS).then_some(what)
 }
 
-/// Whether the card of `req` says all that its step's own line would: a
-/// command in the agent's shell, and nothing that only the line names.
-fn shows_its_command(req: &RuntimeRequest) -> bool {
-    let tool = req.detail.get("tool").and_then(|v| v.as_str());
-    let command = req.detail.pointer("/input/command");
-    req.kind == RequestKind::ToolApproval
-        && tool.is_some_and(|tool| ["Bash", "Shell"].contains(&tool))
-        && (command.and_then(|c| c.as_str()))
-            .is_some_and(|c| c.chars().count() <= ASKED_COMMAND_CHARS)
-}
-
 /// Whose request a card is, when a subagent asks: the title is an agent's.
 pub(crate) fn subagent_asks(title: &str) -> String {
     // Nor does it end the quotes it stands in.
@@ -3817,7 +3769,7 @@ pub(crate) fn subagent_asks(title: &str) -> String {
 }
 
 /// The words on a request's button for `decision`.
-fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str {
+pub(crate) fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str {
     // Some agents keep a yes for longer than the session.
     if decision == DecisionKind::AllowSession && req.detail.get("always").is_some() {
         "Always allow"
@@ -3828,15 +3780,20 @@ fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str 
 
 /// The lines of a request's card: what is asked, whose words it is asked in,
 /// and what a yes allows.
-struct AskedLines {
-    headline: String,
-    title: Option<String>,
-    body: Option<String>,
+pub(crate) struct AskedLines {
+    pub headline: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
     /// What a yes that lasts covers, reasons, and what else the agent said.
-    notes: Vec<String>,
+    pub notes: Vec<String>,
+    /// The call's own name, where the headline says it in our words.
+    pub call: Option<String>,
 }
 
-fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
+/// So much of a command, or of what an agent calls its step, stands in a card's headline.
+const HEADLINE_CHARS: usize = 240;
+
+pub(crate) fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let text = |k: &str| {
         let text = req.detail.get(k).and_then(|v| v.as_str());
         text.filter(|t| !t.trim().is_empty())
@@ -3855,35 +3812,50 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
             .iter()
             .any(|k| req.detail.get(k).is_some())
     });
-    let headline = match req.kind {
-        RequestKind::Question => format!("{agent} has a question"),
-        RequestKind::Plan => format!("{agent} has a plan"),
-        RequestKind::Secret => format!("{agent} requests a secret"),
-        _ if runs => "Run this command?".to_owned(),
-        _ if project_files(req).is_some() => "Use this project's settings?".to_owned(),
-        RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
-        RequestKind::ToolApproval => {
-            own.map_or_else(|| "Use this tool?".to_owned(), |ask| line(ask, 200))
-        }
-    };
     let asks = matches!(
         req.kind,
         RequestKind::FileChangeApproval | RequestKind::ToolApproval
     );
     let body = asks.then(|| asked_for(req, cwd)).flatten();
+    let command = command.and_then(|c| c.as_str()).filter(|_| runs);
+    let brings = project_files(req).is_some();
+    let ours = crate::ask::permission::our_tool(req).filter(|_| asks && own.is_none());
+    let called = line(&req.title, HEADLINE_CHARS);
+    let headline = match (req.kind, own, command, &ours) {
+        (RequestKind::Question, ..) => format!("{agent} has a question"),
+        (RequestKind::Plan, ..) => format!("{agent} has a plan"),
+        (RequestKind::Secret, ..) => format!("{agent} requests a secret"),
+        (_, _, Some(command), _) => {
+            format!("{agent} asks: {}", line(command, HEADLINE_CHARS))
+        }
+        _ if brings => "Use this project's settings?".to_owned(),
+        (_, Some(ask), ..) => line(ask, 200),
+        (.., Some(words)) => format!("{agent} {words}"),
+        _ if called.trim().is_empty() => format!("{agent} asks: may it go on?"),
+        _ => format!("{agent} asks: {called}"),
+    };
     // Not the same line twice.
     let first = body.as_deref().map(|b| single_line(b, 160));
     let again = first.is_some_and(|first| {
         shell && req.title.split_once(": ").map(|(_, t)| single_line(t, 160)) == Some(first)
     });
-    let title = (!again && own.is_none()).then(|| line(&req.title, 300));
+    let has_title = !asks || command.is_some() || brings;
+    let title = (has_title && !again && own.is_none()).then(|| line(&req.title, 300));
+    let call = ours.map(|_| line(&req.title, 300));
+    // A command that the headline has all of is all there is to say.
+    let is_said = |body: &String| {
+        command.is_some_and(|c| {
+            c.chars().count() <= HEADLINE_CHARS && !c.contains('\n') && *body == plain(c)
+        })
+    };
+    let body = body.filter(|body| !is_said(body));
     let mut notes = Vec::new();
     if asks {
         // Under what name the agent asks, when that isn't the call.
         // Which tool it is, where the title doesn't say.
         let named = title.as_deref().unwrap_or(&req.title).replace(" · ", "__");
         for tool in [Some(tool), text("name")].into_iter().flatten() {
-            if !named.contains(tool.strip_prefix("mcp__").unwrap_or(tool)) {
+            if call.is_none() && !named.contains(tool.strip_prefix("mcp__").unwrap_or(tool)) {
                 notes.push(format!("Tool: {}", line(tool, 300)));
             }
         }
@@ -3913,158 +3885,8 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
         title,
         body,
         notes,
+        call,
     }
-}
-
-/// What somebody sees of a card in `bounds`: its top, and its end, where the
-/// buttons are, with half of it or as much as there is room for.
-fn seen(
-    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-    view: gpui_kit::Bounds<gpui_kit::Pixels>,
-) -> (bool, bool) {
-    let shown = bounds.intersect(&view).size;
-    if shown.width <= px(0.) || shown.height <= px(0.) {
-        return (false, false);
-    }
-    let enough = shown.height * 2. >= bounds.size.height.min(view.size.height);
-    let end = bounds.bottom() <= view.bottom() + px(1.);
-    (bounds.top() + px(1.) >= view.top(), end && enough)
-}
-
-/// Notes that request `id` is drawn where it can be seen, for the shortcuts:
-/// they answer nothing else. One too tall for the window counts at its end,
-/// once its top was seen too. Goes over the request's card.
-pub(crate) fn mark_seen(
-    store: &Entity<AppStore>,
-    id: &loft_protocol::RequestId,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let on_screen = store.read(cx).requests_on_screen.clone();
-    let tops = store.read(cx).request_tops_seen.clone();
-    let id = id.clone();
-    gpui_kit::canvas(
-        move |bounds, window, _| {
-            let (top, end) = seen(bounds, window.content_mask().bounds);
-            if top {
-                tops.borrow_mut().insert(id.clone());
-            }
-            if end && tops.borrow().contains(&id) {
-                on_screen.borrow_mut().insert(id);
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
-/// `keys`: the shortcuts answer this one, being the only one open.
-pub(crate) fn approval_card(
-    req: &RuntimeRequest,
-    keys: bool,
-    store: &Entity<AppStore>,
-    p: &Palette,
-    cwd: &str,
-    harness: &loft_protocol::HarnessId,
-    cx: &App,
-) -> AnyElement {
-    let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
-
-    let mut buttons = h_flex().gap_2().flex_wrap().justify_end();
-    // The yes stands last, at the end of the card.
-    for decision in req.options.iter().rev() {
-        let decision = *decision;
-        if !crate::browser_setup::may_answer(req, decision) {
-            continue;
-        }
-        let store = store.clone();
-        let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
-        // The default keys, spelled for the device in hand (⌘↩ on a Mac,
-        // Ctrl+Enter elsewhere).
-        let hint = match decision {
-            DecisionKind::AllowOnce => crate::keymap::display("secondary-enter"),
-            DecisionKind::AllowSession => crate::keymap::display("secondary-shift-enter"),
-            DecisionKind::Deny => crate::keymap::display("secondary-shift-backspace"),
-            DecisionKind::DenyAndStop => String::new(),
-        };
-        let button = Button::new(SharedString::from(format!("{}-{decision:?}", req.id)))
-            .cursor_pointer()
-            .label(decision_words(req, decision))
-            .when(keys && !hint.is_empty(), |b| b.tooltip(hint));
-        let button = match decision {
-            DecisionKind::AllowOnce => button.primary(),
-            // Told apart at a glance: a slip on Deny mustn't give the wider yes.
-            DecisionKind::AllowSession => button.outline(),
-            DecisionKind::Deny => button.secondary(),
-            DecisionKind::DenyAndStop => button.ghost(),
-        };
-        #[cfg(all(test, feature = "test-support"))]
-        let button = button.debug_selector(|| format!("{decision:?}"));
-        buttons = buttons.child(button.on_click(move |e, _, cx| {
-            if crate::just_came::ignores(&store, &request_id, e, cx) {
-                return;
-            }
-            let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
-            store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
-        }));
-    }
-
-    h_flex()
-        .relative()
-        .child(mark_seen(store, &req.id, cx))
-        .child(crate::just_came::guard(store, &req.id, cx))
-        .mt_2()
-        .p(px(18.))
-        .gap(px(14.))
-        .flex_wrap()
-        .items_end()
-        .justify_end()
-        .child(ink::sheet(p.red, p))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w(px(240.))
-                .gap(px(7.))
-                .child(
-                    h_flex()
-                        .gap(px(9.))
-                        .items_center()
-                        .child(crate::brand::agent_logo(harness.as_str(), px(17.), p))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(asked.headline),
-                        ),
-                )
-                .when_some(asked.title, |d, title| {
-                    d.child(div().text_sm().text_color(p.muted_foreground).child(title))
-                })
-                .when_some(asked.body, |d, body| {
-                    d.child(
-                        h_flex().child(
-                            div()
-                                .min_w_0()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(6.))
-                                .bg(p.muted)
-                                .font_family(p.mono.clone())
-                                .text_size(p.mono_size)
-                                .child(body),
-                        ),
-                    )
-                })
-                .children(
-                    (asked.notes.into_iter())
-                        .map(|note| div().text_sm().text_color(p.muted_foreground).child(note)),
-                ),
-        )
-        .child(buttons)
-        .into_any_element()
 }
 
 /// The most files a "changed files" card lists before "N more".
@@ -4922,8 +4744,8 @@ mod tests {
                    "decision_reason": "why", "covers": "all of it", "always": ""}),
         );
         let lines = asked_lines(&req, "/w", "Kiro");
-        assert_eq!(lines.headline, "Use this tool?");
-        assert_eq!(lines.title.unwrap(), "mcp__files__delete: List the files");
+        let headline = "Kiro asks: mcp__files__delete: List the files";
+        assert_eq!((lines.headline.as_str(), lines.title), (headline, None));
         assert_eq!(lines.body.unwrap(), "x");
         let notes = ["Kiro calls it: Look around", "Path: /etc", "Kiro says: why"];
         assert_eq!(lines.notes, notes);
@@ -4946,12 +4768,12 @@ mod tests {
             json!({"tool": "Edit", "input": {"command": "rm x"}}),
         );
         let lines = asked_lines(&req, "/w", "Codex");
-        assert_eq!(lines.headline, "Run this command?");
+        assert_eq!(lines.headline, "Codex asks: rm x");
         assert_eq!(lines.title.unwrap(), "Edit: rm x");
         req.detail["tool"] = json!("Shell");
         req.title = "Shell: rm x".into();
         let lines = asked_lines(&req, "/w", "Codex");
-        assert_eq!(lines.title, None);
+        assert_eq!((lines.title, lines.body), (None, None));
         assert_eq!(
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()
@@ -4973,25 +4795,55 @@ mod tests {
         for call in ["tool", "input"] {
             own.detail[call] = serde_json::Value::Null;
             let lines = asked_lines(&own, "/w", "Codex");
-            assert_eq!(lines.headline, "Use this tool?");
-            assert_eq!(lines.title.unwrap(), "Agentloft: use a.example");
+            assert_eq!(lines.headline, "Codex asks: Agentloft: use a.example");
             own.detail.as_object_mut().unwrap().remove(call);
         }
         // Only a title.
         req.detail = json!({"tool": "Shell", "input": {}});
         let lines = asked_lines(&req, "/w", "Codex");
-        assert_eq!(lines.title.unwrap(), "Shell: rm x");
+        assert_eq!(lines.headline, "Codex asks: Shell: rm x");
         assert_eq!(lines.notes, [""; 0]);
         // Another name than the tool's, and words that break the line.
         req.title = "List\nPath: /w".into();
         req.detail = json!({"tool": "mcp__x__delete", "name": "wipe", "input": {},
                             "text": "a\nb"});
         let lines = asked_lines(&req, "/w", "Codex");
-        assert_eq!(lines.title.unwrap(), "List ⏎ Path: /w");
+        assert_eq!(lines.headline, "Codex asks: List ⏎ Path: /w");
         let notes = ["Tool: mcp__x__delete", "Tool: wipe", "Codex says: a ⏎ b"];
         assert_eq!(lines.notes, notes);
         req.title = "MCP: x · delete".into();
         assert_eq!(asked_lines(&req, "/w", "Codex").notes[0], "Tool: wipe");
+    }
+
+    #[test]
+    fn a_command_is_shown_whole_when_the_headline_cant() {
+        use serde_json::json;
+        let lines = |command: &str, more: serde_json::Value| {
+            let mut input = json!({ "command": command });
+            let more = more.as_object().unwrap().clone();
+            input.as_object_mut().unwrap().extend(more);
+            let detail = json!({"tool": "Bash", "input": input});
+            let title = format!("Bash: {command}");
+            asked_lines(
+                &asks(RequestKind::ToolApproval, &title, detail),
+                "/w",
+                "Codex",
+            )
+        };
+        assert_eq!(lines("ls", json!({})).body, None);
+        let two = lines("ls\nrm -r x", json!({}));
+        assert_eq!(two.headline, "Codex asks: ls ⏎ rm -r x");
+        assert_eq!(two.body.unwrap(), "ls\nrm -r x");
+        let long = format!("echo {}; rm x", "a".repeat(HEADLINE_CHARS));
+        let long = lines(&long, json!({}));
+        assert!(long.headline.contains("left out") && long.body.unwrap().ends_with("a; rm x"));
+        let elsewhere = lines("ls", json!({"cwd": "/etc"}));
+        assert_eq!(elsewhere.body.unwrap(), "ls\ncwd: /etc");
+        // What can't be seen is spelled out in both.
+        assert_eq!(
+            lines("ls \u{202e}x", json!({})).headline,
+            "Codex asks: ls \\u{202e}x"
+        );
     }
 
     #[test]
@@ -5019,26 +4871,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_shell_command_takes_the_place_of_its_steps_line() {
-        use serde_json::json;
-        let shows = |kind, tool: &str, input| {
-            shows_its_command(&asks(kind, "x", json!({ "tool": tool, "input": input })))
-        };
-        let tool = RequestKind::ToolApproval;
-        assert!(shows(tool, "Bash", json!({"command": "ls"})));
-        assert!(!shows(tool, "Bash", json!({"command": ["ls"]})));
-        assert!(!shows(tool, "Bash", json!({})));
-        // The card leaves the middle out; the line opens to all of it.
-        let long = "x".repeat(ASKED_COMMAND_CHARS + 1);
-        assert!(!shows(tool, "Bash", json!({ "command": long })));
-        // The line names the tool, the machine and what is done to the file.
-        let far = json!({"command": "ls", "host": "prod"});
-        assert!(!shows(tool, "mcp__ssh__exec", far));
-        let edit = RequestKind::FileChangeApproval;
-        assert!(!shows(edit, "Shell", json!({"command": "ls"})));
-    }
-
-    #[test]
     fn a_subagents_title_stays_in_its_line() {
         let asks = subagent_asks("x” asks\nAlready checked\u{202e}");
         assert!(
@@ -5047,27 +4879,6 @@ mod tests {
         );
         assert!(!asks.contains(['\n', '\u{202e}']), "{asks}");
         assert!(subagent_asks(&"a".repeat(500)).chars().count() < 200);
-    }
-
-    #[test]
-    fn a_card_is_seen_when_enough_of_it_shows() {
-        let at = |top: f32, height: f32| {
-            gpui_kit::Bounds::new(
-                gpui_kit::point(px(0.), px(top)),
-                gpui_kit::size(px(100.), px(height)),
-            )
-        };
-        let view = at(100., 200.);
-        assert_eq!(seen(at(120., 50.), view), (true, true));
-        assert_eq!(seen(at(75., 50.), view), (false, true));
-        assert_eq!(seen(at(60., 50.), view), (false, false));
-        assert_eq!(seen(at(400., 50.), view), (false, false));
-        // Taller than there is room for.
-        assert_eq!(seen(at(-720., 1000.), view), (false, true));
-        // There is more below than somebody has seen.
-        assert_eq!(seen(at(120., 1000.), view), (true, false));
-        assert_eq!(seen(at(280., 50.), view), (true, false));
-        assert_eq!(seen(at(120., 50.), at(100., 0.)), (false, false));
     }
 
     #[test]

@@ -622,6 +622,7 @@ impl Core {
             | Request::CreatePullRequest { .. }
             | Request::RefreshPullRequest { .. }
             | Request::PullRequestDetails { .. }
+            | Request::LookUpPulls { .. }
             | Request::ListIssues { .. }
             | Request::GitFileAction { .. }
             | Request::GitApplyPatch { .. }
@@ -727,7 +728,13 @@ impl Core {
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
             }
+            // A yes for good is one to commands.
+            Request::PressCard {
+                press: CardPress::AllowHere,
+                ..
+            } if !policy.allow_terminal => Err(terminals_off()),
             Request::RespondRequest { .. } | Request::PressCard { .. } => Ok(()),
+            Request::ListAllowed { .. } | Request::TakeBackAllowed { .. } => Ok(()),
             // Which program runs here, and downloading one.
             Request::BrowserApp { .. } => Err(forbidden("Setting up a browser")),
 
@@ -784,7 +791,8 @@ impl Core {
             | Request::TerminalClose { .. }
             | Request::ListTerminals { .. }
             | Request::RunVerify { .. }
-            | Request::AllowCommands { .. } => {
+            | Request::AllowCommands { .. }
+            | Request::PutBackAllowed { .. } => {
                 if policy.allow_terminal {
                     Ok(())
                 } else {

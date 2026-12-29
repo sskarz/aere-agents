@@ -9,6 +9,7 @@ mod agent_setup;
 mod agent_updates;
 mod agent_versions;
 mod allowed_commands;
+mod allowed_here;
 mod automations;
 mod browser;
 mod browser_app;
@@ -21,6 +22,7 @@ mod forks;
 mod handoff;
 mod item_pages;
 mod limits;
+mod named_pulls;
 mod pages;
 mod plan_use;
 mod ports;
@@ -354,6 +356,7 @@ pub struct Core {
     worktree_lock: tokio::sync::Mutex<()>,
     /// Which threads' pull requests are followed, and when each is due.
     pull_requests: pull_requests::PullRequests,
+    named_pulls: named_pulls::NamedPulls,
     /// Live config (starts as `opts.config`; replaced on reload).
     config: std::sync::RwLock<loft_config::Config>,
     /// Live login environment (starts as `opts.env`; refreshed asynchronously
@@ -387,6 +390,7 @@ pub struct Core {
     /// what agents may take from its files, kept
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
+    allowed_here: Mutex<allowed_here::AllowedHere>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
@@ -614,6 +618,7 @@ impl Core {
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
+            named_pulls: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
             env: std::sync::RwLock::new(setups.with_own()),
             setups,
@@ -626,6 +631,7 @@ impl Core {
             plan_use: Default::default(),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
+            allowed_here: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
@@ -3079,6 +3085,9 @@ impl Core {
                 self.git_file_action(&thread_id, &path, action).await?;
                 Ok(Response::Ok)
             }
+            Request::LookUpPulls { thread_id, pulls } => {
+                self.look_up_pulls(&thread_id, pulls).await
+            }
             Request::PullRequestDetails { thread_id } => Ok(Response::PullRequestDetails {
                 details: self.pull_request_details(&thread_id).await?,
             }),
@@ -3179,6 +3188,28 @@ impl Core {
                 self.allow_commands(&project_id, commands)?;
                 Ok(Response::Ok)
             }
+            Request::ListAllowed { project_id } => {
+                self.project(&project_id)?;
+                Ok(Response::Allowed {
+                    allowed: self.allowed_in(&project_id),
+                })
+            }
+            Request::TakeBackAllowed {
+                project_id,
+                allowed,
+            } => {
+                self.project(&project_id)?;
+                self.take_back_here(&project_id, &allowed)?;
+                Ok(Response::Ok)
+            }
+            Request::PutBackAllowed {
+                project_id,
+                allowed,
+                at,
+            } => {
+                self.allow_here(&project_id, allowed, Some(at))?;
+                Ok(Response::Ok)
+            }
         }
     }
 
@@ -3251,6 +3282,7 @@ impl Core {
             self.delete_thread(&t.id).await?;
         }
         self.forget_notes(&project).await?;
+        self.forget_allowed_here(id)?;
         // (Its chats are gone already: this is no reason to keep it.)
         if let Err(err) = self.forget_artifacts(&project, false).await {
             tracing::warn!(project = %id, err = %err.message, "its artifacts stay");

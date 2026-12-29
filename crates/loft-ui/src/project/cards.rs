@@ -3,13 +3,14 @@
 //! the person, who can answer it right there. Titles, reports and questions are an agent's words: shown as such, never followed.
 
 use crate::ask::AskForm;
+use crate::ask::sheet::{paper, points};
 use crate::items::{Who, news_line, news_name, plain};
 use crate::store::{AppStore, Row, ThreadState};
 use crate::theme::Palette;
 use aere_inbox::{AwayLine, NOT_ALL, Piece};
 use aere_wire::{CardKind, Id};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
     InteractiveText, IntoElement, ParentElement as _, SharedString,
@@ -25,9 +26,8 @@ use serde::Deserialize as _;
 
 /// How many threads the line about what the person missed names before "+5 more".
 const AWAY_PARTS: usize = 3;
-/// A title on a card, and a permission's words, at the longest. The engine keeps them shorter.
+/// A title on a card at the longest. The engine keeps them shorter.
 const TITLE_CHARACTERS: usize = 200;
-const TOOL_CHARACTERS: usize = 400;
 /// More lines than these are run together.
 const MOST_LINES: usize = 12;
 
@@ -62,7 +62,12 @@ pub(crate) fn request_of(item: &Item) -> Option<(RequestId, bool)> {
 }
 
 pub(crate) enum Wants {
-    Permission { tool: String, kind: String },
+    Permission {
+        tool: String,
+        kind: String,
+        offers_always: bool,
+        no_always: Option<String>,
+    },
     Question(Box<aere_wire::Question>),
 }
 
@@ -71,7 +76,7 @@ impl Wants {
     pub fn words(&self) -> &'static str {
         match self {
             Self::Question(_) => "Has a question",
-            Self::Permission { tool, kind } => match kind.as_str() {
+            Self::Permission { tool, kind, .. } => match kind.as_str() {
                 "plan" => "Has a plan for you",
                 "secret" => "Needs a secret",
                 "edit" => "Wants to change files",
@@ -98,13 +103,19 @@ impl Asks {
                 request: id,
                 tool,
                 tool_kind: kind,
+                offers_always,
+                no_always,
                 answer,
-                ..
             } => Some(Self {
                 thread: ThreadId(plain_id(thread)),
                 title: thread_title,
                 request: request(&id)?,
-                wants: Wants::Permission { tool, kind },
+                wants: Wants::Permission {
+                    tool,
+                    kind,
+                    offers_always,
+                    no_always,
+                },
                 answer,
             }),
             CardKind::Question {
@@ -339,29 +350,98 @@ fn answered(
     answer: &str,
     p: &Palette,
 ) -> AnyElement {
-    let asked = match &asks.wants {
-        Wants::Permission { tool, .. } => {
-            let tool = tool.strip_suffix(NOT_ALL).unwrap_or(tool);
-            crate::command_text::line(tool, TOOL_CHARACTERS)
-        }
-        Wants::Question(question) => one_line(&question.text, TOOL_CHARACTERS),
-    };
-    let name = news_name(who(there, &asks.thread, &asks.title, ":"), item, store, p);
-    quiet(p)
-        .child(name.flex_none().max_w(gpui_kit::relative(0.4)))
-        .child(div().min_w_0().truncate().child(asked))
+    div()
+        .relative()
+        .rounded(px(14.))
+        .bg(p.muted)
+        .px(px(16.))
+        .py(px(12.))
+        .child(words(
+            &one_line(answer, TITLE_CHARACTERS),
+            there,
+            asks,
+            None,
+            p,
+        ))
         .child(
-            div()
-                .flex_none()
-                .max_w(gpui_kit::relative(0.4))
-                .truncate()
-                .text_color(p.foreground)
-                .child(one_line(answer, TITLE_CHARACTERS)),
+            h_flex()
+                .pt(px(8.))
+                .child(view_thread(store, item, asks, "View thread").secondary()),
         )
         .into_any_element()
 }
 
-/// A permission somebody waits for, or a secret. The card allows only what it shows all of.
+/// "Needs you · t3 · Fix the grid", what the thread asks, and why it can't be allowed for good.
+fn words(
+    first: &str,
+    there: &AppStore,
+    asks: &Asks,
+    why: Option<String>,
+    p: &Palette,
+) -> gpui_kit::Div {
+    let asked = match &asks.wants {
+        Wants::Permission { tool, kind, .. } => permission_words(tool, kind),
+        Wants::Question(question) => in_sight(&question.text),
+    };
+    v_flex()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            div()
+                .truncate()
+                .text_size(points(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.muted_foreground)
+                .child(format!("{first} \u{b7} {}", asks.who(there))),
+        )
+        .child(div().min_w_0().text_size(points(14.)).child(asked))
+        .children(why.map(|why| {
+            let line = div();
+            #[cfg(all(test, feature = "test-support"))]
+            let line = line.debug_selector(|| "card why not".to_owned());
+            line.text_size(points(13.))
+                .text_color(p.muted_foreground)
+                .child(why)
+        }))
+}
+
+/// "Run: npm test", as the engine wrote it. What an agent wrote can't hide in it.
+fn permission_words(tool: &str, kind: &str) -> String {
+    // The engine marks one that isn't whole with a word at its end.
+    let (tool, is_whole) = match tool.strip_suffix(NOT_ALL) {
+        Some(start) => (start.trim_end_matches(" (more)"), false),
+        None => (tool, true),
+    };
+    let more = if is_whole { "" } else { "\u{2026}" };
+    let shown = crate::command_text::shown(tool);
+    match (kind, tool.strip_prefix(RUN)) {
+        ("plan", _) => "Approve its plan".to_owned(),
+        ("secret", _) => shown,
+        (_, Some(command)) => {
+            let command = crate::command_text::shown(command);
+            format!("Run commands: {command}{more}")
+        }
+        _ => format!("{shown}{more}"),
+    }
+}
+
+/// Opens the thread the card is about.
+fn view_thread(store: &Entity<AppStore>, item: &Item, asks: &Asks, words: &'static str) -> Button {
+    let (store, id) = (store.clone(), asks.thread.clone());
+    let button = Button::new(SharedString::from(format!("card-view-{}", item.id)));
+    #[cfg(all(test, feature = "test-support"))]
+    let button = button.debug_selector(|| "card View".to_owned());
+    button
+        .cursor_pointer()
+        .label(words)
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            store.update(cx, |s, cx| s.select_thread(id, cx));
+        })
+}
+
+/// A permission somebody waits for, or a secret. The card allows only what it shows all of; or, for good, all that is like it in this
+/// project, where the engine says that this would hold.
 fn waits(
     store: &Entity<AppStore>,
     there: &AppStore,
@@ -371,29 +451,21 @@ fn waits(
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
-    let (tool, may_allow, may_deny) = match &asks.wants {
-        Wants::Permission { tool, kind } => {
+    let (may_allow, always, why, is_plan) = match &asks.wants {
+        Wants::Permission {
+            tool,
+            kind,
+            offers_always,
+            no_always,
+        } => {
             let is_shown = kind != "plan" && kind != "secret";
             let whole = is_shown && !tool.ends_with(NOT_ALL);
-            let shown = match tool.strip_suffix(NOT_ALL) {
-                // The engine marks the same with a word at its end.
-                Some(start) => format!("{}…", start.trim_end_matches(" (more)")),
-                None => tool.clone(),
-            };
-            (shown, whole, true)
+            let why = no_always.as_deref().map(in_sight);
+            (whole, is_shown && *offers_always, why, kind == "plan")
         }
-        Wants::Question(question) => (in_sight(&question.text), false, false),
+        Wants::Question(_) => (false, false, None, false),
     };
-    let is_command = tool.starts_with(RUN);
-    let body = crate::command_text::shown(tool.strip_prefix(RUN).unwrap_or(&tool));
-    let headline = match (&asks.wants, is_command) {
-        (Wants::Permission { .. }, true) => "Run this command?",
-        (Wants::Permission { kind, .. }, _) if kind == "edit" => "Change files?",
-        (Wants::Permission { kind, .. }, _) if kind == "plan" => "Has a plan for you",
-        (Wants::Permission { kind, .. }, _) if kind == "secret" => "Needs a secret",
-        (Wants::Permission { .. }, _) => "Use this tool?",
-        (Wants::Question(_), _) => "Has a question",
-    };
+    let is_permission = matches!(asks.wants, Wants::Permission { .. });
     let press = |press: CardPress| {
         let (store, project) = (store.clone(), model.thread.project_id.clone());
         let (thread, request) = (asks.thread.clone(), asks.request.clone());
@@ -412,85 +484,52 @@ fn waits(
         let button = Button::new(SharedString::from(format!("card-{what}-{}", item.id)));
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(move || format!("card {what}"));
-        button.cursor_pointer().label(what)
+        button.cursor_pointer().tab_stop(false).label(what)
+    };
+    let view = match is_plan {
+        true => view_thread(store, item, asks, "Read the plan").primary(),
+        false if may_allow => view_thread(store, item, asks, "View thread").secondary(),
+        false => view_thread(store, item, asks, "View thread").primary(),
     };
     let buttons = h_flex()
-        .gap_2()
+        .pt(px(8.))
+        .gap(px(6.))
         .flex_wrap()
-        .justify_end()
-        .when(may_deny, |d| {
+        .when(may_allow, |d| {
+            let allow = button("Allow once").primary();
+            d.child(allow.on_click(press(CardPress::AllowOnce)))
+        })
+        .when(always, |d| {
+            let allow = button("Always allow in this project").secondary();
+            d.child(allow.on_click(press(CardPress::AllowHere)))
+        })
+        .when(is_permission && !is_plan, |d| {
             d.child(button("Deny").secondary().on_click(press(CardPress::Deny)))
         })
-        .child(if may_allow {
-            button("Allow Once")
-                .primary()
-                .on_click(press(CardPress::AllowOnce))
-        } else {
-            let (store, id) = (store.clone(), asks.thread.clone());
-            button("Open").primary().on_click(move |_, _, cx| {
-                let id = id.clone();
-                store.update(cx, |s, cx| s.select_thread(id, cx));
-            })
-        });
-    let thread = there.workspace.thread(&asks.thread);
-    let agent = thread.map(|t| t.harness.as_str().to_owned());
-    // Where it would run: the thread's own folder isn't on this page otherwise.
-    let place = (thread.filter(|_| is_command)).and_then(|thread| {
-        let (icon, name) = crate::workspace::place_of(thread, there);
-        let icon = gpui_kit::component::Icon::new(icon).with_size(px(14.));
-        let name = one_line(&name?, TITLE_CHARACTERS);
-        Some((icon, name))
-    });
-    let mut who = who(there, &asks.thread, &asks.title, "");
-    who.name = asks.who(there).into();
-    h_flex()
+        .child(view);
+    div()
         .relative()
+        .child(paper(p))
         .child(crate::just_came::guard(store, &asks.request, cx))
-        .p(px(18.))
-        .gap(px(14.))
-        .flex_wrap()
-        .items_end()
-        .justify_end()
-        .child(crate::ink::sheet(p.red, p))
+        .child(
+            // Red is for what waits on the person.
+            div()
+                .absolute()
+                .left(px(5.5))
+                .top(px(14.))
+                .bottom(px(14.))
+                .w(px(2.5))
+                .rounded_full()
+                .bg(p.red),
+        )
         .child(
             v_flex()
-                .flex_1()
-                .min_w(px(240.))
-                .gap(px(7.))
-                .child(
-                    h_flex()
-                        .gap(px(9.))
-                        .items_center()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .children(agent.map(|agent| crate::brand::agent_logo(&agent, px(17.), p)))
-                        .child(news_name(who, item, store, p).min_w_0())
-                        .children(place.map(|(icon, name)| {
-                            h_flex()
-                                .min_w_0()
-                                .gap(px(5.))
-                                .items_center()
-                                .child(icon)
-                                .child(div().min_w_0().truncate().child(name))
-                        })),
-                )
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
-                .child(
-                    div()
-                        .min_w_0()
-                        .when(is_command, |d| {
-                            d.px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(6.))
-                                .bg(p.muted)
-                                .font_family(p.mono.clone())
-                                .text_size(p.mono_size)
-                        })
-                        .when(!is_command, |d| d.text_sm().text_color(p.muted_foreground))
-                        .child(body),
-                ),
+                .relative()
+                .px(px(16.))
+                .py(px(12.))
+                .child(words("Needs you", there, asks, why, p))
+                .child(buttons),
         )
-        .child(buttons)
         .into_any_element()
 }
 

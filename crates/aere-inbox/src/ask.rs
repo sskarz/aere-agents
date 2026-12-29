@@ -27,9 +27,14 @@ pub enum Wants {
         kind: String,
         /// "Always allow in this project" would hold for it.
         offers_always: bool,
+        /// Why it isn't offered, where it otherwise would be.
+        no_always: Option<String>,
     },
     Question(Question),
 }
+
+/// Kinds that are allowed for good as a whole: all changes to the project's files, not this one.
+const WHOLE_KINDS: [&str; 4] = ["read", "search", "edit", "memory"];
 
 /// What a permission's words end with where a card doesn't say all there is to allow: it takes only a no.
 pub const NOT_ALL: &str = " (not all of it: read it in the thread)";
@@ -42,6 +47,7 @@ impl Wants {
                 tool,
                 kind,
                 offers_always,
+                no_always,
             } => {
                 let line = single_line(&tool, TOOL_CHARACTERS);
                 let kind = single_line(&kind, 40);
@@ -52,12 +58,16 @@ impl Wants {
                     // Its end, or a second line, could be the part that matters.
                     format!("{line}{NOT_ALL}")
                 };
-                let offers_always = offers_always && is_whole;
+                // Such a yes isn't about what this card leaves out.
+                let offers_always =
+                    offers_always && (is_whole || WHOLE_KINDS.contains(&kind.as_str()));
+                let no_always = no_always.map(|why| single_line(&why, 200));
                 (
                     Self::Permission {
                         tool,
                         kind,
                         offers_always,
+                        no_always,
                     },
                     is_whole,
                 )
@@ -205,7 +215,9 @@ impl Ask {
         match (&self.wants, press) {
             (Wants::Permission { .. }, Press::Deny) => Some(Reply::Deny),
             (Wants::Permission { .. }, Press::AllowOnce) if shows_all => Some(Reply::AllowOnce),
-            (Wants::Permission { .. }, Press::AllowHere) if shows_all && self.offers_always => {
+            (Wants::Permission { kind, .. }, Press::AllowHere)
+                if self.offers_always && (shows_all || WHOLE_KINDS.contains(&kind.as_str())) =>
+            {
                 Some(Reply::AllowHere)
             }
             (Wants::Question(_), Press::Skip) => Some(Reply::Skip),
@@ -232,6 +244,7 @@ impl Ask {
                 tool,
                 kind,
                 offers_always,
+                no_always,
             } => CardKind::Permission {
                 thread,
                 thread_title,
@@ -239,6 +252,7 @@ impl Ask {
                 tool: tool.clone(),
                 tool_kind: kind.clone(),
                 offers_always: *offers_always,
+                no_always: no_always.clone().filter(|_| answer.is_none()),
                 answer,
             },
             Wants::Question(question) => CardKind::Question {

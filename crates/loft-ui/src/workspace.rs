@@ -637,7 +637,9 @@ impl WorkspaceView {
                 ..
             } => self.show_artifact(thread_id, artifact_id, window, cx),
             // (The project's own tabs hear of these.)
-            StoreEvent::ArtifactsChanged { .. } | StoreEvent::NotesChanged { .. } => {}
+            StoreEvent::ArtifactsChanged { .. }
+            | StoreEvent::NotesChanged { .. }
+            | StoreEvent::AllowedChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
                 self.open_panel();
                 let (t, i) = (thread_id.clone(), item_id.clone());
@@ -2676,9 +2678,24 @@ impl WorkspaceView {
         just_came.borrow_mut().is_enter_of_before(now)
     }
 
-    /// ⌘↩ in the composer: with nothing typed and an approval open, approve
-    /// it; otherwise send what's typed into the running turn right away.
-    fn steer_or_approve(
+    /// Whether the message box holds nothing that would be sent.
+    fn is_box_empty(
+        &self,
+        thread_id: &ThreadId,
+        composer: &Entity<TextareaState>,
+        cx: &App,
+    ) -> bool {
+        composer.read(cx).value().trim().is_empty()
+            && !self.is_dictating(thread_id)
+            && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
+            && self.pasted.get(thread_id).is_none_or(|p| p.is_empty())
+            && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
+            && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty())
+            && self.diff_notes.get(thread_id).is_none_or(|n| n.is_empty())
+    }
+
+    /// ⌘↩ in the composer: send what's typed into the running turn right away.
+    fn steer(
         &mut self,
         thread_id: &ThreadId,
         composer: &Entity<TextareaState>,
@@ -2686,20 +2703,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.is_enter_of_before(cx) {
-            return;
-        }
-        let empty = composer.read(cx).value().trim().is_empty()
-            && !self.is_dictating(thread_id)
-            && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
-            && self.pasted.get(thread_id).is_none_or(|p| p.is_empty())
-            && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
-            && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty())
-            && self.diff_notes.get(thread_id).is_none_or(|n| n.is_empty());
-        let asked = self
-            .selected_model(cx)
-            .is_some_and(|m| m.open_requests().next().is_some());
-        if empty && asked {
-            self.answer(loft_protocol::DecisionKind::AllowOnce, window, cx);
             return;
         }
         self.submit(thread_id, composer, window, cx, true);
@@ -2938,12 +2941,12 @@ impl WorkspaceView {
         }
         let store = self.store.read(cx);
         let asked = question_in(store.threads.get(thread_id)?.read(cx).model.as_ref()?)?;
+        let form = self.ask_forms.get(&asked.id)?;
         let just_came = store.requests_just_came.borrow();
         let now = cx.background_executor().now();
-        if !just_came.was_there_to_read(&asked.id, now) {
+        if !just_came.was_there_to_read(&form.read(cx).seen_as(), now) {
             return None;
         }
-        let form = self.ask_forms.get(&asked.id)?;
         if form.read(cx).is_sent() {
             return None;
         }
@@ -3510,38 +3513,23 @@ impl WorkspaceView {
             .unwrap_or(false)
     }
 
-    fn selected_model<'a>(
-        &self,
-        cx: &'a gpui_kit::App,
-    ) -> Option<&'a loft_client::model::ThreadModel> {
-        let store = self.store.read(cx);
-        let thread = store.threads.get(store.selected.as_ref()?)?;
-        thread.read(cx).model.as_ref()
-    }
-
-    /// The forms for `thread`'s open questions and plans, made as they
-    /// open; forms whose request closed are dropped.
-    fn ask_forms_for(
+    /// The form of what `thread`'s agent asks, when that is what is shown,
+    /// made as it opens; forms whose request closed are dropped.
+    fn ask_form_for(
         &mut self,
         thread: &Entity<ThreadState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<Entity<crate::ask::AskForm>> {
-        let (open, agent) = {
-            let state = thread.read(cx);
-            let Some(model) = state.model.as_ref() else {
-                return Vec::new();
-            };
-            let open: Vec<loft_protocol::RuntimeRequest> = model
-                .open_requests()
-                .filter(|r| crate::ask::is_form(r))
-                .cloned()
-                .collect();
-            (open, harness_name(&model.thread.harness))
-        };
+    ) -> Option<Entity<crate::ask::AskForm>> {
+        let model = thread.read(cx).model.as_ref()?;
+        let agent = harness_name(&model.thread.harness);
+        let request = crate::ask::first_open(model)
+            .filter(|request| crate::ask::is_form(request))
+            .cloned();
         // Drop forms whose request is no longer open anywhere.
         let store = self.store.read(cx);
         let mut unsent = Vec::new();
+        let mut left = Vec::new();
         self.ask_forms.retain(|id, form| {
             let form = form.read(cx);
             let thread_id = &form.request.thread_id;
@@ -3553,8 +3541,20 @@ impl WorkspaceView {
             if !is_open && let Some(words) = form.said_in_vain() {
                 unsent.push((thread_id.clone(), words));
             }
+            if !is_open {
+                let (typed, has_keys) = form.unsent(window, cx);
+                left.push((thread_id.clone(), typed, has_keys));
+            }
             is_open
         });
+        // Who typed or answered there goes on with the next one, or in the
+        // message box.
+        let mut takes_keys = false;
+        for (thread_id, typed, has_keys) in left {
+            let is_next = has_keys && request.as_ref().is_some_and(|r| r.thread_id == thread_id);
+            takes_keys |= is_next;
+            self.goes_on_in_composer(&thread_id, typed, has_keys && !is_next, window, cx);
+        }
         if !unsent.is_empty() {
             let store = self.store.clone();
             cx.defer(move |cx| {
@@ -3566,81 +3566,25 @@ impl WorkspaceView {
                 });
             });
         }
-        let mut forms = Vec::new();
-        for req in open {
-            let form = match self.ask_forms.get(&req.id) {
-                Some(f) => f.clone(),
-                None => {
-                    let store = self.store.clone();
-                    let id = req.id.clone();
-                    let composer = self.composers.get(&req.thread_id);
-                    let has_words = composer.is_some_and(|composer| {
-                        let composer = composer.read(cx);
-                        let focus = gpui_kit::Focusable::focus_handle(composer, cx);
-                        focus.is_focused(window) && !composer.value().is_empty()
-                    });
-                    let just_came = store.read(cx).requests_just_came.clone();
-                    let now = cx.background_executor().now();
-                    let takes_keys = !has_words && !just_came.borrow().is_typing(now);
-                    let f = cx.new(|cx| {
-                        crate::ask::AskForm::new(req, store, agent, takes_keys, window, cx)
-                    });
-                    self.ask_forms.insert(id, f.clone());
-                    f
-                }
-            };
-            forms.push(form);
+        let request = request?;
+        if let Some(form) = self.ask_forms.get(&request.id) {
+            return Some(form.clone());
         }
-        forms
-    }
-
-    /// A shortcut answers the one request that is open and on the screen.
-    /// With several, it can't say which it is for: the buttons do.
-    fn answer(
-        &mut self,
-        decision: loft_protocol::DecisionKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use gpui_kit::component::WindowExt as _;
-        // The card is drawn, but behind something.
-        if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
-            return;
-        }
-        // What has the keys is somebody else's page, or a device: the key is
-        // for that, and may have been asked for there. Or it is a note or a
-        // comment that is being written.
-        let elsewhere = [
-            crate::panel::page::KEY_CONTEXT,
-            crate::panel::device::KEY_CONTEXT,
-            crate::project::KEY_CONTEXT,
-        ];
-        let within = window.context_stack();
-        if (within.iter()).any(|at| elsewhere.iter().any(|name| at.contains(name))) {
-            cx.propagate();
-            return;
-        }
-        let on_screen = self.store.read(cx).requests_on_screen.clone();
-        let Some(req) = self
-            .selected_model(cx)
-            .and_then(|m| m.request_for_key(&on_screen.borrow(), decision))
-            .cloned()
-        else {
-            return;
-        };
-        let just_came = self.store.read(cx).requests_just_came.clone();
+        let store = self.store.clone();
+        let id = request.id.clone();
+        let composer = self.composers.get(&request.thread_id);
+        let has_words = composer.is_some_and(|composer| {
+            let composer = composer.read(cx);
+            let focus = gpui_kit::Focusable::focus_handle(composer, cx);
+            focus.is_focused(window) && !composer.value().is_empty()
+        });
+        let just_came = store.read(cx).requests_just_came.clone();
         let now = cx.background_executor().now();
-        if just_came.borrow_mut().ignores_key(&req.id, now) {
-            return;
-        }
-        // Questions and plans answer through their form (the answers, the
-        // feedback typed).
-        if let Some(form) = self.ask_forms.get(&req.id).cloned() {
-            form.update(cx, |f, cx| f.decide(decision, cx));
-            return;
-        }
-        self.store
-            .update(cx, |s, cx| s.respond(req.thread_id, req.id, decision, cx));
+        let takes_keys = takes_keys || (!has_words && !just_came.borrow().is_typing(now));
+        let form =
+            cx.new(|cx| crate::ask::AskForm::new(request, store, agent, takes_keys, window, cx));
+        self.ask_forms.insert(id, form.clone());
+        Some(form)
     }
 
     /// Add Project: the folder browser, or on another computer (whose
@@ -5213,7 +5157,17 @@ impl WorkspaceView {
         let fork_bar = fork_parent.map(|parent| self.fork_bar(parent, p, cx));
         let turn_map = self.turn_map(&thread, p, cx);
         let find_bar = self.find_bar(&thread.read(cx).id.clone(), p, window, cx);
-        let ask_forms = self.ask_forms_for(&thread, window, cx);
+        let ask_form = self.ask_form_for(&thread, window, cx);
+        // A question comes in the place of an empty message box.
+        let is_empty = self.is_box_empty(&thread.read(cx).id, &composer, cx);
+        let stands_for_box = ask_form.as_ref().is_some_and(|form| {
+            let takes_it = form.update(cx, |form, _| form.meets_box(is_empty));
+            let box_focus = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
+            if takes_it && box_focus.is_focused(window) {
+                form.update(cx, |form, cx| form.take_keys(window, cx));
+            }
+            form.read(cx).stands_for_box()
+        });
         let state = thread.read(cx);
         let Some(model) = state.model.as_ref() else {
             return v_flex()
@@ -5229,38 +5183,10 @@ impl WorkspaceView {
         // The empty composer shows the agent's suggested next message.
         let offers_suggestion =
             !running && suggestion(&model.thread).is_some() && composer.read(cx).value().is_empty();
-        // Open approvals whose card isn't on screen (a background subagent's
-        // step, or a step inside folded work) are pinned above the composer.
-        // Only these two kinds of rows draw one.
-        // (A walk through the whole chat: only when something is open.)
-        let rows = match model.open_requests().next() {
-            Some(_) => state.rows.as_slice(),
-            None => &[],
-        };
-        let shown_items: std::collections::HashSet<usize> = rows
-            .iter()
-            .flat_map(|r| match r {
-                crate::store::Row::ToolGroup { members } => members.clone(),
-                crate::store::Row::WorkStep {
-                    reasoning, tools, ..
-                } => reasoning
-                    .iter()
-                    .copied()
-                    .chain(tools.iter().copied())
-                    .collect(),
-                _ => vec![],
-            })
-            .collect();
-        let pinned: Vec<AnyElement> = model
-            .open_requests()
+        // What the agent wants to be allowed stands above the message box, a
+        // card at a time. (Its step's line only says that it waits.)
+        let permission = crate::ask::first_open(model)
             .filter(|req| !crate::ask::is_form(req))
-            .filter(|req| {
-                let ix = req
-                    .item_id
-                    .as_ref()
-                    .and_then(|id| model.items.iter().position(|i| &i.id == id));
-                ix.is_none_or(|ix| !shown_items.contains(&ix))
-            })
             .map(|req| {
                 // Say whose request it is when a subagent asks.
                 let from = req
@@ -5288,27 +5214,27 @@ impl WorkspaceView {
                             ))
                             .child(crate::items::subagent_asks(&title))
                     }))
-                    .child(crate::items::approval_card(
+                    .child(crate::ask::permission::card(
                         req,
-                        model.only_open_request().is_some(),
                         &self.store,
                         p,
                         &model.thread.cwd,
                         &model.thread.harness,
+                        window.viewport_size().height * 0.4,
                         cx,
                     ))
                     .into_any_element()
-            })
-            .collect();
+            });
         let pinned_id = (model.open_requests().next()).map_or(String::new(), |r| r.id.to_string());
-        let pinned: Vec<AnyElement> = ask_forms
-            .into_iter()
-            .map(|f| f.into_any_element())
-            .chain(pinned)
-            .collect();
-        let asked = model.open_requests().count();
-        let waiting = pinned.is_empty() && asked > 0;
-        let pinned: Vec<AnyElement> = (pinned.into_iter())
+        let asks = crate::ask::first_open(model).is_some_and(|req| !req.is_ask_person());
+        // (A question and a permission have their own scrolling and shadow.)
+        let (question, form) = match ask_form {
+            Some(form) if form.read(cx).request.kind != loft_protocol::RequestKind::Secret => {
+                (Some(form), None)
+            }
+            form => (None, form),
+        };
+        let pinned: Vec<AnyElement> = (form.map(|form| form.into_any_element()).into_iter())
             .chain(crate::picks_up::low_card(model, &self.store, p))
             .collect();
         // Nothing said yet, and nothing waiting to be.
@@ -5381,7 +5307,7 @@ impl WorkspaceView {
             let typed = composer.read(cx).value().chars().count();
             let now = chrono::Utc::now().timestamp_millis();
             aere_cue::News {
-                below: !pinned.is_empty(),
+                below: !pinned.is_empty() || question.is_some() || permission.is_some(),
                 ..crate::cue::news(model, empty, there, typed, now)
             }
         });
@@ -5649,6 +5575,14 @@ impl WorkspaceView {
                             // As wide as the words over it.
                             .max_w(p.content_width - px(2. * side_pad))
                             .gap_1()
+                            // A press on Esc says no to what waits, and stops.
+                            .when(asks, |d| {
+                                d.on_action(cx.listener(
+                                    |this, _: &gpui_kit::component::input::Escape, _, cx| {
+                                        this.interrupt(cx)
+                                    },
+                                ))
+                            })
                             // Cue looks over whatever is on top here.
                             .children(cue.is_some().then(|| self.cue.read(cx).edge()))
                             .when(!pinned.is_empty(), |d| {
@@ -5659,23 +5593,11 @@ impl WorkspaceView {
                                     cards: pinned,
                                 })
                             })
-                            // The card that asks is further up, or one of
-                            // several may be.
-                            .when(waiting && (!following || asked > 1), |d| {
-                                d.child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .px_2()
-                                        .pb_1()
-                                        .text_sm()
-                                        .text_color(p.red)
-                                        .child(Icon::new(IconName::ShieldCheck).small())
-                                        .child(match asked {
-                                            1 => "Waiting for your approval".to_owned(),
-                                            n => format!("Waiting for {n} approvals"),
-                                        }),
-                                )
-                            })
+                            .children(permission.map(|card| div().pb(px(8.)).child(card)))
+                            .children(question.map(|question| {
+                                let room = if stands_for_box { px(0.) } else { px(8.) };
+                                div().pb(room).child(question)
+                            }))
                             .children(
                                 self.completion
                                     .as_ref()
@@ -5692,6 +5614,8 @@ impl WorkspaceView {
                             .child(
                                 v_flex()
                                     .id("composer-card")
+                                    .when(stands_for_box, |d| d.hidden())
+                                    .map(crate::ask::shown_as_box)
                                     .relative()
                                     .p(px(10.))
                                     .gap_2()
@@ -5827,9 +5751,7 @@ impl WorkspaceView {
                                                 let composer = composer.clone();
                                                 cx.listener(
                                                     move |this, _: &SteerMessage, window, cx| {
-                                                        this.steer_or_approve(
-                                                            &id, &composer, window, cx,
-                                                        );
+                                                        this.steer(&id, &composer, window, cx);
                                                     },
                                                 )
                                             })
@@ -6572,7 +6494,6 @@ impl Render for WorkspaceView {
         self.sync_sides(cx);
         // The cards this frame draws say so again.
         let store = self.store.read(cx);
-        store.requests_on_screen.borrow_mut().clear();
         let now = cx.background_executor().now();
         store.requests_just_came.borrow_mut().next_frame(now);
         let p = Palette::of(cx);
@@ -6912,15 +6833,6 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ApproveOnce, window, cx| {
-                this.answer(loft_protocol::DecisionKind::AllowOnce, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ApproveSession, window, cx| {
-                this.answer(loft_protocol::DecisionKind::AllowSession, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &DenyRequest, window, cx| {
-                this.answer(loft_protocol::DecisionKind::Deny, window, cx)
-            }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.toggle_panel(cx);
                 cx.notify();

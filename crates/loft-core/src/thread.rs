@@ -12,6 +12,7 @@ mod low_usage_tests;
 
 use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
+use crate::allowed_here::{self, Here};
 use crate::forks::harness_display;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
@@ -21,11 +22,11 @@ use loft_harness::{
     SessionHandle, TurnInput,
 };
 use loft_protocol::{
-    AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
-    HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LeftAgent,
-    LeftStage, LimitStop, MessageFrom, PermissionMode, QueuedMessage, RequestId, RequestKind,
-    RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole, ThreadStatus, Turn,
-    TurnId, TurnStatus, Writer,
+    Allowed, AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event,
+    ForkKind, HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus,
+    LeftAgent, LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode, QueuedMessage,
+    RequestId, RequestKind, RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole,
+    ThreadStatus, ToolKind, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -3112,6 +3113,36 @@ impl ThreadActor {
         Ok(())
     }
 
+    /// The person allowed this in the project for good: the agent hears a yes
+    /// at once, and the chat says so. Where that can't be said, they are
+    /// asked.
+    fn is_allowed_here(&self, what: &Allowed, request: &RuntimeRequest, native: &str) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let line = crate::agent_limits::one_line;
+        let text = format!(
+            "Allowed without asking (you said this project\u{2019}s threads may: {}): {}",
+            what.words(line),
+            line(&request.title, 120)
+        );
+        let level = NoticeLevel::Info;
+        let notice = ItemBody::Notice { level, text };
+        let said = self
+            .new_item(self.turn_id(), notice, ItemStatus::Completed)
+            .and_then(|item| self.core.commit(vec![Event::ItemUpserted { item }]));
+        if let Err(err) = said {
+            tracing::warn!(err = %err.message, "what is allowed can't be said in the chat");
+            return false;
+        }
+        let _ = session.commands.send(SessionCommand::Respond {
+            native_request_id: native.to_owned(),
+            decision: DecisionKind::AllowOnce,
+            reply: None,
+        });
+        true
+    }
+
     /// The person is asked, or nothing has changed.
     fn open_card(&mut self, request: RuntimeRequest, native: String) -> CoreResult<()> {
         let before = (self.thread.status, self.thread.updated_at_ms);
@@ -4587,7 +4618,7 @@ impl ThreadActor {
                 options,
                 related_item,
             } => {
-                let request = RuntimeRequest {
+                let mut request = RuntimeRequest {
                     id: RequestId::new(),
                     thread_id: self.thread.id.clone(),
                     turn_id: self.turn_id(),
@@ -4601,6 +4632,19 @@ impl ThreadActor {
                     opened_at_ms: now_ms(),
                     reply: None,
                 };
+                let here = self
+                    .core
+                    .here(&self.thread, &request)
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(err = %err.message, "what is allowed can't be looked up");
+                        Here::Ask
+                    });
+                if let Here::Yes(what) = &here
+                    && self.is_allowed_here(what, &request, &native_id)
+                {
+                    return Ok(());
+                }
+                allowed_here::say(&mut request, &here);
                 if let Err(err) = self.open_card(request, native_id.clone()) {
                     // Nobody will see it, and the agent waits for an answer.
                     if let Some(s) = &self.session {
@@ -5396,7 +5440,29 @@ impl ThreadActor {
             // to every window) hides what was typed as a secret.
             request.reply = Some(masked_reply(&request.questions(), reply));
         }
-        let mut events = vec![Event::RequestUpdated { request }];
+        // What the person answered stays in the chat, also where the agent has
+        // no step for its question.
+        let mut events = Vec::new();
+        let is_answer = decision.is_some_and(|d| d != DecisionKind::DenyAndStop);
+        if is_answer
+            && request.kind == RequestKind::Question
+            && request.item_id.is_none()
+            && !projects::is_ask_person(&request)
+        {
+            let body = ItemBody::ToolCall {
+                tool: "AskUserQuestion".into(),
+                tool_kind: ToolKind::Other,
+                title: request.title.clone(),
+                input: serde_json::json!({ "questions": request.questions() }),
+                output: None,
+                is_error: false,
+                images: Vec::new(),
+            };
+            let item = self.new_item(request.turn_id.clone(), body, ItemStatus::Completed)?;
+            request.item_id = Some(item.id.clone());
+            events.push(Event::ItemUpserted { item });
+        }
+        events.push(Event::RequestUpdated { request });
         // A browser tab handed to the person still waits for them.
         if self.requests.is_empty()
             && self.handovers == 0
