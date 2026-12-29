@@ -276,6 +276,16 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - One switch in Settings, `[ui] extras`, brings it back. The command bar and the keys reach all of it either way, and no code goes.
 - **Changeable:** the owner was told, and hasn't said yes or no yet.
 
+## Little, and never steering
+
+The owner's rule (12-29): nothing of ours makes an agent behave in a certain way, fills its context, or leans on more of a harness than it must, so that Aere lives on as agents and harnesses change. What we tell an agent says what there is, never how to work. Each piece is held to it, and each review looks for it.
+
+### 44. What every chat carries: `crates/loftd/src/mcp*.rs`, `docs/agent-tools.md`
+
+- agentloft's own tools are still given to every chat: 54 of them, about 13,500 tokens, and 1,125 of notes. Today's app carries about 1,480 in a plain chat.
+- The browser as two tools, a script and an act, and the handoff to the person; the rest stays callable inside the engine. Devices only as a line about the command line `agent-device`, while one is open. Automations and secrets as one short tool each, or only when asked for.
+- **Done when** a test holds each kind of chat to a limit of tokens, as `ContextBudgetUnitTests` does in today's app.
+
 ## New in today's app meanwhile
 
 What is added to today's app is added here too. Built already: the coordinator hears at once (`tells_at` in `crates/aere-inbox/src/inbox.rs`): 1 s after a thread is done when no other works, 5 s after a failure or a question, and at most 20 s while others work (`MAX_WAIT_FOR_OTHERS`).
