@@ -192,7 +192,7 @@ fn how_many_is_kept_within_the_limits() {
         COORDINATOR,
         "read_reports",
         json!({"last": 1000}),
-        Call::ReadReports { last: 20 },
+        Call::ReadReports { last: 100 },
     );
     reads(
         COORDINATOR,
@@ -441,10 +441,10 @@ fn a_plan_is_shown_whole() {
     );
     let one = |task: &str| json!({"agent": "claude", "task": task});
     let plan = |all: Vec<Value>| read(COORDINATOR, "propose_threads", json!({"threads": all}));
-    assert!(plan(vec![one("Go"); 6]).is_ok());
+    assert!(plan(vec![one("Go"); 40]).is_ok());
     assert_eq!(
-        plan(vec![one("Go"); 7]).unwrap_err().0,
-        "At most 6 threads in one plan."
+        plan(vec![one("Go"); 41]).unwrap_err().0,
+        "At most 40 threads in one plan."
     );
     let too_long = "Each thread needs a task (at most 1000 characters in a plan).";
     assert!(plan(vec![one(&"é".repeat(1_000))]).is_ok());

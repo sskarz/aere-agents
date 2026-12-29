@@ -280,8 +280,7 @@ fn start_thread() -> Tool {
     tool(
         Name::StartThread,
         Does::Change,
-        format!(
-            "Start a thread: another agent that works on this project at the same time as you. Use it when a request \
+        "Start a thread: another agent that works on this project at the same time as you. Use it when a request \
              has parts that can be done independently (a mockup and \
              a build, or several sites or stores): one thread per part, all started in the same turn, \
              then combine their reports. Work whose steps depend on each other goes to one thread. Do only a quick \
@@ -290,10 +289,8 @@ fn start_thread() -> Tool {
              message word for word, with `task` as your note (pass_on latest, the default if they wrote since your last \
              turn), or `task` alone (none). The person never sees `task`: write it so the thread needs nothing else \
              (its part, where, how to check, call report when done). \
-             The person answers its permission questions; you can't. At most \
-             {} threads at once. Returns the thread's id.",
-            limits::THREADS
-        ),
+             The person answers its permission questions; you can't. Returns the thread's id."
+        .to_owned(),
         Schema::object(
             [
                 (
@@ -335,9 +332,13 @@ const OTHER_PROJECTS: &str = "Or `project` (another Aere project's name) instead
 fn message_thread(is_coordinator: bool) -> Tool {
     let description = format!(
         "Message one thread; the person doesn't see it. A busy thread gets it when its turn ends; an \
-         asleep one wakes. Use it only if needed (a thread: only if your work needs it). Coordinator \
-         only: pass_on latest sends the person's latest message as theirs, `text` as your note. \
-         {}At most {} a minute; a repeat is dropped. {ROUTING}",
+         asleep one wakes. Use it only if {} pass_on latest sends the person's latest message as \
+         theirs, `text` as your note. {}At most {} a minute to each; a repeat is dropped. {ROUTING}",
+        if is_coordinator {
+            "needed."
+        } else {
+            "your work needs it. Coordinator only:"
+        },
         if is_coordinator { OTHER_PROJECTS } else { "" },
         limits::MESSAGES_A_MINUTE,
     );

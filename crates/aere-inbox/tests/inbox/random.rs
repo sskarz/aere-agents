@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use aere_inbox::{
-    Chat, Do, Event, Inbox, MAX_NOTES, MAX_WITHOUT_PERSON, Press, Reported, Settled, Shown, Step,
-    TurnEnd, Typed, Wants,
+    Chat, Do, Event, Inbox, MAX_REPORT_NOTES, MAX_WITHOUT_PERSON, Press, Reported, Settled, Shown,
+    Step, TurnEnd, Typed, Wants,
 };
 use aere_wire::{CardKind, Id, Question};
 
@@ -95,6 +95,7 @@ struct Run {
     /// This one has nothing that takes a note away again: lines are only left out when there are too many.
     is_simple: bool,
     told: usize,
+    left_out: usize,
     /// Nothing is killed any more.
     is_winding_up: bool,
 }
@@ -117,6 +118,7 @@ impl Run {
             is_rough: seed % 2 == 1,
             is_simple: seed.is_multiple_of(4),
             told: 0,
+            left_out: 0,
             is_winding_up: false,
         };
         run.disk.inbox = run.inbox.to_save().expect("it is new");
@@ -234,11 +236,14 @@ impl Run {
         assert!(!self.disk.is_busy, "it was busy");
         self.disk.is_busy = true;
         self.disk.since_person += 1;
-        assert!(self.disk.since_person <= MAX_WITHOUT_PERSON);
+        // Twice for each thread, and with each of those once for every other one that was at work beside it.
+        let most = MAX_WITHOUT_PERSON.max(2 * THREADS) * THREADS;
+        assert!(self.disk.since_person <= most);
 
         let lines = lines(text);
-        assert!(lines.len() <= MAX_NOTES);
+        assert!(lines.len() <= MAX_REPORT_NOTES);
         let some_left_out = lines[0].starts_with("- (older");
+        self.left_out += usize::from(some_left_out);
         let mut outcomes = Vec::new();
         for line in &lines {
             if let Some((start, outcome)) = line.split_once("Outcome: ") {
@@ -265,7 +270,7 @@ impl Run {
         }
         // Whatever isn't in the message still waits, or the message says that it was left out.
         if some_left_out && self.is_simple {
-            assert_eq!(lines.len(), MAX_NOTES, "there was room: {text}");
+            assert_eq!(lines.len(), MAX_REPORT_NOTES, "there was room: {text}");
         }
         for one in missing {
             match (self.hidden.contains(&one.0), some_left_out) {
@@ -349,6 +354,36 @@ impl Run {
         });
         if let Some(why) = why.filter(|_| self.random.one_in(2)) {
             self.goes_on(thread, why);
+        }
+    }
+
+    /// More happens while the coordinator is busy than it can be told of.
+    fn flood(&mut self) {
+        for _ in 0..MAX_REPORT_NOTES + 20 {
+            let threads = u32::try_from(self.world.threads.len()).expect("few");
+            if threads == 0 {
+                return;
+            }
+            let nth = self.random.below(threads) as usize;
+            let thread = *self.world.threads.iter().nth(nth).expect("one of them");
+            let for_person = false;
+            // Whatever is on its way arrives before.
+            self.finish();
+            self.inbox.hear(self.now, Event::CoordinatorBusy);
+            self.disk.is_busy = true;
+            self.world.running.insert(thread);
+            self.world.reported.remove(&thread);
+            self.hear(Event::TurnStarted { thread, for_person });
+            let why = self.word("flood");
+            if self.world.running.remove(&thread) {
+                self.world.ends.push((thread, why.clone()));
+            }
+            let (how, is_quiet) = (TurnEnd::Failed(why), false);
+            self.hear(Event::TurnEnded {
+                thread,
+                how,
+                is_quiet,
+            });
         }
     }
 
@@ -612,6 +647,10 @@ fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             run.person_writes();
         }
         run.anything();
+        // One in which nothing takes notes away, and a rough one.
+        if at == 300 && matches!(seed % 24, 4 | 7) {
+            run.flood();
+        }
     }
     run.wind_up();
     BTreeMap::from([
@@ -619,6 +658,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         ("reports", run.world.reports.len()),
         ("ends", run.world.ends.len()),
         ("answers", run.disk.answered.len()),
+        ("left out", run.left_out),
         ("restarts", usize::try_from(run.restarts).expect("few")),
     ])
 }
@@ -642,7 +682,8 @@ fn random_events_lose_nothing_and_repeat_nothing() {
     println!("{all:?}");
     if one.is_none() {
         assert!(
-            all.values().all(|count| *count > 150),
+            all.iter()
+                .all(|(what, count)| *count > if *what == "left out" { 5 } else { 150 }),
             "too little happened: {all:?}"
         );
     }

@@ -168,9 +168,9 @@ fn cards_wait_for_the_persons_first_message() {
 }
 
 #[test]
-fn no_more_than_sixty_cards_wait() {
+fn only_so_many_cards_wait() {
     let mut desk = Desk::empty();
-    for number in 0..70 {
+    for number in 0..MAX_CARDS as u32 + 10 {
         desk.start(number);
     }
     desk.person_wrote();

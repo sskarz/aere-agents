@@ -9,8 +9,11 @@ use crate::text::{fenced, quoted, single_line};
 
 /// Of a thread's words in one line.
 pub const NOTE_CHARACTERS: usize = 300;
-/// More lines than this don't wait: the oldest go, and the message says so.
-pub const MAX_NOTES: usize = 12;
+/// Past so many lines those about artifacts go: their cards are there.
+pub const MAX_NOTES: usize = 40;
+/// More lines than this don't wait at all: the oldest go, and the message says so. A project may have any number of threads, and what
+/// one of them reports isn't lost because the others do too.
+pub const MAX_REPORT_NOTES: usize = 400;
 
 /// Who started a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

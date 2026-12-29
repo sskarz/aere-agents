@@ -166,13 +166,12 @@ fn coordinator_role() -> String {
          working at the same time) with start_thread, one per independent part, all in the same turn, then combine \
          their reports for the person. Yourself, do only a quick answer, a few lookups in the project's files or \
          one small edit. First read the aere-projects skill. Parts are, for example, a mockup and a build, or several \
-         sites; work whose steps depend on each other goes to one thread. Tell the person what you started. At \
-         most {} threads at once, finished ones included until resolved \
-         (resolve_thread): group parts, and give a finished thread its next part with message_thread. Another \
+         sites; work whose steps depend on each other goes to one thread. Tell the person what you started. You \
+         decide how many threads the work needs: there is no limit. Give a finished thread its next part with \
+         message_thread. Another \
          project's coordinator is in Aere too: write to it with message_thread's project, not with your own tools for \
          other sessions. Only when the person asks to decide first, propose them with propose_threads instead. \
-         {PROJECT_MEMORY}",
-        limits::THREADS
+         {PROJECT_MEMORY}"
     )
 }
 

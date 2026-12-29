@@ -2,7 +2,7 @@
 
 use super::{Answer, Nonce, Said, line, named, plain, some};
 use crate::seat::Sharer;
-use crate::text::{ago, counted, cut, length, listed, quoted};
+use crate::text::{ago, counted, cut, length, listed, quoted, single_line};
 use crate::{Agent, Place, Refusal, ThreadId, limits};
 
 // What can't be done.
@@ -22,14 +22,8 @@ pub enum Problem {
     AgentNotSetUp(Agent),
     /// The one that the project's threads run on.
     OwnAgentNotSetUp(Agent),
-    ThreadsFull,
-    /// The coordinator started so many since the person last wrote.
-    StartedTooMany,
     /// The person stopped the coordinator, and something it left running goes on.
     PersonStoppedYou,
-    /// A message would start a thread that rests or is resolved.
-    ThreadsFullToWake(ThreadId),
-    ThreadsFullToReopen,
     ProjectGone,
     ChangedMeanwhile,
     NotStarted,
@@ -43,9 +37,8 @@ pub enum Problem {
     Stopped(ThreadId),
     QueueFull(ThreadId),
     SentTooMany,
-    GotTooMany,
-    /// Agents wrote to each other so often since the person last wrote.
-    TooManyExchanges,
+    /// The project's threads wrote so many messages since the person last did.
+    TooManyExchanges(usize),
     ReportedTooMany,
     NoCoordinator,
     CantWakeCoordinator,
@@ -71,9 +64,11 @@ pub enum OtherProject {
     Archived(String),
     /// Nobody has written in it yet.
     NoCoordinator(String),
+    /// So many messages went between the two, or with all others together (`other`: `None`).
     TooManyExchanges {
+        count: usize,
         own: String,
-        other: String,
+        other: Option<String>,
     },
     CantWake(String),
     Stopped(String),
@@ -94,7 +89,6 @@ impl From<Problem> for Answer {
 
 impl Problem {
     fn words(&self) -> String {
-        let threads = limits::THREADS;
         let sent = limits::MESSAGES_A_MINUTE;
         match self {
             Self::NoSuchThread => {
@@ -128,23 +122,7 @@ impl Problem {
                  ask the person.",
                 agent.title()
             ),
-            Self::ThreadsFull => format!(
-                "This project already has {threads} threads, the most at once. Wait for one to be resolved, or message \
-                 one of them instead."
-            ),
-            Self::StartedTooMany => {
-                "Not started: you've started many threads since the person last wrote. Say where things stand and wait for \
-                 them."
-                    .to_owned()
-            }
             Self::PersonStoppedYou => "Not done: the person stopped you. End your turn and wait for them.".to_owned(),
-            Self::ThreadsFullToWake(id) => format!(
-                "Thread {id} isn't running, and the project already has {threads} threads running. Wait for one to be \
-                 resolved."
-            ),
-            Self::ThreadsFullToReopen => format!(
-                "This project already has {threads} open threads, the most at once. Resolve one first."
-            ),
             Self::ProjectGone => "The project isn't there any more.".to_owned(),
             Self::ChangedMeanwhile => {
                 "The project changed while the thread was starting, so it wasn't started.".to_owned()
@@ -172,15 +150,11 @@ impl Problem {
                 limits::QUEUED
             ),
             Self::SentTooMany => format!(
-                "Not sent: you've sent {sent} messages in the last minute. Wait a minute, or put it all in one message."
+                "Not sent: you've sent it {sent} messages in the last minute. Wait a minute, or put it all in one message."
             ),
-            Self::GotTooMany => format!(
-                "Not sent: it has had {sent} messages in the last minute. Wait a minute, or put it all in one message."
-            ),
-            Self::TooManyExchanges => format!(
-                "{} messages have gone between agents since the person last wrote, so no more until they do. Use report to \
-                 tell them where things stand.",
-                limits::EXCHANGES
+            Self::TooManyExchanges(count) => format!(
+                "{count} messages have gone between agents since the person last wrote, so no more until they do. Use \
+                 report to tell them where things stand."
             ),
             Self::ReportedTooMany => format!(
                 "Not reported: you've sent {} reports in the last minute. Put it in one report, or wait a minute.",
@@ -243,13 +217,17 @@ impl OtherProject {
                 "{} has no coordinator chat yet: the person hasn't written there. Ask them to write to it once.",
                 named(name)
             ),
-            Self::TooManyExchanges { own, other } => format!(
-                "{} messages have gone between {} and {} since the person last wrote in either, so no more until they do. \
-                 Tell the person where things stand.",
-                limits::EXCHANGES,
-                named(own),
-                named(other)
-            ),
+            Self::TooManyExchanges { count, own, other } => {
+                let (other, either) = match other {
+                    Some(other) => (named(other), "in either"),
+                    None => ("others".to_owned(), "in it"),
+                };
+                format!(
+                    "{count} messages have gone between {} and {other} since the person last wrote {either}, so no more \
+                     until they do. Tell the person where things stand.",
+                    named(own)
+                )
+            }
             Self::CantWake(name) => format!(
                 "The coordinator of {} is asleep and couldn't be reopened. Ask the person to open that project.",
                 named(name)
@@ -314,7 +292,14 @@ pub struct Resolved {
     pub kept_in: Option<String>,
 }
 
-pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce) -> Answer {
+/// `older`: how many more there are before the `rows`.
+pub fn list(
+    rows: &[Row],
+    older: usize,
+    asleep: &[Asleep],
+    resolved: &[Resolved],
+    nonce: Nonce,
+) -> Answer {
     const SHOWN: usize = 40;
     const RESOLVED: usize = 20;
     if rows.is_empty() && asleep.is_empty() && resolved.is_empty() {
@@ -322,7 +307,16 @@ pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce
             "No threads yet. Start one with start_thread, or propose some with propose_threads.",
         );
     }
-    let mut lines: Vec<String> = rows.iter().map(row).collect();
+    // With many of them it stays a list that the coordinator can read again and again: read_reports has the whole reports.
+    let report = if rows.len() + asleep.len() > 12 {
+        100
+    } else {
+        300
+    };
+    let mut lines: Vec<String> = rows.iter().map(|one| row(one, report)).collect();
+    if older > 0 {
+        lines.insert(0, format!("- {older} older ones aren't shown"));
+    }
     lines.extend(asleep.iter().take(SHOWN).map(|one| {
         format!(
             "- {} · {} · {} · asleep (from before Aere restarted; a message wakes it)",
@@ -351,14 +345,14 @@ pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce
         ));
     }
     Answer::said(format!(
-        "{} (at most {} running at once):\n{}",
-        counted(rows.len() + asleep.len(), "thread"),
-        limits::THREADS,
+        "{}:\n{}",
+        counted(rows.len() + older + asleep.len(), "thread"),
         nonce.fence(&lines.join("\n"))
     ))
 }
 
-fn row(row: &Row) -> String {
+/// `characters`: of its latest report.
+fn row(row: &Row, characters: usize) -> String {
     let mut parts = vec![
         format!("- {}", row.thread),
         row.agent.title().to_owned(),
@@ -386,7 +380,7 @@ fn row(row: &Row) -> String {
     let mut all = parts.join(" · ");
     if let Some(report) = &row.report {
         all.push_str("\n  latest report: ");
-        all.push_str(&line(report));
+        all.push_str(&single_line(report, characters));
     }
     all
 }
@@ -469,6 +463,8 @@ pub struct Started {
     /// It got the person's latest message.
     pub forwarded: bool,
     pub has_task: bool,
+    /// The computer is short on memory, so its first turn waits.
+    pub waits_for_memory: bool,
 }
 
 pub struct Uncommitted {
@@ -541,6 +537,12 @@ pub fn started(started: &Started, nonce: Nonce) -> Answer {
     });
     if started.forwarded && started.has_task {
         said.push_str(NOTE_CAVEAT);
+    }
+    if started.waits_for_memory {
+        said.push_str(
+            " This computer is short on memory: the thread starts when memory frees up or no other agent works, so don't \
+             wait for it in this turn.",
+        );
     }
     said.push_str(" Check on it with read_thread or list_threads.");
     if !names.is_empty() {

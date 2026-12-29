@@ -443,7 +443,7 @@ fn codex_gets_its_part_as_a_short_note() {
 /// Both write these files into the same folders on a Mac, so a change of one is a change of the other.
 #[test]
 fn the_skills_are_the_mac_apps() {
-    // FNV-1a of the texts at sskarz/aere-browser 9868185c.
+    // FNV-1a of the texts at sskarz/aere-browser d22f0779.
     let hash = |text: &str| {
         let add = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
         text.bytes().fold(0xCBF2_9CE4_8422_2325, add)
@@ -451,7 +451,7 @@ fn the_skills_are_the_mac_apps() {
     let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&skill.text(true))));
     assert_eq!(
         hashes,
-        ["b52be2e380a974a7", "dc1571ea7efd4db2", "d65de31dd4f88866"]
+        ["f1de482f2bfe6dd7", "dc1571ea7efd4db2", "d65de31dd4f88866"]
     );
     let on_a_mac = Skill::ALL.map(|skill| skill.text(true).contains("this Mac"));
     assert!(on_a_mac.contains(&true));
