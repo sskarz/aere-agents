@@ -254,6 +254,7 @@ impl Paths {
             self.agents_dir(),
             self.themes_dir(),
             self.skills_dir(),
+            self.plugin_data_dir(),
             self.home.join("bin"),
             self.home.join("icons"),
         ]

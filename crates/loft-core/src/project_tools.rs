@@ -44,6 +44,8 @@ const LISTED: usize = 400;
 /// Copies that git looks into at once for all such lists: each look starts a
 /// program.
 pub(crate) const LOOKS_AT_ONCE: usize = 8;
+/// What git hasn't said by then isn't in the list.
+const LONGEST_LOOK: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Done, or why not: both are answers for the agent.
 pub(crate) type Done = Result<Answer, Refusal>;
@@ -683,11 +685,25 @@ impl Core {
         for folder in folders {
             let turns = self.git_looks.clone();
             looks.spawn(async move {
-                let _turn = turns.acquire_owned().await;
-                (!uncommitted(&folder).await.is_empty()).then_some(folder)
+                let turn = turns.acquire_owned().await;
+                let look = blocking(move || {
+                    // Kept while git runs, also when nobody waits any more.
+                    let _turn = turn;
+                    let files = loft_git::worktree::uncommitted(&folder)?;
+                    Ok((!files.is_empty()).then_some(folder))
+                });
+                look.await.ok().flatten()
             });
         }
-        looks.join_all().await.into_iter().flatten().collect()
+        let mut found = HashSet::new();
+        // A disk that doesn't answer keeps nobody from the list.
+        let all = async {
+            while let Some(look) = looks.join_next().await {
+                found.extend(look.ok().flatten());
+            }
+        };
+        let _ = tokio::time::timeout(LONGEST_LOOK, all).await;
+        found
     }
 
     /// The threads of `project` wrote as much as they may before the person
