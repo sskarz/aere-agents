@@ -4,10 +4,12 @@
 //! turn one off). Applied at startup and again whenever the file changes.
 
 use crate::workspace::{
-    AddProject, ApproveOnce, ApproveSession, DenyRequest, FindInThread, FocusSearch, Interrupt,
-    NewChat, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw, OpenContextInspector, OpenInbox,
-    OpenIssues, OpenPalette, OpenPromptLibrary, OpenSettings, Quit, ShowBrowser, ShowChanges,
-    ShowFiles, SteerMessage, TogglePanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
+    AddProject, ApproveOnce, ApproveSession, AskAgent, Back, CloseInnermost, CloseWindow,
+    DenyRequest, FindInThread, FocusSearch, Interrupt, NewChat, NewTab, NewThread, NewWindow,
+    OpenBoard, OpenBtw, OpenContextInspector, OpenInbox, OpenIssues, OpenPalette,
+    OpenPromptLibrary, OpenSettings, Quit, ReopenChat, SearchProject, ShowBrowser, ShowChanges,
+    ShowFiles, SteerMessage, TogglePanel, ToggleProjectPanel, ToggleSidebar, ToggleTerminal,
+    ToggleTheme,
 };
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 use std::collections::BTreeMap;
@@ -29,15 +31,22 @@ impl Shortcut {
     /// browser, the few the browser keeps for itself (new tab, new window,
     /// its own settings, quit) get keys of their own or none.
     pub fn default_keys(&self) -> &'static str {
-        if !crate::host::IS_WEB {
+        self.default_in(crate::host::IS_WEB)
+    }
+
+    fn default_in(&self, a_browser: bool) -> &'static str {
+        if !a_browser {
             return self.default;
         }
         match self.id {
-            "new_thread" => "ctrl-alt-n",
+            "new_chat" => "ctrl-alt-n",
+            "new_thread" => "ctrl-alt-shift-n",
             "new_pane" => "ctrl-alt-t",
+            "close" => "ctrl-alt-w",
+            "reopen_chat" => "ctrl-alt-shift-t",
             "settings" => "ctrl-alt-,",
             // One window per tab, and the browser closes it.
-            "new_window" | "quit" => "",
+            "new_window" | "close_window" | "quit" => "",
             _ => self.default,
         }
     }
@@ -62,20 +71,44 @@ macro_rules! shortcut {
 
 pub const SHORTCUTS: &[Shortcut] = &[
     shortcut!(
-        "new_thread",
-        "New thread",
+        "new_chat",
+        "New chat",
         "General",
         "secondary-n",
+        WORKSPACE,
+        NewChat
+    ),
+    shortcut!(
+        "new_thread",
+        "New thread in this project",
+        "General",
+        "alt-secondary-n",
         WORKSPACE,
         NewThread
     ),
     shortcut!(
-        "new_chat",
-        "New chat",
+        "close",
+        "Close chat",
         "General",
-        "alt-secondary-n",
+        "secondary-w",
         WORKSPACE,
-        NewChat
+        CloseInnermost
+    ),
+    shortcut!(
+        "reopen_chat",
+        "Reopen closed chat",
+        "General",
+        "secondary-shift-t",
+        WORKSPACE,
+        ReopenChat
+    ),
+    shortcut!(
+        "ask_agent",
+        "Ask an agent",
+        "General",
+        "secondary-shift-a",
+        WORKSPACE,
+        AskAgent
     ),
     shortcut!(
         "new_pane",
@@ -92,6 +125,14 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "secondary-shift-n",
         None,
         NewWindow
+    ),
+    shortcut!(
+        "close_window",
+        "Close window",
+        "General",
+        "secondary-shift-w",
+        WORKSPACE,
+        CloseWindow
     ),
     shortcut!(
         "add_project",
@@ -121,7 +162,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "github_issues",
         "Start thread from GitHub issue",
         "General",
-        "secondary-shift-g",
+        "alt-secondary-g",
         WORKSPACE,
         OpenIssues
     ),
@@ -137,7 +178,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "board",
         "Kanban thread board",
         "General",
-        "secondary-shift-b",
+        "alt-secondary-b",
         WORKSPACE,
         OpenBoard
     ),
@@ -159,7 +200,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ),
     shortcut!(
         "search",
-        "Search threads",
+        "Search chats",
         "General",
         "secondary-shift-f",
         WORKSPACE,
@@ -242,7 +283,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "toggle_sidebar",
         "Toggle sidebar",
         "View",
-        "secondary-b",
+        "secondary-s",
         WORKSPACE,
         ToggleSidebar
     ),
@@ -250,25 +291,33 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "toggle_panel",
         "Toggle side panel",
         "View",
-        "alt-secondary-p",
+        "secondary-j",
         WORKSPACE,
         TogglePanel
     ),
     shortcut!(
-        "search_project",
-        "Search the project's threads",
-        "View",
-        "alt-secondary-f",
-        WORKSPACE,
-        crate::project::SearchProject
-    ),
-    shortcut!(
-        "back_to_threads",
-        "Back to the project's threads",
-        "View",
+        "back",
+        "Back to the project",
+        "Project",
         "secondary-[",
         WORKSPACE,
-        crate::project::BackToThreads
+        Back
+    ),
+    shortcut!(
+        "project_panel",
+        "Project panel",
+        "Project",
+        "alt-secondary-p",
+        WORKSPACE,
+        ToggleProjectPanel
+    ),
+    shortcut!(
+        "search_threads",
+        "Search threads",
+        "Project",
+        "alt-secondary-f",
+        WORKSPACE,
+        SearchProject
     ),
     shortcut!(
         "toggle_terminal",
@@ -363,7 +412,7 @@ pub const FIXED: &[(&str, &str, &str)] = &[
 ];
 
 /// The groups, in the order they're shown.
-pub const GROUPS: &[&str] = &["General", "Conversation", "View", "Browser"];
+pub const GROUPS: &[&str] = &["General", "Conversation", "Project", "View", "Browser"];
 
 fn overrides(cx: &App) -> BTreeMap<String, String> {
     crate::theme::key_overrides(cx)
@@ -482,6 +531,14 @@ fn key_name(key: &str, mac: bool) -> String {
     }
 }
 
+/// Whether these two may have the same keys.
+fn may_share(a: &Shortcut, b: &Shortcut) -> bool {
+    // ⌘↩ steers while typing and approves elsewhere: that's on purpose.
+    matches!((a.id, b.id), ("steer", "approve") | ("approve", "steer"))
+        // The browser has its own keys while it has focus.
+        || (a.context == BROWSER) != (b.context == BROWSER)
+}
+
 /// Shortcuts that would share keys with this one where both apply.
 pub fn clashes(id: &str, keys: &str, cx: &App) -> Vec<&'static str> {
     let Some(me) = SHORTCUTS.iter().find(|s| s.id == id) else {
@@ -491,10 +548,7 @@ pub fn clashes(id: &str, keys: &str, cx: &App) -> Vec<&'static str> {
     SHORTCUTS
         .iter()
         .filter(|s| s.id != id && keys_for(s.id, cx).as_deref() == Some(keys.as_str()))
-        // ⌘↩ steers while typing and approves elsewhere: that's on purpose.
-        .filter(|s| !matches!((me.id, s.id), ("steer", "approve") | ("approve", "steer")))
-        // The browser has its own keys while it has focus.
-        .filter(|s| (me.context == BROWSER) == (s.context == BROWSER))
+        .filter(|s| !may_share(me, s))
         .map(|s| s.label)
         .collect()
 }
@@ -605,6 +659,62 @@ mod tests {
         } else {
             assert_eq!(display("secondary-shift-n"), "Ctrl+Shift+N");
             assert_eq!(display("secondary-enter"), "Ctrl+Enter");
+        }
+    }
+
+    /// ⌘ and Ctrl alike, in the app and in a browser tab.
+    #[test]
+    fn no_keys_are_given_twice() {
+        // The same keys, in whatever order they are written.
+        let sorted = |keys: &str, secondary: &str| {
+            let mut parts: Vec<_> = keys.split('-').collect();
+            for part in &mut parts {
+                if *part == "secondary" {
+                    *part = secondary;
+                }
+            }
+            parts.sort_unstable();
+            parts.join("-")
+        };
+        for (a_browser, secondary) in [
+            (false, "cmd"),
+            (false, "ctrl"),
+            (true, "cmd"),
+            (true, "ctrl"),
+        ] {
+            let keys = |s: &Shortcut| sorted(s.default_in(a_browser), secondary);
+            for (at, a) in SHORTCUTS.iter().enumerate() {
+                for b in &SHORTCUTS[at + 1..] {
+                    let is_twice = !keys(a).is_empty() && keys(a) == keys(b);
+                    assert!(
+                        !is_twice || may_share(a, b),
+                        "{} and {}: {}",
+                        a.id,
+                        b.id,
+                        keys(a)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_of_todays_app() {
+        let keys = |id: &str| SHORTCUTS.iter().find(|s| s.id == id).unwrap().default;
+        for (id, expected) in [
+            ("new_chat", "secondary-n"),
+            ("close", "secondary-w"),
+            ("close_window", "secondary-shift-w"),
+            ("reopen_chat", "secondary-shift-t"),
+            ("back", "secondary-["),
+            ("project_panel", "alt-secondary-p"),
+            ("search_threads", "alt-secondary-f"),
+            ("toggle_sidebar", "secondary-s"),
+            ("find", "secondary-f"),
+            ("settings", "secondary-,"),
+            ("stop", "secondary-."),
+        ] {
+            assert_eq!(keys(id), expected, "{id}");
         }
     }
 

@@ -24,15 +24,6 @@ use crate::store::AppStore;
 use gpui_kit::{App, Entity};
 use loft_protocol::ErrorBody;
 
-gpui_kit::actions!(
-    agentloft,
-    [
-        /// Look for something in the project whose page shows.
-        SearchProject,
-        /// From the thread open beside its coordinator to the list.
-        BackToThreads
-    ]
-);
 
 /// Where a note or a comment is written: a shortcut pressed there answers no request.
 pub(crate) const KEY_CONTEXT: &str = "Made";

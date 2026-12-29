@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Windows and window groups (PLAN M5). Every window is a full workspace
 //! with its own daemon connection and selection, so a native macOS tab
 //! group can hold threads from any project side by side — groups aren't
@@ -88,6 +89,9 @@ struct SavedWindow {
     /// Each thread's Device tabs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     device_tabs: Vec<(ThreadId, Vec<DeviceTab>)>,
+    /// How wide the person made the panel beside a project's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_panel: Option<f32>,
 }
 
 /// Remember each window's threads and panes for next time.
@@ -115,6 +119,7 @@ pub fn save_session(cx: &mut App) {
                 .iter()
                 .map(|(t, d)| (t.clone(), d.clone()))
                 .collect(),
+            project_panel: store.beside.width,
         });
     }
     if let Ok(json) = serde_json::to_vec_pretty(&saved) {
@@ -150,6 +155,7 @@ pub fn restore(cx: &mut App) {
         Vec<Vec<ThreadId>>,
         Option<String>,
         std::collections::HashMap<ThreadId, Vec<DeviceTab>>,
+        Option<f32>,
     )> = Vec::new();
     for w in saved {
         let devices = crate::panel::device_tabs::from_session(w.devices, w.device_tabs);
@@ -161,7 +167,7 @@ pub fn restore(cx: &mut App) {
             layout.extend(w.thread.clone().map(|t| vec![t]));
         }
         match windows.iter_mut().find(|(g, ..)| *g == w.group) {
-            Some((_, _, existing, _, existing_devices)) => {
+            Some((_, _, existing, _, existing_devices, _)) => {
                 for (thread, tabs) in devices {
                     existing_devices.entry(thread).or_insert(tabs);
                 }
@@ -175,10 +181,10 @@ pub fn restore(cx: &mut App) {
                     }
                 }
             }
-            None => windows.push((w.group, w.thread, layout, w.remote, devices)),
+            None => windows.push((w.group, w.thread, layout, w.remote, devices, w.project_panel)),
         }
     }
-    for (_, thread, layout, remote, devices) in windows {
+    for (_, thread, layout, remote, devices, project_panel) in windows {
         if let Some(handle) = open_on(thread.clone(), remote, cx)
             && let Some(env) = cx.try_global::<AppEnv>()
             && let Some(store) = env
@@ -193,6 +199,7 @@ pub fn restore(cx: &mut App) {
                 }
                 s.layout = layout;
                 s.device_tabs.extend(devices);
+                s.beside.width = project_panel.filter(|width| width.is_finite());
                 if let Some(t) = &thread
                     && s.pane_at(t).is_none()
                 {

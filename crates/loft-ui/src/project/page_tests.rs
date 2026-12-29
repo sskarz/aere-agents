@@ -116,10 +116,11 @@ fn a_thread_opens_beside_the_chat_and_goes_again(cx: &mut TestAppContext) {
     app.store.update(app.cx, |store, _| {
         store.unread.insert(id("one"));
     });
-    let leaves: [fn(&mut Shown); 4] = [
+    let leaves: [fn(&mut Shown); 5] = [
         |app| app.clicks("back-to-the-threads"),
         |app| app.keys("escape"),
         |app| app.keys("secondary-["),
+        |app| app.keys("secondary-w"),
         |app| app.clicks("tab Threads"),
     ];
     for leaves in leaves {
@@ -210,6 +211,20 @@ fn a_thread_beside_is_seen_and_only_while_it_shows(cx: &mut TestAppContext) {
     app.keys("alt-secondary-p");
     app.plays(1_000);
     assert!(is_seen(&mut app));
+    // What came while it was away is seen now that it is back.
+    app.clicks("tab Context");
+    let is_new = |app: &Shown| {
+        app.store
+            .read_with(app.cx, |store, _| store.unread.contains(&id("one")))
+    };
+    app.store.update(app.cx, |store, cx| {
+        store.unread.insert(id("one"));
+        cx.notify();
+    });
+    app.draws();
+    assert!(is_new(&app));
+    app.clicks("tab Threads");
+    assert!(!is_new(&app));
     app.gets("plain", 3);
     app.opens("plain");
     assert!(!is_seen(&mut app));
@@ -574,4 +589,45 @@ fn the_panel_of_a_project_has_two_tabs_that_stay(cx: &mut TestAppContext) {
     assert!(!is_threads(&app));
     app.clicks("tab Threads");
     assert!(is_threads(&app));
+}
+
+#[gpui::test]
+fn the_panel_is_as_wide_as_the_window_allows_until_it_is_dragged(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.shows_project(two());
+    let wide = |app: &mut Shown| {
+        app.plays(1_000);
+        let tab = app.cx.debug_bounds("project thread One").unwrap();
+        f32::from(tab.size.width).round()
+    };
+    let resize = |app: &mut Shown, width: f32| {
+        app.cx.simulate_resize(size(px(width), px(800.)));
+        app.draws();
+    };
+    let snug = wide(&mut app);
+    assert!((410. ..=420.).contains(&snug), "{snug}");
+    resize(&mut app, 1_600.);
+    let roomy = wide(&mut app);
+    assert!((478. ..=488.).contains(&roomy), "{roomy}");
+    // Dragged by its edge.
+    let row = app.cx.debug_bounds("project thread One").unwrap();
+    let edge = gpui::point(px(1_600. - 488.), row.center().y);
+    let button = gpui::MouseButton::Left;
+    let to = edge - gpui::point(px(60.), px(0.));
+    app.cx
+        .simulate_mouse_down(edge, button, gpui::Modifiers::default());
+    for at in [edge - gpui::point(px(10.), px(0.)), to] {
+        app.cx
+            .simulate_mouse_move(at, button, gpui::Modifiers::default());
+        app.draws();
+    }
+    app.cx
+        .simulate_mouse_up(to, button, gpui::Modifiers::default());
+    app.draws();
+    let dragged = wide(&mut app);
+    assert!((dragged - roomy - 60.).abs() < 3., "{dragged}");
+    let kept = (app.store).read_with(app.cx, |store, _| store.beside.width);
+    assert!(kept.is_some_and(|kept| (kept - 548.).abs() < 3.), "{kept:?}");
+    resize(&mut app, 1_300.);
+    assert_eq!(wide(&mut app), dragged, "no window changes it now");
 }

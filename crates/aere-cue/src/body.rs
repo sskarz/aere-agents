@@ -64,6 +64,8 @@ pub struct Face {
     pub tilt: f32,
     /// How far he hangs over (radians).
     pub bend: f32,
+    /// How tall he is: 1 as he is, less when something presses him down.
+    pub squash: f32,
     /// The red check on his card: something is done.
     pub stamped: bool,
     pub mark: Option<Mark>,
@@ -83,6 +85,7 @@ impl Default for Face {
             eyes: Eyes::Open,
             tilt: -6.,
             bend: 0.,
+            squash: 1.,
             stamped: false,
             mark: None,
             words: false,

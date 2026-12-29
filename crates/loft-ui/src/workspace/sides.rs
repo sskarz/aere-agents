@@ -3,9 +3,10 @@
 //! start; beside a chat it comes when it is wanted. Each is as wide as it was left.
 
 use super::WorkspaceView;
-use gpui_kit::{App, Context, Window};
+use gpui_kit::component::resizable::ResizableState;
+use gpui_kit::{App, Context, Entity, Window};
 use loft_protocol::{ArtifactId, ThreadId};
-use std::{cell::Cell, collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc};
 
 struct Side {
     open: bool,
@@ -29,6 +30,53 @@ pub(crate) struct Sides {
     closed_in: HashSet<ThreadId>,
     /// The page that shows is of another kind than the one before.
     pub turned: bool,
+    /// What `width` is the width of, and how wide the others were.
+    name: &'static str,
+    widths: HashMap<&'static str, f32>,
+}
+
+/// The panel beside a project's page.
+pub(super) struct OnProject {
+    /// A width that the window follows, one that was dragged, and an artifact's: each has its own.
+    pub name: &'static str,
+    pub first: f32,
+    pub least: f32,
+    pub most: f32,
+}
+
+/// A window with less room than this has the snug panel, until the person drags it: the chat keeps a whole column.
+const ROOMY: f32 = 1_260.;
+const WIDE: f32 = 488.;
+pub(super) const SNUG: f32 = 420.;
+/// The list and a thread are as narrow and as wide as this.
+const LEAST: f32 = 320.;
+const MOST: f32 = 600.;
+/// The coordinator's chat keeps so much beside it.
+pub(super) const PROJECT_CHAT_MIN: f32 = 420.;
+/// An artifact has this share of the room, and at least so much.
+const MADE_SHARE: f32 = 0.55;
+const MADE_LEAST: f32 = 480.;
+
+pub(super) fn on_a_project(room: f32, chosen: Option<f32>, is_made: bool) -> OnProject {
+    let (name, first) = match chosen {
+        _ if is_made => {
+            return OnProject {
+                name: "project-artifact",
+                first: (room * MADE_SHARE).max(MADE_LEAST),
+                least: LEAST,
+                most: f32::MAX,
+            };
+        }
+        Some(chosen) => ("project-panel", chosen),
+        None if room >= ROOMY => ("project-panel-wide", WIDE),
+        None => ("project-panel-snug", SNUG),
+    };
+    OnProject {
+        name,
+        first: first.clamp(LEAST, MOST),
+        least: LEAST,
+        most: MOST,
+    }
 }
 
 impl Default for Sides {
@@ -47,6 +95,8 @@ impl Default for Sides {
             cramped: false,
             closed_in: HashSet::new(),
             turned: false,
+            name: "",
+            widths: HashMap::new(),
         }
     }
 }
@@ -54,6 +104,19 @@ impl Default for Sides {
 impl Sides {
     pub fn is_out(&self) -> bool {
         self.open && !(self.unasked && self.cramped)
+    }
+
+    /// The panel that shows is this one, as wide as it was left. `first`: it wasn't out yet.
+    pub(super) fn named(&mut self, name: &'static str, first: f32) {
+        if self.name != name {
+            if self.width.get() > 0. {
+                self.widths.insert(self.name, self.width.get());
+            }
+            self.name = name;
+            self.width.set(self.widths.get(name).copied().unwrap_or(first));
+        } else if self.width.get() <= 0. {
+            self.width.set(first);
+        }
     }
 
     fn turn_to(&mut self, project: bool) {
@@ -85,6 +148,20 @@ impl WorkspaceView {
                 }
             });
         }
+    }
+
+    /// The person let go of the panel's edge. On a project's page it stays so wide, next time too.
+    pub(super) fn panel_was_dragged(&mut self, state: &Entity<ResizableState>, cx: &mut Context<Self>) {
+        let Some(width) = state.read(cx).sizes().get(1).map(|w| f32::from(*w)) else {
+            return;
+        };
+        self.sides.width.set(width);
+        if self.sides.name.starts_with("project-panel") {
+            self.sides.widths.insert("project-panel", width);
+            self.store.update(cx, |store, _| store.beside.width = Some(width));
+            cx.defer(crate::windows::save_session);
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_panel(&mut self) {
@@ -130,7 +207,7 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::Sides;
+    use super::{Sides, on_a_project};
 
     #[test]
     fn each_kind_of_page_has_its_own_panel() {
@@ -145,6 +222,29 @@ mod tests {
         sides.open = true;
         sides.turn_to(true);
         assert_eq!((sides.is_out(), sides.width.get()), (false, 392.));
+    }
+
+    #[test]
+    fn the_panel_of_a_project_leaves_the_chat_a_column() {
+        let wide = |room, chosen| on_a_project(room, chosen, false).first;
+        assert_eq!((wide(1_259., None), wide(1_260., None)), (420., 488.));
+        // Dragged, it follows no window.
+        assert_eq!((wide(900., Some(500.)), wide(2_000., Some(500.))), (500., 500.));
+        // Whatever the file of an earlier session says.
+        assert_eq!((wide(900., Some(-4.)), wide(900., Some(9e9))), (320., 600.));
+        assert_eq!(on_a_project(1_000., Some(500.), true).first, 550.);
+    }
+
+    #[test]
+    fn each_panel_is_as_wide_as_it_was_left() {
+        let mut sides = Sides::default();
+        sides.named("a", 420.);
+        assert_eq!(sides.width.get(), 420.);
+        sides.width.set(400.);
+        sides.named("b", 550.);
+        assert_eq!(sides.width.get(), 550.);
+        sides.named("a", 420.);
+        assert_eq!(sides.width.get(), 400.);
     }
 
     #[test]

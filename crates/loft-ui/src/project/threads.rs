@@ -705,7 +705,7 @@ impl ThreadsView {
         let field = self.search.read(cx);
         let is_empty = field.value().is_empty();
         let is_focused = field.focus_handle(cx).is_focused(window);
-        let hint = crate::keymap::hint("search_project", cx);
+        let hint = crate::keymap::hint("search_threads", cx);
         let clear = div().id("clear-search");
         #[cfg(all(test, feature = "test-support"))]
         let clear = clear.debug_selector(|| "clear search".into());

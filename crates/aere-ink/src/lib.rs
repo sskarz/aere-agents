@@ -238,6 +238,21 @@ pieces! {
     /// The same, with it folded.
     pub FOLDED: 12.0 x 12.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M4 2L8 6L4 10" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Make a new one.
+    pub PLUS: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M8.2 2.1Q7.8 5 8 8T7.9 13.9M2.1 7.8Q5 8.2 8 8T13.9 8.1" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// More is below.
+    pub CHEVRON_DOWN: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 5.1Q5.1 6.9 7 9Q8.8 7.1 11 4.9" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// All of it is there.
+    pub CHEVRON_UP: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 9.1Q5.1 6.9 7 5Q8.8 7.1 11 8.9" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Folded away.
+    pub CHEVRON_RIGHT: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M5.1 3Q6.9 5.1 9 7Q7.1 8.8 4.9 11" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A box with its lid: put away.
+    pub BOX: 16.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M4 2.1Q8 1.9 12.1 2Q14.9 2.2 14.9 5Q15.1 8 15 11Q14.8 13.9 12 14Q8 14.2 3.9 14Q1.1 13.8 1 11Q.9 8 1 4.9Q1.2 2.2 4 2.1ZM1.2 6.1Q8 5.8 14.8 6" fill="none" stroke="#000" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 }
 
 #[cfg(test)]

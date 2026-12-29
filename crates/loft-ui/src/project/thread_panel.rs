@@ -33,6 +33,8 @@ pub(crate) struct Beside {
     is_active: bool,
     /// It was on the screen when the window was last drawn.
     pub(crate) is_drawn: Cell<bool>,
+    /// The panel is as wide as the person dragged it.
+    pub(crate) width: Option<f32>,
 }
 
 impl AppStore {
@@ -48,7 +50,7 @@ impl AppStore {
             return;
         }
         self.ensure_thread(&thread, cx);
-        self.unread.remove(&thread);
+        self.see(vec![thread.clone()], cx);
         self.beside.open.insert(project, thread);
         self.beside.is_active = true;
         cx.emit(StoreEvent::OpenedBeside);
@@ -183,19 +185,8 @@ impl WorkspaceView {
         is_whole
     }
 
-    /// ⌘[: only the thread gives way.
-    pub(crate) fn back_to_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.beside(cx) {
-            Some(_) if self.sides.is_out() => self.leave_beside(window, cx),
-            _ => cx.propagate(),
-        }
-    }
-
     /// The search over the project's threads, with the panel out and the list in it.
-    pub(crate) fn search_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.read(cx).project_shown().is_none() {
-            return cx.propagate();
-        }
+    pub(crate) fn search_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_beside(window, cx);
         self.open_tab(crate::panel::Tab::Threads, window, cx);
         let list = self

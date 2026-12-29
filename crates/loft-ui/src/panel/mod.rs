@@ -1515,6 +1515,28 @@ impl WorkbenchPanel {
         }
     }
 
+    /// Close the tab that shows, unless it is one that a project's page always has. Whether it was closed.
+    pub(crate) fn close_shown(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.store.read(cx).selected.clone() else {
+            return false;
+        };
+        let Some(panel) = self.threads.get(&id) else {
+            return false;
+        };
+        let shown = panel.active_tab().map(Open::kind);
+        if shown.is_none_or(|kind| BESIDE_A_PROJECT.contains(&kind)) {
+            return false;
+        }
+        self.close(&id, panel.active, cx);
+        true
+    }
+
+    /// What shows is made to be looked at, with more room than a list needs.
+    pub(crate) fn shows_made(&self, cx: &gpui_kit::App) -> bool {
+        let tab = self.active_tab(cx);
+        tab.is_some_and(|tab| !BESIDE_A_PROJECT.contains(&tab))
+    }
+
     /// The kind of tab showing for the selected thread.
     pub fn active_tab(&self, cx: &gpui_kit::App) -> Option<Tab> {
         let id = self.store.read(cx).selected.clone()?;
@@ -2248,6 +2270,14 @@ impl Render for WorkbenchPanel {
             .size_full()
             .bg(p.background)
             .relative()
+            // ⌘W with the keys in here closes what they are in.
+            .on_action(
+                cx.listener(|this, _: &crate::workspace::CloseInnermost, _, cx| {
+                    if !this.close_shown(cx) {
+                        cx.propagate();
+                    }
+                }),
+            )
             .child(strip)
             .child(div().flex_1().min_h_0().child(body))
             .children(card)

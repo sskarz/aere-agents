@@ -5,10 +5,10 @@ use super::naming::{NameField, Named};
 use crate::panel::Tab;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
-use crate::workspace::WorkspaceView;
+use crate::workspace::{WorkspaceView, project_menu};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable as _,
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -214,85 +214,16 @@ impl WorkspaceView {
         if store.project_shown() != Some(id) {
             return;
         }
-        let is_pinned = store.pinned_projects.contains(id);
+        let mut projects = store.workspace.projects.iter();
+        let Some(project) = projects.find(|p| p.id == *id).cloned() else {
+            return;
+        };
         let before = window.focused(cx);
-        let view = cx.weak_entity();
-        let entries = PopupMenu::build(window, cx, |menu, _, _| {
-            let item =
-                |words: &str,
-                 icon,
-                 act: fn(&mut Self, &ProjectId, &mut Window, &mut Context<Self>)| {
-                    let (view, id) = (view.clone(), id.clone());
-                    PopupMenuItem::new(words.to_owned()).icon(icon).on_click(
-                        move |_, window, cx| {
-                            let (view, id) = (view.clone(), id.clone());
-                            // Once the menu is gone, so that a field keeps the keyboard.
-                            window.defer(cx, move |window, cx| {
-                                _ = view.update(cx, |view, cx| act(view, &id, window, cx));
-                            });
-                        },
-                    )
-                };
-            let settings =
-                |this: &mut Self, id: &ProjectId, _: &mut Window, cx: &mut Context<Self>| {
-                    crate::settings::open_project(this.store.clone(), id.clone(), cx);
-                };
-            menu.item(item(
-                "Open Project",
-                IconName::PanelLeft,
-                |this, id, _, cx| {
-                    let id = id.clone();
-                    this.store.update(cx, |s, cx| s.open_project(id, cx));
-                },
-            ))
-            .separator()
-            .item(item("Project Settings…", IconName::Settings, settings))
-            .item(item("Change Icon…", IconName::Image, settings))
-            .item(item(
-                "Folders…",
-                IconName::Folder,
-                |this, _, window, cx| {
-                    this.open_tab(Tab::Context, window, cx);
-                },
-            ))
-            .item(item(
-                if is_pinned { "Unpin" } else { "Pin" },
-                if is_pinned {
-                    IconName::PinOff
-                } else {
-                    IconName::Pin
-                },
-                |this, id, _, cx| {
-                    let id = id.clone();
-                    this.store.update(cx, |s, cx| s.toggle_pinned(id, cx));
-                },
-            ))
-            .item(item(
-                "Rename…",
-                IconName::SquarePen,
-                |this, id, window, cx| {
-                    this.rename_project_in_place(id, window, cx);
-                },
-            ))
-            .separator()
-            .item(item(
-                "Remove Project…",
-                IconName::Trash,
-                |this, id, window, cx| {
-                    let mut projects = this.store.read(cx).workspace.projects.iter();
-                    if let Some(name) = projects.find(|p| p.id == *id).map(|p| p.name.clone()) {
-                        let store = this.store.clone();
-                        crate::workspace::confirm_remove_project(
-                            store,
-                            id.clone(),
-                            name,
-                            window,
-                            cx,
-                        );
-                    }
-                },
-            ))
-        });
+        let rename = |view: &mut Self, id, window: &mut Window, cx: &mut Context<Self>| {
+            view.rename_project_in_place(&id, window, cx);
+        };
+        let build = project_menu(&project, true, &self.store, cx.weak_entity(), rename);
+        let entries = PopupMenu::build(window, cx, build);
         let watch = cx.subscribe_in(
             &entries,
             window,

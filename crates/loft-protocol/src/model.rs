@@ -212,6 +212,14 @@ pub struct Thread {
     /// so it goes by what the thread was last written with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_person: bool,
+    /// When something was last done in it: a turn began or ended, or the
+    /// person wrote. The store sees to it, as to what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+    /// Its agent finished, and nobody has looked at it since
+    /// (`Request::MarkSeen`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unread: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +357,12 @@ impl Thread {
         self.started_at_ms.is_some() || self.native_session_id.is_some()
     }
 
+    /// When it was last used, for a list that has the newest first. Looking
+    /// at it or renaming it is no use of it.
+    pub fn last_used_ms(&self) -> i64 {
+        (self.used_at_ms).map_or(self.created_at_ms, |at| at.max(self.created_at_ms))
+    }
+
     pub fn is_coordinator(&self) -> bool {
         self.role == Some(ThreadRole::Coordinator)
     }
@@ -402,6 +416,8 @@ impl Thread {
             waiting_on,
             starts_again,
             waits_for_person,
+            used_at_ms,
+            is_unread,
             limit,
             low,
             ran_low,
@@ -440,6 +456,8 @@ impl Thread {
             waiting_on: waiting_on.clone(),
             starts_again: *starts_again,
             waits_for_person: *waits_for_person,
+            used_at_ms: *used_at_ms,
+            is_unread: *is_unread,
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
