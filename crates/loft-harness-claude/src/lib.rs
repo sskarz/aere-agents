@@ -971,6 +971,32 @@ mod tests {
         assert!(has(&c, &["--plugin-dir", "/copy/.claude"]));
         c.given.skills = None;
         assert!(!has(&c, &["--plugin-dir"]));
+        // The project's plugins aren't the project's files: they stay.
+        c.given.plugins = vec!["/kit/one".into(), "/kit/two".into()];
+        let both = ["--plugin-dir", "/kit/one", "--plugin-dir", "/kit/two"];
+        assert!(has(&c, &both));
+        c.project_files = ProjectFiles::Allowed;
+        assert!(has(&c, &both));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_program_is_asked_for_its_marketplaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let script = r#"#!/bin/sh
+[ "$*" = "plugin list --available --json" ] || exit 1
+printf '%s' '{"available": []}'
+"#;
+        loft_config::write_program(&binary, script).unwrap();
+        let env = std::collections::HashMap::new();
+        let said = ClaudeHarness.marketplaces(&env, Some(binary.clone()));
+        let nothing = serde_json::json!({"available": []});
+        assert_eq!(said.unwrap(), Some(nothing));
+        loft_config::write_program(&binary, "#!/bin/sh\necho no\n").unwrap();
+        assert!(ClaudeHarness.marketplaces(&env, Some(binary)).is_err());
+        // Without the program there is nothing to say, and nothing is wrong.
+        assert_eq!(ClaudeHarness.marketplaces(&env, None).unwrap(), None);
     }
 
     #[test]

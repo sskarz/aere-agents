@@ -936,6 +936,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_program_is_asked_for_its_marketplaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let script = loft_harness::fake::stand_in(
+            &[
+                (r#""initialize""#, &[r#"{"id":1,"result":{}}"#.to_owned()]),
+                (
+                    r#""marketplaceKinds":["local"]"#,
+                    &[r#"{"id":2,"result":{"marketplaces":[]}}"#.to_owned()],
+                ),
+            ],
+            ("never", 1),
+            &dir.path().join("log"),
+            "",
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::new();
+        let said = CodexHarness.marketplaces(&env, Some(binary)).unwrap();
+        assert_eq!(said, Some(serde_json::json!({"marketplaces": []})));
+        assert_eq!(CodexHarness.marketplaces(&env, None).unwrap(), None);
+    }
+
     /// The picked mode, and each one picked later, reach the program.
     #[cfg(unix)]
     #[tokio::test]

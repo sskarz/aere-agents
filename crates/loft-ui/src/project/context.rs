@@ -966,6 +966,7 @@ impl ContextView {
                                             .text_sm()
                                             .text_color(p.muted_foreground)
                                             .line_clamp(SHEET_LINES)
+                                            .text_ellipsis()
                                             .child(words),
                                     ),
                             ),

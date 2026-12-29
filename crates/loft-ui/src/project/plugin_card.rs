@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
@@ -383,11 +383,15 @@ pub(crate) fn open(
             .child(shown.0.clone())
             // (↩ is the card's own.)
             .on_ok(|_, _, _| false)
+            .p_0()
+            .border_0()
+            .shadow_none()
+            .bg(gpui_kit::transparent_black())
     });
 }
 
 /// A name, and what is said about it, beside each other.
-fn line(name: &str, said: String, p: &Palette) -> AnyElement {
+fn line(name: &str, said: String, color: Hsla) -> AnyElement {
     h_flex()
         .w_full()
         .items_start()
@@ -404,7 +408,7 @@ fn line(name: &str, said: String, p: &Palette) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_color(p.foreground)
+                .text_color(color)
                 .child(said),
         )
         .into_any_element()
@@ -451,7 +455,15 @@ impl PluginCard {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(crate::ink::title(20.).truncate().child(name))
+                    .child(
+                        h_flex().max_w_full().child(
+                            crate::ink::title(20.)
+                                .relative()
+                                .min_w_0()
+                                .child(div().truncate().child(name))
+                                .child(crate::ink::underline(p)),
+                        ),
+                    )
                     .child(
                         h_flex()
                             .h(px(20.))
@@ -470,15 +482,15 @@ impl PluginCard {
     }
 
     fn inside(&self, look: &PluginLook, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut lines = vec![line("Brings", on_a_line(&look.brings), p)];
+        let mut lines = vec![line("Brings", on_a_line(&look.brings), p.foreground)];
         let agents = look.agents.iter();
-        lines.extend(agents.map(|(agent, has)| line(agent, on_a_line(has), p)));
+        lines.extend(agents.map(|(agent, has)| line(agent, on_a_line(has), p.muted_foreground)));
         if !look.places.is_empty() {
-            lines.push(line("Its tools", on_a_line(&look.places), p));
+            lines.push(line("Its tools", on_a_line(&look.places), p.foreground));
         }
         lines.extend(look.left_out.iter().map(|(name, why)| {
             let said = format!("{}: {}", called(name), on_a_line(why));
-            line("Left out", said, p)
+            line("Left out", said, p.foreground)
         }));
         if let Some(scripts) = &look.scripts {
             let words = match self.shows_runs {
@@ -635,9 +647,11 @@ impl Render for PluginCard {
                 .text_color(if is_bad { p.danger } else { p.muted_foreground })
                 .child(words)
         });
-        v_flex()
-            .debug_selector(|| "plugin card".into())
-            .key_context(super::KEY_CONTEXT)
+        let card = v_flex()
+            .relative()
+            .px(px(20.))
+            .pt(px(17.))
+            .pb(px(18.))
             .gap(px(14.))
             .child(self.head(&p, cx))
             .child(
@@ -652,6 +666,14 @@ impl Render for PluginCard {
                     .children(inside),
             )
             .children(status)
-            .child(self.foot(cx))
+            .child(self.foot(cx));
+        div()
+            .debug_selector(|| "plugin card".into())
+            .key_context(super::KEY_CONTEXT)
+            .relative()
+            .w_full()
+            .text_color(p.foreground)
+            .child(crate::ink::sheet(p.foreground, &p))
+            .child(card)
     }
 }

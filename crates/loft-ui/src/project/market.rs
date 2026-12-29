@@ -754,6 +754,7 @@ impl Market {
                     .line_height(px(18.))
                     .text_color(p.muted_foreground)
                     .line_clamp(3)
+                    .text_ellipsis()
                     .child(about),
             )
             .child(div().flex_1())
