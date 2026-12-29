@@ -486,8 +486,8 @@ fn ask_person() -> Tool {
         format!(
             "Ask the person a question with a few choices: Aere shows it as a card in your chat and in the project's \
              Needs you list, and the person picks one (or writes their own answer, or skips). Use it only for a \
-             decision that is the person's to make. It returns at once: end your turn, and Aere sends the person's pick \
-             as your next message. At most {} waiting at once.",
+             decision that is the person's to make. It returns at once, and the person's pick comes as your next \
+             message, once this turn has ended. At most {} waiting at once.",
             limits::QUESTIONS
         ),
         Schema::object(

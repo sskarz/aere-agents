@@ -238,7 +238,7 @@ impl Problem {
                     .to_owned()
             }
             Self::QuestionsFull => format!(
-                "{} questions already wait for the person. Wait for their answers.",
+                "{} questions already wait for the person.",
                 limits::QUESTIONS
             ),
             Self::Other(problem) => problem.words(),
@@ -677,7 +677,7 @@ pub fn sent_across(to: &Peer, reached: Reached) -> Answer {
             to.start()
         ),
         Reached::First => format!(
-            "Sent to {}, which is starting for the first time. If nothing comes back, ask the person to open that project.",
+            "Sent to {}, which is starting for the first time.",
             to.name()
         ),
     };
@@ -726,7 +726,7 @@ pub fn proposed(threads: usize) -> Answer {
 
 pub fn asked_person() -> Answer {
     Answer::said(
-        "Asked. The person sees it as a card. End your turn now; Aere sends their pick as your next message.",
+        "Asked. The person sees it as a card; their pick comes as your next message, once this turn has ended.",
     )
 }
 
@@ -738,7 +738,7 @@ pub fn already_asked_coordinator() -> Answer {
     Answer::said("Dropped: you just asked the coordinator that.")
 }
 
-const RESOLVES: &str = "Your thread is resolved when this turn ends; end it now.";
+const RESOLVES: &str = "Your thread is resolved when this turn ends.";
 
 pub fn reported(done: bool) -> Answer {
     let reported = "Reported. The person and the coordinator see it.";

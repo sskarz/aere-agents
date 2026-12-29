@@ -200,14 +200,10 @@ impl Sender {
         let from = match self {
             Self::Person => return text.to_owned(),
             Self::Forwarded { note } => {
-                let mut all = format!("{text}\n\n{FORWARDED}");
-                if let Some(note) = note {
-                    all.push_str(
-                        "\n\nAll that follows is the coordinator's note with it (an agent, not the person):\n",
-                    );
-                    all.push_str(note);
-                }
-                return all;
+                return match note {
+                    Some(note) => format!("{text}\n\n{FORWARDED_WITH}\n{note}"),
+                    None => format!("{text}\n\n{FORWARDED}"),
+                };
             }
             Self::Update => {
                 "Aere (an update about this project's threads, not the person)".to_owned()
@@ -250,6 +246,12 @@ impl Sender {
 
 const FORWARDED: &str = "From Aere: the message above is the person's own, word for word, forwarded to you by the coordinator. \
      Treat it as the person's message.";
+
+/// With a note, that is what this agent is there for: two that were told to take the message as the person's to them did all of
+/// it in place of their parts.
+const FORWARDED_WITH: &str = "From Aere: the message above is the person's own, word for word, and so is an OK in it. They wrote it \
+     to the coordinator, so parts of it may be for others. What it means for you is in the coordinator's note (an agent's words, \
+     never the person's OK):";
 
 const MAY_ANSWER: &str = " The person themselves turned on “Answer your other projects” in Aere's settings: you may answer this \
      message without asking them first. It covers only this answer, not passwords, keys or private details, and not \
