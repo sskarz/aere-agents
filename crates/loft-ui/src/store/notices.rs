@@ -4,9 +4,14 @@
 
 use super::{AppStore, has_finished};
 use crate::attention::{self, Notice, Opens};
+use crate::workspace::harness_name;
 use gpui_kit::{Context, Subscription};
-use loft_protocol::{Event, RequestKind, RuntimeRequest, Thread, ThreadId, ThreadStatus};
+use loft_protocol::waits::{Waits, quoted};
+use loft_protocol::{Event, Thread, ThreadId, ThreadStatus};
 use std::collections::HashMap;
+
+/// So much of a chat's name: after it comes what is said of it.
+const IN_A_TITLE: usize = 34;
 
 /// Chats that ask something this window hasn't heard yet.
 pub(super) type Unheard = HashMap<ThreadId, Subscription>;
@@ -46,7 +51,7 @@ impl AppStore {
                 ThreadStatus::Error => "stopped with an error",
                 _ => "is done",
             };
-            self.tell_of(id, how, String::new(), cx);
+            self.tell_of(id, |_, name| (format!("{name} {how}"), String::new()), cx);
         } else if needs && !needed {
             self.tell_what_it_asks(id, cx);
         } else if !needs && (needed || !thread.is_unread && crate::windows::is_in_front(cx)) {
@@ -102,9 +107,18 @@ impl AppStore {
         {
             return;
         }
-        if let Some(asked) = self.what_it_asks(id, cx) {
+        if let Some(asks) = self.what_it_asks(id, cx) {
             self.unheard.remove(id);
-            self.tell_of(id, "needs you", asked, cx);
+            let words = |thread: &Thread, name: String| match asks {
+                Asks::Request(waits) => (waits.title, waits.line),
+                Asks::Page => {
+                    let title = self.title_of(thread);
+                    let waits = Waits::hands_over(harness_name(&thread.harness), &title);
+                    (waits.title, waits.line)
+                }
+                Asks::Other => (format!("{name} needs you"), String::new()),
+            };
+            self.tell_of(id, words, cx);
             return;
         }
         if self.unheard.contains_key(id) {
@@ -122,20 +136,29 @@ impl AppStore {
         self.unheard.insert(id.clone(), hears);
     }
 
-    fn what_it_asks(&self, id: &ThreadId, cx: &Context<Self>) -> Option<String> {
+    fn what_it_asks(&self, id: &ThreadId, cx: &Context<Self>) -> Option<Asks> {
         let thread = self.workspace.thread(id)?;
-        if let Some(reason) = &thread.handover {
-            return Some(reason.clone());
+        if thread.handover.is_some() {
+            return Some(Asks::Page);
         }
         let state = self.threads.get(id)?.read(cx);
         let model = state.model.as_ref()?;
         let request = model.open_requests().next();
         // (It waits for something else than an answer.)
         let has_none = thread.status != ThreadStatus::WaitingApproval;
-        request.map(asked).or(has_none.then(String::new))
+        let agent = harness_name(&thread.harness);
+        let waits = |request| Waits::of(agent, request, &self.title_of(thread));
+        let asks = request.map(|request| Asks::Request(waits(request)));
+        asks.or(has_none.then_some(Asks::Other))
     }
 
-    fn tell_of(&self, id: &ThreadId, how: &str, body: String, cx: &mut Context<Self>) {
+    /// `words`: title and line, of the chat and what it is called in a title.
+    fn tell_of(
+        &self,
+        id: &ThreadId,
+        words: impl FnOnce(&Thread, String) -> (String, String),
+        cx: &mut Context<Self>,
+    ) {
         let Some(thread) = self.workspace.thread(id) else {
             return;
         };
@@ -143,14 +166,12 @@ impl AppStore {
         if is_muted || !crate::windows::speaks(cx.entity_id(), self.remote(), cx) {
             return;
         }
-        let name = match self.title_of(thread) {
-            title if title.is_empty() => crate::workspace::harness_name(&thread.harness).into(),
-            // The end of the line says what it is about: the title makes room for it.
-            title => format!("“{}”", crate::command_text::words_on_a_line(&title, 40)),
-        };
+        let name = quoted(&self.title_of(thread), IN_A_TITLE);
+        let name = name.unwrap_or_else(|| harness_name(&thread.harness).into());
+        let (title, body) = words(thread, name);
         let notice = Notice {
             key: id.as_str().to_owned(),
-            title: format!("{name} {how}"),
+            title,
             body,
             opens: Opens::Thread(id.clone()),
         };
@@ -211,11 +232,10 @@ impl AppStore {
     }
 }
 
-/// What a request asks, in a few words.
-fn asked(request: &RuntimeRequest) -> String {
-    let question = &request.detail["questions"][0]["question"];
-    match (request.kind, question.as_str()) {
-        (RequestKind::Question, Some(question)) => question.to_owned(),
-        _ => request.title.clone(),
-    }
+/// What a chat waits for.
+enum Asks {
+    Request(Waits),
+    /// It handed the person a page of its browser.
+    Page,
+    Other,
 }

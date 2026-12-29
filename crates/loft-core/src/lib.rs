@@ -3819,7 +3819,11 @@ impl Core {
         self.commit(gone)?;
         let threads = self.with_store(|s| s.threads_of_and_aside(id))?;
         for t in threads {
-            self.delete_thread_with(&t.id, copies).await?;
+            match self.delete_thread_with(&t.id, copies).await {
+                // The clean-up of old ones was faster.
+                Err(err) if err.code == ErrorCode::NotFound => {}
+                done => done?,
+            }
         }
         self.forget_notes(&project).await?;
         self.forget_allowed_here(id)?;

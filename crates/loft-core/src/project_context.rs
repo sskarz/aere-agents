@@ -636,13 +636,15 @@ impl Core {
             | ContextChange::TurnTool { is_on: false, .. }
             | ContextChange::RemovePlugin { .. }
             | ContextChange::RestorePlugin { .. }
-            | ContextChange::TurnPlugin { is_on: false, .. } => Ok(()),
+            | ContextChange::TurnPlugin { is_on: false, .. }
+            | ContextChange::TurnAgentsTool { is_on: false, .. } => Ok(()),
             ContextChange::Instructions { .. }
             | ContextChange::AddSkill { .. }
             | ContextChange::TurnSkill { is_on: true, .. }
             | ContextChange::SaveTool { .. }
             | ContextChange::TurnTool { is_on: true, .. }
             | ContextChange::TurnPlugin { is_on: true, .. }
+            | ContextChange::TurnAgentsTool { is_on: true, .. }
             | ContextChange::SavePluginKeys { .. } => self.check_not_archived(of),
         }
     }

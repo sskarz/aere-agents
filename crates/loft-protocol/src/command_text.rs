@@ -8,13 +8,13 @@ const MOST_BLANKS: usize = 16;
 
 /// `command` with invisible and direction-changing characters written as
 /// `\u{202e}`, and long runs of blanks as how many there are.
-pub(crate) fn shown(command: &str) -> String {
+pub fn shown(command: &str) -> String {
     spelled_out(command, |c, _| is_hidden(c))
 }
 
 /// What somebody wrote to be read, not run: like [`shown`], but emoji stay
 /// what they are.
-pub(crate) fn words(text: &str) -> String {
+pub fn words(text: &str) -> String {
     spelled_out(text, |c, before| is_hidden(c) && !of_an_emoji(c, before))
 }
 
@@ -48,12 +48,12 @@ fn spelled_out(text: &str, hides: impl Fn(char, Option<char>) -> bool) -> String
 }
 
 /// `text` on one line, `most` characters of it at the most.
-pub(crate) fn line(text: &str, most: usize) -> String {
+pub fn line(text: &str, most: usize) -> String {
     on_a_line(shown(&text.replace('\n', " ")), most)
 }
 
 /// [`words`] on one line, `most` characters of them at the most.
-pub(crate) fn words_on_a_line(text: &str, most: usize) -> String {
+pub fn words_on_a_line(text: &str, most: usize) -> String {
     on_a_line(words(&text.replace('\n', " ")), most)
 }
 
@@ -71,7 +71,7 @@ fn blank(c: char) -> bool {
 
 /// Characters that draw as nothing, as a blank that isn't a space, or that
 /// change the order the others are drawn in.
-pub(crate) fn is_hidden(c: char) -> bool {
+pub fn is_hidden(c: char) -> bool {
     (c.is_control() || c.is_whitespace())
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
@@ -85,7 +85,7 @@ pub(crate) fn is_hidden(c: char) -> bool {
 
 /// Whether `c` only says how the emoji before it is drawn, or joins the next
 /// one to it.
-pub(crate) fn of_an_emoji(c: char, before: Option<char>) -> bool {
+pub fn of_an_emoji(c: char, before: Option<char>) -> bool {
     let is_picture = |c: char| {
         matches!(
             c,

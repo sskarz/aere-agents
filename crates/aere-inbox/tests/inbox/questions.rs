@@ -5,7 +5,7 @@ use aere_inbox::{
 };
 use aere_wire::{CardKind, MAX_MESSAGE_CHARACTERS, PLAN_KIND, Question};
 
-use crate::desk::{Desk, choices, id, named};
+use crate::desk::{Desk, choices, id, named, notice};
 
 const HERE: Chat = Chat::Coordinator;
 
@@ -301,6 +301,7 @@ fn a_question_goes_with_its_turn_unless_nobody_waits_for_it() {
         chat: thread(1),
         request: named("b"),
         wants,
+        notice: notice(),
         holds_turn: false,
     };
     desk.hear(kept);
@@ -532,6 +533,7 @@ fn leave(chat: Chat, tool: &str) -> Event {
             offers_always: true,
             no_always: None,
         },
+        notice: notice(),
         holds_turn: true,
     }
 }
@@ -606,6 +608,7 @@ fn what_is_not_offered_can_not_be_allowed_for_good() {
                     offers_always,
                     no_always: None,
                 },
+                notice: notice(),
                 holds_turn: true,
             });
             assert!(

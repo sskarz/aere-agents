@@ -46,8 +46,8 @@ fn a_question_calls_the_person_at_once() {
     assert_eq!(
         *notice,
         (
-            "t1 \u{B7} Task 1 needs you".into(),
-            "Run rm -r build".into()
+            "Codex needs your approval".into(),
+            "It wants to run a command.".into()
         )
     );
     desk.press(Chat::Thread(id(1)), "p", Press::Deny);
@@ -405,12 +405,8 @@ fn each_question_has_its_own_notification() {
         "the coordinator's own stands in its chat"
     );
     desk.press(Chat::Thread(id(1)), "p", Press::Deny);
-    let titles: Vec<_> = desk
-        .notices
-        .values()
-        .map(|(title, _)| title.as_str())
-        .collect();
-    assert_eq!(titles, ["t2 \u{B7} Task 2 needs you"]);
+    let left: Vec<_> = desk.notices.keys().collect();
+    assert!(left.len() == 1 && left[0].contains(&id(2).to_string()));
 }
 
 #[test]

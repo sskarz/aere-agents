@@ -7,7 +7,7 @@ use aere_inbox::{
 };
 use aere_wire::Question;
 
-use crate::desk::{Desk, chance, id, lines, named};
+use crate::desk::{Desk, chance, id, lines, named, notice};
 
 fn open(saved: &[u8]) -> Result<Inbox, Unreadable> {
     Inbox::open(Duration::from_secs(1), saved, 0, &[], chance(9))
@@ -94,6 +94,7 @@ fn only_a_question_nobody_waits_for_stays_open() {
         chat: thread,
         request: named("b"),
         wants,
+        notice: notice(),
         holds_turn: false,
     });
     desk.end(1, TurnEnd::Finished);

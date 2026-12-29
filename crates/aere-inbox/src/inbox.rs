@@ -8,7 +8,7 @@ use aere_wire::{ArtifactCard, Card, CardKind, Id, MAX_MESSAGE_CHARACTERS};
 use serde::{Deserialize, Serialize, Serializer};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::ask::Ask;
+use crate::ask::{Ask, Notice};
 use crate::forward::Forwards;
 use crate::note::{self, MAX_NOTES, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, Made, Note, Things};
 use crate::talk::allowance;
@@ -202,6 +202,8 @@ pub enum Event {
         chat: Chat,
         request: Id,
         wants: Wants,
+        /// What the person is told of it while they are away.
+        notice: Notice,
         /// It goes with the turn. Not so what was asked with `ask_person`, or what the agent doesn't wait for.
         holds_turn: bool,
     },
@@ -958,8 +960,9 @@ impl Inbox {
                 chat,
                 request,
                 wants,
+                notice,
                 holds_turn,
-            } => self.asked(now, chat, request, wants, holds_turn),
+            } => self.asked(now, chat, request, wants, &notice, holds_turn),
             Event::Settled { chat, request, how } => {
                 if how != Settled::TurnEnded {
                     self.was_answered(chat, request);
@@ -1329,7 +1332,15 @@ impl Inbox {
         self.kept.asks.iter().any(|ask| ask.chat == chat)
     }
 
-    fn asked(&mut self, now: Duration, chat: Chat, request: Id, wants: Wants, holds_turn: bool) {
+    fn asked(
+        &mut self,
+        now: Duration,
+        chat: Chat,
+        request: Id,
+        wants: Wants,
+        notice: &Notice,
+        holds_turn: bool,
+    ) {
         let title = match chat {
             Chat::Coordinator => String::new(),
             Chat::Thread(id) => match self.kept.threads.get(&id) {
@@ -1373,8 +1384,8 @@ impl Inbox {
             ask.is_notified = true;
             self.step(Do::Notify {
                 key: notification(&ask),
-                title: with_name(&ask.title, "needs you"),
-                body: ask.wants.in_a_line(),
+                title: single_line(&notice.title, 60),
+                body: single_line(&notice.line, 200),
             });
         }
         self.kept.asks.push(ask);
@@ -2519,6 +2530,10 @@ mod tests {
                 chat: Chat::Thread(thread),
                 request: Id::new(),
                 wants: Wants::Question(Question::new("Which?", vec![])),
+                notice: Notice {
+                    title: "Codex has a question".into(),
+                    line: "Which?".into(),
+                },
                 holds_turn: true,
             },
             Event::CameBack,

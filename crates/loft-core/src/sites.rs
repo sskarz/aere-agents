@@ -22,7 +22,7 @@
 
 use crate::agent_limits::refused;
 use crate::{Core, CoreResult, lock};
-use loft_protocol::{DecisionKind, DeviceId, PermissionMode, ThreadId};
+use loft_protocol::{DecisionKind, DeviceId, PermissionMode, ThreadId, waits};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -539,6 +539,10 @@ impl Core {
                 // counts, whoever stops waiting for it.
                 let (core, thread) = (self.clone(), thread.clone());
                 let covers = format!("{covers} in this chat, until Aere stops");
+                let mut detail = serde_json::json!({ "decision_reason": reason, "covers": covers });
+                if matches!(wanted, Wanted::Site(_)) {
+                    detail[waits::DOES] = waits::OPENS_SITE.into();
+                }
                 tokio::spawn(async move {
                     let note = {
                         let (core, thread, wanted) = (core.clone(), thread.clone(), wanted.clone());
@@ -550,7 +554,7 @@ impl Core {
                         DecisionKind::Deny,
                     ];
                     let decision = core
-                        .ask_agent_for(&thread, title, reason, Some(covers), options, note)
+                        .ask_agent_with(&thread, title, detail, options, note)
                         .await
                         .ok()
                         .flatten();

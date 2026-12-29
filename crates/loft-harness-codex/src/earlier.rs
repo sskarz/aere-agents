@@ -3,7 +3,7 @@
 //! `thread/list`, and `thread/turns/list` for what was said in one. Neither
 //! loads a thread or changes one (checked with Codex 0.180.0).
 
-use crate::{Call, translate, with_app_server};
+use crate::{Call, Limit, translate, with_app_server};
 use anyhow::Result;
 use loft_harness::earlier::{Gone, MOST_BYTES, MOST_ITEMS, Past, Said, chat, page};
 use loft_protocol::EarlierPage;
@@ -27,7 +27,7 @@ pub(crate) fn list(
     if let Some(after) = after {
         params["cursor"] = after.into();
     }
-    let answer = with_app_server(binary, env, LIST_WAIT, |server| {
+    let answer = with_app_server(binary, env, Limit::All(LIST_WAIT), |server| {
         server("thread/list", params)
     })??;
     let threads = answer["data"].as_array().into_iter().flatten();
@@ -43,7 +43,9 @@ pub(crate) fn list(
 }
 
 pub(crate) fn read(binary: &Path, env: &HashMap<String, String>, id: &str) -> Result<Past> {
-    with_app_server(binary, env, READ_WAIT, |server| talk(server, id))
+    with_app_server(binary, env, Limit::All(READ_WAIT), |server| {
+        talk(server, id)
+    })
 }
 
 fn talk(server: &mut Call, id: &str) -> Result<Past> {

@@ -700,12 +700,23 @@ impl Core {
         id: &ThreadId,
         copies: &mut Copies,
     ) -> CoreResult<()> {
+        self.delete_thread_if(id, copies, |_| true).await.map(drop)
+    }
+
+    /// [`Self::delete_thread_with`], if `goes` still says so once nobody works
+    /// in it any more: whether it went.
+    async fn delete_thread_if(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        copies: &mut Copies,
+        goes: impl Fn(&Thread) -> bool,
+    ) -> CoreResult<bool> {
         self.thread_even_aside(id)?;
         self.stop_thread_actor(id).await?;
         self.keep_sources_of(id).await;
         // From here on it has no actor that would write it anew.
         let _last = self.deleting.last.lock().await;
-        self.delete_stopped(id, copies, |_| true).await.map(drop)
+        self.delete_stopped(id, copies, goes).await
     }
 
     fn thread_even_aside(&self, id: &ThreadId) -> CoreResult<Thread> {
@@ -728,7 +739,6 @@ impl Core {
             thread = self.thread_even_aside(id)?;
         }
         if !goes(&thread) {
-            self.sites.stays(id);
             return Ok(false);
         }
         self.commit(self.end_what_ran(id)?)?;
@@ -975,14 +985,20 @@ impl Core {
                     }
                 };
                 // Those before it took their time: it may be out of the
-                // archive, and stays so.
-                if !is_expired(&self.load_thread(&id)?) {
+                // archive, or the person has just deleted it.
+                let Some((_goes, thread)) = self.sets_aside(&id, is_expired).await? else {
                     return Ok(false);
+                };
+                // (Somebody's message may have been on its way.)
+                let is_gone = self.delete_thread_if(&id, copies, is_expired).await;
+                if matches!(is_gone, Ok(true)) {
+                    // (Its agents keep their own copies: nobody asked for
+                    // those to go.)
+                    self.hide_sessions(&thread);
+                } else if let Err(err) = self.stays_after_all(&id) {
+                    tracing::warn!(thread = %id, err = %err.message, "a thread that stays is out of sight");
                 }
-                self.stop_thread_actor(&id).await?;
-                self.keep_sources_of(&id).await;
-                let _last = self.deleting.last.lock().await;
-                self.delete_stopped(&id, copies, is_expired).await
+                is_gone
             };
             match goes.await {
                 Ok(is_gone) => deleted += usize::from(is_gone),

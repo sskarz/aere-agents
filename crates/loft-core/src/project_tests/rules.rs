@@ -1560,6 +1560,7 @@ async fn a_person_who_is_away_is_called() {
     let Event::NoticeShown {
         thread_id,
         key,
+        title,
         body,
         ..
     } = shown
@@ -1567,7 +1568,10 @@ async fn a_person_who_is_away_is_called() {
         panic!("nothing to clear yet")
     };
     assert_eq!(thread_id.as_ref(), Some(&runs));
-    assert!(body.contains("ls"), "{body}");
+    // It may stand on a locked screen: not what exactly it wants to run.
+    assert!(title.ends_with(" needs your approval"), "{title}");
+    let name = lead.core().load_thread(&runs).unwrap().title;
+    assert_eq!(body, format!("It wants to run a command in “{name}”."));
     assert!(lead.press(&runs, CardPress::AllowOnce).await);
     let Event::NoticeGone { key: cleared, .. } = next().await else {
         panic!("it is answered")
@@ -1584,11 +1588,13 @@ async fn a_person_who_is_away_is_called() {
     lead.asked(&last).await;
     let called = loop {
         match next().await {
-            Event::NoticeShown { body, .. } if body.contains("Run") => break body,
+            Event::NoticeShown {
+                body, thread_id, ..
+            } if body.contains("run a command") => break thread_id,
             _ => {}
         }
     };
-    assert!(called.contains("id"), "while they were here: {called}");
+    assert_eq!(called.as_ref(), Some(&last), "while they were here");
     assert!(lead.press(&last, CardPress::Deny).await);
 }
 
@@ -1631,17 +1637,17 @@ async fn a_muted_project_calls_nobody() {
     }
     // (One that came late would come before this one's.)
     lead.core().handle(mute(&lead, false)).await.unwrap();
-    lead.thread("do: run id").await;
+    let last = lead.thread("do: run id").await.id;
     let called = tokio::time::timeout(HUNG, async {
         loop {
             if let crate::BusMsg::Event(event) = notices.recv().await.unwrap()
-                && let Event::NoticeShown { body, .. } = &event.event
+                && let Event::NoticeShown { thread_id, .. } = &event.event
             {
-                return body.clone();
+                return thread_id.clone();
             }
         }
     });
-    assert!(called.await.expect("a notice").contains("id"));
+    assert_eq!(called.await.expect("a notice"), Some(last));
 }
 
 /// What it wrote but nobody committed is said once, before it is put away.
