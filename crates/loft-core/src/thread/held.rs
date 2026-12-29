@@ -110,7 +110,8 @@ impl ThreadActor {
     /// told, or asked for again.
     pub(super) fn take_yes_out_of_line(&mut self) -> CoreResult<()> {
         let before = self.queue.clone();
-        let events = self.drop_yes()?;
+        let turn = self.turn_id().filter(|_| self.goes_ahead);
+        let events = self.drop_yes(turn.as_ref())?;
         if !events.is_empty()
             && let Err(err) = self.core.commit(events)
         {
@@ -177,9 +178,10 @@ impl ThreadActor {
         }
     }
 
-    /// What waits in line, to be written down with what else happens.
-    pub(super) fn drop_yes(&mut self) -> CoreResult<Vec<Event>> {
-        let mut events = self.forget_yes()?;
+    /// What waits in line, to be written down with what else happens. `turn`
+    /// has the message that was to tell the agent, if one has.
+    pub(super) fn drop_yes(&mut self, turn: Option<&TurnId>) -> CoreResult<Vec<Event>> {
+        let mut events = self.forget_yes(turn)?;
         let before = self.queue.len();
         self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
         if self.queue.len() < before {
@@ -189,8 +191,12 @@ impl ThreadActor {
     }
 
     /// What the agent can't be told any more, with nothing left to tell it.
-    pub(super) fn forget_yes(&self) -> CoreResult<Vec<Event>> {
-        Ok(said(self.unsaid()?).collect())
+    pub(super) fn forget_yes(&self, turn: Option<&TurnId>) -> CoreResult<Vec<Event>> {
+        let mut unsaid = self.unsaid()?;
+        for request in &mut unsaid {
+            mark(request, turn);
+        }
+        Ok(said(unsaid).collect())
     }
 
     /// The turn that was to tell the agent failed before it could: the cards

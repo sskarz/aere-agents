@@ -2737,7 +2737,7 @@ impl ThreadActor {
             dropped = self.drop_held(Some(written_at_ms))?;
             // Its message went with a turn that never began.
             if !self.yes_waits() {
-                dropped.extend(self.forget_yes()?);
+                dropped.extend(self.forget_yes(None)?);
             }
         }
         self.goes_ahead = message.from == Some(MessageFrom::Allowed);
@@ -3879,8 +3879,16 @@ impl ThreadActor {
         let Some(turn) = turn.filter(|t| self.is_too_much(t.most.as_ref())) else {
             return false;
         };
-        let most = turn.most.clone();
-        let ended = match self.core.turn_prompt(&self.thread.id, &turn.id) {
+        let (id, most) = (turn.id.clone(), turn.most.clone());
+        // What they allowed goes only with its own message, not in this one.
+        let asked = std::mem::take(&mut self.goes_ahead).then(|| self.ask_again(Some(&id)));
+        let asked = asked.unwrap_or_else(|| Ok(Vec::new()));
+        let asked = asked.and_then(|again| match again.is_empty() {
+            true => Ok(()),
+            false => self.core.commit(again).map(|_| ()),
+        });
+        let prompt = asked.and_then(|()| self.core.turn_prompt(&self.thread.id, &id));
+        let ended = match prompt {
             Ok(message) => {
                 // An agent that was to go on for another one keeps the chat:
                 // once the person sends the message, it does.
@@ -5099,10 +5107,12 @@ impl ThreadActor {
         self.pending_start = None;
         self.after_compact = None;
         self.is_stopped = false;
-        self.goes_ahead = false;
+        let goes_ahead = std::mem::take(&mut self.goes_ahead);
         self.pending_handoff_ctx = None;
         let was_turn_started = std::mem::take(&mut self.turn_started);
         let ends = self.turn_id();
+        // It has the message that tells of a yes, and didn't tell.
+        let untold = ends.as_ref().filter(|_| goes_ahead);
         let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
@@ -5210,7 +5220,8 @@ impl ThreadActor {
             self.restart_session = true;
             events.extend(self.drop_held(None).unwrap_or_default());
             // A yes that came while it was being stopped, too.
-            events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
+            let dropped = self.drop_yes(untold);
+            events.extend(dropped.inspect_err(unread).unwrap_or_default());
             events.extend(self.drop_sent_yes(ends.as_ref()));
         } else {
             events.extend(self.not_told(ends.as_ref()));
@@ -5219,7 +5230,7 @@ impl ThreadActor {
                 let unsaid = if status == TurnStatus::Failed {
                     self.ask_again(ends.as_ref())
                 } else {
-                    self.forget_yes()
+                    self.forget_yes(untold)
                 };
                 events.extend(unsaid.inspect_err(unread).unwrap_or_default());
             }

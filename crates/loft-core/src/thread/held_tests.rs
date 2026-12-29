@@ -2,7 +2,7 @@
 //! in a message has its reviewer refuse the command `x`.
 
 use super::{
-    ThreadCmd,
+    Outgoing, ThreadCmd,
     held::{MAX_HELD, cut_off},
 };
 use crate::tests::{new_thread, thread_snapshot, wait_for};
@@ -12,9 +12,9 @@ use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle,
 };
 use loft_protocol::{
-    DecisionKind, Event, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
-    RequestStatus, Response, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, Turn, TurnId,
-    TurnStatus,
+    DecisionKind, Event, HELD, HarnessId, ItemBody, MessageFrom, PermissionMode, QueuedMessage,
+    Request, RequestId, RequestStatus, Response, RuntimeRequest, Snapshot, ThreadId, ThreadStatus,
+    Topic, Turn, TurnId, TurnStatus,
 };
 use loft_store::Store;
 use std::collections::HashMap;
@@ -651,7 +651,61 @@ async fn a_no_to_the_projects_files_takes_a_yes_back() {
     assert!(room.answer(&asked.id, DecisionKind::DenyAndStop).await);
     room.done(2).await;
     std::fs::remove_file(flag).unwrap();
+    let stopped = &thread_snapshot(&room.core, &room.id).1[1];
+    assert!(
+        !room.retry(stopped).await,
+        "it would tell of a yes taken back"
+    );
     room.heard_nothing().await;
+}
+
+/// An agent's message waits for the person, whose yes had gone into it: the
+/// message goes back in line without "Go ahead", and the card is back.
+#[tokio::test]
+async fn a_message_held_back_keeps_no_yes() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push").await;
+    let flag = room.dir.path().join(ASKS);
+    std::fs::write(&flag, "").unwrap();
+    let room = room.again();
+    let mode = |mode| Request::SetPermissionMode {
+        thread_id: room.id.clone(),
+        mode: Some(mode),
+        id: None,
+        agent: None,
+    };
+    room.ask(mode(PermissionMode::AskAll)).await;
+    let by = thread_snapshot(&room.core, &room.id).0;
+    let message = Outgoing {
+        from: Some(MessageFrom::Coordinator),
+        most: Some(crate::agent_limits::writer(&by)),
+        ..Outgoing::typed("two".into(), vec![])
+    };
+    let told = room.core.thread_call(&room.id, |reply| ThreadCmd::Deliver {
+        message,
+        room: super::Room::Queue(5),
+        step: None,
+        reply,
+    });
+    told.await.unwrap();
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
+    room.allow(0).await;
+    let now = Request::SendQueued {
+        thread_id: room.id.clone(),
+        id: room.line()[0].id,
+    };
+    room.ask(now).await;
+    assert_eq!(room.line(), []);
+    room.ask(mode(PermissionMode::FullAccess)).await;
+    let asked = room.open().into_iter().find(|r| !r.is_held()).unwrap();
+    assert!(room.answer(&asked.id, DecisionKind::AllowOnce).await);
+    room.done(2).await;
+    let line = room.line();
+    assert_eq!((line.len(), line[0].text.as_str()), (1, "two"));
+    let open = room.open();
+    assert!(open.len() == 1 && open[0].is_held(), "{open:?}");
+    assert_eq!(room.heard(), "");
 }
 
 /// Aere is quit while the agent still starts: the yes goes with its message
