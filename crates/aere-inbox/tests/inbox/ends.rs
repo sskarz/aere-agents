@@ -3,7 +3,7 @@
 use aere_inbox::{Chat, Event, MAX_CARDS, Outlook, Shown, TurnEnd};
 use aere_wire::CardKind;
 
-use crate::desk::{Desk, id, lines, named};
+use crate::desk::{Desk, id, lines, named, notice};
 
 /// t1's turn ended with a command still running.
 fn in_background(reports: bool) -> Desk {
@@ -214,6 +214,7 @@ fn a_thread_that_still_asks_is_not_resolved() {
         chat: Chat::Thread(id(1)),
         request: named("q"),
         wants: aere_inbox::Wants::Question(aere_wire::Question::new("Ship it?", vec![])),
+        notice: notice(),
         holds_turn: false,
     });
     desk.end(1, TurnEnd::Finished);

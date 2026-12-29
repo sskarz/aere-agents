@@ -11,7 +11,7 @@ use aere_inbox::{
 };
 use aere_wire::{CardKind, Id, Question};
 
-use crate::desk::{about, artifact, chance, choices, id, lines, named};
+use crate::desk::{about, artifact, chance, choices, id, lines, named, notice};
 
 const THREADS: u32 = 5;
 
@@ -495,6 +495,7 @@ impl Run {
             chat,
             request,
             wants,
+            notice: notice(),
             holds_turn,
         });
     }

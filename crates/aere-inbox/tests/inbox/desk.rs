@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use aere_inbox::{
-    About, Chance, Chat, Do, Event, Inbox, Origin, Outlook, Press, Reply, Reported, Settled, Shown,
-    TurnEnd, Typed, Wants,
+    About, Chance, Chat, Do, Event, Inbox, Notice, Origin, Outlook, Press, Reply, Reported,
+    Settled, Shown, TurnEnd, Typed, Wants,
 };
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, Question};
 use uuid::Uuid;
@@ -43,6 +43,14 @@ pub fn about(number: u32, title: &str) -> About {
         agent: "codex".into(),
         agent_name: "Codex".into(),
         origin: Origin::Coordinator,
+    }
+}
+
+/// What the engine says of a question for a person who is away.
+pub fn notice() -> Notice {
+    Notice {
+        title: "Codex needs your approval".into(),
+        line: "It wants to run a command.".into(),
     }
 }
 
@@ -238,6 +246,7 @@ impl Desk {
             chat,
             request: named(request),
             wants: Wants::Question(Question::new("Which?", vec![])),
+            notice: notice(),
             holds_turn: false,
         });
     }
@@ -306,6 +315,7 @@ impl Desk {
             chat,
             request: named(request),
             wants: Wants::Question(question),
+            notice: notice(),
             holds_turn: true,
         });
     }
@@ -324,6 +334,7 @@ impl Desk {
                 offers_always: true,
                 no_always: None,
             },
+            notice: notice(),
             holds_turn: true,
         });
     }

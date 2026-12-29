@@ -8,6 +8,7 @@
 pub mod accounts;
 pub mod artifacts;
 pub mod automation;
+pub mod command_text;
 pub mod deleting;
 pub mod devices;
 pub mod door;
@@ -22,6 +23,7 @@ pub mod project_models;
 pub mod project_shape;
 pub mod thread_ref;
 pub mod voice;
+pub mod waits;
 pub mod workbench;
 
 pub use accounts::*;

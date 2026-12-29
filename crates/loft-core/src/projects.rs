@@ -27,6 +27,7 @@ use aere_inbox::{
 use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
+use loft_protocol::waits::Waits;
 use loft_protocol::{
     ALLOW_HERE, Allowed, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope,
     Folding, HarnessId, Item, ItemBody, ItemId, ItemStatus, MessageFrom, NOT_HERE, NoticeLevel,
@@ -560,6 +561,13 @@ fn answered_late(question: Option<&Question>, words: &str) -> String {
 
 // MARK: What the inbox is told
 
+fn notice(waits: Waits) -> aere_inbox::Notice {
+    aere_inbox::Notice {
+        title: waits.title,
+        line: waits.line,
+    }
+}
+
 /// A permission in words. All of what is asked for has to be in them, or the
 /// line break makes the card one that takes only a no: what it doesn't show
 /// is allowed in the thread. `folder`: where the thread works.
@@ -896,7 +904,7 @@ impl Home {
         self.inbox.next().filter(|step| !self.is_held(step))
     }
 
-    fn asked(&mut self, now: Duration, chat: Chat, folder: &str, request: &RuntimeRequest) {
+    fn asked(&mut self, now: Duration, chat: Chat, known: &Known, request: &RuntimeRequest) {
         let Some(id) = wire(request.id.as_str()) else {
             return;
         };
@@ -912,12 +920,14 @@ impl Home {
             self.forms.insert(id, form);
             wants
         } else {
-            permission(request, folder)
+            permission(request, &known.folder)
         };
+        let agent = harness_display(&known.agent);
         let asked = aere_inbox::Event::Asked {
             chat,
             request: id,
             wants,
+            notice: notice(Waits::of(&agent, request, &known.title)),
             holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
@@ -1427,7 +1437,7 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             true
         }
         Event::RequestOpened { request } => {
-            home.asked(now, Chat::Coordinator, &known.folder, request);
+            home.asked(now, Chat::Coordinator, known, request);
             false
         }
         Event::RequestUpdated { request } if request.status != RequestStatus::Open => {
@@ -1624,7 +1634,7 @@ fn in_thread(
             _ => {}
         },
         Event::RequestOpened { request } => {
-            home.asked(now, Chat::Thread(thread), &known.folder, request);
+            home.asked(now, Chat::Thread(thread), known, request);
         }
         Event::RequestUpdated { request } if request.status != RequestStatus::Open => {
             known.declined_plan = request.kind == RequestKind::Plan
@@ -2996,10 +3006,13 @@ impl Core {
             };
             let id = Id::new();
             let question = on_the_card(&form.questions[form.at], form.at, form.questions.len());
+            let agent = harness_display(&known.agent);
+            let asks = &form.questions[form.at].question;
             let asked = aere_inbox::Event::Asked {
                 chat,
                 request: id,
                 wants: Wants::Question(question),
+                notice: notice(Waits::asks(&agent, asks)),
                 holds_turn: !form.request.holds_no_turn(),
             };
             home.forms.insert(id, form);
