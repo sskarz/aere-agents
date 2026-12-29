@@ -494,8 +494,17 @@ impl AppStore {
                     .filter(|_| thread.is_coordinator())
                     .map(|at| left.remove(at))
                 {
-                    self.ensure_thread(&thread.id, cx);
                     let to = thread.id.clone();
+                    self.ensure_thread(&to, cx);
+                    // At once, not only when the engine has said which chat the page has now: who types goes on typing.
+                    if let Some((column, row)) = self.pane_at(&from)
+                        && self.pane_at(&to).is_none()
+                    {
+                        self.layout[column][row] = to.clone();
+                        if self.selected.as_ref() == Some(&from) {
+                            self.select_thread(to.clone(), cx);
+                        }
+                    }
                     cx.emit(StoreEvent::TypedMeanwhile { from, to });
                 }
                 // (Undo was pressed somewhere else.)

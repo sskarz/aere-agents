@@ -183,14 +183,21 @@ impl Shown<'_> {
     }
 
     fn hears_event(&mut self, event: Event) {
+        self.hears_events(vec![event]);
+    }
+
+    /// What the engine did in one go is heard before any answer that comes after it.
+    fn hears_events(&mut self, events: Vec<Event>) {
         self.store.update(self.cx, |store, cx| {
-            let event = EventEnvelope {
-                seq: store.workspace.seq + 1,
-                at_ms: 0,
-                event,
-            };
-            let sub_id = WORKSPACE;
-            store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
+            for event in events {
+                let event = EventEnvelope {
+                    seq: store.workspace.seq + 1,
+                    at_ms: 0,
+                    event,
+                };
+                let sub_id = WORKSPACE;
+                store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
+            }
         });
         self.cx.run_until_parked();
     }
@@ -230,9 +237,7 @@ impl Shown<'_> {
             if news.is_empty() {
                 break;
             }
-            for event in news {
-                self.hears_event(event);
-            }
+            self.hears_events(news);
         }
         self.draws();
     }
@@ -572,12 +577,50 @@ fn what_was_typed_in_the_new_chat_goes_on_in_the_old_one(cx: &mut TestAppContext
         if leaves {
             app.opens("a");
         }
+        let view = app.view.clone();
+        if !leaves {
+            // (The message box is drawn only for a chat that is loaded.)
+            for name in [COORDINATOR, made] {
+                app.store.update(app.cx, |store, cx| {
+                    let state = store.ensure_thread(&id(name), cx);
+                    state.update(cx, |state, cx| state.apply_snapshot(chat(name, 0), cx));
+                });
+            }
+            app.draws();
+            app.cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.focuses(&id(made), window, cx));
+            });
+        }
         app.answers_with("undo delete", &engine);
+        if !leaves {
+            // Who types goes on typing.
+            assert_eq!(app.open_now(), COORDINATOR);
+            let is_at = app
+                .cx
+                .update(|window, cx| view.read(cx).has_keys_in(&id(COORDINATOR), window, cx));
+            assert!(is_at);
+        }
         app.opens(COORDINATOR);
         let typed = app.typed(COORDINATOR);
         let count = typed.matches("And water them.").count();
         assert_eq!(count, if leaves { 2 } else { 1 }, "{typed}");
     }
+}
+
+/// This window hasn't shown the old chat yet, in which something was typed before.
+#[gpui::test]
+fn what_was_typed_long_ago_stays_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut old = coordinator();
+    old.draft = Some("Paint the fence.".into());
+    let engine = app.has(vec![old, helper(json!({})), plain("a", 1)]);
+    app.opens("a");
+    let project_id = ProjectId::from("p".to_owned());
+    app.deletes(vec![Doomed::Coordinator { project_id }], &engine);
+    app.writes_in("coordinator 1", "And water them.");
+    app.answers_with("undo delete", &engine);
+    let typed = app.typed(COORDINATOR);
+    assert_eq!(typed, "Paint the fence.\n\nAnd water them.");
 }
 
 #[gpui::test]
@@ -645,8 +688,11 @@ fn what_was_missed_is_told_and_what_is_over_taken_back(cx: &mut TestAppContext) 
     let projects = app
         .store
         .read_with(app.cx, |s, _| s.workspace.projects.clone());
+    // Answered elsewhere, and its agent goes on.
+    let mut works = plain("a", 1);
+    works.status = ThreadStatus::Running;
     let now = vec![
-        plain("a", 1),
+        works,
         waits("b", "Pay."),
         waits("new", "Look."),
         plain("c", 9),
@@ -661,6 +707,31 @@ fn what_was_missed_is_told_and_what_is_over_taken_back(cx: &mut TestAppContext) 
     assert_eq!(attention::testing::shown(), before);
     app.lists(projects, vec![plain("c", 9)]);
     assert!(told(&seen).is_empty());
+}
+
+/// It was on the screen, and so counts as seen, but nobody looked.
+#[gpui::test]
+fn what_is_done_stays_told_after_a_broken_line(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let works = |name: &str| {
+        let mut thread = plain(name, 5);
+        thread.status = ThreadStatus::Running;
+        thread
+    };
+    app.has(vec![works("a"), works("b")]);
+    app.opens("a");
+    let seen = app.is_left();
+    app.hears_event(Event::ThreadUpdated {
+        thread: plain("a", 5),
+    });
+    assert_eq!(told(&seen), ["“a” is done: "]);
+    let projects = app
+        .store
+        .read_with(app.cx, |s, _| s.workspace.projects.clone());
+    app.lists(projects, vec![plain("a", 5), plain("b", 5)]);
+    let mut said = told(&seen);
+    said.sort();
+    assert_eq!(said, ["“a” is done: ", "“b” is done: "]);
 }
 
 #[gpui::test]

@@ -315,9 +315,17 @@ async fn a_daemon_that_is_killed_has_the_old_chat_again() {
     let old = lead.chat.clone();
     lead.doom(lead.its_chat()).await;
     let new = lead.coordinator();
+    let typed = Request::SetDraft {
+        thread_id: new.clone(),
+        text: "And water them.".into(),
+    };
+    lead.core().handle(typed).await.unwrap();
     let lead = lead.again().await;
     assert_eq!((&lead.chat, lead.coordinator()), (&old, old.clone()));
     assert!(!lead.is_there(&new));
+    // Nor is what somebody had begun to type there lost.
+    let draft = lead.core().load_thread(&old).unwrap().draft;
+    assert_eq!(draft.as_deref(), Some("And water them."));
     lead.person_writes("Go on.").await;
     until("it goes on", || lead.heard("Go on.")).await;
     assert!(!lead.thread("Look.").await.id.as_str().is_empty());

@@ -854,7 +854,21 @@ impl WorkspaceView {
             (old.as_ref()).is_some_and(|old| old.read(cx).focus_handle(cx).is_focused(window));
         let has_keys = had_keys && self.store.read(cx).selected.as_ref() == Some(to);
         let typed = old.map(|old| old.read(cx).value().to_string());
-        let typed = typed.filter(|typed| !typed.trim().is_empty());
+        let mut typed = typed.filter(|typed| !typed.trim().is_empty());
+        // What was left in the old one before, which this window hasn't shown yet.
+        let store = self.store.read(cx);
+        let draft = (store.workspace.thread(to)).and_then(|t| Some(t.draft_text()?.to_owned()));
+        if let Some(typed) = &mut typed
+            && self.drafts_restored.insert(to.clone())
+            && let Some(draft) = draft
+        {
+            *typed = format!("{}\n\n{typed}", draft.trim_end());
+        }
+        if let Some(d) = self.dictation.as_mut().filter(|d| d.thread_id == *from) {
+            d.thread_id = to.clone();
+        }
+        self.went.remove(to);
+        self.went.insert(from.clone(), to.clone());
         self.goes_on_in_composer(to, typed, has_keys, window, cx);
     }
 }
@@ -879,6 +893,15 @@ impl WorkspaceView {
     pub(crate) fn typed_in(&self, id: &ThreadId, cx: &App) -> String {
         let composer = self.composers.get(id);
         composer.map_or_else(String::new, |c| c.read(cx).value().to_string())
+    }
+
+    pub(crate) fn focuses(&self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.composers[id].update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    pub(crate) fn has_keys_in(&self, id: &ThreadId, window: &Window, cx: &App) -> bool {
+        let composer = self.composers.get(id);
+        composer.is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub(crate) fn picks(&mut self, ids: Vec<ThreadId>) {

@@ -657,11 +657,21 @@ impl Core {
             if let Some(new) = &new {
                 lock(&core.deleting.leaves).remove(new);
             }
+            // (Where that failed it stays out of sight, and is there again when the daemon starts anew: nothing is deleted that somebody wanted
+            // back.)
             if back? {
                 return Ok(());
             }
             let open = core.no_way_back(&id, open);
-            tokio::spawn(async move { core.finish(id, open).await });
+            tokio::spawn(async move {
+                // What was written there still waits for its agent.
+                if let Some(new) = &new
+                    && let Err(err) = core.begin_waiting(new).await
+                {
+                    tracing::warn!(thread = %new, err = %err.message, "a new chat's first message");
+                }
+                core.finish(id, open).await;
+            });
             Err(not_there())
         });
         back.await.map_err(internal)??;
@@ -685,6 +695,8 @@ impl Core {
             }
             self.stop_thread_actor(new).await?;
             if self.has_begun(new) {
+                // It stays after all, and rests as after any stop.
+                self.rest_aside(new)?;
                 return Ok(false);
             }
             events.push(Event::ThreadDeleted {
@@ -916,6 +928,13 @@ impl Core {
 
     /// Delete it now, with no Undo: from the person's phone, which has none.
     pub(crate) async fn delete_now(self: &Arc<Self>, what: Doomed) -> CoreResult<Response> {
+        let core = self.clone();
+        // Whoever asked may be gone before it is done.
+        let done = tokio::spawn(async move { core.delete_with_no_undo(what).await });
+        done.await.map_err(internal)?
+    }
+
+    async fn delete_with_no_undo(self: &Arc<Self>, what: Doomed) -> CoreResult<Response> {
         let doom = self.doom(&what)?;
         if doom.is_project {
             self.finish_deletions(&doom.project.id, None).await;
@@ -930,6 +949,28 @@ impl Core {
             told: Vec::new(),
             keepers: agents.map(|(agent, _)| HarnessId(agent)).collect(),
         };
+        // Who needs its folder or its project waits for it.
+        let id = DeletionId::new();
+        let (says_gone, is_gone) = watch::channel(false);
+        let going = Going {
+            project: ending.project.clone(),
+            thread: ending.thread.clone(),
+            is_gone,
+        };
+        lock(&self.deleting.going).insert(id.clone(), going);
+        let done = self.goes_at_once(&ending).await;
+        lock(&self.deleting.going).remove(&id);
+        says_gone.send_replace(true);
+        done?;
+        let core = self.clone();
+        tokio::spawn(async move {
+            let said = core.ask_agents(&ending.keepers, false).await;
+            core.say_settled(None, said);
+        });
+        Ok(Response::Ok)
+    }
+
+    async fn goes_at_once(self: &Arc<Self>, ending: &Ending) -> CoreResult<()> {
         // Out of sight at once: a window that still showed a part of it would open that again.
         self.commit(vec![match &ending.thread {
             Some(thread_id) => Event::ThreadAside {
@@ -940,20 +981,14 @@ impl Core {
             },
         }])?;
         self.deleting_saved(|saved| (saved.ending.push(ending.clone()), true));
-        let (said, done) = self.finish_one(&ending).await;
+        let (said, done) = self.finish_one(ending).await;
         self.say_settled(None, said);
-        if let Err(err) = done {
+        if done.is_err() {
             // Whoever asked hears of it, and can try it again.
-            self.is_finished(&ending);
-            self.put_back(&ending, Vec::new())?;
-            return Err(err);
+            self.is_finished(ending);
+            self.put_back(ending, Vec::new())?;
         }
-        let core = self.clone();
-        tokio::spawn(async move {
-            let said = core.ask_agents(&ending.keepers, false).await;
-            core.say_settled(None, said);
-        });
-        Ok(Response::Ok)
+        done
     }
 
     /// For threads that go without having been set aside.
@@ -1009,9 +1044,19 @@ impl Core {
         for project in self.with_store(|s| s.projects())? {
             let mut chats = self.with_store(|s| s.threads_of(&project.id))?;
             chats.retain(|thread| thread.is_coordinator());
-            let has_other = chats.iter().any(|thread| self.has_begun(&thread.id));
-            if has_other && chats.len() > 1 {
+            let begun = chats.iter().find(|thread| self.has_begun(&thread.id));
+            if let Some(mut stays) = begun.cloned()
+                && chats.len() > 1
+            {
                 chats.retain(|thread| !self.has_begun(&thread.id));
+                // What somebody typed in it goes on in the old one.
+                let typed = chats.iter().filter_map(Thread::draft_text);
+                let drafts: Vec<&str> = stays.draft_text().into_iter().chain(typed).collect();
+                let draft = Some(drafts.join("\n\n")).filter(|draft| !draft.is_empty());
+                if draft.as_deref() != stays.draft_text() {
+                    stays.draft = draft;
+                    events.push(Event::ThreadUpdated { thread: stays });
+                }
                 events.extend(chats.into_iter().map(|thread| Event::ThreadDeleted {
                     thread_id: thread.id,
                 }));

@@ -88,14 +88,14 @@ impl Contents {
             return found;
         };
         found.is_known = true;
-        found.look_at_files(dir, until);
-        found.look_inside(dir, until);
+        found.look_at_files(dir, &own, until);
+        found.look_inside(dir, &own, until);
         found.look_at_commits(dir, &own, until);
         found
     }
 
-    fn look_at_files(&mut self, dir: &Path, until: Instant) {
-        let mut status = git(dir);
+    fn look_at_files(&mut self, dir: &Path, own: &Path, until: Instant) {
+        let mut status = git_as(dir, own);
         // (A new folder is one line in the normal listing.)
         status.args(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
         // (Only which commit a repository inside is at: to see its files git
@@ -125,7 +125,7 @@ impl Contents {
                 self.is_known = false;
             }
         }
-        let mut ignored = git(dir);
+        let mut ignored = git_as(dir, own);
         ignored.args(["ls-files", "-z", "--others", "--ignored"]);
         ignored.args(["--exclude-standard", "--directory", "--no-empty-directory"]);
         match read(&mut ignored, MAX_LIST, until) {
@@ -137,9 +137,9 @@ impl Contents {
     /// A repository inside that was committed is a pointer to one of its
     /// commits: git calls the worktree clean, and the commits themselves are
     /// only in there.
-    fn look_inside(&mut self, dir: &Path, until: Instant) {
+    fn look_inside(&mut self, dir: &Path, own: &Path, until: Instant) {
         let index = read(
-            git(dir).args(["ls-files", "--stage", "-z"]),
+            git_as(dir, own).args(["ls-files", "--stage", "-z"]),
             MAX_INDEX,
             until,
         );
@@ -166,7 +166,7 @@ impl Contents {
 
     /// `own`: the worktree's folder in the repository's.
     fn look_at_commits(&mut self, dir: &Path, own: &Path, until: Instant) {
-        let said = |args: &[&str]| said(git(dir).args(args), until);
+        let said = |args: &[&str]| said(git_as(dir, own).args(args), until);
         let branch = said(&["symbolic-ref", "-q", "HEAD"]);
         let branch = branch.filter(|name| name.starts_with("refs/heads/"));
         let head = said(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
@@ -323,6 +323,18 @@ fn own_folder(repo: &Path, dir: &Path, until: Instant) -> Option<PathBuf> {
     let is_its = own.parent() == Some(&all)
         && path_in(&own.join("gitdir"), "")? == std::fs::canonicalize(git_file).ok()?;
     is_its.then_some(own)
+}
+
+/// git in the worktree `dir`, which is `own` in the repository's folder,
+/// whatever its `.git` says by now: an agent may still be at work in there.
+fn git_as(dir: &Path, is: &Path) -> Command {
+    let mut cmd = git(dir);
+    // (Windows' way to write what a path really is, which git doesn't read.)
+    let plain = is.to_str().and_then(|own| own.strip_prefix(r"\\?\"));
+    let own = plain.filter(|own| own.as_bytes().get(1) == Some(&b':'));
+    let own = own.map_or(is, Path::new);
+    cmd.env("GIT_DIR", own).env("GIT_WORK_TREE", dir);
+    cmd
 }
 
 /// Move the worktree at `from` of the repository `repo` to `to`, which isn't
@@ -561,6 +573,33 @@ mod tests {
         assert_eq!((found.is_own_repo, proof.exists()), (true, false));
         // (It would have.)
         run(git(&inner).args(["add", "x"])).unwrap();
+        assert!(proof.exists());
+    }
+
+    /// The agent is still at work, and changes `.git` after it was looked at.
+    #[cfg(unix)]
+    #[test]
+    fn what_git_says_now_doesnt_count() {
+        let (dir, repo, copy) = copy();
+        fs::write(copy.join("a.txt"), "changed\n").unwrap();
+        let until = Instant::now() + PATIENCE;
+        let own = own_folder(&repo, &copy, until).unwrap();
+        fs::remove_file(copy.join(".git")).unwrap();
+        crate::test_repo(&copy);
+        fs::write(copy.join(".git/info/attributes"), "* filter=its\n").unwrap();
+        run(git(&copy).args(["add", "."])).unwrap();
+        let proof = dir.path().join("proof");
+        let clean = format!("touch '{}'; cat", proof.display());
+        run(git(&copy).args(["config", "filter.its.clean", &clean])).unwrap();
+        fs::write(copy.join("a.txt"), "another\n").unwrap();
+        let mut found = Contents::default();
+        found.look_at_files(&copy, &own, until);
+        found.look_inside(&copy, &own, until);
+        found.look_at_commits(&copy, &own, until);
+        assert!(found.is_listed && found.files > 0);
+        assert!(!found.is_off_branch && !proof.exists());
+        // (It would have.)
+        run(git(&copy).args(["add", "a.txt"])).unwrap();
         assert!(proof.exists());
     }
 

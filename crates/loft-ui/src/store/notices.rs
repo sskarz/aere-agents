@@ -59,8 +59,10 @@ impl AppStore {
     /// The list of chats is there again: what happened meanwhile was said to nobody. `before`: how they stood.
     pub(super) fn catch_up(&mut self, before: HashMap<ThreadId, Before>, cx: &mut Context<Self>) {
         for (key, id) in attention::chats_told_by(cx.entity_id(), cx) {
+            let needed = matches!(before.get(&id), Some(Some((.., true))));
             let still = self.workspace.thread(&id);
-            if !still.is_some_and(|thread| thread.needs_person() || thread.is_unread) {
+            // (One that is done was perhaps never looked at, though it was on the screen.)
+            if still.is_none_or(|thread| needed && !thread.needs_person()) {
                 attention::withdraw(&key, cx);
             }
         }
@@ -69,14 +71,10 @@ impl AppStore {
             return;
         }
         let threads = self.workspace.threads.iter();
-        let needs = threads.filter(|t| t.number().is_none() && t.needs_person());
-        let is_new = |t: &&Thread| {
-            let before = before.get(&t.id).copied().flatten();
-            !before.is_some_and(|(.., needed)| needed)
-        };
-        let new: Vec<ThreadId> = needs.filter(is_new).map(|t| t.id.clone()).collect();
-        for id in new {
-            self.tell_what_it_asks(&id, cx);
+        let stood = threads.map(|t| (t.id.clone(), before.get(&t.id).copied().flatten()));
+        let changed = stood.filter(|(id, before)| self.stood(id) != *before);
+        for (id, before) in changed.collect::<Vec<_>>() {
+            self.on_status_change(&id, before, cx);
         }
     }
 

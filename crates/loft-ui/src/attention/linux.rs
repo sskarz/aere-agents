@@ -116,7 +116,7 @@ async fn grant<C: Future<Output = zbus::Result<Connection>>>(
                     None => Heard::End,
                 },
                 owner = line.owners.next() => match owner {
-                    Some(_) => Heard::Another,
+                    Some(owner) => Heard::Owner(owner.is_some()),
                     None => Heard::End,
                 },
             },
@@ -139,8 +139,11 @@ async fn grant<C: Future<Output = zbus::Result<Connection>>>(
                 }
                 continue;
             }
-            Heard::Another => {
-                if let Some(line) = &mut line {
+            Heard::Owner(is_there) => {
+                // (One that begins because of our own notification has just been given it.)
+                if let Some(line) = &mut line
+                    && std::mem::replace(&mut line.is_there, is_there)
+                {
                     line.ids.clear();
                 }
                 continue;
@@ -173,7 +176,7 @@ enum Heard {
     Press(ActionInvoked),
     Close(NotificationClosed),
     /// The desktop's part for them ended or began anew. It numbers from the start, and what the old one showed is gone.
-    Another,
+    Owner(bool),
     /// Nothing more comes on this line.
     End,
 }
@@ -184,6 +187,8 @@ struct Line {
     presses: ActionInvokedStream,
     closes: NotificationClosedStream,
     owners: OwnerChangedStream<'static>,
+    /// The desktop's part for them runs. (Many begin it only for a notification.)
+    is_there: bool,
     /// What the desktop calls each notification that is there.
     ids: HashMap<String, u32>,
     /// It reads what stands under the title as marked up text.
@@ -197,6 +202,7 @@ impl Line {
         Ok(Self {
             presses: desktop.receive_action_invoked().await?,
             closes: desktop.receive_notification_closed().await?,
+            is_there: true,
             owners: desktop.inner().receive_owner_changed().await?,
             is_marked_up: can.iter().any(|can| can == "body-markup"),
             ids: HashMap::new(),
@@ -387,8 +393,32 @@ mod tests {
                 said => break assert_eq!(said, "show 4: Two, again"),
             }
         }
-        Fake::action_invoked(&at, 3, PRESSED).await.unwrap();
+        // Another begins, for that one.
+        let began = ("org.freedesktop.Notifications", "", ":1.2");
+        let began = zbus::Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged")
+            .and_then(|signal| signal.sender(bus))
+            .and_then(|signal| signal.build(&began));
+        desktop.send(&began.unwrap()).await.unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        _ = wishes.send(show("b", "Two", "still"));
+        assert_eq!(asks.recv().await.unwrap(), "show 4: Two, still");
+        // (Its signals come from it now, which these don't say: they end here.)
+        let ended = ("org.freedesktop.Notifications", ":1.2", "");
+        let ended = zbus::Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged")
+            .and_then(|signal| signal.sender(bus))
+            .and_then(|signal| signal.build(&ended));
+        desktop.send(&ended.unwrap()).await.unwrap();
+        loop {
+            _ = wishes.send(show("b", "Two", "last"));
+            match &*asks.recv().await.unwrap() {
+                "show 4: Two, last" => tokio::task::yield_now().await,
+                said => break assert_eq!(said, "show 5: Two, last"),
+            }
+        }
         Fake::action_invoked(&at, 4, PRESSED).await.unwrap();
+        Fake::action_invoked(&at, 5, PRESSED).await.unwrap();
         assert_eq!(presses.recv().await.unwrap(), "b");
         drop(wishes);
         work.await.unwrap();
