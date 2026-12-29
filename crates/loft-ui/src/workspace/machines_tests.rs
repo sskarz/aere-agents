@@ -266,8 +266,123 @@ fn a_chat_there_is_read_and_written_to(cx: &mut TestAppContext) {
         "c",
         json!({"title": "c", "agent": "fake", "agent_name": "Fake", "status": "working"}),
     );
+    let mut works = said("c", "chats");
+    if let Snapshot::Thread { turns, .. } = &mut works {
+        let turn = json!({"id": "t", "thread_id": there("c"), "ordinal": 0, "status": "running", "started_at_ms": 1_000});
+        turns.push(serde_json::from_value(turn).unwrap());
+    }
+    app.hears_chat("c", works);
+    app.acts();
+    app.clicks("stop there");
+    assert_eq!(app.acts(), [MachineAct::Stop { chat: "c".into() }]);
     app.strikes("escape");
     assert!(app.place().is_some(), "a page isn't left by Esc");
+}
+
+/// Its agent waits there, not here.
+#[gpui::test]
+fn escape_on_a_question_stops_the_agent_on_its_own_machine(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    app.stands_there("c", question("q.0", 0, false));
+    app.waits_a_while();
+    app.clicks("choice 0");
+    assert_eq!(app.acts().len(), 1);
+    for (id, way_in) in [("r", "question"), ("s", "its field")] {
+        app.stands_there("c", question(id, 0, false));
+        app.waits_a_while();
+        if way_in == "its field" {
+            app.clicks("own words");
+        } else {
+            app.strikes("tab");
+        }
+        built::sent();
+        app.strikes("escape");
+        app.cx.run_until_parked();
+        let sent = built::sent();
+        let stop = |request: &Request| matches!(request, Request::Machine { machine, act: MachineAct::Stop { chat } } if machine == MINI && chat == "c");
+        assert_eq!(sent.iter().filter(|it| stop(it)).count(), 1, "{way_in}");
+        let here = |request: &Request| matches!(request, Request::Interrupt { .. });
+        assert!(!sent.iter().any(here), "{way_in}");
+    }
+}
+
+#[gpui::test]
+fn the_arrows_of_a_question_there_turn_it_on_its_machine(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    app.stands_there("c", question("q.0", 0, false));
+    app.waits_a_while();
+    app.clicks("question back");
+    app.clicks("question on");
+    assert_eq!(app.acts(), [], "nothing before it, and it isn't answered");
+    let turned = |request: &str, back| MachineAct::Move {
+        chat: "c".into(),
+        request: request.into(),
+        back,
+    };
+    app.stands_there("c", question("q.1", 1, true));
+    app.waits_a_while();
+    app.clicks("question on");
+    assert_eq!(app.acts(), [], "it is the last");
+    app.clicks("question back");
+    app.clicks("question back");
+    assert_eq!(app.acts(), [turned("q.1", true)], "once");
+    app.stands_there("c", question("q.0", 0, true));
+    app.waits_a_while();
+    app.clicks("question on");
+    assert_eq!(app.acts(), [turned("q.0", false)]);
+}
+
+/// The engine there knows them apart; the words, once they are cut, don't.
+#[gpui::test]
+fn of_two_choices_that_read_alike_the_pressed_one_is_sent(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let long = "x".repeat(300);
+    let mut alike = question("q", 0, false);
+    alike["ask"]["question"]["options"] =
+        json!([{"label": format!("{long} a")}, {"label": format!("{long} b")}]);
+    app.stands_there("c", alike);
+    app.waits_a_while();
+    app.clicks("choice 1");
+    let acts = app.acts();
+    assert!(
+        matches!(&acts[..], [MachineAct::Answer { option: Some(option), .. }] if option == "choice.1"),
+        "{acts:?}"
+    );
+}
+
+/// Before something secret is typed, it is said where it goes.
+#[gpui::test]
+fn a_secret_there_says_first_where_it_goes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let secret = |path: &str| {
+        let mut asks = question("q", 0, false);
+        let words = format!("Goes into {path}\nKey\n{}", "why ".repeat(400));
+        let more = json!({"text": words, "options": [], "isSecret": true, "positionCount": 1});
+        let more = more.as_object().unwrap().clone();
+        asks["ask"]["question"]
+            .as_object_mut()
+            .unwrap()
+            .extend(more);
+        asks["ask"]["options"] = json!([{"id": "skip", "name": "Skip", "kind": "reject_once"}]);
+        asks
+    };
+    app.stands_there("c", secret("/home/a/.env"));
+    assert!(app.sees("where it goes") && app.sees("own words"));
+    let line = app.cx.debug_bounds("where it goes").unwrap();
+    assert!(line.size.height < px(30.), "a line of its own: {line:?}");
+    app.stands_there("c", secret(&"x".repeat(2_000)));
+    app.waits_a_while();
+    assert!(!app.sees("own words"), "not all of it can be shown");
+    app.clicks("answer Skip");
+    let acts = app.acts();
+    assert!(
+        matches!(&acts[..], [MachineAct::Answer { option: Some(option), .. }] if option == "skip"),
+        "{acts:?}"
+    );
 }
 
 #[gpui::test]

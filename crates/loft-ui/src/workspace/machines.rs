@@ -478,7 +478,7 @@ impl AppStore {
     }
 
     /// Does something on that machine. What goes wrong is told in the person's words.
-    fn act_there(
+    pub(crate) fn act_there(
         &mut self,
         machine: &str,
         act: MachineAct,
@@ -492,7 +492,7 @@ impl AppStore {
     }
 
     /// As [`Self::act_there`], where only a failure needs a word.
-    fn do_there(&mut self, machine: &str, act: MachineAct, cx: &mut Context<Self>) {
+    pub(crate) fn do_there(&mut self, machine: &str, act: MachineAct, cx: &mut Context<Self>) {
         self.act_there(machine, act, cx, |s, result, cx| {
             if let Err(why) = result {
                 s.fail(why, cx);

@@ -3,7 +3,7 @@
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// It draws nothing, breaks the line unseen, or turns around what stands beside it.
-fn is_hidden(character: char) -> bool {
+pub(crate) fn is_hidden(character: char) -> bool {
     use GeneralCategory as Is;
     aere_secure::is_blank(character)
         || matches!(
