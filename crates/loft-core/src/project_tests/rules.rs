@@ -644,6 +644,21 @@ async fn another_project_is_written_to_by_name() {
         name: "work".into(),
     };
     assert_eq!(lead.told(&theirs)[1], ("Hi there".to_owned(), Some(from)));
+
+    // Whether it may answer by itself is the person's setting.
+    let heard = |text: &str| {
+        let log = crate::lock(&lead.machine.log);
+        let mut all = log.heard.iter().filter(|heard| heard.contains(text));
+        all.next().cloned().unwrap_or_default()
+    };
+    let allowed = "the person themselves turned on";
+    assert!(!heard("Hi there").to_lowercase().contains(allowed));
+    lead.rests(&theirs).await;
+    lead.core().config.write().unwrap().projects.answer_others = true;
+    let sent = to("site", "And now").await;
+    assert!(!sent.is_error, "{}", sent.text);
+    until("it is read", || !heard("And now").is_empty()).await;
+    assert!(heard("And now").to_lowercase().contains(allowed));
 }
 
 /// "t1" is this project's, also when another one has a t1.

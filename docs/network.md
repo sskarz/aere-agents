@@ -42,6 +42,10 @@ The engine can serve the app's window as a web page (`[web] enabled = true`, off
 
 Settings of agentloft's website and tunnel (`website`, `tunnel`, `cloudflared_cli`, `cloudflare_cert`) in an older `config.toml` do nothing here.
 
+## While OpenRouter is connected
+
+OpenRouter's page sends the person's browser back to an address on this computer. For that the engine listens on `127.0.0.1`, on a port and under a path of 244 random bits made for that one time, from the press of Connect until the answer has come, the person cancels or five minutes are over. Whoever doesn't know the path is told nothing, and what comes there is worth nothing without the word the engine keeps to itself (PKCE).
+
 ## The door for the person's other machines
 
 An iPhone or another machine of the person's connects to this computer (`crates/aere-door`). For them it opens one port, 47370 or one of the three after it, on every network this computer is in, only while the page for it is open or once such a device was allowed. The line is encrypted, nobody gets in without the person's yes on this computer, and nothing passes a server of anybody's. Over SSH it needs no port of its own.

@@ -847,3 +847,6 @@ fn an_update_says_what_becomes_of_open_chats() {
     let broken = "The new version of Codex doesn't start: no such library. Open chats stay on the one before.";
     assert_eq!(said(&status, true), (broken.to_owned(), true));
 }
+
+#[path = "agents_page_tests.rs"]
+mod agents_page;

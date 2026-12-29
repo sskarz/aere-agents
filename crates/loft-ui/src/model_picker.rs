@@ -753,17 +753,6 @@ pub fn mode_name(
     }
 }
 
-/// Every level new threads can start in, `None` (what the agent has by
-/// itself) first.
-pub const MODES: [Option<PermissionMode>; 6] = [
-    None,
-    Some(PermissionMode::ReadOnly),
-    Some(PermissionMode::AskAll),
-    Some(PermissionMode::AcceptEdits),
-    Some(PermissionMode::Auto),
-    Some(PermissionMode::FullAccess),
-];
-
 pub fn mode_icon(mode: Option<PermissionMode>) -> IconName {
     match mode {
         None => IconName::ShieldCheck,
@@ -772,18 +761,6 @@ pub fn mode_icon(mode: Option<PermissionMode>) -> IconName {
         Some(PermissionMode::AcceptEdits) => IconName::FilePen,
         Some(PermissionMode::Auto) => IconName::WandSparkles,
         Some(PermissionMode::FullAccess) => IconName::ShieldOff,
-    }
-}
-
-/// A word for the composer chip.
-pub fn mode_short(mode: Option<PermissionMode>) -> &'static str {
-    match mode {
-        None => "Default",
-        Some(PermissionMode::ReadOnly) => "Plan",
-        Some(PermissionMode::AskAll) => "Ask",
-        Some(PermissionMode::AcceptEdits) => "Edits",
-        Some(PermissionMode::Auto) => "Auto",
-        Some(PermissionMode::FullAccess) => "Full access",
     }
 }
 

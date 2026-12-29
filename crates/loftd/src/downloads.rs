@@ -181,6 +181,18 @@ mod tests {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::sync::mpsc;
 
+    #[test]
+    fn each_address_is_asked_of_whoever_has_it() {
+        let programs = Programs::new();
+        let whose = |address: &str| programs.of(address).whose;
+        let npm = Downloads::of_npm().whose;
+        let google = Downloads::of_google().whose;
+        assert_ne!(npm, google);
+        assert_eq!(whose("https://registry.npmjs.org/a"), npm);
+        assert_eq!(whose("https://storage.googleapis.com/a"), google);
+        assert_eq!(whose("https://storage.googleapis.com.example/a"), npm);
+    }
+
     /// A server that gives one answer and hands over what it was asked.
     fn server(answer: String) -> (String, mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
