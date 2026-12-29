@@ -690,12 +690,17 @@ impl WorkspaceView {
                 .offset(px(8.))
                 .p_0()
                 .trigger(trigger)
+                .open(self.rendering_focused && self.usage_open.as_ref() == Some(&thread.id))
                 .on_open_change({
-                    let card = card.clone();
+                    let (card, view) = (card.clone(), cx.entity().downgrade());
                     move |is_open, _, cx| {
                         if *is_open {
                             card.update(cx, |card, cx| card.opens(&id, &harness, cx));
                         }
+                        let _ = view.update(cx, |this, cx| {
+                            this.usage_open = is_open.then(|| id.clone());
+                            cx.notify();
+                        });
                     }
                 })
                 .content(move |_, _, cx| {

@@ -818,8 +818,6 @@ pub enum StoreEvent {
     },
     /// Archiving needs confirmation (e.g. the worktree is dirty).
     ConfirmArchive { thread_id: ThreadId, reason: String },
-    /// Put queued message `id` back in the composer to edit it.
-    EditQueued { thread_id: ThreadId, id: u64 },
     /// A message couldn't be handed to the daemon: it is back in
     /// `AppStore::unsent` for the composer to take.
     Unsent { thread_id: ThreadId },
@@ -3301,6 +3299,77 @@ impl AppStore {
         );
     }
 
+    /// A new chat with the same agent, on the same model, in the same place ("/new"). `words`: what it begins with.
+    pub fn new_chat_like(&mut self, thread_id: &ThreadId, words: String, cx: &mut Context<Self>) {
+        let Some(like) = self.workspace.thread(thread_id).cloned() else {
+            return;
+        };
+        let is_plain =
+            (self.workspace.projects.iter()).any(|p| p.id == like.project_id && self.is_chats(p));
+        let harness = like.harness.clone();
+        let request = if is_plain {
+            Request::CreateChat { harness }
+        } else {
+            Request::CreateThread {
+                project_id: like.project_id.clone(),
+                harness,
+                title: None,
+            }
+        };
+        let revision = self.selection_revision;
+        let like_copy = like.workspace != loft_protocol::ThreadWorkspace::Local;
+        self.request_result(request, cx, move |store, result, cx| {
+            let thread = match result {
+                Ok(Response::Thread { thread }) => thread,
+                Ok(_) => return,
+                Err(err) => {
+                    store.fail(err.message, cx);
+                    // What it was to begin with isn't lost.
+                    if !words.is_empty() {
+                        store.give_back(like.id, Outgoing::new(words, Vec::new()), cx);
+                    }
+                    return;
+                }
+            };
+            let thread_id = thread.id.clone();
+            if like.model != thread.model {
+                let agent = Some(like.harness);
+                let (thread_id, model) = (thread_id.clone(), like.model);
+                let set = Request::SetModel {
+                    thread_id,
+                    model,
+                    agent,
+                };
+                store.request(set, cx, |_, _, _| {});
+            }
+            // Its own copy of the folder, if this one had that.
+            let is_copy = thread.workspace != loft_protocol::ThreadWorkspace::Local;
+            if !is_plain && like_copy != is_copy {
+                store.set_thread_workspace(thread_id.clone(), like_copy, None, cx);
+            }
+            let select = move |store: &mut Self, cx: &mut Context<Self>| {
+                if store.selection_revision == revision {
+                    store.select_thread(thread_id, cx);
+                }
+            };
+            if words.is_empty() {
+                return select(store, cx);
+            }
+            // There before it opens.
+            let set = Request::SetDraft {
+                thread_id: thread.id.clone(),
+                text: words.clone(),
+            };
+            store.request_result(set, cx, move |store, result, cx| {
+                select(store, cx);
+                if result.is_err() {
+                    let words = Outgoing::new(words, Vec::new());
+                    store.give_back(thread.id, words, cx);
+                }
+            });
+        });
+    }
+
     /// The chat that plans `project`'s work, once there is one.
     pub fn coordinator(&self, project: &ProjectId) -> Option<&Thread> {
         (self.workspace.threads.iter()).find(|t| t.is_coordinator() && &t.project_id == project)
@@ -4061,6 +4130,10 @@ impl AppStore {
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::send(&body);
+        #[cfg(all(test, feature = "test-support"))]
+        if (self.stand_in.as_ref()).is_some_and(|engine| engine(&body).is_ok()) {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             self.give_back(thread_id, message, cx);
             return;
@@ -4111,10 +4184,48 @@ impl AppStore {
             .cloned()
     }
 
-    /// Take a queued message out of line.
+    /// Take a queued message out of line. (One that went in the meantime isn't there any more: nothing to say.)
     pub fn dequeue(&mut self, thread_id: &ThreadId, id: u64, cx: &mut Context<Self>) {
         let thread_id = thread_id.clone();
-        self.request(Request::Dequeue { thread_id, id }, cx, |_, _, _| {});
+        let body = Request::Dequeue { thread_id, id };
+        self.request_result(body, cx, |store, result, cx| match result {
+            Err(err) if err.code != loft_protocol::ErrorCode::NotFound => {
+                store.fail(err.message, cx)
+            }
+            _ => {}
+        });
+    }
+
+    /// Everything the person has in line goes now, message `first` before the rest. A turn that runs is stopped for it.
+    pub fn send_queue_now(
+        &mut self,
+        thread_id: ThreadId,
+        first: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.request(Request::SendQueueNow { thread_id, first }, cx, |_, _, _| {});
+    }
+
+    /// A message behind those that wait, and then all of them now.
+    pub fn enqueue_and_send(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        let body = Request::Enqueue {
+            thread_id: thread_id.clone(),
+            text: message.text.clone(),
+            attachments: message.attachments(),
+            answers: None,
+        };
+        self.request_result(body, cx, move |store, result, cx| match result {
+            Ok(_) => store.send_queue_now(thread_id, None, cx),
+            Err(err) => {
+                store.fail(err.message, cx);
+                store.give_back(thread_id, message, cx);
+            }
+        });
     }
 
     /// Send a queued message now: into the running turn (the agent reads
@@ -5309,7 +5420,9 @@ impl ThreadState {
         {
             rows.push(Row::Worktree);
         }
-        rows.extend(model.queue.iter().map(|m| Row::Queued(m.id)));
+        // (The person's own wait over the message box.)
+        let from_agents = (model.queue.iter()).filter(|m| !crate::workspace::is_the_persons(m));
+        rows.extend(from_agents.map(|m| Row::Queued(m.id)));
         std::mem::replace(&mut self.rows, rows)
     }
 

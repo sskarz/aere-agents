@@ -606,6 +606,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A turn of its runs.
+fn is_at_work(thread: &Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
+}
+
 impl Core {
     pub fn new(store: Store, harnesses: Vec<Arc<dyn Harness>>, opts: CoreOptions) -> Arc<Self> {
         let (bus, _) = broadcast::channel(4096);
@@ -2640,6 +2648,21 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
                     .await
             }
+            Request::SendQueueNow { thread_id, first } => {
+                let (stops, mut stopped) = oneshot::channel();
+                let sent = self
+                    .thread_call(&thread_id, |reply| ThreadCmd::SendQueueNow {
+                        first,
+                        stops,
+                        reply,
+                    })
+                    .await?;
+                // It was stopped for that, and its threads as with any stop.
+                if stopped.try_recv().is_ok() {
+                    self.stop_below(&thread_id).await?;
+                }
+                Ok(sent)
+            }
             Request::ResumeAtReset { thread_id, on } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::ResumeAtReset { on, reply })
                     .await
@@ -3834,8 +3857,21 @@ impl Core {
     /// Not the ones it started as threads of their own (`detached`).
     pub(crate) async fn interrupt(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<Response> {
         let own = self
-            .thread_call(thread_id, |reply| ThreadCmd::Interrupt { reply })
+            .thread_call(thread_id, |reply| ThreadCmd::Interrupt {
+                by_person: true,
+                reply,
+            })
             .await;
+        // Nothing of its own to stop, but something it started was.
+        if self.stop_below(thread_id).await? {
+            Ok(Response::Ok)
+        } else {
+            own
+        }
+    }
+
+    /// Stop the turns of the threads its agent started, and theirs. Whether any ran.
+    async fn stop_below(self: &Arc<Self>, thread_id: &ThreadId) -> CoreResult<bool> {
         let threads = self.with_store(|s| s.threads())?;
         let mut stopped = false;
         let mut parents = vec![thread_id.clone()];
@@ -3848,21 +3884,18 @@ impl Core {
                 })
             }) {
                 parents.push(child.id.clone());
-                if matches!(
-                    child.status,
-                    ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) || child.starts_again
-                    || self.plan_use.is_changing(&child.id)
-                {
+                if is_at_work(child) || child.starts_again || self.plan_use.is_changing(&child.id) {
                     stopped |= self
-                        .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
+                        .thread_call(&child.id, |reply| ThreadCmd::Interrupt {
+                            by_person: false,
+                            reply,
+                        })
                         .await
                         .is_ok();
                 }
             }
         }
-        // Nothing of its own to stop, but something it started was.
-        if stopped { Ok(Response::Ok) } else { own }
+        Ok(stopped)
     }
 
     async fn thread_call(

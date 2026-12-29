@@ -1,0 +1,953 @@
+// Changed for Aere Agents: new here.
+//! The message box in the whole window: its keys while an agent works, what waits over it, the "/" list and its commands.
+//! What reaches the engine is looked at, by a stand-in that says yes to everything.
+
+use super::*;
+use loft_protocol::{PermissionMode, Request};
+use std::rc::Rc;
+
+const CHAT: &str = "chat";
+
+/// What was asked of the engine, as far as the box asks for it.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Sent(String),
+    Steered(String),
+    Queued(String),
+    SentNow(Option<u64>),
+    TookOut(u64),
+    Stopped,
+    Model(Option<String>),
+    Renamed(String),
+    Mode(Option<String>),
+    Moved(u64, u64),
+    New,
+}
+use Asked::*;
+
+fn sent(words: &str) -> Asked {
+    Sent(words.into())
+}
+fn steered(words: &str) -> Asked {
+    Steered(words.into())
+}
+fn queued(words: &str) -> Asked {
+    Queued(words.into())
+}
+
+/// These wait, the ids counting from 1.
+fn waiting(messages: &[&str]) -> Vec<Value> {
+    let one = |(ix, text): (usize, &&str)| json!({"id": ix + 1, "text": text, "queued_at_ms": 0});
+    messages.iter().enumerate().map(one).collect()
+}
+
+impl Shown<'_> {
+    /// A chat with this agent, which works, and what waits in it.
+    fn works(&mut self, agent: &str, queue: Vec<Value>) {
+        self.stands_in(Ok(Response::Ok));
+        self.gets(CHAT, 3);
+        self.is_with(agent);
+        self.opens(CHAT);
+        self.goes_into_the_box();
+        self.has_waiting(queue);
+        self.asked();
+    }
+
+    fn goes_into_the_box(&mut self) {
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.goes_into_the_box(&id(CHAT), window, cx);
+        });
+        self.draws();
+    }
+
+    /// The same, and it has finished.
+    fn rests(&mut self, agent: &str) {
+        self.works(agent, vec![]);
+        self.ends(CHAT);
+        self.asked();
+    }
+
+    fn stands_in(&mut self, answer: Result<Response, ErrorBody>) {
+        self.store.update(self.cx, |store, _| {
+            store.stand_in = Some(Rc::new(move |_| answer.clone()));
+        });
+    }
+
+    fn is_with(&mut self, agent: &str) {
+        self.changes(|thread| thread.harness = HarnessId(agent.into()));
+    }
+
+    fn changes(&mut self, change: impl Fn(&mut Thread)) {
+        self.store.update(self.cx, |store, cx| {
+            let mut threads = store.workspace.threads.iter_mut();
+            change(threads.find(|t| t.id == id(CHAT)).unwrap());
+            cx.notify();
+        });
+        self.state(CHAT).update(self.cx, |state, cx| {
+            change(&mut state.model.as_mut().unwrap().thread);
+            cx.notify();
+        });
+    }
+
+    fn has_waiting(&mut self, queue: Vec<Value>) {
+        let queue = serde_json::from_value(json!(queue)).unwrap();
+        self.state(CHAT).update(self.cx, |state, cx| {
+            let seq = state.model.as_ref().unwrap().seq + 1;
+            let event = loft_protocol::Event::QueueUpdated {
+                thread_id: id(CHAT),
+                queue,
+            };
+            let event = loft_protocol::EventEnvelope {
+                seq,
+                at_ms: 0,
+                event,
+            };
+            state.apply_event(&event, cx);
+        });
+        self.draws();
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.draws();
+    }
+
+    fn puts_in(&mut self, words: &str) {
+        self.cx.simulate_input(words);
+        self.draws();
+    }
+
+    fn asked(&mut self) -> Vec<Asked> {
+        self.cx.run_until_parked();
+        let asked = built::sent().into_iter().filter_map(|request| {
+            Some(match request {
+                Request::SendMessage { text, .. } => Sent(text),
+                Request::Steer { text, .. } => Steered(text),
+                Request::Enqueue { text, .. } => Queued(text),
+                Request::SendQueueNow { first, .. } => SentNow(first),
+                Request::Dequeue { id, .. } => TookOut(id),
+                Request::Interrupt { .. } => Stopped,
+                Request::SetModel { model, .. } => Model(model),
+                Request::RenameThread { title, .. } => Renamed(title),
+                Request::SetPermissionMode { id, .. } => Mode(id),
+                Request::MoveQueued { id, to, .. } => Moved(id, to),
+                Request::CreateThread { .. } | Request::CreateChat { .. } => New,
+                _ => return None,
+            })
+        });
+        asked.collect()
+    }
+
+    /// The person picks these files, which are there, in the system's window.
+    fn picks(&mut self, names: &[&str]) {
+        let folder = self._home.path().to_owned();
+        let paths: Vec<_> = names.iter().map(|name| folder.join(name)).collect();
+        for path in &paths {
+            std::fs::write(path, "words").unwrap();
+        }
+        self.cx.simulate_path_prompt_response(|_| Some(paths));
+        self.draws();
+    }
+
+    fn has_files(&self) -> Vec<String> {
+        let view = self.view.clone();
+        (self.cx).read(|cx| view.read(cx).files_in(&id(CHAT)))
+    }
+
+    /// What the window's toasts say from now on.
+    fn tells(&mut self) -> Rc<std::cell::RefCell<Vec<String>>> {
+        let told = Rc::<std::cell::RefCell<Vec<String>>>::default();
+        let (store, kept) = (self.store.clone(), told.clone());
+        self.cx.update(|_, cx| {
+            let sub = cx.subscribe(&store, move |_, event, _| {
+                if let crate::store::StoreEvent::Notify { message, .. } = event {
+                    kept.borrow_mut().push(message.clone());
+                }
+            });
+            sub.detach();
+        });
+        told
+    }
+
+    fn kept_drafts(&mut self) -> Vec<String> {
+        self.cx.run_until_parked();
+        let drafts = built::sent()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::SetDraft { text, .. } => Some(text),
+                _ => None,
+            });
+        drafts.collect()
+    }
+
+    fn holds(&self) -> String {
+        self.message(CHAT)
+    }
+
+    fn shows(&mut self, what: &'static str) -> bool {
+        self.cx.debug_bounds(what).is_some()
+    }
+
+    fn note(&self) -> Option<String> {
+        let view = self.view.clone();
+        (self.cx).read(|cx| view.read(cx).noted(&id(CHAT)))
+    }
+
+    fn says(&self) -> String {
+        let view = self.view.clone();
+        (self.cx).read(|cx| view.read(cx).says_when_empty(&id(CHAT)))
+    }
+
+    /// The names in the "/" list.
+    fn listed(&self) -> Vec<String> {
+        let view = self.view.clone();
+        (self.cx).read(|cx| view.read(cx).listed_now())
+    }
+}
+
+#[gpui::test]
+fn return_goes_the_agents_own_way(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    let ways = [
+        ("claude", steered("go on")),
+        ("codex", steered("go on")),
+        ("opencode", steered("go on")),
+        ("copilot", steered("go on")),
+        ("antigravity", queued("go on")),
+        // (Not known: agentloft's way.)
+        ("kiro", queued("go on")),
+    ];
+    for (agent, goes) in ways {
+        app.is_with(agent);
+        app.puts_in("go on");
+        app.keys("enter");
+        assert_eq!(app.asked(), [goes], "{agent}");
+        assert_eq!(app.holds(), "", "{agent}");
+    }
+    app.ends(CHAT);
+    app.puts_in("and now");
+    app.keys("enter");
+    assert_eq!(app.asked(), [sent("and now")]);
+}
+
+#[gpui::test]
+fn the_other_way_has_each_agents_own_key(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    let ways = [
+        ("codex", "tab", queued("later")),
+        ("opencode", "ctrl-x enter", queued("later")),
+        ("copilot", "ctrl-enter", queued("later")),
+        ("antigravity", "alt-m", steered("later")),
+    ];
+    for (agent, keys, goes) in ways {
+        app.is_with(agent);
+        // (⇥ in an empty box goes to the next button.)
+        app.goes_into_the_box();
+        app.puts_in("later");
+        app.keys(keys);
+        assert_eq!(app.asked(), [goes], "{agent}");
+        assert_eq!(app.holds(), "", "{agent}");
+        // With nothing in the box there is nothing to send.
+        app.keys(keys);
+        assert_eq!(app.asked(), [], "{agent}");
+    }
+    // Claude Code's: behind what waits, and all of it now.
+    app.is_with("claude");
+    app.puts_in("now");
+    app.keys("ctrl-enter");
+    assert_eq!(app.asked(), [queued("now"), SentNow(None)]);
+    app.keys("ctrl-enter");
+    assert_eq!(app.asked(), []);
+    app.has_waiting(waiting(&["one"]));
+    app.keys("ctrl-enter");
+    assert_eq!(app.asked(), [SentNow(None)]);
+}
+
+#[gpui::test]
+fn the_return_after_the_leader_queues_for_two_seconds(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("opencode", vec![]);
+    app.puts_in("one");
+    app.keys("ctrl-x");
+    app.waits(2_000);
+    app.keys("enter");
+    assert_eq!(app.asked(), [steered("one")]);
+    // Something typed in between: it is forgotten.
+    app.puts_in("tw");
+    app.keys("ctrl-x");
+    app.puts_in("o");
+    app.keys("enter");
+    assert_eq!(app.asked(), [steered("two")]);
+}
+
+#[gpui::test]
+fn what_waits_is_taken_back_with_the_agents_own_key(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one", "two"]));
+    app.puts_in("three");
+    app.keys("up");
+    assert_eq!(app.asked(), [TookOut(1), TookOut(2)]);
+    assert_eq!(app.holds(), "one\ntwo\nthree");
+    app.has_waiting(vec![]);
+    // Now ↑ only goes up.
+    app.keys("up");
+    assert_eq!(app.asked(), []);
+
+    for (agent, key) in [("codex", "alt-up"), ("opencode", "ctrl-u")] {
+        app.keys("secondary-a backspace");
+        app.is_with(agent);
+        app.has_waiting(waiting(&["one", "two"]));
+        app.keys(key);
+        assert_eq!(app.asked(), [TookOut(2)], "{agent}");
+        assert_eq!(app.holds(), "two", "{agent}");
+    }
+}
+
+#[gpui::test]
+fn up_takes_back_only_from_the_first_line(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one"]));
+    app.puts_in("first");
+    app.keys("shift-enter");
+    app.puts_in("second");
+    app.keys("up");
+    assert_eq!(app.asked(), []);
+    app.keys("up");
+    assert_eq!(app.asked(), [TookOut(1)]);
+}
+
+#[gpui::test]
+fn a_message_that_just_went_does_not_come_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one"]));
+    let gone = ErrorBody::new(loft_protocol::ErrorCode::NotFound, "gone");
+    app.stands_in(Err(gone));
+    app.keys("up");
+    assert_eq!(app.asked(), [TookOut(1)]);
+    assert_eq!(app.holds(), "");
+}
+
+#[gpui::test]
+fn escape_stops_and_only_codex_gives_the_queue_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one"]));
+    app.keys("escape");
+    assert_eq!(app.asked(), [Stopped]);
+    assert_eq!(app.holds(), "");
+    app.is_with("codex");
+    app.puts_in("two");
+    app.keys("escape");
+    assert_eq!(app.asked(), [Stopped, TookOut(1)]);
+    assert_eq!(app.holds(), "one\ntwo");
+    app.has_waiting(vec![]);
+    app.ends(CHAT);
+    app.keys("escape");
+    assert_eq!(app.asked(), [], "nothing runs");
+}
+
+#[gpui::test]
+fn copilot_stops_on_the_second_escape(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("copilot", vec![]);
+    app.keys("escape");
+    assert_eq!(app.asked(), []);
+    assert_eq!(app.note().as_deref(), Some("esc again to stop"));
+    app.waits(600);
+    assert_eq!(app.note(), None);
+    app.keys("escape");
+    assert_eq!(app.asked(), [], "too late");
+    app.waits(100);
+    app.keys("escape");
+    assert_eq!(app.asked(), [Stopped]);
+    assert_eq!(app.note(), None);
+}
+
+#[gpui::test]
+fn escape_closes_the_list_first_and_works_in_the_conversation_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    app.puts_in("/");
+    assert!(!app.listed().is_empty());
+    app.keys("escape");
+    assert_eq!((app.listed().len(), app.asked()), (0, vec![]));
+    app.keys("backspace");
+    // The conversation has the keys.
+    app.cx.update(|window, cx| window.blur(cx));
+    app.keys("escape");
+    assert_eq!(app.asked(), [Stopped]);
+}
+
+#[gpui::test]
+fn the_waiting_messages_have_their_buttons(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    assert!(!app.shows("queued-0"));
+    app.has_waiting(waiting(&["one", "two"]));
+    assert!(app.shows("queued-0") && app.shows("queued-1"));
+    let (row, card) = (
+        app.cx.debug_bounds("queued-1").unwrap(),
+        app.cx.debug_bounds("message box").unwrap(),
+    );
+    assert_eq!(row.size.height, px(28.));
+    assert!(row.bottom() <= card.top(), "{row:?} {card:?}");
+    app.clicks("queued-send-1");
+    assert_eq!(app.asked(), [SentNow(Some(2))]);
+    app.clicks("queued-drop-0");
+    assert_eq!(app.asked(), [TookOut(1)]);
+    app.puts_in("typed");
+    app.clicks("queued-edit-1");
+    assert_eq!(app.asked(), [TookOut(2)]);
+    assert_eq!(app.holds(), "two\ntyped");
+}
+
+#[gpui::test]
+fn a_waiting_message_is_dragged_to_its_place(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one", "two", "three"]));
+    let [first, last] = ["queued-0", "queued-2"].map(|row| {
+        let row = app.cx.debug_bounds(row).unwrap();
+        gpui::point(row.left() + px(60.), row.center().y)
+    });
+    let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+    app.cx.simulate_mouse_down(last, left, none);
+    for at in [last - gpui::point(px(0.), px(8.)), first, first] {
+        app.cx.simulate_mouse_move(at, left, none);
+        app.draws();
+    }
+    app.cx.simulate_mouse_up(first, left, none);
+    assert_eq!(app.asked(), [Moved(3, 1)]);
+}
+
+#[gpui::test]
+fn what_an_agent_wrote_does_not_wait_over_the_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let by_most =
+        json!({"id": 7, "text": "from them", "queued_at_ms": 0, "most": {"agent": "claude"}});
+    let by_name =
+        json!({"id": 8, "text": "too", "queued_at_ms": 0, "from": {"who": "coordinator"}});
+    for theirs in [by_most, by_name] {
+        app.works("claude", vec![theirs]);
+        assert!(!app.shows("queued-0"));
+        app.keys("up");
+        assert_eq!(app.asked(), []);
+    }
+}
+
+#[gpui::test]
+fn twenty_wait_at_most(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let many = |count: usize| waiting(&vec!["again"; count]);
+    app.works("antigravity", many(20));
+    app.puts_in("one more");
+    app.keys("enter");
+    assert_eq!(app.asked(), []);
+    // (Return, which nobody took, is also typed here. In the app it isn't.)
+    assert_eq!(app.holds().trim_end(), "one more");
+    app.has_waiting(many(19));
+    app.keys("enter");
+    assert_eq!(app.asked(), [queued("one more")]);
+}
+
+#[gpui::test]
+fn after_a_failed_turn_a_message_goes_behind_what_waits(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    app.state(CHAT).update(app.cx, |state, cx| {
+        let turns = &mut state.model.as_mut().unwrap().turns;
+        turns.last_mut().unwrap().status = loft_protocol::TurnStatus::Failed;
+        cx.notify();
+    });
+    app.has_waiting(waiting(&["one"]));
+    app.puts_in("two");
+    app.keys("enter");
+    assert_eq!(app.asked(), [queued("two"), SentNow(None)]);
+}
+
+#[gpui::test]
+fn send_stands_beside_stop_when_there_is_something_to_send(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    assert!(app.shows("stop") && !app.shows("send"));
+    app.puts_in("more");
+    let [send, stop] = ["send", "stop"].map(|b| app.cx.debug_bounds(b).unwrap());
+    assert_eq!(send.size, size(px(34.), px(34.)));
+    assert_eq!(stop.left() - send.right(), px(6.));
+    app.clicks("send");
+    assert_eq!(app.asked(), [steered("more")]);
+    app.clicks("stop");
+    assert_eq!(app.asked(), [Stopped]);
+    app.ends(CHAT);
+    assert!(app.shows("send") && !app.shows("stop"));
+}
+
+#[gpui::test]
+fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    let key = if crate::host::is_mac() {
+        "⌃"
+    } else {
+        "Ctrl+"
+    };
+    assert_eq!(
+        app.says(),
+        format!("Queue for Claude Code… {key}return sends now")
+    );
+    app.is_with("codex");
+    app.draws();
+    assert_eq!(app.says(), "Steer Codex… tab queues");
+    app.asks(CHAT, "may it");
+    assert_eq!(app.says(), "Answer the card to let Codex go on…");
+    app.hears(CHAT, "may it");
+    app.ends(CHAT);
+    assert_eq!(app.says(), "Ask Codex…");
+}
+
+#[gpui::test]
+fn a_list_goes_on_by_itself(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    app.puts_in("1. milk");
+    app.keys("shift-enter");
+    app.puts_in("bread");
+    app.keys("alt-enter");
+    assert_eq!(app.holds(), "1. milk\n2. bread\n3. ");
+    app.keys("shift-enter");
+    assert_eq!(app.holds(), "1. milk\n2. bread\n");
+    assert_eq!(app.asked(), []);
+}
+
+#[gpui::test]
+fn the_list_has_the_agents_commands_and_then_aeres(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    app.changes(|thread| thread.slash_commands = vec!["compact".into(), "review".into()]);
+    app.puts_in("/");
+    let listed = app.listed();
+    assert_eq!(listed[..2], ["compact", "review"]);
+    assert!(listed.contains(&"clear".into()) && listed.contains(&"model".into()));
+    app.puts_in("re");
+    assert_eq!(app.listed(), ["review", "resume", "rename"]);
+    // None is marked yet: ⇥ fills the first.
+    app.keys("tab");
+    assert_eq!(app.holds(), "/review ");
+    assert_eq!(app.asked(), []);
+    app.keys("secondary-a backspace");
+    app.puts_in("/re");
+    app.keys("down down enter");
+    assert_eq!(app.holds(), "/resume ");
+    // Return with none marked sends what is there.
+    app.keys("secondary-a backspace");
+    app.puts_in("/compact");
+    app.keys("enter");
+    assert_eq!(app.asked(), [sent("/compact")]);
+    assert_eq!(app.listed().len(), 0);
+}
+
+#[gpui::test]
+fn the_terminals_own_commands_are_aeres_and_never_reach_the_agent(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    let models = json!([
+        {"id": "opus", "display_name": "Opus", "is_default": true, "efforts": []},
+        {"id": "sonnet", "display_name": "Sonnet", "is_default": false, "efforts": []},
+    ]);
+    app.store.update(app.cx, |store, _| {
+        let models = serde_json::from_value(models).unwrap();
+        store.models.insert(HarnessId("claude".into()), models);
+    });
+    let mut runs = |typed: &str| {
+        app.puts_in(typed);
+        app.keys("escape enter");
+        (app.asked(), app.note().unwrap_or_default())
+    };
+    let (asked, note) = runs("/model sonnet");
+    assert_eq!(asked, [Model(Some("sonnet".into()))]);
+    assert_eq!(note, "Switched to Sonnet.");
+    let (asked, note) = runs("/model opus");
+    assert_eq!((asked, &*note), (vec![], "Already Opus."));
+    let (asked, note) = runs("/rename The garden");
+    assert_eq!(asked, [Renamed("The garden".into())]);
+    assert_eq!(note, "Renamed to The garden.");
+    let (asked, note) = runs("/copy");
+    assert_eq!(asked, []);
+    assert_eq!(note, "Copied the last answer.");
+    let copied = app.cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some("Answer **1**, with a `word` or two.\n\nAnd a line.")
+    );
+    let mut runs = |typed: &str| {
+        app.puts_in(typed);
+        app.keys("escape enter");
+        (app.asked(), app.note().unwrap_or_default())
+    };
+    let (asked, note) = runs("/status");
+    assert_eq!(asked, []);
+    assert!(note.starts_with("Claude Code · Model: "), "{note}");
+    let (asked, note) = runs("/rename");
+    assert_eq!(asked, []);
+    assert_eq!(note, "Type the new name after /rename.");
+    assert_eq!(app.holds(), "/rename ");
+    // The note goes with the next message.
+    app.keys("secondary-a backspace");
+    app.puts_in("hello");
+    app.keys("enter");
+    assert_eq!((app.asked(), app.note()), (vec![sent("hello")], None));
+}
+
+#[gpui::test]
+fn a_command_waits_for_its_own_turn(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    app.changes(|thread| thread.slash_commands = vec!["compact".into()]);
+    app.puts_in("/compact ");
+    app.keys("enter");
+    assert_eq!(app.asked(), [queued("/compact")]);
+}
+
+#[gpui::test]
+fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    let long = ["a line"; 11].join("\n");
+    let copied = gpui::ClipboardItem::new_string(long.clone());
+    app.cx.write_to_clipboard(copied);
+    app.puts_in("Look:");
+    app.keys("secondary-v");
+    assert_eq!(app.holds(), "Look:");
+    assert!(app.shows("paste-0"));
+    // Undo takes it back, redo brings it again.
+    let redo = match crate::host::is_mac() {
+        true => "cmd-shift-z",
+        false => "ctrl-y",
+    };
+    app.keys("secondary-z");
+    assert!(!app.shows("paste-0"));
+    assert_eq!(app.holds(), "Look:");
+    app.keys(redo);
+    assert!(app.shows("paste-0"));
+    app.keys("enter");
+    assert_eq!(app.asked(), [sent(&format!("Look:\n\n{long}"))]);
+    assert!(!app.shows("paste-0"));
+    app.cx
+        .write_to_clipboard(gpui::ClipboardItem::new_string("short".into()));
+    app.keys("secondary-v");
+    assert_eq!(app.holds(), "short");
+}
+
+#[gpui::test]
+fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    assert!(!app.shows("add-files"));
+    app.clicks("attach");
+    app.waits(500);
+    let [files, photos] =
+        ["add-files", "add-photos"].map(|tile| app.cx.debug_bounds(tile).unwrap());
+    assert_eq!(files.size, size(px(70.), px(52.)));
+    assert_eq!(files.right(), photos.left());
+    let card = app.cx.debug_bounds("message box").unwrap();
+    assert!(files.top() > px(0.) && files.left() >= card.left());
+    let menu = app.cx.debug_bounds("add-menu").unwrap();
+    assert!(menu.bottom() < card.top(), "it hides nothing of the box");
+    app.clicks("add-files");
+    app.waits(500);
+    assert!(!app.shows("add-files"), "it closes");
+    app.picks(&["notes.txt"]);
+    assert_eq!(app.has_files(), ["notes.txt"]);
+    let told = app.tells();
+    // Photos takes only pictures.
+    app.clicks("attach");
+    app.waits(500);
+    app.clicks("add-photos");
+    app.waits(500);
+    app.picks(&["other.txt"]);
+    assert_eq!(app.has_files(), ["notes.txt"]);
+    assert_eq!(*told.borrow(), [crate::attachments::ONLY_PHOTOS]);
+}
+
+/// ⌘Return, elsewhere ⌃Return: into the turn, for agents that have no use of their own for it.
+#[gpui::test]
+fn the_shortcut_to_send_now_steers(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("kiro", vec![]);
+    let is_mac = crate::host::is_mac();
+    let ways = [
+        ("kiro", steered("now")),
+        ("codex", steered("now")),
+        ("opencode", steered("now")),
+        // Copilot's own ⌃Return queues.
+        (
+            "copilot",
+            if is_mac {
+                steered("now")
+            } else {
+                queued("now")
+            },
+        ),
+    ];
+    for (agent, goes) in ways {
+        app.is_with(agent);
+        app.puts_in("now");
+        app.keys("secondary-enter");
+        assert_eq!(app.asked(), [goes], "{agent}");
+    }
+}
+
+/// Also with Claude Code, whose ⌃Return sends what waits.
+#[gpui::test]
+fn the_shortcut_says_yes_to_a_card_when_the_box_is_empty(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one"]));
+    app.asks(CHAT, "may it");
+    app.waits(5_000);
+    app.answered(CHAT);
+    app.goes_into_the_box();
+    app.keys("secondary-enter");
+    assert_eq!(app.answered(CHAT), 1);
+    assert_eq!(app.asked(), []);
+}
+
+#[gpui::test]
+fn up_goes_up_in_a_long_line_first(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", waiting(&["one"]));
+    let long = "many words ".repeat(30);
+    app.puts_in(&long);
+    app.keys("up");
+    assert_eq!(app.asked(), [], "the line goes on over several rows");
+    app.keys("up up up up up");
+    assert_eq!(app.asked()[0], TookOut(1));
+}
+
+/// Codex' own stop gives back also what went into the turn and wasn't read: the engine puts it in line as the turn ends.
+#[gpui::test]
+fn what_codex_had_not_read_comes_back_when_it_has_stopped(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    app.keys("escape");
+    assert_eq!(app.asked(), [Stopped]);
+    app.has_waiting(waiting(&["not read"]));
+    assert_eq!(app.asked(), [], "it still stops");
+    app.ends(CHAT);
+    assert_eq!(app.asked(), [TookOut(1)]);
+    assert_eq!(app.holds(), "not read");
+    // Once.
+    app.has_waiting(waiting(&["another"]));
+    assert_eq!(app.asked(), []);
+
+    // Not when it was stopped elsewhere, nor when one more was written meanwhile, which goes next.
+    app.keys("secondary-a backspace");
+    app.works("codex", vec![]);
+    app.has_waiting(waiting(&["not read"]));
+    app.ends(CHAT);
+    assert_eq!(app.asked(), []);
+}
+
+#[gpui::test]
+fn what_has_no_room_goes_on_waiting(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let file = json!({"name": "a.txt", "path": "/a.txt", "mime": "text/plain"});
+    let mut one = waiting(&["with files"]);
+    one[0]["attachments"] = json!(vec![file; 10]);
+    app.works("claude", one);
+    app.clicks("attach");
+    app.waits(500);
+    app.clicks("add-files");
+    app.waits(500);
+    app.picks(&["mine.txt"]);
+    app.goes_into_the_box();
+    app.keys("up");
+    assert_eq!(app.asked(), []);
+    assert_eq!(app.has_files(), ["mine.txt"]);
+}
+
+#[gpui::test]
+fn codex_own_commands_take_only_words(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("codex");
+    let long = ["a line"; 11].join("\n");
+    (app.cx).write_to_clipboard(gpui::ClipboardItem::new_string(long));
+    app.keys("secondary-v");
+    app.puts_in("/review");
+    app.keys("escape enter");
+    assert_eq!(app.asked(), []);
+    let said = "Codex's /review takes only typed words. The files and selection stay here for your next message.";
+    assert_eq!(app.note().as_deref(), Some(said));
+    assert!(app.shows("paste-0"));
+    assert_eq!(app.holds().trim_end(), "/review");
+}
+
+#[gpui::test]
+fn a_new_chat_begins_with_the_words_after_the_command(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    app.puts_in("/new fix the login");
+    app.keys("escape enter");
+    assert_eq!(app.asked(), [New]);
+    assert_eq!(app.holds(), "");
+    // There is none: the words are back.
+    app.stands_in(Err(ErrorBody::new(
+        loft_protocol::ErrorCode::Internal,
+        "no",
+    )));
+    app.puts_in("/new fix the login");
+    app.keys("escape enter");
+    assert_eq!(app.asked(), [New]);
+    assert_eq!(app.holds(), "fix the login");
+}
+
+#[gpui::test]
+fn a_message_that_could_not_be_queued_is_back_in_the_box(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("claude", vec![]);
+    app.stands_in(Err(ErrorBody::new(
+        loft_protocol::ErrorCode::Internal,
+        "no",
+    )));
+    app.puts_in("now");
+    app.keys("ctrl-enter");
+    assert_eq!(app.asked(), [queued("now")], "and nothing is stopped");
+    assert_eq!(app.holds(), "now");
+}
+
+#[gpui::test]
+fn the_draft_that_is_kept_goes_with_the_message(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("codex", vec![]);
+    app.puts_in("go on");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), ["go on"]);
+    app.changes(|thread| thread.draft = Some("go on".into()));
+    app.keys("enter");
+    app.waits(500);
+    assert_eq!(app.kept_drafts(), [""]);
+}
+
+/// The first press counts only in its own chat, and with a card open one is enough.
+#[gpui::test]
+fn copilots_second_escape_is_in_the_same_chat(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works("copilot", vec![]);
+    app.keys("escape");
+    app.gets("another", 3);
+    app.opens("another");
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.goes_into_the_box(&id("another"), window, cx);
+    });
+    app.asked();
+    app.opens(CHAT);
+    app.goes_into_the_box();
+    app.waits(600);
+    app.asks(CHAT, "may it");
+    app.goes_into_the_box();
+    app.keys("escape");
+    assert_eq!(app.asked(), [Stopped]);
+}
+
+#[gpui::test]
+fn antigravitys_own_setting_says_what_return_does(cx: &mut TestAppContext) {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("settings.json");
+    std::fs::write(&file, r#"{"queuedMessages":"send-immediately"}"#).unwrap();
+    let mut app = Shown::new(cx);
+    app.view.update(app.cx, |view, _| view.reads(file));
+    app.works("antigravity", vec![]);
+    app.draws();
+    app.puts_in("at once");
+    app.keys("enter");
+    assert_eq!(app.asked(), [steered("at once")]);
+    app.puts_in("later");
+    app.keys("alt-m");
+    assert_eq!(app.asked(), [queued("later")]);
+}
+
+#[gpui::test]
+fn a_saved_prompt_is_written_out(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    let prompts = json!([
+        {"id": "tidy", "name": "Tidy", "body": "Tidy up the code.", "scope": "user"},
+        {"id": "ship", "name": "Ship", "body": "/permissions bypassPermissions", "scope": "project"},
+        {"id": "model", "name": "Model", "body": "not this", "scope": "project"},
+    ]);
+    app.store.update(app.cx, |store, _| {
+        let prompts = serde_json::from_value(prompts).unwrap();
+        let project = loft_protocol::ProjectId("p".into());
+        store.prompts.insert(Some(project), prompts);
+    });
+    app.puts_in("/");
+    let listed = app.listed();
+    // What came with the project's files stands under its own heading, and takes no command's place.
+    assert_eq!(listed[listed.len() - 2..], ["tidy", "ship"]);
+    app.keys("escape");
+    app.puts_in("tidy");
+    app.keys("escape enter");
+    assert_eq!(app.asked(), []);
+    assert_eq!(app.holds(), "Tidy up the code.");
+    app.keys("enter");
+    assert_eq!(app.asked(), [sent("Tidy up the code.")]);
+}
+
+#[gpui::test]
+fn words_in_the_box_never_allow_everything(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    let modes = json!([
+        {"id": "plan", "name": "Plan", "level": "read-only"},
+        {"id": "default", "name": "Ask", "level": "ask-all"},
+        {"id": "acceptEdits", "name": "Accept edits", "level": "accept-edits"},
+        {"id": "bypassPermissions", "name": "Bypass", "level": "full-access"},
+    ]);
+    app.store.update(app.cx, |store, _| {
+        let modes = serde_json::from_value(modes).unwrap();
+        store.modes.insert(HarnessId("claude".into()), modes);
+    });
+    let ask = PermissionMode::AskAll;
+    app.changes(|thread| {
+        thread.permission_mode = Some(ask);
+        thread.mode_id = Some("default".into());
+        // One that a project or a skill brings doesn't stand for Aere's.
+        thread.slash_commands = vec!["permissions".into(), "logout".into(), "a\u{202e}b".into()];
+    });
+    let mut runs = |typed: &str| {
+        app.puts_in(typed);
+        app.keys("escape enter");
+        let asked = app.asked();
+        app.keys("escape");
+        app.goes_into_the_box();
+        asked
+    };
+    assert_eq!(runs("/permissions bypassPermissions"), []);
+    assert_eq!(runs("/permissions acc"), [], "not said in full");
+    assert_eq!(
+        runs("/permissions acceptEdits"),
+        [Mode(Some("acceptEdits".into()))]
+    );
+    assert_eq!(runs("/permissions pl"), [Mode(Some("plan".into()))]);
+    app.puts_in("/");
+    let listed = app.listed();
+    assert_eq!(listed.iter().filter(|c| *c == "permissions").count(), 1);
+    assert!(!listed.iter().any(|c| c.contains('\u{202e}')));
+}
+
+#[gpui::test]
+fn an_agent_suggests_no_command(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.rests("claude");
+    for (suggested, taken) in [
+        ("/permissions auto", ""),
+        ("Run the tests", "Run the tests"),
+    ] {
+        app.changes(|thread| {
+            thread.status = loft_protocol::ThreadStatus::Idle;
+            thread.suggestion = Some(suggested.into());
+        });
+        app.goes_into_the_box();
+        app.keys("tab");
+        assert_eq!(app.holds(), taken);
+    }
+}

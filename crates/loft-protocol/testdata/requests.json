@@ -66,6 +66,7 @@
     {"op": "dequeue", "thread_id": "$THREAD", "id": 1},
     {"op": "move_queued", "thread_id": "$THREAD", "id": 1, "to": 2},
     {"op": "send_queued", "thread_id": "$THREAD", "id": 1},
+    {"op": "send_queue_now", "thread_id": "$THREAD", "first": 1},
     {"op": "resume_at_reset", "thread_id": "$THREAD", "on": true},
     {"op": "hand_off", "thread_id": "$THREAD", "to": "fake"},
     {"op": "interrupt", "thread_id": "$THREAD"},

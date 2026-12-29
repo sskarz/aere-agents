@@ -980,63 +980,6 @@ impl WorkspaceView {
         });
         cx.notify();
     }
-
-    /// `/resume`, as typed in this chat.
-    pub(crate) fn resume_command(
-        &mut self,
-        thread: &ThreadId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let thread = self.store.read(cx).workspace.thread(thread);
-        let is_projects = thread.is_some_and(|t| t.number().is_some() || t.is_coordinator());
-        if is_projects {
-            use gpui_kit::component::notification::Notification;
-            let note = "This project's chats are in its Threads list.";
-            window.push_notification(Notification::new().message(note), cx);
-        } else {
-            self.open_earlier_chats(window, cx);
-        }
-    }
-}
-
-/// Whether `typed` is what this agent's terminal calls opening an earlier
-/// chat, whatever follows. A command the agent has itself, among `own`, is
-/// its own, and so are the other names for that one.
-pub(crate) fn is_resume_command(harness: &str, typed: &str, own: &[String]) -> bool {
-    let word = typed.split_whitespace().next();
-    let Some(word) = word.and_then(|word| word.strip_prefix('/')) else {
-        return false;
-    };
-    let names = names(harness);
-    let is_own = |name: &str| own.iter().any(|own| own.eq_ignore_ascii_case(name));
-    !crate::host::IS_WEB
-        && names.iter().any(|name| word.eq_ignore_ascii_case(name))
-        && !is_own(word)
-        && !is_own(names[0])
-}
-
-/// What the agent's own terminal calls it, the one that is shown first.
-fn names(harness: &str) -> &'static [&'static str] {
-    match harness {
-        HarnessId::CLAUDE => &["resume", "continue"],
-        HarnessId::CODEX => &["resume"],
-        HarnessId::OPENCODE => &["sessions", "resume", "continue"],
-        HarnessId::ANTIGRAVITY => &["resume", "switch", "conversation"],
-        _ => &[],
-    }
-}
-
-/// The command as the message box offers it.
-pub(crate) fn resume_command_info(harness: &str) -> Option<loft_protocol::SlashCommandInfo> {
-    let name = names(harness).first().filter(|_| !crate::host::IS_WEB)?;
-    Some(loft_protocol::SlashCommandInfo {
-        name: (*name).into(),
-        description: "Open an earlier chat".into(),
-        argument_hint: String::new(),
-        builtin: true,
-        insert: String::new(),
-    })
 }
 
 fn title(chat: &EarlierChat) -> String {
@@ -1132,36 +1075,5 @@ mod tests {
         assert_eq!(detail(&chat, 0).unwrap(), "0 sec. ago");
         chat.updated_at_ms = None;
         assert_eq!(detail(&chat, 0), None);
-    }
-
-    #[test]
-    fn each_agents_own_command_opens_them() {
-        for (agent, typed) in [
-            ("claude", "/resume"),
-            ("claude", "/continue"),
-            ("codex", "/resume"),
-            ("opencode", "/sessions"),
-            ("antigravity", "/switch"),
-            ("codex", "/Resume yesterday's"),
-        ] {
-            assert!(is_resume_command(agent, typed, &[]), "{agent} {typed}");
-        }
-        for (agent, typed) in [
-            ("codex", "/continue"),
-            ("codex", "/resumes"),
-            ("codex", "resume"),
-            ("codex", ""),
-            ("copilot", "/resume"),
-        ] {
-            assert!(!is_resume_command(agent, typed, &[]), "{agent} {typed}");
-        }
-        // The agent has one of that name itself.
-        let own = ["compact".into(), "resume".into()];
-        assert!(!is_resume_command("claude", "/resume", &own));
-        assert!(!is_resume_command("claude", "/continue", &own));
-        assert!(is_resume_command("opencode", "/sessions", &own));
-        assert!(!is_resume_command("opencode", "/resume", &own));
-        assert_eq!(resume_command_info("opencode").unwrap().name, "sessions");
-        assert!(resume_command_info("copilot").is_none());
     }
 }

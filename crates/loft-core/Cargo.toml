@@ -19,6 +19,7 @@ aere-notes.workspace = true
 aere-tools.workspace = true
 aere-wire.workspace = true
 aere-limits.workspace = true
+aere-box.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
 loft-page-script.workspace = true

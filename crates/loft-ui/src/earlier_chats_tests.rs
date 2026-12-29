@@ -245,10 +245,7 @@ fn an_agent_that_doesnt_answer_is_asked_again(cx: &mut TestAppContext) {
     assert!(!app.sees("earlier chats"));
     // `/resume` asks it again: it may be a newer one.
     let listed = engine.borrow().listed;
-    app.view.update_in(app.cx, |view, window, cx| {
-        view.resume_command(&id("chat"), window, cx)
-    });
-    app.draws();
+    types_resume(&mut app);
     assert_eq!(engine.borrow().listed, listed + 1);
     assert!(!app.sees("earlier chats"));
     is_of(&mut app, "reopened", HarnessId::CLAUDE);
@@ -410,10 +407,7 @@ fn a_projects_chat_can_only_be_opened(cx: &mut TestAppContext) {
 
     // There `/resume` says where its chats are.
     let listed = engine.borrow().listed;
-    app.view.update_in(app.cx, |view, window, cx| {
-        view.resume_command(&id("reopened"), window, cx)
-    });
-    app.draws();
+    types_resume(&mut app);
     assert_eq!(engine.borrow().listed, listed);
 }
 
@@ -432,6 +426,15 @@ fn nothing_jumps_to_a_chat_nobody_waits_for(cx: &mut TestAppContext) {
     built::arrives();
     app.draws();
     assert_eq!(selected(&app), id("other"));
+}
+
+/// `/resume` in the message box of the chat that is open.
+fn types_resume(app: &mut Shown) {
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("/resume");
+    app.cx.simulate_keystrokes("escape enter");
+    app.draws();
 }
 
 #[gpui::test]

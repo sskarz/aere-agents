@@ -782,6 +782,16 @@ impl QueuedMessage {
     pub fn is_persons(&self) -> bool {
         self.from.is_none() && self.most.is_none()
     }
+
+    /// The person wrote it, answered with it or passed it on: it is theirs
+    /// to change and to send.
+    pub fn is_the_persons(&self) -> bool {
+        let theirs = matches!(
+            &self.from,
+            None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None })
+        );
+        theirs && self.most.is_none()
+    }
 }
 
 /// An agent that wrote to another, and the mode it was in then

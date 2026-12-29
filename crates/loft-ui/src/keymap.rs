@@ -387,11 +387,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
 
 /// Keys the composer handles itself (shown, not changeable).
 pub const FIXED: &[(&str, &str, &str)] = &[
-    (
-        "Conversation",
-        "Send (queued while the agent works)",
-        "enter",
-    ),
+    ("Conversation", "Send", "enter"),
     ("Conversation", "New line", "shift-enter"),
 ];
 
