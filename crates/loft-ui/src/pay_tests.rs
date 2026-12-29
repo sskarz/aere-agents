@@ -281,8 +281,11 @@ fn the_name_gives_way_and_the_tag_stays_whole(cx: &mut TestAppContext) {
 /// Of two lines the first has the whole width of the box: nothing stands beside it.
 #[gpui::test]
 fn two_lines_use_the_whole_box(cx: &mut TestAppContext) {
-    let (mut app, _engine) = with_a_chat(cx);
-    is_on(&mut app, "opencode", Some("a/opus"));
+    let (mut app, engine) = with_a_chat(cx);
+    let one = model("one", "Opus Preview", None, Some(Pay::api_key()));
+    let all = vec![one, model("two", "Two", None, Some(Pay::free()))];
+    engine.borrow_mut().models.insert("opencode".into(), all);
+    is_on(&mut app, "opencode", Some("one"));
     app.state("chat").update(app.cx, |state, _| {
         let thread = &mut state.model.as_mut().unwrap().thread;
         thread.effort = Some("high".into());
@@ -296,12 +299,13 @@ fn two_lines_use_the_whole_box(cx: &mut TestAppContext) {
     ];
     let mut lines = 1;
     let mut reached = 0.;
-    for width in (380..1300).rev().step_by(20) {
+    for width in (380..900).rev().step_by(5) {
         app.cx.simulate_resize(size(px(width as f32), px(800.)));
         app.draws();
         let bounds =
             |app: &mut Shown, name: &str| app.cx.debug_bounds(name.to_owned().leak()).unwrap();
-        let send = bounds(&mut app, "send");
+        // (It is at work.)
+        let send = bounds(&mut app, "stop");
         let at: Vec<_> = four.map(|name| bounds(&mut app, name)).into();
         let last = at[3];
         assert!(last.right() <= send.left(), "at {width}");
@@ -369,6 +373,16 @@ fn the_list_opens_at_the_model_with_its_heading(cx: &mut TestAppContext) {
     app.draws();
     assert!(shows(&mut app, "✓ Model 39"));
     assert!(!shows(&mut app, "models of Third"));
+    // What is searched for is there, however far down the list was, and so is what the keys go to.
+    app.cx.simulate_input("fifth");
+    app.cx.run_until_parked();
+    assert!(shows(&mut app, "models of Fifth") && shows(&mut app, "Model 0"));
+    app.cx.simulate_keystrokes("up");
+    app.cx.run_until_parked();
+    assert!(shows(&mut app, "Model 19"), "from the first to the last");
+    app.clicks("choice-model");
+    app.clicks("choice-model");
+    app.draws();
     // ↓ goes on from there, past what was drawn until now.
     for _ in 0..60 {
         app.cx.simulate_keystrokes("down");

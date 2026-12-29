@@ -1554,16 +1554,17 @@ impl Core {
         if models.is_empty() {
             return Ok(cached.unwrap_or_default());
         }
-        if pays_by_model {
-            // As it was said last, until it is asked again.
-            self.who_pays.say(harness, &mut models);
-        } else {
+        if !pays_by_model {
             for m in &mut models {
                 m.pay = (m.pay.take()).map(|pay| self.with_source(harness, pay));
             }
         }
         let (had, is_new) = {
             let mut all = lock(&self.models);
+            if pays_by_model {
+                // As it was said last, until it is asked again.
+                self.who_pays.say(harness, &mut models);
+            }
             let is_new = self.who_pays.changed(harness) == before;
             if is_new {
                 lock(&self.models_listed).insert(harness.as_str().to_owned());

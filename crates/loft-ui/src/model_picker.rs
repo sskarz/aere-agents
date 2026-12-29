@@ -457,6 +457,9 @@ fn drawn(rows: &[Row], down: f32) -> std::ops::Range<usize> {
     first..(last + 1).min(rows.len())
 }
 
+/// More lines than are in sight at once.
+const NEAR: usize = 16;
+
 /// What stands over the models of `line`: whom they come from, and what pays for them. Without that, itself.
 fn heading_over(rows: &[Row], line: usize) -> usize {
     let over = rows[..line]
@@ -555,7 +558,7 @@ impl ModelPicker {
                     this.query = state.read(cx).value().trim().to_lowercase();
                     this.highlighted = None;
                     this.opens_at.set(false);
-                    this.scroll.scroll_to_item(0);
+                    this.scroll.set_offset(gpui_kit::Point::default());
                     cx.notify();
                 }
             }),
@@ -610,6 +613,7 @@ impl ModelPicker {
             .flatten();
         self.highlighted = None;
         self.has_stepped = false;
+        self.scroll.set_offset(gpui_kit::Point::default());
         self.opens_at.set(true);
         // What a press on its word gave the keys to may be the field of the list before.
         self.list_focus(cx).focus(window, cx);
@@ -905,6 +909,7 @@ impl ModelPicker {
                         let does = does.clone();
                         d.on_mouse_move(cx.listener(move |this, _, _, cx| {
                             this.highlighted = Some(does.clone());
+                            this.opens_at.set(false);
                             cx.notify();
                         }))
                     })
@@ -941,11 +946,14 @@ impl Render for ModelPicker {
         let list = list.debug_selector(|| "picks".into());
         let mut list = list;
         // One child to a row: the list is scrolled to one by its number.
-        let is_drawn = drawn(&rows, -f32::from(self.scroll.offset().y));
+        // (Where the keys go next is drawn too: the list is scrolled there only once it is laid out.)
+        let down = -f32::from(self.scroll.offset().y);
+        let is_drawn = drawn(&rows, down);
+        let is_near = |line: usize| on.is_some_and(|on| line.abs_diff(on) < NEAR);
         for (line, row) in rows.into_iter().enumerate() {
             let high = row.high(line).map(px);
             let place = div().flex_none().when_some(high, |d, high| d.h(high));
-            if high.is_some() && !is_drawn.contains(&line) {
+            if high.is_some() && !is_drawn.contains(&line) && !is_near(line) {
                 list = list.child(place);
                 continue;
             }
@@ -1052,6 +1060,18 @@ impl Render for ModelPicker {
                 };
                 gpui_kit::canvas(shows, |_, _, _, _| {}).absolute().size_0()
             }))
+            // It went elsewhere than where it was drawn for.
+            .child({
+                let scroll = self.scroll.clone();
+                let follows = move |_, window: &mut Window, _: &mut App| {
+                    if (f32::from(scroll.offset().y) + down).abs() > HIGHEST {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                };
+                gpui_kit::canvas(follows, |_, _, _, _| {})
+                    .absolute()
+                    .size_0()
+            })
     }
 }
 
@@ -1143,7 +1163,12 @@ pub(crate) fn choices(
             Some(id) => modes.iter().find(|m| m.id.as_deref() == Some(id)),
             None => picked_mode(modes, level, None),
         };
-        let is_unsure = runs_in.is_some_and(|mode| mode.at_least || mode.level.is_none());
+        // (One the agent doesn't list, or not yet, too.)
+        let is_unsure = thread.mode_unsure
+            || match runs_in {
+                Some(mode) => mode.at_least || mode.level.is_none(),
+                None => mode.is_some(),
+            };
         let runs_in = runs_in.and_then(|mode| mode.level);
         let never_asks = [level, runs_in].contains(&Some(PermissionMode::FullAccess));
         let long = match level {
@@ -1964,15 +1989,16 @@ mod tests {
     fn a_long_mode_has_a_short_word() {
         use PermissionMode::*;
         let mut thread = crate::board::tests::thread(loft_protocol::ThreadStatus::Idle);
-        let mut short = |name: &str, level, at_least| {
+        let mut short = |name: &str, level: Option<PermissionMode>, at_least| {
             let id = Some(name.to_owned());
             let name = name.into();
-            thread.permission_mode = Some(level);
+            // (As the engine keeps one it knows nothing of.)
+            thread.permission_mode = level.or(Some(ReadOnly));
             thread.mode_id = id.clone();
             let mode = ModeInfo {
                 id,
                 name,
-                level: Some(level),
+                level,
                 at_least,
                 ..Default::default()
             };
@@ -1982,14 +2008,28 @@ mod tests {
                 .unwrap()
                 .short
         };
-        assert_eq!(short("Read and plan only", ReadOnly, false), "Read");
-        assert_eq!(short("Ask for approval", AskAll, false), "Ask");
-        assert_eq!(short("Accept all edits", AcceptEdits, false), "Edit");
-        assert_eq!(short("Checks by itself", Auto, false), "Auto");
+        assert_eq!(short("Read and plan only", Some(ReadOnly), false), "Read");
+        assert_eq!(short("Ask for approval", Some(AskAll), false), "Ask");
+        assert_eq!(short("Accept all edits", Some(AcceptEdits), false), "Edit");
+        assert_eq!(short("Checks by itself", Some(Auto), false), "Auto");
         // As short as it needs to be.
-        assert_eq!(short("Accept some", AcceptEdits, false), "Accept some");
+        assert_eq!(
+            short("Accept some", Some(AcceptEdits), false),
+            "Accept some"
+        );
         // It may do more than ask: that isn't said of it.
-        assert_eq!(short("Build everything", AskAll, true), "Build everything");
+        assert_eq!(short("release-manager", None, false), "release-manager");
+        assert_eq!(
+            short("Build everything", Some(AskAll), true),
+            "Build everything"
+        );
+        // Nor of one that isn't listed yet, or not any more.
+        for (level, id) in [(ReadOnly, "release-manager"), (AskAll, "default-of-mine")] {
+            (thread.permission_mode, thread.mode_id) = (Some(level), Some(id.into()));
+            let all = choices(&thread, "Mine", &[], &[], None);
+            let it = all.iter().find(|it| it.menu == Menu::Permissions);
+            assert_eq!(it.unwrap().short, id);
+        }
     }
 
     #[test]

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 /// What an agent said is asked again after that long, when one of its
 /// sessions starts or says otherwise.
 const FRESH_FOR: Duration = Duration::from_secs(5 * 60);
+/// And one that didn't answer, after that long.
+const SILENT_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(crate) struct WhoPays(pub(crate) Mutex<Known>);
@@ -386,7 +388,13 @@ impl Core {
                 }
                 match said {
                     Some(said) => agent.by_model.extend(said),
-                    None => agent.by_model.clear(),
+                    None => {
+                        agent.by_model.clear();
+                        if let Some((at, _)) = &mut agent.asked {
+                            let sooner = FRESH_FOR - SILENT_FOR;
+                            *at = at.checked_sub(sooner).unwrap_or(*at);
+                        }
+                    }
                 }
             }
             let models = all.get_mut(harness.as_str());
