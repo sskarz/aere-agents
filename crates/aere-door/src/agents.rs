@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 
 use aere_wire::{
-    AgentCommand, AgentCommands, DayTokens, Id, Limits, Meter, ModelTokens, ONLY_ON_THE_HOST,
-    OptionChoice, Options, PickOption, Tokens, Usage, phone_may_pick,
+    AgentCommand, AgentCommands, DayTokens, Id, Limits, Meter, ModelPay, ModelTokens,
+    ONLY_ON_THE_HOST, OptionChoice, Options, PickOption, Tokens, Usage, phone_may_pick,
 };
 use loft_protocol::{
-    ChatUse, HarnessId, HarnessStatus, ModeInfo, ModelInfo, PermissionMode, Request,
-    SlashCommandInfo, Thread, automatic_mode, dollars, mode_of, picked_mode,
+    ChatUse, HarnessId, HarnessStatus, ModeInfo, ModelInfo, Pay, PayKind, PermissionMode, Request,
+    SlashCommandInfo, Thread, ThreadId, automatic_mode, dollars, mode_of, picked_mode,
 };
 use serde_json::Value;
 
@@ -32,6 +32,11 @@ pub(crate) struct Agent {
     pub is_installed: bool,
     pub is_signed_out: bool,
     pub models: Vec<ModelInfo>,
+    /// Chats that something else pays for than those models say.
+    pub pays: BTreeMap<ThreadId, Option<Pay>>,
+    /// Which question for its models was answered last: a late answer is
+    /// older than what is known.
+    pub answered: u64,
     /// Those it was last heard to offer. A chat may have others.
     pub modes: Vec<ModeInfo>,
     pub commands: Vec<SlashCommandInfo>,
@@ -61,13 +66,14 @@ impl Agent {
         let picked = thread.and_then(|thread| thread.model.as_deref());
         let model = self.model(picked);
         if !self.models.is_empty() {
-            let mut choices: Vec<_> = self
-                .models
-                .iter()
+            let mut choices: Vec<_> = ModelInfo::grouped(&self.models)
+                .into_iter()
                 .take(PickOption::MAX_CHOICES)
                 .map(|model| OptionChoice {
                     line: model.description.as_deref().and_then(short),
-                    ..choice(&model.id, &model.display_name)
+                    group: model.group.as_deref().map(|group| one_line(group, 100)),
+                    pay: model.pay.as_ref().and_then(model_pay),
+                    ..choice(&model.id, model.short_name())
                 })
                 .collect();
             let value = match (model, picked) {
@@ -75,6 +81,11 @@ impl Agent {
                 (None, picked) => picked.unwrap_or(USUAL).to_owned(),
             };
             keep_current(&mut choices, &value);
+            if let Some(pay) = thread.and_then(|thread| self.pays.get(&thread.id)) {
+                for choice in &mut choices {
+                    choice.pay = pay.as_ref().and_then(model_pay);
+                }
+            }
             options.push(pick(MODEL, "Model", value, choices));
         }
         if let Some(model) = model.filter(|model| !model.efforts.is_empty()) {
@@ -328,7 +339,24 @@ fn choice(value: &str, name: &str) -> OptionChoice {
         line: None,
         group: None,
         only_there: None,
+        pay: None,
     }
+}
+
+/// `None`: a kind this version has no word for.
+fn model_pay(pay: &Pay) -> Option<ModelPay> {
+    let kind = match pay.kind {
+        PayKind::Plan => "plan",
+        PayKind::Key => "key",
+        PayKind::Balance => "balance",
+        PayKind::Free => "free",
+        PayKind::Other => return None,
+    };
+    Some(ModelPay {
+        kind: kind.into(),
+        name: one_line(&pay.name, 100),
+        source: pay.source.as_deref().map(|source| one_line(source, 100)),
+    })
 }
 
 fn pick(id: &str, name: &str, value: String, choices: Vec<OptionChoice>) -> PickOption {
