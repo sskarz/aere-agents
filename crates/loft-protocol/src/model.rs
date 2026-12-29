@@ -90,6 +90,7 @@ pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
     };
     vec![
         c("model", "Choose the model and reasoning effort"),
+        c("permissions", "Choose what the agent may do without asking"),
         c("diff", "Show this thread's changes"),
         c(
             "verify",
@@ -764,6 +765,9 @@ pub enum MessageFrom {
     Updates,
     /// The app, with the person's answer to what the agent asked them.
     Answer,
+    /// The app, in the person's name: they allowed what the agent's reviewer
+    /// held back.
+    Allowed,
     Coordinator,
     /// The project's thread with this number.
     Thread {
@@ -1485,6 +1489,13 @@ pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 pub const ASKED_WITH: &str = "asked_with";
 pub const ASK_PERSON: &str = "ask_person";
 
+/// The same for a step the agent's own reviewer refused, which the person may
+/// allow once: what the agent is told then, `true` once it was.
+pub const HELD: &str = "held";
+/// The most characters of such a step, its call and its change together. Its
+/// card shows all of them, so that a yes is to nothing the person can't see.
+pub const MAX_HELD_CHARS: usize = 6000;
+
 impl RuntimeRequest {
     /// Whether a yes to it sets up a browser.
     pub fn sets_up_a_browser(&self) -> bool {
@@ -1495,6 +1506,17 @@ impl RuntimeRequest {
     pub fn is_ask_person(&self) -> bool {
         self.kind == RequestKind::Question
             && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
+    }
+
+    /// Held back by the agent's own reviewer: the agent went on without it.
+    pub fn is_held(&self) -> bool {
+        self.detail.get(HELD).is_some()
+    }
+
+    /// The agent doesn't stand still for it, so it outlives the turn and the
+    /// agent's program: the answer begins a turn of its own.
+    pub fn holds_no_turn(&self) -> bool {
+        self.is_ask_person() || self.is_held()
     }
 
     /// A question request's questions (`detail.questions`).

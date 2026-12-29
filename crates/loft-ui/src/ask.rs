@@ -50,12 +50,13 @@ pub(crate) fn is_record(item: &Item) -> bool {
         if tool == QUESTION_TOOL || tool == PLAN_TOOL)
 }
 
-/// The request whose card is shown, one at a time: what holds the turn comes before what an agent asks in passing.
+/// The request whose card is shown, one at a time: what holds the turn comes before what an agent asks in passing, and that before
+/// what its own reviewer held back.
 pub(crate) fn first_open(model: &loft_client::model::ThreadModel) -> Option<&RuntimeRequest> {
-    let holds_turn = |request: &&RuntimeRequest| !request.is_ask_person();
-    let mut open = model.open_requests();
-    open.find(holds_turn)
-        .or_else(|| model.open_requests().next())
+    model.open_requests().min_by_key(|request| {
+        let is_held = request.is_held();
+        (is_held, !is_held && request.is_ask_person())
+    })
 }
 
 /// Names the message box for the tests.

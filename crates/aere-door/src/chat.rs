@@ -464,7 +464,7 @@ fn written_by(from: &MessageFrom) -> String {
         ),
         MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
         MessageFrom::Updates => Entry::THREAD_UPDATES.into(),
-        MessageFrom::Answer => Entry::CARD_ANSWERS.into(),
+        MessageFrom::Answer | MessageFrom::Allowed => Entry::CARD_ANSWERS.into(),
         MessageFrom::Coordinator => "the coordinator".into(),
         MessageFrom::Thread { number } => format!("thread t{number}"),
         MessageFrom::OtherProject { name } => {

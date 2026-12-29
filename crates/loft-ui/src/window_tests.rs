@@ -1003,3 +1003,6 @@ mod asking;
 
 #[path = "usage_tests.rs"]
 mod usage;
+
+#[path = "pay_tests.rs"]
+mod pay;

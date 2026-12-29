@@ -9,7 +9,7 @@ Without a press of a button, once there is a reason:
 | What | Where to | When | Off |
 |---|---|---|---|
 | Whether an installed agent has a newer version | `registry.npmjs.org` or `formulae.brew.sh`, wherever that agent was installed from | An app opens or a setting is saved, once in 6 hours at most, or in half an hour if it fails | – |
-| Which models an agent has | What that agent's own program asks for | An app opens, or an iPhone or another machine comes in | Settings ▸ Agents: turn the agent off |
+| Which models an agent has, and what pays for them ([agents.md](agents.md#what-pays-for-a-chat)) | What that agent's own program asks for | An app opens, or an iPhone or another machine comes in; a chat's agent says that something else pays, once in 5 minutes at most | Settings ▸ Agents: turn the agent off |
 | `git fetch` of the branch a thread started from | The project's remote | A thread gets a copy of the project; Settings ▸ Worktrees is opened; and for threads with a copy, to see what was merged: after their pull request is, when the engine starts and every hour | `[worktrees] cleanup = "off"` stops the looks for what was merged |
 | `gh api user` (the account's name) | GitHub, as the person's own `gh` is signed in | The window for a new project is opened | Don't install `gh`, or sign it out |
 | `gh pr view` | GitHub, as the person's own `gh` is signed in | After a turn of a thread with a branch of its own. While its pull request is open also when the engine starts, then every 20 seconds to 5 minutes | Don't install `gh`, or sign it out |
