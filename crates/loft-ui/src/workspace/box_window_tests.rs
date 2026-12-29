@@ -486,7 +486,15 @@ fn send_stands_beside_stop_when_there_is_something_to_send(cx: &mut TestAppConte
 fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", vec![]);
-    assert_eq!(app.says(), "Queue for Claude Code… ⌃return sends now");
+    let key = if crate::host::is_mac() {
+        "⌃"
+    } else {
+        "Ctrl+"
+    };
+    assert_eq!(
+        app.says(),
+        format!("Queue for Claude Code… {key}return sends now")
+    );
     app.is_with("codex");
     app.draws();
     assert_eq!(app.says(), "Steer Codex… tab queues");
@@ -604,7 +612,7 @@ fn a_command_waits_for_its_own_turn(cx: &mut TestAppContext) {
 fn a_long_paste_is_a_chip_and_its_words_go_along(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("claude");
-    let long = vec!["a line"; 11].join("\n");
+    let long = ["a line"; 11].join("\n");
     let copied = gpui::ClipboardItem::new_string(long.clone());
     app.cx.write_to_clipboard(copied);
     app.puts_in("Look:");
@@ -643,6 +651,8 @@ fn the_plus_opens_files_and_photos(cx: &mut TestAppContext) {
     assert_eq!(files.right(), photos.left());
     let card = app.cx.debug_bounds("message box").unwrap();
     assert!(files.top() > px(0.) && files.left() >= card.left());
+    let menu = app.cx.debug_bounds("add-menu").unwrap();
+    assert!(menu.bottom() < card.top(), "it hides nothing of the box");
     app.clicks("add-files");
     app.waits(500);
     assert!(!app.shows("add-files"), "it closes");
@@ -759,7 +769,7 @@ fn what_has_no_room_goes_on_waiting(cx: &mut TestAppContext) {
 fn codex_own_commands_take_only_words(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.rests("codex");
-    let long = vec!["a line"; 11].join("\n");
+    let long = ["a line"; 11].join("\n");
     (app.cx).write_to_clipboard(gpui::ClipboardItem::new_string(long));
     app.keys("secondary-v");
     app.puts_in("/review");

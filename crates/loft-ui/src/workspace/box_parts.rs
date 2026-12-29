@@ -207,6 +207,7 @@ impl WorkspaceView {
             ("photos", "Photos", PHOTOS, "Attach photos".to_owned(), true),
         ];
         let (view, id, palette) = (cx.entity().downgrade(), thread_id.clone(), p.clone());
+        let over_the_box = self.box_top.get().1;
         let trigger = Button::new("attach")
             .ghost()
             .cursor_pointer()
@@ -222,13 +223,19 @@ impl WorkspaceView {
         let trigger = trigger.debug_selector(|| "attach".into());
         Popover::new("add-popover")
             .anchor(gpui_kit::Anchor::BottomLeft)
-            .offset(px(8.))
-            .p_0()
+            // Over the box, whatever is written in it.
+            .offset(over_the_box + px(5.))
+            .appearance(false)
             .trigger(trigger)
             .content(move |_, _, cx| {
                 let p = &palette;
                 let popover = cx.entity().downgrade();
-                let mut row = h_flex().p(px(4.));
+                let mut row = h_flex()
+                    .debug_selector(|| "add-menu".into())
+                    .relative()
+                    .px(px(4.))
+                    .py(px(5.))
+                    .child(crate::ink::sheet(p.foreground, p));
                 for (name, word, drawing, says, photos_only) in tiles.clone() {
                     let (view, id, popover) = (view.clone(), id.clone(), popover.clone());
                     let ink = if has_room {
@@ -272,6 +279,23 @@ impl WorkspaceView {
                 row
             })
             .into_any_element()
+    }
+
+    /// Lies in the box and in its row of buttons, and sees how far the second is under the edge of the first.
+    pub(super) fn measures_the_box(&self, is_box: bool) -> impl gpui_kit::IntoElement + use<> {
+        let seen = self.box_top.clone();
+        let see = move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _: &mut _, _: &mut _| {
+            let (top, under) = seen.get();
+            seen.set(match is_box {
+                true => (bounds.top(), under),
+                false => (top, bounds.top() - top),
+            });
+        };
+        gpui_kit::canvas(see, |_, _, _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
     }
 
     /// Send, Stop, or both beside each other: while the agent works, with something in the box.

@@ -5,8 +5,8 @@ use std::time::Duration;
 use aere_secure::Way;
 use aere_wire::{About, DeviceKind, Ending, Event, Greeting, Id, Refusal, Request as Asked};
 use loft_protocol::{
-    DecisionKind, ErrorBody, ErrorCode, Event as EngineEvent, PermissionMode, Request, RequestKind,
-    ThreadId, ThreadStatus, TurnStatus,
+    DecisionKind, ErrorBody, ErrorCode, Event as EngineEvent, ModelInfo, Pay, PermissionMode,
+    Request, RequestKind, ThreadId, ThreadStatus, TurnStatus,
 };
 use serde_json::json;
 
@@ -1269,4 +1269,105 @@ async fn a_first_message_isnt_sent_again_on_a_guess() {
     let problem = room.press(conn, &new_chat("b", json!({}))).await;
     assert!(problem.is_some());
     assert_eq!(room.engine.told(), []);
+}
+
+/// The models a phone was last told: under which heading, by what name, and what pays for it.
+fn models(events: &[Event], of_chat: bool) -> Option<Vec<[String; 4]>> {
+    let options = events.iter().rev().find_map(|event| match event {
+        Event::Options { options } if options.agent == "claude" => {
+            (options.chat.is_some() == of_chat).then_some(options)
+        }
+        _ => None,
+    })?;
+    let model = options.options.iter().find(|it| it.kind == "model")?;
+    let words = |it: &aere_wire::OptionChoice| {
+        let pay = it.pay.as_ref();
+        [
+            it.group.clone().unwrap_or_default(),
+            it.name.clone(),
+            pay.map(|pay| format!("{} {}", pay.kind, pay.name))
+                .unwrap_or_default(),
+            pay.and_then(|pay| pay.source.clone()).unwrap_or_default(),
+        ]
+    };
+    Some(model.choices.iter().map(words).collect())
+}
+
+#[tokio::test]
+async fn a_phone_sees_what_pays_for_each_model() {
+    let mut room = Room::new();
+    let model = |id: &str, group: &str, pay| ModelInfo {
+        id: id.into(),
+        display_name: format!("{group}/{id}"),
+        group: Some(group.into()),
+        pay,
+        ..Default::default()
+    };
+    room.engine.state().more_models = vec![
+        model("glm", "Go", Some(Pay::named_plan("Go plan"))),
+        model("k", "Router", Some(Pay::api_key().from_shell("K_API_KEY"))),
+        model("kimi", "Go", Some(Pay::free())),
+    ];
+    let conn = room.come_in(&Phone::new(DeviceKind::Phone)).await;
+    room.wait(SECOND).await;
+    let mut events = room.events(conn);
+    events.extend(room.ask(conn, &watch()).await);
+    let row = |words: [&str; 4]| words.map(str::to_owned);
+    let mut rows = vec![
+        row(["", "Sonnet", "", ""]),
+        row(["", "Opus", "", ""]),
+        row(["Go", "glm", "plan Go plan", ""]),
+        row(["Go", "kimi", "free Free", ""]),
+        row(["Router", "k", "key API key", "From your shell"]),
+    ];
+    assert_eq!(models(&events, false).as_ref(), Some(&rows));
+    assert_eq!(models(&events, true).as_ref(), Some(&rows));
+
+    // One chat's own session says something else. Only that chat's models do then.
+    let changed = || EngineEvent::ModelsChanged {
+        harness: loft_protocol::HarnessId("claude".into()),
+    };
+    let pay = Pay::plan("max");
+    room.engine.state().pays = [(ThreadId(CHAT.into()), pay)].into();
+    room.engine.happen(changed());
+    room.settle().await;
+    let events = room.events(conn);
+    assert_eq!(models(&events, false), None);
+    for row in &mut rows {
+        row[2..].clone_from_slice(&["plan Max plan".into(), String::new()]);
+    }
+    assert_eq!(models(&events, true).as_ref(), Some(&rows));
+
+    // Nothing new isn't said again.
+    room.engine.happen(changed());
+    room.settle().await;
+    let events = room.events(conn);
+    assert_eq!(
+        (models(&events, false), models(&events, true)),
+        (None, None)
+    );
+
+    // An answer that comes late doesn't undo a newer one.
+    room.is_slow = true;
+    room.engine.happen(changed());
+    room.settle().await;
+    room.engine.happen(changed());
+    room.settle().await;
+    let said = |pay| [(ThreadId(CHAT.into()), pay)].into();
+    room.engine.state().pays = said(Pay::plan("pro"));
+    room.go_on_backwards(|engine| engine.pays = said(None))
+        .await;
+    let events = room.events(conn);
+    for row in &mut rows {
+        row[2] = "plan Pro plan".into();
+    }
+    assert_eq!(models(&events, true).as_ref(), Some(&rows));
+
+    // An agent that nobody asked for its models isn't asked because of this.
+    room.engine.state().asked.clear();
+    room.engine.happen(EngineEvent::ModelsChanged {
+        harness: loft_protocol::HarnessId("opencode".into()),
+    });
+    room.settle().await;
+    assert!(room.engine.state().asked.is_empty());
 }

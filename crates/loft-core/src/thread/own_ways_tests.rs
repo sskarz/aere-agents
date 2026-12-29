@@ -98,7 +98,7 @@ impl Chat {
             others: sessions,
             core,
             id,
-            dir: dir,
+            dir,
         };
         chat.agent.emit(HarnessEvent::SessionReady {
             native_session_id: "s".into(),
@@ -478,6 +478,38 @@ async fn codex_says_what_it_read() {
     // It waits, for the person to have it back.
     assert_eq!(chat.waiting(), ["three", "later"]);
     assert_eq!(chat.shown(), ["go", "one", "two", "what it read"]);
+    assert_eq!(chat.turns(), 1);
+}
+
+/// A yes is taken back by a stop: the words that told of it don't wait to say it later.
+#[tokio::test]
+async fn a_yes_the_agent_had_not_read_is_not_in_line_again() {
+    let mut chat = Chat::with("codex").await;
+    chat.agent.emit(HarnessEvent::HeldBack {
+        kind: RequestKind::ToolApproval,
+        title: "Shell: push".into(),
+        detail: serde_json::json!({ "tool": "Shell" }),
+        approval: serde_json::json!({ "command": "push" }),
+    });
+    chat.is_heard("what was held back").await;
+    let held = thread_snapshot(&chat.core, &chat.id).3.remove(0);
+    let yes = Request::RespondRequest {
+        thread_id: chat.id.clone(),
+        request_id: held.id,
+        decision: DecisionKind::AllowOnce,
+        reply: None,
+    };
+    chat.ask(yes).await.unwrap();
+    let now = Request::SendQueued {
+        thread_id: chat.id.clone(),
+        id: chat.line()[0].id,
+    };
+    chat.ask(now).await.unwrap();
+    chat.is_steered(super::held::GO_AHEAD).await;
+    chat.stop().await;
+    chat.is_stopped().await;
+    chat.is_over(0).await;
+    assert!(chat.line().is_empty(), "{:?}", chat.line());
     assert_eq!(chat.turns(), 1);
 }
 

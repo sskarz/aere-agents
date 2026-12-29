@@ -85,7 +85,7 @@ impl AskForm {
         let store = self.store.read(cx);
         let thread = store.threads.get(&self.request.thread_id);
         let model = thread.and_then(|t| t.read(cx).model.as_ref());
-        if model.is_some_and(|m| m.only_open_request().is_some()) {
+        if model.is_some_and(|m| m.is_only_request(&self.request.id)) {
             format!("  {}", crate::keymap::display("secondary-enter"))
         } else {
             String::new()

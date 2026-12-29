@@ -201,6 +201,22 @@ pub struct OptionChoice {
     /// Picked only at that machine: a mode in which the agent never asks, or may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_there: Option<bool>,
+    /// A model: what pays for it, where that machine knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pay: Option<ModelPay>,
+}
+
+/// What pays for a model. Never any part of a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPay {
+    /// "plan", "key", "balance" or "free". A newer Aere may say another one.
+    pub kind: String,
+    /// "Go plan", "API key".
+    pub name: String,
+    /// Where a key comes from: "From your shell".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// What an agent lets the person set for a chat, as the agent itself says it: Aere has no list of models or modes.

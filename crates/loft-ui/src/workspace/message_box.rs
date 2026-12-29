@@ -75,7 +75,7 @@ pub(super) enum Way {
     /// Return, or the Send button.
     Return,
     /// The agent's key for the other way than Return's.
-    OtherWay,
+    Other,
     /// Behind what waits, and then everything now.
     Now,
     /// Into the turn that runs.
@@ -125,6 +125,14 @@ pub(crate) fn is_the_persons(m: &QueuedMessage) -> bool {
     m.is_the_persons()
 }
 
+/// The keys as a Mac writes them, in the words of the other systems.
+fn keys_here(hint: String, is_mac: bool) -> String {
+    match is_mac {
+        true => hint,
+        false => hint.replace('⌃', "Ctrl+").replace('⌥', "Alt+"),
+    }
+}
+
 /// What the empty box says. `sends_immediately`: Antigravity's own setting.
 pub(super) fn placeholder(
     model: &ThreadModel,
@@ -142,7 +150,10 @@ pub(super) fn placeholder(
     }
     if model.running_turn().is_some() {
         return match Agent::of(thread.harness.as_str()) {
-            Some(agent) => Style::of(agent, sends_immediately).placeholder(name),
+            Some(agent) => {
+                let hint = Style::of(agent, sends_immediately).placeholder(name);
+                keys_here(hint, crate::host::is_mac())
+            }
             None => format!("Queue for {name}…"),
         };
     }
@@ -230,8 +241,8 @@ impl WorkspaceView {
         let into_turn = match (way, ways) {
             (Way::Steer, _) => true,
             (Way::Return, Some(ways)) => ways.return_delivers == Delivery::IntoTurn,
-            (Way::OtherWay, Some(ways)) => ways.return_delivers == Delivery::AfterTurn,
-            (Way::Return | Way::OtherWay | Way::Now, _) => false,
+            (Way::Other, Some(ways)) => ways.return_delivers == Delivery::AfterTurn,
+            (Way::Return | Way::Other | Way::Now, _) => false,
         };
         // A turn that failed left messages waiting: this one goes behind them, and they all go.
         let goes_behind = !is_running && ways.is_some() && !self.waiting(&id, cx).is_empty();
@@ -294,7 +305,7 @@ impl WorkspaceView {
         if !is_busy || !holds || !ways.other_way.contains(&key) {
             return false;
         }
-        self.submit(thread_id, &composer, window, cx, Way::OtherWay);
+        self.submit(thread_id, &composer, window, cx, Way::Other);
         true
     }
 
@@ -454,7 +465,7 @@ impl WorkspaceView {
     ) -> bool {
         let is_on_first_line = self.composers.get(thread_id).is_some_and(|c| {
             let c = c.read(cx);
-            is_on_first_line(&c, &c.value(), c.cursor())
+            is_on_first_line(c, &c.value(), c.cursor())
         });
         is_on_first_line && self.queue_key(thread_id, Key::UpOnFirstLine, window, cx)
     }

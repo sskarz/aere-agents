@@ -349,6 +349,9 @@ pub struct Ask {
     /// `Some(false)`: the agent works on while it waits, so nothing says "waiting for you".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holds_turn: Option<bool>,
+    /// The agent's own reviewer refused it, and the person may allow it once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_held: Option<bool>,
 }
 
 impl fmt::Debug for Ask {

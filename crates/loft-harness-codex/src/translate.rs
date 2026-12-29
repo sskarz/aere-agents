@@ -3,6 +3,7 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
+use crate::held::{MAX_REVIEW, Step, held, is_refusal};
 use loft_harness::counts::Counts;
 use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
@@ -68,6 +69,8 @@ enum Pending {
     TurnStart,
     /// The skills Codex has (`skills/list`).
     Skills,
+    /// The account it works with (`account/read`).
+    Account,
     /// `/goal <objective>`: Codex starts working toward it by itself.
     GoalStart,
     /// The model, effort and mode, ahead of a request that starts work.
@@ -78,6 +81,8 @@ enum Pending {
     Defaults(Option<Held>),
     /// Letting go of that thread.
     LetGo,
+    /// What the person allowed after its reviewer refused it.
+    AllowHeld,
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -93,6 +98,26 @@ enum Pending {
         part: QueryPart,
     },
     Other,
+}
+
+/// A message on its way to Codex.
+#[derive(Debug, Default)]
+pub struct Message {
+    pub text: String,
+    /// Files, sent as `localImage`.
+    pub images: Vec<String>,
+    /// `TurnInput::allowed`.
+    pub allowed: Vec<Value>,
+}
+
+impl Message {
+    fn of(text: &str, images: &[String]) -> Message {
+        Message {
+            text: text.to_owned(),
+            images: images.to_vec(),
+            allowed: Vec::new(),
+        }
+    }
 }
 
 const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
@@ -162,6 +187,8 @@ pub struct Translator {
     /// Session settings applied at thread start / per turn.
     pub cwd: String,
     pub model: Option<String>,
+    /// Where the thread's models come from, as Codex names it.
+    provider: Option<String>,
     /// Reasoning effort, sent with every `turn/start`.
     pub effort: Option<String>,
     pub mode: Option<PermissionMode>,
@@ -198,11 +225,17 @@ pub struct Translator {
     thread_id: Option<String>,
     turn_id: Option<String>,
     /// Prompts queued until the thread exists.
-    queued: VecDeque<(String, Vec<String>, Option<HandoffContext>)>,
+    queued: VecDeque<(Message, Option<HandoffContext>)>,
     approvals: Asked<OpenApproval>,
     /// The file changes under way, by thread and item: a request about one
     /// names only the item.
     changes: HashMap<(String, String), Vec<Value>>,
+    /// What the MCP tools under way were sent, and the commands under way, in
+    /// the same way.
+    sent: HashMap<(String, String), Value>,
+    /// Refusals of Codex's reviewer that the person allowed: said ahead of
+    /// the next message, in this conversation only.
+    allowed: Vec<Value>,
     /// The thread's tokens as Codex last counted them, and as they were when
     /// the running turn began (`None`: it hadn't said). What they gained since
     /// is the turn's.
@@ -241,7 +274,7 @@ pub struct Translator {
     own_turn_pending: bool,
     /// Messages for our turn that came before Codex told us its id; they
     /// go out as `turn/steer` once it does.
-    steer_backlog: Vec<(String, Vec<String>)>,
+    steer_backlog: Vec<Message>,
     /// Codex works toward a goal, one turn after the other.
     goal_active: bool,
     /// Commands Codex left running (its background terminals).
@@ -746,6 +779,11 @@ impl Translator {
         )
     }
 
+    /// Who pays: it only looks at what it knows, nothing goes out.
+    fn ask_account(&mut self) -> Out {
+        Out::Send(self.request(Pending::Account, "account/read", json!({})))
+    }
+
     /// Put the picked model and mode into what opens a thread.
     fn choose(&self, params: &mut Value) {
         if let Some(model) = &self.model {
@@ -758,7 +796,7 @@ impl Translator {
             match self.mode_id.as_ref().filter(|_| !self.without_profile) {
                 Some(id) => {
                     params["approvalPolicy"] = json!(profile_approval(mode));
-                    params["permissions"] = json!(id);
+                    params["permissions"] = json!(profile(id));
                 }
                 None => params["sandbox"] = json!(sandbox),
             }
@@ -808,11 +846,11 @@ impl Translator {
                 .map(own_reviewer),
         };
         // Either a profile or a sandbox, never both.
-        let profile = self.mode.zip(self.mode_id.as_ref());
-        if let Some((mode, _)) = profile {
+        let picked = self.mode.zip(self.mode_id.as_ref());
+        if let Some((mode, _)) = picked {
             approval = Some(json!(profile_approval(mode)));
         }
-        let sandbox = sandbox.filter(|_| profile.is_none());
+        let sandbox = sandbox.filter(|_| picked.is_none());
         let model = self.model.as_ref().map(|m| json!(m));
         let effort = self.effort.as_ref().map(|e| json!(e));
         let mut any = false;
@@ -825,7 +863,7 @@ impl Translator {
             ("approvalPolicy", approval),
             ("approvalsReviewer", reviewer),
             ("sandboxPolicy", sandbox),
-            ("permissions", profile.map(|(_, id)| json!(id))),
+            ("permissions", picked.map(|(_, id)| json!(profile(id)))),
         ] {
             if let Some(value) = value {
                 params[key] = value;
@@ -875,12 +913,16 @@ impl Translator {
                 return vec![Out::Send(request)];
             }
         }
+        // Only now: until here the person could take it back.
+        let allowed = std::mem::take(&mut self.allowed);
+        let mut out = self.say_allowed(allowed, &str_at(&params, "/threadId"));
         let request = self.request(then, method, params);
         if method == "turn/start" {
             self.turn_modes = vec![(self.mode, self.mode_id.clone())];
             self.sends_mode(&request);
         }
-        vec![Out::Send(request)]
+        out.push(Out::Send(request));
+        out
     }
 
     /// A pick for the turns Codex starts by itself toward a goal; for
@@ -1162,10 +1204,17 @@ impl Translator {
     fn not_begun(&mut self, status: TurnStatus, error: Option<String>) -> Vec<Out> {
         self.own_turn_pending = false;
         self.stop_asked = false;
-        self.queued.clear();
+        let mut allowed = std::mem::take(&mut self.allowed);
+        let queued = std::mem::take(&mut self.queued);
+        allowed.extend(queued.into_iter().flat_map(|(message, _)| message.allowed));
+        for message in &mut self.steer_backlog {
+            allowed.append(&mut message.allowed);
+        }
         let mut out = self.deny_open();
         if status == TurnStatus::Interrupted {
             out.push(Out::Event(HarnessEvent::Unsent));
+        } else if !allowed.is_empty() {
+            out.push(Out::Event(HarnessEvent::NotToldAllowed(allowed)));
         }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
@@ -1201,10 +1250,10 @@ impl Translator {
     fn unsent(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.steer_backlog)
             .into_iter()
-            .map(|(text, _)| {
+            .map(|message| {
                 Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
-                    text: format!("Not sent: {text}"),
+                    text: format!("Not sent: {}", message.text),
                 })
             })
             .collect()
@@ -1321,14 +1370,13 @@ impl Translator {
 
     /// A prompt with image file paths (`localImage` inputs).
     pub fn start_turn_with(&mut self, text: &str, images: &[String]) -> Vec<Out> {
-        self.start_turn_with_handoff(text, images, None)
+        self.start_turn_with_handoff(Message::of(text, images), None)
     }
 
-    /// A prompt with image file paths and an optional cross-harness handoff.
+    /// A prompt with an optional cross-harness handoff.
     pub fn start_turn_with_handoff(
         &mut self,
-        text: &str,
-        images: &[String],
+        message: Message,
         handoff: Option<HandoffContext>,
     ) -> Vec<Out> {
         self.interrupted = false;
@@ -1339,11 +1387,12 @@ impl Translator {
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
         match self.thread_id.clone() {
             Some(thread) => {
+                self.allowed = message.allowed;
+                let (text, images) = (&message.text, &message.images);
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
             }
             None => {
-                self.queued
-                    .push_back((text.to_owned(), images.to_vec(), handoff));
+                self.queued.push_back((message, handoff));
                 // It couldn't be opened for the message before.
                 if std::mem::take(&mut self.not_opened) {
                     if self.ready {
@@ -1360,34 +1409,38 @@ impl Translator {
     /// A message for the running turn (`turn/steer`); with no turn
     /// running, a new one.
     pub fn steer_with(&mut self, text: &str, images: &[String]) -> Vec<Out> {
+        self.steer(Message::of(text, images))
+    }
+
+    pub fn steer(&mut self, message: Message) -> Vec<Out> {
         let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) else {
             if self.own_turn_pending || !self.queued.is_empty() {
                 // Our turn is on its way: steer it once it has an id.
-                self.steer_backlog.push((text.to_owned(), images.to_vec()));
+                self.steer_backlog.push(message);
                 return vec![];
             }
-            return self.start_turn_with(text, images);
+            return self.start_turn_with_handoff(message, None);
         };
         // Codex takes another mode with the next turn only.
         if self.turn_allows_more() {
-            self.steer_backlog.push((text.to_owned(), images.to_vec()));
+            self.steer_backlog.push(message);
             return vec![Out::Event(HarnessEvent::Notice {
                 level: NoticeLevel::Info,
                 text: "Codex takes this message in the mode you picked, once it is done here."
                     .into(),
             })];
         }
-        let mut input = vec![json!({ "type": "text", "text": text })];
+        let mut input = vec![json!({ "type": "text", "text": message.text })];
         input.extend(
-            images
-                .iter()
-                .map(|path| json!({ "type": "localImage", "path": path })),
+            (message.images.iter()).map(|path| json!({ "type": "localImage", "path": path })),
         );
-        vec![Out::Send(self.request(
-            Pending::Steer(text.to_owned(), images.to_vec()),
+        let mut outs = self.say_allowed(message.allowed, &thread);
+        outs.push(Out::Send(self.request(
+            Pending::Steer(message.text, message.images),
             "turn/steer",
             json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
-        ))]
+        )));
+        outs
     }
 
     /// Whether the running turn may do more than the mode picked since.
@@ -1431,7 +1484,7 @@ impl Translator {
     fn flush_steers(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.steer_backlog)
             .into_iter()
-            .flat_map(|(text, images)| self.steer_with(&text, &images))
+            .flat_map(|message| self.steer(message))
             .collect()
     }
 
@@ -1441,23 +1494,24 @@ impl Translator {
         if backlog.is_empty() {
             return vec![];
         }
-        let (text, images) = backlog.into_iter().fold(
-            (String::new(), Vec::new()),
-            |(mut text, mut images), (t, i)| {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
+        let all = backlog
+            .into_iter()
+            .fold(Message::default(), |mut all, message| {
+                if !all.text.is_empty() {
+                    all.text.push_str("\n\n");
                 }
-                text.push_str(&t);
-                images.extend(i);
-                (text, images)
-            },
-        );
-        self.start_turn_with(&text, &images)
+                all.text.push_str(&message.text);
+                all.images.extend(message.images);
+                all.allowed.extend(message.allowed);
+                all
+            });
+        self.start_turn_with_handoff(all, None)
     }
 
     pub fn interrupt(&mut self) -> Vec<Out> {
         // Still with us: it never goes out.
         let held = self.drop_held();
+        self.allowed.clear();
         let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) else {
             if !self.own_turn_pending {
                 return vec![];
@@ -1667,6 +1721,14 @@ impl Translator {
                 return out;
             }
             Pending::LetGo => return vec![],
+            Pending::AllowHeld => {
+                let failed = v.get("error").is_some();
+                let notice = failed.then(|| HarnessEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Codex didn't take what you allowed. It may hold it back again.".into(),
+                });
+                return notice.map(Out::Event).into_iter().collect();
+            }
             Pending::Terminals => {
                 if self.pending.values().any(|p| *p == Pending::Terminals) {
                     return vec![]; // a later answer is on its way
@@ -1756,7 +1818,7 @@ impl Translator {
                     self.resume = None;
                     // If a delta handoff was queued for the resumed session,
                     // upgrade it to its full-thread fallback for the fresh one.
-                    for (_, _, handoff) in &mut self.queued {
+                    for (_, handoff) in &mut self.queued {
                         if let Some(full) = handoff.as_mut().and_then(|h| h.full_fallback.take()) {
                             *handoff = Some(*full);
                         }
@@ -1831,9 +1893,12 @@ impl Translator {
                 | Pending::Settings(_)
                 | Pending::Defaults(_)
                 | Pending::LetGo
+                | Pending::AllowHeld
                 | Pending::Terminals
                 | Pending::GoalShow
-                | Pending::GoalSay(_) => vec![],
+                | Pending::GoalSay(_)
+                // (An older Codex doesn't know the question.)
+                | Pending::Account => vec![],
                 Pending::Other | Pending::Query { .. } => vec![Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
                     text: format!("Codex: {msg}"),
@@ -1878,7 +1943,12 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
-                while let Some((text, images, handoff)) = self.queued.pop_front() {
+                let provider = result.get("modelProvider").and_then(Value::as_str);
+                self.provider = provider.map(str::to_owned);
+                out.push(self.ask_account());
+                while let Some((message, handoff)) = self.queued.pop_front() {
+                    let (text, images) = (message.text, message.images);
+                    self.allowed.extend(message.allowed);
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
                 out
@@ -1902,6 +1972,10 @@ impl Translator {
                     &list,
                 )))]
             }
+            Pending::Account => {
+                let pay = crate::pay::read(result, self.provider.as_deref());
+                vec![Out::Event(HarnessEvent::Pays(pay))]
+            }
             Pending::TurnStart => {
                 if let Some(mode) = mode {
                     self.turn_modes = vec![mode];
@@ -1918,6 +1992,7 @@ impl Translator {
             | Pending::Settings(_)
             | Pending::Defaults(_)
             | Pending::LetGo
+            | Pending::AllowHeld
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],
@@ -1957,9 +2032,32 @@ impl Translator {
                 _ => {}
             }
         }
+        let sent = match p.pointer("/item/type").and_then(Value::as_str) {
+            Some("mcpToolCall") => p.pointer("/item/arguments"),
+            Some("commandExecution") => p.pointer("/item/command"),
+            _ => None,
+        };
+        if let Some(sent) = sent {
+            let item = (str_at(p, "/threadId"), str_at(p, "/item/id"));
+            // One too long for a card isn't offered there.
+            if method == "item/started" && sent.to_string().len() <= MAX_REVIEW {
+                if self.sent.len() >= 1000 {
+                    self.sent.clear();
+                }
+                self.sent.insert(item, sent.clone());
+            } else if method == "item/completed" {
+                self.sent.remove(&item);
+            }
+        }
         if method == "turn/completed" {
             let ended = str_at(p, "/threadId");
             self.changes.retain(|(thread, _), _| *thread != ended);
+            // A command can outlast it, and more be typed into it.
+            (self.sent).retain(|(thread, _), sent| *thread != ended || sent.is_string());
+        }
+        // Its reviewer's word on a step, a subagent's too.
+        if method == "item/autoApprovalReview/completed" {
+            return self.reviewed(p);
         }
         // Codex no longer needs the answer to a request, a subagent's too.
         if method == "serverRequest/resolved" {
@@ -2084,6 +2182,7 @@ impl Translator {
                 }
                 delta(p, DeltaChannel::Output)
             }
+            "account/updated" if self.thread_id.is_some() => vec![self.ask_account()],
             "account/rateLimits/updated" => {
                 self.rate_limits = p.get("rateLimits").cloned();
                 vec![]
@@ -2197,6 +2296,48 @@ impl Translator {
         }
     }
 
+    /// What the reviewer refused is the person's to allow: Codex goes on
+    /// without it meanwhile.
+    fn reviewed(&self, p: &Value) -> Vec<Out> {
+        let Some(thread) = self.thread_id.as_deref().filter(|_| is_refusal(p)) else {
+            return vec![];
+        };
+        let item = (str_at(p, "/threadId"), str_at(p, "/targetItemId"));
+        let step = Step {
+            changes: self.changes.get(&item).map(Vec::as_slice),
+            sent: self.sent.get(&item),
+        };
+        let held = held(p, &step, thread).unwrap_or(HarnessEvent::Notice {
+            level: NoticeLevel::Warning,
+            text: "Codex held back something that can't be shown here whole, so it can't be allowed here"
+                .into(),
+        });
+        vec![Out::Event(held)]
+    }
+
+    /// Say what the person allowed. It is about this conversation: another
+    /// one that took its place knows nothing of it.
+    fn say_allowed(&mut self, allowed: Vec<Value>, thread: &str) -> Vec<Out> {
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+        let told = Out::Event(HarnessEvent::ToldAllowed(allowed.clone()));
+        let here = |one: &Value| one.get("threadId").and_then(Value::as_str) == Some(thread);
+        let (here, elsewhere): (Vec<_>, Vec<_>) = allowed.into_iter().partition(here);
+        let void = (!elsewhere.is_empty()).then(|| {
+            Out::Event(HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                text: "What you allowed was for the Codex conversation before this one. It may hold it back again."
+                    .into(),
+            })
+        });
+        let said = here.into_iter().map(|one| {
+            let method = "thread/approveGuardianDeniedAction";
+            Out::Send(self.request(Pending::AllowHeld, method, one))
+        });
+        [told].into_iter().chain(void).chain(said).collect()
+    }
+
     /// Codex asks before a step, or has a question. The person answers every
     /// one of them.
     fn on_server_request(&mut self, method: &str, id: Value, p: &Value) -> Vec<Out> {
@@ -2283,7 +2424,7 @@ impl Translator {
                 let mut detail =
                     json!({ "tool": "Edit", "input": input, "decision_reason": reason });
                 if !changes.is_empty() {
-                    detail["diff"] = json!(changes_text(&changes));
+                    detail["diff"] = json!(changes_text(&changes).text);
                 }
                 (
                     ApprovalKind::Decision,
@@ -2407,13 +2548,18 @@ fn id_string(id: &Value) -> String {
     }
 }
 
-fn str_at(v: &Value, pointer: &str) -> String {
+pub(crate) fn str_at(v: &Value, pointer: &str) -> String {
     let text = v.pointer(pointer).and_then(Value::as_str);
     text.unwrap_or_default().to_owned()
 }
 
 /// What a file change does, file by file; long ones cut, which is said.
-fn changes_text(changes: &[Value]) -> String {
+pub(crate) struct ChangesText {
+    pub text: String,
+    pub is_cut: bool,
+}
+
+pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
     const MAX: usize = 20_000;
     let mut out = String::new();
     for c in changes {
@@ -2425,11 +2571,15 @@ fn changes_text(changes: &[Value]) -> String {
         out.push_str(&format!("\n{}\n", str_at(c, "/diff").trim_end()));
     }
     let all = out.chars().count();
-    if all > MAX {
+    let is_cut = all > MAX;
+    if is_cut {
         out = out.chars().take(MAX).collect();
         out.push_str(&format!("\n… ({} more characters)", all - MAX));
     }
-    out.trim_end().to_owned()
+    ChangesText {
+        text: out.trim_end().to_owned(),
+        is_cut,
+    }
 }
 
 fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
@@ -2453,7 +2603,7 @@ fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
 /// given (`/bin/zsh -lc "echo 'a b'"` is `echo 'a b'`). Only when that is all
 /// there is, else the line as it came. `commandActions` is Codex's short form
 /// for display and leaves parts out.
-fn whole_command(v: &Value) -> String {
+pub(crate) fn whole_command(v: &Value) -> String {
     let raw = v.get("command").and_then(Value::as_str).unwrap_or_default();
     // No more of a long line than it takes to know.
     let words: Vec<String> = shlex::Shlex::new(raw).take(4).collect();
@@ -2950,24 +3100,67 @@ fn reviewer(mode: PermissionMode) -> &'static str {
 /// how much those allow isn't known.
 pub fn modes(result: &Value) -> Vec<loft_protocol::ModeInfo> {
     let listed = result["data"].as_array().into_iter().flatten();
+    let known = |id: &str, name: &str, what: &str, level| loft_protocol::ModeInfo {
+        id: Some(id.to_owned()),
+        name: name.to_owned(),
+        description: Some(what.to_owned()),
+        level: Some(level),
+        ..Default::default()
+    };
     loft_harness::modes::tidy(
         listed
             .filter(|p| p["allowed"].as_bool() != Some(false))
-            .filter_map(|p| {
-                let id = p["id"].as_str()?;
-                Some(loft_protocol::ModeInfo {
-                    level: match id {
-                        ":read-only" => Some(PermissionMode::ReadOnly),
-                        ":workspace" => Some(PermissionMode::Auto),
-                        ":danger-full-access" => Some(PermissionMode::FullAccess),
-                        _ => None,
-                    },
+            .filter_map(|p| Some((p["id"].as_str()?, p)))
+            .flat_map(|(id, p)| match id {
+                ":read-only" => vec![known(
+                    id,
+                    "Read only",
+                    "Asks before any change",
+                    PermissionMode::ReadOnly,
+                )],
+                WORKSPACE => vec![
+                    known(
+                        ASK_FOR_APPROVAL,
+                        "Ask for approval",
+                        "Works in its folder, asks you for the rest",
+                        PermissionMode::AcceptEdits,
+                    ),
+                    known(
+                        id,
+                        "Auto",
+                        "Works in its folder, Codex checks the rest",
+                        PermissionMode::Auto,
+                    ),
+                ],
+                ":danger-full-access" => vec![known(
+                    id,
+                    "Full access",
+                    "Everything on this computer, never asks",
+                    PermissionMode::FullAccess,
+                )],
+                own => vec![loft_protocol::ModeInfo {
+                    id: Some(own.to_owned()),
                     description: p["description"].as_str().map(str::to_owned),
-                    id: Some(id.to_owned()),
                     ..Default::default()
-                })
+                }],
             }),
     )
+}
+
+/// Codex's profile for work in the thread's folder. Two of the modes in its
+/// own `/permissions` are this one: "Approve for me", here Auto, where its
+/// reviewer looks at what goes beyond the folder, and "Ask for approval",
+/// where the person does. So the second needs an id of our own.
+const WORKSPACE: &str = ":workspace";
+const ASK_FOR_APPROVAL: &str = ":workspace/ask";
+
+/// The profile of the mode `id`, as Codex knows it.
+fn profile(id: &str) -> &str {
+    if id == ASK_FOR_APPROVAL {
+        WORKSPACE
+    } else {
+        id
+    }
 }
 
 /// The modes of a Codex too old to list its profiles: what it is told with a
@@ -3334,6 +3527,51 @@ mod tests {
             events(&out)[0],
             HarnessEvent::SessionReady { native_session_id, .. } if native_session_id == "child"
         ));
+    }
+
+    #[test]
+    fn a_session_says_what_pays_for_it() {
+        use loft_protocol::Pay;
+        let pays = |out: &[Out]| -> Vec<Option<Pay>> {
+            let all = events(out).into_iter();
+            let all = all.filter_map(|event| match event {
+                HarnessEvent::Pays(pay) => Some(pay.clone()),
+                _ => None,
+            });
+            all.collect()
+        };
+        let plan = json!({"type": "chatgpt", "planType": "plus"});
+        let key = json!({"type": "apiKey"});
+        let own = Some("openai");
+        for (provider, account, pay) in [
+            (own, &plan, Pay::plan("plus")),
+            (own, &key, Some(Pay::api_key().saved_in("Codex"))),
+            (own, &Value::Null, None),
+            (Some("ollama"), &key, None),
+        ] {
+            let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+            t.initialize();
+            // Before there is a session nothing is asked.
+            let changed = r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#;
+            assert!(sent_to(&t.on_line(changed), "account/read").is_empty());
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let start = sent_to(&out, "thread/start")[0]["id"].clone();
+            let ready =
+                json!({"id": start, "result": {"thread": {"id": "T"}, "modelProvider": provider}});
+            let mut out = t.on_line(&ready.to_string());
+            // Said at the start, and again once somebody signs in.
+            for _ in 0..2 {
+                let asked = sent_to(&out, "account/read");
+                assert_eq!(asked.len(), 1);
+                let answer = json!({"id": asked[0]["id"], "result": {"account": account,
+                    "requiresOpenaiAuth": true}});
+                assert_eq!(
+                    pays(&t.on_line(&answer.to_string())),
+                    std::slice::from_ref(&pay)
+                );
+                out = t.on_line(changed);
+            }
+        }
     }
 
     #[test]
@@ -3793,7 +4031,11 @@ mod tests {
         t.on_line(&item("item/completed", json!([one])));
         assert!(t.changes.is_empty());
         let long = json!({"path": "a", "kind": {"type": "add"}, "diff": "é".repeat(20_000)});
-        assert!(changes_text(&[long]).ends_with("\n… (7 more characters)"));
+        assert!(
+            changes_text(&[long])
+                .text
+                .ends_with("\n… (7 more characters)")
+        );
     }
 
     fn changes_file(thread: &str, id: &str) -> String {
@@ -4411,6 +4653,245 @@ echo two"###,
         }
     }
 
+    fn review(thread: &str, item: &str, status: &str, action: Value) -> Value {
+        json!({ "method": "item/autoApprovalReview/completed", "params": {
+            "threadId": thread, "turnId": "U1", "reviewId": "R1", "targetItemId": item,
+            "review": { "status": status, "rationale": "Too risky." }, "action": action,
+        }})
+    }
+
+    fn push() -> Value {
+        json!({ "type": "command", "command": "/bin/bash -lc 'git push'", "cwd": "/w" })
+    }
+
+    /// The person may allow it, whoever of Codex's agents tried it, and the
+    /// conversation is told ahead of their message.
+    #[test]
+    fn what_the_reviewer_refused_is_allowed_with_the_next_message() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let mut yes = Vec::new();
+        for thread in ["T1", "helper"] {
+            let out = t.on_line(&review(thread, "I1", "denied", push()).to_string());
+            let [
+                Out::Event(HarnessEvent::HeldBack {
+                    title, approval, ..
+                }),
+            ] = &out[..]
+            else {
+                panic!("{out:?}")
+            };
+            assert_eq!(title, "Shell: git push");
+            assert_eq!(approval["threadId"], "T1");
+            yes.push(approval.clone());
+        }
+        yes.push(json!({ "threadId": "another", "event": {} }));
+        let first = all_sent(t.start_turn_with_handoff(go_ahead(yes), None));
+        assert_eq!(methods(&first), [ALLOW, ALLOW, "turn/start"]);
+        assert_eq!(first[0]["params"]["event"]["turn_id"], "U1");
+        // Once is once.
+        let next = all_sent(t.start_turn("and now?"));
+        assert!(!methods(&next).contains(&ALLOW));
+        // Into the running turn, too.
+        t.turn_id = Some("U2".into());
+        let into = all_sent(t.steer(go_ahead(vec![yes_in("T1")])));
+        assert_eq!(methods(&into), [ALLOW, "turn/steer"]);
+
+        let refused = json!({ "id": first[0]["id"], "error": { "message": "no" } });
+        let out = t.on_line(&refused.to_string());
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Notice { .. })]),
+            "{out:?}"
+        );
+        let taken = json!({ "id": first[1]["id"], "result": {} });
+        assert!(t.on_line(&taken.to_string()).is_empty());
+    }
+
+    const ALLOW: &str = "thread/approveGuardianDeniedAction";
+
+    fn yes_in(thread: &str) -> Value {
+        json!({ "threadId": thread, "event": { "id": "R1" } })
+    }
+
+    fn go_ahead(allowed: Vec<Value>) -> Message {
+        let message = Message::of("go ahead", &[]);
+        Message { allowed, ..message }
+    }
+
+    fn all_sent(out: Vec<Out>) -> Vec<Value> {
+        let sent = |o| match o {
+            Out::Send(v) => Some(v),
+            _ => None,
+        };
+        out.into_iter().filter_map(sent).collect()
+    }
+
+    fn methods(sent: &[Value]) -> Vec<&str> {
+        sent.iter().filter_map(|v| v["method"].as_str()).collect()
+    }
+
+    fn opened(t: &mut Translator) -> Vec<Value> {
+        let open = all_sent(t.open_thread());
+        let opened = json!({ "id": open[0]["id"], "result": { "thread": { "id": "T1" } } });
+        all_sent(t.on_line(&opened.to_string()))
+    }
+
+    #[test]
+    fn a_conversation_opened_again_hears_what_was_allowed_first() {
+        let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
+        let out = opened(&mut t);
+        let asked = ["skills/list", "account/read", ALLOW, "turn/start"];
+        assert_eq!(methods(&out), asked);
+    }
+
+    fn allowed_events(out: &[Out]) -> Vec<&HarnessEvent> {
+        let events = out.iter().filter_map(|o| match o {
+            Out::Event(
+                event @ (HarnessEvent::ToldAllowed(_) | HarnessEvent::NotToldAllowed(_)),
+            ) => Some(event),
+            _ => None,
+        });
+        events.collect()
+    }
+
+    /// The person's yes counts as told when it goes out, and as not told
+    /// when Codex refuses to open the conversation. Until then nothing says
+    /// either.
+    #[test]
+    fn it_is_said_whether_codex_was_told_what_is_allowed() {
+        let yes = || vec![yes_in("T1")];
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let out = t.start_turn_with_handoff(go_ahead(yes()), None);
+        assert!(allowed_events(&out).is_empty());
+        // Another one, written into the turn that hasn't begun.
+        assert!(allowed_events(&t.steer(go_ahead(yes()))).is_empty());
+        let open = all_sent(t.open_thread());
+        let refused = json!({ "id": open[0]["id"], "error": { "code": 1, "message": "no" } });
+        let out = t.on_line(&refused.to_string());
+        let said = allowed_events(&out);
+        let [HarnessEvent::NotToldAllowed(both)] = &said[..] else {
+            panic!("{said:?}")
+        };
+        assert_eq!(both.len(), 2);
+
+        // Codex has it, and refuses the turn itself.
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let out = t.start_turn_with_handoff(go_ahead(yes()), None);
+        assert!(
+            matches!(&allowed_events(&out)[..], [HarnessEvent::ToldAllowed(one)] if *one == yes())
+        );
+        let start = all_sent(out).pop().unwrap();
+        let refused = json!({ "id": start["id"], "error": { "code": 1, "message": "no" } });
+        assert!(allowed_events(&t.on_line(&refused.to_string())).is_empty());
+
+        // After a stop there is nothing to say.
+        let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        let _ = t.start_turn_with_handoff(go_ahead(yes()), None);
+        assert!(allowed_events(&t.interrupt()).is_empty());
+    }
+
+    /// Wherever the message still was when the person stopped, what they
+    /// allowed is gone with it.
+    #[test]
+    fn stopped_before_its_message_goes_out_nothing_is_allowed() {
+        // The conversation wasn't open yet.
+        let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
+        let _ = t.interrupt();
+        let _ = t.start_turn("another");
+        assert!(!methods(&opened(&mut t)).contains(&ALLOW));
+
+        // It waited for a turn that has no id yet, or for one in a mode
+        // that may do more.
+        for (turn, mode) in [(None, None), (Some("U1"), Some(PermissionMode::ReadOnly))] {
+            let mut t = Translator::new("/w".into(), None, None, None);
+            t.thread_id = Some("T1".into());
+            let started = all_sent(t.start_turn("first"));
+            let taken = json!({ "id": started[0]["id"], "result": { "turn": { "id": "U1" } } });
+            if turn.is_some() {
+                let _ = t.on_line(&taken.to_string());
+                let _ = t.set_mode(mode, None);
+            }
+            assert!(all_sent(t.steer(go_ahead(vec![yes_in("T1")]))).is_empty());
+            let _ = t.interrupt();
+            if turn.is_none() {
+                assert_eq!(
+                    methods(&all_sent(t.on_line(&taken.to_string()))),
+                    ["turn/interrupt"]
+                );
+            }
+            let ended = json!({ "method": "turn/completed", "params": { "threadId": "T1",
+                "turn": { "id": "U1", "status": "interrupted" } } });
+            let after = all_sent(t.on_line(&ended.to_string()));
+            assert!(!methods(&after).contains(&ALLOW), "{after:?}");
+            assert!(!methods(&all_sent(t.start_turn("another"))).contains(&ALLOW));
+        }
+
+        // Codex was being told the mode first.
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        t.set_mode(Some(PermissionMode::Auto), None);
+        t.allowed = vec![yes_in("T1")];
+        let params = json!({ "threadId": "T1" });
+        let first = all_sent(t.begin(Pending::GoalStart, "thread/goal/set", params));
+        assert_eq!(methods(&first), ["thread/settings/update"]);
+        let _ = t.interrupt();
+        let next = json!({ "id": first[0]["id"], "result": {} });
+        assert!(!methods(&all_sent(t.on_line(&next.to_string()))).contains(&ALLOW));
+        assert!(!methods(&all_sent(t.start_turn("another"))).contains(&ALLOW));
+    }
+
+    #[test]
+    fn a_refused_change_and_tool_say_what_they_would_do() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let item = |item: Value| json!({ "method": "item/started", "params": { "threadId": "T1", "item": item } });
+        t.on_line(
+            &item(json!({ "type": "fileChange", "id": "I1", "changes": [
+            { "path": "/etc/hosts", "kind": { "type": "update" }, "diff": "+127.0.0.1 here" }] }))
+            .to_string(),
+        );
+        t.on_line(
+            &item(json!({ "type": "mcpToolCall", "id": "I2", "server": "mail",
+            "tool": "send", "arguments": { "to": "Ann" } }))
+            .to_string(),
+        );
+        let patch = json!({ "type": "applyPatch", "cwd": "/w", "files": ["/etc/hosts"] });
+        let tool = json!({ "type": "mcpToolCall", "server": "mail", "toolName": "send" });
+        let out = t.on_line(&review("T1", "I1", "denied", patch.clone()).to_string());
+        let [Out::Event(HarnessEvent::HeldBack { kind, detail, .. })] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(*kind, RequestKind::FileChangeApproval);
+        assert!(detail["diff"].as_str().unwrap().contains("+127.0.0.1 here"));
+        let out = t.on_line(&review("T1", "I2", "denied", tool.clone()).to_string());
+        let [Out::Event(HarnessEvent::HeldBack { detail, .. })] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(detail["input"], json!({ "to": "Ann" }));
+        // A helper's steps have names of their own: these aren't its.
+        for (item, action) in [("I1", &patch), ("I2", &tool)] {
+            let out = t.on_line(&review("helper", item, "denied", action.clone()).to_string());
+            let is_notice = matches!(&out[..], [Out::Event(HarnessEvent::Notice { .. })]);
+            assert!(is_notice, "{out:?}");
+        }
+        // What nobody knows the changes of is said, not offered.
+        let out = t.on_line(&review("T1", "I9", "denied", patch).to_string());
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Notice { .. })]),
+            "{out:?}"
+        );
+        // What it let through, or was stopped over, is nobody's to allow.
+        for status in ["approved", "aborted", "timedOut", "inProgress"] {
+            assert!(
+                t.on_line(&review("T1", "I1", status, push()).to_string())
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn modes_are_codexs_profiles() {
         let list = modes(&json!({"data": [
@@ -4428,12 +4909,20 @@ echo two"###,
             list,
             [
                 (":read-only", "Read only", Some(PermissionMode::ReadOnly)),
-                (":workspace", "Workspace", Some(PermissionMode::Auto)),
+                (
+                    ASK_FOR_APPROVAL,
+                    "Ask for approval",
+                    Some(PermissionMode::AcceptEdits)
+                ),
+                (":workspace", "Auto", Some(PermissionMode::Auto)),
                 // The person's own, whatever it is called.
                 ("auto", "Auto", None),
             ]
         );
         assert!(modes(&Value::Null).is_empty());
+        let full = modes(&json!({"data": [{"id": ":danger-full-access", "allowed": true}]}));
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].level, Some(PermissionMode::FullAccess));
         // Picked by their level: the sandbox and approvals say those.
         for mode in usual_modes() {
             assert!(mode.id.is_none() && mode.level.is_some() && !mode.name.is_empty());
@@ -4448,10 +4937,17 @@ echo two"###,
             };
             v.clone()
         };
-        for (level, id, approval, who) in [
-            (PermissionMode::ReadOnly, ":read-only", "on-request", "user"),
+        for (level, id, profile, approval, who) in [
+            (
+                PermissionMode::ReadOnly,
+                ":read-only",
+                ":read-only",
+                "on-request",
+                "user",
+            ),
             (
                 PermissionMode::Auto,
+                ":workspace",
                 ":workspace",
                 "on-request",
                 "auto_review",
@@ -4459,11 +4955,26 @@ echo two"###,
             (
                 PermissionMode::FullAccess,
                 ":danger-full-access",
+                ":danger-full-access",
                 "never",
                 "user",
             ),
+            // The same profile, with the person in the reviewer's place.
+            (
+                PermissionMode::AcceptEdits,
+                ASK_FOR_APPROVAL,
+                ":workspace",
+                "on-request",
+                "user",
+            ),
             // One nobody knows: the person is asked.
-            (PermissionMode::ReadOnly, "mine", "on-request", "user"),
+            (
+                PermissionMode::ReadOnly,
+                "mine",
+                "mine",
+                "on-request",
+                "user",
+            ),
         ] {
             let mut t = Translator::new("/w".into(), None, None, None);
             t.set_mode(Some(level), Some(id.into()));
@@ -4476,7 +4987,7 @@ echo two"###,
                 (&open["params"], "sandbox"),
                 (&turn["params"], "sandboxPolicy"),
             ] {
-                assert_eq!(params["permissions"], id);
+                assert_eq!(params["permissions"], profile);
                 assert_eq!(params["approvalPolicy"], approval);
                 assert_eq!(params["approvalsReviewer"], who);
                 assert!(params.get(sandbox).is_none(), "{params}");
@@ -5024,7 +5535,7 @@ echo two"###,
                 inline: "H".into(),
                 full_fallback: None,
             };
-            let out = t.start_turn_with_handoff("go", &[], Some(handoff));
+            let out = t.start_turn_with_handoff(Message::of("go", &[]), Some(handoff));
             let inject = sent_to(&out, "thread/inject_items")[0]["id"].clone();
             t.set_mode(Some(then), None);
             let out = t.on_value(&ok(&inject));
@@ -5278,7 +5789,7 @@ echo two"###,
         };
 
         // 1. Supported server: thread/inject_items succeeds, then clean turn/start.
-        let out = t.start_turn_with_handoff("Write tests", &[], Some(handoff.clone()));
+        let out = t.start_turn_with_handoff(Message::of("Write tests", &[]), Some(handoff.clone()));
         let inject = out
             .iter()
             .find_map(|o| match o {
@@ -5314,7 +5825,7 @@ echo two"###,
         assert_eq!(turn_start["params"]["input"][0]["text"], "Write tests");
 
         // 2. Older server (-32601): falls back to inline prompt text.
-        let out = t.start_turn_with_handoff("Second try", &[], Some(handoff.clone()));
+        let out = t.start_turn_with_handoff(Message::of("Second try", &[]), Some(handoff.clone()));
         let inject_id = out
             .iter()
             .find_map(|o| match o {
@@ -5347,7 +5858,7 @@ echo two"###,
         assert!(sent_text.ends_with("User message:\nSecond try"));
 
         // 3. Other error (-32602): fails the turn without sending turn/start.
-        let out = t.start_turn_with_handoff("Third try", &[], Some(handoff));
+        let out = t.start_turn_with_handoff(Message::of("Third try", &[]), Some(handoff));
         let inject_id = out
             .iter()
             .find_map(|o| match o {
@@ -5401,7 +5912,7 @@ echo two"###,
                 full_fallback: None,
             })),
         };
-        let _ = t.start_turn_with_handoff("Continue", &[], Some(delta));
+        let _ = t.start_turn_with_handoff(Message::of("Continue", &[]), Some(delta));
 
         // Resume fails -> starts fresh thread.
         let out = t.on_line(&format!(

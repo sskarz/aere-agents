@@ -1155,6 +1155,12 @@ pub struct AppStore {
     /// Harnesses with an in-flight `ListModels` request (value = generation).
     models_loading: HashMap<HarnessId, u64>,
     models_req_gen: u64,
+    /// The last time each agent's models were asked for.
+    models_asked: HashMap<HarnessId, u64>,
+    /// Agents whose models may be others by now: the engine was away.
+    models_old: std::collections::HashSet<HarnessId>,
+    /// Chats where something else pays than their agent's models say.
+    chat_pays: HashMap<HarnessId, std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>>,
     /// Installed CLIs (`ProbeHarness`).
     pub harness_status: HashMap<HarnessId, loft_protocol::HarnessStatus>,
     /// Answers in the engine's place.
@@ -1170,6 +1176,9 @@ pub struct AppStore {
     branches_loading: std::collections::HashSet<ProjectId>,
     /// Agents switched off in Settings (hidden from pickers).
     pub disabled_agents: std::collections::HashSet<String>,
+    /// What new threads of each of our own agents are set to start in
+    /// (`default_permission_mode`); `None`: what the agent does by itself.
+    pub usual_modes: HashMap<String, Option<loft_protocol::PermissionMode>>,
     /// User-defined `[[harness.acp]]` agents from `config.toml`.
     pub custom_acp: Vec<loft_config::CustomAcpConfig>,
     /// Cached Prompt Library templates per project (for inline `/` completion).
@@ -1329,6 +1338,9 @@ impl AppStore {
             model_errors: HashMap::new(),
             models_loading: HashMap::new(),
             models_req_gen: 0,
+            models_asked: HashMap::new(),
+            models_old: Default::default(),
+            chat_pays: HashMap::new(),
             harness_status: HashMap::new(),
             #[cfg(all(test, feature = "test-support"))]
             stand_in: None,
@@ -1337,6 +1349,7 @@ impl AppStore {
             branches: HashMap::new(),
             branches_loading: Default::default(),
             disabled_agents: Default::default(),
+            usual_modes: HashMap::new(),
             custom_acp: Vec::new(),
             prompts: HashMap::new(),
             prompts_loading: Default::default(),
@@ -1477,6 +1490,7 @@ impl AppStore {
         self.follow_agent_setups();
         self.follow_machines();
         self.models_loading.clear();
+        self.models_old = self.models.keys().cloned().collect();
         // Let the workspace and selected thread paint first before kicking off
         // CLI probes and model queries (each spawns agent subprocesses).
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1567,6 +1581,81 @@ impl AppStore {
     pub fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         if !self.models.get(&harness).is_some_and(|m| !m.is_empty()) {
             self.fetch_models(harness, cx);
+        } else if self.models_old.remove(&harness) {
+            self.models_changed(harness, cx);
+        }
+    }
+
+    /// The engine knows other models of `harness`, or that something else
+    /// pays for them. Nobody asked, so nothing says that they are loading.
+    fn models_changed(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        if !self.models.contains_key(&harness) && !self.models_loading.contains_key(&harness) {
+            // Nobody looked at them.
+            return;
+        }
+        self.models_req_gen += 1;
+        let seq = self.models_req_gen;
+        self.models_asked.insert(harness.clone(), seq);
+        let body = Request::ListModels {
+            harness: harness.clone(),
+            refresh: false,
+        };
+        self.request_result(body, cx, move |store, result, cx| {
+            if store.models_asked.get(&harness) == Some(&seq)
+                && let Ok(Response::Models {
+                    models,
+                    modes,
+                    chats,
+                }) = result
+            {
+                store.models_said(harness, models, modes, chats);
+                cx.notify();
+            }
+        });
+    }
+
+    fn models_said(
+        &mut self,
+        harness: HarnessId,
+        models: Vec<loft_protocol::ModelInfo>,
+        modes: Vec<loft_protocol::ModeInfo>,
+        chats: std::collections::BTreeMap<ThreadId, Option<loft_protocol::Pay>>,
+    ) {
+        self.modes.insert(harness.clone(), modes);
+        self.chat_pays.insert(harness.clone(), chats);
+        self.models.insert(harness, models);
+    }
+
+    /// What `thread`'s own session said pays for it, if that is something
+    /// else than its agent's models say. The inner `None`: it isn't known.
+    pub(crate) fn chat_pay(
+        &self,
+        thread: &ThreadId,
+        harness: &HarnessId,
+    ) -> Option<Option<&loft_protocol::Pay>> {
+        let chats = self.chat_pays.get(harness)?;
+        chats.get(thread).map(Option::as_ref)
+    }
+
+    /// What pays for `thread`, with the model it is on.
+    pub(crate) fn pay_of(&self, thread: &loft_protocol::Thread) -> Option<&loft_protocol::Pay> {
+        if let Some(own) = self.chat_pay(&thread.id, &thread.harness) {
+            return own;
+        }
+        let models = self.models.get(&thread.harness)?;
+        let used = models
+            .iter()
+            .find(|m| crate::model_picker::is_current(m, thread.model.as_deref()));
+        match used {
+            Some(model) => model.pay.as_ref(),
+            // One that isn't listed, where that makes no difference.
+            None => {
+                let first = models.first()?.pay.as_ref();
+                let is_one = models
+                    .iter()
+                    .all(|m| m.group.is_none() && m.pay.as_ref() == first);
+                first.filter(|_| is_one)
+            }
         }
     }
 
@@ -1587,6 +1676,7 @@ impl AppStore {
         self.models_req_gen += 1;
         let seq = self.models_req_gen;
         self.models_loading.insert(harness.clone(), seq);
+        self.models_asked.insert(harness.clone(), seq);
         cx.notify();
         let body = Request::ListModels {
             harness: harness.clone(),
@@ -1598,10 +1688,17 @@ impl AppStore {
             }
             store.models_loading.remove(&harness);
             match result {
-                Ok(Response::Models { models, modes }) => {
+                // (Something newer was asked for meanwhile.)
+                Ok(Response::Models { .. })
+                    if store.models_asked.get(&harness) != Some(&seq)
+                        && store.models.contains_key(&harness) => {}
+                Ok(Response::Models {
+                    models,
+                    modes,
+                    chats,
+                }) => {
                     store.model_errors.remove(&harness);
-                    store.modes.insert(harness.clone(), modes);
-                    store.models.insert(harness, models);
+                    store.models_said(harness, models, modes, chats);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -1660,6 +1757,8 @@ impl AppStore {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
             }
+            let mode = usual_mode(&h.default_permission_mode);
+            self.usual_modes.insert(id.to_owned(), mode);
             if !h.hidden_models.is_empty() {
                 self.hidden_models
                     .insert(id.to_owned(), h.hidden_models.clone());
@@ -2151,6 +2250,9 @@ impl AppStore {
             ClientEvent::Event { sub_id, event } => {
                 if Some(sub_id) == self.ws_sub {
                     match &event.event {
+                        Event::ModelsChanged { harness } => {
+                            self.models_changed(harness.clone(), cx);
+                        }
                         Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
                             project_id: project_id.clone(),
                         }),
@@ -2365,7 +2467,11 @@ impl AppStore {
                 .threads
                 .get(id)
                 .and_then(|t| t.read(cx).model.as_ref())
-                .and_then(|m| m.open_requests().map(|r| r.kind).next());
+                .and_then(|m| {
+                    // (`false` comes first: one that it waits for.)
+                    let first = m.open_requests().min_by_key(|r| r.is_held());
+                    first.map(|r| r.kind)
+                });
             // A browser tab it handed over (ADR-0017 §9): what for.
             let handover = thread.and_then(|t| t.handover.clone());
             let headline = if needs_you {
@@ -4251,6 +4357,25 @@ impl AppStore {
             return;
         }
         self.threads_config.compact_when_idle = on;
+        self.request(Request::ReloadConfig, cx, |_, _, _| {});
+        cx.notify();
+    }
+
+    /// New threads of `agent`, one of our own, start in `mode` (`None`: as it
+    /// works by itself).
+    pub fn set_usual_mode(
+        &mut self,
+        agent: &HarnessId,
+        mode: Option<loft_protocol::PermissionMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ["harness", agent.as_str(), "default_permission_mode"];
+        let value = usual_mode_setting(mode);
+        if let Err(err) = crate::host::write_setting(&self.paths, &key, value) {
+            self.fail(format!("Couldn't save: {err:#}"), cx);
+            return;
+        }
+        self.usual_modes.insert(agent.as_str().to_owned(), mode);
         self.request(Request::ReloadConfig, cx, |_, _, _| {});
         cx.notify();
     }
@@ -6377,10 +6502,25 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 /// The agent waits for an answer; a helper of its own doing so leaves it
 /// at work.
 fn waits_itself(model: &ThreadModel) -> bool {
-    model.open_requests().any(|r| {
+    let mut asked = model.open_requests().filter(|r| !r.is_held());
+    asked.any(|r| {
         let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
         item.is_none_or(|i| i.parent_id.is_none())
     })
+}
+
+/// The mode a `default_permission_mode` says, `None` for the agent's own.
+fn usual_mode(setting: &str) -> Option<loft_protocol::PermissionMode> {
+    serde_json::from_value(serde_json::json!(setting)).ok()
+}
+
+/// `mode` as `default_permission_mode` has it.
+pub(crate) fn usual_mode_setting(
+    mode: Option<loft_protocol::PermissionMode>,
+) -> loft_config::SettingValue {
+    let said = mode.and_then(|mode| serde_json::to_value(mode).ok());
+    let said = said.as_ref().and_then(|mode| mode.as_str());
+    loft_config::SettingValue::Str(said.unwrap_or("harness-default").to_owned())
 }
 
 fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
@@ -6583,3 +6723,21 @@ type StandIn = std::rc::Rc<dyn Fn(&Request) -> Result<Response, ErrorBody>>;
 #[cfg(all(test, feature = "test-support"))]
 #[path = "window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+mod usual_mode_tests {
+    use super::{usual_mode, usual_mode_setting};
+    use loft_config::SettingValue;
+
+    #[test]
+    fn the_usual_mode_is_read_as_it_was_written() {
+        let modes = crate::model_picker::MODES;
+        assert!(modes.contains(&None) && modes.len() > 4);
+        for mode in modes {
+            let SettingValue::Str(setting) = usual_mode_setting(mode) else {
+                panic!("{mode:?} isn't words");
+            };
+            assert_eq!(usual_mode(&setting), mode, "{setting}");
+        }
+    }
+}

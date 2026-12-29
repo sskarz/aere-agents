@@ -5,18 +5,18 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 - **Rust code read:** pull request 27 at `77298e8`.
 - **How:** by reading the code and docs of both. Nothing was built, run or seen on a screen, so looks, distances and movement are not judged here. "Has it" means that the code is there, not that it was tried.
 - **Left out:** browser-only features, the iPhone apps, the keyboard.
-- **In work** = being built by others now: a project's Context tab, plan cards and a thread's status line in the app, agent and model for threads as one setting, what pays for a chat, what Codex's reviewer held back. The Context tab's branch wasn't read.
+- **In work** = being built by others now: a project's Context tab, plan cards and a thread's status line in the app, agent and model for threads as one setting. The Context tab's branch wasn't read.
 - **Size:** small = up to a day's piece, medium = a pull request of its own, large = several. These are guesses from the code.
 - **Blocks** = would someone comparing the two by hand run into it at once, so that comparing before it is done makes little sense?
 - **Paths:** today's are under `Aere Browser/Agents/` or `docs/features/`; Rust's are under `crates/`, and `ui/` stands for `crates/loft-ui/src/`.
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 29 | 0 |
-| Differs | 50 | 37 |
-| Missing | 33 | 21 |
-| In work | 6 | 5 |
-| **All** | **118** | **63** |
+| Has it | 39 | 0 |
+| Differs | 44 | 32 |
+| Missing | 31 | 20 |
+| In work | 4 | 4 |
+| **All** | **118** | **56** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -60,17 +60,17 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Differs**: one button that picks files; paste and drop work; no Screenshot, no Photos | small | yes |
-| Up to 10 files of 50 MB each | **Differs**: 10 of 20 MB (`ui/attachments.rs`) | small | no |
-| Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Missing** | small | yes |
-| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Differs**: the agent's commands plus one set for all agents (/model, /diff, /verify, /inbox, /issues, /prompts, /pr, /board, /skills, /rules, /btw, /new, /fork, /context, /usage, /cost). /resume, /rename, /copy, /permissions, /login, /help and /exit are missing | medium | yes |
-| Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Differs**: one rule for all: Return queues, ⌘Return steers | medium | yes |
-| Queued messages: Edit, Remove, send now (`Pane/UI/AgentPaneQueue.swift`) | **Has it**, and they can be moved up and down (`ui/items.rs`) | – | no |
-| Esc stops the agent | **Differs**: ⌘. or the button; Esc doesn't | small | yes |
-| ↑ in an empty box brings back a queued message, by agent | **Differs**: ↑ goes through what was sent before (`ui/recall.rs`) | small | yes |
+| "+" opens Files and Photos as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** (`ui/workspace/box_parts.rs`). Neither has a Screenshot tile: today's code took it out, a picture of the screen is pasted | – | no |
+| Up to 10 files of 50 MB each | **Has it** for files on this computer; from a browser or another computer 20 MB (`ui/attachments.rs`) | – | no |
+| Lists go on by themselves: ⇧Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** (`aere-box/src/lists.rs`) | – | no |
+| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Has it**: the agent's own first, then "In Aere", each agent with its names (`aere-box/src/commands.rs`, `ui/workspace/slash.rs`). What a command answers is a line over the box, not one in the chat; `/permissions` opens the menu for full access instead of setting it. /diff, /fork, /inbox and the like still work when typed | – | no |
+| Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Has it** for the five agents (`aere-box/src/queue.rs`, `loft-core/src/thread/own_ways.rs`); others keep Return queues, ⌘Return steers. ⌃Q quits on Linux and Windows, so Copilot has only ⌃Return there | – | no |
+| Queued messages: Edit, Remove, send now (`Pane/UI/AgentPaneQueue.swift`) | **Has it**, and one can be dragged onto another (`ui/workspace/box_parts.rs`). A message already in the turn stands in the chat, not over the box | – | no |
+| Esc stops the agent (Copilot: twice), and what waits goes next or comes back into the box, by agent | **Has it** | – | no |
+| ↑ in an empty box brings back a queued message, by agent | **Has it**; with nothing queued it goes through what was sent before (`ui/recall.rs`) | – | no |
 | Edit or resend an older message | **Has it** as today: neither has a plain Edit on a sent message; Rust can fork or undo from a turn instead | – | no |
 | A message that couldn't be sent: words come back, "Try again" | **Has it** in the main: Retry on the failed turn | – | no |
-| Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | **Missing**: only a limit on threads a coordinator starts | medium | no |
+| Only so many agents work at once; the others wait with a line that says so (`Pane/UI/AgentPaneWaitingRow.swift`) | Has it, without the limit: it goes in today's app too. Only a coordinator starts no more than 24 threads before the person writes | medium | no |
 | A typed message answers the open question (`Pane/UI/AgentQuestionParts.swift`) | **Has it** since pull request 27 | – | no |
 
 ## 4. What a chat shows
@@ -91,7 +91,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Questions as stacked sheets in place of the message box: a number only marks, Return answers, Skip, "Something else", ‹ › (`Pane/UI/AgentPaneQuestionCard.swift`) | **Differs**: a form above the box; a number **answers at once**; Esc dismisses (`ui/ask.rs`) | medium | yes |
 | Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Differs**: "Answered" and "Asked N questions" | small | no |
 | Aere's own `ask_person` for every agent | **Has it** | – | no |
-| What Codex's reviewer held back | **In work** | small | no |
+| What Codex's reviewer held back | Has it (`loft-core/src/thread/held.rs`) | small | no |
 | History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Missing** | large | yes |
 | An agent can look up earlier chats (`earlier-chat-and-memory.md`) | **Has it** (`earlier_chat`) | – | no |
 
@@ -167,7 +167,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 | "New chats start in": one mode for all agents | **Differs**: per agent | small | yes |
 | Sites and apps agents may use: list, take back, log, strict mode (`m18-agent-safety.md`) | **Differs**: asked per chat, no list (`loft-core/src/sites.rs`); much of it is for the browser only | medium | no |
 | Usage: ring in the header, card with context, plan limits, tokens, cost (`inkwell.md`) | **Differs**: button in the message box, card (`ui/usage_card.rs`), limits also in Settings ▸ Usage | small | yes |
-| What pays for a chat | **In work** | small | yes |
+| What pays for a chat | Has it (`ui/pay.rs`) | small | no |
 | Agents are kept up to date | **Has it** (`loft-core/src/agent_updates.rs`) | – | no |
 | First start for agents (`onboarding.md`) | **Differs**: "Which agents are yours?" (`ui/first_start.rs`), fits an app without a browser | small | no |
 | The app calls itself Aere everywhere | **Differs**: "Agentloft" still in the menu, About, page title and some settings (`ui/workspace.rs`, `ui/settings.rs`, `ui/attention.rs`) | small | yes |

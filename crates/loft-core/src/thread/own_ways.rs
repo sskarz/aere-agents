@@ -8,8 +8,8 @@ use crate::CoreResult;
 use aere_box::Agent;
 use aere_box::queue::Style;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, Item, ItemBody, ItemId, ItemStatus, QueuedMessage, Response,
-    TurnStatus,
+    ErrorBody, ErrorCode, Event, Item, ItemBody, ItemId, ItemStatus, MessageFrom, QueuedMessage,
+    Response, TurnStatus,
 };
 use tokio::sync::oneshot;
 
@@ -78,6 +78,10 @@ impl ThreadActor {
         let Some(index) = self.queue.iter().position(|m| m.id == id) else {
             return Err(no_longer_queued());
         };
+        if self.queue[index].from == Some(MessageFrom::Allowed) {
+            self.take_yes_out_of_line()?;
+            return Ok(Response::Ok);
+        }
         let message = self.queue.remove(index);
         if let Err(err) = self.save_queue() {
             self.queue.insert(index, message);

@@ -24,6 +24,9 @@
 //!   of an image and a browser screenshot, by turns), the way Claude's do;
 //! - contains `look:<path>`: views the image at `<path>` (to the end of the
 //!   word) and answers with no picture, the way Codex's `view_image` does;
+//! - contains `held:<word>`: its reviewer holds back the command `<word>`,
+//!   and it goes on without; once that is allowed, the reply to the message
+//!   that follows ends with `(allowed: …)`;
 //! - contains `fail`: completes the turn as failed;
 //! - contains `limit`: fails the turn the way a used-up plan does.
 //!   `limit:<seconds>` says the limit resets that many seconds from now
@@ -107,6 +110,7 @@ pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {
     let start = SessionCommand::StartTurn(crate::TurnInput {
         text: "go".into(),
         images: Vec::new(),
+        allowed: Vec::new(),
         handoff: None,
         name_for: None,
     });
@@ -180,7 +184,8 @@ async fn run(mut ends: SessionEnds, session_id: String) {
         match cmd {
             SessionCommand::StartTurn(input) => {
                 turn_no += 1;
-                let text = input.prompt_text();
+                let text = with_allowed(&input.prompt_text(), &input.allowed);
+                ends.emit(HarnessEvent::ToldAllowed(input.allowed));
                 if !run_turn(&mut ends, &mut background, turn_no, &text).await {
                     return;
                 }
@@ -194,6 +199,11 @@ async fn run(mut ends: SessionEnds, session_id: String) {
         code: Some(0),
         stderr_tail: String::new(),
     });
+}
+
+fn with_allowed(text: &str, allowed: &[serde_json::Value]) -> String {
+    let said = allowed.iter().map(|one| format!(" (allowed: {one})"));
+    std::iter::once(text.to_owned()).chain(said).collect()
 }
 
 /// Background work of a session: it ends with the session.
@@ -366,6 +376,20 @@ async fn run_turn(
     }
 
     fake_pictures(ends, turn_no, text);
+
+    let words = text.split_whitespace();
+    for command in words.filter_map(|w| w.strip_prefix("held:")) {
+        ends.emit(HarnessEvent::HeldBack {
+            kind: RequestKind::ToolApproval,
+            title: format!("Shell: {command}"),
+            detail: serde_json::json!({
+                "tool": "Shell",
+                "input": { "command": command },
+                "decision_reason": "It reaches beyond this folder.",
+            }),
+            approval: serde_json::json!({ "turn": turn_no, "command": command }),
+        });
+    }
 
     let (views, slowly) = fake_views(text);
     for (n, spec) in views.iter().enumerate() {
@@ -625,7 +649,10 @@ async fn run_turn(
                     return true;
                 }
                 Some(SessionCommand::Shutdown) | None => return false,
-                Some(SessionCommand::Steer(input)) => steered.push(input.text),
+                Some(SessionCommand::Steer(input)) => {
+                    steered.push(with_allowed(&input.text, &input.allowed));
+                    ends.emit(HarnessEvent::ToldAllowed(input.allowed));
+                }
                 Some(_) => {}
             }
         }
