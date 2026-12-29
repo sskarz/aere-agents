@@ -314,8 +314,9 @@ impl WorkspaceView {
             .child(lid);
         let row = side_rows::SideRow {
             detail: Some(away.len().to_string().into()),
-            hint: Some("Archived".into()),
             is_faded: true,
+            // (So it says nothing under the pointer: that stood over its own menu.)
+            instead: Some("Archived".into_any_element()),
             ..side_rows::SideRow::new("archived-projects", picture, "Archived")
         };
         let row = side_rows::side_row(row, p);
@@ -657,7 +658,8 @@ impl WorkspaceView {
         );
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| "chat folder".into());
-        let hint = now.as_deref().map(tilde_path_str);
+        // (Not over the list it opens.)
+        let hint = now.as_deref().filter(|_| !is_open).map(tilde_path_str);
         let button = button.when_some(hint, |d, hint| {
             d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
         });
@@ -707,10 +709,9 @@ impl WorkspaceView {
                     multiple: false,
                     prompt: Some("Work Here".into()),
                 });
-                cx.spawn(async move |_, cx| {
-                    if let Ok(Ok(Some(paths))) = chosen.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
+                cx.spawn_in(window, async move |_, cx| {
+                    let paths = crate::folder_picker::chosen(chosen, cx).await;
+                    if let Some(path) = paths.unwrap_or_default().into_iter().next() {
                         let folder = Some(path.to_string_lossy().into_owned());
                         store.update(cx, |s, cx| s.set_chat_folder(thread, folder, None, cx));
                     }

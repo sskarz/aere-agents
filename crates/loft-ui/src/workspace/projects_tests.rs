@@ -188,6 +188,12 @@ impl Shown<'_> {
         self.cx.debug_bounds("project sheet").is_some()
     }
 
+    /// How many notes stand in the window.
+    fn is_told(&mut self) -> usize {
+        use gpui_kit::component::WindowExt as _;
+        (self.cx).update(|window, cx| window.notifications(cx).len())
+    }
+
     fn folder_now(&self) -> Option<String> {
         let folder = |s: &AppStore, _: &App| s.workspace.thread(&id("blank"))?.folder.clone();
         self.store.read_with(self.cx, folder)
@@ -560,4 +566,42 @@ fn a_folder_that_became_a_repository_gets_copies(cx: &mut TestAppContext) {
     let (folders, name) = changed.unwrap();
     let copies: Vec<_> = folders.unwrap().iter().map(|f| f.own_copy).collect();
     assert_eq!((copies, name), (vec![Some(false), Some(true)], None));
+}
+
+#[gpui::test]
+fn folders_come_from_the_file_window(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.clicks("new project");
+    app.clicks("add folder");
+    app.cx
+        .simulate_path_prompt_response(|_| Some(vec!["/code/site".into(), "/papers".into()]));
+    app.catches_up(&engine);
+    assert!(app.cx.debug_bounds("sheet folder 1").is_some());
+    // Closed without a choice: nothing more, and nothing is said.
+    app.clicks("add folder");
+    app.cx.simulate_path_prompt_response(|_| None);
+    app.catches_up(&engine);
+    assert!(app.cx.debug_bounds("sheet folder 2").is_none());
+    assert_eq!(app.is_told(), 0);
+}
+
+/// Some Linux desktops have no file window for others to open.
+#[gpui::test]
+fn a_file_window_that_does_not_open_is_no_dead_button(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.works_on(vec![]);
+    let (says, panel) = futures::channel::oneshot::channel();
+    let picked = Rc::new(RefCell::new(Some(vec![])));
+    let answer = picked.clone();
+    app.cx.update(|window, cx| {
+        let panel = window.spawn(cx, async move |cx| {
+            *answer.borrow_mut() = crate::folder_picker::chosen(panel, cx).await;
+        });
+        panel.detach();
+    });
+    says.send(Err(anyhow::anyhow!("no portal"))).unwrap();
+    app.draws();
+    assert_eq!(*picked.borrow(), None);
+    assert_eq!(app.is_told(), 1);
 }

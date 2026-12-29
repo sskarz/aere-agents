@@ -145,19 +145,6 @@ impl ProjectSheet {
             }
             _ => {}
         });
-        let mut subs = vec![typed];
-        let search = store.read(cx).is_elsewhere().then(|| {
-            let (at, store) = (cx.entity().downgrade(), store.clone());
-            let search = cx.new(|cx| FolderSearch::new(store, window, cx));
-            let sub = window.subscribe(&search, cx, move |search, event, window, cx| {
-                if let FolderSearchEvent::Pick(Some(path)) = event {
-                    search.update(cx, |search, cx| search.clear(window, cx));
-                    _ = at.update(cx, |this, cx| this.add_folder(path.clone(), window, cx));
-                }
-            });
-            subs.push(sub);
-            search
-        });
         let mut this = Self {
             store,
             what,
@@ -172,9 +159,12 @@ impl ProjectSheet {
             is_making: false,
             problem: None,
             picks_icon: false,
-            search,
-            _subs: subs,
+            search: None,
+            _subs: vec![typed],
         };
+        if this.store.read(cx).is_elsewhere() {
+            this.searches(window, cx);
+        }
         for path in folders {
             this.add_folder(path, window, cx);
         }
@@ -320,6 +310,22 @@ impl ProjectSheet {
         cx.notify();
     }
 
+    /// A list to search for a folder in, where the system's file window can't
+    /// show it.
+    fn searches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (at, store) = (cx.entity().downgrade(), self.store.clone());
+        let search = cx.new(|cx| FolderSearch::new(store, window, cx));
+        let sub = window.subscribe(&search, cx, move |search, event, window, cx| {
+            if let FolderSearchEvent::Pick(Some(path)) = event {
+                search.update(cx, |search, cx| search.clear(window, cx));
+                _ = at.update(cx, |this, cx| this.add_folder(path.clone(), window, cx));
+            }
+        });
+        self._subs.push(sub);
+        self.search = Some(search);
+        cx.notify();
+    }
+
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
@@ -328,13 +334,15 @@ impl ProjectSheet {
             prompt: Some("Add".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await {
-                _ = this.update_in(cx, |this, window, cx| {
-                    for path in paths {
-                        this.add_folder(path.to_string_lossy().into_owned(), window, cx);
-                    }
-                });
-            }
+            let paths = crate::folder_picker::chosen(chosen, cx).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if paths.is_none() && this.search.is_none() {
+                    this.searches(window, cx);
+                }
+                for path in paths.unwrap_or_default() {
+                    this.add_folder(path.to_string_lossy().into_owned(), window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -599,6 +607,9 @@ impl ProjectSheet {
 
     fn drop_zone(&self, has_some: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let red = p.red;
+        let add = div().id("project-add-folder");
+        #[cfg(all(test, feature = "test-support"))]
+        let add = add.debug_selector(|| "add folder".into());
         h_flex()
             .id("project-folders-drop")
             .h(px(if has_some { 44. } else { 64. }))
@@ -613,9 +624,7 @@ impl ProjectSheet {
             .text_color(p.muted_foreground)
             .child("Drop folders here or")
             .child(
-                div()
-                    .id("project-add-folder")
-                    .text_color(red)
+                add.text_color(red)
                     .cursor_pointer()
                     .hover(|d| d.underline())
                     .child("Add folder…")
