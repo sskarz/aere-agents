@@ -382,6 +382,71 @@ fn of_two_choices_that_read_alike_the_pressed_one_is_sent(cx: &mut TestAppContex
     );
 }
 
+/// Its words may look like ours. Only the machine's own mark makes a line the place something goes.
+#[gpui::test]
+fn an_agents_question_there_cant_pass_for_a_place_that_keeps_a_secret(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let hides = |id: &str, more: Value| {
+        let mut asks = question(id, 0, false);
+        let words = "Goes into /safe\nKey";
+        let mut more = more.as_object().unwrap().clone();
+        more.extend(
+            json!({"text": words, "options": []})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        asks["ask"]["question"]
+            .as_object_mut()
+            .unwrap()
+            .extend(more);
+        asks
+    };
+    for (id, more, is_place) in [
+        ("a", json!({"isSecret": true}), false),
+        ("b", json!({"isSecret": true, "isStored": false}), false),
+        ("c", json!({"source": "shed", "isStored": true}), false),
+        ("d", json!({"isSecret": true, "isStored": true}), true),
+    ] {
+        app.stands_there("c", hides(id, more));
+        assert!(app.sees("own words"), "{id}");
+        assert_eq!(app.sees("where it goes"), is_place, "{id}");
+        assert_eq!(app.sees("goes to the agent"), !is_place, "{id}");
+    }
+    app.stands_there("c", question("e", 0, false));
+    assert!(!app.sees("goes to the agent"), "nothing is hidden");
+}
+
+/// Somebody at that machine, or on a phone, brought it back while nobody looked here.
+#[gpui::test]
+fn a_question_that_is_brought_back_there_takes_an_answer_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    asks_first(&mut app, json!({}));
+    let second = || question("q.1", 1, false);
+    app.stands_there("c", second());
+    app.waits_a_while();
+    app.clicks("question back");
+    assert_eq!(app.acts().len(), 1);
+    app.clicks("choice 0");
+    assert_eq!(app.acts(), [], "that machine shows another one now");
+    app.waits_a_while();
+    app.waits_a_while();
+    app.stands_there("c", second());
+    app.clicks("choice 0");
+    assert_eq!(app.acts().len(), 1, "after a turn");
+    app.waits_a_while();
+    app.waits_a_while();
+    app.clicks("choice 1");
+    assert_eq!(app.acts().len(), 1, "after an answer");
+    // Answered, and shown once more: there is a way on now.
+    app.stands_there("c", question("q.0", 0, false));
+    app.stands_there("c", question("q.0", 0, true));
+    app.waits_a_while();
+    app.clicks("question on");
+    assert_eq!(app.acts().len(), 1, "on past it");
+}
+
 /// Before something secret is typed, it is said where it goes.
 #[gpui::test]
 fn a_secret_there_says_first_where_it_goes(cx: &mut TestAppContext) {
@@ -390,7 +455,7 @@ fn a_secret_there_says_first_where_it_goes(cx: &mut TestAppContext) {
     let secret = |path: &str| {
         let mut asks = question("q", 0, false);
         let words = format!("Goes into {path}\nKey\n{}", "why ".repeat(400));
-        let more = json!({"text": words, "options": [], "isSecret": true, "positionCount": 1});
+        let more = json!({"text": words, "options": [], "isSecret": true, "isStored": true, "positionCount": 1});
         let more = more.as_object().unwrap().clone();
         asks["ask"]["question"]
             .as_object_mut()

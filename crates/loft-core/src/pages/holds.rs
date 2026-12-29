@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What a tab loads is held back until its agent may use the site
 //! (ADR-0017 §11; the person's answers are `crate::sites`).
 //!
@@ -608,7 +609,7 @@ impl Browser {
                     &driver,
                     format!(
                         "A page in this tab tried to go to {site} by itself and was stopped. If \
-                         you need that page, open it with browser_navigate: the user is asked \
+                         you need that page, open it with `navigate`: the user is asked \
                          first."
                     ),
                 );
@@ -970,7 +971,7 @@ fn judge_frame(
     }
     Err(format!(
         "The page has a frame of {site}, which was left out: you may not use that site. If you \
-         need it, open it with browser_navigate, where the user is asked, and then load this \
+         need it, open it with `navigate`, where the user is asked, and then load this \
          page again."
     ))
 }
@@ -1148,7 +1149,7 @@ impl<'a> Agent<'a> {
             self.may_use(Some(site)).await.map_err(|err| match err {
                 BrowserError::Blocked(why) => BrowserError::Blocked(format!(
                     "{why} It is in a frame of this page: load the page again with \
-                     browser_navigate, and {shown} is left out."
+                     `navigate`, and {shown} is left out."
                 )),
                 other => other,
             })?;

@@ -234,7 +234,7 @@ pub(crate) fn deliver_secret(
                     "path": final_path.to_string_lossy(),
                 },
                 "expires_in_seconds": ttl_seconds,
-                "note": "Secret written to a private temporary file. Read it directly from your local command (e.g. stdin, file flag, or subshell) without printing its contents, and call delete_secret when finished."
+                "note": "Secret written to a private temporary file. Read it directly from your local command (e.g. stdin, file flag, or subshell) without printing its contents, and delete it when finished (the `secret` tool's `delete`)."
             }))
         }
         SecretTarget::File { append_newline, .. } => {
@@ -317,7 +317,7 @@ pub(crate) fn delete_ephemeral(secrets_dir: &Path, raw_path: &str) -> CoreResult
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(ErrorBody::new(
             ErrorCode::Forbidden,
-            "delete_secret only removes ephemeral secret files created by request_secret",
+            "only private secret files that this tool made can be deleted",
         ));
     }
     let canonical =
@@ -330,7 +330,7 @@ pub(crate) fn delete_ephemeral(secrets_dir: &Path, raw_path: &str) -> CoreResult
     if !in_dir || !has_prefix {
         return Err(ErrorBody::new(
             ErrorCode::Forbidden,
-            "delete_secret only removes ephemeral secret files created by request_secret",
+            "only private secret files that this tool made can be deleted",
         ));
     }
     shred_and_remove(&canonical);

@@ -68,7 +68,10 @@ impl Engine {
     fn answers(&mut self, body: &Request) -> Result<Response, ErrorBody> {
         match body {
             Request::EarlierChats { harness, after } => {
-                assert_eq!(harness.as_str(), HarnessId::CODEX);
+                if harness.as_str() != HarnessId::CODEX {
+                    let page = EarlierPage::default();
+                    return Ok(Response::EarlierChats { page });
+                }
                 self.listed += 1;
                 if let Some(why) = &self.fails {
                     return Err(why.clone());
@@ -350,16 +353,19 @@ fn a_deleted_one_can_be_brought_back(cx: &mut TestAppContext) {
 }
 
 #[test]
-fn only_an_agent_that_cant_delete_one_is_said_to_keep_it() {
-    let said = |title, keeps| crate::earlier_chats::said_of(title, "Codex", keeps);
-    assert_eq!(said("One", false), "Deleted “One”");
+fn it_is_said_what_becomes_of_the_agents_own_copy() {
+    let said = |title, deletes| crate::earlier_chats::said_of(title, "Codex", deletes);
     assert_eq!(
         said("One", true),
+        "Deleted “One”. Codex deletes its own copy too."
+    );
+    assert_eq!(
+        said("One", false),
         "Deleted “One”. Codex keeps its own copy."
     );
     assert_eq!(
         said("", true),
-        "Deleted the chat. Codex keeps its own copy."
+        "Deleted the chat. Codex deletes its own copy too."
     );
 }
 
@@ -374,6 +380,55 @@ fn undo_is_there_for_eight_seconds(cx: &mut TestAppContext) {
     app.waits(600);
     app.waits(1_000);
     assert!(!app.sees("Undo"));
+}
+
+/// "One" is deleted, and the engine answers only after `ms`.
+fn deletes_slowly(app: &mut Shown, ms: u64) {
+    app.clicks("earlier chats");
+    right_clicks(app, "One");
+    built::is_on_its_way();
+    app.cx.simulate_keystrokes("up enter");
+    app.waits(ms);
+    built::arrives();
+    app.waits(300);
+}
+
+/// The engine's time runs from when it is asked.
+#[gpui::test]
+fn a_slow_answer_leaves_undo_for_the_rest_of_the_time(cx: &mut TestAppContext) {
+    let (mut app, _engine) = with_kept(cx, vec![vec![kept("One", 2)]]);
+    deletes_slowly(&mut app, 5_000);
+    assert!(app.sees("Undo"));
+    app.waits(2_000);
+    assert!(app.sees("Undo"));
+    app.waits(800);
+    app.waits(1_000);
+    assert!(!app.sees("Undo"), "eight seconds after the press");
+}
+
+#[gpui::test]
+fn an_answer_after_that_leaves_none(cx: &mut TestAppContext) {
+    let (mut app, _engine) = with_kept(cx, vec![vec![kept("One", 2)]]);
+    deletes_slowly(&mut app, 9_000);
+    assert!(!app.sees("One") && !app.sees("Undo"));
+}
+
+#[gpui::test]
+fn an_undo_that_fails_is_said_with_another_agents_list_too(cx: &mut TestAppContext) {
+    let (mut app, engine) = with_kept(cx, vec![vec![kept("One", 2)]]);
+    app.clicks("earlier chats");
+    right_clicks(&mut app, "One");
+    app.cx.simulate_keystrokes("up enter");
+    app.waits(1_000);
+    is_of(&mut app, "reopened", HarnessId::CLAUDE);
+    app.opens("reopened");
+    app.clicks("earlier chats");
+    app.waits(500);
+    let told = app.tells();
+    engine.borrow_mut().refuses = Some(ErrorBody::new(ErrorCode::NotFound, "It is too late."));
+    app.clicks("Undo");
+    app.waits(500);
+    assert_eq!(*told.borrow(), ["It is too late."]);
 }
 
 #[gpui::test]

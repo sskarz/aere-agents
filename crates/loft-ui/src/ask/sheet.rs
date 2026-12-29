@@ -6,8 +6,8 @@
 //! Keys: a number or ↑ ↓ only puts the mark on a choice, Return picks the marked one, any other key takes the mark away, so typing meant for
 //! something else never answers. ⌘Return sends what is picked or typed. ← → are ‹ ›. Esc stops the turn.
 
-use super::AskForm;
 use super::run::{Step, split_recommended};
+use super::{AskForm, Goes};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
@@ -492,6 +492,7 @@ impl AskForm {
             back,
         };
         self.sent = true;
+        self.open_again(cx);
         let form = cx.weak_entity();
         self.store.update(cx, |s, cx| {
             s.act_there(machine, act, cx, move |s, result, cx| {
@@ -555,8 +556,10 @@ impl AskForm {
     fn mark(&mut self, option: Option<usize>, cx: &mut Context<Self>) {
         self.marked = option;
         if let Some(option) = option {
-            // (The question's own words are the first there.)
-            self.rows.scroll_to_item(option + 1);
+            // (The question's own words are the first there, or the second.)
+            let goes = (self.among.as_ref()).map_or(Goes::Open, |among| among.goes);
+            let before = 1 + usize::from(matches!(goes, Goes::ToAgent | Goes::ToTool));
+            self.rows.scroll_to_item(option + before);
         }
         cx.notify();
     }
@@ -1003,13 +1006,27 @@ impl AskForm {
             self.marked = None;
         }
         // (Where another machine puts a secret is a line of its own. What the agent says doesn't run on from it.)
-        let is_secret_there = question.secret && self.request.thread_id.is_there().is_some();
-        let lines: Vec<String> = match is_secret_there {
-            true => (question.question.split('\n'))
+        let goes = (self.among.as_ref()).map_or(Goes::Open, |among| among.goes);
+        let its_words = || without_marks(&words_on_a_line(&question.question, TEXT));
+        let lines: Vec<String> = match goes {
+            Goes::Stored => (question.question.split('\n'))
                 .map(|line| words_on_a_line(line, TEXT))
                 .collect(),
-            false => vec![without_marks(&words_on_a_line(&question.question, TEXT))],
+            _ => vec![its_words()],
         };
+        // Said by us, before words that may say something else.
+        let to_agent = match goes {
+            Goes::ToAgent => Some("Goes to the agent"),
+            Goes::ToTool => Some("Goes to the agent\u{2019}s tool"),
+            Goes::Stored | Goes::Open => None,
+        };
+        let to_agent = to_agent.map(|words| {
+            (div().flex_none().px(px(1.)).pb(px(2.)))
+                .debug_selector(|| "goes to the agent".into())
+                .text_size(px(12.))
+                .text_color(p.muted_foreground)
+                .child(words)
+        });
         let hint = self.fitting(self.hints(has_keys, in_field, &question), window);
         let mut rows = v_flex()
             .id(SharedString::from(format!("ask-rows-{}", self.request.id)))
@@ -1017,6 +1034,7 @@ impl AskForm {
             .max_h(most)
             .overflow_y_scroll()
             .track_scroll(&self.rows)
+            .children(to_agent)
             .child(
                 crate::ink::title(17.)
                     .flex_none()
@@ -1024,8 +1042,7 @@ impl AskForm {
                     .pb(px(5.))
                     .children(lines.into_iter().enumerate().map(|(at, line)| {
                         let line = div().w_full().child(line);
-                        let is_place = is_secret_there && at == 0;
-                        line.when(is_place, |d| {
+                        line.when(goes == Goes::Stored && at == 0, |d| {
                             d.debug_selector(|| "where it goes".into())
                                 .font_family(p.mono.clone())
                                 .text_size(p.mono_size)

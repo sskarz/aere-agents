@@ -392,8 +392,8 @@ impl Shown<'_> {
 
     /// As the button in the window's corner does.
     fn toggles_panel(&mut self) {
-        self.view.update(self.cx, |view, cx| {
-            view.toggle_panel(cx);
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.toggle_panel(window, cx);
             cx.notify();
         });
         self.plays(1_000);

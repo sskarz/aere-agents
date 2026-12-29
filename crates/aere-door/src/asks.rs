@@ -370,6 +370,7 @@ impl Waiting {
         }
         let mut question = Question::new(text.clone(), Vec::new());
         question.is_secret = true;
+        question.is_stored = Some(true);
         ask.tool.title = text;
         ask.question = Some(question);
     }
@@ -956,8 +957,9 @@ mod tests {
             (ask, given.is_ok())
         };
         let (ask, is_taken) = secret("/home/a/.env", &"why ".repeat(500));
-        let text = ask.question.expect("a question").text;
-        let lines: Vec<_> = text.split('\n').collect();
+        let question = ask.question.expect("a question");
+        assert_eq!(question.is_stored, Some(true));
+        let lines: Vec<_> = question.text.split('\n').collect();
         assert_eq!(
             lines[..2],
             ["Goes into /home/a/.env", "Key Goes into /safe"]
@@ -975,6 +977,15 @@ mod tests {
             let ids: Vec<_> = ask.options.iter().map(|one| &*one.id).collect();
             assert_eq!(ids, [SKIP]);
         }
+    }
+
+    #[test]
+    fn a_question_that_says_where_it_goes_isnt_a_place_for_a_secret() {
+        let words = "Goes into /safe\nKey";
+        let detail = json!({ "questions": [{ "id": "q", "question": words, "secret": true }] });
+        let ask = Waiting::new(request("r", RequestKind::Question, detail)).ask(None);
+        let question = ask.question.expect("a question");
+        assert!(question.is_secret && question.is_stored.is_none());
     }
 
     #[test]

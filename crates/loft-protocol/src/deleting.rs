@@ -131,6 +131,10 @@ pub struct Deletion {
     /// The agents that keep their own copy of a chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keepers: Vec<HarnessId>,
+    /// The agents that are asked to delete their own copy once Undo is over,
+    /// and are known to do it. Only if that goes for every copy there is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleters: Vec<HarnessId>,
 }
 
 #[cfg(test)]

@@ -833,7 +833,7 @@ fn a_long_page_with_cards_is_built_as_a_short_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
+fn the_panel_beside_two_chats_is_that_of_the_pressed_one(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.cx.simulate_resize(gpui::size(px(2000.), px(900.)));
     app.has_project(3, vec![helper(json!({}))]);
@@ -845,6 +845,14 @@ fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
     app.store
         .update(app.cx, |store, cx| store.open_pane(id("plain"), cx));
     app.draws();
+    for name in ["plain", COORDINATOR, "plain"] {
+        app.opens(name);
+        // (That of a chat with nothing in it isn't open.)
+        assert_eq!(is_out(&app), name == COORDINATOR, "{name}");
+    }
+    app.opens(COORDINATOR);
+    // Where every chat has all tabs it is one for both.
+    app.has_extras(true);
     for name in ["plain", COORDINATOR, "plain"] {
         app.opens(name);
         assert!(is_out(&app), "{name}");

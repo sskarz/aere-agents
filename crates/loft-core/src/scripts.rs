@@ -82,9 +82,10 @@ impl Tabs for ThreadTabs {
                     | BrowserCommand::EvalOn { .. }
                     | BrowserCommand::WebMcp { .. }
             );
+            let tab = tab_for(&command, tab);
             let reply = self
                 .core
-                .browser_call(&self.thread, Some(tab), command)
+                .browser_call(&self.thread, tab, command)
                 .await
                 .map_err(|error| error.message)?;
             let mut value = reply.value;
@@ -192,5 +193,24 @@ impl Core {
         Ok(Response::Json {
             value: report.to_json(),
         })
+    }
+}
+/// The tab a script's step names. "Every tab you opened" isn't the script's
+/// own as well: that one may be the person's.
+fn tab_for<'a>(command: &BrowserCommand, own: &'a str) -> Option<&'a str> {
+    (!matches!(command, BrowserCommand::Tabs { all: true, .. })).then_some(own)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_what_an_agent_opened_leaves_the_scripts_tab() {
+        let command = |json| serde_json::from_value::<BrowserCommand>(json).unwrap();
+        let all = command(serde_json::json!({"action": "tabs", "op": "close", "all": true}));
+        assert_eq!(tab_for(&all, "p1"), None);
+        let one = command(serde_json::json!({"action": "tabs", "op": "close"}));
+        assert_eq!(tab_for(&one, "p1"), Some("p1"));
     }
 }

@@ -119,6 +119,11 @@ const KEYS: &[Key] = &[
         about: "Monospace font; null = JetBrains Mono",
     },
     Key {
+        key: "ui.extras",
+        kind: Kind::Bool,
+        about: "Show the tools beyond chats and projects without being asked: files, changes, terminal and browser tabs beside a chat, buttons under answers, branches and pull requests, pins, the microphone (default off: they are in the command bar)",
+    },
+    Key {
         key: "worktrees.mode",
         kind: Kind::OneOf(&["ask", "local", "worktree"]),
         about: "New threads: ask, the checkout, or a worktree each",
@@ -820,5 +825,8 @@ mod tests {
         let size = rule("ui.font_size").unwrap();
         assert!(to_setting(size, &json!(15)).is_ok());
         assert!(to_setting(size, &json!(90)).is_err());
+        let extras = rule("ui.extras").unwrap();
+        assert!(to_setting(extras, &json!(true)).is_ok());
+        assert!(to_setting(extras, &json!("yes")).is_err());
     }
 }

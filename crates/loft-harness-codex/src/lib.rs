@@ -103,6 +103,11 @@ impl Harness for CodexHarness {
         false
     }
 
+    fn deletes_chats(&self) -> bool {
+        // (What one from long ago says instead is remembered.)
+        true
+    }
+
     fn delete_chats(
         &self,
         env: &std::collections::HashMap<String, String>,

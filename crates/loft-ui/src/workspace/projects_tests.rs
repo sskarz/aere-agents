@@ -473,12 +473,26 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
         s.set_chat_folder(id("blank"), Some("/papers".into()), None, cx)
     });
     app.draws();
+    built::sent();
     app.cx.simulate_keystrokes("enter");
     app.draws();
-    assert!(app.words_sent("blank").is_empty());
+    let sent = built::sent();
+    let is_message = |r: &Request| matches!(r, Request::SendMessage { .. });
+    assert!(!sent.iter().any(is_message));
+    let drafts = |sent: Vec<Request>| -> Vec<String> {
+        let texts = sent.into_iter().filter_map(|r| match r {
+            Request::SetDraft { text, .. } => Some(text),
+            _ => None,
+        });
+        texts.collect()
+    };
+    // Whoever quits now finds it there again.
+    assert_eq!(drafts(sent), ["look around"]);
     // It has left the box: what is typed now is for later, and another chat may be shown.
     assert_eq!(app.message("blank").trim(), "");
     app.cx.simulate_input("not yet");
+    app.waits(1_000);
+    assert_eq!(drafts(built::sent()), ["look around\n\nnot yet"]);
     app.store.update(app.cx, |s, cx| s.new_chat(None, cx));
     app.draws();
     assert_eq!(app.folder_picks(&engine), 1, "that chat isn't an empty one");
@@ -487,6 +501,9 @@ fn what_is_sent_right_after_a_folder_was_picked_goes_there(cx: &mut TestAppConte
     app.is_told_all(&engine);
     assert_eq!(app.words_sent("blank"), ["look around"]);
     assert_eq!(app.message("blank").trim(), "not yet");
+    // The draft went with the message: what is in the box is kept anew.
+    app.waits(1_000);
+    assert_eq!(drafts(built::sent()), ["not yet"]);
 }
 
 /// All that is sent before it is there begins the chat, and it comes back when the chat can't work there.
@@ -517,6 +534,15 @@ fn what_waits_for_a_folder_goes_as_one_or_comes_back(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("secondary-a backspace");
     sends_two(&mut app, "/papers");
     assert_eq!(app.words_sent("blank"), ["one\n\ntwo"]);
+    // The engine keeps no order: the draft may be written down after its message went.
+    app.store.update(app.cx, |s, _| {
+        let mut chats = s.workspace.threads.iter_mut();
+        let chat = chats.find(|t| t.id == id("blank")).unwrap();
+        chat.draft = Some("one\n\ntwo".into());
+    });
+    app.waits(1_000);
+    let is_emptied = |r: &Request| matches!(r, Request::SetDraft { text, .. } if text.is_empty());
+    assert!(built::sent().iter().any(is_emptied));
 }
 
 #[gpui::test]
@@ -758,8 +784,8 @@ fn a_projects_notifications_are_muted_and_come_again(cx: &mut TestAppContext) {
         });
         app.draws();
         built::sent();
-        // (From the end: Delete, More, Rename, Archive, Mute.)
-        app.picks_in_menu("project Garden", "up up up up up enter");
+        // (From the end: Delete, Rename, Archive, Mute.)
+        app.picks_in_menu("project Garden", "up up up up enter");
         let sent = built::sent().into_iter().filter_map(|r| match r {
             Request::MuteProject {
                 project_id,

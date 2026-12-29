@@ -157,6 +157,7 @@ pub fn badge(
     );
     h_flex()
         .id("hdr-pull-request")
+        .debug_selector(|| "pull request".into())
         .flex_none()
         .gap_1()
         .items_center()

@@ -1101,6 +1101,9 @@ pub struct UiConfig {
     pub density: String,
     /// Max width of the conversation column in px.
     pub content_width: f32,
+    /// What this app has beyond the Mac's Aere Agents shows by itself: the panel's tabs beside a chat, the buttons under an answer,
+    /// worktrees and pull requests, pins, the microphone. Off, it is all in the command bar.
+    pub extras: bool,
     /// Shortcuts changed from their defaults: shortcut id → keys
     /// (`"cmd-shift-t"`; `""` turns it off).
     pub keys: std::collections::BTreeMap<String, String>,
@@ -1119,6 +1122,7 @@ impl Default for UiConfig {
             mono_font_size: 12.5,
             density: "comfortable".into(),
             content_width: 780.0,
+            extras: false,
             keys: Default::default(),
         }
     }
@@ -2249,6 +2253,10 @@ name = "No command"
         assert_eq!(cfg.ui.font_size, 15.0);
         assert_eq!(cfg.ui.accent.as_deref(), Some("#3b82f6"));
         assert_eq!(cfg.harness.codex.default_model, "gpt-5");
+        // At first look the app has only what today's has.
+        assert!(!cfg.ui.extras);
+        write_setting(&paths, &["ui", "extras"], SettingValue::Bool(true)).unwrap();
+        assert!(Config::load(&paths).unwrap().ui.extras);
         write_setting(&paths, &["ui", "accent"], SettingValue::Unset).unwrap();
         write_setting(
             &paths,

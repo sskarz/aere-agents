@@ -19,17 +19,104 @@ use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
 /// What the engine's own tools are called in front of agents.
 const OURS: &str = "mcp__agentloft__";
 
+/// What `browser_act`, `device` and `automation` do: the names in
+/// `loftd`'s `mcp_groups.rs`. One that is missing here is only not named.
+const IN_THE_BROWSER: [&str; 29] = [
+    "navigate",
+    "snapshot",
+    "click",
+    "fill",
+    "type",
+    "paste",
+    "press",
+    "select",
+    "hover",
+    "drag",
+    "scroll",
+    "upload",
+    "wait_for",
+    "dialog",
+    "back",
+    "forward",
+    "eval",
+    "execute",
+    "screenshot",
+    "screenshot_diff",
+    "network",
+    "console",
+    "recording",
+    "emulate",
+    "webmcp",
+    "tabs",
+    "handoff",
+    "demonstrate",
+    "status",
+];
+const ON_A_DEVICE: [&str; 16] = [
+    "list",
+    "boot",
+    "screenshot",
+    "tap",
+    "swipe",
+    "pinch",
+    "gesture",
+    "type",
+    "press",
+    "app",
+    "fold",
+    "settings",
+    "set",
+    "permission",
+    "push",
+    "shutdown",
+];
+const WITH_AUTOMATIONS: [&str; 5] = ["list", "create", "update", "delete", "run"];
+
+/// The engine's own tool that `req` calls, when it stands for many actions:
+/// what a yes to all of it covers. An agent remembers a yes by
+/// the tool's name, whichever action it was given for.
+pub(crate) fn many_actions(req: &RuntimeRequest) -> Option<&'static str> {
+    let tool = req.detail.get("tool")?.as_str()?.strip_prefix(OURS)?;
+    match tool {
+        "browser_act" => Some("everything it does in Aere's browser"),
+        "device" => Some("everything it does on devices"),
+        "automation" => Some("everything it does with automations"),
+        "secret" => Some("asking for secrets and deleting them"),
+        _ => None,
+    }
+}
+
 /// "wants to ask you something", when `req` is a call of one of the engine's own tools.
 pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
     if req.kind != RequestKind::ToolApproval {
         return None;
     }
     let tool = req.detail.get("tool")?.as_str()?.strip_prefix(OURS)?;
-    let is_name = |c: char| c.is_ascii_lowercase() || c == '_';
-    if tool.is_empty() || !tool.chars().all(is_name) {
+    let is_name = |name: &str| {
+        let mut letters = name.chars();
+        !name.is_empty() && letters.all(|c| c.is_ascii_lowercase() || c == '_')
+    };
+    if !is_name(tool) {
         return None;
     }
     let input = req.detail.get("input").unwrap_or(&serde_json::Value::Null);
+    // One action of several. Its name is the agent's to write, so only the
+    // ones there are stand in a sentence of ours.
+    let action = |there_are: &[&'static str]| {
+        let action = input.get("action")?.as_str()?.trim();
+        there_are.iter().copied().find(|known| *known == action)
+    };
+    let acts;
+    let tool = match tool {
+        "browser_act" => match action(&IN_THE_BROWSER) {
+            None => "browser",
+            Some(action) => {
+                acts = format!("browser_{action}");
+                acts.as_str()
+            }
+        },
+        tool => tool,
+    };
     let text = |key: &str, most: usize| {
         let text = input.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         words_on_a_line(text.trim(), most)
@@ -71,6 +158,19 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         "update_status" => "wants to set its status line",
         "earlier_chat" => "wants to look up the earlier chat",
         "memory" => return Some(note(&text("command", 20), &text("path", 60))),
+        "device" | "automation" => {
+            let (what, there_are) = match tool {
+                "device" => ("a device", &ON_A_DEVICE[..]),
+                _ => ("the automations", &WITH_AUTOMATIONS[..]),
+            };
+            return Some(match action(there_are) {
+                Some(action) => format!("wants to use {what}: {}", action.replace('_', " ")),
+                None => format!("wants to use {what}"),
+            });
+        }
+        "secret" if !text("delete", 60).is_empty() => "wants to delete a secret it was given",
+        "secret" => "wants to ask you for a secret",
+        "browser" => "wants to use Aere's browser",
         "browser_navigate" => "wants to open a page in Aere",
         "browser_snapshot" => "wants to read the page in Aere",
         "browser_screenshot" => "wants to take a screenshot in Aere",
@@ -245,6 +345,67 @@ mod tests {
                 "device_tap",
                 json!(null),
                 "wants to use Aere's device tap tool",
+            ),
+            (
+                "browser_act",
+                json!({"action": "click", "args": {"ref": 3}}),
+                "wants to click on a page in Aere",
+            ),
+            (
+                "browser_act",
+                json!({"action": "network"}),
+                "wants to use Aere's browser network tool",
+            ),
+            (
+                "browser_act",
+                json!({"action": "help"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "browser_act",
+                json!({"action": "click: that's fine"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "device",
+                json!({"action": "tap", "args": {}}),
+                "wants to use a device: tap",
+            ),
+            (
+                "device",
+                json!({"action": "Install\nall"}),
+                "wants to use a device",
+            ),
+            // An action there isn't is no way to write on the card.
+            (
+                "device",
+                json!({"action": "read_only"}),
+                "wants to use a device",
+            ),
+            (
+                "browser_act",
+                json!({"action": "is_safe"}),
+                "wants to use Aere's browser",
+            ),
+            (
+                "secret",
+                json!({"label": "Key", "delete": " "}),
+                "wants to ask you for a secret",
+            ),
+            (
+                "automation",
+                json!({"action": "create"}),
+                "wants to use the automations: create",
+            ),
+            (
+                "secret",
+                json!({"label": "Key"}),
+                "wants to ask you for a secret",
+            ),
+            (
+                "secret",
+                json!({"delete": "/tmp/a"}),
+                "wants to delete a secret it was given",
             ),
         ] {
             let tool = format!("{OURS}{tool}");

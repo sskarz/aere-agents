@@ -2,6 +2,8 @@
 //! Command palette (⌘K): jump to any thread across projects, or run an
 //! action — app-wide or on the current thread — with its shortcut shown.
 
+mod extras;
+
 use crate::panel::Tab;
 use crate::workspace::QuoteSelection;
 use crate::workspace::{
@@ -408,6 +410,9 @@ fn build(
         .and_then(|id| store.workspace.threads.iter().find(|t| &t.id == id))
         .cloned();
     let mut groups = Vec::new();
+    let mut messages = Vec::new();
+    let beside = extras::beside(store);
+    let mut more = Vec::new();
 
     // Threads, most recent first (the workspace keeps that order).
     // Those of projects that were put away come last.
@@ -502,16 +507,6 @@ fn build(
                 },
             ));
         }
-        let id = t.id.clone();
-        items.push(entry(
-            "Open in new pane",
-            IconName::Columns2,
-            None,
-            move |v, _, cx| {
-                let id = id.clone();
-                v.store.update(cx, |s, cx| s.open_pane(id, cx));
-            },
-        ));
         if let ThreadWorkspace::Worktree { base, .. } = &t.workspace
             && !running
         {
@@ -535,14 +530,6 @@ fn build(
                     v.store.update(cx, |s, cx| s.create_pull_request(id, cx));
                 },
             ));
-            if t.pull_request.is_some() {
-                items.push(entry(
-                    "Inspect pull request / fix CI & reviews",
-                    IconName::GitPullRequest,
-                    None,
-                    |v, window, cx| v.open_pr_dialog(window, cx),
-                ));
-            }
             if t.landed {
                 let id = t.id.clone();
                 items.push(entry(
@@ -556,6 +543,14 @@ fn build(
                 ));
             }
         }
+        if t.pull_request.is_some() {
+            items.push(entry(
+                "Inspect pull request / fix CI & reviews",
+                IconName::GitPullRequest,
+                None,
+                |v, window, cx| v.open_pr_dialog(window, cx),
+            ));
+        }
         if let ThreadWorkspace::Released { tip: Some(_), .. } = &t.workspace {
             let id = t.id.clone();
             items.push(entry(
@@ -568,6 +563,7 @@ fn build(
                 },
             ));
         }
+        items.extend(extras::of_chat(store, &t, cx));
         // (A project keeps its own chat.)
         if !t.is_coordinator() {
             let id = t.id.clone();
@@ -581,6 +577,8 @@ fn build(
             }));
         }
         groups.push(("This thread".to_owned(), Rc::new(items)));
+        messages = extras::messages(&store_entity, store, &t, cx);
+        more = extras::more(&store_entity, store, &t, cx);
     }
 
     let inbox_count = crate::inbox::attention_count(store);
@@ -625,6 +623,12 @@ fn build(
             IconName::BookOpen,
             Some(Box::new(OpenPromptLibrary)),
             |v, window, cx| v.open_prompt_library(false, window, cx),
+        ),
+        entry(
+            "Select several chats",
+            IconName::ListChecks,
+            None,
+            |v, _, cx| v.picks_several(cx),
         ),
         entry(
             "Save current draft as prompt…",
@@ -718,8 +722,8 @@ fn build(
             "Toggle panel",
             IconName::PanelRight,
             Some(Box::new(TogglePanel)),
-            |v, _, cx| {
-                v.toggle_panel(cx);
+            |v, w, cx| {
+                v.toggle_panel(w, cx);
                 cx.notify();
             },
         ),
@@ -760,7 +764,7 @@ fn build(
     groups.push(("Agentloft".to_owned(), Rc::new(app)));
 
     // Projects: start a thread in one.
-    let projects: Vec<Entry> = store
+    let mut projects: Vec<Entry> = store
         .workspace
         .projects
         .iter()
@@ -779,6 +783,7 @@ fn build(
             e
         })
         .collect();
+    projects.extend(extras::pins(store));
     if !projects.is_empty() {
         groups.push(("Projects".to_owned(), Rc::new(projects)));
     }
@@ -851,5 +856,14 @@ fn build(
         })
         .collect();
     groups.push(("Themes".to_owned(), Rc::new(themes)));
+    if !more.is_empty() {
+        groups.push(("More for this thread".to_owned(), Rc::new(more)));
+    }
+    if !messages.is_empty() {
+        groups.push(("In this chat".to_owned(), Rc::new(messages)));
+    }
+    if !beside.is_empty() {
+        groups.push(("Beside this chat".to_owned(), Rc::new(beside)));
+    }
     groups
 }

@@ -919,7 +919,7 @@ impl WorkspaceView {
 }
 
 /// "Delete Chat", with "…" where the person will be asked.
-pub(super) fn title(thread: &loft_protocol::Thread) -> String {
+pub(crate) fn title(thread: &loft_protocol::Thread) -> String {
     let what = if thread.role.is_some() {
         "Thread"
     } else {

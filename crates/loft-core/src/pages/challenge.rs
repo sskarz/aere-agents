@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Bot checks and block pages: after a page loads for an agent, whether it
 //! is a bot check (Cloudflare, a captcha …) or a block page rather than the
 //! site, with advice to hand it to the user (`browser_handoff`) or stop.
@@ -399,7 +400,7 @@ fn advice(found: &Detection, url: &str, waited: Option<u64>) -> String {
     let still = waited.map_or_else(String::new, |s| format!("; still there after {s} s"));
     format!(
         "A {vendor} {} bot check is in the way on {origin} ({signal}{still}). Don't retry, \
-         reload or try to solve it yourself: call browser_handoff so the user does it (for \
+         reload or try to solve it yourself: call `handoff` so the user does it (for \
          example \"Solve the security check on {origin}\"), then carry on; or stop and tell the \
          user.",
         kind.name()
@@ -648,7 +649,7 @@ mod tests {
             signal: "title: Just a moment...".into(),
         };
         let said = advice(&check, "https://a.example/x?y", None);
-        assert!(said.contains("browser_handoff"), "{said}");
+        assert!(said.contains("`handoff`"), "{said}");
         assert!(said.contains("on https://a.example ("), "{said}");
         let waited = advice(
             &Detection {

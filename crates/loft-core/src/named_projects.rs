@@ -21,6 +21,11 @@ fn bad(text: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::BadRequest, text)
 }
 
+pub(crate) fn has_begun() -> ErrorBody {
+    let why = "a chat keeps its folder once it has begun";
+    ErrorBody::new(ErrorCode::Conflict, why)
+}
+
 /// Where a new thread works.
 pub(crate) struct Place {
     pub cwd: String,
@@ -392,10 +397,13 @@ impl Core {
                 own_copy,
             } => {
                 let _guard = self.worktree_lock.lock().await;
-                self.aside(move |core| {
-                    core.set_chat_folder(&thread_id, folder.as_deref(), own_copy)
-                })
-                .await
+                let id = thread_id.clone();
+                let look =
+                    move |core: &Self| core.place_for_chat(&thread_id, folder.as_deref(), own_copy);
+                let place = self.aside(look).await?;
+                // The chat itself moves: what is typed in it meanwhile is neither lost nor puts the folder before back.
+                self.thread_call(&id, |reply| crate::ThreadCmd::Place { place, reply })
+                    .await
             }
             _ => Err(internal("not about a project")),
         }
@@ -845,32 +853,41 @@ impl Core {
         }
     }
 
-    /// `Request::SetChatFolder`.
-    pub(crate) fn set_chat_folder(
+    /// Where a chat that hasn't begun is to work, for `Request::SetChatFolder`.
+    fn place_for_chat(
         &self,
         id: &ThreadId,
         folder: Option<&str>,
         own_copy: bool,
-    ) -> CoreResult<Response> {
-        let mut thread = self.load_thread(id)?;
+    ) -> CoreResult<Place> {
+        let thread = self.load_thread(id)?;
         let project = self.project(&thread.project_id)?;
         if !self.is_chats(&project) {
             return Err(bad("a project's threads work in the project's folders"));
         }
-        if thread.is_started() || !self.with_store(|s| s.turns(id))?.is_empty() {
-            return Err(ErrorBody::new(
-                ErrorCode::Conflict,
-                "a chat keeps its folder once it has begun",
-            ));
+        self.check_is_new(&thread)?;
+        self.place_of_chat(id, folder, own_copy)
+    }
+
+    fn check_is_new(&self, thread: &Thread) -> CoreResult<()> {
+        if thread.is_started() || !self.with_store(|s| s.turns(&thread.id))?.is_empty() {
+            return Err(has_begun());
         }
-        let place = self.place_of_chat(id, folder, own_copy)?;
-        lock(&self.pending_notes).remove(id);
-        self.say_at_start(id, place.notice.clone());
-        place.give_to(&mut thread);
-        thread.updated_at_ms = now_ms();
-        lock(&self.threads).remove(id);
-        self.save_thread(&thread)?;
-        Ok(Response::Thread { thread })
+        Ok(())
+    }
+
+    /// `thread`, as its actor has it, works in `place` from now on.
+    pub(crate) fn put_chat(&self, thread: &mut Thread, place: Place) -> CoreResult<Response> {
+        self.check_is_new(thread)?;
+        let notice = place.notice.clone();
+        let mut there = thread.clone();
+        place.give_to(&mut there);
+        there.updated_at_ms = now_ms();
+        self.save_thread(&there)?;
+        *thread = there.clone();
+        lock(&self.pending_notes).remove(&thread.id);
+        self.say_at_start(&thread.id, notice);
+        Ok(Response::Thread { thread: there })
     }
 
     /// `Request::LookAtFolder`.

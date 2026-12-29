@@ -776,3 +776,59 @@ async fn a_folder_asked_for_at_once_gets_one_project() {
     let all = home.core.with_store(|s| s.projects()).unwrap();
     assert_eq!(all.len(), 2, "{all:?}");
 }
+
+/// The words that wait for the folder are kept as the chat's draft at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_typed_while_a_chat_moves_is_kept() {
+    let home = Home::new();
+    let folders = [home.folder("one"), home.folder("two")];
+    let chat = home.chat(None, false).await;
+    for n in 0..40 {
+        let (folder, text) = (&folders[n % 2], format!("words {n}"));
+        let moves = Request::SetChatFolder {
+            thread_id: chat.id.clone(),
+            folder: Some(folder.clone()),
+            own_copy: false,
+        };
+        let types = Request::SetDraft {
+            thread_id: chat.id.clone(),
+            text: text.clone(),
+        };
+        let (moving, typing) = (home.core.clone(), home.core.clone());
+        let moving = tokio::spawn(async move { moving.handle(moves).await });
+        let typing = tokio::spawn(async move { typing.handle(types).await });
+        moving.await.unwrap().unwrap();
+        typing.await.unwrap().unwrap();
+        let now = home.now(&chat.id);
+        assert_eq!(now.folder.as_ref(), Some(folder));
+        assert_eq!(&now.cwd, folder);
+        assert_eq!(now.draft, Some(text));
+    }
+}
+
+/// Another window sends while this one asks for a copy: the message was let through for the folder before.
+#[tokio::test]
+async fn a_message_on_its_way_never_begins_beside_the_copy_that_was_asked_for() {
+    let home = Home::new();
+    let folder = home.repo("one");
+    let chat = home.chat(Some(&folder), false).await;
+    let copy = Request::SetChatFolder {
+        thread_id: chat.id.clone(),
+        folder: Some(folder),
+        own_copy: true,
+    };
+    home.core.handle(copy).await.unwrap();
+    let sent = (home.core).thread_call(&chat.id, |reply| crate::ThreadCmd::SendMessage {
+        message: crate::thread::Outgoing {
+            text: "hello".into(),
+            ..Default::default()
+        },
+        by_person: true,
+        reply,
+    });
+    let err = sent.await.unwrap_err();
+    assert!(err.message.contains("Send it once more"), "{err:?}");
+    assert!(thread_snapshot(&home.core, &chat.id).1.is_empty());
+    let there = home.say(&chat.id, "hello").await;
+    assert!(matches!(there.workspace, ThreadWorkspace::Worktree { .. }));
+}

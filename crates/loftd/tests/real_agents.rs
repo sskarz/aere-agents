@@ -851,12 +851,182 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
     }
 }
 
+/// The three whose programs are there; `AERE_ONLY` names one of them.
+fn agents() -> Vec<Arc<dyn Harness>> {
+    let only = std::env::var("AERE_ONLY").ok();
+    let agents: [Arc<dyn Harness>; 3] = [
+        Arc::new(loft_harness_codex::CodexHarness),
+        Arc::new(loft_harness_claude::ClaudeHarness),
+        Arc::new(loft_harness_acp::AcpHarness::opencode()),
+    ];
+    let wanted = |agent: &Arc<dyn Harness>| {
+        let id = agent.id();
+        only.as_ref().is_none_or(|only| only == id.as_str())
+    };
+    agents.into_iter().filter(wanted).collect()
+}
+
+/// A chat with an agent in a project, through the engine.
+struct Chat {
+    computer: Computer,
+    daemon: loftd::Daemon,
+    app: loft_client::Client,
+    coming: tokio::sync::mpsc::UnboundedReceiver<loft_client::ClientEvent>,
+    project: loft_protocol::ProjectId,
+    harness: loft_protocol::HarnessId,
+    thread: Option<loft_protocol::ThreadId>,
+}
+
+impl Chat {
+    async fn in_a_project(
+        agent: Arc<dyn Harness>,
+        devices: Vec<Arc<dyn loft_core::devices::Backend>>,
+    ) -> Self {
+        use loft_protocol::*;
+        let harness = agent.id();
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let paths = loft_config::Paths::new(computer.path("engine"));
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
+        // No browser is started.
+        let mut config = format!(
+            "[browser]\nexecutable = {}\n[harness.{}.env]\n",
+            json!(computer.path("no-browser")),
+            harness.as_str()
+        );
+        for (name, value) in &computer.env {
+            config += &format!("{} = {}\n", json!(name), json!(value));
+        }
+        std::fs::write(paths.config_file(), config).unwrap();
+        let daemon = loftd::Daemon::start(loftd::DaemonOptions {
+            paths: paths.clone(),
+            harnesses: vec![agent],
+            capture_login_env: false,
+            check_agent_updates: false,
+            mcp_bridge: Some(loft_core::McpBridge {
+                exe: env!("CARGO_BIN_EXE_agentloftd").into(),
+                home: paths.home.clone(),
+            }),
+            web_bundle: None,
+            door: None,
+            device_backends: Some(devices),
+        });
+        let daemon = daemon.await.unwrap();
+        let app = loft_client::Client::connect(&paths, ClientKind::Test, "app").await;
+        let (app, coming) = app.unwrap();
+        let path = computer.text("project");
+        let add = Request::AddProject { path, name: None };
+        let Response::Project { project } = app.request(add).await.unwrap() else {
+            panic!()
+        };
+        Self {
+            computer,
+            daemon,
+            app,
+            coming,
+            project: project.id,
+            harness,
+            thread: None,
+        }
+    }
+
+    /// Its first message starts it: what the project has by then, it has.
+    async fn start(&mut self) -> loft_protocol::ThreadId {
+        use loft_protocol::*;
+        let create = Request::CreateThread {
+            project_id: self.project.clone(),
+            harness: self.harness.clone(),
+            title: None,
+        };
+        let Response::Thread { thread } = self.app.request(create).await.unwrap() else {
+            panic!()
+        };
+        self.app.subscribe(Topic::Thread(thread.id.clone()));
+        // The person is asked, not a model of Codex's. (OpenCode has no such mode.)
+        if self.harness.as_str() != "opencode" {
+            let mode = Request::SetPermissionMode {
+                thread_id: thread.id.clone(),
+                mode: Some(PermissionMode::AcceptEdits),
+                id: None,
+                agent: None,
+            };
+            self.app.request(mode).await.unwrap();
+        }
+        self.thread = Some(thread.id.clone());
+        thread.id
+    }
+
+    /// One turn, in which the person allows whatever they are asked, and what
+    /// happened in it.
+    async fn turn(&mut self) -> (Turn, Vec<String>) {
+        use loft_client::ClientEvent;
+        use loft_protocol::{Event, Request};
+        let thread = match self.thread.clone() {
+            Some(thread) => thread,
+            None => self.start().await,
+        };
+        {
+            let mut turn = self.computer.model.turn.lock().unwrap();
+            (turn.made, turn.heard) = (None, String::new());
+        }
+        let send = Request::SendMessage {
+            thread_id: thread.clone(),
+            text: "go".into(),
+            attachments: vec![],
+        };
+        self.app.request(send).await.unwrap();
+        let mut seen = vec![];
+        let mut mine = None;
+        let turn = async {
+            loop {
+                let ClientEvent::Event { event, .. } = self.coming.recv().await.unwrap() else {
+                    continue;
+                };
+                seen.push(format!("{event:?}"));
+                match event.event {
+                    Event::RequestOpened { request } => {
+                        let yes = Request::RespondRequest {
+                            thread_id: thread.clone(),
+                            request_id: request.id,
+                            decision: DecisionKind::AllowOnce,
+                            reply: None,
+                        };
+                        self.app.request(yes).await.unwrap();
+                    }
+                    Event::TurnStarted { turn } => mine = Some(turn.id),
+                    // (The turn before may be said once more, with its changes.)
+                    Event::TurnUpdated { turn }
+                        if turn.status.is_terminal() && mine.as_ref() == Some(&turn.id) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let ended = tokio::time::timeout(HUNG, turn).await;
+        let name = self.harness.as_str();
+        assert!(ended.is_ok(), "{name}: the turn hangs: {seen:#?}");
+        let mut turn = self.computer.model.turn.lock().unwrap();
+        let count = turn.count;
+        let turn = std::mem::replace(
+            &mut *turn,
+            Turn {
+                count,
+                ..Turn::default()
+            },
+        );
+        (turn, seen)
+    }
+}
+
 /// A tool the person gave a project, through the engine: the agent finds it,
 /// uses it, and never comes near its key.
 #[tokio::test]
 #[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
 async fn an_agent_uses_a_project_s_tool() {
-    use loft_client::{Client, ClientEvent};
     use loft_protocol::*;
     const KEY: &str = "echidna-key";
     /// Gives what it was asked, and whether it has its key.
@@ -879,123 +1049,30 @@ async fn an_agent_uses_a_project_s_tool() {
             console.log(JSON.stringify({ jsonrpc: '2.0', id, ...said }));
         });
     "#;
-    let only = std::env::var("AERE_ONLY").ok();
-    let agents: [Arc<dyn Harness>; 3] = [
-        Arc::new(loft_harness_codex::CodexHarness),
-        Arc::new(loft_harness_claude::ClaudeHarness),
-        Arc::new(loft_harness_acp::AcpHarness::opencode()),
-    ];
-    for agent in agents {
-        let id = agent.id();
-        let name = id.as_str();
-        if only.as_ref().is_some_and(|only| only != name) {
-            continue;
-        }
-        let (mut computer, model) = Computer::new().await;
-        codex_settings(&mut computer, &model);
-        claude_settings(&mut computer, &model);
-        opencode_settings(&mut computer, &model, "project", json!({}));
-        std::fs::write(computer.path("person").join("server.js"), SERVER).unwrap();
-        let paths = loft_config::Paths::new(computer.path("engine"));
-        std::fs::create_dir_all(paths.private_dir()).unwrap();
-        // No browser is started.
-        let mut config = format!(
-            "[browser]\nexecutable = {}\n[harness.{name}.env]\n",
-            json!(computer.path("no-browser"))
-        );
-        for (name, value) in &computer.env {
-            config += &format!("{} = {}\n", json!(name), json!(value));
-        }
-        std::fs::write(paths.config_file(), config).unwrap();
-        let daemon = loftd::Daemon::start(loftd::DaemonOptions {
-            paths: paths.clone(),
-            harnesses: vec![agent],
-            capture_login_env: false,
-            check_agent_updates: false,
-            mcp_bridge: Some(loft_core::McpBridge {
-                exe: env!("CARGO_BIN_EXE_agentloftd").into(),
-                home: paths.home.clone(),
-            }),
-            web_bundle: None,
-            door: None,
-            device_backends: Some(vec![]),
-        });
-        let daemon = daemon.await.unwrap();
-        let app = Client::connect(&paths, ClientKind::Test, "app").await;
-        let (app, mut coming) = app.unwrap();
-        let path = computer.text("project");
-        let add = Request::AddProject { path, name: None };
-        let Response::Project { project } = app.request(add).await.unwrap() else {
-            panic!()
-        };
+    for agent in agents() {
+        let mut chat = Chat::in_a_project(agent, vec![]).await;
+        let name = chat.harness.clone();
+        let server = chat.computer.path("person").join("server.js");
+        std::fs::write(server, SERVER).unwrap();
         let draft = ToolDraft {
             id: uuid(),
             name: "Wombats".into(),
-            target: format!("node '{}'", computer.text("person/server.js")),
+            target: format!("node '{}'", chat.computer.text("person/server.js")),
             keys: vec![ToolKey {
                 name: "TOKEN".into(),
                 value: Some(SecretString::new(KEY)),
             }],
         };
         let save = Request::ChangeProjectContext {
-            project_id: project.id.clone(),
+            project_id: chat.project.clone(),
             change: ContextChange::SaveTool { draft },
         };
-        app.request(save).await.unwrap();
-        let create = Request::CreateThread {
-            project_id: project.id,
-            harness: id.clone(),
-            title: None,
-        };
-        let Response::Thread { thread } = app.request(create).await.unwrap() else {
-            panic!()
-        };
-        app.subscribe(Topic::Thread(thread.id.clone()));
-        // The person is asked, not a model of Codex's. (OpenCode has no such mode.)
-        if name != "opencode" {
-            let mode = Request::SetPermissionMode {
-                thread_id: thread.id.clone(),
-                mode: Some(PermissionMode::AcceptEdits),
-                id: None,
-                agent: None,
-            };
-            app.request(mode).await.unwrap();
-        }
-        computer.calls(
+        chat.app.request(save).await.unwrap();
+        chat.computer.calls(
             &["_brush_wombat", "exec", "execute"],
             json!({ "word": "quokka" }),
         );
-        let send = Request::SendMessage {
-            thread_id: thread.id.clone(),
-            text: "go".into(),
-            attachments: vec![],
-        };
-        app.request(send).await.unwrap();
-        let mut seen = vec![];
-        let turn = async {
-            loop {
-                let ClientEvent::Event { event, .. } = coming.recv().await.unwrap() else {
-                    continue;
-                };
-                seen.push(format!("{event:?}"));
-                match event.event {
-                    Event::RequestOpened { request } => {
-                        let yes = Request::RespondRequest {
-                            thread_id: thread.id.clone(),
-                            request_id: request.id,
-                            decision: DecisionKind::AllowOnce,
-                            reply: None,
-                        };
-                        app.request(yes).await.unwrap();
-                    }
-                    Event::TurnUpdated { turn } if turn.status.is_terminal() => return,
-                    _ => {}
-                }
-            }
-        };
-        let ended = tokio::time::timeout(HUNG, turn).await;
-        assert!(ended.is_ok(), "{name}: the turn hangs: {seen:#?}");
-        let turn = std::mem::take(&mut *computer.model.turn.lock().unwrap());
+        let (turn, seen) = chat.turn().await;
         assert!(
             turn.heard.contains("quokka brushed, true"),
             "{name}: {}, {:?}, {seen:#?}",
@@ -1004,7 +1081,62 @@ async fn an_agent_uses_a_project_s_tool() {
         );
         assert!(!turn.told.contains(KEY), "{name}");
         assert!(!seen.iter().any(|event| event.contains(KEY)), "{name}");
-        daemon.shutdown().await;
+        chat.daemon.shutdown().await;
+    }
+}
+
+/// One tool stands for many actions, and what they take is told only when it
+/// is asked for: the agents pass on both, also those whose commands can't
+/// reach the engine from their sandbox (Codex).
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_uses_one_tool_for_many_actions() {
+    use loft_core::devices::Backend;
+    use loft_core::devices::fake::{FakeBackend, FakeEvent};
+    for agent in agents() {
+        let quick = Duration::from_millis(1);
+        let phone = Arc::new(FakeBackend::new(loft_protocol::DevicePlatform::Ios, quick));
+        let devices: Vec<Arc<dyn Backend>> = vec![phone.clone()];
+        let mut chat = Chat::in_a_project(agent, devices).await;
+        let name = chat.harness.clone();
+        let id = phone.id().to_string();
+        let mut was_told = false;
+        for (tool, input, gives) in [
+            ("_device", json!({ "action": "help" }), "boot {id}"),
+            (
+                "_device",
+                json!({ "action": "boot", "args": { "id": id } }),
+                "running",
+            ),
+            (
+                "_device",
+                json!({ "action": "tap", "args": { "id": id, "x": 1 } }),
+                "tap needs `y`",
+            ),
+            (
+                "_browser_act",
+                json!({ "action": "help", "args": { "about": "click" } }),
+                "double click",
+            ),
+        ] {
+            chat.computer.calls(&[tool, "exec", "execute"], input);
+            let (turn, seen) = chat.turn().await;
+            assert!(
+                turn.heard.contains(gives),
+                "{name}, {gives}: {}, {:?}, {seen:#?}",
+                turn.heard,
+                turn.shown
+            );
+            // What keeps the person safe is with the tools from the start.
+            // (Codex's model looks tools up, and reads it with them then.)
+            let is_told = turn.told.contains("Never solve a captcha");
+            assert!(is_told || name.as_str() == "codex", "{name}");
+            // Before the first help, nothing had told it what a tap takes.
+            let knew = turn.told.contains("hold_ms");
+            assert_eq!(knew, std::mem::replace(&mut was_told, true), "{name}");
+        }
+        assert_eq!(phone.log(), [FakeEvent::Boot], "{name}");
+        chat.daemon.shutdown().await;
     }
 }
 

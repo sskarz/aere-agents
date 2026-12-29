@@ -273,11 +273,15 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 
 ## Only what today's app has
 
-### 34. The first look: `crates/loft-ui`
+### 34. Only what today's app has, at first look
 
-- What came with agentloft and today's app lacks doesn't show by itself (`docs/parity.md`, "Seen without looking for them"): the panel's tabs for files, changes, terminal, browser and device, worktree pickers, the microphone and the rest of that list.
-- One switch in Settings, `[ui] extras`, brings it back. The command bar and the keys reach all of it either way, and no code goes.
-- **Changeable:** the owner was told, and hasn't said yes or no yet.
+- **Rows:** `parity.md`, "In the Rust app, not in today's", the first list. One switch, `[ui] extras`, Settings ▸ General ▸ "Show all tools", off unless the person turns it on.
+- **Easy to turn back.** That these are hidden was picked for a first look like today's app, not asked for by the owner, who was told and hasn't said yes or no yet. No code went away: with `extras: true` in `UiConfig`'s `Default` (`loft-config/src/lib.rs`) everything shows again, for everyone.
+- **Off:** a chat's side panel is there once something was opened in it, and goes with its last tab; under an answer there is only whether it stopped or failed, and Retry for a message that never got to the agent; no ticks, pickers for worktree and branch (a new chat that gets a worktree still says so, with its branch), Merge, Create PR or clean-up offers, pull request mark, details, microphone, pins; "More" in a thread's menu; Shift-click picks one row. The suggested next message has a switch of its own, which is off too.
+- **Everything is in the command bar** (`ui/palette.rs`, `ui/palette/extras.rs`), and its key still works. What stands under an earlier answer goes by the message there ("Fork after: …", which goes on with the same agent, "Copy the answer to: …", "Undo back to before: …"). In a phone's browser a button in the chat's header opens it. What is built from now on and isn't in today's app asks `theme::extras(cx)` before it shows by itself, and has an entry there.
+- **Stays, since today's app has it:** Hand to and Merge into in a project's thread menu (there "Bring In…"), the thread's folder in the file manager, the folder line of a chat outside projects, "Try again".
+- **Beware:** Settings ▸ Worktrees ▸ "Ask" asks by the picker. While that is hidden a new chat works in the project's folder unless the command bar says otherwise.
+- **Left as it was:** "Needs you", nested forks, the low-usage card, a row dragged beside a chat.
 
 ## Little, and never steering
 
@@ -285,9 +289,9 @@ The owner's rule (12-29): nothing of ours makes an agent behave in a certain way
 
 ### 44. What every chat carries: `crates/loftd/src/mcp*.rs`, `docs/agent-tools.md`
 
-- agentloft's own tools are still given to every chat: 54 of them, about 13,500 tokens, and 1,125 of notes. Today's app carries about 1,480 in a plain chat.
-- The browser as two tools, a script and an act, and the handoff to the person; the rest stays callable inside the engine. Devices only as a line about the command line `agent-device`, while one is open. Automations and secrets as one short tool each, or only when asked for.
-- **Done when** a test holds each kind of chat to a limit of tokens, as `ContextBudgetUnitTests` does in today's app.
+- **Built.** agentloft's 54 tools, about 13,500 tokens and 1,125 of notes in every chat, are seven of about 950 and 50 ([agent-tools.md](agent-tools.md#ours-or-agentlofts)). Today's app carries about 1,480 in a plain chat, all in all.
+- What an action takes is told when it is asked for. A test holds the list to its limit.
+- Not tried: a real model with them. The programs of Codex, Claude Code and OpenCode are, with a stand-in for the model.
 
 ## New in today's app meanwhile
 
@@ -358,6 +362,21 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Owed:** from the first folded note until a turn of the coordinator's told the person, over a restart too; a turn that failed keeps it owed without asking again at once. When the last thread ends with nothing said, the newest folded answer unfolds, without another turn; only when there is none is the coordinator woken.
 - After 10 minutes with some still at work one note, not while the person is away. A failure, or a thread that is stuck, is told at once. Away and all done: one notification.
 - **Done when** the cases of `testThePersonHearsOnceWhenTheWorkIsDone`, `testAStuckThreadIsToldAtOnce`, `testAwayModeCatchesUpOnceAndQuestionsStillNotify`, `ProjectNoteLineUnitTests` and `PhoneChatRowsTests` have their like here.
+
+## What today's Mac app still needs
+
+What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.
+
+- **Undo says what else goes** (piece 29): when the agent of a deleted chat deletes its own copy of it once Undo is over, the line says so: "Deleted “x”. Codex deletes its own copy too." Only when that is really so.
+- **A question that only sounds like ours** (piece 24; the iPhone app too): the engine marks its own request for a secret with `isStored` (`aere-wire/src/question.rs`). Only then may the first line look like a place where the secret goes; an agent's own hidden question says that it goes to the agent.
+
+## To try when the two are compared
+
+From today's apps, for whoever compares:
+
+- **A chat follows its end until the reader moves it up** (aere-browser PR 456, bugs-and-lessons #2486): after that no broken line, question, failed message or new text pulls the reader down.
+- **On the phone** (PR 456): Allow and Don't Allow are there at once; a request that was cut can't be allowed there, so `isCut` and the whole text keep being sent. Face ID before allowing is the phone's own switch: the engine never counts on it.
+- **The working mark** is the ink trail "Paper Feed" on the Mac and the phone: the pen stays at the right, the paper slides, it rests while something waits for the person and stands still with Reduce Motion.
 
 ## Later
 

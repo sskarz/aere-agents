@@ -201,8 +201,8 @@ pub(super) fn origin_of(url: &str) -> String {
 /// The tool that hands a tab over this way.
 fn tool_of(kind: HandoffKind) -> &'static str {
     match kind {
-        HandoffKind::Handoff => "browser_handoff",
-        HandoffKind::Demonstrate => "browser_demonstrate",
+        HandoffKind::Handoff => "handoff",
+        HandoffKind::Demonstrate => "demonstrate",
     }
 }
 
@@ -234,10 +234,10 @@ impl Browser {
         }
         if agent.read_only && !command.allowed_read_only() {
             return Err(BrowserError::Blocked(format!(
-                "this tab is read-only, so `{}` is refused. Read it with browser_snapshot, \
-                 browser_screenshot, browser_eval or browser_scroll; clicking, typing and \
+                "this tab is read-only, so `{}` is refused. `snapshot`, `screenshot`, \
+                 `eval` and `scroll` work; clicking, typing and \
                  navigating are off. To act on a page, open a tab without `read_only` \
-                 (browser_tabs new).",
+                 (`tabs`, action `new`).",
                 command.action()
             )));
         }
@@ -249,7 +249,7 @@ impl Browser {
         {
             return Err(BrowserError::Blocked(format!(
                 "the tab is at {}, where you may not use it: {reason}. Navigate it back \
-                 inside its allowed origins first (browser_navigate or browser_back). The \
+                 inside its allowed origins first (`navigate` or `back`). The \
                  person may take a tab anywhere; you may not.",
                 origin_of(&url)
             )));
@@ -268,8 +268,8 @@ impl Browser {
             origins::Decision::Allowed { .. } => Ok(()),
             origins::Decision::Refused(reason) => Err(BrowserError::Blocked(format!(
                 "{reason}. Ask the user before going anywhere else. A tab's allowed origins are \
-                 fixed when it opens: for others, open a new tab with browser_tabs new and \
-                 `allowed_origins`."
+                 fixed when it opens: for others, open a new tab with `tabs`, action \
+                 `new`, and `allowed_origins`."
             ))),
         }
     }

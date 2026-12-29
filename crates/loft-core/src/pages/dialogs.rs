@@ -52,7 +52,7 @@ impl Dialog {
     /// Why a command can't run while it is open.
     pub fn blocking(&self) -> String {
         format!(
-            "The page shows a {} dialog and is paused until it is answered: call browser_dialog \
+            "The page shows a {} dialog and is paused until it is answered with `dialog` \
              (accept: true or false). dialog: {}",
             self.kind,
             self.json()
@@ -277,7 +277,7 @@ mod tests {
             dialog.json(),
             json!({ "type": "prompt", "message": "Your name?", "default": "Ada" })
         );
-        assert!(dialog.blocking().contains("browser_dialog"));
+        assert!(dialog.blocking().contains("`dialog`"));
         assert!(Dialog::default_answer("alert"));
         assert!(!Dialog::default_answer("confirm"));
     }

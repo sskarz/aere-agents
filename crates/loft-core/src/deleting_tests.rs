@@ -651,6 +651,41 @@ async fn what_an_agent_keeps_is_said_once() {
     );
 }
 
+/// Only what is known, and true of every copy that there is.
+#[tokio::test]
+async fn it_is_said_before_that_the_agents_own_goes_too() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let fake = HarnessId(HarnessId::FAKE.into());
+    let id = machine.chat(&core, &project, "hello").await;
+    let first = delete(&core, chat(&id), true).await;
+    assert!(first.deleters.is_empty(), "nobody knows yet");
+    ends(&core, &project).await;
+    drop(core.deleting.asks.lock().await);
+    // From then on it is known.
+    let id = machine.chat(&core, &project, "hello").await;
+    let second = delete(&core, chat(&id), true).await;
+    assert_eq!(second.deleters, std::slice::from_ref(&fake));
+    undo(&core, &second).await.unwrap();
+    // Another chat goes on with the same one: it stays.
+    let other = machine.chat(&core, &project, "hello").await;
+    let session = core.load_thread(&id).unwrap().native_session_id;
+    let mut thread = core.load_thread(&other).unwrap();
+    thread.native_session_id = session;
+    thread.harness_sessions.clear();
+    core.commit(vec![Event::ThreadUpdated { thread }]).unwrap();
+    let third = delete(&core, chat(&id), true).await;
+    assert!(third.deleters.is_empty());
+    ends(&core, &project).await;
+    drop(core.deleting.asks.lock().await);
+    assert_eq!(machine.asked().len(), 1);
+    // One that can't any more.
+    core.deleting_saved(|saved| (saved.keeps.insert(fake.to_string(), true), true));
+    let last = delete(&core, chat(&other), true).await;
+    assert_eq!((last.deleters, last.keepers), (vec![], vec![fake]));
+}
+
 #[tokio::test]
 async fn an_agent_that_doesnt_start_is_asked_three_times() {
     let machine = Machine::new();

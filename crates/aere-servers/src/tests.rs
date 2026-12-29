@@ -480,7 +480,8 @@ mod programs {
     }
 }
 
-/// What npm puts beside a program: a script that isn't one, for Windows.
+/// What npm puts beside a program: a script that isn't one, for Windows. It is asked one thing at a time, since a batch file that reads a line
+/// takes every line that waits already.
 #[cfg(windows)]
 #[test]
 fn a_tool_may_be_a_batch_file() {
@@ -488,11 +489,10 @@ fn a_tool_may_be_a_batch_file() {
     let script = [
         "@echo off",
         "set /p a=",
-        r#"echo {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+        r#"echo {"jsonrpc":"2.0","id":1,"result":{}}"#,
         "set /p b=",
+        r#"echo {"jsonrpc":"2.0","id":2,"result":{}}"#,
         "set /p c=",
-        r#"echo {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"one"}]}}"#,
-        "set /p d=",
     ];
     std::fs::write(dir.path().join("some-tool.cmd"), script.join("\r\n")).unwrap();
     let launch = Launch::Program {
@@ -503,8 +503,12 @@ fn a_tool_may_be_a_batch_file() {
         folder: None,
     };
     let env = std::env::vars().collect();
-    let found = check("Tool", launch, &env, None, LONG, &Stop::default());
-    assert_eq!(found.tools, ["one"], "{found:?}");
+    let (hooks, heads) = hooks(None);
+    let server = Server::open("Tool", launch, &env, hooks);
+    for id in [1, 2] {
+        server.say(call(id));
+        assert_eq!(heads.line()["id"], id);
+    }
 }
 
 // A web address.

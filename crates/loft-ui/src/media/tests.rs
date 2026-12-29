@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-use super::text::{Growing, is_too_much, read};
+use super::text::{Growing, is_too_much, lines, read};
 use super::*;
 
 /// The Markdown with its comments as `{words|address}`.
@@ -338,10 +338,107 @@ fn code_takes_no_answer_its_pictures() {
         format!("$$\n```\n$$\n{slow}"),
         format!("```\na\n```\n{slow}"),
         format!("``` `a`\n{slow}"),
+        format!("~~~\r~~~\n{slow}"),
+        format!("<div>\n\u{a0}\n```\n\n{slow}"),
+        format!("```\n```\u{a0}\n```\n{slow}"),
+        format!("\u{feff}```\n```\n{slow}"),
+        format!("a\n<x>\n```\n\n~~~\n```\n{slow}"),
+        // A line that only looks empty.
+        format!("{}\n\u{a0}\n", "[".repeat(29)).repeat(1_500),
+        format!("{}\n\u{c}\n", "[".repeat(29)).repeat(1_500),
     ] {
-        assert!(is_too_much(&not), "{:?}", &not[..20]);
+        assert!(
+            is_too_much(&not),
+            "{:?}",
+            not.chars().take(20).collect::<String>()
+        );
     }
     assert!(!is_too_much(&format!("```\n{slow}")));
+}
+
+/// No line is taken for code that the parser reads as words: it would not be counted.
+#[test]
+fn what_counts_as_code_is_code_for_the_parser() {
+    use markdown::mdast::Node;
+    fn codes(node: &Node, all: &mut Vec<std::ops::Range<usize>>) {
+        if let (Node::Code(_), Some(at)) = (node, node.position()) {
+            all.push(at.start.offset..at.end.offset);
+        }
+        let children = node.children().into_iter().flatten();
+        children.for_each(|child| codes(child, all));
+    }
+    const PARTS: [&str; 42] = [
+        "```\n",
+        "```\n",
+        "~~~\n",
+        "````\n",
+        "  ```\n",
+        "   ```\n",
+        "    ```\n",
+        "```rust\n",
+        "```",
+        "~~~",
+        "- ```\n",
+        "> ```\n",
+        "> a\n",
+        "- a\n",
+        "  a\n",
+        "1. b\n",
+        "    c\n",
+        "  - x\n",
+        "a\n",
+        "\n",
+        "\n",
+        "<div>\n",
+        "\t<div>\n",
+        "<x>\n",
+        "> <x>\n",
+        "<pre>\n",
+        "<!-- \n",
+        "-->\n",
+        "$$\n",
+        "| a |\n",
+        "|---|\n",
+        "[a]: b\n",
+        "[^a]: x\n",
+        "\r",
+        "\r\n",
+        "\u{a0}",
+        "\u{a0}\n",
+        "\u{feff}",
+        "\t",
+        "\u{c}\n",
+        "\0",
+        "\u{b}",
+    ];
+    let mut seed = 5_u64;
+    let mut next = |most: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % most
+    };
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    let mut found = 0;
+    for n in 0..30_000 {
+        let start = if n % 9 == 0 { "\u{feff}" } else { "" };
+        let parts: String = (0..7).map(|_| PARTS[next(PARTS.len())]).collect();
+        let text = format!("{start}{parts}");
+        let mut all = Vec::new();
+        codes(&markdown::to_mdast(&text, &options).unwrap(), &mut all);
+        let mut at = 0;
+        for (line, is_code) in lines(&text) {
+            let begins = at + line.len() - line.trim_start().len();
+            let ends = at + line.trim_end().len();
+            at += line.len();
+            if is_code && ends > begins {
+                let is_real = |code: &std::ops::Range<_>| code.start <= begins && ends <= code.end;
+                assert!(all.iter().any(is_real), "{text:?} {line:?}");
+                found += 1;
+            }
+        }
+    }
+    assert!(found > 10_000, "{found}");
 }
 
 /// An answer comes word by word: what is shown goes on where it was, only its last block is read again, and at the end it is what it is when
