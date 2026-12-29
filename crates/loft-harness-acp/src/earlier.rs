@@ -44,7 +44,16 @@ pub(crate) fn list(
         }
         Some(chat)
     });
-    Ok(page(chats, &answer["nextCursor"]))
+    let mut page = page(chats, &answer["nextCursor"]);
+    page.deletes_copies = deletes(&init);
+    Ok(page)
+}
+
+/// Whether it says that it deletes chats. Not only named: `false` and `null`
+/// are a no.
+pub(crate) fn deletes(init: &Value) -> bool {
+    let can = init.pointer("/agentCapabilities/sessionCapabilities/delete");
+    can.is_some_and(Value::is_object)
 }
 
 pub(crate) fn read(
@@ -177,6 +186,23 @@ mod tests {
         assert_eq!(asked[1]["method"], "session/list");
         assert_eq!(asked[1]["params"], json!({ "cursor": "m" }));
         assert_eq!(asked.len(), 2);
+        assert!(!page.deletes_copies);
+    }
+
+    #[test]
+    fn it_says_whether_it_deletes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for (delete, does) in [
+            (json!({}), true),
+            (json!(null), false),
+            (json!(false), false),
+        ] {
+            let can = json!({ "sessionCapabilities": { "list": {}, "delete": delete } });
+            let answer = json!({ "id": 1, "result": { "sessions": [] } });
+            let program = stand_in(dir.path(), &[hello(can), vec![answer]]);
+            let page = list(&AcpHarness::opencode(), &env(), Some(program), None).unwrap();
+            assert_eq!(page.deletes_copies, does, "{delete}");
+        }
     }
 
     #[test]

@@ -249,6 +249,15 @@ impl AppStore {
             .flat_map(|(_, deletion)| deletion.keepers.clone())
             .collect();
         keepers.dedup();
+        // (One line for all of them: only what is true of each.)
+        let mut deleters = Vec::new();
+        if gone
+            .iter()
+            .all(|(_, deletion)| !deletion.deleters.is_empty())
+        {
+            let all = gone.iter().flat_map(|(_, deletion)| &deletion.deleters);
+            deleters.extend(all.cloned());
+        }
         let copies_kept = gone.iter().map(|(_, deletion)| deletion.copies_kept).sum();
         let called: Vec<_> = gone.iter().map(|(one, _)| one.called.clone()).collect();
         let copies = gone.iter().flat_map(|(one, _)| &one.takes.loses.copies);
@@ -267,7 +276,7 @@ impl AppStore {
         };
         let entry = Gone {
             id: id.clone(),
-            line: words::line(&called, copies_kept, &keepers),
+            line: words::line(&called, copies_kept, &keepers, &deleters),
             until: cx.background_executor().now() + Duration::from_millis(undo_ms),
             copies: copies.collect(),
             was,

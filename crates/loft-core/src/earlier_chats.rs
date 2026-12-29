@@ -198,7 +198,10 @@ impl Core {
             listed.clear();
         }
         listed.extend((page.chats.iter()).map(|chat| (chat.id.clone(), chat.clone())));
-        page.deletes_copies = !self.keeps_chats(harness);
+        if page.deletes_copies {
+            self.can_delete_chats(harness);
+        }
+        page.deletes_copies = self.deletes_chats(harness);
         Ok(page)
     }
 

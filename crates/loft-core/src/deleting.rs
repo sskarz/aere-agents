@@ -506,6 +506,42 @@ impl Core {
         said.unwrap_or_else(|| self.harness(agent).is_some_and(|it| it.keeps_chats()))
     }
 
+    /// Whether `agent` is asked to delete its own copies, and known to do it.
+    pub(crate) fn deletes_chats(&self, agent: &HarnessId) -> bool {
+        let said = self.deleting_saved(|saved| (saved.keeps.get(agent.as_str()).copied(), false));
+        let Some(harness) = self.harness(agent) else {
+            return false;
+        };
+        harness_config(&self.config(), agent).enabled
+            && said.map_or(harness.deletes_chats(), |keeps| !keeps)
+    }
+
+    /// `agent` says that it can delete its own copies.
+    pub(crate) fn can_delete_chats(&self, agent: &HarnessId) {
+        self.deleting_saved(|saved| {
+            let was = saved.keeps.insert(agent.to_string(), false);
+            ((), was != Some(false))
+        });
+    }
+
+    /// The agents of these chats, if every one of them deletes its own
+    /// copies: none that another chat goes on with.
+    fn deleters(&self, threads: &[Thread]) -> CoreResult<Vec<HarnessId>> {
+        let goes: BTreeSet<_> = threads.iter().flat_map(sessions_of).collect();
+        let all = self.with_store(|s| s.threads_and_aside())?;
+        let stay = all.iter().filter(|t| threads.iter().all(|g| g.id != t.id));
+        if stay.flat_map(sessions_of).any(|one| goes.contains(&one)) {
+            return Ok(Vec::new());
+        }
+        let agents: BTreeSet<_> = goes.into_iter().map(|(agent, _)| agent).collect();
+        let mut deleters: Vec<_> = agents.into_iter().map(HarnessId).collect();
+        if !deleters.iter().all(|agent| self.deletes_chats(agent)) {
+            return Ok(Vec::new());
+        }
+        deleters.sort_by_key(harness_display);
+        Ok(deleters)
+    }
+
     fn kept_dir(&self) -> PathBuf {
         match &self.opts().paths {
             Some(paths) => paths.kept_dir(),
@@ -670,6 +706,7 @@ impl Core {
         let copies = told.copies;
         let copies_kept = copies.iter().filter(|c| keep || c.always_kept).count() as u32;
         let keepers = self.keepers(&doom.threads);
+        let deleters = self.deleters(&doom.threads)?;
         let new = match what {
             Doomed::Coordinator { .. } => {
                 let agent = doom.threads[0].harness.clone();
@@ -732,6 +769,7 @@ impl Core {
                 undo_ms: self.opts().undo_wait.as_millis() as u64,
                 copies_kept,
                 keepers,
+                deleters,
             },
         })
     }

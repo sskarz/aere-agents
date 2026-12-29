@@ -561,6 +561,11 @@ pub trait Harness: Send + Sync + 'static {
     fn keeps_chats(&self) -> bool {
         true
     }
+    /// Whether the agent is known to delete its own copy when it is asked
+    /// to. Unknown is `false` here too.
+    fn deletes_chats(&self) -> bool {
+        false
+    }
     /// Have the agent delete its own copies of chats (`native_session_id`),
     /// through what it has for that: its files are never touched. Blocking
     /// (starts the CLI once). For each whether it did, also when it had none
