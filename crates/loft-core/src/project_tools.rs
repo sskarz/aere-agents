@@ -9,13 +9,13 @@
 
 use crate::agent_limits::{one_line, thread_level, writer};
 use crate::projects::{sender, wire};
-use crate::thread::{Outgoing, Room, ThreadCmd};
+use crate::thread::{Outgoing, Room, ThreadCmd, is_line_full};
 use crate::worktrees::blocking;
 use crate::{AgentPass, Core, CoreResult, harness_config, internal, lock};
 use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
 use aere_tools::answer::artifacts as artifact_words;
-use aere_tools::answer::threads::{self as words, OtherProject, Problem};
+use aere_tools::answer::threads::{self as words, Problem};
 use aere_tools::{
     Agent, Answer, Call, Command, Forward, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
     Sharer, Start, To, Workplace, limits,
@@ -31,9 +31,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod across;
 mod earlier;
 mod plan;
 mod skills;
+
+pub(crate) use across::address;
 
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
@@ -236,6 +239,7 @@ impl Core {
             asks_by_itself: me.harness.as_str() == HarnessId::CLAUDE,
             remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
             carries_on: self.carries_on(me),
+            reaches_projects: self.reaches_projects(me),
         }
     }
 
@@ -326,7 +330,8 @@ impl Core {
             Call::StartThread(start) => self.start_for_agent(caller, start).await,
             Call::MessageThread { to, text, forward } => match to {
                 To::Thread(to) => self.write_to_thread(&caller, to, text, forward).await,
-                To::Project(name) => self.write_to_project(&caller, &name, text).await,
+                To::Project(name) => self.write_to_project(&caller, &name, &text).await,
+                To::Chat(address) => self.answer_across(&caller, address, &text).await,
             },
             Call::ReadReports { last } => Ok(self.reports_for_agent(&caller, last)),
             Call::ResolveThread { thread, stop } => {
@@ -717,22 +722,15 @@ impl Core {
 
     // MARK: Writing to each other
 
-    /// Counts a message from `me` to `to`, if it may go.
-    fn may_send(
-        &self,
-        me: &Thread,
-        to: &ThreadId,
-        other: Option<&ProjectId>,
-        text: &str,
-    ) -> Result<(), Unsent> {
+    /// Counts a message from `me` to `to` in the same project, if it may go.
+    fn may_send(&self, me: &Thread, to: &ThreadId, text: &str) -> Result<(), Unsent> {
         let id = |id: &str| wire(id).unwrap_or(aere_wire::Id::from(Uuid::nil()));
         let from = aere_inbox::Sender {
             chat: id(me.id.as_str()),
-            project: id(me.project_id.as_str()),
+            side: id(me.project_id.as_str()),
             is_coordinator: me.is_coordinator(),
         };
-        let other = other.map(|other| id(other.as_str()));
-        self.talk(|talk, now| talk.send(now, from, id(to.as_str()), other, text))
+        self.talk(|talk, now| talk.send(now, from, id(to.as_str()), None, text))
     }
 
     fn did_not_arrive(&self, me: &Thread, to: &ThreadId) {
@@ -803,12 +801,12 @@ impl Core {
         } else {
             text.clone()
         };
-        match self.may_send(&caller.me, &to.id, None, &counted) {
+        match self.may_send(&caller.me, &to.id, &counted) {
             Ok(()) => {}
             Err(Unsent::Repeat) => return Ok(words::already_sent(id)),
             Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
             Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
-            Err(Unsent::WaitsForPerson) => return Err(Problem::TooManyExchanges.into()),
+            Err(_) => return Err(Problem::TooManyExchanges.into()),
         }
         let wire = wire(to.id.as_str()).filter(|_| forward);
         if let Some(to) = wire {
@@ -822,78 +820,11 @@ impl Core {
                     self.was_not_forwarded(project, to);
                 }
                 Err(match err.code {
-                    ErrorCode::Conflict => Problem::QueueFull(id),
+                    _ if is_line_full(&err) => Problem::QueueFull(id),
                     FULL => Problem::ThreadsFullToWake(id),
                     _ => Problem::CantWake(id),
                 }
                 .into())
-            }
-        }
-    }
-
-    async fn write_to_project(self: &Arc<Self>, caller: &Caller, name: &str, text: String) -> Done {
-        let refused = |why| -> Refusal { Problem::Other(why).into() };
-        let all = self.with_store(|s| s.projects()).map_err(trouble)?;
-        let others: Vec<&Project> = all
-            .iter()
-            .filter(|p| p.id != caller.project.id && !p.is_archived && !self.is_chats(p))
-            .collect();
-        let called: Vec<&&Project> = others.iter().filter(|p| is_called(&p.name, name)).collect();
-        let other = match called[..] {
-            [one] => one,
-            [] if is_called(&caller.project.name, name) => return Err(refused(OtherProject::Own)),
-            [] => {
-                return Err(refused(OtherProject::NoneCalled {
-                    name: name.to_owned(),
-                    others: others.iter().map(|p| p.name.clone()).collect(),
-                }));
-            }
-            _ => {
-                return Err(refused(OtherProject::SeveralCalled {
-                    name: name.to_owned(),
-                    count: called.len(),
-                }));
-            }
-        };
-        let to = self
-            .coordinator_of(&other.id)
-            .and_then(|id| self.load_thread(&id).ok())
-            .filter(Thread::is_started)
-            .ok_or_else(|| refused(OtherProject::NoCoordinator(other.name.clone())))?;
-        self.check_agent_reaches(&caller.me.id, &to, "the coordinator it writes to")
-            .map_err(trouble)?;
-        let text = plain(&text);
-        match self.may_send(&caller.me, &to.id, Some(&other.id), &text) {
-            Ok(()) => {}
-            Err(Unsent::Repeat) => return Ok(words::already_sent_to_project(&other.name)),
-            Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
-            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
-            Err(Unsent::WaitsForPerson) => {
-                return Err(refused(OtherProject::TooManyExchanges {
-                    own: caller.project.name.clone(),
-                    other: other.name.clone(),
-                }));
-            }
-        }
-        let message = Outgoing {
-            text,
-            attachments: Vec::new(),
-            from: Some(MessageFrom::OtherProject {
-                name: caller.project.name.clone(),
-            }),
-            most: Some(writer(&caller.me)),
-            answers: None,
-        };
-        match self.deliver(&to.id, message).await {
-            Ok(true) => Ok(words::sent_to_project(&other.name, words::Reached::Busy)),
-            Ok(false) => Ok(words::sent_to_project(&other.name, words::Reached::Now)),
-            Err(err) => {
-                self.did_not_arrive(&caller.me, &to.id);
-                Err(refused(if err.code == ErrorCode::Conflict {
-                    OtherProject::QueueFull(other.name.clone())
-                } else {
-                    OtherProject::CantWake(other.name.clone())
-                }))
             }
         }
     }
@@ -905,12 +836,12 @@ impl Core {
             .filter(Thread::is_started)
             .ok_or(Problem::NoCoordinator)?;
         let text = plain(&question);
-        match self.may_send(&caller.me, &to.id, None, &text) {
+        match self.may_send(&caller.me, &to.id, &text) {
             Ok(()) => {}
             Err(Unsent::Repeat) => return Ok(words::already_asked_coordinator()),
             Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
             Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
-            Err(Unsent::WaitsForPerson) => return Err(Problem::TooManyExchanges.into()),
+            Err(_) => return Err(Problem::TooManyExchanges.into()),
         }
         let message = Outgoing {
             text,

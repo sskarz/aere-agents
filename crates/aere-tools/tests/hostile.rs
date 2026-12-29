@@ -63,7 +63,7 @@ fn usual(key: &str, chance: &mut Chance) -> Value {
     match key {
         "agent" => json!(chance.one(&["claude", "codex", "OpenCode", "bash"])),
         "artifact" => json!(chance.one(&["a1", "7", "a0", "b2"])),
-        "thread" => json!(chance.one(&["t1", "T9", "t0", "you"])),
+        "thread" => json!(chance.one(&["t1", "T9", "t0", "you", "chat-1a2b3c4d", "chat-é", "CHAT-FFFFFFFF"])),
         "command" => json!(chance.one(&["view", "create", "str_replace", "delete", "rename"])),
         "path" => json!(chance.one(&["/memories", "/memories/a.md", "../a.md", "/etc/passwd", "a/b"])),
         "kind" => json!(chance.one(&["page", "doc", "diagram", "image", "exe"])),
@@ -145,6 +145,7 @@ fn seats() -> Vec<Seat> {
             asks_by_itself: !all,
             remembers: all,
             carries_on: all,
+            reaches_projects: all,
         })
     });
     seats.collect()
@@ -187,7 +188,10 @@ fn check(call: &Call) {
             said(&start.task, limits::MESSAGE);
         }
         Call::MessageThread { to, text, forward } => {
-            if let To::Project(name) = to {
+            // (Empty: a chat outside projects named none.)
+            if let To::Project(name) = to
+                && !name.is_empty()
+            {
                 line(name, limits::PROJECT);
             }
             said(text, limits::MESSAGE);

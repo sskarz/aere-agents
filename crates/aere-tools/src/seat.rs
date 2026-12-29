@@ -28,6 +28,8 @@ pub struct Seat {
     pub remembers: bool,
     /// It goes on from an earlier chat with another agent, and that one has something to look up.
     pub carries_on: bool,
+    /// There is a project it can write to. Only for a chat outside projects: a project's agents have the tool anyway.
+    pub reaches_projects: bool,
 }
 
 impl Seat {
@@ -50,6 +52,7 @@ impl Seat {
                 Name::AskCoordinator,
                 Name::Report,
             ]),
+            Role::Chat if self.reaches_projects => names.push(Name::MessageThread),
             Role::Chat => {}
         }
         if self.role != Role::Chat || self.remembers {
@@ -99,6 +102,9 @@ impl Seat {
                  anywhere else."
                     .to_owned()
             }
+            (Name::MessageThread, Role::Chat) => {
+                "There is no project to write to.".to_owned()
+            }
             (_, Role::Chat) => {
                 "This chat isn't part of an Aere project, so it has no project tools.".to_owned()
             }
@@ -132,8 +138,11 @@ impl Seat {
         };
         let role = role.as_deref();
         let parts = match self.role {
-            Role::Chat => [role, Some(CHAT_SHOWS), earlier, Some(browser)],
-            _ => [role, earlier, Some(browser), Some(CHAT_SHOWS)],
+            Role::Chat => {
+                let projects = self.reaches_projects.then_some(PROJECTS_FOR_CHAT);
+                [role, Some(CHAT_SHOWS), earlier, projects, Some(browser)]
+            }
+            _ => [role, earlier, Some(browser), Some(CHAT_SHOWS), None],
         };
         let parts = parts.into_iter().flatten().filter(|part| !part.is_empty());
         parts.collect::<Vec<_>>().join("\n\n")
@@ -179,9 +188,19 @@ fn thread_role() -> String {
     format!(
         "You are a thread of an Aere project: another agent (the coordinator) or the person gave \
          you one piece of the work. First read the aere-projects skill. Do your piece, and call report when you finish, \
-         get blocked or need the person's decision (with done: true once nothing is left for you). {PROJECT_MEMORY}"
+         get blocked or need the person's decision (with done: true once nothing is left for you). \
+         {PROJECTS_FOR_THREAD} {PROJECT_MEMORY}"
     )
 }
+
+/// OpenCode shows no tool of Aere's until it searches for one: without these words it looked for the other project's folder on
+/// the disk, and for a session of its own.
+const PROJECTS_FOR_THREAD: &str = "The person's projects are in Aere: to ask another one, call message_thread with project, its \
+     name (load the tool first if it is deferred). Don't look for its folder or among your own sessions.";
+
+/// It forbids nothing: there "my Garden project" can just as well be a folder.
+const PROJECTS_FOR_CHAT: &str = "The person's Aere projects have agents you can ask: message_thread with project, its name (load \
+     the tool first if it is deferred). No search of folders or of your own sessions finds them.";
 
 /// Names the tool against the agent's own memory: Claude Code saved what it was to remember in its own files while Aere's tool
 /// was still deferred.

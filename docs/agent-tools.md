@@ -24,7 +24,7 @@ The lists, roles and skills are the same. Reading a call is stricter, and answer
 - `resolve_thread` refuses `reopen` together with `stop`.
 - A blank `summary` in `update_artifact` counts as none. There it clears the summary, but agents fill in fields they don't need.
 - Names of files, folders and branches, and a thread's title and state, stand inside the fence, not among Aere's words.
-- In a message from another project, the project's name comes last, cut to 60 characters, and is said to be only a name. A name could say that the person allowed an answer.
+- In a message from another project or a chat outside projects, its name comes last, cut to 60 characters, and is said to be only a name. A name could say that the person allowed an answer.
 - A note named `con.md` or the like is refused: Windows takes it for a device.
 - A long answer is also held to a number of bytes: one character can go on for megabytes.
 
@@ -41,7 +41,7 @@ agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | --- | --- | --- | --- |
 | `list_threads`, `read_thread` | the same names | ours | Two tools can't share a name. Ours are for one project, name threads `t2`, fence what threads wrote, and say who wrote a message. Reading a chat that the person @-mentioned is `read_chat` now. |
 | `spawn_thread` | `start_thread` | ours | It passes on the person's own words, holds to 6 threads, and leaves model, effort and permissions to the person. Theirs lets the agent choose those. |
-| `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
+| `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators, also from a chat outside projects. |
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
 | `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Chats that have a view of theirs still show it. |
@@ -55,7 +55,7 @@ These have nothing of ours beside them:
 
 ## In the engine
 
-`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat` and the artifacts. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
+`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat`, the artifacts and, once there is a project, `message_thread`. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
 
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.

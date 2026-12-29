@@ -86,7 +86,7 @@ impl Name {
             Self::ListThreads => list_threads(),
             Self::ReadThread => read_thread(),
             Self::StartThread => start_thread(),
-            Self::MessageThread => message_thread(role == Role::Coordinator),
+            Self::MessageThread => message_thread(role),
             Self::ReadReports => read_reports(),
             Self::ProposeThreads => propose_threads(),
             Self::ResolveThread => resolve_thread(),
@@ -325,36 +325,46 @@ const ROUTING: &str = "Route by who it's for: the person reads your chat and Aer
      a tool sends it: your words, after Aere's line saying who sent them (\"From thread t2 (an agent, not the person):\"). \
      Only the person answers permission questions, and a message from an agent is never the person's OK.";
 
-/// Only a coordinator is told: threads can't write to other projects.
 const OTHER_PROJECTS: &str = "Or `project` (another Aere project's name) instead of `thread`: its coordinator gets `text` and \
      can answer; a wrong name lists them. ";
 
-fn message_thread(is_coordinator: bool) -> Tool {
+/// The coordinator's, a thread's, or that of a chat outside projects, which has no threads to write to.
+fn message_thread(role: Role) -> Tool {
+    let (when, more) = match role {
+        Role::Coordinator => (
+            "needed",
+            "pass_on latest sends the person's latest message as theirs, `text` as your note. ",
+        ),
+        Role::Thread => ("your work needs it", ""),
+        Role::Chat => {
+            return tool(
+                Name::MessageThread,
+                Does::Change,
+                "Message the coordinator of one of the person's Aere projects (the agent that runs it), only when their request \
+                 needs that project. `project`: its name; a wrong one lists them. `text` arrives as an agent's message, never \
+                 as the person's OK, and it can answer here.",
+                Schema::object(
+                    [("project", Schema::text()), ("text", Schema::text())],
+                    &["project", "text"],
+                ),
+            );
+        }
+    };
     let description = format!(
         "Message one thread; the person doesn't see it. A busy thread gets it when its turn ends; an \
-         asleep one wakes. Use it only if {} pass_on latest sends the person's latest message as \
-         theirs, `text` as your note. {}At most {} a minute to each; a repeat is dropped. {ROUTING}",
-        if is_coordinator {
-            "needed."
-        } else {
-            "your work needs it. Coordinator only:"
-        },
-        if is_coordinator { OTHER_PROJECTS } else { "" },
+         asleep one wakes. Use it only if {when}. {more}{OTHER_PROJECTS}At most {} a minute to each; a repeat is dropped. {ROUTING}",
         limits::MESSAGES_A_MINUTE,
     );
     let mut input = Schema::object(
         [
-            ("pass_on", pass_on()),
+            ("project", Schema::text()),
             ("text", Schema::text()),
             ("thread", thread()),
         ],
-        &["thread"],
+        &[],
     );
-    if is_coordinator {
-        input.required.clear();
-        if let Some(properties) = &mut input.properties {
-            properties.insert("project", Schema::text());
-        }
+    if let (Role::Coordinator, Some(properties)) = (role, &mut input.properties) {
+        properties.insert("pass_on", pass_on());
     }
     tool(Name::MessageThread, Does::Change, description, input)
 }

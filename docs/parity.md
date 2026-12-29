@@ -128,6 +128,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Plan card for several threads (`project-lead.md`) | Has it (`ui/project/plan.rs`) | small | no |
 | "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** (`ui/project/cards.rs`); wording by the Mac's own model is missing | small | no |
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
+| Agents write to another project's coordinator, and the "Wrote to Website: …" line (`project-to-project.md`) | **Has it** (`ui/project/cards.rs`). **Differs**: a first message goes only to a coordinator that may do no more than the writer | – | no |
 | "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Has it** (`ui/settings/agents.rs`) | – | no |
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
 | Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Differs**: Forget Everything is there, in the project's settings (`ui/settings/project_memory.rs`); nothing tidies them yet, so there are no earlier sets, and no Show in Finder | medium | no |

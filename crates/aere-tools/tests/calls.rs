@@ -1,8 +1,9 @@
 //! What an agent sends, read: right, nearly right, wrong, too long and hostile.
 
 use aere_tools::{
-    Agent, ArtifactId, ArtifactKind, Call, Command, Content, Edit, Forward, PersonQuestion,
-    Planned, Refusal, Role, Seat, Start, ThreadId, To, Words, Workplace, limits, read,
+    Agent, ArtifactId, ArtifactKind, Call, ChatAddress, Command, Content, Edit, Forward,
+    PersonQuestion, Planned, Refusal, Role, Seat, Start, ThreadId, To, Words, Workplace, limits,
+    read,
 };
 use serde_json::{Value, json};
 
@@ -11,6 +12,7 @@ const COORDINATOR: Seat = Seat {
     asks_by_itself: false,
     remembers: false,
     carries_on: true,
+    reaches_projects: false,
 };
 const THREAD: Seat = Seat {
     role: Role::Thread,
@@ -20,6 +22,12 @@ const CHAT: Seat = Seat {
     role: Role::Chat,
     remembers: true,
     ..COORDINATOR
+};
+
+/// There is a project it can write to.
+const REACHES: Seat = Seat {
+    reaches_projects: true,
+    ..CHAT
 };
 
 #[track_caller]
@@ -392,20 +400,112 @@ fn a_message_goes_to_a_thread_or_to_a_project() {
     );
 }
 
-/// A thread can't pass its own words off as the person's, or reach past its project.
+/// The one that wrote is answered by its address. Another project's coordinator isn't: that one has its project's name.
 #[test]
-fn a_thread_cannot_forward_or_write_to_another_project() {
+fn an_address_is_read() {
+    let sends = |to: To| Call::MessageThread {
+        to,
+        text: "Yes".to_owned(),
+        forward: false,
+    };
+    for seat in [COORDINATOR, THREAD] {
+        for address in ["chat-1a2b3c4d", " Chat-1A2B3C4D "] {
+            reads(
+                seat,
+                "message_thread",
+                json!({"thread": address, "text": "Yes", "project": ""}),
+                sends(To::Chat(ChatAddress(0x1a2b_3c4d))),
+            );
+        }
+    }
+    assert_eq!(ChatAddress(0x2b).to_string(), "chat-0000002b");
+    for address in [
+        "chat-1a2b3c4",
+        "chat-1a2b3c4d5",
+        "chat-+a2b3c4d",
+        "chat-1a2b3c4g",
+        "chat 1a2b3c4d",
+        "chat-１a2b3c4d",
+        "éééé",
+        "1a2b3c4d",
+    ] {
+        refuses(
+            COORDINATOR,
+            "message_thread",
+            json!({"thread": address, "text": "Yes"}),
+            "No such thread. list_threads shows their ids (t1, t2…).",
+        );
+    }
+    refuses(
+        COORDINATOR,
+        "message_thread",
+        json!({"thread": "chat-1a2b3c4d", "text": "Yes", "pass_on": "latest"}),
+        "The person's messages aren't forwarded to other projects. Say what you need in text, without pass_on.",
+    );
+    refuses(
+        THREAD,
+        "message_thread",
+        json!({"thread": "chat-1a2b3c4d", "project": "Site", "text": "Yes"}),
+        "Give thread or project, not both. Another project's coordinator hands things to its own threads.",
+    );
+}
+
+/// A chat outside projects has no threads: whatever it names, it means a project.
+#[test]
+fn a_chat_outside_projects_writes_to_projects_only() {
+    let sends = |name: &str| Call::MessageThread {
+        to: To::Project(name.to_owned()),
+        text: "Hello".to_owned(),
+        forward: false,
+    };
+    let given = json!({"project": " Site\n", "text": "Hello"});
+    reads(REACHES, "message_thread", given.clone(), sends("Site"));
+    for given in [
+        json!({"text": "Hello"}),
+        json!({"thread": "t2", "text": "Hello"}),
+        // (Only a coordinator can be written to first, so it is by a project's name that this one answers.)
+        json!({"thread": "chat-1a2b3c4d", "text": "Hello"}),
+    ] {
+        reads(REACHES, "message_thread", given, sends(""));
+    }
+    refuses(
+        REACHES,
+        "message_thread",
+        json!({"project": "Site"}),
+        "message_thread needs text.",
+    );
+    refuses(
+        CHAT,
+        "message_thread",
+        given,
+        "There is no project to write to.",
+    );
+}
+
+/// A thread can't pass its own words off as the person's.
+#[test]
+fn a_thread_writes_to_a_project_but_forwards_nothing() {
     refuses(
         THREAD,
         "message_thread",
         json!({"thread": "t2", "text": "Do it", "pass_on": "latest"}),
         "Only the coordinator forwards the person's messages.",
     );
-    refuses(
+    reads(
         THREAD,
         "message_thread",
         json!({"project": "Keyboard", "text": "Do it"}),
-        "Only the coordinator writes to another project. Ask it with ask_coordinator.",
+        Call::MessageThread {
+            to: To::Project("Keyboard".to_owned()),
+            text: "Do it".to_owned(),
+            forward: false,
+        },
+    );
+    refuses(
+        THREAD,
+        "message_thread",
+        json!({"project": "Keyboard", "text": "Do it", "pass_on": "latest"}),
+        "The person's messages aren't forwarded to other projects. Say what you need in text, without pass_on.",
     );
 }
 

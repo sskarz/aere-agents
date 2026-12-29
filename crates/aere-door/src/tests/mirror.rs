@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use aere_wire::{Activity, Chat, ChatState, Entry, FileChange, Id, Tool};
 use loft_protocol::{
     Event, Item, ItemBody, ItemStatus, MachineChatState, MessageFrom, NoticeLevel, Snapshot,
-    Thread, ThreadStatus, Turn, TurnStatus,
+    Thread, ThreadId, ThreadStatus, Turn, TurnStatus,
 };
 use serde_json::{Value, json};
 
@@ -359,19 +359,66 @@ fn who_wrote_a_message_is_said_as_there() {
             other => panic!("{other:?}"),
         }
     };
-    let other = |name: &str| MessageFrom::OtherProject { name: name.into() };
+    let other = |name: &str, may_answer| MessageFrom::OtherProject {
+        name: name.into(),
+        thread: None,
+        answers: false,
+        may_answer,
+    };
+    let thread = |project: &str, may_answer| MessageFrom::OtherThread {
+        number: 3,
+        project: project.into(),
+        thread: ThreadId("chat-1a2b3c4d".into()),
+        may_answer,
+    };
+    let chat_there = |title: &str| MessageFrom::OtherChat {
+        title: title.into(),
+        thread: ThreadId("chat-1a2b3c4d".into()),
+    };
     let note = Some("Be quick".to_owned());
     for (there, here) in [
         ("the coordinator", MessageFrom::Coordinator),
         ("the coordinator's plan", MessageFrom::Coordinator),
         ("thread t12", MessageFrom::Thread { number: 12 }),
-        ("the coordinator of \u{201C}Site\u{201D}", other("Site")),
+        (
+            "the coordinator of \u{201C}Site\u{201D}",
+            other("Site", false),
+        ),
         (
             "the coordinator of \u{201C}Site\u{201D} (answers allowed)",
-            other("Site"),
+            other("Site", true),
         ),
-        ("the coordinator of Site", other("Site")),
-        ("thread pool fix", other("thread pool fix")),
+        ("the coordinator of Site", other("Site", false)),
+        (
+            "the coordinator of Site (answers allowed)",
+            other("Site (answers allowed)", false),
+        ),
+        (
+            "the chat \u{201C}Taxes\u{201D} (chat-1a2b3c4)",
+            other("the chat \u{201C}Taxes\u{201D} (chat-1a2b3c4)", false),
+        ),
+        (
+            "the chat \u{201C}Taxes\u{201D} (chat-1a2b3c4x)",
+            other("the chat \u{201C}Taxes\u{201D} (chat-1a2b3c4x)", false),
+        ),
+        ("thread pool fix", other("thread pool fix", false)),
+        (
+            "thread t3 of \u{201C}Site\u{201D} (chat-1a2b3c4d)",
+            thread("Site", false),
+        ),
+        (
+            "thread t3 of \u{201C}Site\u{201D} (chat-1a2b3c4d) (answers allowed)",
+            thread("Site", true),
+        ),
+        (
+            "the chat \u{201C}A \u{201D} (b)\u{201D} (chat-1a2b3c4d)",
+            chat_there("A \u{201D} (b)"),
+        ),
+        ("the chat \u{201C}\u{201D} (chat-1a2b3c4d)", chat_there("")),
+        (
+            "thread tx of \u{201C}Site\u{201D} (chat-1a2b3c4d)",
+            other("thread tx of \u{201C}Site\u{201D} (chat-1a2b3c4d)", false),
+        ),
         (Entry::THREAD_UPDATES, MessageFrom::Updates),
         (Entry::CARD_ANSWERS, MessageFrom::Answer),
         (

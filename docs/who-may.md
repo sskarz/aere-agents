@@ -40,9 +40,12 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
 - Each project has a browser of its own, so its agents don't have the sign-ins the person made in another project's. All chats without a project share one.
 
-**A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has the memory alone. With them an agent
+**A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has the memory, its artifacts and, once there is a project, `message_thread` to a project's coordinator. With them an agent
 
-- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart, when a card or the project's setup held it up, and when it would go on by itself after a limit. A name that no project has is answered with the names there are, 40 at most.
+- lists and reads the threads of its project, and writes to them. It writes to another project's coordinator too, by that project's name, and so does a chat outside projects, which has no other project tool. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart, when a card or the project's setup held it up, and when it would go on by itself after a limit. A name that no project has is answered with the names there are, 40 at most.
+- begins the chat of another project's coordinator with its message, if nobody wrote there yet. Not while the person can still take back that they deleted the one before, not in an archived project, and only with the agent the person has for it. If that agent picks its mode itself, nobody knows yet which one it will be: it then gets the one the person's settings name, and only if the writer has as much (`hold_first` in `crates/loft-core/src/project_tools/across.rs`).
+- answers a thread of another project, or a chat outside projects, that wrote to it, by the address in the engine's line above the message (`chat-1a2b3c4d`). The address works in the chat that got the message and nowhere else, whoever says it there: the engine looks for the message, not for the words. So nobody writes first to another project's thread or to a chat outside projects.
+- may answer one that has more than itself: that one asked. Only the very chat that wrote, not its project or another coordinator chat that the person began there since, and an answer isn't something to be answered: it gives the other side no such leave.
 - reads in its own chat what was said there before another agent went on with it, and in the chats of the same project that it was made from.
 - asks its coordinator something, if it is a thread, whatever the coordinator's mode is. The question says that an agent wrote it.
 - starts threads and puts them away, if it is the coordinator. Six that it started are open at once at most, those it opens again among them; the person's own don't count. After 24 without a word from the person it starts no more. What it only proposes starts when the person presses Start on its card: such a thread is written to and held like the others, is one of the six, and gets no more than the coordinator had when it proposed it. It stops one at work only in a turn that the person's own message began.
@@ -62,7 +65,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 
 A sign-in goes to the address it was made for and nowhere else: a redirect to another site isn't followed, and a tool out on the internet can't send Aere to an address at home.
 
-A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
+Agents can ask another project's coordinator something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats: as an agent's where it arrives, with who wrote it, and as "Wrote to Website: …" where it came from. Between two sides (two projects, or a project and a chat outside projects) 20 messages go until the person writes on one of them, and a side that has 60 with all others together writes no more until the person writes there. *Answer your other projects* is about projects: a message from a chat outside them never says that it may be answered without asking.
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
 
@@ -166,6 +169,8 @@ A phone also sees what agents made: in every project and in the chats outside pr
 - The person's account on this computer, and its administrator, can look into the engine's memory.
 - Programs that show no key, or a wrong one, may hold connections open for ten seconds each. How many isn't limited.
 - Simulators and phones belong to the computer, a browser's sign-ins to its project, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on; it still has to pair there.
+- An agent of one project has another project's do something there that both may do in their modes: a chat that may edit files gets another one, that may too, to edit those of its own project. Modes are compared, not projects.
+- A chat that asked something and got more from the person since still gets the answer. It comes marked as an agent's, at most 20 times until the person writes.
 
 ## A new request
 

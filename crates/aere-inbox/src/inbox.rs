@@ -80,7 +80,7 @@ pub enum Event {
     PersonWrote(Chat),
     /// An agent of this project did, to the coordinator.
     ThreadWrote,
-    /// The coordinator of another project did, to this one's.
+    /// An agent outside this project did, to its coordinator.
     OtherProjectWrote,
 
     /// The coordinator's agent got these reports ([`Report::number`]) by itself, with one of its tools: it needs no note about them.
