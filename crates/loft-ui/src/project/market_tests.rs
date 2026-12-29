@@ -585,7 +585,9 @@ fn from_the_settings_the_marketplace_comes_in_their_place(cx: &mut TestAppContex
     app.plays(1_000);
     app.clicks("marketplace");
     app.plays(1_000);
-    assert!(app.is_set_up() && !app.sees("market"));
+    assert!(app.sees("what a note says") && !app.sees("market"));
+    app.clicks("page Tools and skills");
+    app.plays(1_000);
     app.clicks("marketplace");
     app.plays(1_000);
     assert!(app.sees("market") && !app.is_set_up());

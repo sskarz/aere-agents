@@ -415,7 +415,10 @@ fn a_skill_s_top_can_t_hide_what_it_says() {
     ] {
         assert!(shown(odd).is_err(), "{odd}");
         // Behind something that goes on further out than the names are.
-        let text = format!("---\n  m: [a,\n]\n  {}\n---\nText", odd.replace('\n', "\n  "));
+        let text = format!(
+            "---\n  m: [a,\n]\n  {}\n---\nText",
+            odd.replace('\n', "\n  ")
+        );
         let read = Contents::read(&mut files(&[("commands/go.md", &text)]), false);
         assert!(read.is_err(), "{text}");
     }
