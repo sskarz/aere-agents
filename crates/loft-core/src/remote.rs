@@ -618,6 +618,7 @@ impl Core {
             | Request::RenameThread { .. }
             | Request::AskOnce { .. }
             | Request::SetDraft { .. }
+            | Request::MarkSeen { .. }
             | Request::UnarchiveThread { .. }
             | Request::CreatePullRequest { .. }
             | Request::RefreshPullRequest { .. }

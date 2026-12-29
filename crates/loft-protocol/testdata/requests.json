@@ -73,6 +73,7 @@
     {"op": "search_threads", "query": "x"},
     {"op": "rename_thread", "thread_id": "$THREAD", "title": "x"},
     {"op": "set_draft", "thread_id": "$THREAD", "text": "x"},
+    {"op": "mark_seen", "thread_ids": ["$THREAD"]},
     {"op": "set_permission_mode", "thread_id": "$THREAD", "mode": "read-only"},
     {"op": "set_model", "thread_id": "$THREAD", "model": null},
     {"op": "set_effort", "thread_id": "$THREAD", "effort": null},

@@ -442,6 +442,11 @@ pub enum Request {
         thread_id: ThreadId,
         text: String,
     },
+    /// The person looked at these threads: they have nothing new
+    /// (`Thread::is_unread`).
+    MarkSeen {
+        thread_ids: Vec<ThreadId>,
+    },
     /// Bring an archived thread back (its worktree is re-created from the
     /// kept branch).
     UnarchiveThread {
