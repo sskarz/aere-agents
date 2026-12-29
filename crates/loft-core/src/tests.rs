@@ -661,7 +661,7 @@ async fn an_answer_that_comes_too_late_reaches_the_chat_in_a_project_too() {
             wait_for(&f.core, id, turn_done).await;
         } else {
             until("it waits", || queue().len() == 1).await;
-            assert!(said(&queue()[0].text));
+            assert_eq!((&queue()[0].text[..], &queue()[0].from), ("Neither", &None));
             assert_eq!(thread_snapshot(&f.core, id).1.len(), 1, "it was stopped");
         }
         // Once, and nowhere else.

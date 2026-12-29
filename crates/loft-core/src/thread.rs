@@ -157,9 +157,11 @@ pub(crate) enum ThreadCmd {
         step: Option<StepDone>,
         reply: Reply,
     },
-    /// The person's words that came too late for what they were about.
+    /// The person's `words` that came too late for what they were about, and
+    /// the `message` that tells the agent of them.
     PutInLine {
         message: Outgoing,
+        words: String,
         step: StepDone,
         reply: Reply,
     },
@@ -986,15 +988,17 @@ impl ThreadActor {
             }
             ThreadCmd::PutInLine {
                 message,
+                words,
                 step,
                 reply,
             } => {
-                let _ = reply.send(self.put_in_line(message, step));
+                let _ = reply.send(self.put_in_line(message, words, step));
             }
             ThreadCmd::Kick { reply } => {
                 self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
-                let res = if is_busy {
+                // They may have put it away while this was on its way.
+                let res = if is_busy || projects::is_put_away(&self.thread) {
                     Ok(Response::Ok)
                 } else {
                     self.send_first_queued()
@@ -1589,12 +1593,23 @@ impl ThreadActor {
     }
 
     /// The person's words, too late for what they were about: in line in any
-    /// case, written down in one stroke with the `step`. Nothing that they
-    /// stopped or put away since begins again for them.
-    fn put_in_line(&mut self, message: Outgoing, step: StepDone) -> CoreResult<Response> {
+    /// case, written down in one stroke with the `step`. Where they stopped or
+    /// put this away since, they are one more message of theirs, which waits
+    /// for them as those do.
+    fn put_in_line(
+        &mut self,
+        message: Outgoing,
+        words: String,
+        step: StepDone,
+    ) -> CoreResult<Response> {
         // How the last turn ended says whether they stopped it.
         self.write_end()?;
         let waits = self.core.waits_for_person(&self.thread)?;
+        let message = if waits && loft_protocol::can_be_answer(&words) {
+            Outgoing::typed(words, Vec::new())
+        } else {
+            message
+        };
         let message = self.queued(message);
         self.queue.push(message);
         let line = vec![self.queue_now()];

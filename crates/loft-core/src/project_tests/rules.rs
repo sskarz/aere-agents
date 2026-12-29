@@ -1817,11 +1817,7 @@ async fn words_that_come_too_late_wake_nothing_after_a_restart_either() {
     let lead = Lead::new(obey).await;
     let stop = |thread_id, _| Request::Interrupt { thread_id };
     let asks = too_late(&lead, stop).await;
-    let is_it = |waiting: Vec<String>| {
-        waiting.len() == 1
-            && waiting[0].contains("\u{201c}One?\u{201d}")
-            && waiting[0].contains("Oak")
-    };
+    let is_it = |waiting: Vec<String>| waiting == ["Oak"];
     until("they wait", || is_it(lead.waiting(&asks))).await;
     let lead = lead.again().await;
     tokio::time::sleep(Duration::from_secs(150) / SPEED).await;

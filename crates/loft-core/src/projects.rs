@@ -580,7 +580,7 @@ fn in_line(queue: &[QueuedMessage]) -> usize {
     queue.iter().filter(|m| !m.is_held).count()
 }
 
-fn is_put_away(thread: &Thread) -> bool {
+pub(crate) fn is_put_away(thread: &Thread) -> bool {
     thread.is_resolved() || thread.status == ThreadStatus::Archived
 }
 
@@ -2079,12 +2079,14 @@ impl Core {
                 // It can't be done, or was done without its number.
                 tracing::debug!(%project, step = step.number, err = %err.message, "step skipped");
                 let late = words.and_then(|(chat, request, words)| {
-                    self.came_too_late(project, chat, request, &words)
+                    let (thread, message) = self.came_too_late(project, chat, request, &words)?;
+                    Some((thread, message, words))
                 });
-                if let Some((thread, message)) = late {
+                if let Some((thread, message, words)) = late {
                     // With the step's number: neither is written down alone.
                     let told = self.thread_call(&thread, |reply| ThreadCmd::PutInLine {
                         message,
+                        words,
                         step: done.clone(),
                         reply,
                     });
@@ -2490,13 +2492,7 @@ impl Core {
                 last = turns.last().map(|turn| turn.id.clone());
                 let last = turns.last();
                 let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
-                let is_answer =
-                    (first.as_ref()).is_some_and(|m| m.from == Some(MessageFrom::Answer));
                 let is_persons = first.is_some_and(|m| m.from.is_none());
-                // One that came too late, to what they had stopped.
-                if is_answer && last.and_then(Rest::after) == Some(Rest::Stopped) {
-                    return Ok(true);
-                }
                 Ok(match last {
                     None => false,
                     Some(turn) if turn.status == TurnStatus::Completed => false,
