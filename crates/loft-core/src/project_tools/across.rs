@@ -418,6 +418,7 @@ impl Core {
             from: Some(caller.as_sender(answers)),
             // It asked, whatever it may do: what comes is marked as an agent's.
             most: (!answers).then(|| writer(&caller.me)),
+            lifted: None,
             answers: None,
             is_typed: false,
         };

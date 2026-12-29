@@ -67,6 +67,9 @@ pub(crate) struct Outgoing {
     /// The agent that wrote it: it starts nothing in a thread that may do
     /// more.
     pub most: Option<Writer>,
+    /// As `most`, but the person sent it themselves, whatever this thread may
+    /// do. Once: stopped before the agent got it, it is as it was.
+    pub lifted: Option<Writer>,
     /// The question it is the answer to, if that still waits
     /// ([`ThreadActor::question_for`]).
     pub answers: Option<RequestId>,
@@ -97,6 +100,7 @@ impl From<QueuedMessage> for Outgoing {
             attachments: message.attachments,
             from: message.from,
             most: message.most,
+            lifted: None,
             answers: None,
             is_typed: false,
         }
@@ -582,6 +586,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         for_the_turn: Vec::new(),
         unwritten_end: None,
         goes_back: false,
+        unread_at_stop: Vec::new(),
+        writers: Vec::new(),
         limit_tries: 0,
         suggest_after: None,
         self_tx: tx.downgrade(),
@@ -683,6 +689,11 @@ struct ThreadActor {
     unwritten_end: Option<UnwrittenEnd>,
     /// The message of the turn that ends now is in line again.
     goes_back: bool,
+    /// What goes back in line when the turn that the person stopped ends
+    /// ([`ThreadActor::unread_messages`]).
+    unread_at_stop: Vec<QueuedMessage>,
+    /// Who wrote the messages of the running turn that agents did.
+    writers: Vec<(ItemId, Writer)>,
     /// How often carrying on after the limit's reset didn't work.
     limit_tries: u32,
     /// The turn an agent was asked to suggest a next message after; any
@@ -1971,30 +1982,28 @@ impl ThreadActor {
             ));
         };
         // The person sends it, whatever this thread may do.
-        let most = self.queue[index].most.take();
-        let sent = self.send_from_queue(index);
-        if sent.is_err()
-            && let Some(message) = self.queue.iter_mut().find(|m| m.id == id)
-        {
-            message.most = most;
-        }
-        sent
+        self.send_from_queue(index, true)
     }
 
     /// Off the queue and to the agent, in one stroke: stopped in between,
-    /// the message is in one place, not in both or none.
-    fn send_from_queue(&mut self, index: usize) -> CoreResult<Response> {
+    /// the message is in one place, not in both or none. `lifts`: the person
+    /// sends it, whatever this thread may do.
+    fn send_from_queue(&mut self, index: usize, lifts: bool) -> CoreResult<Response> {
         let message = self.queue.remove(index);
+        let mut goes = Outgoing::from(message.clone());
+        if lifts {
+            goes.lifted = goes.most.take();
+        }
         let sent = if self.turn.is_some() {
-            self.steer(message.clone().into(), true)
+            self.steer(goes, true)
         } else {
             let with = With {
                 left_queue: true,
                 written_at_ms: Some(message.queued_at_ms),
-                goes_on: message.most.is_some(),
+                goes_on: goes.most.is_some(),
                 ..With::default()
             };
-            self.send(message.clone().into(), with)
+            self.send(goes, with)
         };
         if sent.is_err() {
             self.queue.insert(index, message);
@@ -2035,7 +2044,7 @@ impl ThreadActor {
             !self.is_too_much(m.most.as_ref()) && (!is_stopped || is_persons(m))
         };
         match self.queue.iter().position(may_go) {
-            Some(first) => self.send_with_the_next(first),
+            Some(first) => self.send_with_the_next(first, false),
             None => Ok(Response::Ok),
         }
     }
@@ -2193,23 +2202,17 @@ impl ThreadActor {
         // The agent works by itself while its next message waits in line: the
         // message goes, and what ends the turn is the agent's end.
         if self.turn_started && self.session.is_some() && self.held.is_some() {
-            if self.back_in_line_unread()
-                && let Err(err) = self.save_queue()
-            {
-                // It is written down with the next change of the line.
-                tracing::warn!(thread = %self.thread.id, err = %err.message, "keep what wasn't read");
-            }
+            self.unread_at_stop = self.unread_messages();
             self.pending_start = None;
             // However that ends, which may be just now, the turn is stopped.
             self.is_stopped = true;
+            self.write_stop();
             if let Some(said) = self.held.take() {
                 self.waited(said, STOPPED_IN_LINE);
             }
         }
         if self.pending_start.is_some() {
-            self.goes_back = self.back_in_line_unread();
             // The prompt never reached the agent; just end the turn.
-            self.pending_start = None;
             self.stop_setup();
             if self.setup_asked.take().is_some() {
                 let _ = self.resolve_request(Self::SETUP_REQUEST, Some(DecisionKind::DenyAndStop));
@@ -2221,9 +2224,14 @@ impl ThreadActor {
                 .finish_turn(TurnStatus::Interrupted, None, None)
                 .map(|_| Response::Ok);
         }
-        if let (Some(s), Some(_)) = (&self.session, &self.turn) {
-            self.is_stopped |= self.after_compact.is_some();
-            let _ = s.commands.send(SessionCommand::Interrupt);
+        if self.turn.is_some() && self.session.is_some() {
+            if self.after_compact.is_some() && !self.is_stopped {
+                self.is_stopped = true;
+                self.write_stop();
+            }
+            if let Some(s) = &self.session {
+                let _ = s.commands.send(SessionCommand::Interrupt);
+            }
             return Ok(Response::Ok);
         }
         // One press for both.
@@ -2236,6 +2244,17 @@ impl ThreadActor {
             Ok(Response::Ok)
         } else {
             Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
+        }
+    }
+
+    /// The person stopped a turn whose message the agent hasn't got, and what
+    /// the agent is at has to end first: an engine that ends before that
+    /// doesn't go on with it ([`projects::was_stopped`]).
+    fn write_stop(&mut self) {
+        self.thread.stopped_at_ms = Some(now_ms());
+        if let Err(err) = self.save_quietly() {
+            // It is written with the thread's next change.
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "save when it was stopped");
         }
     }
 
@@ -2522,6 +2541,7 @@ impl ThreadActor {
             attachments: Vec::new(),
             from: Some(MessageFrom::Answer),
             most: None,
+            lifted: None,
             answers: None,
             is_typed: false,
         };
@@ -3333,6 +3353,8 @@ impl ThreadActor {
         self.thread.suggestion = None;
         self.suggest_after = None;
         self.core.sites_turn_ended(&self.thread.id);
+        let writer = turn.most.clone().or(message.lifted);
+        let writer = writer.map(|writer| (user_item.id.clone(), writer));
         let mut events = vec![Event::TurnStarted { turn: turn.clone() }];
         events.extend(handoff_item.map(|item| Event::ItemUpserted { item }));
         events.push(Event::ItemUpserted { item: user_item });
@@ -3370,6 +3392,7 @@ impl ThreadActor {
             self.generate_title(&text, &attachments);
         }
         self.turn = Some(turn.clone());
+        self.writers = writer.into_iter().collect();
         self.place = Some(place);
         self.is_persons = is_persons;
 
@@ -3483,11 +3506,12 @@ impl ThreadActor {
         let Some(turn) = &self.turn else {
             return Ok(Vec::new());
         };
-        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
-        let its = items
-            .into_iter()
-            .filter(|item| item.turn_id.as_ref() == Some(&turn.id) && item.parent_id.is_none());
-        let messages = its.filter_map(|item| match &item.body {
+        let its = (self.core).with_store(|s| s.messages_of_last_turn(&self.thread.id, &turn.id))?;
+        let writer = |item: &Item| {
+            let mut writers = self.writers.iter();
+            writers.find_map(|(id, writer)| (*id == item.id).then(|| writer.clone()))
+        };
+        let messages = its.into_iter().filter_map(|item| match &item.body {
             ItemBody::UserMessage {
                 text,
                 attachments,
@@ -3495,7 +3519,7 @@ impl ThreadActor {
             } => {
                 let message = Outgoing {
                     from: from.clone(),
-                    most: turn.most.clone(),
+                    most: writer(&item).or_else(|| turn.most.clone()),
                     ..Outgoing::typed(text.clone(), attachments.clone())
                 };
                 Some((item, message))
@@ -3506,27 +3530,21 @@ impl ThreadActor {
     }
 
     /// What agents and Aere wrote to a coordinator that is stopped before it
-    /// got it is back in line: nobody writes it again. It waits there until
-    /// the person writes, like all that is written to a stopped one. Whether
-    /// there was any.
-    fn back_in_line_unread(&mut self) -> bool {
+    /// got it goes back in line: nobody writes it again. It waits there until
+    /// the person writes, like all that is written to a stopped one.
+    fn unread_messages(&self) -> Vec<QueuedMessage> {
         if !self.thread.is_coordinator() {
-            return false;
+            return Vec::new();
         }
         let messages = self.messages_of_turn().unwrap_or_else(|err| {
             tracing::error!(thread = %self.thread.id, err = %err.message, "keep what wasn't read");
             Vec::new()
         });
-        // (What only has it go on is what they stopped.)
-        let goes_on = |m: &Outgoing| [CARRY_ON, projects::CUT_OFF].contains(&&*m.text);
         let messages = messages.into_iter().map(|(_, message)| message);
-        let unread: Vec<_> = (messages.filter(|m| !goes_on(m)))
+        messages
             .map(|message| self.queued(message))
-            .filter(|message| !projects::is_their_word(message))
-            .collect();
-        let is_any = !unread.is_empty();
-        self.queue.splice(0..0, unread);
-        is_any
+            .filter(projects::outlives_stop)
+            .collect()
     }
 
     /// What the agent did by itself while its next message waits in line has
@@ -3713,6 +3731,16 @@ impl ThreadActor {
         if joins_prompt && !self.is_persons && message.from.is_none() && !left_queue {
             return self.enqueue(message);
         }
+        // Nor does that prompt go out any more once the person pressed Stop.
+        if joins_prompt && self.is_stopped {
+            if !left_queue {
+                return self.enqueue(message);
+            }
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "the turn is being stopped; the message stays in line",
+            ));
+        }
         if !can_steer && !joins_prompt {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
@@ -3724,7 +3752,11 @@ impl ThreadActor {
             self.core.delivered(message.from.as_ref(), &message.text),
             message.attachments.clone(),
         );
-        let as_queued = self.queued(message.clone());
+        let writer = message.most.clone().or_else(|| message.lifted.clone());
+        let as_queued = QueuedMessage {
+            most: writer.clone(),
+            ..self.queued(message.clone())
+        };
         let is_yes = message.from == Some(MessageFrom::Allowed);
         let dropped = if message.from.is_none() {
             self.drop_held(Some(now_ms()))?
@@ -3753,6 +3785,8 @@ impl ThreadActor {
         }
         events.extend(dropped);
         self.core.commit(events)?;
+        self.writers
+            .extend(writer.map(|writer| (item_id.clone(), writer)));
         if let Some((prompt, images)) = self.after_compact.as_mut().or(self.pending_start.as_mut())
         {
             prompt.push_str("\n\n");
@@ -4086,7 +4120,6 @@ impl ThreadActor {
             }
             DecisionKind::DenyAndStop => {
                 self.take_back_yes()?;
-                self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
         }
@@ -4172,7 +4205,6 @@ impl ThreadActor {
             }
             DecisionKind::Deny | DecisionKind::DenyAndStop => {
                 self.take_back_yes()?;
-                self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
         }
@@ -5298,6 +5330,8 @@ impl ThreadActor {
                 self.thread.doing = None;
                 self.thread.updated_at_ms = now;
                 self.core.sites_turn_ended(&self.thread.id);
+                // (First: whoever sees the turn can count on it.)
+                let place = self.core.turns.began();
                 self.core.commit(vec![
                     Event::TurnStarted { turn: turn.clone() },
                     Event::ThreadUpdated {
@@ -5305,7 +5339,7 @@ impl ThreadActor {
                     },
                 ])?;
                 self.turn = Some(turn);
-                self.place = Some(self.core.turns.began());
+                self.place = Some(place);
                 self.turn_started = true;
             }
             HarnessEvent::TurnStarted => {
@@ -5922,8 +5956,15 @@ impl ThreadActor {
         }
         // (Said before the turn's end is.)
         self.unread_back_in_line(status, &mut events);
-        self.pending_start = None;
-        self.after_compact = None;
+        let mut unread_at_stop = std::mem::take(&mut self.unread_at_stop);
+        // The agent never got its message. (One that is held back is in line.)
+        let is_unsent = self.pending_start.take().is_some() | self.after_compact.take().is_some();
+        if is_unsent && status == TurnStatus::Interrupted && !self.goes_back {
+            unread_at_stop = self.unread_messages();
+        }
+        self.goes_back |= !unread_at_stop.is_empty();
+        self.queue.splice(0..0, unread_at_stop);
+        self.writers.clear();
         self.is_stopped = false;
         let goes_ahead = std::mem::take(&mut self.goes_ahead);
         self.pending_handoff_ctx = None;

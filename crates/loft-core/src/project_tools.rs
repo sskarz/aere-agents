@@ -534,6 +534,7 @@ impl Core {
                 attachments: Vec::new(),
                 from: Some(MessageFrom::Coordinator),
                 most: Some(writer(&caller.me)),
+                lifted: None,
                 answers: None,
                 is_typed: false,
             },
@@ -784,6 +785,7 @@ impl Core {
                     }
                 }),
                 most,
+                lifted: None,
                 answers: None,
                 is_typed: false,
             }
@@ -841,6 +843,7 @@ impl Core {
             // A thread mostly has less than its coordinator, and asks it all
             // the same: what it writes is marked as an agent's.
             most: None,
+            lifted: None,
             answers: None,
             is_typed: false,
         };

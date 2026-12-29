@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::TurnRules;
-use crate::thread::WAITS_FOR_MEMORY;
-use loft_protocol::{RequestStatus, Turn};
+use crate::thread::{Outgoing, Room, ThreadCmd, WAITS_FOR_MEMORY};
+use loft_protocol::{Event, RequestStatus, Turn, Writer};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Works while the test holds it, then says that it is done.
@@ -823,6 +823,279 @@ async fn what_a_stopped_coordinator_didnt_read_is_in_line_again() {
     let ((asked, _), (told, times)) = (heard("Go on.").unwrap(), heard("Half of it.").unwrap());
     assert!(asked < told);
     assert_eq!(times, 1);
+}
+
+impl Lead {
+    /// Thread `thread` asks the coordinator something.
+    async fn has_question(&self, thread: &Thread, question: &str) {
+        let (_key, agent) = crate::tests::agent_of(&self.daemon.core, &thread.id);
+        let ask = json!({ "question": question });
+        let asked = call(&self.daemon.core, &agent, "ask_coordinator", ask).await;
+        assert!(!asked.is_error, "{}", asked.text);
+    }
+
+    /// How often agents got a message that has `text` in it.
+    fn times_heard(&self, text: &str) -> usize {
+        let log = crate::lock(&self.machine.log);
+        log.heard.iter().filter(|m| m.contains(text)).count()
+    }
+}
+
+/// The same where the person says no to the project's files, or stops it while
+/// the chat is made shorter first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_coordinator_didnt_get_is_kept_wherever_it_was_on_its_way() {
+    fn shortens(me: &Working, message: String) -> Doing<'_> {
+        Box::pin(async move {
+            while message == "/compact" && crate::lock(&me.log).holds {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            me.events
+                .send(HarnessEvent::ContextUsed(loft_protocol::ContextUse {
+                    tokens: 1000,
+                    window: None,
+                }));
+            "Done.".to_owned()
+        })
+    }
+    for how in [Some(DecisionKind::DenyAndStop), None] {
+        let mut machine = Machine::new(if how.is_some() { rest } else { shortens }, rest);
+        machine.makes_shorter = how.is_none();
+        let lead = Lead::on(machine).await;
+        let core = &lead.daemon.core;
+        lead.person_writes("Begin.").await;
+        assert!(!lead.start("Look.").await.is_error);
+        let thread = lead.threads().remove(0);
+        until("it heard of the thread", || {
+            lead.times_heard("finished its turn") == 1 && is_free(core, &lead.chat)
+        })
+        .await;
+        if let Some(says) = how {
+            crate::lock(&lead.machine.log)
+                .brings
+                .push(loft_harness::Brought {
+                    file: "a.json".into(),
+                    name: "hook".into(),
+                    what: "serve".into(),
+                    whole: Some("serve".into()),
+                    is_cut: false,
+                });
+            core.rest_all(&HarnessId(LEAD.into())).await;
+            lead.has_question(&thread, "Oak or pine?").await;
+            let asked = || {
+                let requests = thread_snapshot(core, &lead.chat).3;
+                let mut open = requests.into_iter();
+                open.find(|r| r.status == RequestStatus::Open)
+            };
+            until("the person is asked", || asked().is_some()).await;
+            let respond = Request::RespondRequest {
+                thread_id: lead.chat.clone(),
+                request_id: asked().unwrap().id,
+                decision: says,
+                reply: None,
+            };
+            core.handle(respond).await.unwrap();
+            until("it is stopped", || is_free(core, &lead.chat)).await;
+            crate::lock(&lead.machine.log).brings.clear();
+        } else {
+            lead.holds(true);
+            let before = lead.times_heard("/compact");
+            lead.has_question(&thread, "Oak or pine?").await;
+            until("it is made shorter", || {
+                lead.times_heard("/compact") > before
+            })
+            .await;
+            lead.stops(&lead.chat).await;
+        }
+        let last = lead.last_turn(&lead.chat).unwrap();
+        assert_eq!(last.status, TurnStatus::Interrupted, "{how:?}");
+        assert_eq!(lead.waiting(&lead.chat), ["Oak or pine?"], "{how:?}");
+        assert_eq!(lead.times_heard("Oak or pine?"), 0, "{how:?}");
+    }
+}
+
+/// The engine ends right after a Stop, before the agent has: nobody goes on
+/// with what was stopped, nor is any of it given twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_outlives_the_engine() {
+    /// Whatever it is told, it does something by itself then, for ever.
+    fn goes_on(me: &Working, message: String) -> Doing<'_> {
+        let title = me.core.load_thread(me.pass.thread()).unwrap().title;
+        if title == "Works" || message.contains("Go on.") {
+            return stays(me, message);
+        }
+        let me = me.clone();
+        tokio::spawn(async move {
+            let is_held = || me.core.turns.is_held(me.pass.thread());
+            until("the next message waits", is_held).await;
+            me.events.send(HarnessEvent::TurnStarted);
+            me.events.send(HarnessEvent::ItemStarted {
+                native_id: "own".to_owned(),
+                parent: None,
+                body: ItemBody::AssistantMessage {
+                    text: "By itself.".to_owned(),
+                },
+            });
+            me.events.send(HarnessEvent::ItemCompleted {
+                native_id: "own".to_owned(),
+                body: None,
+                tool_result: None,
+                status: ItemStatus::Completed,
+            });
+        });
+        Box::pin(async { "Done.".to_owned() })
+    }
+    let (mut machine, is_short) = with_memory(goes_on);
+    machine.scripts[0].1 = goes_on;
+    machine.turns.just_free = 10 * HUNG;
+    let lead = Lead::on(machine).await;
+    let core = &lead.daemon.core;
+    lead.person_writes("Begin.").await;
+    assert!(!lead.start("Look.").await.is_error);
+    let thread = lead.threads().remove(0);
+    until("it heard of the thread", || {
+        lead.times_heard("finished its turn") == 1 && is_free(core, &lead.chat)
+    })
+    .await;
+    lead.holds(true);
+    is_short.store(true, Ordering::SeqCst);
+    assert!(!lead.start("Works").await.is_error);
+    lead.has_question(&thread, "Oak or pine?").await;
+    assert!(!lead.message(&thread, "Again.").await.is_error);
+    for chat in [&lead.chat, &thread.id] {
+        until("it does something by itself", || {
+            let items = core.with_store(|s| s.items(chat)).unwrap();
+            items.iter().any(
+                |i| matches!(&i.body, ItemBody::AssistantMessage { text } if text == "By itself."),
+            )
+        })
+        .await;
+        let thread_id = chat.clone();
+        core.handle(Request::Interrupt { thread_id }).await.unwrap();
+        assert!(!is_free(core, chat));
+        assert!(lead.waiting(chat).is_empty());
+    }
+    is_short.store(false, Ordering::SeqCst);
+    lead.holds(false);
+    let (chat, thread) = (lead.chat.clone(), thread.id);
+    let lead = lead.again().await;
+    let core = &lead.daemon.core;
+    until("all rest", || {
+        lead.threads().iter().all(|t| is_free(core, &t.id)) && is_free(core, &chat)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for chat in [&chat, &thread] {
+        let last = lead.last_turn(chat).unwrap();
+        assert_eq!((last.status, last.error), (TurnStatus::Interrupted, None));
+    }
+    assert_eq!(lead.waiting(&thread), [""; 0]);
+    assert_eq!(lead.waiting(&chat), ["Oak or pine?"]);
+    assert_eq!(
+        (lead.times_heard("Oak or pine?"), lead.times_heard("Again.")),
+        (0, 0)
+    );
+    lead.person_writes("Go on.").await;
+    until("it has all", || {
+        lead.times_heard("Oak or pine?") == 1 && lead.waiting(&chat).is_empty()
+    })
+    .await;
+    // Nor is the coordinator told that the thread was cut off.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    until("it is done", || is_free(core, &chat)).await;
+    assert_eq!(lead.times_heard("Oak or pine?"), 1);
+    assert_eq!(lead.times_heard("Aere restarted while"), 0);
+}
+
+/// "Send now" lets an agent's message go to a chat that may do more, once: a
+/// message that was stopped before it was read waits for the person again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_sent_now_and_stopped_needs_the_person_again() {
+    fn hand(me: &Working, message: String) -> Doing<'_> {
+        if message.contains("Begin.") || message.contains("Go on.") {
+            return stays(me, message);
+        }
+        toil(me, message)
+    }
+    for (first, ends) in [(false, false), (true, false), (false, true)] {
+        let mut machine = Machine::new(hand, hand);
+        machine.turns.just_free = 10 * HUNG;
+        let is_short = Arc::new(AtomicBool::new(false));
+        let memory = is_short.clone();
+        machine.turns.is_short_of_memory = Arc::new(move || memory.load(Ordering::SeqCst));
+        machine.turns.look_again = Duration::from_millis(10);
+        let lead = Lead::on(machine).await;
+        let core = &lead.daemon.core;
+        lead.mode(&lead.chat, PermissionMode::ReadOnly).await;
+        lead.holds(true);
+        lead.person_writes("Begin.").await;
+        let from = MessageFrom::OtherProject {
+            name: "Site".to_owned(),
+            thread: None,
+            answers: false,
+            may_answer: false,
+        };
+        let reads = Writer {
+            agent: HarnessId(LEAD.into()),
+            mode: Some(PermissionMode::ReadOnly),
+            mode_id: None,
+        };
+        let message = Outgoing {
+            from: Some(from),
+            most: Some(reads.clone()),
+            ..Outgoing::typed("Oak or pine?".to_owned(), Vec::new())
+        };
+        let deliver = |reply| ThreadCmd::Deliver {
+            message,
+            room: Room::Queue(aere_tools::limits::QUEUED),
+            step: None,
+            reply,
+        };
+        core.thread_call(&lead.chat, deliver).await.unwrap();
+        lead.mode(&lead.chat, PermissionMode::FullAccess).await;
+        // While one works, the next waits for memory.
+        assert!(!lead.start("Works").await.is_error);
+        lead.holds(false);
+        until("it rests", || is_free(core, &lead.chat)).await;
+        let line = || core.with_store(|s| s.queue(&lead.chat)).unwrap();
+        until("it waits for the person", || {
+            line().first().is_some_and(|m| m.is_held)
+        })
+        .await;
+        is_short.store(true, Ordering::SeqCst);
+        let (thread_id, id) = (lead.chat.clone(), line()[0].id);
+        core.handle(if first {
+            let first = Some(id);
+            Request::SendQueueNow { thread_id, first }
+        } else {
+            Request::SendQueued { thread_id, id }
+        })
+        .await
+        .unwrap();
+        until("it waits for memory", || core.turns.is_held(&lead.chat)).await;
+        assert!(line().is_empty());
+        if ends {
+            // As when Aere ends before the agent, which is at something, has.
+            let mut stopped = core.load_thread(&lead.chat).unwrap();
+            stopped.stopped_at_ms = Some(loft_store::now_ms());
+            let stopped = Event::ThreadUpdated { thread: stopped };
+            core.commit(vec![stopped]).unwrap();
+            let lead = lead.again().await;
+            let queue = lead.daemon.core.with_store(|s| s.queue(&lead.chat));
+            let queue = queue.unwrap();
+            assert_eq!(queue.len(), 1);
+            assert!(queue[0].is_held && queue[0].most.is_some());
+            continue;
+        }
+        lead.stops(&lead.chat).await;
+        assert_eq!(line()[0].most, Some(reads));
+        is_short.store(false, Ordering::SeqCst);
+        lead.person_writes("Go on.").await;
+        until("it rests", || is_free(core, &lead.chat)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(lead.times_heard("Oak or pine?"), 0);
+        assert_eq!(lead.waiting(&lead.chat), ["Oak or pine?"]);
+    }
 }
 
 /// What changed of the agent while a message waits counts for that message.

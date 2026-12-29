@@ -372,6 +372,19 @@ pub(crate) fn is_their_word(message: &QueuedMessage) -> bool {
     matches!(message.from, None | Some(Answer | Allowed))
 }
 
+/// Whether a message that no agent got goes back in line when the person stops
+/// the turn that it began: nobody writes it again. (They can say their own once
+/// more, and what only has the agent go on is what they stopped.)
+pub(crate) fn outlives_stop(message: &QueuedMessage) -> bool {
+    !is_their_word(message) && ![crate::thread::CARRY_ON, CUT_OFF].contains(&&*message.text)
+}
+
+/// Whether the person had stopped `turn` before its agent got its message, when
+/// Aere ended. The agent was still at something else.
+pub(crate) fn was_stopped(thread: &Thread, turn: &Turn) -> bool {
+    (thread.stopped_at_ms).is_some_and(|at| at >= turn.started_at_ms)
+}
+
 /// Whether something in `line` waits for the person, and with it all of it:
 /// what they typed, and what else they said before they stopped the thread.
 fn has_persons(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
@@ -1907,7 +1920,9 @@ impl State {
         for turn in running {
             if let Some(thread) = threads.iter().find(|t| t.id == turn.thread_id)
                 && let (Some(role), Some(id)) = (&thread.role, wire(thread.id.as_str()))
-                && after_cut_off(store, role, turn)? == AfterCutOff::Again
+                // (Nor is anything said of one that the person stopped.)
+                && (was_stopped(thread, turn)
+                    || after_cut_off(store, role, turn)? == AfterCutOff::Again)
             {
                 again.push(id);
             }
@@ -3018,6 +3033,40 @@ impl Core {
                 is_held: most(&from).is_some_and(|by| agent_limits::has_more(&thread, &by)),
                 from,
             };
+            if was_stopped(&thread, turn) {
+                let messages = self.with_store(|s| s.messages_of_last_turn(id, &turn.id))?;
+                let unread = messages.into_iter().filter_map(|item| match item.body {
+                    ItemBody::UserMessage {
+                        text,
+                        attachments,
+                        from,
+                    } => {
+                        let by = turn.most.clone().or_else(|| least(&thread, from.as_ref()));
+                        Some(QueuedMessage {
+                            // It waits with what was there when they pressed Stop.
+                            queued_at_ms: thread.stopped_at_ms.unwrap_or_default(),
+                            is_held: by
+                                .as_ref()
+                                .is_some_and(|by| agent_limits::has_more(&thread, by)),
+                            most: by,
+                            ..queued(text, attachments, from)
+                        })
+                    }
+                    _ => None,
+                });
+                let mut line: Vec<_> = match role {
+                    ThreadRole::Coordinator => unread.filter(outlives_stop).collect(),
+                    ThreadRole::Thread { .. } => Vec::new(),
+                };
+                if !line.is_empty() {
+                    line.extend(queue);
+                    events.push(Event::QueueUpdated {
+                        thread_id: id.clone(),
+                        queue: line,
+                    });
+                }
+                continue;
+            }
             let mut resumed: Vec<QueuedMessage> =
                 match self.with_store(|s| after_cut_off(s, role, turn))? {
                     AfterCutOff::Rests => continue,
@@ -3264,6 +3313,25 @@ impl Core {
             let _ = handle.send(ThreadCmd::ClearCards { ids });
         }
     }
+}
+
+/// The writer of a message to a coordinator that the person sent themselves,
+/// whatever `thread` may do, when nobody knows any more who that was: one that
+/// may do nothing. They sent it for the turn that they stopped, not for another.
+fn least(thread: &Thread, from: Option<&MessageFrom>) -> Option<Writer> {
+    // Only what comes from outside the project ever waits for that. (Another
+    // project's answer doesn't. A thread's may, now: it doesn't say it is one.)
+    let is_limited = matches!(
+        from?,
+        MessageFrom::OtherProject { answers: false, .. }
+            | MessageFrom::OtherThread { .. }
+            | MessageFrom::OtherChat { .. }
+    );
+    is_limited.then(|| Writer {
+        agent: thread.harness.clone(),
+        mode: Some(loft_protocol::PermissionMode::ReadOnly),
+        mode_id: None,
+    })
 }
 
 /// How a project's chat goes on whose turn was cut off by the end of the
