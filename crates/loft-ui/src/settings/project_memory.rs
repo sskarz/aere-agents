@@ -15,12 +15,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    AnyElement, App, AppContext as _, Context, Entity, EntityId, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{GoneNote, NoteInfo, ProjectId};
+use std::collections::HashMap;
 use web_time::Instant;
 
 const NAME_CHARACTERS: usize = 200;
@@ -38,8 +39,8 @@ pub(crate) struct MemoryPage {
     asks_forget: Option<Instant>,
     shows_gone: bool,
     shows_all: bool,
-    /// The person was told that these words aren't saved.
-    told: Option<String>,
+    /// The person was told that these words of these notes aren't saved.
+    told: HashMap<EntityId, String>,
     _sub: Subscription,
 }
 
@@ -60,7 +61,7 @@ impl MemoryPage {
             asks_forget: None,
             shows_gone: false,
             shows_all: false,
-            told: None,
+            told: HashMap::new(),
         }
     }
 
@@ -68,25 +69,38 @@ impl MemoryPage {
         self.notebook.read(cx).form().is_some()
     }
 
+    /// Another page, or another note: what was asked isn't any more.
+    pub fn asks_nothing(&mut self) {
+        self.asks_forget = None;
+    }
+
+    /// The list is back. What was written waits.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = self.notebook.read(cx).form().cloned() {
+            form.update(cx, |form, cx| form.leave(cx));
+        }
+    }
+
     pub fn open(&mut self, note: Option<NoteInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        self.asks_nothing();
         self.notebook
             .update(cx, |notebook, cx| notebook.open(note, window, cx));
     }
 
     /// A note has words that aren't saved, and the person is told now. Not again for the same words.
     pub fn holds(&mut self, words: &'static str, cx: &mut Context<Self>) -> bool {
-        let Some(form) = self.notebook.read(cx).unsaved(cx) else {
-            return false;
-        };
-        let written = form.read(cx).written(cx);
-        if self.told.as_ref() == Some(&written) {
-            return false;
+        for form in self.notebook.read(cx).unsaved(cx) {
+            let written = form.read(cx).written(cx);
+            if self.told.get(&form.entity_id()) == Some(&written) {
+                continue;
+            }
+            self.told.insert(form.entity_id(), written);
+            form.update(cx, |form, cx| form.say(words, cx));
+            self.notebook
+                .update(cx, |notebook, cx| notebook.show(&form, cx));
+            return true;
         }
-        self.told = Some(written);
-        form.update(cx, |form, cx| form.say(words, cx));
-        self.notebook
-            .update(cx, |notebook, cx| notebook.show(&form, cx));
-        true
+        false
     }
 
     fn note(&self, note: &NoteInfo, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -98,6 +112,7 @@ impl MemoryPage {
             false => saved_by(note),
         };
         let (opens, menu_note) = (note.clone(), note.clone());
+        let (by_enter, by_key) = (note.clone(), file.clone());
         let selector = format!("memory {name}");
         let remove = {
             let (name, file) = (name.clone(), file.clone());
@@ -107,6 +122,7 @@ impl MemoryPage {
                 .icon(IconName::X)
                 .ghost()
                 .xsmall()
+                .tab_stop(false)
                 .tooltip("Delete this note")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -128,6 +144,20 @@ impl MemoryPage {
             .cursor_pointer()
             .claims_press()
             .hover(|d| d.bg(p.hover))
+            .tab_index(0)
+            .focus_visible(|d| d.bg(p.hover))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => window.focus_prev(cx),
+                    "down" => window.focus_next(cx),
+                    "enter" | "space" => {
+                        this.open(Some(by_enter.clone()), window, cx);
+                    }
+                    "backspace" | "delete" => this.delete(by_key.clone(), cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .child(
                 v_flex()
                     .flex_1()
@@ -151,8 +181,10 @@ impl MemoryPage {
             .child(
                 div()
                     .flex_none()
-                    .invisible()
-                    .group_hover(group, |d| d.visible())
+                    // (A finger hovers over nothing.)
+                    .when(!crate::host::IS_WEB, |d| {
+                        d.invisible().group_hover(group, |d| d.visible())
+                    })
                     .claims_press()
                     .child(remove),
             )
@@ -272,22 +304,28 @@ impl Render for MemoryPage {
                 .clone()
                 .map(|problem| div().text_size(px(13.)).text_color(p.danger).child(problem)),
         );
-        let begun = notebook.is_unsaved(None, cx);
+        let begun = notebook.unlisted(cx);
         let Some(all) = notebook.notes.clone() else {
             return place.into_any_element();
         };
         let mut rows = Vec::new();
-        if begun {
-            let go_on =
-                button("go-on-with-note", "Go On").on_click(cx.listener(|this, _, window, cx| {
-                    this.open(None, window, cx);
-                }));
-            rows.push(row(
-                "New note",
-                "Not saved yet",
-                go_on.into_any_element(),
-                &p,
+        for (ix, form) in begun.into_iter().enumerate() {
+            let name = words_on_a_line(&form.read(cx).name(cx), NAME_CHARACTERS);
+            let name = if name.is_empty() {
+                "New note".to_owned()
+            } else {
+                name
+            };
+            let go_on = button("go-on-with-note", "Go On").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.asks_nothing();
+                    form.update(cx, |form, cx| form.focus(window, cx));
+                    this.notebook
+                        .update(cx, |notebook, cx| notebook.show(&form, cx));
+                },
             ));
+            let go_on = div().id(("unlisted", ix)).child(go_on);
+            rows.push(row(name, "Not saved yet", go_on.into_any_element(), &p));
         }
         let most = if self.shows_all { usize::MAX } else { ROWS };
         rows.extend((all.notes.iter().take(most)).map(|note| self.note(note, &p, cx)));

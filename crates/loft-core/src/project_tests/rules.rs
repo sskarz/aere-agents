@@ -1745,8 +1745,8 @@ async fn a_muted_project_calls_nobody() {
         panic!("{muted:?}")
     };
     assert!(project.is_muted);
-    for command in ["do: run ls", "do: run pwd"] {
-        let mut notices = lead.core().notices();
+    let mut notices = lead.core().notices();
+    for command in ["do: run ls", "do: run pwd", "do: run date"] {
         let runs = lead.thread(command).await.id;
         lead.asked(&runs).await;
         assert!(lead.press(&runs, CardPress::Deny).await);
@@ -1755,10 +1755,20 @@ async fn a_muted_project_calls_nobody() {
         while let Ok(notice) = notices.try_recv() {
             assert!(matches!(notice, Notice::Clear { .. }), "it called");
         }
-        lead = lead.again().await;
+        if command != "do: run date" {
+            if command == "do: run pwd" {
+                // Also when its inbox can't be read any more.
+                let store = lead.core();
+                store
+                    .with_store(|store| store.put_inbox_aside(&lead.project))
+                    .unwrap();
+            }
+            lead = lead.again().await;
+            notices = lead.core().notices();
+        }
     }
+    // (One that came late would come before this one's.)
     lead.core().handle(mute(&lead, false)).await.unwrap();
-    let mut notices = lead.core().notices();
     lead.thread("do: run id").await;
     let called = tokio::time::timeout(HUNG, async {
         loop {

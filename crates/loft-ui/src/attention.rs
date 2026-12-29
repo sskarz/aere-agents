@@ -15,6 +15,8 @@ pub fn request(cx: &gpui_kit::App, title: &str, body: &str, id: &str) {
         let _ = cx;
         platform::notify(title, body, id);
     }
+    #[cfg(all(test, feature = "test-support"))]
+    crate::items::built::calls(title);
     #[cfg(not(target_arch = "wasm32"))]
     if cx.active_window().is_none() {
         platform::bounce();

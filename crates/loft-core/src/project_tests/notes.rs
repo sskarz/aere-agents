@@ -591,6 +591,11 @@ async fn each_change_is_told_once() {
     };
     lead.note(back).await;
     assert_eq!(told().await, 1);
+    let forget = Request::ForgetNotes {
+        project_id: lead.project.clone(),
+    };
+    lead.core().handle(forget).await.unwrap();
+    assert_eq!(told().await, 1);
     let saved = lead.mate().create("release-flow.md", RELEASES).await;
     assert!(!saved.is_error);
     assert_eq!(told().await, 1);
@@ -611,8 +616,12 @@ async fn a_project_forgets_everything() {
     let first = new_chat(core).await;
     assert!(!first.create("release-flow.md", RELEASES).await.is_error);
     let project_id = lead.project.clone();
-    for file in ["release-flow.md", "colours.md"] {
-        assert!(!lead.mate().create(file, RELEASES).await.is_error);
+    for (file, name) in [
+        ("release-flow.md", "Release flow"),
+        ("colours.md", "Colours"),
+    ] {
+        let text = RELEASES.replace("Release flow", name);
+        assert!(!lead.mate().create(file, &text).await.is_error);
     }
     lead.note(lead.save(
         NoteDraft {

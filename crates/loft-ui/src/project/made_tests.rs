@@ -177,6 +177,7 @@ impl Kept {
                 self.notes.push(self.gone.remove(at));
                 Ok(self.one(file))
             }
+            Request::RemoveProject { .. } => Ok(Response::Ok),
             Request::ForgetNotes { .. } => {
                 self.notes.clear();
                 self.gone.clear();

@@ -94,6 +94,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     // Every shortcut, with the user's own keys (Settings → Shortcuts).
     crate::keymap::apply(cx);
     cx.bind_keys(crate::browser_paste::key_bindings());
+    cx.bind_keys(crate::settings::project_card::key_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 

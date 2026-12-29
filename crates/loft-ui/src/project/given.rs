@@ -271,6 +271,11 @@ impl GivenView {
     }
 
     /// The person closes it knowing that they aren't saved.
+    /// The keys go into the instructions.
+    pub fn write(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.text.update(cx, |text, cx| text.focus(window, cx));
+    }
+
     pub fn throws_away(&mut self) {
         self.throws_away = true;
     }

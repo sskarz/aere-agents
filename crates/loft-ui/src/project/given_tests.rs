@@ -101,18 +101,35 @@ impl Shown<'_> {
 
     /// The project's settings, at this page. Those that were open are gone, with nobody asked.
     pub(super) fn sets_up(&mut self, page: Page) {
+        self.sets_up_that("p", page);
+    }
+
+    pub(super) fn sets_up_that(&mut self, project: &str, page: Page) {
         self.closes_everything();
         let store = self.store.clone();
         self.cx.update(|window, cx| {
-            let project = ProjectId("p".into());
+            let project = ProjectId(project.into());
             project_card::show(store, project, page, window, cx);
         });
-        self.plays(1_000);
+        self.settles();
+    }
+
+    /// Whatever moves has arrived. (It begins to with the picture it is first in.)
+    pub(super) fn settles(&mut self) {
+        self.draws();
+        self.waits(1_000);
+        self.draws();
     }
 
     fn closes_everything(&mut self) {
-        self.cx.update(|window, cx| window.close_all_dialogs(cx));
-        self.plays(1_000);
+        let is_open = self.cx.update(|window, cx| {
+            let is_open = window.has_active_dialog(cx);
+            window.close_all_dialogs(cx);
+            is_open
+        });
+        if is_open {
+            self.settles();
+        }
     }
 
     fn top_of(&mut self, name: &'static str) -> gpui::Pixels {

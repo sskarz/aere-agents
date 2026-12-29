@@ -17,10 +17,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, v_virtual_list};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder as _,
-    px, size,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
+    div, prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::{
     ContextChange, ErrorBody, GoneNote, NoteInfo, NotesOverview, ProjectContext, ProjectFolder,
@@ -238,6 +238,8 @@ pub(crate) struct ContextView {
     /// The note that has the list's place, and those that were left with something not saved. A new one has no file.
     open: Option<Option<String>>,
     forms: HashMap<Option<String>, (Entity<NoteForm>, Subscription)>,
+    /// It has the keys once a note was done with by one.
+    focus: FocusHandle,
     _subs: [Subscription; 3],
 }
 
@@ -285,6 +287,7 @@ impl ContextView {
             pointer: WeakEntity::new_invalid(),
             open: None,
             forms: HashMap::new(),
+            focus: cx.focus_handle(),
             _subs: subs,
         };
         this.ask(cx);
@@ -396,7 +399,13 @@ impl ContextView {
         if !self.forms.contains_key(&file) {
             let (store, project) = (self.store.clone(), self.project.clone());
             let form = cx.new(|cx| NoteForm::new(store, project, note, window, cx));
-            let sub = cx.subscribe(&form, |this, form, event, cx| this.heard(&form, event, cx));
+            let sub = cx.subscribe_in(&form, window, |this, form, event, window, cx| {
+                this.heard(form, event, cx);
+                // The next key isn't for what stands behind it (a request that waits).
+                if this.open.is_none() && window.last_input_was_keyboard() {
+                    this.focus.focus(window, cx);
+                }
+            });
             self.forms.insert(file.clone(), (form, sub));
         }
         self.forms[&file]
@@ -854,9 +863,10 @@ impl ContextView {
                                     ),
                             ),
                     )
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.edit(Page::General, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (store, project) = (this.store.clone(), this.project.clone());
+                        project_card::write_instructions(store, project, window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1080,6 +1090,11 @@ impl Render for ContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let place = div().size_full().bg(p.background);
+        let place = place.when(self.focus.is_focused(window), |place| {
+            place
+                .key_context(super::KEY_CONTEXT)
+                .track_focus(&self.focus)
+        });
         if let Some(form) = (self.open.as_ref()).and_then(|file| self.forms.get(file)) {
             return place.child(form.0.clone());
         }

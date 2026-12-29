@@ -101,14 +101,26 @@ impl Notebook {
         form.is_some_and(|(form, _)| form.read(cx).is_changed(cx))
     }
 
-    /// One with words that aren't saved.
-    pub fn unsaved(&self, cx: &App) -> Option<Entity<NoteForm>> {
+    /// Those with words that aren't saved, the open one first.
+    pub fn unsaved(&self, cx: &App) -> Vec<Entity<NoteForm>> {
         let is_open = |file: &&Option<String>| self.open.as_ref() == Some(*file);
         let mut files: Vec<_> = self.forms.keys().collect();
         files.sort_by_key(|file| (!is_open(file), (*file).clone()));
-        let form = files.into_iter().map(|file| &self.forms[file].0);
-        let mut form = form.filter(|form| form.read(cx).is_changed(cx));
-        form.next().cloned()
+        let forms = files.into_iter().map(|file| &self.forms[file].0);
+        let forms = forms.filter(|form| form.read(cx).is_changed(cx));
+        forms.cloned().collect()
+    }
+
+    /// Those of them that have no row of their own: new ones, and what was deleted under the person's words.
+    pub fn unlisted(&self, cx: &App) -> Vec<Entity<NoteForm>> {
+        let notes = self.notes.as_ref().map_or(&[][..], |all| &all.notes);
+        let is_listed = |form: &Entity<NoteForm>| {
+            let mut forms = self.forms.iter();
+            let file = forms.find(|(_, (there, _))| there == form);
+            file.is_some_and(|(file, _)| notes.iter().any(|note| Some(&note.file) == file.as_ref()))
+        };
+        let forms = self.unsaved(cx).into_iter();
+        forms.filter(|form| !is_listed(form)).collect()
     }
 
     pub fn show(&mut self, form: &Entity<NoteForm>, cx: &mut Context<Self>) {

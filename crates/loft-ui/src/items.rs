@@ -582,6 +582,7 @@ pub(crate) mod built {
     thread_local! {
         static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default();
         static SENT: RefCell<Vec<loft_protocol::Request>> = Default::default();
+        static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static HOLDS: Cell<bool> = Default::default();
         static HELD: RefCell<Vec<futures::channel::oneshot::Sender<()>>> = Default::default();
     }
@@ -615,8 +616,19 @@ pub(crate) mod built {
         }
     }
 
+    /// The person was called to the app.
+    pub(crate) fn calls(title: &str) {
+        CALLS.with_borrow_mut(|calls| calls.push(title.to_owned()));
+    }
+
+    /// Since it was asked last.
+    pub(crate) fn called() -> Vec<String> {
+        CALLS.take()
+    }
+
     /// What earlier tests on this thread left.
     pub(crate) fn clear() {
+        CALLS.take();
         BUILT.take();
         SENT.take();
         HOLDS.set(false);

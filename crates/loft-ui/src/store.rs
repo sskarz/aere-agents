@@ -3202,10 +3202,15 @@ impl AppStore {
         );
     }
 
+    /// It isn't at the top of the sidebar any more.
+    pub(crate) fn forget_pin(&mut self, project: &ProjectId, _: &mut Context<Self>) {
+        self.pinned_projects.retain(|p| p != project);
+        self.save_sidebar();
+    }
+
     /// Remove a project from Agentloft (its threads too; files stay).
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        self.pinned_projects.retain(|p| *p != project_id);
-        self.save_sidebar();
+        self.forget_pin(&project_id, cx);
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
 

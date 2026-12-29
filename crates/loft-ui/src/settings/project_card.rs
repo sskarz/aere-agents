@@ -8,21 +8,22 @@ use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::given::{GivenView, Part};
 use crate::settings::project_memory::MemoryPage;
-use crate::store::AppStore;
+use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, point, prelude::FluentBuilder as _, px, rgb,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, NoAction,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, point,
+    prelude::FluentBuilder as _, px, rgb,
 };
-use loft_protocol::{Project, ProjectDefaults, ProjectId};
+use loft_protocol::{Project, ProjectDefaults, ProjectId, Request, Response};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -103,6 +104,13 @@ impl Page {
     }
 }
 
+const KEY_CONTEXT: &str = "ProjectCard";
+
+/// Return presses what has the keys. (A dialog's Return says yes to all of it, and this one has nothing to say yes to.)
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new("enter", NoAction, Some(KEY_CONTEXT))]
+}
+
 /// Over the window that is in front, once that one is through with what it does.
 pub(crate) fn open(store: Entity<AppStore>, project: ProjectId, page: Page, cx: &mut App) {
     let window = cx.active_window();
@@ -125,7 +133,29 @@ pub(crate) fn show(
         return;
     }
     let card = cx.new(|cx| ProjectCard::new(store, project, page, window, cx));
+    shows(&card, window, cx);
     let focus = card.read(cx).tab(page).clone();
+    focus.focus(window, cx);
+}
+
+/// The same, with the keys in the instructions.
+pub(crate) fn write_instructions(
+    store: Entity<AppStore>,
+    project: ProjectId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if known(&store, &project, cx).is_none() {
+        return;
+    }
+    let card = cx.new(|cx| ProjectCard::new(store, project, Page::General, window, cx));
+    shows(&card, window, cx);
+    let given = card.read(cx).given.clone();
+    given.update(cx, |given, cx| given.write(window, cx));
+}
+
+fn shows(card: &Entity<ProjectCard>, window: &mut Window, cx: &mut App) {
+    let card = card.clone();
     window.open_dialog(cx, move |dialog, window, _| {
         let asked = card.clone();
         dialog
@@ -137,12 +167,10 @@ pub(crate) fn show(
             .shadow_none()
             .bg(gpui_kit::transparent_black())
             .close_button(false)
-            // Return is for what is on the page.
             .on_ok(|_, _, _| false)
             .on_cancel(move |_, window, cx| !asked.update(cx, |card, cx| card.stays(window, cx)))
             .child(card.clone())
     });
-    focus.focus(window, cx);
 }
 
 /// "Garden|Memory": for trying it without a hand on the mouse.
@@ -172,16 +200,22 @@ fn known(store: &Entity<AppStore>, project: &ProjectId, cx: &App) -> Option<Proj
 pub(crate) struct ProjectCard {
     pub(super) store: Entity<AppStore>,
     project: ProjectId,
+    /// How many its agents had made when the card came.
+    artifacts: usize,
     page: Page,
     tabs: [FocusHandle; 5],
     scroll: ScrollHandle,
     name: Entity<InputState>,
     /// What the name's field was filled with last.
     named: String,
+    /// The name that the engine was given and has said nothing about yet.
+    sent: Option<String>,
     given: Entity<GivenView>,
     memory: Entity<MemoryPage>,
     /// "Delete project" was pressed, and waits for a yes.
     asks_delete: Option<Instant>,
+    /// They said yes. Its agents are stopped first.
+    is_deleting: bool,
     /// The project went, and the card goes with it.
     is_over: bool,
     /// How often a page was picked: each comes in once.
@@ -210,8 +244,16 @@ impl ProjectCard {
             cx.new(|cx| MemoryPage::new(store.clone(), project.clone(), scroll.clone(), cx));
         let subs = vec![
             cx.subscribe_in(&name, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                // (Another app came to the front: they are still at it.)
+                let is_left = matches!(event, InputEvent::Blur) && window.is_window_active();
+                if is_left || matches!(event, InputEvent::PressEnter { .. }) {
                     this.rename(window, cx);
+                }
+            }),
+            // What had the keys isn't there any more (a note that was saved, a button that asked). Else they went to the window behind the card.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if window.has_active_dialog(cx) && !this.is_over {
+                    this.tab(this.page).clone().focus(window, cx);
                 }
             }),
             cx.observe_in(&store, window, |this, _, window, cx| {
@@ -221,17 +263,32 @@ impl ProjectCard {
             // (What stands beside the title depends on it.)
             cx.observe(&memory, |_, _, cx| cx.notify()),
         ];
+        let project_id = project.clone();
+        request_in(
+            &store,
+            Request::ListArtifacts { project_id },
+            cx,
+            |this: &mut Self, answer, cx| {
+                if let Ok(Response::Artifacts { artifacts }) = answer {
+                    this.artifacts = artifacts.len();
+                    cx.notify();
+                }
+            },
+        );
         let mut this = Self {
             store,
             project,
+            artifacts: 0,
             page,
             tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             scroll,
             name,
             named,
+            sent: None,
             given,
             memory,
             asks_delete: None,
+            is_deleting: false,
             is_over: false,
             turned: 0,
             _subs: subs,
@@ -248,6 +305,7 @@ impl ProjectCard {
         self.page = page;
         self.turned += 1;
         self.asks_delete = None;
+        self.memory.update(cx, |memory, _| memory.asks_nothing());
         self.scroll.set_offset(point(px(0.), px(0.)));
         if let Some(part) = page.part() {
             self.given.update(cx, |given, cx| given.show(part, cx));
@@ -269,11 +327,12 @@ impl ProjectCard {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = known(&self.store, &self.project, cx) else {
             if !std::mem::replace(&mut self.is_over, true) {
-                window.close_dialog(cx);
+                // (Also what stands over it.)
+                window.close_all_dialogs(cx);
             }
             return;
         };
-        if project.name != self.named {
+        if self.sent.is_none() && project.name != self.named {
             let is_typed = *self.name.read(cx).value() != *self.named;
             self.named = project.name.clone();
             // (What is being typed stays.)
@@ -295,11 +354,26 @@ impl ProjectCard {
             self.fill_name(window, cx);
             return;
         }
-        self.named = typed.clone();
-        let project = self.project.clone();
-        self.store
-            .update(cx, |store, cx| store.rename_project(project, typed, cx));
+        let had = std::mem::replace(&mut self.named, typed.clone());
+        self.sent = Some(typed.clone());
         self.fill_name(window, cx);
+        let request = Request::RenameProject {
+            project_id: self.project.clone(),
+            name: typed.clone(),
+        };
+        let store = self.store.clone();
+        request_in(&store, request, cx, move |this, answer, cx| {
+            if this.sent.as_ref() != Some(&typed) {
+                return;
+            }
+            this.sent = None;
+            if let Err(err) = answer {
+                // It stays in the field, and isn't its name.
+                this.named = had;
+                this.store
+                    .update(cx, |store, cx| store.fail(err.message, cx));
+            }
+        });
     }
 
     /// Whether the card stays, though somebody wants to close it: a name that is being typed is put back first, and what isn't saved is told.
@@ -312,6 +386,12 @@ impl ProjectCard {
                 return true;
             }
             self.rename(window, cx);
+        }
+        // Escape goes back to the list first.
+        let is_in_note = self.page == Page::Memory && self.memory.read(cx).is_open(cx);
+        if is_in_note && window.last_input_was_keyboard() {
+            self.memory.update(cx, |memory, cx| memory.leave(cx));
+            return true;
         }
         self.holds(cx)
     }
@@ -650,11 +730,11 @@ impl ProjectCard {
             let threads = self.threads(cx);
             let its = match threads {
                 0 => String::new(),
-                1 => ", its thread".into(),
-                n => format!(", its {n} threads"),
+                1 => ", its thread with its worktree and checkpoints".into(),
+                n => format!(", its {n} threads with their worktrees and checkpoints"),
             };
             let words = format!(
-                "Delete “{}”{its} and what it remembers? Your files stay.",
+                "Delete “{}”{its} and what it remembers? The files in its folder stay.",
                 project.name
             );
             question(
@@ -666,15 +746,32 @@ impl ProjectCard {
                     cx.notify();
                 }),
                 cx.listener(move |this, _, _, cx| {
-                    let id = id.clone();
-                    this.store
-                        .update(cx, |store, cx| store.remove_project(id, cx));
+                    (this.asks_delete, this.is_deleting) = (None, true);
+                    cx.notify();
+                    this.store.update(cx, |store, cx| store.forget_pin(&id, cx));
+                    let project_id = id.clone();
+                    let request = Request::RemoveProject { project_id };
+                    let store = this.store.clone();
+                    request_in(&store, request, cx, |this, answer, cx| {
+                        if let Err(err) = answer {
+                            this.is_deleting = false;
+                            cx.notify();
+                            this.store
+                                .update(cx, |store, cx| store.fail(err.message, cx));
+                        }
+                    });
                 }),
                 p,
             )
         } else {
-            let delete = button("delete-project", "Delete…")
+            let label = if self.is_deleting {
+                "Deleting…"
+            } else {
+                "Delete…"
+            };
+            let delete = button("delete-project", label)
                 .text_color(p.danger)
+                .disabled(self.is_deleting)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.asks_delete = Some(cx.background_executor().now());
                     // (The question is higher than its row, and the last on the page.)
@@ -708,6 +805,11 @@ impl ProjectCard {
     fn name_block(&self, project: &Project, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let threads = self.threads(cx);
         let s = if threads == 1 { "" } else { "s" };
+        let artifacts = match self.artifacts {
+            0 => String::new(),
+            1 => " · 1 artifact".into(),
+            n => format!(" · {n} artifacts"),
+        };
         let made = chrono::DateTime::from_timestamp_millis(project.created_at_ms);
         let made = made.map(|made| made.with_timezone(&chrono::Local).format("%b %-d"));
         let made = made.map_or(String::new(), |made| format!("Made {made} · "));
@@ -733,7 +835,7 @@ impl ProjectCard {
                 div()
                     .text_size(px(12.))
                     .text_color(p.muted_foreground)
-                    .child(format!("{made}{threads} thread{s}")),
+                    .child(format!("{made}{threads} thread{s}{artifacts}")),
             )
             .into_any_element()
     }
@@ -904,6 +1006,7 @@ impl Render for ProjectCard {
             // (What the dialog puts it into grows with it.)
             .h(height(window))
             .text_color(p.foreground)
+            .key_context(KEY_CONTEXT)
             .child(ink::sheet(p.foreground, &p))
             .child(
                 div()

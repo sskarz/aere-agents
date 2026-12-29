@@ -134,7 +134,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Instructions and skills of a project | **In work** (Context tab) | large | yes |
 | A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **Missing**: planned after the Context tab (part 4) | large | yes |
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Missing**: same | large | yes |
-| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`). Stamps, several folders and Archive come with piece 22, the list of what is allowed with 28, a project's tools with 32 | – | no |
+| Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Has it** (`ui/settings/project_card.rs`). Stamps, several folders and Archive come with piece 22, the list of what is allowed with 28, a project's tools with 32. Beside "Made …" the artifacts are counted, their size isn't said | – | no |
 | Models: coordinator and threads apart, "Automatic" (`project-models.md`) | **In work** as one setting for threads; "Automatic" wasn't found | medium | yes |
 | Mute a project's notifications | **Has it** (`ui/settings/project_card.rs`, `loft-core/src/projects.rs`), also from the phone | – | no |
 | Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |

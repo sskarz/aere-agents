@@ -400,7 +400,7 @@ fn a_card_that_is_closed_calls_its_check_off(cx: &mut TestAppContext) {
     let (mut app, said, view) = page(cx);
     changed(&said);
     let works = vec![anthropic(KeyCheck::Works)];
-    let mut closes = |app: &mut Shown<'_>, engine_has: Vec<ServiceKey>| {
+    let closes = |app: &mut Shown<'_>, engine_has: Vec<ServiceKey>| {
         app.picks("keys-add", 1);
         app.waits(400);
         app.cx.simulate_input("sk-ant-made-up");
