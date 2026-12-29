@@ -156,12 +156,13 @@ fn elsewhere(words: &str, home: &Path, until: Instant) -> Vec<PathBuf> {
 
 /// Spotlight's own C interface (CoreServices, Metadata), asked once and to its end.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod spotlight {
     use super::MAX_SEEN;
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::{CStr, c_char, c_void};
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use std::time::Instant;
 
     type Ref = *const c_void;

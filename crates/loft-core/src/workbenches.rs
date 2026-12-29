@@ -252,6 +252,7 @@ pub(crate) fn make(
     if let Some(parent) = bench.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    #[cfg_attr(not(unix), expect(unused_mut))]
     let mut own = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut own, 0o700);
