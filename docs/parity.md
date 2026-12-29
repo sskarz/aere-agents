@@ -60,7 +60,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | What today's app does | Rust app now | Size | Blocks |
 |---|---|---|---|
-| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since piece 27 (`ui/workspace/box_parts.rs`, `ui/attachments.rs`) | – | no |
+| "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Has it** since piece 27: Files and Photos (`ui/workspace/box_parts.rs`, `ui/attachments.rs`). Screenshot there is one of the browser's page, which this app hasn't; its Browser tab sends one to the box itself | – | no |
 | Up to 10 files of 50 MB each | **Has it**: 10, each up to 50 MB; what is handed over from a browser or another computer goes up to 20 MB (`ui/attachments.rs`) | – | no |
 | Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Has it** since piece 27 (`aere-box/src/lists.rs`) | – | no |
 | "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Has it** since piece 27: each agent's own (`aere-box/src/commands.rs`, `ui/workspace/slash.rs`) | – | no |
