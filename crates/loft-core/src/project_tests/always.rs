@@ -464,6 +464,11 @@ async fn that_a_shell_left_outlives_the_engine() {
         let kept = room.core().with_store(|s| s.has_shell_left(&room.hand));
         kept.unwrap()
     };
+    // One look that fails isn't the last.
+    crate::lock(&room.core().shell_places).clear();
+    room.lead.daemon.life.refuses_a_look();
+    say(ToolKind::Command, "ls", ItemStatus::InProgress);
+    assert!(crate::lock(&room.core().shell_places).is_empty());
     say(ToolKind::Command, "cd vendor", ItemStatus::InProgress);
     assert!(!left(), "it hasn't ended");
     say(ToolKind::FileRead, "", ItemStatus::Completed);
