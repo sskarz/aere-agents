@@ -237,8 +237,20 @@ impl ThreadActor {
         }
         // A message that is on its way speaks for this yes too.
         if self.turn.is_some() && self.goes_ahead || self.yes_waits() {
-            let answered = Event::RequestUpdated { request };
-            self.core.commit_step(vec![answered], step)?;
+            let mut events = vec![Event::RequestUpdated { request }];
+            let line = self.queue.clone();
+            if self.yes_waits() {
+                // It is as new as this one, should they have stopped the
+                // thread after the first.
+                let yes = self.queue.iter_mut();
+                yes.filter(|m| m.from == Some(MessageFrom::Allowed))
+                    .for_each(|m| m.queued_at_ms = super::now_ms());
+                events.push(self.queue_now());
+            }
+            if let Err(err) = self.core.commit_step(events, step) {
+                self.queue = line;
+                return Err(err);
+            }
             // After a turn that failed that message rests in line, until the
             // person goes on.
             if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
