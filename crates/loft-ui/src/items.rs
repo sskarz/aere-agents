@@ -1587,7 +1587,7 @@ fn is_failed(item: &Item) -> bool {
 
 /// Stop ended this step. Agents say then that it failed, or that it was
 /// refused, and end the turn right after.
-fn was_stopped(model: &ThreadModel, item: &Item) -> bool {
+pub(crate) fn was_stopped(model: &ThreadModel, item: &Item) -> bool {
     const AFTER: i64 = 2000;
     if item.status != ItemStatus::Declined && !is_failed(item) {
         return false;
@@ -1602,30 +1602,19 @@ fn was_stopped(model: &ThreadModel, item: &Item) -> bool {
 }
 
 /// "Read 2 files, ran 1 command · 1 failed · 12s".
-fn folded_label(model: &ThreadModel, tools: &[&Item]) -> String {
-    let runs = (tools.iter())
-        .filter(|item| item.status == ItemStatus::InProgress)
+fn folded_label(tools: &[&Item]) -> String {
+    let of = |status: ItemStatus| tools.iter().filter(move |item| item.status == status);
+    let declined = of(ItemStatus::Declined).count();
+    let runs = of(ItemStatus::InProgress).count();
+    let failed = (tools.iter())
+        .filter(|item| item.status != ItemStatus::Declined && is_failed(item))
         .count();
-    let (mut stopped, mut declined, mut failed) = (0, 0, 0);
-    for item in tools {
-        if was_stopped(model, item) {
-            stopped += 1;
-        } else if item.status == ItemStatus::Declined {
-            declined += 1;
-        } else if is_failed(item) {
-            failed += 1;
-        }
-    }
     let done: Vec<&Item> = (tools.iter().copied())
-        .filter(|item| match item.status {
-            ItemStatus::Declined => was_stopped(model, item),
-            status => status != ItemStatus::InProgress,
-        })
+        .filter(|item| !matches!(item.status, ItemStatus::Declined | ItemStatus::InProgress))
         .collect();
     let mut said = vec![summarize(&done)];
     for (n, what) in [
         (failed, "failed"),
-        (stopped, "stopped"),
         (declined, "not allowed"),
         (runs, "running"),
     ] {
@@ -1674,12 +1663,7 @@ fn render_work_rollup(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(folded_label(model, &tools)),
-        )
+        .child(div().min_w_0().truncate().child(folded_label(&tools)))
         .child(chevron(expanded))
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
@@ -1717,10 +1701,7 @@ fn render_work_step(
     let tools_running = tool_items
         .iter()
         .any(|i| i.status == ItemStatus::InProgress);
-    let tools_failed = tool_items.iter().any(|i| {
-        matches!(i.status, ItemStatus::Failed)
-            || matches!(&i.body, ItemBody::ToolCall { is_error: true, .. })
-    });
+    let tools_failed = (tool_items.iter()).any(|i| is_failed(i) && !was_stopped(model, i));
     let open_requests = open_approvals(model, &tool_items);
 
     // Vertical timeline rail with dot aligned to the first line of content.
@@ -3340,7 +3321,7 @@ pub(crate) fn subagent_status(model: &ThreadModel, item: &Item) -> SubagentStatu
         .filter(|i| i.parent_id.as_ref() == Some(&item.id))
         .collect();
     let background = in_background(item);
-    let stopped = item.status == ItemStatus::Declined;
+    let stopped = item.status == ItemStatus::Declined || was_stopped(model, item);
     let running = subagent_running(item);
     let failed = matches!(item.status, ItemStatus::Failed | ItemStatus::Declined)
         || matches!(&item.body, ItemBody::ToolCall { is_error: true, .. });
@@ -4752,28 +4733,21 @@ mod tests {
             item
         };
         let mut model = chat("interrupted", 20_000);
-        for status in [ItemStatus::Failed, ItemStatus::Declined] {
-            let last = step(status, 19_900);
-            assert_eq!(folded_label(&model, &[&last]), "Ran 1 command · 1 stopped");
-        }
-        // Those that ended long before did so by themselves.
-        let (failed, last) = (
-            step(ItemStatus::Failed, 3000),
-            step(ItemStatus::Failed, 19_900),
-        );
-        assert_eq!(
-            folded_label(&model, &[&failed, &last]),
-            "Ran 2 commands · 1 failed · 1 stopped"
-        );
+        let last = step(ItemStatus::Failed, 19_900);
+        assert!(was_stopped(&model, &last));
+        assert!(was_stopped(&model, &step(ItemStatus::Declined, 19_900)));
+        assert_eq!(subagent_status(&model, &last).subtitle, "Stopped");
+        assert!(!was_stopped(&model, &step(ItemStatus::Completed, 19_900)));
+        // One that ended long before did so by itself.
+        assert!(!was_stopped(&model, &step(ItemStatus::Failed, 3000)));
         // The person's no is one, also when it ends the turn.
         let refused = step(ItemStatus::Declined, 19_900);
         let mut request = asks(RequestKind::ToolApproval, "", serde_json::Value::Null);
         request.item_id = Some(refused.id.clone());
         request.decision = Some(DecisionKind::DenyAndStop);
         model.requests = vec![request];
-        assert_eq!(folded_label(&model, &[&refused]), "1 not allowed");
-        let model = chat("completed", 20_000);
-        assert_eq!(folded_label(&model, &[&last]), "Ran 1 command · 1 failed");
+        assert!(!was_stopped(&model, &refused));
+        assert!(!was_stopped(&chat("completed", 20_000), &last));
     }
 
     #[test]
@@ -4784,8 +4758,7 @@ mod tests {
             (item.started_at_ms, item.updated_at_ms) = (Some(began), ended);
             item
         };
-        let model = chat("completed", 13_000);
-        let label = |items: &[Item]| folded_label(&model, &items.iter().collect::<Vec<_>>());
+        let label = |items: &[Item]| folded_label(&items.iter().collect::<Vec<_>>());
         let mut items = vec![step(ItemStatus::Completed, 1000, 1900)];
         assert_eq!(label(&items), "Ran 1 command");
         items.push(step(ItemStatus::Failed, 2000, 13_000));

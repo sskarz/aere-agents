@@ -79,7 +79,7 @@ impl Render for AgentView {
         let item_id = self.item_id.clone();
         thread.update(cx, |t, cx| t.load_steps(&item_id, cx));
         // Pull out what we need, then build the report markdown if it changed.
-        let (agent, report_text) = {
+        let (agent, was_stopped, report_text) = {
             let state = thread.read(cx);
             let Some(model) = state.model.as_ref() else {
                 return div().into_any_element();
@@ -94,7 +94,8 @@ impl Render for AgentView {
                     .filter(|o| !o.trim().is_empty()),
                 _ => None,
             };
-            (agent, report)
+            let was_stopped = crate::items::was_stopped(model, &agent);
+            (agent, was_stopped, report)
         };
         if let Some(text) = report_text {
             let stale = self.report.as_ref().is_none_or(|(t, _)| *t != text);
@@ -113,6 +114,7 @@ impl Render for AgentView {
         let status_label = match agent.status {
             ItemStatus::InProgress => "working",
             ItemStatus::Declined => "stopped",
+            _ if was_stopped => "stopped",
             ItemStatus::Failed => "failed",
             ItemStatus::Completed => "finished",
         };

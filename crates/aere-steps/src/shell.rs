@@ -512,7 +512,6 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
             &["-t", "-T", "-g", "--type", "--glob", "-m", "-A", "-B", "-C"]
         }
         "head" | "tail" => &["-n", "-c"],
-        "bat" => &["-l", "-r"],
         "awk" => &["-f", "-v", "-F", "-i"],
         _ => &[],
     };
@@ -527,14 +526,12 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
     }
     let has = |word: &str| args.iter().any(|arg| arg == word);
     let sub = plain.first().copied().unwrap_or_default();
-    // (`tail +5 log.txt`: the first is no file.)
-    let files: Vec<&str> = (plain.iter().copied())
-        .filter(|word| !word.starts_with('+'))
-        .collect();
-    let named = |other: &str| match files[..] {
+    // (With an option some may be its value, not a file: `touch -t 2026 a.txt`. `cat` has none of those.)
+    let are_files = program == "cat" || !args.iter().any(|arg| arg.starts_with(['-', '+']));
+    let named = |other: &str| match plain[..] {
         [] => other.to_owned(),
-        [path] => last_part(path),
-        _ => format!("{} files", files.len()),
+        [_, _, ..] if are_files => format!("{} files", plain.len()),
+        [.., path] => last_part(path),
     };
     let written = match program {
         // `cat > notes.md << 'EOF'`, `echo hi >> log.txt`.
