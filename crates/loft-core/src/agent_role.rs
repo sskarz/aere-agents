@@ -353,7 +353,15 @@ impl Core {
             | Request::SetProjectIcon { .. }
             | Request::SetProjectDefaults { .. } => return Err(not_an_agents("Managing projects")),
             // It was given what is on when it started.
-            Request::ProjectContext { .. } | Request::ChangeProjectContext { .. } => {
+            // (A tool it has, it asks for with `ClientMsg::Tool`.)
+            Request::ProjectContext { .. }
+            | Request::ChangeProjectContext { .. }
+            | Request::CheckToolDraft { .. }
+            | Request::CheckProjectTool { .. }
+            | Request::StopToolCheck { .. }
+            | Request::StartToolSignIn { .. }
+            | Request::FinishToolSignIn { .. }
+            | Request::StopToolSignIn { .. } => {
                 return Err(not_an_agents("Handling a project's context"));
             }
             // Its own tool for them says who it is.

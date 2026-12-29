@@ -8,12 +8,15 @@ repository = "https://github.com/sskarz/aere-agents"
 publish.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 loft-config = { workspace = true }
 loft-harness = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "0.10"
 thiserror = { workspace = true }
-url = { workspace = true }
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true }
 
 # The OS's TLS stack on macOS and Windows, rustls elsewhere (as loftd does).
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

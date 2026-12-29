@@ -29,6 +29,7 @@ mod project_context;
 mod project_files;
 mod project_models;
 mod project_notes;
+mod project_servers;
 mod project_tools;
 mod projects;
 mod prompts;
@@ -330,6 +331,8 @@ pub struct Core {
     projects: projects::Projects,
     /// Where the things are that the person gave each project.
     places: Option<project_context::Places>,
+    /// What is under way with projects' tools.
+    servers: project_servers::Servers,
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
@@ -605,6 +608,7 @@ impl Core {
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             places: opts.paths.as_ref().map(project_context::Places::of),
+            servers: Default::default(),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
             earlier: Default::default(),
@@ -2263,6 +2267,26 @@ impl Core {
             Request::ChangeProjectContext { project_id, change } => {
                 self.change_project_context(&project_id, change).await
             }
+            Request::CheckToolDraft { project_id, draft } => {
+                self.check_tool_draft(&project_id, draft).await
+            }
+            Request::CheckProjectTool {
+                project_id,
+                tool_id,
+            } => self.check_project_tool(&project_id, &tool_id).await,
+            Request::StopToolCheck {
+                project_id,
+                tool_id,
+            } => self.stop_tool_check(&project_id, &tool_id),
+            Request::StartToolSignIn {
+                project_id,
+                tool_id,
+            } => self.start_tool_sign_in(&project_id, &tool_id).await,
+            Request::FinishToolSignIn { tool_id, .. } => self.finish_tool_sign_in(&tool_id).await,
+            Request::StopToolSignIn {
+                project_id,
+                tool_id,
+            } => self.stop_tool_sign_in(&project_id, &tool_id),
             Request::StartPlanned {
                 project_id,
                 card,

@@ -13,7 +13,7 @@ use url::Url;
 
 const LONG: Duration = Duration::from_secs(30);
 
-fn url(text: &str) -> Url {
+pub(crate) fn url(text: &str) -> Url {
     Url::parse(text).unwrap()
 }
 
@@ -467,11 +467,11 @@ mod programs {
 
 // A web address.
 
-struct Asked {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: String,
+pub(crate) struct Asked {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: String,
 }
 
 fn asked(stream: &TcpStream) -> Option<Asked> {
@@ -504,7 +504,7 @@ fn asked(stream: &TcpStream) -> Option<Asked> {
 }
 
 /// A site on this computer: `answers` says what to write back (with the headers), or nothing to hang up.
-fn site(answers: impl Fn(Asked, &mut TcpStream) + Send + Sync + 'static) -> Url {
+pub(crate) fn site(answers: impl Fn(Asked, &mut TcpStream) + Send + Sync + 'static) -> Url {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let there = url(&format!("http://{}/mcp", listener.local_addr().unwrap()));
     let answers = Arc::new(answers);
@@ -521,7 +521,7 @@ fn site(answers: impl Fn(Asked, &mut TcpStream) + Send + Sync + 'static) -> Url 
     there
 }
 
-fn write(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
+pub(crate) fn write(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
     let length = body.len();
     let text = format!(
         "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
@@ -529,7 +529,7 @@ fn write(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
     let _ = stream.write_all(text.as_bytes());
 }
 
-const JSON: &str = "Content-Type: application/json\r\n";
+pub(crate) const JSON: &str = "Content-Type: application/json\r\n";
 
 /// The answer an MCP server gives to `asked`, when nothing is wrong with it.
 fn works(asked: &Asked, stream: &mut TcpStream) {

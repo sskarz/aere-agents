@@ -48,6 +48,17 @@ fn terminals_off() -> ErrorBody {
     )
 }
 
+/// A program of a session's own choice is what a terminal is.
+fn tools(policy: &RemotePolicy) -> CoreResult<()> {
+    match policy.allow_terminal {
+        true => Ok(()),
+        false => Err(ErrorBody::new(
+            ErrorCode::Forbidden,
+            "Adding tools goes with terminals, which are off for browsers. Turn them on in the desktop app: Settings ▸ Web access.",
+        )),
+    }
+}
+
 /// The daemon's browser asked for by a session that isn't given it (`[web]
 /// allow_browser`).
 fn browser_off() -> ErrorBody {
@@ -765,8 +776,21 @@ impl Core {
                 | ContextChange::RemoveFolder { .. }
                 | ContextChange::TurnSkill { .. }
                 | ContextChange::RemoveSkill { .. }
-                | ContextChange::RestoreSkill { .. } => Ok(()),
+                | ContextChange::RestoreSkill { .. }
+                | ContextChange::TurnTool { .. }
+                | ContextChange::RemoveTool { .. }
+                | ContextChange::RestoreTool { .. }
+                | ContextChange::SignOutOfTool { .. } => Ok(()),
+                // It runs on this computer, outside any sandbox, or has
+                // this computer ask an address.
+                ContextChange::SaveTool { .. } => tools(policy),
             },
+            Request::CheckToolDraft { .. } | Request::CheckProjectTool { .. } => tools(policy),
+            Request::StopToolCheck { .. } | Request::StopToolSignIn { .. } => Ok(()),
+            // Its page comes back to this computer, not to the browser's.
+            Request::StartToolSignIn { .. } | Request::FinishToolSignIn { .. } => {
+                Err(forbidden("Signing in to a tool"))
+            }
             Request::CreateProject { parent, .. } => match parent {
                 Some(parent) => inside(
                     parent,

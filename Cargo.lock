@@ -208,6 +208,7 @@ dependencies = [
 name = "aere-kit"
 version = "0.0.0"
 dependencies = [
+ "aere-servers",
  "cap-fs-ext",
  "cap-std",
  "loft-config",
@@ -301,14 +302,17 @@ dependencies = [
 name = "aere-servers"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "loft-config",
  "loft-harness",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
  "url",
+ "uuid",
  "workspace-hack",
 ]
 
@@ -5509,6 +5513,7 @@ dependencies = [
  "aere-limits",
  "aere-notes",
  "aere-programs",
+ "aere-servers",
  "aere-tools",
  "aere-wire",
  "anyhow",
@@ -5861,6 +5866,7 @@ dependencies = [
  "aere-door",
  "aere-fetch",
  "aere-secure",
+ "aere-servers",
  "aere-wire",
  "anyhow",
  "base64 0.22.1",
@@ -10845,6 +10851,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

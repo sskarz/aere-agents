@@ -53,6 +53,9 @@ pub(crate) struct Gives {
     /// What it gets when they say no: all but those.
     pub without: Given,
     pub notices: Vec<String>,
+    /// The project's own MCP servers that are on: how each is called, and
+    /// its number (`project_servers.rs`).
+    pub tools: Vec<(String, Uuid)>,
     /// The agent's copies stay for as long as this.
     pub held: Vec<Held>,
 }
@@ -242,6 +245,10 @@ fn gives(kit: &Kit, copies: &Copies, to: &For, is_fine: &dyn Fn(&[Brought]) -> b
             }
         }
     }
+    gives.tools = Core::tools_given(kit).unwrap_or_else(|why| {
+        notices.push(why.0);
+        Vec::new()
+    });
     notices.extend(goes_without(&agent, &without));
     gives.notices = notices;
     gives
@@ -320,24 +327,36 @@ impl Core {
         there.map(|folder| folder.path).collect()
     }
 
-    async fn with_kit<T: Send + 'static>(
+    /// What the person gave the project.
+    pub(crate) fn kit_of(&self, project: &ProjectId) -> CoreResult<Kit> {
+        if self.is_chats(&self.project(project)?) {
+            return Err(not_for_chats());
+        }
+        let places = self.places.as_ref();
+        let places = places.ok_or_else(|| internal("there is no place for it"))?;
+        Ok(places.kits.of(of(project)?))
+    }
+
+    pub(crate) async fn with_kit<T: Send + 'static>(
         &self,
         project: &ProjectId,
         work: impl FnOnce(&Kit) -> Result<T, Refusal> + Send + 'static,
     ) -> CoreResult<T> {
-        let places = self.places.as_ref();
-        let places = places.ok_or_else(|| internal("there is no place for it"))?;
-        let kit = places.kits.of(of(project)?);
+        let kit = self.kit_of(project)?;
         let done = tokio::task::spawn_blocking(move || work(&kit)).await;
         done.map_err(internal)?.map_err(refused)
     }
 
-    pub(crate) async fn project_context(&self, project: &ProjectId) -> CoreResult<Response> {
+    pub(crate) async fn project_context(
+        self: &Arc<Self>,
+        project: &ProjectId,
+    ) -> CoreResult<Response> {
         let of = self.project(project)?;
         if self.is_chats(&of) {
             return Err(not_for_chats());
         }
         let closed = self.closed_home().map(Path::to_owned);
+        let core = self.clone();
         let context = self.with_kit(project, move |kit| {
             // What can't be read leaves the rest.
             let mut problems = Vec::new();
@@ -367,12 +386,17 @@ impl Core {
                 or_say(why);
                 String::new()
             });
+            let tools = kit.tools().unwrap_or_else(|why| {
+                or_say(why);
+                Vec::new()
+            });
             // (The folders and which skills are off stand in one file.)
             problems.dedup();
             Ok(ProjectContext {
                 instructions,
                 folders: folders.collect(),
                 skills: skills.collect(),
+                tools: (tools.into_iter().map(|tool| core.shown_tool(tool))).collect(),
                 problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });
@@ -382,7 +406,7 @@ impl Core {
     }
 
     pub(crate) async fn change_project_context(
-        &self,
+        self: &Arc<Self>,
         project: &ProjectId,
         change: ContextChange,
     ) -> CoreResult<Response> {
@@ -390,9 +414,6 @@ impl Core {
         if self.is_chats(&of) {
             return Err(not_for_chats());
         }
-        let own = std::path::PathBuf::from(&of.root_path);
-        let closed = self.closed_home().map(Path::to_owned);
-        let private = self.opts().paths.as_ref().map(|paths| paths.private_dir());
         // What isn't given any more isn't left for agents to read either.
         let takes_away = matches!(
             &change,
@@ -400,25 +421,7 @@ impl Core {
                 | ContextChange::RemoveSkill { .. }
                 | ContextChange::TurnSkill { is_on: false, .. }
         );
-        let done = self.with_kit(project, move |kit| match change {
-            ContextChange::Instructions { text, over } => kit.save_instructions(&text, &over),
-            ContextChange::AddFolder { path } => kit.add_folder(
-                &crate::expand_tilde(&path),
-                &own,
-                closed.as_deref(),
-                now_ms(),
-            ),
-            ContextChange::RemoveFolder { path } => kit.remove_folder(Path::new(&path)),
-            ContextChange::RestoreFolder { path } => kit.put_folder_back(Path::new(&path)),
-            ContextChange::AddSkill { path } => {
-                let path = crate::expand_tilde(&path);
-                kit.add_skill(&path, private.as_deref()).map(|_| ())
-            }
-            ContextChange::TurnSkill { id, is_on } => kit.turn_skill(&id, is_on),
-            ContextChange::RemoveSkill { id } => kit.remove_skill(&id).map(|_| ()),
-            ContextChange::RestoreSkill { id } => kit.put_back(&Removed(id)),
-        });
-        done.await?;
+        self.change_context(&of, change).await?;
         if self.project(project).is_err() {
             // It was removed while this was being saved.
             self.forget_context(&of).await?;
@@ -437,6 +440,51 @@ impl Core {
         self.project_context(project).await
     }
 
+    async fn change_context(
+        self: &Arc<Self>,
+        of: &Project,
+        change: ContextChange,
+    ) -> CoreResult<()> {
+        let own = std::path::PathBuf::from(&of.root_path);
+        let closed = self.closed_home().map(Path::to_owned);
+        let private = self.opts().paths.as_ref().map(|paths| paths.private_dir());
+        let project = &of.id;
+        // The tools' own ways: their services have to hear of some of it.
+        match change {
+            ContextChange::SaveTool { draft } => return self.save_tool(project, draft).await,
+            ContextChange::RemoveTool { id } => return self.remove_tool(project, &id).await,
+            ContextChange::SignOutOfTool { id } => {
+                return self.sign_out_of_tool(project, &id).await;
+            }
+            _ => {}
+        }
+        let tool = |id: &str| Uuid::parse_str(id).map_err(|err| Refusal(err.to_string()));
+        let done = self.with_kit(project, move |kit| match change {
+            ContextChange::Instructions { text, over } => kit.save_instructions(&text, &over),
+            ContextChange::AddFolder { path } => kit.add_folder(
+                &crate::expand_tilde(&path),
+                &own,
+                closed.as_deref(),
+                now_ms(),
+            ),
+            ContextChange::RemoveFolder { path } => kit.remove_folder(Path::new(&path)),
+            ContextChange::RestoreFolder { path } => kit.put_folder_back(Path::new(&path)),
+            ContextChange::AddSkill { path } => {
+                let path = crate::expand_tilde(&path);
+                kit.add_skill(&path, private.as_deref()).map(|_| ())
+            }
+            ContextChange::TurnSkill { id, is_on } => kit.turn_skill(&id, is_on),
+            ContextChange::RemoveSkill { id } => kit.remove_skill(&id).map(|_| ()),
+            ContextChange::RestoreSkill { id } => kit.put_back(&Removed(id)),
+            ContextChange::TurnTool { id, is_on } => kit.turn_tool(tool(&id)?, is_on).map(|_| ()),
+            ContextChange::RestoreTool { id } => kit.put_tool_back(tool(&id)?),
+            ContextChange::SaveTool { .. }
+            | ContextChange::RemoveTool { .. }
+            | ContextChange::SignOutOfTool { .. } => Ok(()),
+        });
+        done.await
+    }
+
     /// The project is being removed, and its chats are gone already.
     pub(crate) async fn forget_context(&self, project: &Project) -> CoreResult<()> {
         let Some(places) = self.places.as_ref().filter(|_| !self.is_chats(project)) else {
@@ -444,6 +492,7 @@ impl Core {
         };
         let id = of(&project.id)?;
         let (kit, copies) = (places.kits.of(id), places.copies.clone());
+        self.forget_tools(&project.id, &kit);
         let forget = move || kit.forget().and_then(|()| copies.forget(id));
         let done = tokio::task::spawn_blocking(forget).await;
         done.map_err(internal)?.map_err(internal)

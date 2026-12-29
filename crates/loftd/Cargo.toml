@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 aere-chrome.workspace = true
 aere-fetch.workspace = true
+# A project's own MCP servers, of which agents get this program (tool.rs).
+aere-servers.workspace = true
 loft-protocol.workspace = true
 loft-config.workspace = true
 loft-store.workspace = true

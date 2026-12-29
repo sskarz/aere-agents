@@ -1225,6 +1225,8 @@ pub struct ProjectContext {
     pub folders: Vec<ProjectFolder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<ProjectSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ProjectTool>,
     /// Why some of it is missing here: it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -1286,6 +1288,93 @@ pub enum ContextChange {
     RestoreSkill {
         id: String,
     },
+    /// Adds the tool, or puts it in the place of the one with its id.
+    SaveTool {
+        draft: ToolDraft,
+    },
+    TurnTool {
+        id: String,
+        is_on: bool,
+    },
+    /// Its keys go with it. The last one can be put back.
+    RemoveTool {
+        id: String,
+    },
+    RestoreTool {
+        id: String,
+    },
+    /// Forgets the person's sign-in to it, and tells its service.
+    SignOutOfTool {
+        id: String,
+    },
+}
+
+/// One of a project's own MCP servers. Never with a key in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectTool {
+    pub id: String,
+    pub name: String,
+    /// What the person typed: a command line, or a web address.
+    pub target: String,
+    pub is_web: bool,
+    /// The variables or headers whose values are kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_names: Vec<String>,
+    pub is_on: bool,
+    /// How many tools it had when it was last tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
+    /// Why it couldn't start the last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub sign_in: ToolSignIn,
+}
+
+/// How it stands with the person's sign-in to a tool at a web address.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolSignIn {
+    pub is_done: bool,
+    /// It wants one, or another one.
+    pub is_wanted: bool,
+    /// The person is signed in, and it needs them to allow more.
+    pub wants_more: bool,
+    /// Its page is open.
+    pub is_waiting: bool,
+}
+
+/// A tool as the person types it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDraft {
+    /// A new one's is made by the app (a UUID), and stays through its checks.
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<ToolKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolKey {
+    pub name: String,
+    /// `None`: the one that is saved stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<SecretString>,
+}
+
+/// What trying a tool came to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolFound {
+    /// The names of what it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Why it doesn't work, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Signing in would solve it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wants_sign_in: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

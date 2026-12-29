@@ -14,6 +14,7 @@
 //! - [`launch`]: what is to be started or reached.
 //! - `program`, `web`, `without`: the three kinds of [`Server`].
 //! - [`check`]: trying one, as an agent would.
+//! - [`sign_in`]: the person's sign-in to one at a web address.
 //! - [`words`]: a command line's words, and what a tool says in a sentence for the person, without its keys.
 
 pub mod address;
@@ -21,6 +22,9 @@ pub mod check;
 mod events;
 pub mod launch;
 mod program;
+pub mod sign_in;
+#[cfg(test)]
+mod sign_in_tests;
 #[cfg(test)]
 mod tests;
 mod web;

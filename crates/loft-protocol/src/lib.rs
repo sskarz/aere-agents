@@ -89,6 +89,12 @@ pub enum ClientMsg {
     /// machine of theirs is on this connection (`agentloftd attach`). From
     /// here on each frame, both ways, is one line of `aere-wire`.
     Attach,
+    /// Instead of [`ClientMsg::Hello`], from an agent's program: from here on
+    /// each frame, both ways, is one MCP message to or from this tool of its
+    /// project (`agentloftd tool`). The answer is [`ServerMsg::Tool`].
+    Tool {
+        id: String,
+    },
     Hello(Hello),
     Request {
         id: u64,
@@ -1219,6 +1225,42 @@ pub enum Request {
         project_id: ProjectId,
         change: ContextChange,
     },
+    /// Tries a tool as it is typed, before it is saved: starts it as an agent
+    /// would and asks what it can do. `Conflict`: something in it is wrong or
+    /// missing (`Response::ToolFound`).
+    CheckToolDraft {
+        project_id: ProjectId,
+        draft: ToolDraft,
+    },
+    /// The same with one that is saved, which keeps what was found
+    /// (`Response::ToolFound`).
+    CheckProjectTool {
+        project_id: ProjectId,
+        tool_id: String,
+    },
+    /// Nobody waits for the check of this tool any more.
+    StopToolCheck {
+        project_id: ProjectId,
+        tool_id: String,
+    },
+    /// The person signs in to a tool at a web address: its service's page,
+    /// for them to open (`Response::ToolSignInPage`). Another one that
+    /// waits for the same tool is over.
+    StartToolSignIn {
+        project_id: ProjectId,
+        tool_id: String,
+    },
+    /// Waits until they are done there, then tries the tool
+    /// (`Response::ToolFound`). `Conflict`: it came to nothing, and why.
+    FinishToolSignIn {
+        project_id: ProjectId,
+        tool_id: String,
+    },
+    /// Its page isn't waited for any more.
+    StopToolSignIn {
+        project_id: ProjectId,
+        tool_id: String,
+    },
     /// What a project's agents made, the newest change first; of the "Chats"
     /// project, what those chats made (`Response::Artifacts`).
     ListArtifacts {
@@ -1418,6 +1460,8 @@ pub enum Topic {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Welcome(Welcome),
+    /// To [`ClientMsg::Tool`]: from here on it is the tool that speaks.
+    Tool,
     Response {
         id: u64,
         result: Result<Response, ErrorBody>,
@@ -1679,6 +1723,12 @@ pub enum Response {
     },
     BrowserApp {
         app: BrowserApp,
+    },
+    ToolFound {
+        found: ToolFound,
+    },
+    ToolSignInPage {
+        url: String,
     },
     ProjectContext {
         context: ProjectContext,
