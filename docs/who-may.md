@@ -300,7 +300,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
-| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions, for the folders its `thread_id` works on (none: the project's first). Another folder of the project asks again |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |

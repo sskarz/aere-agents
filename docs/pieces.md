@@ -193,6 +193,8 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Rows:** new project with only a name, folders optional and several, no git needed; the twelve stamps in six inks, or a picture; archived projects; a chat in any folder, with recent ones, search, "Own copy" or "Your files".
 - **Its files:** `Project` in `loft-protocol` and `loft-store` (with the way over from projects that are a folder), making projects in `loft-core`, `ui/folder_picker.rs`, `ui/project_icon.rs`, `ui/new_in.rs`, `ui/branch_picker.rs`, new `ui/project/sheet.rs`.
 - **Beware:** whatever takes `root_path` for granted: worktrees, checks, actions, the terminal, files, project settings, what agents may read. A project without a folder works in a folder of its own that Aere makes. The iPhone's "new project" (`aere-door`) becomes the same thing.
+- **Done**, reviewed, Linux only. Left for whoever joins it with piece 16: `ThreadWorkspace::Workbench`'s linked folders have to be given to the agent as folders it may write in (`given.rs`); until then an agent with a sandbox of its own asks for each file there.
+- **Left:** a thread with several folders has no view of its changes, no merge, no pull request and no way back to before a turn in the app.
 
 ### 23. The sidebar
 

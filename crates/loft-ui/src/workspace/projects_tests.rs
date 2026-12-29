@@ -510,8 +510,8 @@ fn only_one_real_folder_can_be_dropped(cx: &mut TestAppContext) {
         };
         app.view.update(app.cx, drop)
     };
-    assert!(can(&mut app, &[one.clone()]));
-    assert!(!can(&mut app, &[file.clone()]));
+    assert!(can(&mut app, std::slice::from_ref(&one)));
+    assert!(!can(&mut app, std::slice::from_ref(&file)));
     assert!(!can(&mut app, &[one.clone(), one.clone()]));
     assert!(!can(&mut app, &[folder.path().join("gone")]));
     assert!(!can(&mut app, &[]));

@@ -27,7 +27,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Agents are one side of the browser's sidebar, "Tabs \| Agents", ⌘J (`agents-redesign.md`) | **Differs** by nature: a window of its own with only the agents' side; ⌘J opens the side panel (`ui/workspace/sidebar.rs`) | small | no |
 | "+ New chat", ⌘N: a chat outside projects (`Projects/AgentsSideRows.swift`) | **Differs**: ⌘N starts a new thread and asks where, ⌥⌘N is the new chat (`ui/keymap.rs`, `ui/new_in.rs`) | small | yes |
 | Projects list: stamp, name, red count of what needs the person, ··· menu (`Projects/ProjectSectionView.swift`) | **Differs**: badge from favicon, initials or picture; no count on the row, instead a "Needs you" list on top of the sidebar; menu has only Pin, Project Settings…, Remove Project… (`ui/workspace/sidebar.rs`) | medium | yes |
-| "Archived · N" projects under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
+| "Archived" projects with their count under the list, archive and bring back | **Has it** (`ui/workspace/projects.rs`, `ui/workspace/side_lists.rs`) | – | no |
 | Chats list: agent's logo, title, how long ago, last used first, all of them | **Differs**: chats older than 12 hours are behind "N more", archived ones under "Archived (N)" (`ui/workspace/sidebar.rs`) | small | yes |
 | Every connected machine has its heading, with its projects and chats, fold, "Show 12 more", "asleep" (`your-machines.md`, `Projects/MachineRows.swift`) | **Missing**: machines can be connected (`ui/settings/machines.rs`), but their projects and chats aren't shown. Only a separate window on an SSH host exists (`ui/remote.rs`) | large | yes |
 | Right-click on a chat: Open, Rename…, Close, Show Files in Finder, Delete | **Differs**: Rename, Pin, Open in New Pane, Copy Thread ID, worktree items, Fork, Archive or Resolve, Delete…; no Close, no Show Files in Finder outside worktrees | small | yes |
@@ -111,7 +111,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 |---|---|---|---|
 | New project: only a name is needed; folders are optional, no git (`Projects/ProjectSheet.swift`) | **Has it** (`ui/project/sheet.rs`, `loft-protocol/src/project_shape.rs`). A new repository, a git address and GitHub are still there, under "New thread in…" | – | no |
 | Twelve stamps in six inks, or a picture (`Projects/ProjectStamps.swift`) | **Has it** (`ui/project_icon.rs`, `ui/project/icon_picker.rs`, `aere-ink`) | – | no |
-| Several folders in one project (`project-spaces.md`) | **Has it** (`loft-core/src/workbenches.rs`): each thread gets a copy of every folder, or works right in it | – | no |
+| Several folders in one project (`project-spaces.md`) | **Differs**: each thread has one place with a copy of every folder, or a link to the ones it works right in (`loft-core/src/workbenches.rs`). Such a thread's changes aren't shown yet, and the app can't merge them, open a pull request or go back to before a turn: its agent can | medium | no |
 | Project's header: stamp, name with ⌄ menu, double-click renames, "Needs you · n" (`Projects/ProjectPageHeader.swift`) | **Missing**: badge and name only | small | yes |
 | Panel beside the coordinator: Threads \| Context (`Projects/ProjectThreadsPanel.swift`) | **Differs**: Threads, Artifacts and Context are tabs in one strip with Files, Changes, Terminal, Browser, Device (`ui/panel/mod.rs`) | medium | yes |
 | Artifacts as a shelf on top of Threads, "All ›" (`Artifacts/ArtifactShelfView.swift`) | **Differs**: a tab of its own | small | yes |
@@ -218,6 +218,6 @@ These came with agentloft unless it says otherwise. For exactly the same app the
 - **Codex's questions** reach the Rust app (`loft-harness-codex/src/translate.rs`); whether those that come later, while it goes on working, behave as today wasn't checked.
 - **Deleting a chat:** whether the agent's own copy goes too, as today, wasn't found in the Rust code.
 - **Find in a chat** and folding of long messages weren't found in today's docs or code; they are listed as extras.
-- **A folder dropped on the sidebar:** not found in the Rust app; today's sheet and Context tab take one, the sidebar wasn't followed.
+- **A folder dropped on the sidebar** makes a project, or goes to the one that has it, as today (`ui/workspace/projects.rs`). Dragging one from a real file manager wasn't tried.
 - **Coordinator's "Automatic" model** and **the away line's wording** are judged from the code's names, not from trying them.
 - **Notifications on a Mac:** the missing "press opens the chat" is a "not found" in `ui/attention.rs`, not a test.

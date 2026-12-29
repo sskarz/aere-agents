@@ -4,9 +4,10 @@
 use crate::named_projects_tests::{Home, fake, picked, project_in, real, thread_in};
 use crate::tests::{git, thread_snapshot, wait_for};
 use loft_protocol::{
-    Event, HarnessId, Project, Request, Response, Thread, ThreadStatus, ThreadWorkspace,
+    Event, FsRoot, HarnessId, Project, Request, Response, Thread, ThreadStatus, ThreadWorkspace,
+    WorkbenchPart,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `folder` has a setup command and a check.
 fn configure(folder: &str, check: &str) {
@@ -483,4 +484,117 @@ async fn an_agents_automation_isnt_put_into_the_persons_folder() {
         let ran = thread_in(home.core.handle(run).await.unwrap());
         assert_eq!(ran.workspace.is_apart(), is_apart, "{:?}", ran.workspace);
     }
+}
+
+fn parts_of(thread: &Thread) -> (PathBuf, Vec<WorkbenchPart>) {
+    match &thread.workspace {
+        ThreadWorkspace::Workbench { path, parts } => (PathBuf::from(path), parts.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What threads are at work on is never offered as something that was left behind.
+#[tokio::test]
+async fn the_copies_of_a_thread_are_no_leftovers() {
+    let home = Home::new();
+    let app = home.repo("app");
+    let folders = [app.as_str(), &home.repo("site")];
+    let project = home.project("All", &folders).await;
+    let thread = home.thread(&project).await;
+    let thread = home.say(&thread.id, "Tidy the shed").await;
+    let mine: Vec<String> = (parts_of(&thread).1.into_iter())
+        .filter_map(|part| Some(part.copy?.branch))
+        .collect();
+    assert_eq!(mine.len(), 2);
+    let prefix = mine[0].split('/').next().unwrap().to_owned();
+    let old = format!("{prefix}/old");
+    git(Path::new(&app), &["branch", &old, "main"]);
+    let answer = home.core.handle(Request::WorktreeLeftovers).await;
+    let Response::WorktreeLeftovers { leftovers } = answer.unwrap() else {
+        panic!("no list")
+    };
+    let named: Vec<_> = leftovers.iter().filter_map(|l| l.branch.clone()).collect();
+    assert_eq!(named, [old]);
+}
+
+/// A thread's files are those of its project's folders, also where its place only links to them. Any other link leads nowhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn files_are_read_through_the_links_of_a_workbench_only() {
+    let home = Home::new();
+    let folders = [home.repo("app"), home.folder("notes")];
+    let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+    let project = home.project("All", &folders).await;
+    let thread = home.thread(&project).await;
+    let thread = home.say(&thread.id, "Tidy the shed").await;
+    let (bench, _) = parts_of(&thread);
+    let other = home.folder("other");
+    for at in [bench.join("way-out"), bench.join("notes/way-out")] {
+        std::os::unix::fs::symlink(&other, at).unwrap();
+    }
+    let reads = async |path: &str| {
+        let read = Request::ReadFile {
+            root: FsRoot::Thread(thread.id.clone()),
+            rel_path: path.into(),
+            offset: 0,
+        };
+        home.core.handle(read).await.is_ok()
+    };
+    for path in ["app/a.txt", "notes/a.txt"] {
+        assert!(reads(path).await, "{path}");
+    }
+    for path in ["way-out/a.txt", "notes/way-out/a.txt", "../a.txt"] {
+        assert!(!reads(path).await, "{path}");
+    }
+}
+
+/// A thread that is brought back after its branch went, as it does once its work is merged, begins anew from where it started.
+#[tokio::test]
+async fn a_workbench_whose_branch_is_gone_gets_a_new_one() {
+    let home = Home::new();
+    let app = home.repo("app");
+    let project = home.project("All", &[&app, &home.folder("notes")]).await;
+    let thread = home.thread(&project).await;
+    let thread = home.say(&thread.id, "Tidy the shed").await;
+    let before = parts_of(&thread).1[0].copy.clone().unwrap();
+    home.archive(&thread.id, true).await.unwrap();
+    let there = git(Path::new(&app), &["branch", "--list", &before.branch]);
+    if !there.is_empty() {
+        git(Path::new(&app), &["branch", "-D", &before.branch]);
+    }
+    let thread_id = thread.id.clone();
+    let back = home.core.handle(Request::UnarchiveThread { thread_id });
+    let back = thread_in(back.await.unwrap());
+    let (bench, parts) = parts_of(&back);
+    let copy = parts[0].copy.clone().unwrap();
+    let now = git(&bench.join("app"), &["branch", "--show-current"]);
+    assert_eq!((now, copy.base), (copy.branch, before.base));
+    assert!(bench.join("app/a.txt").exists());
+    assert_eq!(
+        real(&bench.join("notes")),
+        real(Path::new(&parts[1].folder))
+    );
+}
+
+#[test]
+fn work_that_is_nowhere_else_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bench = dir.path();
+    let link = WorkbenchPart {
+        name: "notes".into(),
+        folder: "/somewhere/notes".into(),
+        copy: None,
+    };
+    let holds = || crate::workbenches::holds_work(bench, std::slice::from_ref(&link));
+    assert!(!holds());
+    // An agent's settings are nobody's work, what else it wrote beside them is.
+    std::fs::create_dir(bench.join(".claude")).unwrap();
+    std::fs::write(bench.join(".claude/settings.json"), "{}").unwrap();
+    assert!(!holds());
+    std::fs::write(bench.join(".claude/plan.md"), "x").unwrap();
+    assert!(holds());
+    std::fs::remove_file(bench.join(".claude/plan.md")).unwrap();
+    // A folder stands where the link was: an agent replaced it.
+    std::fs::create_dir(bench.join("notes")).unwrap();
+    assert!(holds());
 }

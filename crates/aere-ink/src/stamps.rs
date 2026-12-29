@@ -594,19 +594,30 @@ mod tests {
         }
     }
 
-    /// The numbers of today's app: its pen in Swift says the same.
+    /// The numbers of today's app, worked out from the lines of its pen in Swift (`ScribbleNoise`, `ScribblePen.jitter`) by another program.
     #[test]
     fn the_wobbles_are_the_macs() {
-        // ScribbleNoise.hash(9, 7), worked out by hand from its lines.
-        let mut x = 9_u64.wrapping_mul(0x9E3779B97F4A7C15) ^ 7_u64.wrapping_mul(0xBF58476D1CE4E5B9);
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xBF58476D1CE4E5B9);
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x94D049BB133111EB);
-        x ^= x >> 31;
-        assert_eq!(hash(9, 7), (x >> 11) as f64 / 9007199254740992.0 * 2. - 1.);
-        let turn = Card::new(20.).turn.to_degrees();
-        assert!((-7. ..=-3.).contains(&turn), "{turn}");
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} isn't {b}");
+        near(hash(9, 7), -0.910_033_048_580_388_5);
+        near(hash(7, 9), -0.209_327_716_487_674_12);
+        near(hash(-3, 7), 0.684_585_293_597_492_5);
+        near(wobble(3.4, 7), -0.058_976_315_375_822);
+        near(Card::new(20.).turn.to_degrees(), -6.820_066_097_160_777);
+    }
+
+    /// Something is drawn in the middle of the card for each name; a name that isn't known is a spiral.
+    #[test]
+    fn each_name_has_its_drawing() {
+        let edge = stamp_lines(None, 40.).unwrap();
+        for shape in SHAPES {
+            let svg = stamp_lines(Some(shape), 40.).unwrap();
+            assert!(svg.len() > edge.len() + 100, "{shape} has no lines");
+        }
+        // (The name's length varies the wobble.)
+        assert_eq!(
+            stamp_lines(Some("sprung"), 40.),
+            stamp_lines(Some("spiral"), 40.)
+        );
     }
 
     #[test]
@@ -628,6 +639,10 @@ mod tests {
         let bounds = tree.root().abs_stroke_bounding_box();
         assert!(
             bounds.width() > 40. && bounds.left() > -0.5 && bounds.right() < 48.5,
+            "{bounds:?}"
+        );
+        assert!(
+            bounds.height() > 40. && bounds.top() > -0.5 && bounds.bottom() < 48.5,
             "{bounds:?}"
         );
     }

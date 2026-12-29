@@ -98,14 +98,14 @@ pub(crate) fn stamp(stamp: Stamp, size: f32, p: &Palette) -> AnyElement {
 
 /// A picture, cut to a stamp's card.
 pub(crate) fn picture(source: ImageSource, size: f32, p: &Palette) -> AnyElement {
-    let cut = ImageSource::Custom(Arc::new(move |window, cx| {
+    let cut = ImageSource::from(move |window: &mut Window, cx: &mut App| {
         let whole = match &source {
             ImageSource::Render(image) => Ok(image.clone()),
             ImageSource::Custom(load) => load(window, cx)?,
             _ => return None,
         };
         Some(whole.map(|image| cut(&image, size, window, cx)))
-    }));
+    });
     let edge = |size| aere_ink::stamp_lines(None, size);
     square(size)
         .child(
@@ -259,6 +259,13 @@ mod tests {
         let clear = image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 128]));
         let cut = cut_pixels(clear.as_raw(), 8, 8, 20);
         assert_eq!(cut.get_pixel(10, 10).0, [10, 20, 30, 128]);
+    }
+
+    /// A project keeps the drawing's name, and there is a drawing of each.
+    #[test]
+    fn every_stamp_that_can_be_picked_can_be_drawn() {
+        let picked = loft_protocol::StampShape::ALL.map(|shape| shape.id());
+        assert_eq!(picked[..], aere_ink::SHAPES[..]);
     }
 
     #[test]
