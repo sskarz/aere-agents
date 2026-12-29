@@ -8599,6 +8599,30 @@ async fn a_fork_of_a_thread_at_work_goes_on_from_the_end_of_that_turn() {
     }
 }
 
+async fn gives(p: &Played, thread: &ThreadId, agent: &str) {
+    let to = Request::SetThreadHarness {
+        thread_id: thread.clone(),
+        harness: HarnessId(agent.into()),
+        model: None,
+        effort: None,
+    };
+    p.core.handle(to).await.unwrap();
+}
+
+/// What the agent of `thread`, which starts now, is told with this message.
+async fn is_told(p: &mut Played, thread: &ThreadId) -> (loft_harness::SessionConfig, String) {
+    let before = thread_snapshot(&p.core, thread).1.len();
+    let send = says(thread, "And the door?", None);
+    p.core.handle(send).await.unwrap();
+    let mut s = p.session().await;
+    let input = s.turn(vec![]).await;
+    wait_for(&p.core, thread, |t, turns| {
+        turns.len() > before && turn_done(t, turns)
+    })
+    .await;
+    (s.cfg, format!("{} {:?}", input.text, input.handoff))
+}
+
 /// A fork's agent has all of the chat, but another one was never there.
 #[tokio::test]
 async fn a_fork_that_gets_another_agent_first_brings_what_was_said() {
@@ -8608,34 +8632,98 @@ async fn a_fork_that_gets_another_agent_first_brings_what_was_said() {
     s.ready("first");
     s.turn(vec![]).await;
     p.until(turn_done).await;
-    let fork = fork_of(&p).await;
-    assert_eq!(
-        fork.parent.as_ref().unwrap().kind,
-        loft_protocol::ForkKind::Native
-    );
-    let other = Request::SetThreadHarness {
-        thread_id: fork.id.clone(),
-        harness: HarnessId(HarnessId::CLAUDE.into()),
-        model: None,
-        effort: None,
-    };
-    p.core.handle(other).await.unwrap();
-    let parent = p.core.load_thread(&fork.id).unwrap().parent.unwrap();
-    assert_eq!(
-        (parent.kind, parent.source),
-        (loft_protocol::ForkKind::Handoff, None)
-    );
-    p.core.delete_thread(&p.thread.id).await.unwrap();
+    let (fork, back) = (fork_of(&p).await, fork_of(&p).await);
+    // Back before anyone has worked, all is as it was.
+    for fork in [&fork, &back] {
+        gives(&p, &fork.id, HarnessId::CLAUDE).await;
+        assert_eq!(p.core.load_thread(&fork.id).unwrap().parent, fork.parent);
+    }
+    gives(&p, &back.id, HarnessId::CODEX).await;
+    let (cfg, told) = is_told(&mut p, &back.id).await;
+    assert_eq!(cfg.fork_from.as_deref(), Some("first"));
+    assert!(!told.contains("shed"), "{told}");
 
-    p.core
-        .handle(says(&fork.id, "And the door?", None))
-        .await
-        .unwrap();
-    let mut s = p.session().await;
-    assert_eq!(s.cfg.fork_from, None);
-    let told = s.turn(vec![]).await.text;
+    let (cfg, told) = is_told(&mut p, &fork.id).await;
+    assert_eq!(cfg.fork_from, None);
     assert!(told.contains("Paint the shed green"), "{told}");
-    assert!(told.ends_with("And the door?"), "{told}");
+    assert!(told.contains("And the door?"), "{told}");
+    let parent = p.core.load_thread(&fork.id).unwrap().parent.unwrap();
+    assert_eq!(parent.kind, loft_protocol::ForkKind::Handoff);
+    assert_eq!(parent.source, None);
+}
+
+/// The same once the original is gone, whatever came between.
+#[tokio::test]
+async fn a_fork_that_gets_another_agent_later_brings_what_was_said() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    let forks = async |p: &Played, from: &ThreadId, agent: &str| {
+        let fork = Request::ForkThread {
+            thread_id: from.clone(),
+            harness: Some(HarnessId(agent.into())),
+            share_workspace: true,
+            at_turn: None,
+        };
+        match p.core.handle(fork).await.unwrap() {
+            Response::Forked { thread, .. } => thread.id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (codex, claude) = (HarnessId::CODEX, HarnessId::CLAUDE);
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("Paint the shed green").await;
+    let mut s = p.session().await;
+    s.ready("first");
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    let first = p.thread.id.clone();
+    let never = forks(&p, &first, codex).await;
+    let failed = forks(&p, &first, codex).await;
+    let begun = forks(&p, &first, codex).await;
+    let of_begun_early = forks(&p, &begun, codex).await;
+
+    for (fork, status) in [
+        (&failed, TurnStatus::Failed),
+        (&begun, TurnStatus::Completed),
+    ] {
+        let send = says(fork, "Only the roof", None);
+        p.core.handle(send).await.unwrap();
+        let mut s = p.session().await;
+        s.ready("second");
+        let SessionCommand::StartTurn(_) = s.command().await else {
+            panic!("not a message")
+        };
+        let ends = HarnessEvent::TurnCompleted {
+            status,
+            usage: None,
+            error: None,
+        };
+        s.says(vec![HarnessEvent::TurnStarted, ends]);
+        wait_for(&p.core, fork, turn_done).await;
+    }
+    let mut all = vec![
+        ("of one, for another agent", forks(&p, &never, claude).await),
+        ("of a failed one", forks(&p, &failed, claude).await),
+        ("of one that began", forks(&p, &begun, claude).await),
+        ("of one", forks(&p, &never, codex).await),
+        ("of one that began later", of_begun_early.clone()),
+        ("that never began", never),
+        ("whose first turn failed", failed),
+        ("that began", begun),
+    ];
+    p.core.delete_thread(&first).await.unwrap();
+    all.push(("of one, later", forks(&p, &all[5].1, claude).await));
+    for (what, fork) in all {
+        gives(&p, &fork, claude).await;
+        let (cfg, told) = is_told(&mut p, &fork).await;
+        assert_eq!(cfg.fork_from, None, "{what}");
+        assert!(told.contains("Paint the shed green"), "{what}: {told}");
+        let is_first = p.core.with_store(|s| s.items(&fork)).unwrap();
+        let is_first = matches!(is_first[0].body, ItemBody::ContextSummary { .. });
+        assert!(is_first, "{what}");
+        if fork == of_begun_early {
+            assert!(!told.contains("Only the roof"), "{told}");
+        }
+    }
 }
 
 /// Full access let the project's files in unasked. An agent that says it

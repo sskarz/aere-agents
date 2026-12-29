@@ -779,11 +779,11 @@ async fn an_agents_own_chat_stays_while_another_goes_on_with_it() {
     core.save_thread(&same).unwrap();
     delete(&core, chat(&id), true).await;
     ends(&core, &project).await;
-    core.ask_agents(&[], false).await;
+    core.ask_agents(&[], Asks::Now).await;
     assert!(machine.asked().is_empty());
     delete(&core, chat(&other), true).await;
     ends(&core, &project).await;
-    core.ask_agents(&[], false).await;
+    core.ask_agents(&[], Asks::Now).await;
     let shared = same.native_session_id.unwrap();
     assert!(machine.asked().contains(&shared));
 }
@@ -1597,7 +1597,7 @@ async fn a_fork_goes_on_from_a_chat_that_is_gone() {
         lock(&machine.told).forked,
         [session.clone(), session.clone()]
     );
-    core.ask_agents(&[], false).await;
+    core.ask_agents(&[], Asks::Now).await;
     assert!(machine.asked().is_empty(), "the third may still begin");
 
     // Also in the next daemon.
@@ -1615,6 +1615,88 @@ async fn a_fork_goes_on_from_a_chat_that_is_gone() {
     assert!(begun.parent.unwrap().source.is_none());
 }
 
+/// That is asked long after the chat was deleted, but it is still said.
+#[tokio::test]
+async fn what_an_agent_says_once_a_fork_has_begun_is_told() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    // No window is there yet: it is said once one is.
+    for (takes, is_said) in [
+        (
+            Takes::Refuses,
+            "Fake couldn't delete its own copy of a chat you deleted: no",
+        ),
+        (
+            Takes::Cant,
+            "Fake can't delete chats, so it keeps its own copy of a chat you deleted.",
+        ),
+    ] {
+        machine.takes(Takes::Deletes);
+        let project = machine.project(&core).await;
+        let id = machine.chat(&core, &project, "hello").await;
+        let fork = fork(&core, &id).await;
+        delete(&core, chat(&id), true).await;
+        ends(&core, &project).await;
+        core.ask_agents(&[], Asks::Now).await;
+        machine.takes(takes);
+        write(&core, &fork.id, "And then?").await;
+        until("it is kept for a window", || {
+            core.deleting_saved(|saved| (!saved.unsaid.is_empty(), false))
+        })
+        .await;
+        let mut news = core.subscribe();
+        core.window_listens();
+        core.deleting.was_seen.store(false, Ordering::Relaxed);
+        let (_, said) = settled(&mut news).await;
+        assert_eq!(said, is_said);
+    }
+}
+
+/// Undo of a fork, when the original is gone meanwhile.
+#[tokio::test]
+async fn a_deleted_fork_keeps_what_was_said_too() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let original = own_chat(&core).await;
+    let (resting, awake) = (
+        fork(&core, &original.id).await,
+        fork(&core, &original.id).await,
+    );
+    let handle = core.thread_handle(&awake.id).unwrap();
+    let mut undos = Vec::new();
+    for fork in [&resting, &awake] {
+        undos.push(delete(&core, chat(&fork.id), true).await);
+    }
+    // Its agent came to say this only after the forks were made.
+    let mut turns = core.with_store(|s| s.turns(&original.id)).unwrap();
+    let mut turn = turns.pop().unwrap();
+    turn.native_turn = Some("end".into());
+    core.commit(vec![Event::TurnUpdated { turn }]).unwrap();
+    core.delete_now(chat(&original.id)).await.unwrap();
+    assert!(!handle.is_closed(), "a chat that rests isn't ended at once");
+    for (deletion, fork) in undos.iter().zip([resting, awake]) {
+        undo(&core, deletion).await.unwrap();
+        // (What its actor has counts, not only what is stored.)
+        let draft = Request::SetDraft {
+            thread_id: fork.id.clone(),
+            text: "And then?".into(),
+        };
+        core.handle(draft).await.unwrap();
+        let source = core.load_thread(&fork.id).unwrap().parent.unwrap().source;
+        assert_eq!(source.unwrap().native_turn.as_deref(), Some("end"));
+        let items = core.with_store(|s| s.items(&fork.id)).unwrap();
+        let [ItemBody::ContextSummary { text }] =
+            &items.iter().map(|i| i.body.clone()).collect::<Vec<_>>()[..]
+        else {
+            panic!("{items:?}")
+        };
+        assert!(
+            text.contains("hello") && !text.contains("read_chat"),
+            "{text}"
+        );
+    }
+}
+
 /// One that never begins doesn't keep it for ever.
 #[tokio::test]
 async fn what_only_a_deleted_fork_would_have_read_goes_too() {
@@ -1629,7 +1711,7 @@ async fn what_only_a_deleted_fork_would_have_read_goes_too() {
     assert!(look.keepers.is_empty() && !look.loses.asks());
     delete(&core, chat(&id), true).await;
     ends(&core, &project).await;
-    core.ask_agents(&[], false).await;
+    core.ask_agents(&[], Asks::Now).await;
     assert!(machine.asked().is_empty());
     delete(&core, chat(&fork.id), true).await;
     ends(&core, &project).await;
@@ -1674,10 +1756,48 @@ async fn files_in_a_chats_own_folder_are_named_before_they_go() {
     std::fs::write(Path::new(&grows.cwd).join("two.txt"), "mine").unwrap();
     ends(&core, &project).await;
     let (_, said) = settled(&mut news).await;
-    let is_said = "A chat's folder got more files after you were asked, so it's kept in ";
+    let is_said = "A chat's folder changed after you were asked, so it's kept in ";
     assert!(said.starts_with(is_said), "{said}");
     assert!(!Path::new(&grows.cwd).exists());
     assert!(machine.kept_at("hello").join("two.txt").exists());
+
+    // As many as before, but not the same ones.
+    let swaps = own_chat(&core).await;
+    std::fs::write(Path::new(&swaps.cwd).join("one.txt"), "mine").unwrap();
+    delete(&core, chat(&swaps.id), true).await;
+    std::fs::remove_file(Path::new(&swaps.cwd).join("one.txt")).unwrap();
+    std::fs::write(Path::new(&swaps.cwd).join("two.txt"), "mine").unwrap();
+    ends(&core, &project).await;
+    assert!(machine.kept_at("hello-2").join("two.txt").exists());
+
+    // The same file, but now with a history of it.
+    let folder = |chat: &Thread| PathBuf::from(&chat.cwd);
+    let gets_git = own_chat(&core).await;
+    std::fs::write(folder(&gets_git).join("one.txt"), "mine").unwrap();
+    delete(&core, chat(&gets_git.id), true).await;
+    git(&folder(&gets_git), &["init", "-q"]);
+    ends(&core, &project).await;
+    assert!(machine.kept_at("hello-3").join(".git").exists());
+    let commits = own_chat(&core).await;
+    std::fs::write(folder(&commits).join("one.txt"), "mine").unwrap();
+    git(&folder(&commits), &["init", "-q"]);
+    git(&folder(&commits), &["add", "."]);
+    delete(&core, chat(&commits.id), true).await;
+    git(&folder(&commits), &["commit", "-qm", "mine"]);
+    ends(&core, &project).await;
+    assert!(machine.kept_at("hello-4").join(".git").exists());
+
+    // Nobody was asked about an empty one.
+    let mut news = core.subscribe();
+    let was_empty = own_chat(&core).await;
+    delete(&core, chat(&was_empty.id), true).await;
+    std::fs::write(folder(&was_empty).join("one.txt"), "mine").unwrap();
+    ends(&core, &project).await;
+    let (_, said) = settled(&mut news).await;
+    assert!(
+        said.starts_with("A chat's folder has files in it, "),
+        "{said}"
+    );
 }
 
 /// Old archived chats go by themselves, but not files that nobody was asked

@@ -52,6 +52,32 @@ pub(crate) struct SpawnSpec {
     pub chat: bool,
 }
 
+fn is_summary(item: &Item) -> bool {
+    matches!(item.body, ItemBody::ContextSummary { .. })
+}
+
+fn summary(item: Item) -> Option<String> {
+    match item.body {
+        ItemBody::ContextSummary { text } => Some(text),
+        _ => None,
+    }
+}
+
+/// What `chat` has from the one it was forked from: before all else.
+fn summary_item(chat: &ThreadId, text: String) -> Item {
+    Item {
+        id: ItemId::new(),
+        thread_id: chat.clone(),
+        turn_id: None,
+        ordinal: 0,
+        status: ItemStatus::Completed,
+        body: ItemBody::ContextSummary { text },
+        updated_at_ms: now_ms(),
+        parent_id: None,
+        started_at_ms: None,
+    }
+}
+
 /// Of a chat's `items`, those up to the end of its turn `last`.
 fn through(turns: &[Turn], items: Vec<Item>, last: &Turn) -> Vec<Item> {
     let kept: HashSet<_> = (turns.iter())
@@ -280,6 +306,10 @@ impl Core {
         };
         let turns = self.with_store(|s| s.turns(&thread.id))?;
         let last = turn.and_then(|turn| turns.into_iter().find(|t| t.id == *turn));
+        // It wasn't this agent's: where that is in its session, nobody knows.
+        if (last.as_ref()).is_some_and(|t| t.harness.as_ref().is_some_and(|its| its != agent)) {
+            return Ok(None);
+        }
         Ok(Some(ForkSource {
             harness: agent.clone(),
             native_session_id: id.clone(),
@@ -289,25 +319,99 @@ impl Core {
         }))
     }
 
-    /// What another agent is told of the chat `from` through its turn `turn`,
-    /// if that is still there and there is something to tell.
-    pub(crate) fn fork_summary(
-        &self,
-        from: &ThreadId,
-        turn: Option<&TurnId>,
-    ) -> CoreResult<Option<String>> {
-        let Some(from) = self.with_store(|s| s.thread_even_aside(from))? else {
+    /// For the first session of `fork`, a native one: what it goes on from.
+    pub(crate) fn native_fork_source(&self, fork: &Thread) -> Option<ForkSource> {
+        let parent = fork.parent.as_ref()?;
+        if fork.native_session_id.is_some() || parent.kind != ForkKind::Native {
+            return None;
+        }
+        let kept = parent.source.as_deref();
+        match kept.filter(|source| source.harness == fork.harness) {
+            Some(kept) => Some(self.source_now(parent, kept.clone())),
+            None => self.source_there(parent, &fork.harness),
+        }
+    }
+
+    /// The parent's session with `agent` as it is now, also while Undo can
+    /// bring the parent back.
+    fn source_there(&self, parent: &ThreadParent, agent: &HarnessId) -> Option<ForkSource> {
+        let there = self.with_store(|s| s.thread_even_aside(&parent.thread_id));
+        let turn = parent.turn_id.as_ref();
+        self.fork_source(&there.ok()??, agent, turn).ok()?
+    }
+
+    /// `source` with what the parent came to know after the fork was made.
+    fn source_now(&self, parent: &ThreadParent, mut source: ForkSource) -> ForkSource {
+        if let Some(now) = self.source_there(parent, &source.harness) {
+            source.had_mode |= now.had_mode;
+            // It may have been at that turn then.
+            if now.native_session_id == source.native_session_id && now.native_turn.is_some() {
+                source.native_turn = now.native_turn;
+            }
+        }
+        source
+    }
+
+    /// The chat that `fork` is from goes for good: what its first agent still
+    /// needs of that, if it has something else or nothing.
+    pub(crate) fn source_to_keep(&self, fork: &Thread) -> Option<ForkSource> {
+        let parent = fork.parent.as_ref()?;
+        let had = parent.source.as_deref();
+        let source = match had {
+            Some(had) => Some(self.source_now(parent, had.clone())),
+            None => self.native_fork_source(fork),
+        }?;
+        (had != Some(&source)).then_some(source)
+    }
+
+    /// What `fork`, a native one, is to have for an agent that wasn't in the
+    /// chat it is from, if it has nothing like that yet. `goes`: that chat
+    /// can't be read any more after this.
+    pub(crate) fn summary_to_add(&self, fork: &Thread, goes: bool) -> CoreResult<Option<Item>> {
+        let is_native = (fork.parent.as_ref()).is_some_and(|p| p.kind == ForkKind::Native);
+        let has = |s: &mut loft_store::Store| Ok(s.items(&fork.id)?.iter().any(is_summary));
+        if !is_native || self.with_store(has)? {
             return Ok(None);
+        }
+        let text = self.inherited(fork, goes)?;
+        Ok(text.map(|text| summary_item(&fork.id, text)))
+    }
+
+    /// What another agent is told of the chat that `fork` is from.
+    fn inherited(&self, fork: &Thread, goes: bool) -> CoreResult<Option<String>> {
+        let items = self.with_store(|s| s.items(&fork.id))?;
+        if let Some(text) = items.into_iter().find_map(summary) {
+            return Ok(Some(text));
+        }
+        let parent = fork.parent.as_ref();
+        let Some(parent) = parent.filter(|p| p.kind == ForkKind::Native) else {
+            return Ok(None);
+        };
+        let from = self.with_store(|s| s.thread_even_aside(&parent.thread_id))?;
+        let Some(from) = from else { return Ok(None) };
+        // (That one is itself a fork that hadn't begun then.)
+        let Some(turn) = &parent.turn_id else {
+            return self.inherited(&from, goes);
         };
         let (turns, items) = self.with_store(|s| Ok((s.turns(&from.id)?, s.items(&from.id)?)))?;
         let items = handoff::without_held(&turns, items);
-        let last = turn.and_then(|turn| turns.iter().find(|t| t.id == *turn));
-        let items = match last {
+        let items = match turns.iter().find(|t| t.id == *turn) {
             Some(last) => through(&turns, items, last),
             None => items,
         };
+        let items = self.with_inherited(&from, items)?;
         let name = harness_display(&from.harness);
-        Ok((!items.is_empty()).then(|| handoff::digest(&from, &name, &items, &[])))
+        Ok((!items.is_empty()).then(|| handoff::digest(&from, &name, &items, &[], goes)))
+    }
+
+    /// The `items` of `chat`, after what it has from the one it is from.
+    fn with_inherited(&self, chat: &Thread, mut items: Vec<Item>) -> CoreResult<Vec<Item>> {
+        if !items.iter().any(is_summary)
+            && let Some(text) = self.inherited(chat, false)?
+        {
+            items.insert(0, summary_item(&chat.id, text));
+        }
+        Ok(items)
     }
 
     pub(crate) async fn fork_thread(
@@ -361,9 +465,13 @@ impl Core {
             true => self.fork_source(&parent, &harness, through.as_ref())?,
             false => None,
         };
-        let context = if source.is_some() || items.is_empty() {
+        let context = if source.is_some() {
             None
+        } else if turns.is_empty() {
+            // All there is was said in the one that it is from.
+            self.inherited(&parent, false)?
         } else {
+            let items = self.with_inherited(&parent, items)?;
             let files = match &at {
                 None => self
                     .diff(parent_id, DiffScope::Thread)
@@ -399,6 +507,7 @@ impl Core {
                 &harness_display(&parent.harness),
                 &items,
                 &files,
+                false,
             ))
         };
 
@@ -486,17 +595,7 @@ impl Core {
         }];
         if let Some(text) = context {
             events.push(Event::ItemUpserted {
-                item: Item {
-                    id: ItemId::new(),
-                    thread_id: thread.id.clone(),
-                    turn_id: None,
-                    ordinal: 0,
-                    status: ItemStatus::Completed,
-                    body: ItemBody::ContextSummary { text },
-                    updated_at_ms: now,
-                    parent_id: None,
-                    started_at_ms: None,
-                },
+                item: summary_item(&thread.id, text),
             });
         }
         self.commit(events)?;

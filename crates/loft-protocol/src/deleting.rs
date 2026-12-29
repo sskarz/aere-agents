@@ -77,6 +77,9 @@ pub struct Loses {
     /// There are more files than that.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_more_files: bool,
+    /// Which files they are, as [`UnsavedCopy::mark`] says it of a copy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub files_mark: String,
 }
 
 fn is_zero(count: &u32) -> bool {
