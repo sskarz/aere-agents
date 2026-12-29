@@ -502,6 +502,9 @@ fn the_empty_box_says_what_a_message_does(cx: &mut TestAppContext) {
     assert_eq!(app.says(), "Answer the card to let Codex go on…");
     app.hears(CHAT, "may it");
     app.ends(CHAT);
+    app.changes(|thread| thread.started_at_ms = None);
+    assert_eq!(app.says(), "Ask a question, or describe a job…");
+    app.changes(|thread| thread.started_at_ms = Some(1));
     assert_eq!(app.says(), "Ask Codex…");
 }
 
@@ -697,9 +700,9 @@ fn the_shortcut_to_send_now_steers(cx: &mut TestAppContext) {
     }
 }
 
-/// Also with Claude Code, whose ⌃Return sends what waits.
+/// No key says yes, the one that sends what waits neither.
 #[gpui::test]
-fn the_shortcut_says_yes_to_a_card_when_the_box_is_empty(cx: &mut TestAppContext) {
+fn no_key_says_yes_to_a_card_when_the_box_is_empty(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.works("claude", waiting(&["one"]));
     app.asks(CHAT, "may it");
@@ -707,8 +710,8 @@ fn the_shortcut_says_yes_to_a_card_when_the_box_is_empty(cx: &mut TestAppContext
     app.answered(CHAT);
     app.goes_into_the_box();
     app.press_keys("secondary-enter");
-    assert_eq!(app.answered(CHAT), 1);
-    assert_eq!(app.asked(), []);
+    app.press_keys("enter");
+    assert_eq!(app.answered(CHAT), 0);
 }
 
 #[gpui::test]

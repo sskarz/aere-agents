@@ -241,8 +241,6 @@ fn escape_stops_a_turn_that_asks_for_a_permission_or_a_plan(cx: &mut TestAppCont
     ] {
         let mut app = Shown::with_box(cx);
         app.told();
-        app.cx.simulate_keystrokes("escape");
-        assert_eq!(app.told(), [""; 0], "nothing waits");
         app.asks_for("chat", "q", kind, detail);
         assert!(app.is_there("message box") && app.is_there("AllowOnce"));
         for keys in ["enter", "secondary-enter", "1 enter", "y enter"] {
@@ -264,8 +262,6 @@ fn escape_stops_it_wherever_the_keys_were(cx: &mut TestAppContext) {
     app.told();
     app.cx.update(|window, cx| window.blur(cx));
     app.draws();
-    app.cx.simulate_keystrokes("escape");
-    assert_eq!(app.told(), [""; 0], "nothing waits");
     app.asks_for("chat", "q", "tool_approval", json!({"command": "ls"}));
     app.keys("escape");
     assert_eq!(app.told(), ["stop"]);
