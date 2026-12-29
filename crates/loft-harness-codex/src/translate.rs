@@ -89,8 +89,8 @@ enum Pending {
     LetGo,
     /// The project's skills, before the conversation opens.
     GiveSkills,
-    /// The person's settings, for their own instructions.
-    OwnWords,
+    /// The person's settings (`config/read`).
+    OwnConfig,
     /// What the person allowed after its reviewer refused it.
     AllowHeld,
     /// The commands Codex left running; an older Codex can't say.
@@ -136,11 +136,48 @@ const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
 /// params.
 type Held = Box<(Pending, &'static str, Value)>;
 
-#[derive(Debug)]
-enum OwnWords {
-    Read(Option<String>),
-    /// Then nothing is said in their place.
-    Unread,
+/// What the person's settings say of this folder, as far as something of ours
+/// would otherwise take its place.
+#[derive(Debug, Default)]
+struct OwnConfig {
+    /// If not, nothing is said in the place of their instructions.
+    is_read: bool,
+    /// `developer_instructions`.
+    words: Option<String>,
+    /// `default_permissions`, unless it is one of Codex's own modes.
+    profile: Option<String>,
+    /// `[sandbox_workspace_write]`, by the names a turn has for it.
+    folder: serde_json::Map<String, Value>,
+}
+
+impl OwnConfig {
+    fn of(config: &Value) -> OwnConfig {
+        let said = |key: &str| config[key].as_str().filter(|text| !text.trim().is_empty());
+        let names = said("default_permissions");
+        // Codex leaves the table out once a profile is named.
+        let table = config["sandbox_workspace_write"].as_object();
+        let table = table.filter(|_| names.is_none()).into_iter().flatten();
+        OwnConfig {
+            is_read: true,
+            words: said("developer_instructions").map(str::to_owned),
+            profile: names.filter(|id| !is_codexs(id)).map(str::to_owned),
+            folder: table
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (camel(key), value.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// `network_access` → `networkAccess`.
+fn camel(key: &str) -> String {
+    let mut parts = key.split('_');
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |mut name, part| {
+        let mut letters = part.chars();
+        name.extend(letters.next().map(|c| c.to_ascii_uppercase()));
+        name + letters.as_str()
+    })
 }
 
 /// The model, effort and mode (and Codex's own id for it) as picked.
@@ -279,8 +316,12 @@ pub struct Translator {
     /// What the person gave the project.
     pub given: Given,
     gave_skills: bool,
-    /// `developer_instructions` of the user's config, once they are read.
-    own_words: Option<OwnWords>,
+    /// The person's settings, once they were asked for.
+    own: Option<OwnConfig>,
+    /// What the person's profile keeps closed is closed in this conversation:
+    /// Codex keeps that under a sandbox, but not when it is opened with one,
+    /// nor over full access or another profile (0.180.0).
+    is_closed: bool,
     /// The server answered `initialize` (other requests may go out).
     ready: bool,
     /// Status queries: the parts each wants and those that came so far, and
@@ -822,11 +863,19 @@ impl Translator {
             let (approval, sandbox) = thread_policy(mode);
             params["approvalPolicy"] = json!(approval);
             params["approvalsReviewer"] = json!(reviewer(mode));
-            match self.mode_id.as_ref().filter(|_| !self.without_profile) {
-                Some(id) => {
-                    params["approvalPolicy"] = json!(profile_approval(mode));
-                    params["permissions"] = json!(profile(id));
-                }
+            let id = self.mode_id.as_deref().filter(|_| !self.without_profile);
+            if id.is_some() {
+                params["approvalPolicy"] = json!(profile_approval(mode));
+            }
+            // It opens in the person's own profile, for what that keeps closed.
+            // But a goal may go on by itself, and not in more than Read only.
+            let own = self.own_profile().filter(|_| match sandbox {
+                "danger-full-access" => false,
+                "read-only" => !goes_on,
+                _ => true,
+            });
+            match id.filter(|id| !is_codexs(id)).or(own) {
+                Some(profile) => params["permissions"] = json!(profile),
                 None => params["sandbox"] = json!(sandbox),
             }
         } else if let Some(own) = self.defaults.as_ref().filter(|_| self.left_mode) {
@@ -838,8 +887,35 @@ impl Translator {
             };
             params["approvalPolicy"] = own["approvalPolicy"].clone();
             params["approvalsReviewer"] = own_reviewer(own);
-            params["sandbox"] = json!(sandbox);
+            match active_profile(own) {
+                Some(profile) => params["permissions"] = json!(profile),
+                None => params["sandbox"] = json!(sandbox),
+            }
         }
+    }
+
+    fn own_profile(&self) -> Option<&str> {
+        self.own.as_ref()?.profile.as_deref()
+    }
+
+    /// Before Codex works in a mode of its own that is less than full access:
+    /// what puts back what the person's profile keeps closed.
+    fn close_again(&mut self, thread: &Value) -> Option<Value> {
+        let mode = self
+            .mode
+            .filter(|mode| *mode != PermissionMode::FullAccess)?;
+        if self.is_closed || self.mode_id.as_deref().is_some_and(|id| !is_codexs(id)) {
+            return None;
+        }
+        let profile = self.own_profile()?;
+        let approval = match self.mode_id {
+            Some(_) => profile_approval(mode),
+            None => thread_policy(mode).0,
+        };
+        let settings = json!({ "threadId": thread, "permissions": profile,
+            "approvalPolicy": approval, "approvalsReviewer": reviewer(mode) });
+        self.is_closed = true;
+        Some(settings)
     }
 
     /// The folders it works in.
@@ -867,7 +943,7 @@ impl Translator {
             let defaults = self.defaults.as_ref().filter(|_| left)?;
             defaults.get(key).filter(|v| !v.is_null()).cloned()
         };
-        let (mut approval, sandbox) = match self.mode.map(turn_policy) {
+        let (mut approval, mut sandbox) = match self.mode.map(turn_policy) {
             Some((approval, sandbox)) => (Some(approval), Some(sandbox)),
             None => (
                 own(self.left_mode, "approvalPolicy"),
@@ -882,12 +958,27 @@ impl Translator {
                 .filter(|_| self.left_mode)
                 .map(own_reviewer),
         };
-        // Either a profile or a sandbox, never both.
-        let picked = self.mode.zip(self.mode_id.as_ref());
+        // Either a profile or a sandbox, never both. Codex's own modes go as a
+        // sandbox: by their name they leave out what the person's settings
+        // open or close beside.
+        let picked = self.mode.zip(self.mode_id.as_deref());
         if let Some((mode, _)) = picked {
             approval = Some(json!(profile_approval(mode)));
         }
-        let sandbox = sandbox.filter(|_| picked.is_none());
+        let profile = match self.mode {
+            Some(_) => picked.map(|(_, id)| id).filter(|id| !is_codexs(id)),
+            None => (self.defaults.as_ref())
+                .filter(|_| self.left_mode)
+                .and_then(active_profile),
+        };
+        if let Some(own) = &self.own
+            && self.mode.is_some()
+            && let Some(Value::Object(policy)) = &mut sandbox
+            && policy["type"] == "workspaceWrite"
+        {
+            policy.extend(own.folder.clone());
+        }
+        let sandbox = sandbox.filter(|_| profile.is_none());
         let model = self.model.as_ref().map(|m| json!(m));
         let effort = self.effort.as_ref().map(|e| json!(e));
         let mut any = false;
@@ -900,7 +991,7 @@ impl Translator {
             ("approvalPolicy", approval),
             ("approvalsReviewer", reviewer),
             ("sandboxPolicy", sandbox),
-            ("permissions", picked.map(|(_, id)| json!(profile(id)))),
+            ("permissions", profile.map(|id| json!(id))),
         ] {
             if let Some(value) = value {
                 params[key] = value;
@@ -934,6 +1025,14 @@ impl Translator {
     fn begin(&mut self, then: Pending, method: &'static str, mut params: Value) -> Vec<Out> {
         if self.needs_defaults() {
             return self.ask_defaults(Some(Box::new((then, method, params))));
+        }
+        if let Some(settings) = self.close_again(&params["threadId"]) {
+            let then = Pending::Settings(Some(Box::new((then, method, params))));
+            return vec![Out::Send(self.request(
+                then,
+                "thread/settings/update",
+                settings,
+            ))];
         }
         let picks = Some(self.picks());
         if method == "turn/start" {
@@ -980,6 +1079,14 @@ impl Translator {
             }
             return self.ask_defaults(None);
         }
+        if let Some(settings) = self.close_again(&json!(thread)) {
+            let then = Pending::Settings(None);
+            return vec![Out::Send(self.request(
+                then,
+                "thread/settings/update",
+                settings,
+            ))];
+        }
         let mut settings = json!({ "threadId": thread });
         let any = self.choose_for_turns(&mut settings);
         self.told.clone_from(&picks);
@@ -1002,11 +1109,9 @@ impl Translator {
             let params = json!({ "extraRoots": [skills.folder] });
             return Some(self.request(Pending::GiveSkills, "skills/extraRoots/set", params));
         }
-        if self.own_words.is_none()
-            && (self.standing_note.is_some() || self.given.instructions.is_some())
-        {
+        if self.own.is_none() {
             let params = json!({ "cwd": self.cwd });
-            return Some(self.request(Pending::OwnWords, "config/read", params));
+            return Some(self.request(Pending::OwnConfig, "config/read", params));
         }
         None
     }
@@ -1015,11 +1120,12 @@ impl Translator {
     /// conversation that goes on has the ones it began with in its history,
     /// and gets these once Codex shortens that (0.180.0).
     fn instructions(&self) -> Option<String> {
-        let Some(OwnWords::Read(own)) = &self.own_words else {
-            return None;
-        };
+        let own = self.own.as_ref().filter(|own| own.is_read)?;
         let project = self.given.instructions.as_ref().map(|i| &i.text);
-        let all = [self.standing_note.as_ref(), project, own.as_ref()];
+        if self.standing_note.is_none() && project.is_none() {
+            return None;
+        }
+        let all = [self.standing_note.as_ref(), project, own.words.as_ref()];
         let all: Vec<&str> = all.into_iter().flatten().map(String::as_str).collect();
         Some(all.join("\n\n"))
     }
@@ -1079,6 +1185,12 @@ impl Translator {
             }
         };
         self.sends_mode(&request);
+        let said = &request["params"];
+        let is_new = request["method"] == "thread/start";
+        self.is_closed = match said.get("permissions") {
+            Some(profile) => profile.as_str() == self.own_profile(),
+            None => is_new && said.get("sandbox").is_none(),
+        };
         vec![Out::Send(request)]
     }
 
@@ -1547,6 +1659,8 @@ impl Translator {
 
     /// A request that puts Codex into the picked mode goes out.
     fn sends_mode(&mut self, request: &Value) {
+        let is_codexs = self.mode_id.as_deref().is_none_or(is_codexs);
+        self.is_closed &= is_codexs && self.mode != Some(PermissionMode::FullAccess);
         let id = self.mode_id.clone().filter(|_| !self.without_profile);
         let sent = request["id"].as_u64().unwrap_or_default();
         self.codex_modes.push((sent, (self.mode, id)));
@@ -1742,6 +1856,7 @@ impl Translator {
         match kind {
             Pending::Settings(then) if v.get("error").is_some() => {
                 self.told = None;
+                self.is_closed = false;
                 let why = v.pointer("/error/message").and_then(Value::as_str);
                 let why = why.unwrap_or("it didn't say why");
                 if let Some(then) = then {
@@ -1812,21 +1927,13 @@ impl Translator {
                 out.extend(self.open_thread());
                 return out;
             }
-            Pending::OwnWords => {
+            Pending::OwnConfig => {
                 let mut out = Vec::new();
-                self.own_words = Some(match v.pointer("/result/config") {
-                    Some(config) => {
-                        let own = config["developer_instructions"].as_str();
-                        let own = own.filter(|own| !own.trim().is_empty());
-                        OwnWords::Read(own.map(str::to_owned))
-                    }
-                    None => {
-                        if self.given.instructions.is_some() {
-                            out.extend(self.goes_without("instructions"));
-                        }
-                        OwnWords::Unread
-                    }
-                });
+                let own = v.pointer("/result/config").map(OwnConfig::of);
+                if own.is_none() && self.given.instructions.is_some() {
+                    out.extend(self.goes_without("instructions"));
+                }
+                self.own = Some(own.unwrap_or_default());
                 out.extend(self.open_thread());
                 return out;
             }
@@ -1921,6 +2028,16 @@ impl Translator {
                     self.without_profile = self.mode_id == *profile;
                     self.open_thread()
                 }
+                // The profile it was in is gone from the person's settings:
+                // it goes on in what Codex has by itself.
+                Pending::ThreadResume | Pending::ThreadFork
+                    if self.mode.is_none()
+                        && !self.left_mode
+                        && msg.contains("default_permissions") =>
+                {
+                    self.left_mode = true;
+                    self.open_thread()
+                }
                 // A lost/unknown thread: start fresh rather than failing forever.
                 Pending::ThreadResume => {
                     self.without_profile = false;
@@ -2003,7 +2120,7 @@ impl Translator {
                 | Pending::Defaults(_)
                 | Pending::LetGo
                 | Pending::GiveSkills
-                | Pending::OwnWords
+                | Pending::OwnConfig
                 | Pending::AllowHeld
                 | Pending::Terminals
                 | Pending::GoalShow
@@ -2104,7 +2221,7 @@ impl Translator {
             | Pending::Defaults(_)
             | Pending::LetGo
             | Pending::GiveSkills
-            | Pending::OwnWords
+            | Pending::OwnConfig
             | Pending::AllowHeld
             | Pending::Terminals
             | Pending::GoalShow
@@ -3283,13 +3400,19 @@ pub fn modes(result: &Value) -> Vec<loft_protocol::ModeInfo> {
 const WORKSPACE: &str = ":workspace";
 const ASK_FOR_APPROVAL: &str = ":workspace/ask";
 
-/// The profile of the mode `id`, as Codex knows it.
-fn profile(id: &str) -> &str {
-    if id == ASK_FOR_APPROVAL {
-        WORKSPACE
-    } else {
-        id
-    }
+/// Whether the mode `id` is one of Codex's own that a sandbox can say. One it
+/// brings along later goes by its id, as the person's do.
+fn is_codexs(id: &str) -> bool {
+    matches!(
+        id,
+        ":read-only" | WORKSPACE | ASK_FOR_APPROVAL | ":danger-full-access"
+    )
+}
+
+/// The profile Codex says it is in, unless a sandbox says as much.
+fn active_profile(answer: &Value) -> Option<&str> {
+    let id = answer.pointer("/activePermissionProfile/id")?.as_str()?;
+    Some(id).filter(|id| !is_codexs(id))
 }
 
 /// The modes of a Codex too old to list its profiles: what it is told with a
@@ -3607,6 +3730,7 @@ mod tests {
     #[test]
     fn fork_through_an_earlier_turn() {
         let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.fork_from = Some("parent-thread".into());
         t.fork_at = Some("turn-1".into());
         t.initialize();
@@ -3632,6 +3756,7 @@ mod tests {
     #[test]
     fn fork_opens_thread_fork_and_falls_back_on_error() {
         let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.fork_from = Some("parent-thread".into());
         t.initialize();
         let out = t.on_line(r#"{"id":1,"result":{}}"#);
@@ -3679,6 +3804,7 @@ mod tests {
             (Some("ollama"), &key, None),
         ] {
             let mut t = Translator::new("/tmp/wt".into(), None, None, None);
+            t.own = Some(OwnConfig::default());
             t.initialize();
             // Before there is a session nothing is asked.
             let changed = r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#;
@@ -3739,12 +3865,10 @@ mod tests {
             t.fork_from = fork.map(str::to_owned);
             t.standing_note = note.map(str::to_owned);
             t.initialize();
-            let mut out = t.on_line(r#"{"id":1,"result":{}}"#);
-            if note.is_some() {
-                let Out::Send(asks) = &out[1] else { panic!() };
-                assert_eq!(asks["method"], "config/read");
-                out = t.on_line(r#"{"id":2,"result":{"config":{}}}"#);
-            }
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let Out::Send(asks) = &out[1] else { panic!() };
+            assert_eq!(asks["method"], "config/read");
+            let out = t.on_line(r#"{"id":2,"result":{"config":{}}}"#);
             let Some(Out::Send(start)) = out.last() else {
                 panic!()
             };
@@ -3862,15 +3986,18 @@ mod tests {
         // One that goes on keeps no folder that was taken away.
         let mut t = Translator::new("/w".into(), None, None, Some("T".into()));
         let (asked, _) = opens(&mut t, fine);
-        assert_eq!(asked[1]["params"]["runtimeWorkspaceRoots"], json!(["/w"]));
+        assert_eq!(asked[2]["params"]["runtimeWorkspaceRoots"], json!(["/w"]));
         let mut t = Translator::new("/w".into(), None, None, None);
         let (asked, _) = opens(&mut t, fine);
-        assert!(asked[1]["params"].get("runtimeWorkspaceRoots").is_none());
+        assert!(asked[2]["params"].get("runtimeWorkspaceRoots").is_none());
+        // Their own words stay Codex's to say.
+        assert!(asked[2]["params"].get("developerInstructions").is_none());
     }
 
     #[test]
     fn handshake_then_thread_then_queued_turn() {
         let mut t = Translator::new("/tmp/probe".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         let init = t.initialize();
         assert_eq!(init["method"], "initialize");
         // The prompt arrives before the thread exists → queued.
@@ -4006,6 +4133,7 @@ mod tests {
         };
         let open = |resume: Option<&str>| {
             let mut t = Translator::new("/tmp".into(), None, None, resume.map(str::to_owned));
+            t.own = Some(OwnConfig::default());
             t.initialize();
             t.on_line(r#"{"id":1,"result":{}}"#);
             t.on_line(r#"{"id":2,"result":{"thread":{"id":"T"}}}"#);
@@ -4886,6 +5014,7 @@ echo two"###,
                 mode,
                 resume.map(str::to_owned),
             );
+            t.own = Some(OwnConfig::default());
             t.fork_from = fork.map(str::to_owned);
             t.initialize();
             let out = t.on_line(r#"{"id":1,"result":{}}"#);
@@ -4983,6 +5112,7 @@ echo two"###,
     #[test]
     fn a_conversation_opened_again_hears_what_was_allowed_first() {
         let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
         let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
         let out = opened(&mut t);
         let asked = ["skills/list", "account/read", ALLOW, "turn/start"];
@@ -5006,6 +5136,7 @@ echo two"###,
     fn it_is_said_whether_codex_was_told_what_is_allowed() {
         let yes = || vec![yes_in("T1")];
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         let out = t.start_turn_with_handoff(go_ahead(yes()), None);
         assert!(allowed_events(&out).is_empty());
         // Another one, written into the turn that hasn't begun.
@@ -5021,6 +5152,7 @@ echo two"###,
 
         // Codex has it, and refuses the turn itself.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.thread_id = Some("T1".into());
         let out = t.start_turn_with_handoff(go_ahead(yes()), None);
         assert!(
@@ -5032,6 +5164,7 @@ echo two"###,
 
         // After a stop there is nothing to say.
         let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
         let _ = t.start_turn_with_handoff(go_ahead(yes()), None);
         assert!(allowed_events(&t.interrupt()).is_empty());
     }
@@ -5174,68 +5307,225 @@ echo two"###,
     }
 
     #[test]
-    fn a_profile_goes_by_its_id_and_never_with_a_sandbox() {
-        let sent = |out: Vec<Out>| -> Value {
-            let Some(Out::Send(v)) = out.last() else {
-                panic!("{out:?}")
-            };
-            v.clone()
-        };
-        for (level, id, profile, approval, who) in [
+    fn codexs_modes_go_as_a_sandbox_and_the_persons_own_by_id() {
+        use PermissionMode::*;
+        let ask = json!("on-request");
+        for (level, id, sandbox, policy, approval, who) in [
             (
-                PermissionMode::ReadOnly,
+                ReadOnly,
                 ":read-only",
-                ":read-only",
-                "on-request",
+                "read-only",
+                "readOnly",
+                &ask,
                 "user",
             ),
             (
-                PermissionMode::Auto,
+                Auto,
                 ":workspace",
-                ":workspace",
-                "on-request",
+                "workspace-write",
+                "workspaceWrite",
+                &ask,
                 "auto_review",
             ),
+            // The same, with the person in the reviewer's place.
             (
-                PermissionMode::FullAccess,
-                ":danger-full-access",
-                ":danger-full-access",
-                "never",
-                "user",
-            ),
-            // The same profile, with the person in the reviewer's place.
-            (
-                PermissionMode::AcceptEdits,
+                AcceptEdits,
                 ASK_FOR_APPROVAL,
-                ":workspace",
-                "on-request",
+                "workspace-write",
+                "workspaceWrite",
+                &ask,
                 "user",
             ),
-            // One nobody knows: the person is asked.
             (
-                PermissionMode::ReadOnly,
-                "mine",
-                "mine",
-                "on-request",
+                FullAccess,
+                ":danger-full-access",
+                "danger-full-access",
+                "dangerFullAccess",
+                &json!("never"),
                 "user",
             ),
+            // Those nobody knows: the person is asked.
+            (ReadOnly, "mine", "", "", &ask, "user"),
+            (ReadOnly, ":new-with-the-next-codex", "", "", &ask, "user"),
         ] {
             let mut t = Translator::new("/w".into(), None, None, None);
+            t.own = Some(OwnConfig::default());
             t.set_mode(Some(level), Some(id.into()));
-            let open = sent(t.open_thread());
-            assert_eq!(open["method"], "thread/start");
+            let open = sent_to(&t.open_thread(), "thread/start")[0]["params"].clone();
             t.thread_id = Some("T1".into());
-            let turn = sent(t.start_turn("go"));
-            assert_eq!(turn["method"], "turn/start");
-            for (params, sandbox) in [
-                (&open["params"], "sandbox"),
-                (&turn["params"], "sandboxPolicy"),
-            ] {
-                assert_eq!(params["permissions"], profile);
-                assert_eq!(params["approvalPolicy"], approval);
+            let turn = sent_to(&t.start_turn("go"), "turn/start")[0]["params"].clone();
+            for params in [&open, &turn] {
+                assert_eq!(&params["approvalPolicy"], approval);
                 assert_eq!(params["approvalsReviewer"], who);
-                assert!(params.get(sandbox).is_none(), "{params}");
+                // Never both.
+                let by_id = params.get("permissions").and_then(Value::as_str);
+                assert_eq!(by_id, sandbox.is_empty().then_some(id));
             }
+            if sandbox.is_empty() {
+                assert!(open.get("sandbox").is_none() && turn.get("sandboxPolicy").is_none());
+            } else {
+                assert_eq!(open["sandbox"], sandbox);
+                assert_eq!(turn["sandboxPolicy"], json!({ "type": policy }));
+            }
+        }
+    }
+
+    /// `turn` with what is sent ahead of it, each taken by Codex.
+    fn runs(t: &mut Translator, text: &str) -> Vec<Value> {
+        let mut asked = Vec::new();
+        let mut out = t.start_turn(text);
+        while let Some(Out::Send(request)) = out.pop() {
+            asked.push(request.clone());
+            if request["method"] == "turn/start" {
+                break;
+            }
+            out = t.on_value(&json!({ "id": request["id"], "result": {} }));
+        }
+        let ended =
+            json!({ "method": "turn/completed", "params": { "turn": { "status": "completed" } } });
+        t.on_value(&ended);
+        asked
+    }
+
+    /// The network, the folders and all else the person's settings add to work
+    /// in a folder.
+    #[test]
+    fn work_in_the_folder_has_what_the_persons_settings_add() {
+        let table = json!({ "writable_roots": ["/more"], "network_access": true,
+            "exclude_slash_tmp": false, "new_with_the_next_codex": 1, "unset": null });
+        let full = json!({ "type": "workspaceWrite", "writableRoots": ["/more"],
+            "networkAccess": true, "excludeSlashTmp": false, "newWithTheNextCodex": 1 });
+        for (names, policy) in [
+            (Value::Null, &full),
+            // Then Codex itself leaves the table out.
+            (json!(":workspace"), &json!({ "type": "workspaceWrite" })),
+        ] {
+            let mut t = Translator::new("/w".into(), None, Some(PermissionMode::Auto), None);
+            t.mode_id = Some(WORKSPACE.into());
+            let config = json!({ "sandbox_workspace_write": table, "default_permissions": names });
+            let answer = json!({ "result": { "config": config } });
+            let (asked, _) = opens(&mut t, |_| answer.clone());
+            assert_eq!(asked[2]["params"]["sandbox"], "workspace-write");
+            t.thread_id = Some("T1".into());
+            assert_eq!(&runs(&mut t, "go")[0]["params"]["sandboxPolicy"], policy);
+            t.set_mode(Some(PermissionMode::ReadOnly), Some(":read-only".into()));
+            let read_only = json!({ "type": "readOnly" });
+            assert_eq!(runs(&mut t, "go")[0]["params"]["sandboxPolicy"], read_only);
+        }
+    }
+
+    /// What a profile of the person's own keeps closed stays closed in Codex's
+    /// modes, and is closed again after full access or another profile.
+    #[test]
+    fn what_the_persons_profile_closes_stays_closed() {
+        use PermissionMode::*;
+        let config = json!({ "result": { "config": { "default_permissions": "mine" } } });
+        let open = |mode: Option<(PermissionMode, &str)>, goes_on: bool| {
+            let resume = goes_on.then(|| "T1".to_owned());
+            let mut t = Translator::new("/w".into(), None, mode.map(|m| m.0), resume);
+            t.mode_id = mode.map(|m| m.1.to_owned());
+            let (asked, _) = opens(&mut t, |_| config.clone());
+            t.thread_id = Some("T1".into());
+            (t, asked[2]["params"].clone())
+        };
+        let methods = |asked: &[Value]| -> Vec<String> {
+            let all = asked
+                .iter()
+                .map(|a| a["method"].as_str().unwrap().to_owned());
+            all.collect()
+        };
+        let (auto, read_only) = ((Auto, WORKSPACE), (ReadOnly, ":read-only"));
+        for (mode, goes_on) in [(auto, false), (auto, true), (read_only, false)] {
+            let (mut t, opened) = open(Some(mode), goes_on);
+            assert_eq!(opened["permissions"], "mine");
+            assert!(opened.get("sandbox").is_none());
+            assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        }
+        // A goal may go on before it is told more: not in more than was picked.
+        let (mut t, opened) = open(Some(read_only), true);
+        assert_eq!(opened["sandbox"], "read-only");
+        assert_eq!(
+            methods(&runs(&mut t, "go")),
+            ["thread/settings/update", "turn/start"]
+        );
+
+        let (mut t, opened) = open(None, false);
+        assert!(opened.get("permissions").is_none() && opened.get("sandbox").is_none());
+        t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+        assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        for (freer, id) in [(FullAccess, ":danger-full-access"), (ReadOnly, "other")] {
+            t.set_mode(Some(freer), Some(id.into()));
+            assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+            t.set_mode(Some(AcceptEdits), Some(ASK_FOR_APPROVAL.into()));
+            let asked = runs(&mut t, "go");
+            assert_eq!(methods(&asked), ["thread/settings/update", "turn/start"]);
+            let closes = json!({ "threadId": "T1", "permissions": "mine",
+                "approvalPolicy": "on-request", "approvalsReviewer": "user" });
+            assert_eq!(asked[0]["params"], closes);
+            assert_eq!(
+                asked[1]["params"]["sandboxPolicy"]["type"],
+                "workspaceWrite"
+            );
+            assert_eq!(methods(&runs(&mut t, "go")), ["turn/start"]);
+        }
+
+        // If Codex won't, nothing starts, each time.
+        t.set_mode(Some(FullAccess), Some(":danger-full-access".into()));
+        runs(&mut t, "go");
+        t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+        for _ in 0..2 {
+            let id = sent_to(&t.start_turn("go"), "thread/settings/update")[0]["id"].clone();
+            let out = t.on_value(&json!({ "id": id, "error": { "message": "no" } }));
+            assert!(sent_to(&out, "turn/start").is_empty());
+        }
+
+        // A goal under way, too.
+        t.on_value(&json!({ "method": "thread/goal/updated",
+            "params": { "threadId": "T1", "goal": { "status": "active" } } }));
+        t.set_mode(Some(FullAccess), Some(":danger-full-access".into()));
+        let out = t.set_mode(Some(Auto), Some(WORKSPACE.into()));
+        let closes = sent_to(&out, "thread/settings/update")[0].clone();
+        assert_eq!(closes["params"]["permissions"], "mine");
+        let out = t.on_value(&json!({ "id": closes["id"], "result": {} }));
+        let told = sent_to(&out, "thread/settings/update")[0].clone();
+        assert_eq!(told["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+        // The picked mode taken back: the profile itself, not a sandbox like it.
+        let ask = sent_to(&t.set_mode(None, None), "thread/start")[0]["id"].clone();
+        let own = json!({ "thread": { "id": "A" }, "approvalPolicy": "on-request",
+            "sandbox": { "type": "workspaceWrite" }, "activePermissionProfile": { "id": "mine" } });
+        let out = t.on_value(&json!({ "id": ask, "result": own }));
+        let told = &sent_to(&out, "thread/settings/update")[0]["params"];
+        assert_eq!(told["permissions"], "mine");
+        assert!(told.get("sandboxPolicy").is_none());
+    }
+
+    /// A conversation nobody picked a mode for isn't given up because the
+    /// profile it was in is gone from the person's settings.
+    #[test]
+    fn a_conversation_goes_on_without_the_profile_it_was_in() {
+        for method in ["thread/resume", "thread/fork"] {
+            let resume = (method == "thread/resume").then(|| "T1".to_owned());
+            let mut t = Translator::new("/w".into(), None, None, resume.clone());
+            t.fork_from = resume.is_none().then(|| "T1".to_owned());
+            t.own = Some(OwnConfig::default());
+            t.initialize();
+            let out = t.on_value(&json!({ "id": 1, "result": {} }));
+            let first = sent_to(&out, method)[0]["id"].clone();
+            let gone = "Could not load saved permission profile `mine`: \
+                default_permissions refers to undefined profile `mine`.";
+            let out = t.on_value(&json!({ "id": first, "error": { "message": gone } }));
+            let ask = sent_to(&out, "thread/start")[0].clone();
+            assert_eq!(ask["params"]["ephemeral"], true);
+            let own = json!({ "thread": { "id": "A" }, "approvalPolicy": "on-request",
+                "sandbox": { "type": "workspaceWrite" }, "activePermissionProfile": { "id": "new" } });
+            let out = t.on_value(&json!({ "id": ask["id"], "result": own }));
+            let again = sent_to(&out, method)[0];
+            assert_eq!(again["params"]["threadId"], "T1");
+            assert_eq!(again["params"]["permissions"], "new");
+            // Refused again, it isn't tried for ever.
+            let id = again["id"].clone();
+            let out = t.on_value(&json!({ "id": id, "error": { "message": gone } }));
+            assert!(sent_to(&out, method).is_empty());
         }
     }
 
@@ -5251,6 +5541,7 @@ echo two"###,
         ] {
             for (resume, fork) in [(None, None), (Some("T1"), None), (None, Some("T1"))] {
                 let mut t = Translator::new("/w".into(), None, level, resume.map(str::to_owned));
+                t.own = Some(OwnConfig::default());
                 t.fork_from = fork.map(str::to_owned);
                 t.mode_id = id.map(str::to_owned);
                 let out = t.open_thread();
@@ -5258,10 +5549,11 @@ echo two"###,
                     panic!("{out:?}")
                 };
                 assert_eq!(open["params"]["approvalsReviewer"], who, "{open}");
-                assert_eq!(open["params"]["permissions"].as_str(), id, "{open}");
+                let by_id = id.filter(|id| !is_codexs(id));
+                assert_eq!(open["params"]["permissions"].as_str(), by_id, "{open}");
                 assert_eq!(
                     open["params"].get("sandbox").is_some(),
-                    id.is_none(),
+                    by_id.is_none(),
                     "{open}"
                 );
             }
@@ -5434,6 +5726,7 @@ echo two"###,
         for resumed in [false, true] {
             let mode = (!resumed).then_some(PermissionMode::FullAccess);
             let mut t = Translator::new("/w".into(), Some("m".into()), mode, None);
+            t.own = Some(OwnConfig::default());
             t.thread_id = Some("T1".into());
             t.left_mode = resumed;
             if !resumed {
@@ -5480,6 +5773,7 @@ echo two"###,
         }
         // A thread that began with nothing picked has said it already.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.initialize();
         let open = sends(t.on_line(r#"{"id":1,"result":{}}"#)).remove(1);
         let mut answer = own.clone();
@@ -5493,6 +5787,7 @@ echo two"###,
         assert!(out[0]["params"].get("model").is_none());
         // Codex can't say: it asks first, as such a thread is taken to.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.thread_id = Some("T1".into());
         t.left_mode = true;
         let ask = sends(t.start_turn("go")).remove(0);
@@ -5515,6 +5810,7 @@ echo two"###,
         ] {
             let resume = (!fork).then(|| "T1".to_owned());
             let mut t = Translator::new("/w".into(), None, None, resume);
+            t.own = Some(OwnConfig::default());
             t.fork_from = fork.then(|| "T1".to_owned());
             t.left_mode = true;
             t.start_turn("go");
@@ -5756,6 +6052,7 @@ echo two"###,
         use PermissionMode::*;
         let ready = |mode| {
             let mut t = Translator::new("/w".into(), None, Some(mode), None);
+            t.own = Some(OwnConfig::default());
             t.initialize();
             let out = t.on_value(&json!({"id": 1, "result": {}}));
             let id = sent_to(&out, "thread/start")[0]["id"].clone();
@@ -5852,6 +6149,7 @@ echo two"###,
             let resume = (!fork).then(|| "T1".to_owned());
             let mode = Some(PermissionMode::ReadOnly);
             let mut t = Translator::new("/w".into(), None, mode, resume);
+            t.own = Some(OwnConfig::default());
             t.fork_from = fork.then(|| "T1".to_owned());
             t.mode_id = Some("gone".into());
             t.initialize();
@@ -5892,6 +6190,7 @@ echo two"###,
         for (id, method) in [(None, "sandbox"), (Some("new"), "permissions")] {
             let mode = Some(PermissionMode::ReadOnly);
             let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+            t.own = Some(OwnConfig::default());
             t.mode_id = Some("gone".into());
             t.initialize();
             let out = t.on_value(&json!({"id": 1, "result": {}}));
@@ -5904,6 +6203,7 @@ echo two"###,
         // Gone itself: a new one, in the picked mode again.
         let mode = Some(PermissionMode::ReadOnly);
         let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+        t.own = Some(OwnConfig::default());
         t.mode_id = Some("mine".into());
         t.initialize();
         let mut out = t.on_value(&json!({"id": 1, "result": {}}));
@@ -5920,6 +6220,7 @@ echo two"###,
     #[test]
     fn a_message_after_a_failed_start_starts_it_again() {
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.initialize();
         let mut out = t.on_value(&json!({"id": 1, "result": {}}));
         for n in 0..3 {
@@ -5944,6 +6245,7 @@ echo two"###,
 
         // The same if Codex said no to our first word.
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         t.initialize();
         t.start_turn_with("go", &[]);
         t.on_value(&json!({"id": 1, "error": {"message": "not now"}}));
@@ -6000,6 +6302,7 @@ echo two"###,
     #[test]
     fn handoff_injects_items_before_turn_start_and_falls_back_on_method_not_found() {
         let mut t = Translator::new("/w".into(), None, None, None);
+        t.own = Some(OwnConfig::default());
         let init = t.initialize();
         let init_id = init["id"].as_u64().unwrap();
         let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));
@@ -6130,6 +6433,7 @@ echo two"###,
     #[test]
     fn failed_thread_resume_upgrades_queued_delta_handoff_to_full() {
         let mut t = Translator::new("/w".into(), None, None, Some("old-thread".into()));
+        t.own = Some(OwnConfig::default());
         let init = t.initialize();
         let init_id = init["id"].as_u64().unwrap();
         let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));

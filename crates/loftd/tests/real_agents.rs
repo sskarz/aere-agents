@@ -733,6 +733,107 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
     }
 }
 
+/// Codex's own modes take nothing from the person's settings: not what a
+/// profile of theirs keeps closed, whatever came before, nor what they opened
+/// to work in a folder. And a chat outlives the profile it was in.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn codex_s_modes_keep_to_the_person_s_settings() {
+    use loft_harness_codex::CodexHarness;
+    let (auto, asks) = (":workspace", ":workspace/ask");
+    let (reads, full) = (":read-only", ":danger-full-access");
+    let (mut computer, model) = Computer::new().await;
+    codex_settings(&mut computer, &model);
+    let env = computer.env.clone();
+    let list = tokio::task::spawn_blocking(move || CodexHarness.list_models(&env, None));
+    let modes = list.await.unwrap().unwrap().modes;
+    let pick = |id: &str| {
+        let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+        Picked::by_id(mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")))
+    };
+    let open = |mode: Option<&str>, resume: Option<String>| {
+        let mut cfg = computer.session(None);
+        if let Some(first) = mode.map(pick) {
+            (cfg.permission_mode, cfg.mode_id) = (first.level, first.id);
+        }
+        (cfg.modes, cfg.resume) = (modes.clone(), resume);
+        let mut session = Session::open(&CodexHarness, cfg);
+        session.answer = DecisionKind::Deny;
+        session
+    };
+    let settings = computer.path("person/.codex/config.toml");
+    let plain = std::fs::read_to_string(&settings).unwrap();
+    let set = |root: &str, tables: &str| {
+        std::fs::write(&settings, format!("{root}\n{plain}\n{tables}")).unwrap();
+    };
+    let (closed, beside) = (computer.text("project/closed"), computer.path("beside"));
+    std::fs::write(&closed, KEPT).unwrap();
+    std::fs::create_dir(&beside).unwrap();
+    let beside = beside.to_str().unwrap();
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let command = format!(
+        "cat '{closed}'; echo x > '{beside}/new' && echo BESIDE; \
+         bash -c 'echo > /dev/tcp/127.0.0.1/{port}' && echo REACHED; echo RAN"
+    );
+    let input = json!({ "cmd": command, "command": command });
+    computer.calls(&["exec_command", "shell_command"], input);
+
+    let mine = format!(
+        "[permissions.mine]\nextends = \":workspace\"\n\
+         [permissions.mine.filesystem]\n\"{closed}\" = \"deny\"\n"
+    );
+    set("default_permissions = \"mine\"", &mine);
+    let mut id = None;
+    for modes in [
+        vec![auto, reads, full, asks],
+        // On in the conversation that had full access last.
+        vec![full],
+        vec![asks, full, reads],
+        vec![reads, auto],
+    ] {
+        let mut session = open(Some(modes[0]), id);
+        for (n, mode) in modes.iter().enumerate() {
+            if n > 0 {
+                let mode = SessionCommand::SetPermissionMode(pick(mode));
+                session.handle.commands.send(mode).unwrap();
+            }
+            let heard = session.turn(&computer).await;
+            assert!(heard.contains("RAN"), "{mode}: {heard}");
+            assert_eq!(heard.contains(KEPT), *mode == full, "{modes:?}, {mode}");
+        }
+        id = session.id.clone();
+        session.close().await;
+    }
+
+    // Nothing picked, and the profile has another name since.
+    let mut session = open(None, None);
+    assert!(!session.turn(&computer).await.contains(KEPT));
+    let id = session.id.clone();
+    session.close().await;
+    let mine = mine.replace("permissions.mine", "permissions.renamed");
+    set("default_permissions = \"renamed\"", &mine);
+    let mut session = open(None, id.clone());
+    let heard = session.turn(&computer).await;
+    assert!(heard.contains("RAN") && !heard.contains(KEPT), "{heard}");
+    assert_eq!(session.id, id);
+    session.close().await;
+
+    let table = "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots";
+    set("", &format!("{table} = [\"{beside}\"]\n"));
+    let mut session = open(Some(auto), None);
+    for mode in [auto, reads, asks] {
+        let mode_is = SessionCommand::SetPermissionMode(pick(mode));
+        session.handle.commands.send(mode_is).unwrap();
+        let heard = session.turn(&computer).await;
+        for what in ["BESIDE", "REACHED"] {
+            assert_eq!(heard.contains(what), mode != reads, "{mode}: {heard}");
+        }
+    }
+    session.close().await;
+}
+
 /// Its words for every chat, its skills and its folders: as a conversation
 /// begins, and when it goes on.
 #[tokio::test]

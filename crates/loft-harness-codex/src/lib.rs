@@ -971,8 +971,12 @@ mod tests {
             &[
                 (r#""initialize""#, &[r#"{"id":1,"result":{}}"#.to_owned()]),
                 (
+                    r#""config/read""#,
+                    &[r#"{"id":2,"result":{"config":{}}}"#.to_owned()],
+                ),
+                (
                     r#""thread/start""#,
-                    &[r#"{"id":2,"result":{"thread":{"id":"T"}}}"#.to_owned()],
+                    &[r#"{"id":3,"result":{"thread":{"id":"T"}}}"#.to_owned()],
                 ),
                 (r#""turn/start""#, &said),
             ],
@@ -1016,9 +1020,10 @@ mod tests {
         let script = loft_harness::fake::recorder(
             &[
                 (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+                (r#""config/read""#, r#"{"id":2,"result":{"config":{}}}"#),
                 (
                     r#""thread/start""#,
-                    r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+                    r#"{"id":3,"result":{"thread":{"id":"T"}}}"#,
                 ),
             ],
             &log,
@@ -1081,7 +1086,7 @@ started() { printf '{"method":"item/started","params":{"threadId":"T","item":%s}
 while read -r line; do
 id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
 case "$line" in
-*'"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+*'"initialize"'*|*'"config/read"'*) echo "{\"id\":$id,\"result\":{}}";;
 *'"thread/start"'*) echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"T\"}}}";;
 *'"turn/start"'*)
 started '{"type":"commandExecution","id":"c","command":"x","processId":"1"}'

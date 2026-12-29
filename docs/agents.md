@@ -38,7 +38,9 @@ An iPhone lists the same modes. It gets a chat only into those known to ask, and
 
 A running turn takes no message while its agent is being put into another mode. Codex takes a mode with the next turn only: a message written into a turn that may do more than the mode picked since waits for the next one. Which mode a turn is in follows from what Codex was sent and has answered, also for the turns it begins by itself.
 
-If Codex can't open a conversation with the picked profile, it is opened without, in the sandbox for the profile's level. The turn still asks for the profile, and Codex says what is wrong with it.
+The person's own profiles go to Codex by their id. Its own three go as a sandbox (`sandboxPolicy`), since Codex takes such an id for the whole of what holds: it drops what a profile of the person's keeps closed, and the network and folders of `[sandbox_workspace_write]`. So Aere reads the person's settings before it opens a conversation (`config/read`): the table goes with the work in a folder as it is, and the conversation opens in the profile they name, whose closed files Codex then keeps closed under a sandbox. After full access or another profile it no longer does, so before the next turn it is put into the person's own once more (`thread/settings/update`). A conversation that goes on in Read only opens in that at once, as a goal may start a turn first, which then has only the sandbox.
+
+If Codex can't open a conversation with the picked profile, it is opened without, in the sandbox for the profile's level. The turn still asks for the profile, and Codex says what is wrong with it. Where nobody picked a mode and the profile it was in is gone from the settings, it goes on in what Codex has by itself.
 
 An agent that keeps the last mode it was given is put back into its own when the person takes a pick back: ACP agents say at the start of a conversation which one that is (`HarnessSessionState::own_mode`).
 
