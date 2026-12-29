@@ -27,8 +27,8 @@ use crate::{Core, CoreResult, internal};
 use loft_harness::given::Words;
 use loft_harness::modes::Picked;
 use loft_harness::{
-    Brought, HandoffContext, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
-    SessionHandle, TurnInput,
+    Brought, HandoffContext, Harness, HarnessEvent, ProjectFiles, SaysPlan, SessionCommand,
+    SessionConfig, SessionHandle, TurnInput,
 };
 use loft_protocol::{
     Allowed, AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event,
@@ -5233,6 +5233,11 @@ impl ThreadActor {
             } => {
                 if let Some(place) = &self.place {
                     place.is_loaded();
+                }
+                let on = model.as_deref().or(self.thread.model.as_deref());
+                if self.core.says_plan(&self.thread.harness, on) == SaysPlan::Apart {
+                    // (Before its models, which ask what pays for them.)
+                    self.core.plan_use.want(&self.thread.harness);
                 }
                 if !models.is_empty() {
                     self.core.set_models(&self.thread.harness, models);

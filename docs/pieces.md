@@ -178,7 +178,9 @@ Asked for on 2026-12-27, for every agent: whether a chat runs on a plan or on an
 
 **Done when** each agent's recorded answers give the right tag for a plan, a key and neither, and a chat that moves to another model or agent shows the new one's.
 
-**Built.** How each agent is read is in [agents.md](agents.md#what-pays-for-a-chat). What pays: `loft-protocol/src/pay.rs`, and `pay.rs` in each harness; for each chat, `loft-core/src/who_pays.rs`; the tag and the headings, `loft-ui/src/pay.rs`; for phones, `ModelPay` in `aere-wire`, as [pull request 449](https://github.com/sskarz/aere-browser/pull/449) of aere-browser has it (not merged yet). Not tried: real accounts, Antigravity.
+**Built.** How each agent is read is in [agents.md](agents.md#what-pays-for-a-chat). What pays: `loft-protocol/src/pay.rs`, and `pay.rs` in each harness; for each chat, `loft-core/src/who_pays.rs`; the tag and the headings, `loft-ui/src/pay.rs`; for phones, `ModelPay` in `aere-wire`, as [pull request 449](https://github.com/sskarz/aere-browser/pull/449) of aere-browser has it. Not tried: real accounts, Antigravity.
+
+**Since then:** how much of OpenCode's Go plan is used, as [pull request 474](https://github.com/sskarz/aere-browser/pull/474) of aere-browser has it: in the usage card, in Settings ▸ Usage, on the iPhone and for the hand-over near a limit. How it is asked: [agents.md](agents.md#opencodes-go-plan). For whoever wants it elsewhere: `Request::PlanLimits` of `opencode`, read with `aere_limits::opencode::go_plan`. Not tried: a real Go plan.
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 

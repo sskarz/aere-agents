@@ -1,20 +1,24 @@
 // Changed for Aere Agents: new here.
-//! What pays for each model.
+//! What pays for each model, and how much of OpenCode's Go plan is used.
 //!
 //! OpenCode has models of several companies, each paid its own way. Whom one
 //! comes from is the start of its id (`opencode-go/glm-5.3`), and of a
 //! provider's connections the first is the one OpenCode uses: what it keeps,
 //! then the environment. It lists them without any secret; what else stands
 //! beside a price is never kept.
+//!
+//! How much of the Go plan is used, its service asks OpenCode's website, with
+//! the sign-in it keeps itself. Nothing of that sign-in comes here.
 
-use anyhow::{Context as _, Result};
+use aere_limits::opencode::GO;
+use anyhow::{Context as _, Result, anyhow};
 use loft_harness::process::{Asked, text_lines};
 use loft_protocol::{ModelInfo, Pay};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{ChildStdout, Stdio};
 use std::time::{Duration, Instant};
 
@@ -28,8 +32,7 @@ const NO_PROJECT: [(&str, &str); 2] = [
 /// Where its service takes the password from, by its version.
 const PASSWORDS: [&str; 2] = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
 
-/// OpenCode's own: a plan, and a balance.
-const GO: &str = "opencode-go";
+/// OpenCode's own, besides the Go plan: a balance.
 const OWN: &str = "opencode";
 /// How long OpenCode may take over everything it is asked.
 const WAIT: Duration = Duration::from_secs(20);
@@ -104,24 +107,20 @@ struct Cost {
 }
 
 impl OpenCode {
-    /// Ask it. Blocking: about a second.
-    #[allow(clippy::disallowed_methods)]
-    pub(crate) fn ask(binary: &Path, env: &HashMap<String, String>) -> Result<Self> {
-        let ask = Ask {
-            binary,
-            env,
-            password: None,
-            until: Instant::now() + WAIT,
-        };
-        let version = ask.text(&["--version"], |lines| lines.next())?;
-        // "1.19.6", "opencode v2.7.0"
-        let version = version.as_deref().unwrap_or_default();
-        let major = version.rsplit([' ', 'v']).next().unwrap_or_default();
-        if major.starts_with("1.") {
-            Self::first_line(&ask)
-        } else {
-            Self::second_line(ask)
+    /// Ask it. Blocking: about a second. Its service can say more, as long as
+    /// it is there.
+    pub(crate) fn ask(
+        binary: PathBuf,
+        env: &HashMap<String, String>,
+    ) -> Result<(Self, Option<Running>)> {
+        let ask = Ask::new(binary, env);
+        if ask.is_first_line()? {
+            return Ok((Self::first_line(&ask)?, None));
         }
+        let (service, providers) = Running::start(ask)?;
+        let priced = service.json(&["api", "GET", "/api/model"]);
+        let models = priced.map_or_else(|_| Vec::new(), |priced: Priced| priced.data);
+        Ok((Self::of(providers, models), Some(service)))
     }
 
     /// OpenCode 1: two commands that print for people.
@@ -136,22 +135,6 @@ impl OpenCode {
             is_free: is_free.ok().and_then(Result::ok).unwrap_or_default(),
             by_name: true,
         })
-    }
-
-    /// OpenCode 2: its service, started for these two questions. It listens
-    /// on this computer only, wants a password, and ends with its input.
-    fn second_line(mut ask: Ask) -> Result<Self> {
-        ask.password = Some(uuid::Uuid::new_v4().to_string());
-        let mut service = Service(ask.start(&SERVE, Stdio::piped())?);
-        let said = service.0.stdout.take().context("stdout")?;
-        let at = ask.wait(said, |said| text_lines(said.take(4096)).next())?;
-        let url = at.and_then(|line| address(&line)).context("no address")?;
-        // (It has read its models once it has listed these.)
-        let list = ["--server", &url, "auth", "list", "--format", "json"];
-        let providers: Vec<Provider> = ask.json(&list)?;
-        let priced = ask.json(&["--server", &url, "api", "GET", "/api/model"]);
-        let models = priced.map_or_else(|_| Vec::new(), |priced: Priced| priced.data);
-        Ok(Self::of(providers, models))
     }
 
     fn of(providers: Vec<Provider>, models: Vec<Price>) -> Self {
@@ -221,6 +204,80 @@ impl OpenCode {
             None if matches!(provider, "ollama" | "lmstudio") => Some(Pay::local()),
             None => None,
         }
+    }
+}
+
+/// How much of the Go plan is used. `None`: OpenCode 1 doesn't say it.
+/// Blocking: about a second.
+pub(crate) fn go_plan(
+    binary: PathBuf,
+    env: &HashMap<String, String>,
+) -> Result<Option<serde_json::Value>> {
+    let ask = Ask::new(binary, env);
+    if ask.is_first_line()? {
+        return Ok(None);
+    }
+    Running::start(ask)?.0.go_plan().map(Some)
+}
+
+/// OpenCode 2's service, started for a few questions. It listens on this
+/// computer only, wants a password, and ends with this.
+pub(crate) struct Running {
+    ask: Ask,
+    url: String,
+    /// It keeps a key of the Go plan, or a sign-in of its own.
+    keeps_sign_in: bool,
+    _service: Service,
+}
+
+impl Running {
+    /// With its providers: it knows its models and accounts once it has
+    /// listed these.
+    fn start(mut ask: Ask) -> Result<(Self, Vec<Provider>)> {
+        ask.password = Some(uuid::Uuid::new_v4().to_string());
+        let mut service = Service(ask.start(&SERVE, Stdio::piped())?);
+        let said = service.0.stdout.take().context("stdout")?;
+        let at = ask.wait(said, |said| text_lines(said.take(4096)).next())?;
+        let mut this = Self {
+            ask,
+            url: at.and_then(|line| address(&line)).context("no address")?,
+            keeps_sign_in: false,
+            _service: service,
+        };
+        let providers: Vec<Provider> = this.json(&["auth", "list", "--format", "json"])?;
+        // (Another key of its own, or one in the environment, may be for its
+        // other models.)
+        let keeps = |of: &Provider, one: &Said| {
+            let is_sign_in = one.method.as_deref().is_some_and(|by| by != "key");
+            one.kind == "credential" && (of.id == GO || of.id == OWN && is_sign_in)
+        };
+        let any = |of: &Provider| of.connections.iter().any(|one| keeps(of, one));
+        this.keeps_sign_in = providers.iter().any(any);
+        Ok((this, providers))
+    }
+
+    fn json<T: DeserializeOwned + Send + 'static>(&self, args: &[&str]) -> Result<T> {
+        self.ask.json(&[&["--server", &self.url], args].concat())
+    }
+
+    /// How much of the Go plan is used ([`aere_limits::opencode`]).
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn go_plan(mut self) -> Result<serde_json::Value> {
+        /// Without `data` it is a mistake: that isn't "no account".
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(deserialize_with = "serde_json::Value::deserialize")]
+            data: serde_json::Value,
+        }
+        // Its website may be slow, whatever was asked before.
+        self.ask.until = Instant::now() + WAIT;
+        let answer = self.json(&["api", "GET", "/api/experimental/usage/limits"]);
+        // (What it says to programs is nothing for a person.)
+        let answer: Answer = answer.map_err(|_| anyhow!("OpenCode can't say its limits now."))?;
+        Ok(aere_limits::opencode::report(
+            &answer.data,
+            self.keeps_sign_in,
+        ))
     }
 }
 
@@ -338,9 +395,9 @@ impl Drop for Service {
 }
 
 /// Questions to OpenCode, all of them answered before `until`.
-struct Ask<'a> {
-    binary: &'a Path,
-    env: &'a HashMap<String, String>,
+struct Ask {
+    binary: PathBuf,
+    env: HashMap<String, String>,
     /// Of the service it is asked with.
     password: Option<String>,
     until: Instant,
@@ -348,13 +405,31 @@ struct Ask<'a> {
 
 // Runs a CLI: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
-impl Ask<'_> {
+impl Ask {
+    fn new(binary: PathBuf, env: &HashMap<String, String>) -> Self {
+        Self {
+            binary,
+            env: env.clone(),
+            password: None,
+            until: Instant::now() + WAIT,
+        }
+    }
+
+    /// Whether it is OpenCode 1.
+    fn is_first_line(&self) -> Result<bool> {
+        let version = self.text(&["--version"], |lines| lines.next())?;
+        // "1.19.6", "opencode v2.7.0"
+        let version = version.as_deref().unwrap_or_default();
+        let major = version.rsplit([' ', 'v']).next().unwrap_or_default();
+        Ok(major.starts_with("1."))
+    }
+
     fn start(&self, args: &[&str], stdin: Stdio) -> Result<Asked> {
-        let mut cmd = std::process::Command::new(self.binary);
+        let mut cmd = std::process::Command::new(&self.binary);
         cmd.args(args)
             .current_dir(loft_config::ask_dir()?)
             .env_clear()
-            .envs(self.env)
+            .envs(&self.env)
             .envs(NO_PROJECT)
             .envs(
                 (self.password.iter()).flat_map(|word| PASSWORDS.map(|name| (name, word.clone()))),
@@ -603,6 +678,101 @@ esac"#;
         }
     }
 
+    /// A stand-in for OpenCode 2 that says `data` of its limits, with these
+    /// `connections` of its Go plan. It writes down what it is asked.
+    #[cfg(unix)]
+    fn with_limits(dir: &std::path::Path, version: &str, connections: &str, said: &str) -> PathBuf {
+        let binary = dir.join("opencode");
+        let log = dir.join("log").display().to_string();
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  --version) echo {version} ;;
+  serve*) echo '{{"url":"http://127.0.0.1:4242"}}'; read -r line; echo ended >> '{log}' ;;
+  *"auth list --format json") echo '[{{"id":"opencode-go","connections":{connections}}}]' ;;
+  *"api GET /api/model") echo '{{"data":[]}}' ;;
+  *"api GET /api/experimental/usage/limits") echo '{said}' ;;
+esac
+"#
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        binary
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn its_service_says_how_much_of_the_go_plan_is_used() {
+        use aere_limits::opencode::go_plan as read;
+        use loft_harness::Harness as _;
+        let agent = crate::AcpHarness::opencode();
+        let env: HashMap<_, _> = [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let window = r#"{"percent":42,"limited":false,"resetsAt":1798588633000}"#;
+        let used = format!(
+            r#"{{"location":{{"directory":"/x"}},"data":{{"workspace":{{"id":"org_madeup"}},"go":{{"rolling":{window},"weekly":{window},"monthly":{window}}},"budgets":[]}}}}"#
+        );
+        let none = r#"{"location":{},"data":null}"#;
+        let (kept, shell) = (r#"[{"type":"credential"}]"#, r#"[{"type":"env"}]"#);
+        // (has an account, needs one, limits)
+        for (connections, said, expected) in [
+            (kept, &*used, (true, false, 3)),
+            (kept, r#"{"data":{"budgets":[]}}"#, (true, false, 0)),
+            (kept, none, (false, true, 0)),
+            (shell, none, (false, false, 0)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = with_limits(dir.path(), "2.7.0", connections, said);
+            let apart = agent.plan_limits(&env, Some(binary.clone()));
+            let along = agent.say_who_pays(&env, Some(binary.clone()), &mut []);
+            let along = along.unwrap().unwrap()();
+            for report in [apart.unwrap().unwrap(), along.unwrap()] {
+                assert!(!report.to_string().contains("org_madeup"));
+                let plan = read(&report).unwrap();
+                let is = (plan.has_account, plan.needs_account, plan.windows.len());
+                assert_eq!(is, expected);
+            }
+            // Its service was started once for each, and has ended.
+            let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            let count = |what: &str| log.lines().filter(|l| l.starts_with(what)).count();
+            assert_eq!((count("serve"), count("ended")), (2, 2), "{log}");
+            assert_eq!(log.matches("/api/model").count(), 1);
+        }
+        // A mistake isn't "no account": what it said before stands.
+        let broken = r#"{"_tag":"ServiceUnavailableError","message":"OpenCode Go usage is unavailable","service":"opencode"}"#;
+        for said in [broken, "", "<html>"] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = with_limits(dir.path(), "2.7.0", kept, said);
+            assert!(agent.plan_limits(&env, Some(binary)).is_err(), "{said}");
+        }
+        // Whoever only wants to know what pays ends it too.
+        let dir = tempfile::tempdir().unwrap();
+        let binary = with_limits(dir.path(), "2.7.0", kept, none);
+        drop(agent.say_who_pays(&env, Some(binary), &mut []).unwrap());
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.ends_with("ended\n") && !log.contains("limits"), "{log}");
+        // OpenCode 1 has no such service.
+        let dir = tempfile::tempdir().unwrap();
+        let binary = with_limits(dir.path(), "1.19.6", kept, &used);
+        assert_eq!(agent.plan_limits(&env, Some(binary)).unwrap(), None);
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log, "--version\n");
+    }
+
+    #[test]
+    fn only_a_go_model_counts_against_the_go_plan() {
+        use loft_harness::{Harness as _, SaysPlan};
+        let opencode = crate::AcpHarness::opencode();
+        assert_eq!(
+            opencode.says_plan(Some("opencode-go/glm-5.3")),
+            SaysPlan::Apart
+        );
+        for model in [Some("opencode/glm-5.3"), Some("openai/gpt-6.2"), None] {
+            assert_eq!(opencode.says_plan(model), SaysPlan::NotOf, "{model:?}");
+        }
+        let other = crate::AcpHarness::antigravity();
+        assert_eq!(other.says_plan(None), SaysPlan::InSession);
+    }
+
     #[test]
     fn its_service_is_on_this_computer() {
         let at = |url: &str| address(&json!({"url": url}).to_string());
@@ -620,6 +790,20 @@ esac"#;
             assert_eq!(at(other), None, "{other}");
         }
         assert_eq!(address("starting"), None);
+    }
+
+    /// Asks the `opencode` on this computer how much of the Go plan is used
+    /// (run with `--ignored --nocapture`). It never says whose it is.
+    #[test]
+    #[ignore = "asks a real OpenCode"]
+    fn live_opencode_says_how_much_of_the_go_plan_is_used() {
+        use loft_harness::Harness as _;
+        let env = std::env::vars().collect();
+        let report = crate::AcpHarness::opencode().plan_limits(&env, None);
+        println!(
+            "{:#?}",
+            report.map(|r| aere_limits::opencode::go_plan(&r.unwrap()))
+        );
     }
 
     /// Asks the `opencode` on this computer (run with `--ignored

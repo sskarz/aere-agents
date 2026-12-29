@@ -47,6 +47,8 @@ pub(crate) struct Agent {
     /// It is being asked.
     pub is_coming: bool,
     pub limits_are_coming: bool,
+    /// It would say its limits of an account that nobody is signed in to.
+    pub needs_account: bool,
 }
 
 impl Agent {
@@ -229,7 +231,7 @@ impl Agent {
             plan,
             limits,
             is_coming: self.limits_are_coming.then_some(true),
-            needs_sign_in: self.is_signed_out.then_some(true),
+            needs_sign_in: (self.is_signed_out || self.needs_account).then_some(true),
             ..Usage::default()
         })
     }
@@ -524,11 +526,29 @@ pub(crate) fn limits(kind: &HarnessId, info: &Value) -> (Option<String>, Vec<Lim
                 all.push(one(&n.to_string(), name, meters.collect()));
             }
         }
+        HarnessId::OPENCODE => {
+            let go = aere_limits::opencode::go_plan(info).into_iter();
+            let meters = go.flat_map(|plan| plan.windows).map(|window| {
+                #[allow(clippy::cast_precision_loss)]
+                let resets = window.resets_at_ms.map(|at| at as f64 / 1000.0);
+                let name = window.name.to_owned();
+                let mut meter = meter(window.id.to_owned(), name, window.used / 100.0, resets);
+                meter.is_reached = window.is_reached.then_some(true);
+                meter
+            });
+            let name = Some("Go plan".to_owned());
+            all.push(one(aere_limits::opencode::GO, name, meters.collect()));
+        }
         _ => {}
     }
     all.retain(|limits| !limits.meters.is_empty());
     let plan = plan.filter(|plan| !plan.contains('@')).and_then(short);
     (plan.map(|plan| capital(&plan)), all)
+}
+
+/// OpenCode says how much of its Go plan is used only of its own account.
+pub(crate) fn needs_account(info: &Value) -> bool {
+    aere_limits::opencode::go_plan(info).is_some_and(|plan| plan.needs_account)
 }
 
 fn meter(id: String, name: String, used: f64, resets_at: Option<f64>) -> Meter {
@@ -562,6 +582,37 @@ mod tests {
         let plan = |name: &str| limits(&claude, &json!({ "subscription_type": name })).0;
         assert_eq!(plan("max").as_deref(), Some("Max"));
         assert_eq!(plan("somebody@example.com's Organization"), None);
+    }
+
+    #[test]
+    fn opencode_says_its_go_plan_or_that_nobody_is_signed_in() {
+        let opencode = HarnessId(HarnessId::OPENCODE.into());
+        let go = json!({ "go": {
+            "rolling": { "percent": 87.5, "limited": true, "resetsAt": 1_798_588_633_000_i64 },
+            "weekly": { "percent": 12, "limited": false, "resetsAt": 1_798_865_833_000_i64 },
+        } });
+        let with = |data: &Value| {
+            let info = aere_limits::opencode::report(data, true);
+            let agent = Agent {
+                limits: Some(limits(&opencode, &info)),
+                needs_account: needs_account(&info),
+                ..Agent::default()
+            };
+            serde_json::to_value(agent.wire_limits(&opencode)).expect("usage")
+        };
+        let meter = |id: &str, name: &str, used: f64, at: f64| json!({ "id": id, "name": name, "used": used, "resetsAt": at });
+        let mut short = meter("rolling", "5-hour", 0.875, 1_798_588_620.0);
+        short["isReached"] = json!(true);
+        let week = meter("weekly", "Weekly", 0.12, 1_798_865_820.0);
+        let limits = json!([{ "id": "opencode-go", "name": "Go plan", "meters": [short, week] }]);
+        assert_eq!(with(&go), json!({ "agent": "opencode", "limits": limits }));
+        let nobody = json!({ "agent": "opencode", "limits": [], "needsSignIn": true });
+        assert_eq!(with(&Value::Null), nobody);
+        // An account without the plan.
+        assert_eq!(
+            with(&json!({})),
+            json!({ "agent": "opencode", "limits": [] })
+        );
     }
 
     /// Every mode is one the agent said it has, by its own name, and the one a chat is in is always there.

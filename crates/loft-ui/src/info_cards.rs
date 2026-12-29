@@ -1661,11 +1661,25 @@ pub(crate) fn limits(info: &Value) -> Vec<Limit> {
             next(b.resets_at),
         )
     });
-    claude.chain(codex).chain(antigravity).take(MOST).collect()
+    let go = aere_limits::opencode::go_plan(info).into_iter();
+    let go = go.flat_map(|plan| plan.windows).map(|window| Limit {
+        is_reached: window.is_reached,
+        ..limit(
+            format!("{} limit", window.name),
+            window.used,
+            next(window.resets_at_ms.and_then(Utc::from_timestamp_millis)),
+        )
+    });
+    claude
+        .chain(codex)
+        .chain(antigravity)
+        .chain(go)
+        .take(MOST)
+        .collect()
 }
 
 /// An agent's plan and its limits, from its `/usage` report (Claude Code,
-/// Antigravity) or its `/status` report (Codex): the plan's name, then a row
+/// Antigravity), its `/status` report (Codex) or what OpenCode's service says: the plan's name, then a row
 /// per limit (shown as remaining quota, decreasing from 100% to 0%).
 pub(crate) fn plan_limits(info: &Value, p: &Palette) -> (Option<String>, Vec<AnyElement>) {
     let mut rows = Vec::new();
@@ -1714,6 +1728,25 @@ pub(crate) fn plan_limits(info: &Value, p: &Palette) -> (Option<String>, Vec<Any
     // Antigravity.
     for b in antigravity_buckets(info) {
         rows.push(limit_row(b.label, b.reset, b.remaining_pct, b.warn, p));
+    }
+    // OpenCode.
+    let go = aere_limits::opencode::go_plan(info);
+    for window in go.iter().flat_map(|plan| &plan.windows) {
+        let left = match window.is_reached {
+            true => 0.,
+            false => remaining_from_used(window.used),
+        };
+        let resets = window.resets_at_ms.and_then(Utc::from_timestamp_millis);
+        rows.push(limit_row(
+            format!("{} limit", window.name),
+            resets.map(local_time),
+            left,
+            left <= 20.,
+            p,
+        ));
+    }
+    if go.is_some_and(|plan| !plan.windows.is_empty()) {
+        return (Some("Go plan".to_owned()), rows);
     }
     let plan = text(info, "subscription_type")
         .or_else(|| {
@@ -1849,6 +1882,13 @@ mod tests {
             { "name": "Mine", "buckets": [{ "id": "x", "window": "weekly", "remaining_fraction": 0.25 }] },
         ] } } });
         assert_eq!(said(antigravity), ["Mine · Weekly 0.75 false"]);
+        // Used up, whatever the percent.
+        let go = json!({ "go": { "rolling": { "percent": 97.4, "limited": true },
+            "monthly": { "percent": 7, "limited": false, "resetsAt": 4_102_444_800_000_i64 } } });
+        let go = aere_limits::opencode::report(&go, true);
+        let wanted = ["5-hour limit 0.97 true", "Monthly limit 0.07 false"];
+        assert_eq!(said(go.clone()), wanted);
+        assert!(limits(&go)[1].resets.is_some());
         assert!(said(json!({})).is_empty());
         // What isn't said, or can't be, makes no limit and no fall.
         let strange = json!({

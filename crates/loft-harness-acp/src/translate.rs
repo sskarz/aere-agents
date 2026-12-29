@@ -347,6 +347,10 @@ pub struct Translator {
     /// `session/load` in flight: its history replay is not re-emitted.
     replaying: bool,
     model_setting: Option<Setting>,
+    /// The model it is on until it agrees to those in `models_asked`, the
+    /// oldest first. What it was last asked for stands in `model_setting`.
+    model_held: String,
+    models_asked: VecDeque<String>,
     pub(crate) awaiting_models: bool,
     mode_setting: Option<Setting>,
     /// The `thought_level` option (OpenCode's `effort`). Its values depend
@@ -383,6 +387,9 @@ pub struct Translator {
     cost_at_start: Option<f64>,
     cost_now: Option<f64>,
     costs_from_zero: bool,
+    /// The turn began on a model that OpenCode's Go plan pays for. What it
+    /// says such a turn costs is the model's list price.
+    is_plan_s: bool,
     /// The whole session's tokens, from an agent that counts them
     /// (`usage_update.cumulativeUsage`).
     whole_tokens: Option<Tokens>,
@@ -648,6 +655,7 @@ impl Translator {
         let prompt = prompt_blocks(text, &images);
         if self.active_prompt.is_none() {
             self.cost_at_start = self.cost_now;
+            self.is_plan_s = self.is_on_go();
         }
         let request = self.request(
             Pending::Prompt,
@@ -711,6 +719,9 @@ impl Translator {
         if self.modes.is_empty() && (is_picked || self.is_left_unsure()) {
             self.modes.clone_from(&self.known_modes);
         }
+        // (First, so that it is ready with the model that was picked, not with
+        // the agent's own.)
+        let model = self.apply_model(self.is_kiro);
         let mut out = vec![Out::Event(HarnessEvent::SessionReady {
             models,
             native_session_id: self.session_id.clone().unwrap_or_default(),
@@ -721,7 +732,6 @@ impl Translator {
                 .filter(|m| !m.is_empty()),
             slash_commands: vec![],
         })];
-        let model = self.apply_model(self.is_kiro);
         // A model switch resets effort. Reapply it when the switch is answered.
         let switching = model.iter().any(|o| matches!(o, Out::Send(_)));
         out.extend(model);
@@ -830,6 +840,7 @@ impl Translator {
         self.autonomous_settle = false;
         self.interrupted = false;
         self.cost_at_start = self.cost_now;
+        self.is_plan_s = self.is_on_go();
         self.waiting_subagents.clear();
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnStarted);
@@ -1192,9 +1203,37 @@ impl Translator {
             return vec![];
         }
         let req = self.setting_request(&setting, &value, Pending::SetModel);
+        if self.models_asked.is_empty() {
+            self.model_held = setting.current().to_owned();
+        }
+        self.models_asked.push_back(value.clone());
         setting.set_current(&value);
         self.model_setting = Some(setting);
         vec![Out::Send(req)]
+    }
+
+    /// The agent answered the oldest switch to another model. If the last one
+    /// asked for was refused, it is on the one before that.
+    fn model_answered(&mut self, agrees: bool) -> Vec<Out> {
+        let asked = self.models_asked.pop_front();
+        if agrees {
+            self.model_held = asked.unwrap_or_default();
+            return vec![];
+        }
+        let Some(setting) = self.model_setting.as_mut() else {
+            return vec![];
+        };
+        if !self.models_asked.is_empty() || self.model_held.is_empty() {
+            return vec![];
+        }
+        setting.set_current(&self.model_held);
+        // (Only what is known of it anew.)
+        vec![Out::Event(HarnessEvent::SessionReady {
+            models: vec![],
+            native_session_id: String::new(),
+            model: Some(self.model_held.clone()),
+            slash_commands: vec![],
+        })]
     }
 
     /// Ask the agent for `self.effort` (or, asked explicitly for none, its
@@ -1748,6 +1787,9 @@ impl Translator {
             Pending::SetModel | Pending::Setting | Pending::SetMode { .. } => {
                 self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
                 let mut out = Vec::new();
+                if kind == Pending::SetModel {
+                    out.extend(self.model_answered(true));
+                }
                 if let Pending::SetMode { to } = &kind {
                     match &mut self.mode_setting {
                         Some(setting) => setting.set_current(to),
@@ -1885,6 +1927,9 @@ impl Translator {
                     NoticeLevel::Warning,
                     format!("{}: {msg}", self.agent),
                 )];
+                if kind == Pending::SetModel {
+                    out.extend(self.model_answered(false));
+                }
                 out.extend(self.flush_queue());
                 out
             }
@@ -1990,6 +2035,11 @@ impl Translator {
         }
     }
 
+    fn is_on_go(&self) -> bool {
+        let model = self.model_setting.as_ref().map(Setting::current);
+        self.id == HarnessId::OPENCODE && model.is_some_and(aere_limits::opencode::is_on_go)
+    }
+
     /// What the turn that ends used, and the whole session. `None`: the agent
     /// doesn't say.
     fn turn_used(&mut self) -> Option<Usage> {
@@ -2009,6 +2059,7 @@ impl Translator {
         Some(Usage {
             cost_usd: cost.filter(|cost| *cost >= 0.0),
             whole: whole.map(Box::new),
+            at_rates: std::mem::take(&mut self.is_plan_s) || self.is_on_go(),
             ..counts.unwrap_or_default().usage(vec![])
         })
     }
@@ -4689,6 +4740,127 @@ mod tests {
         let back = json!({"sessionUpdate": "usage_update", "used": 2, "size": 10,
             "cumulativeUsage": null});
         assert_eq!(turn(&[back]).unwrap().whole.unwrap().tokens, None);
+    }
+
+    /// Its turns are counted under that model, and it says whose plan pays.
+    #[test]
+    fn a_session_is_ready_with_the_model_that_was_picked() {
+        let ready_with = |picked: Option<&str>| {
+            let mut t = Translator::new(
+                "OpenCode",
+                "/tmp/probe".into(),
+                picked.map(str::to_owned),
+                None,
+                None,
+                vec![],
+            );
+            t.initialize();
+            t.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#,
+            );
+            let opened = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "S",
+                "configOptions": [{"id": "model", "category": "model", "type": "select",
+                    "currentValue": "opencode/own",
+                    "options": [{"value": "opencode/own"}, {"value": "opencode-go/picked"}]}]}});
+            let out = t.on_value(&opened);
+            let ready = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::SessionReady { model, .. } => model.clone(),
+                _ => None,
+            });
+            (ready.expect("a model"), sends(&out).len())
+        };
+        assert_eq!(ready_with(None), ("opencode/own".into(), 0));
+        let picked = ready_with(Some("opencode-go/picked"));
+        assert_eq!(picked, ("opencode-go/picked".into(), 1));
+        // One that isn't there any more.
+        let gone = ready_with(Some("opencode/gone"));
+        assert_eq!(gone, ("opencode/own".into(), 0));
+    }
+
+    /// It stays on the model it had, and its turns are counted under that.
+    #[test]
+    fn a_model_the_agent_refuses_is_not_the_one_it_is_on() {
+        let mut t = ready();
+        let values = ["own", "one", "two"].map(str::to_owned);
+        t.model_setting = Some(Setting::ConfigOption {
+            id: "model".into(),
+            current: "own".into(),
+            values: values.to_vec(),
+        });
+        let picks = |t: &mut Translator, model: &str| {
+            let out = t.set_model(Some(model.into()));
+            sends(&out)[0]["id"].as_u64().unwrap()
+        };
+        let answers = |t: &mut Translator, id: u64, agrees: bool| {
+            let mut answer = json!({"jsonrpc": "2.0", "id": id});
+            match agrees {
+                true => answer["result"] = json!({}),
+                false => answer["error"] = json!({"code": -1, "message": "no"}),
+            }
+            let out = t.on_value(&answer);
+            let said = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::SessionReady {
+                    model,
+                    models,
+                    native_session_id,
+                    ..
+                } => {
+                    assert!(models.is_empty() && native_session_id.is_empty());
+                    model.clone()
+                }
+                _ => None,
+            });
+            let now = t.model_setting.as_ref().unwrap().current().to_owned();
+            (now, said)
+        };
+        let id = picks(&mut t, "one");
+        let own = "own".to_owned();
+        assert_eq!(answers(&mut t, id, false), (own.clone(), Some(own)));
+        // Two at once: the first is taken, the second isn't.
+        let (first, second) = (picks(&mut t, "one"), picks(&mut t, "two"));
+        assert_eq!(answers(&mut t, first, true), ("two".into(), None));
+        let one = "one".to_owned();
+        assert_eq!(answers(&mut t, second, false), (one.clone(), Some(one)));
+        // And the other way round.
+        let (first, second) = (picks(&mut t, "two"), picks(&mut t, "own"));
+        assert_eq!(answers(&mut t, first, false), ("own".into(), None));
+        assert_eq!(answers(&mut t, second, true), ("own".into(), None));
+    }
+
+    /// OpenCode says each token's list price, also where its Go plan pays.
+    #[test]
+    fn what_the_go_plan_pays_for_is_not_spent() {
+        let used = |models: [&str; 2]| {
+            let on = |model: &str| Setting::ConfigOption {
+                id: "model".into(),
+                current: model.into(),
+                values: Vec::new(),
+            };
+            let mut t = ready();
+            t.id = HarnessId::OPENCODE.into();
+            t.model_setting = Some(on(models[0]));
+            t.start_turn("x");
+            t.on_line(&update(
+                json!({"sessionUpdate": "usage_update", "used": 1, "size": 10,
+                "cost": {"amount": 0.5, "currency": "USD"}}),
+            ));
+            // Another one was picked meanwhile.
+            t.model_setting = Some(on(models[1]));
+            let id = t.active_prompt.unwrap();
+            let end = json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}});
+            let out = t.on_line(&end.to_string());
+            let used = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::TurnCompleted { usage, .. } => usage.clone(),
+                _ => None,
+            });
+            let used = used.expect("the turn says its cost");
+            (used.cost_usd, used.at_rates)
+        };
+        let (go, balance) = ("opencode-go/glm-5.3", "opencode/glm-5.3");
+        assert_eq!(used([go, go]), (Some(0.5), true));
+        assert_eq!(used([go, balance]), (Some(0.5), true));
+        assert_eq!(used([balance, go]), (Some(0.5), true));
+        assert_eq!(used([balance, balance]), (Some(0.5), false));
     }
 
     #[test]

@@ -39,7 +39,9 @@ impl Sum {
         // From before the counts were the agents' own: many a cost of nothing
         // that no agent said, and none is known to have been spent.
         let is_old = !u.is_of_chat();
-        let cost = u.cost_usd.filter(|cost| *cost > 0. || !is_old);
+        // (One of a plan's is no price either.)
+        let cost = u.cost_usd;
+        let cost = cost.filter(|cost| *cost > 0. || !(is_old || u.at_rates));
         self.merge(&Sum {
             tokens: match &u.reply {
                 Some(reply) => reply.total,
@@ -101,7 +103,8 @@ pub(crate) fn settle(usage: &mut Usage, conversation: Option<&str>, before: &Bef
     if let Some(whole) = usage.whole.as_mut() {
         whole.conversation = conversation.map(str::to_owned);
         // The account may have changed since: some of it is still at rates.
-        whole.at_rates = usage.at_rates || was.is_some_and(|was| was.at_rates);
+        let had_rates = was.is_some_and(|was| was.at_rates && was.cost_usd != Some(0.));
+        whole.at_rates = usage.at_rates || had_rates;
     }
     // Once a count isn't the chat's it never is again: an empty one says so.
     let not_the_chat_s = Box::new(ChatCount::default());
@@ -472,6 +475,36 @@ mod tests {
             at_rates: false,
             conversation: Some("one".into()),
         }))
+    }
+
+    /// OpenCode says nothing was the cost of what its Go plan paid for: then
+    /// all that comes after is spent.
+    #[test]
+    fn a_plan_that_said_no_price_leaves_the_rest_spent() {
+        let turn = |cost, at_rates| Usage {
+            whole: whole(10, Some(cost)),
+            cost_usd: Some(cost),
+            at_rates,
+            ..Usage::default()
+        };
+        let mut plan = turn(0., true);
+        let first = Before {
+            whole: None,
+            had_another: false,
+        };
+        settle(&mut plan, Some("one"), &first);
+        assert_eq!(loft_protocol::ChatUse::said(&plan).cost_usd, None);
+        let mut sum = Sum::default();
+        sum.add(&plan);
+        assert_eq!((sum.cost, sum.at_rates), (None, false));
+        let mut paid = turn(0.5, false);
+        let before = Before {
+            whole: plan.whole,
+            had_another: false,
+        };
+        settle(&mut paid, Some("one"), &before);
+        let said = loft_protocol::ChatUse::said(&paid);
+        assert_eq!((said.cost_usd, said.at_rates), (Some(0.5), false));
     }
 
     /// On a plan first, then with a key.

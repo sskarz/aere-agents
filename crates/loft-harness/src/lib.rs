@@ -470,6 +470,22 @@ pub struct Offered {
     pub modes: Vec<loft_protocol::ModeInfo>,
 }
 
+/// Asks a program that still runs how much of its plan is used, in the form
+/// [`Harness::plan_limits`] answers in, and ends it. So does dropping this.
+/// Blocking, both.
+pub type AskPlan = Box<dyn FnOnce() -> anyhow::Result<serde_json::Value> + Send>;
+
+/// How an agent says how much of its plan is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaysPlan {
+    /// In the chat's session (`SessionCommand::Limits`), if it does at all.
+    InSession,
+    /// Its program is started for the question (`Harness::plan_limits`).
+    Apart,
+    /// The plan doesn't pay for this model.
+    NotOf,
+}
+
 pub trait Harness: Send + Sync + 'static {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> Capabilities;
@@ -540,13 +556,19 @@ pub trait Harness: Send + Sync + 'static {
     }
     /// Put what pays on each of `models`, which a session listed, for an
     /// agent where it goes by the model. Blocking (starts the CLI briefly).
+    /// The program it started can then still say how much of its plan is
+    /// used, if it is one that says that so.
     fn say_who_pays(
         &self,
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
         _models: &mut [loft_protocol::ModelInfo],
-    ) -> anyhow::Result<()> {
-        Ok(())
+    ) -> anyhow::Result<Option<AskPlan>> {
+        Ok(None)
+    }
+    /// How it says what a chat on `model` has used of its plan.
+    fn says_plan(&self, _model: Option<&str>) -> SaysPlan {
+        SaysPlan::InSession
     }
     /// Slash commands and skills for `cwd`, without a session. Blocking
     /// (may start the CLI briefly). Empty = they come with the session.

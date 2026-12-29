@@ -29,6 +29,7 @@ use crate::agent_limits::{label, rank, thread_level};
 use crate::forks::harness_display;
 use crate::plan_use::Other;
 use crate::{Core, CoreResult};
+use loft_harness::SaysPlan;
 use loft_harness::modes::{Picked, fitting};
 use loft_protocol::{
     AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LeftAgent,
@@ -473,6 +474,9 @@ impl ThreadActor {
             None if status == TurnStatus::Completed => self.core.plan_use.works(harness),
             None => {}
         }
+        if status == TurnStatus::Failed && self.says_plan() == SaysPlan::Apart {
+            self.core.plan_use.may_be_used_up(harness);
+        }
         let needs_mode = std::mem::take(&mut self.needs_mode);
         if let Some(stage) = self.thread.left.as_ref().map(|left| left.stage) {
             if needs_mode && status == TurnStatus::Failed {
@@ -552,6 +556,16 @@ impl ThreadActor {
         true
     }
 
+    /// The model it runs on, as far as that is known.
+    fn model_now(&self) -> Option<&str> {
+        let model = self.session_model.as_ref().or(self.thread.model.as_ref());
+        model.map(String::as_str)
+    }
+
+    fn says_plan(&self) -> SaysPlan {
+        self.core.says_plan(&self.thread.harness, self.model_now())
+    }
+
     /// Nothing is to go on here, so nobody takes over.
     fn rests(&self) -> bool {
         self.thread.is_resolved() || self.core.is_put_away(&self.thread)
@@ -566,10 +580,8 @@ impl ThreadActor {
         }
         let by_itself = self.when_low() != WhenLow::Ask;
         let harness = self.thread.harness.clone();
-        let model = self
-            .session_model
-            .clone()
-            .or_else(|| self.thread.model.clone());
+        let model = self.model_now().map(str::to_owned);
+        let says = self.says_plan();
         let stopped = self.stopped_by();
         if stopped.is_none() && self.stays() {
             #[cfg(test)]
@@ -579,6 +591,7 @@ impl ThreadActor {
         self.look.decides = by_itself && stopped.is_some();
         self.say_if_changing();
         let session = (self.session.as_ref())
+            .filter(|_| says == SaysPlan::InSession)
             .filter(|_| stopped.is_none() && self.session_matches_harness())
             .map(|s| s.commands.clone());
         let known = self.core.plan_use.fullest(&harness, model.as_deref());
@@ -596,6 +609,8 @@ impl ThreadActor {
         tokio::spawn(async move {
             if let Some(session) = session {
                 core.ask_own(harness.clone(), model.clone(), session).await;
+            } else if says == SaysPlan::Apart && stopped.is_none() {
+                core.ask_apart(harness.clone(), model.clone()).await;
             }
             let limit = core.plan_use.fullest(&harness, model.as_deref());
             let low = stopped.is_some() || limit.as_ref().is_some_and(aere_limits::Limit::is_low);

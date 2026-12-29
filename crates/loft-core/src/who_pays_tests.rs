@@ -73,7 +73,7 @@ impl Harness for Agent {
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
         models: &mut [ModelInfo],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<loft_harness::AskPlan>> {
         self.says.asked.fetch_add(1, Ordering::SeqCst);
         anyhow::ensure!(!self.says.is_silent.load(Ordering::SeqCst), "no answer");
         let pays = lock(&self.says.pays).clone();
@@ -83,7 +83,7 @@ impl Harness for Agent {
         for model in models {
             model.pay = pays.get(&model.id).cloned();
         }
-        Ok(())
+        Ok(None)
     }
 }
 

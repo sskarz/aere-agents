@@ -251,3 +251,128 @@ fn antigravity_says_in_words_that_its_quota_is_reached() {
     assert_eq!(said("the disk quota was read"), None);
     assert_eq!(said("boom"), None);
 }
+
+/// What OpenCode 2.7.0 answers with a made-up account.
+fn go_says(rolling: f64, limited: bool) -> Value {
+    json!({
+        "workspace": {"id": "org_madeup", "name": "Made up", "usageURL": "https://example.com/org_madeup"},
+        "go": {
+            "rolling": {"percent": rolling, "limited": limited, "resetsAt": NOW + 3 * HOUR},
+            "weekly": {"percent": 12, "limited": false, "resetsAt": NOW + 80 * HOUR},
+            "monthly": {"percent": 7.5, "limited": false, "resetsAt": NOW + 400 * HOUR},
+        },
+        "budgets": [{"id": "b", "limit": 5, "spent": 4}],
+    })
+}
+
+#[test]
+fn the_go_plan_counts_only_for_its_own_models() {
+    let report = opencode::report(&go_says(42.0, false), true);
+    // Whose account it is stays out of it.
+    let text = report.to_string();
+    assert!(
+        !text.contains("org") && !text.contains("spent") && !text.contains("example"),
+        "{text}"
+    );
+    let limits = read(&report);
+    assert_eq!(limits.len(), 3);
+    let glm = fullest(&limits, Some("opencode-go/glm-5.3"), NOW).unwrap();
+    assert_eq!((glm.used, glm.resets_at_ms), (42.0, Some(NOW + 3 * HOUR)));
+    // Paid otherwise, or not known.
+    for model in [
+        Some("opencode/glm-5.3"),
+        Some("openrouter/opencode-go/glm"),
+        Some("opencode-gold/x"),
+        Some("opencode-go"),
+        None,
+    ] {
+        assert_eq!(fullest(&limits, model, NOW), None, "{model:?}");
+    }
+    let plan = opencode::go_plan(&report).unwrap();
+    assert!(plan.has_account && !plan.needs_account);
+    let windows = plan
+        .windows
+        .iter()
+        .map(|w| (w.name, w.used, w.resets_at_ms.unwrap() - NOW));
+    assert_eq!(
+        windows.collect::<Vec<_>>(),
+        [
+            ("5-hour", 42.0, 3 * HOUR),
+            ("Weekly", 12.0, 80 * HOUR),
+            ("Monthly", 7.5, 400 * HOUR)
+        ]
+    );
+}
+
+#[test]
+fn a_go_plan_that_is_used_up_says_so_at_any_percent() {
+    let report = opencode::report(&go_says(97.4, true), true);
+    let limit = fullest(&read(&report), Some("opencode-go/glm-5.3"), NOW).unwrap();
+    assert_eq!(limit.used, 100.0);
+    assert!(opencode::go_plan(&report).unwrap().windows[0].is_reached);
+    // Until it has reset: then the next fuller one counts.
+    let later = fullest(&read(&report), Some("opencode-go/x"), NOW + 4 * HOUR);
+    assert_eq!(later.unwrap().used, 12.0);
+}
+
+#[test]
+fn without_a_go_plan_or_an_account_there_are_no_limits() {
+    let plan = |data: Value, keeps: bool| opencode::go_plan(&opencode::report(&data, keeps));
+    let of = |has_account, needs_account| {
+        Some(opencode::GoPlan {
+            has_account,
+            needs_account,
+            windows: Vec::new(),
+        })
+    };
+    // An account without the plan.
+    assert_eq!(
+        plan(json!({"workspace": {}, "budgets": []}), true),
+        of(true, false)
+    );
+    assert_eq!(plan(Value::Null, true), of(false, true));
+    assert_eq!(plan(Value::Null, false), of(false, false));
+    // Not OpenCode's.
+    assert_eq!(opencode::go_plan(&json!({"rateLimits": {}})), None);
+}
+
+#[test]
+fn a_go_plan_that_makes_no_sense_says_nothing() {
+    let data = json!({"go": {
+        "rolling": {"percent": "many", "limited": true, "resetsAt": NOW},
+        "weekly": {"percent": 1e300, "resetsAt": -4},
+        "monthly": {"percent": -3, "limited": "yes", "resetsAt": 1e300},
+        "yearly": {"percent": 50},
+    }});
+    let windows = opencode::go_plan(&opencode::report(&data, false))
+        .unwrap()
+        .windows;
+    let windows = windows
+        .iter()
+        .map(|w| (w.id, w.used, w.is_reached, w.resets_at_ms));
+    assert_eq!(
+        windows.collect::<Vec<_>>(),
+        [("weekly", 100.0, true, None), ("monthly", 0.0, false, None)]
+    );
+}
+
+/// Said a while ago: a limit that began anew since isn't known.
+#[test]
+fn of_an_old_go_plan_only_what_still_runs_holds() {
+    let window =
+        |percent: f64, at: i64| json!({ "percent": percent, "limited": false, "resetsAt": at });
+    let go = json!({ "go": { "rolling": window(100.0, 1_000), "weekly": window(12.0, 5_000) } });
+    let said = opencode::report(&go, true);
+    let left = |now| {
+        let still = opencode::still(said.clone(), now)?;
+        let windows = opencode::go_plan(&still)?.windows;
+        Some(windows.iter().map(|w| w.id).collect::<Vec<_>>())
+    };
+    assert_eq!(left(999), Some(vec!["rolling", "weekly"]));
+    assert_eq!(left(1_000), Some(vec!["weekly"]));
+    assert_eq!(left(5_000), None);
+    // No plan stays none, and another agent's report isn't one.
+    let none = opencode::report(&json!({}), true);
+    assert_eq!(opencode::still(none.clone(), 9_000), Some(none));
+    assert_eq!(opencode::still(json!({}), 0), None);
+}
