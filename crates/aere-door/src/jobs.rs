@@ -99,7 +99,8 @@ pub(crate) async fn send(
         return Some(NOT_THERE.into());
     };
     let thread_id = thread.id.clone();
-    if thread.status == ThreadStatus::Archived {
+    let was_away = thread.status == ThreadStatus::Archived;
+    if was_away {
         let thread_id = thread_id.clone();
         if let Err(error) = engine.ask(Request::UnarchiveThread { thread_id }).await {
             return Some(why(&error, CANT_TAKE));
@@ -112,7 +113,14 @@ pub(crate) async fn send(
         answers,
     };
     match engine.ask(request).await {
-        Err(error) => return Some(why(&error, CANT_TAKE)),
+        Err(error) => {
+            if was_away {
+                let force = false;
+                let away = Request::ArchiveThread { thread_id, force };
+                engine.ask(away).await.ok();
+            }
+            return Some(why(&error, CANT_TAKE));
+        }
         // It waits behind others.
         Ok(Response::Ok) => go_on(&*engine, thread_id).await,
         Ok(_) => {}
@@ -205,7 +213,7 @@ struct Busy {
     thread: Option<Box<Thread>>,
 }
 
-/// Only one at rest, where nothing waits.
+/// Only one at rest, where nothing of the person's waits. (What agents wrote there goes to whichever agent goes on.)
 async fn at_rest(engine: &dyn Engine, chat: &ThreadId) -> Result<Thread, Busy> {
     let looked = engine.look(Topic::Thread(chat.clone())).await;
     let Ok(Snapshot::Thread {
@@ -233,7 +241,7 @@ async fn at_rest(engine: &dyn Engine, chat: &ThreadId) -> Result<Thread, Busy> {
         let thread = Some(Box::new(thread));
         return Err(Busy { why, thread });
     }
-    if !queue.is_empty() {
+    if queue.iter().any(|one| one.is_persons()) {
         let (why, thread) = (MESSAGE_WAITS.into(), Some(Box::new(thread)));
         return Err(Busy { why, thread });
     }
@@ -272,7 +280,24 @@ pub(crate) async fn hand_on(
     };
     let is_other = before.harness != next.agent;
     let mut thread = before.clone();
-    if is_other {
+    let mut requests = Vec::new();
+    if !is_other {
+        // (Of one that isn't there any more nothing is told.)
+        let is_new = |id: &str, new: &Option<String>, now: &Option<String>| {
+            let is_usual = next.picks.get(id).is_some_and(|it| it == agents::USUAL);
+            (new.is_some() || is_usual) && new != now
+        };
+        // The model first: the thinking is the model's own.
+        for (id, new, now) in [
+            (MODEL, &picked.model, &before.model),
+            (THINKING, &picked.effort, &before.effort),
+        ] {
+            if is_new(id, new, now) {
+                let value = new.as_deref().unwrap_or(agents::USUAL);
+                requests.extend(agents::set(&before, id, value));
+            }
+        }
+    } else {
         let to = set(next.agent.clone(), picked.model, picked.effort);
         thread = match engine.ask(to).await {
             Ok(Response::Thread { thread }) => thread,
@@ -286,11 +311,8 @@ pub(crate) async fn hand_on(
         None if is_other && next.picker.is_phone => ask_first(&*engine, &thread),
         None => None,
     };
-    let mut problem = None;
-    if let Some(mode) = mode {
-        let took = engine.ask(mode).await;
-        problem = took.err().map(|error| why(&error, CANT_DO));
-    }
+    requests.extend(mode);
+    let mut problem = ask_all(&*engine, requests).await;
     if problem.is_none() {
         problem = send(engine.clone(), thread, message, None).await;
     }
@@ -299,6 +321,16 @@ pub(crate) async fn hand_on(
         engine.goes_back(before, next.had).await.ok();
     }
     problem
+}
+
+/// One after the other, until one isn't taken.
+async fn ask_all(engine: &dyn Engine, requests: Vec<Request>) -> Problem {
+    for request in requests {
+        if let Err(error) = engine.ask(request).await {
+            return Some(why(&error, CANT_DO));
+        }
+    }
+    None
 }
 
 /// To the project's own chat, which is made if there is none yet.
@@ -619,8 +651,16 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             Ok((path, _)) => (None, Some(path)),
         },
     };
-    // (Outside projects that is settled once it is made.)
-    let own_copy = start.own_copy.filter(|_| project.is_some());
+    let set_up = SetUp {
+        offered,
+        usual,
+        picks: start.picks,
+        is_phone: start.picker.is_phone,
+        // (Outside projects that is settled once it is made.)
+        own_copy: start.own_copy.filter(|_| project.is_some()),
+        agent: start.agent.clone(),
+        goes_on: start.goes_on_from.is_some(),
+    };
     let new = NewChat {
         id: start.id,
         project,
@@ -636,7 +676,7 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             if let Ok(Snapshot::Thread { thread, .. }) =
                 engine.look(Topic::Thread(new.id.clone())).await
             {
-                return begun(engine, thread, start.message, start.picker.is_phone).await;
+                return begun(engine, thread, start.message, set_up, Some(before)).await;
             }
             match at_rest(&*engine, before).await {
                 Ok(thread) if thread.status == ThreadStatus::Archived => {
@@ -650,43 +690,12 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     let thread = match made {
         Ok(Made::New(thread)) => thread,
         Ok(Made::There(thread)) => {
-            return begun(engine, thread, start.message, start.picker.is_phone).await;
+            return begun(engine, thread, start.message, set_up, before.as_ref()).await;
         }
         Err(error) => return Some(why(&error, CANT_START)),
     };
-    let mut requests = Vec::new();
-    if let Some(worktree) = own_copy {
-        requests.push(Request::SetThreadWorkspace {
-            thread_id: thread.id.clone(),
-            worktree,
-            base: None,
-        });
-    }
-    // The model first: the thinking is the model's own.
-    for option in &offered {
-        let picked = start.picks.get(&option.id).filter(|value| {
-            let mut choices = option.choices.iter();
-            // A new chat is as the agent is by itself without being told. (One that goes on has the mode of the one before.)
-            let is_so = before.is_none() && **value == OWN && option.value == OWN;
-            !is_so && choices.any(|choice| choice.value == **value)
-        });
-        requests.extend(picked.and_then(|value| agents::set(&thread, &option.id, value)));
-    }
-    if start.picker.is_phone && !start.picks.contains_key(MODE) {
-        if before.is_some() {
-            requests.extend(ask_first(&*engine, &thread));
-        } else if usual == Some(PermissionMode::FullAccess) {
-            let first = agents::level_value(PermissionMode::AskAll);
-            requests.extend(agents::set(&thread, MODE, &first));
-        }
-    }
-    let mut problem = None;
-    for request in requests {
-        if let Err(error) = engine.ask(request).await {
-            problem = Some(why(&error, CANT_DO));
-            break;
-        }
-    }
+    let requests = set_up.requests(&*engine, &thread);
+    let mut problem = ask_all(&*engine, requests).await;
     let id = thread.id.clone();
     if problem.is_none() {
         problem = send(engine.clone(), thread, start.message, None).await;
@@ -697,15 +706,63 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             .ask(Request::DeleteThread { thread_id: id })
             .await
             .ok();
-    } else if let Some(thread_id) = before
-        && at_rest(&*engine, &thread_id).await.is_ok()
-    {
-        // Its work goes on in the new one. (Left open it is only in the way, unless somebody wrote there meanwhile.)
-        let force = false;
-        let away = Request::ArchiveThread { thread_id, force };
-        engine.ask(away).await.ok();
+    } else if let Some(before) = &before {
+        went_on(&*engine, before, id).await;
     }
     problem
+}
+
+/// The work of `before` goes on in `id`. (Left open it is only in the way, unless somebody wrote there meanwhile.)
+async fn went_on(engine: &dyn Engine, before: &ThreadId, id: ThreadId) {
+    if at_rest(engine, before).await.is_ok() {
+        // (The engine writes down if that fails.)
+        engine.went_on(before.clone(), id).await.ok();
+    }
+}
+
+/// How a chat is to be before its first message.
+struct SetUp {
+    offered: Vec<aere_wire::PickOption>,
+    usual: Option<PermissionMode>,
+    picks: BTreeMap<String, String>,
+    is_phone: bool,
+    own_copy: Option<bool>,
+    /// The one whose models and modes those are.
+    agent: HarnessId,
+    /// With the work of another chat.
+    goes_on: bool,
+}
+
+impl SetUp {
+    fn requests(&self, engine: &dyn Engine, thread: &Thread) -> Vec<Request> {
+        let mut requests = Vec::new();
+        if let Some(worktree) = self.own_copy {
+            requests.push(Request::SetThreadWorkspace {
+                thread_id: thread.id.clone(),
+                worktree,
+                base: None,
+            });
+        }
+        // The model first: the thinking is the model's own.
+        for option in &self.offered {
+            let picked = self.picks.get(&option.id).filter(|value| {
+                let mut choices = option.choices.iter();
+                // A new chat is as the agent is by itself without being told. (One that goes on has the mode of the one before.)
+                let is_so = !self.goes_on && **value == OWN && option.value == OWN;
+                !is_so && choices.any(|choice| choice.value == **value)
+            });
+            requests.extend(picked.and_then(|value| agents::set(thread, &option.id, value)));
+        }
+        if self.is_phone && !self.picks.contains_key(MODE) {
+            if self.goes_on {
+                requests.extend(ask_first(engine, thread));
+            } else if self.usual == Some(PermissionMode::FullAccess) {
+                let first = agents::level_value(PermissionMode::AskAll);
+                requests.extend(agents::set(thread, MODE, &first));
+            }
+        }
+        requests
+    }
 }
 
 /// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
@@ -713,7 +770,8 @@ async fn begun(
     engine: Arc<dyn Engine>,
     thread: Thread,
     message: Message,
-    is_phone: bool,
+    set_up: SetUp,
+    before: Option<&ThreadId>,
 ) -> Problem {
     let looked = engine.look(Topic::Thread(thread.id.clone())).await;
     let Ok(Snapshot::Thread { items, queue, .. }) = looked else {
@@ -725,18 +783,34 @@ async fn begun(
         _ => None,
     });
     let is_bare = said.clone().next().is_none() && queue.is_empty() && !thread.is_started();
-    if said.any(|text| *text == message.text) || queue.iter().any(|one| one.text == message.text) {
-        return None;
-    }
+    let is_said =
+        said.any(|text| *text == message.text) || queue.iter().any(|one| one.text == message.text);
+    let id = thread.id.clone();
     // This engine stopped before it was set up as it was meant to be.
-    if is_phone
-        && is_bare
-        && let Some(request) = ask_first(&*engine, &thread)
-        && let Err(error) = engine.ask(request).await
-    {
-        return Some(why(&error, CANT_START));
+    if is_bare && !is_said {
+        let requests = if thread.harness == set_up.agent {
+            set_up.requests(&*engine, &thread)
+        } else {
+            // Another one was picked there meanwhile.
+            let first = ask_first(&*engine, &thread);
+            first.filter(|_| set_up.is_phone).into_iter().collect()
+        };
+        let problem = ask_all(&*engine, requests).await;
+        if problem.is_some() {
+            return problem;
+        }
     }
-    send(engine, thread, message, None).await
+    if !is_said {
+        let problem = send(engine.clone(), thread, message, None).await;
+        if problem.is_some() {
+            return problem;
+        }
+    }
+    // (Or before it had put away the other one.)
+    if let Some(before) = before {
+        went_on(&*engine, before, id).await;
+    }
+    None
 }
 
 /// As it travels: the name of a stamp, or "picture", a line end and the picture. One that isn't known is as if none was picked.

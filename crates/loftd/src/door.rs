@@ -280,6 +280,17 @@ impl Engine for OnCore {
         .boxed()
     }
 
+    fn went_on(&self, from: ThreadId, to: ThreadId) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let went = self.core.device_went_on(&from, &to).await;
+            if let Err(err) = &went {
+                tracing::warn!(thread = %from, err = %err.message, "a chat that another one goes on with stays open");
+            }
+            went
+        }
+        .boxed()
+    }
+
     fn new_project(&self, new: NewProject) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
         let made = (self.core).device_project(new.id, &new.name, new.folder, new.icon);
         std::future::ready(made.map(as_made)).boxed()
@@ -323,6 +334,10 @@ impl Engine for OnCore {
 
     fn agents(&self) -> Vec<HarnessId> {
         self.core.harness_ids()
+    }
+
+    fn has_usual(&self, agent: &HarnessId) -> bool {
+        loft_core::has_settings(agent)
     }
 
     fn usual(&self, agent: &HarnessId) -> Usual {

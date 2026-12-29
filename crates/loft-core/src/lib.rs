@@ -81,6 +81,7 @@ use loft_protocol::{
 use loft_store::{Store, now_ms};
 pub use projects::{AppHere, ChatSeen};
 pub use remote::RemotePolicy;
+pub use settings::has_settings;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;

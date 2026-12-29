@@ -87,7 +87,7 @@ option: p27 done | {"op":"set_permission_mode","thread_id":"ab12cd34-0000-4000-8
 option: p27: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostOptions.swift, pick, without the warning
 newChat: p28 done | {"op":"set_permission_mode","thread_id":"ab12cd34-0000-4000-8000-00000000000c","mode":"full-access","agent":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi"} // Mac: RemoteHostProjects.swift, newChat, with the warning
 newChat: p28: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, newChat, without the warning
-newChat: p28 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Go on"} | {"op":"archive_thread","thread_id":"ab12cd34-0000-4000-8000-000000000008","force":false} | codex goes on from ab12cd34-0000-4000-8000-000000000008 // Mac: RemoteHostProjects.swift, newChat, that goes on from another agent's chat
+newChat: p28 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Go on"} | codex goes on from ab12cd34-0000-4000-8000-000000000008 | ab12cd34-0000-4000-8000-000000000008 went on as ab12cd34-0000-4000-8000-00000000000c // Mac: RemoteHostProjects.swift, newChat, that goes on from another agent's chat
 project: p29 done // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder
 project: p29: Pick that folder on that machine itself. // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder, in one it isn't offered
 project: p29 done | instructions: Be brief // Mac: RemoteHostProjectSettings.swift, change .instruct

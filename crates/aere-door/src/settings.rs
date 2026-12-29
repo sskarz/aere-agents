@@ -29,15 +29,16 @@ pub(crate) fn now(engine: &dyn Engine, agents: &Agents) -> AgentSettings {
     let setting = |(name, agent): (&String, &Agent)| {
         let kind = HarnessId(name.clone());
         let (mut options, is_left) = agent.usual_options(&kind, &engine.usual(&kind));
-        // It offers nothing then, but can be given a key.
-        if agent.is_signed_out {
+        let has_usual = engine.has_usual(&kind);
+        // Signed out it offers nothing, but can be given a key.
+        if agent.is_signed_out || !has_usual {
             options.clear();
         }
         AgentSetting {
             kind: name.clone(),
             name: agent_name(name),
             options,
-            keeps_own_mode: is_left.then_some(true),
+            keeps_own_mode: (is_left && has_usual).then_some(true),
             keys: (name == HarnessId::OPENCODE).then(|| keys.clone()),
         }
     };
@@ -73,6 +74,9 @@ pub(crate) fn step(
     let there = agents.get(&name).filter(|it| it.is_installed);
     let agent = there.filter(|it| !it.is_signed_out).ok_or(CANT_SET)?;
     let kind = HarnessId(name);
+    if !engine.has_usual(&kind) {
+        return Err(CANT_SET.into());
+    }
     let usual = engine.usual(&kind);
     let (options, _) = agent.usual_options(&kind, &usual);
     let option = options.iter().find(|one| one.id == id).ok_or(CANT_SET)?;

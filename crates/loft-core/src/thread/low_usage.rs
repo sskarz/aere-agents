@@ -327,13 +327,15 @@ impl ThreadActor {
     /// that one has it again, exactly as it was. What was picked for the one
     /// it went to, how much it may do above all, was for that one alone.
     pub(super) fn go_back(&mut self, before: Thread) -> CoreResult<Response> {
-        if before.id != self.thread.id || !self.queue.is_empty() {
+        // (What agents wrote may have waited before too, and whoever has the thread gets it.)
+        if before.id != self.thread.id || self.queue.iter().any(|m| m.is_persons()) {
             let why = "something else was begun there meanwhile";
             return Err(ErrorBody::new(ErrorCode::Conflict, why));
         }
         let mode = mode_of_thread(&before);
         let harness = before.harness.clone();
-        self.set_harness(harness, None, None, mode, |this| {
+        let picked_at = self.thread.left.as_ref().map(|left| left.picked_at_ms);
+        let back = self.set_harness(harness, None, None, mode, |this| {
             let now = &mut this.thread;
             now.model = before.model;
             now.own_model = before.own_model;
@@ -344,7 +346,15 @@ impl ThreadActor {
             now.limit = before.limit;
             now.low = before.low;
             now.ran_low = before.ran_low;
-        })
+        })?;
+        // Nobody chooses any more, unless they did before too. What came only since they did waits for nothing else.
+        self.look.choosing = None;
+        self.line_waits = picked_at.is_some_and(|at| {
+            let mut line = self.queue.iter();
+            line.any(|m| m.queued_at_ms >= at)
+        });
+        self.begin_choosing_again();
+        Ok(back)
     }
 
     /// The person has picked the thread's agent by hand and is done choosing:

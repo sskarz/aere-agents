@@ -217,6 +217,7 @@ impl Core {
                 turn_id: None,
                 kind: ForkKind::Spawned,
                 detached,
+                took_over: false,
                 source: None,
             }),
             slash_commands: Vec::new(),
@@ -518,6 +519,7 @@ impl Core {
                     ForkKind::Handoff
                 },
                 detached: false,
+                took_over: false,
                 source: source.map(Box::new),
             }),
             slash_commands: if same {
