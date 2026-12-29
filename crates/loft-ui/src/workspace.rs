@@ -912,6 +912,12 @@ impl WorkspaceView {
                 }
             }
             StoreEvent::Unsent { thread_id } => self.take_unsent(thread_id, window, cx),
+            // (An empty one too: the words that went may have been kept a moment after they did.)
+            StoreEvent::Sent { thread_id } => {
+                if let Some(composer) = self.composers.get(thread_id).cloned() {
+                    self.queue_draft_save(thread_id, &composer, cx);
+                }
+            }
             StoreEvent::ConfirmArchive { thread_id, reason } => {
                 confirm_archive(
                     thread_id.clone(),

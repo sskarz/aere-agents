@@ -133,6 +133,11 @@ pub(crate) enum ThreadCmd {
         agent: HarnessId,
         done: oneshot::Sender<()>,
     },
+    /// The chat, which hasn't begun, works there. An agent that was started for its list of commands ends.
+    Place {
+        place: crate::named_projects::Place,
+        reply: Reply,
+    },
     /// Something of the project's that this chat goes on without: says
     /// `text`, once.
     Warn {
@@ -852,6 +857,18 @@ impl ThreadActor {
                         let _ = done.send(());
                         return;
                     }
+                    Some(ThreadCmd::Place { place, reply }) => {
+                        let core = self.core.clone();
+                        let put = if self.turn.is_some() || self.pending_start.is_some() {
+                            Err(crate::named_projects::has_begun())
+                        } else {
+                            core.put_chat(&mut self.thread, place)
+                        };
+                        if put.is_ok() {
+                            self.stop_session().await;
+                        }
+                        let _ = reply.send(put);
+                    }
                     Some(ThreadCmd::Rest { agent, done }) => {
                         // (One at work does once it has nothing left to do.)
                         if self.session_harness.as_ref() == Some(&agent) {
@@ -1565,7 +1582,7 @@ impl ThreadActor {
             ThreadCmd::Settle { reply } => {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
-            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } => {
+            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } | ThreadCmd::Place { .. } => {
                 unreachable!("handled in run loop")
             }
         }

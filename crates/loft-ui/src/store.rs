@@ -843,6 +843,8 @@ pub enum StoreEvent {
     /// A message couldn't be handed to the daemon: it is back in
     /// `AppStore::unsent` for the composer to take.
     Unsent { thread_id: ThreadId },
+    /// A message was: the chat's draft is gone with it, and what is in its message box by now has to be kept anew.
+    Sent { thread_id: ThreadId },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
     /// A thread opened in the panel beside its project's coordinator.
@@ -4159,6 +4161,7 @@ impl AppStore {
         crate::items::built::send(&body);
         #[cfg(all(test, feature = "test-support"))]
         if (self.stand_in.as_ref()).is_some_and(|engine| engine(&body).is_ok()) {
+            cx.emit(StoreEvent::Sent { thread_id });
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -4169,11 +4172,12 @@ impl AppStore {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = fut.await;
             let _ = this.update(cx, |store, cx| {
-                if let Err(err) = result {
-                    store.fail(err.message, cx);
-                    if !otherwise(store, thread_id.clone(), message.clone(), cx) {
-                        store.give_back(thread_id, message, cx);
-                    }
+                let Err(err) = result else {
+                    return cx.emit(StoreEvent::Sent { thread_id });
+                };
+                store.fail(err.message, cx);
+                if !otherwise(store, thread_id.clone(), message.clone(), cx) {
+                    store.give_back(thread_id, message, cx);
                 }
             });
         })
@@ -4240,7 +4244,7 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
-        let Some(message) = self.once_placed(&thread_id, message) else {
+        let Some(message) = self.once_placed(&thread_id, message, cx) else {
             return;
         };
         let body = Request::Enqueue {
@@ -4322,7 +4326,7 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
-        let Some(message) = self.once_placed(&thread_id, message) else {
+        let Some(message) = self.once_placed(&thread_id, message, cx) else {
             return;
         };
         let body = Request::SendMessage {
@@ -4420,6 +4424,7 @@ impl AppStore {
 
     /// Save a thread's unsent composer text (empty clears it).
     pub fn set_draft(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
+        let text = self.draft_of(&thread_id, text);
         self.request(Request::SetDraft { thread_id, text }, cx, |_, _, _| {});
     }
 

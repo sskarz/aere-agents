@@ -372,23 +372,6 @@ impl Core {
         there.map(|folder| folder.path).collect()
     }
 
-    /// The same, wherever they are now.
-    pub(crate) fn kits_folders(&self, project: &ProjectId) -> Vec<PathBuf> {
-        let kit = (self.places.as_ref()).and_then(|places| Some(places.kits.of(of(project).ok()?)));
-        let folders = kit.and_then(|kit| kit.folders().ok()).unwrap_or_default();
-        folders.into_iter().map(|folder| folder.path).collect()
-    }
-
-    /// They are the project's own now.
-    pub(crate) fn forget_kits_folders(&self, project: &ProjectId, folders: &[PathBuf]) {
-        let kit = (self.places.as_ref()).and_then(|places| Some(places.kits.of(of(project).ok()?)));
-        for folder in folders {
-            if let Some(Err(why)) = kit.as_ref().map(|kit| kit.remove_folder(folder)) {
-                tracing::warn!(why = %why.0, "a folder that is the project's own stays given");
-            }
-        }
-    }
-
     /// What the person gave the project.
     pub(crate) fn kit_of(&self, project: &ProjectId) -> CoreResult<Kit> {
         if self.is_chats(&self.project(project)?) {
