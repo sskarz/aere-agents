@@ -1093,9 +1093,17 @@ async fn a_chat_without_a_wish_waits_for_the_usual_agent() {
         let new = aere_wire::line(&new_chat("a", new));
         room.host.heard(conn, &new, None, room.now);
         room.go_on().await;
-        let made = room.engine.state().threads.last().cloned();
-        let made = made.expect("a chat").harness;
-        assert_eq!(made == kind, is_there, "{made:?}");
+        let threads = room.engine.state().threads.clone();
+        let made = threads.iter().any(|thread| thread.harness == kind);
+        assert_eq!(made, is_there);
+        // Another one never does the work unasked: the person hears why.
+        let said = room.events(conn).into_iter().find_map(|event| match event {
+            Event::Done { problem, .. } => problem,
+            _ => None,
+        });
+        assert_eq!(said.is_none(), is_there);
+        let is_named = said.is_none_or(|said| said.starts_with("OpenCode is this project"));
+        assert!(is_named);
     }
 }
 

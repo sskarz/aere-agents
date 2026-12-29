@@ -296,7 +296,12 @@ fn start_thread() -> Tool {
         ),
         Schema::object(
             [
-                ("agent", agent()),
+                (
+                    "agent",
+                    agent().about(
+                        "Leave out for the project's own, the person's pick. Set it only if they ask for another.",
+                    ),
+                ),
                 ("pass_on", pass_on()),
                 ("task", Schema::text()),
                 (
@@ -313,7 +318,7 @@ fn start_thread() -> Tool {
                     ),
                 ),
             ],
-            &["agent"],
+            &[],
         ),
     )
 }
@@ -372,7 +377,7 @@ fn read_reports() -> Tool {
 fn propose_threads() -> Tool {
     let planned = Schema::object(
         [
-            ("agent", agent()),
+            ("agent", agent().about("As in start_thread.")),
             (
                 "task",
                 Schema::text().up_to(limits::PLANNED_TASK).about(format!(
@@ -380,12 +385,9 @@ fn propose_threads() -> Tool {
                     limits::PLANNED_TASK
                 )),
             ),
-            (
-                "title",
-                Schema::text().about("A short name for the thread."),
-            ),
+            ("title", Schema::text()),
         ],
-        &["agent", "task"],
+        &["task"],
     );
     tool(
         Name::ProposeThreads,

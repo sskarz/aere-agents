@@ -82,6 +82,7 @@ impl Harness for Other {
             name: "hook".into(),
             what: "serve".into(),
             whole: Some("serve".into()),
+            is_cut: false,
         };
         let asks = cwd.join(ASKS).exists();
         asks.then_some(hook).into_iter().collect()

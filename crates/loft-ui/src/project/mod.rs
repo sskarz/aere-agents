@@ -7,7 +7,9 @@ pub(crate) mod artifacts;
 pub(crate) mod cards;
 mod comments;
 pub(crate) mod context;
+pub(crate) mod given;
 mod notes;
+mod plan;
 pub(crate) mod threads;
 
 use crate::store::AppStore;

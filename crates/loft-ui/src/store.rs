@@ -806,6 +806,8 @@ pub enum StoreEvent {
     },
     /// A note of the project was saved or deleted.
     NotesChanged { project_id: ProjectId },
+    /// What the person gave the project for its agents.
+    ProjectContextChanged { project_id: ProjectId },
     /// An artifact of the project, or a comment on one, was made, changed or
     /// deleted. `open_in`: its agent would like it open beside this chat.
     ArtifactsChanged {
@@ -1163,7 +1165,7 @@ pub struct AppStore {
     /// The modes each harness offers, from the same answers.
     pub modes: HashMap<HarnessId, Vec<loft_protocol::ModeInfo>>,
     /// Why the last `ListModels` for a harness failed.
-    model_errors: HashMap<HarnessId, String>,
+    pub(crate) model_errors: HashMap<HarnessId, String>,
     /// Harnesses with an in-flight `ListModels` request (value = generation).
     models_loading: HashMap<HarnessId, u64>,
     models_req_gen: u64,
@@ -1811,6 +1813,16 @@ impl AppStore {
     }
 
     /// All available built-in agents plus any installed custom `[[harness.acp]]` agents.
+    pub fn harness_name(&self, harness: &HarnessId) -> String {
+        let id = harness.as_str();
+        let custom = self.custom_acp.iter().find(|c| c.id.trim() == id);
+        match custom.map(|custom| custom.name.trim()) {
+            Some("") => id.to_owned(),
+            Some(name) => name.to_owned(),
+            None => crate::workspace::harness_name(harness).to_owned(),
+        }
+    }
+
     pub fn available_harnesses_all(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
             .available_harnesses()
@@ -2276,6 +2288,11 @@ impl AppStore {
                         Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
                             project_id: project_id.clone(),
                         }),
+                        Event::ProjectContextChanged { project_id } => {
+                            cx.emit(StoreEvent::ProjectContextChanged {
+                                project_id: project_id.clone(),
+                            })
+                        }
                         Event::ArtifactsChanged {
                             project_id,
                             artifact_id,
@@ -3393,6 +3410,39 @@ impl AppStore {
             if let Err(err) = result {
                 store.fail(err.message, cx);
                 not_taken(cx);
+            }
+        });
+    }
+
+    /// The person starts what is on a plan's card in `chat`: one `step`, or all.
+    pub(crate) fn start_planned(
+        &mut self,
+        chat: Entity<ThreadState>,
+        project_id: ProjectId,
+        card: ItemId,
+        step: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed = (card.clone(), step);
+        let is_new = chat.update(cx, |chat, cx| {
+            cx.notify();
+            chat.plans_starting.insert(pressed.clone())
+        });
+        if !is_new {
+            return;
+        }
+        let request = Request::StartPlanned {
+            project_id,
+            card,
+            step,
+        };
+        self.request_result(request, cx, move |store, result, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.plans_starting.remove(&pressed);
+                cx.notify();
+            });
+            if let Err(err) = result {
+                store.fail(err.message, cx);
             }
         });
     }
@@ -4721,6 +4771,8 @@ pub struct ThreadState {
     pub expanded: HashMap<ItemId, bool>,
     /// The forms of questions on cards from the project's threads.
     pub(crate) card_forms: HashMap<RequestId, Entity<crate::ask::AskForm>>,
+    /// What the person pressed Start for on a plan's card, `None` for all of it, until the engine answers.
+    pub(crate) plans_starting: std::collections::HashSet<(ItemId, Option<usize>)>,
     /// Goes up when a card from the project's threads comes or changes.
     pub(crate) card_changes: usize,
     /// Reports asked for in this window (`/context`, `/usage`); not saved.
@@ -4789,6 +4841,7 @@ impl ThreadState {
             ticker: None,
             cards: Vec::new(),
             card_forms: HashMap::new(),
+            plans_starting: Default::default(),
             card_changes: 0,
             reveal: None,
             live_spawned: Default::default(),

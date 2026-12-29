@@ -7,7 +7,9 @@
 //! core asks the person, with what the harness finds here.
 
 use serde_json::Value;
-use std::io::ErrorKind;
+use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// One thing a project's file sets up for an agent.
@@ -22,6 +24,8 @@ pub struct Brought {
     /// All of it: an answer counts for as long as this stays the same.
     /// `None` when it can't be told whether it did.
     pub whole: Option<String>,
+    /// Whether `what` isn't all that it starts or allows.
+    pub is_cut: bool,
 }
 
 /// What a session does with the files of its project.
@@ -243,7 +247,6 @@ const ELSEWHERE: &str = "a link that leads elsewhere for each program";
 /// The text of a settings file, or why it can't be read; `None` when there
 /// is none.
 fn read(path: &Path) -> Option<Result<String, Unread>> {
-    use std::io::Read as _;
     if unclear(path) {
         return Some(Err(Unread::new(ELSEWHERE)));
     }
@@ -292,7 +295,7 @@ fn from_filled_in(text: &str) -> Option<Value> {
 }
 
 /// JSON with comments or without. `None` when it can't be made sense of.
-fn from_text(text: &str) -> Option<Value> {
+pub fn from_text(text: &str) -> Option<Value> {
     let strict = serde_json::from_str(text).ok();
     strict.or_else(|| serde_json::from_str(&without_comments(text)?).ok())
 }
@@ -392,6 +395,10 @@ pub struct Finder<'a> {
     left: usize,
     /// There is more than is looked at: that was said, and no more is.
     is_full: bool,
+    /// The folder that what is found now goes with, whole.
+    goes_with: Option<PathBuf>,
+    prints: HashMap<PathBuf, Option<String>>,
+    prints_left: usize,
 }
 
 impl<'a> Finder<'a> {
@@ -404,6 +411,9 @@ impl<'a> Finder<'a> {
             found: Vec::new(),
             left: MOST_ALTOGETHER,
             is_full: false,
+            goes_with: None,
+            prints: HashMap::new(),
+            prints_left: MOST_ALTOGETHER,
         }
     }
 
@@ -439,6 +449,7 @@ impl<'a> Finder<'a> {
                 name: String::new(),
                 what: "more settings than are looked at".into(),
                 whole: None,
+                is_cut: true,
             });
         }
     }
@@ -489,20 +500,31 @@ impl<'a> Finder<'a> {
     }
 
     fn add(&mut self, path: &Path, name: &str, whole: String) {
-        let what = match whole.char_indices().nth(MOST_SHOWN) {
+        self.part(path, name, whole.clone(), whole);
+    }
+
+    /// `what` is all that `whole` starts or allows.
+    fn part(&mut self, path: &Path, name: &str, what: String, whole: String) {
+        let (what, is_cut) = match what.char_indices().nth(MOST_SHOWN) {
             Some((end, _)) => {
-                let more = whole[end..].chars().count();
-                format!("{}… ({more} more characters)", &whole[..end])
+                let more = what[end..].chars().count();
+                let cut = format!("{}… ({more} more characters)", &what[..end]);
+                (cut, true)
             }
-            None => whole.clone(),
+            None => (what, false),
         };
-        self.push(path, name, what, Some(whole));
+        self.put(path, name, what, Some(whole), is_cut);
     }
 
     fn push(&mut self, path: &Path, name: &str, what: String, whole: Option<String>) {
+        self.put(path, name, what, whole, true);
+    }
+
+    fn put(&mut self, path: &Path, name: &str, what: String, whole: Option<String>, is_cut: bool) {
         if self.is_full || self.found.len() >= MOST_THINGS {
             return self.no_more();
         }
+        let whole = whole.and_then(|whole| self.with_its_folder(whole));
         // The same in the main checkout: said once.
         let mut mains = self.mains.iter().flatten();
         let here = mains.find_map(|main| {
@@ -518,6 +540,7 @@ impl<'a> Finder<'a> {
             name: name.to_owned(),
             what,
             whole,
+            is_cut,
         });
     }
 
@@ -609,9 +632,109 @@ impl<'a> Finder<'a> {
         let lines = front.split('\n').take_while(|line| *line != "---");
         let lines: Vec<&str> = lines.collect();
         if !keys.is_empty() && !starts_nothing(&lines, keys) {
-            self.add(path, "", lines.join("\n").trim().to_owned());
+            // `!` and a command in the text run too, for some agents.
+            let runs = text.contains("!`") || text.contains("`!");
+            let what = match runs {
+                true => text.trim().to_owned(),
+                false => lines.join("\n").trim().to_owned(),
+            };
+            // The text goes with what is allowed: another one is asked about.
+            self.part(path, "", what, text);
         }
     }
+
+    /// All of a YAML file, when it has one of `keys` or can't be made sense
+    /// of.
+    pub fn yaml(&mut self, path: &Path, keys: &[&str]) {
+        let Some(Ok(text)) = self.read(path) else {
+            return self.whole(path);
+        };
+        let text = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.split('\n').collect();
+        if !starts_nothing(&lines, keys) {
+            self.add(path, "", text.trim().to_owned());
+        }
+    }
+
+    /// What `look` finds can use any file in `folder`: a yes to it counts
+    /// for as long as all of them stay the same.
+    pub fn with_all_of(&mut self, folder: &Path, look: impl FnOnce(&mut Self)) {
+        let outer = self.goes_with.replace(folder.to_owned());
+        look(self);
+        self.goes_with = outer;
+    }
+
+    /// `whole`, with all it goes with.
+    fn with_its_folder(&mut self, whole: String) -> Option<String> {
+        let Some(folder) = &self.goes_with else {
+            return Some(whole);
+        };
+        let print = self.prints.entry(folder.clone()).or_insert_with(|| {
+            let (bytes, print) = print_of_all(folder, self.prints_left)?;
+            self.prints_left -= bytes;
+            Some(print)
+        });
+        Some(format!("{whole}\n{}", print.as_ref()?))
+    }
+}
+
+/// What tells a folder with all that is in it from one with other names, links
+/// or bytes, and how many bytes that is. `None`: more than `most`, or it can't
+/// be told.
+fn print_of_all(folder: &Path, most: usize) -> Option<(usize, String)> {
+    const MOST_FILES: usize = 1000;
+    let mut hash = Sha256::new();
+    let mut add = |part: &[u8]| {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    };
+    let (mut open, mut seen, mut bytes) = (vec![folder.to_owned()], 0, 0);
+    while let Some(dir) = open.pop() {
+        let entries = std::fs::read_dir(&dir).ok()?;
+        let entries: std::io::Result<Vec<_>> = entries.collect();
+        let mut entries = entries.ok()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let kind = entry.file_type().ok()?;
+            let path = entry.path();
+            seen += 1;
+            if seen > MOST_FILES {
+                return None;
+            }
+            add(path
+                .strip_prefix(folder)
+                .ok()?
+                .as_os_str()
+                .as_encoded_bytes());
+            if kind.is_dir() {
+                add(b"folder");
+                open.push(path);
+            } else if kind.is_file() {
+                let size = entry.metadata().ok()?.len();
+                let left = (most - bytes) as u64;
+                if size > left {
+                    return None;
+                }
+                let mut file = std::fs::File::open(&path).ok()?.take(left + 1);
+                let mut text = Vec::new();
+                file.read_to_end(&mut text).ok()?;
+                bytes += text.len();
+                if bytes > most {
+                    return None;
+                }
+                add(&text);
+            } else {
+                // What a link out of here leads to changes without a trace.
+                let leads_to = path.canonicalize().ok()?;
+                if !leads_to.starts_with(folder.canonicalize().ok()?) {
+                    return None;
+                }
+                add(b"link");
+                add(path.read_link().ok()?.as_os_str().as_encoded_bytes());
+            }
+        }
+    }
+    Some((bytes, format!("{:x}", hash.finalize())))
 }
 
 /// Keys of a front matter that can also say no.
@@ -819,6 +942,7 @@ mod tests {
             name: own(name),
             what: own(what),
             whole: Some(own(what)),
+            is_cut: false,
         }
     }
 
@@ -859,6 +983,61 @@ mod tests {
         let large = look(&" ".repeat(5 * 1024 * 1024)).remove(0);
         assert_eq!(large.what, "larger than 4 MB, not looked at");
         assert_eq!(large.whole, None);
+    }
+
+    #[test]
+    fn a_yes_covers_the_text_and_the_folder_it_goes_with() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("skill");
+        let write = |file: &str, text: &str| {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let look = || {
+            let mut finder = Finder::new(temp.path());
+            finder.with_all_of(&dir, |finder| {
+                finder.front_matter(&dir.join("SKILL.md"), &["hooks"]);
+            });
+            finder.found().remove(0)
+        };
+        write("SKILL.md", "---\nhooks: ./run\n---\nText");
+        write("bin/run", "one");
+        let first = look();
+        assert_eq!((&*first.what, first.is_cut), ("hooks: ./run", false));
+        assert_eq!(look(), first);
+        let mut seen = vec![first.whole.unwrap()];
+        let mut is_another = |why: &str| {
+            let whole = look().whole.unwrap();
+            assert!(!seen.contains(&whole), "{why}");
+            seen.push(whole);
+        };
+        write("SKILL.md", "---\nhooks: ./run\n---\nOther text");
+        is_another("the text");
+        write("bin/run", "two");
+        is_another("the program");
+        write("bin/more", "");
+        is_another("another file");
+        std::fs::rename(dir.join("bin/more"), dir.join("bin/less")).unwrap();
+        is_another("another name");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("run", dir.join("bin/link")).unwrap();
+            is_another("a link");
+            std::fs::remove_file(dir.join("bin/link")).unwrap();
+            std::os::unix::fs::symlink(temp.path(), dir.join("bin/link")).unwrap();
+            assert_eq!(look().whole, None);
+            std::fs::remove_file(dir.join("bin/link")).unwrap();
+        }
+        // Too much to look at: asked about each time.
+        let large = std::fs::File::create(dir.join("large")).unwrap();
+        large.set_len(MOST_ALTOGETHER as u64 + 1).unwrap();
+        assert_eq!(look().whole, None);
+        std::fs::remove_file(dir.join("large")).unwrap();
+
+        // Commands in the text run as well: they are shown.
+        write("SKILL.md", "---\nhooks: ./run\n---\nSee !`date`");
+        assert!(look().what.ends_with("See !`date`"));
     }
 
     #[test]

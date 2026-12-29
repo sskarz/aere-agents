@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    CardPress, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus,
-    Request, Response, ThreadId, ToolKind, Topic,
+    CardPress, ContextChange, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody,
+    ItemStatus, Request, Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -649,6 +649,7 @@ impl Core {
             | Request::RenameProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
+            | Request::ProjectContext { .. }
             | Request::ListNotes { .. }
             | Request::ReadNote { .. }
             | Request::SaveNote { .. }
@@ -754,6 +755,19 @@ impl Core {
             Request::AddProject { path, .. } => {
                 inside(path, &self.project_parents(), "Adding a folder from elsewhere")
             }
+            // The same for what a project's agents get into or read.
+            Request::ChangeProjectContext { change, .. } => match change {
+                ContextChange::AddFolder { path }
+                | ContextChange::RestoreFolder { path }
+                | ContextChange::AddSkill { path } => {
+                    inside(path, &self.project_parents(), "Adding a folder from elsewhere")
+                }
+                ContextChange::Instructions { .. }
+                | ContextChange::RemoveFolder { .. }
+                | ContextChange::TurnSkill { .. }
+                | ContextChange::RemoveSkill { .. }
+                | ContextChange::RestoreSkill { .. } => Ok(()),
+            },
             Request::CreateProject { parent, .. } => match parent {
                 Some(parent) => inside(
                     parent,

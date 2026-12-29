@@ -183,6 +183,7 @@ impl ThreadModel {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::ModelsChanged { .. }
+            | Event::ProjectContextChanged { .. }
             | Event::ArtifactsChanged { .. } => return false,
         }
         true
@@ -409,6 +410,7 @@ mod tests {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         };
         let item = Item {
             id: ItemId::new(),

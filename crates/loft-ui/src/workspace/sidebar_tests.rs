@@ -174,7 +174,7 @@ impl Shown<'_> {
     }
 
     /// From top to bottom.
-    fn top_of(&mut self, what: &'static str) -> f32 {
+    pub(crate) fn top_of(&mut self, what: &'static str) -> f32 {
         let bounds = self.cx.debug_bounds(what);
         f32::from(bounds.unwrap_or_else(|| panic!("no {what}")).top())
     }

@@ -10,7 +10,7 @@
 use crate::subagents::SubagentNotice;
 use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
-use loft_harness::{Asked, HarnessEvent, McpServer, ToolResult, says_nothing};
+use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, says_nothing};
 use loft_protocol::{
     ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, ModeInfo,
     NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind, RequestReply, Tokens,
@@ -18,6 +18,7 @@ use loft_protocol::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 /// ACP protocol version we speak.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -274,6 +275,15 @@ pub struct Translator {
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
     resume_session: bool,
+    /// It works in more folders than one.
+    takes_folders: bool,
+    /// Antigravity takes words beside its own (`systemPrompt.append`).
+    takes_words: bool,
+    /// What the person gave the project.
+    pub(crate) given: Given,
+    /// It isn't told as the session opens: the words and the skills are in
+    /// its settings (OpenCode).
+    pub(crate) is_given_in_its_settings: bool,
     pub(crate) is_antigravity: bool,
     pub(crate) is_kiro: bool,
     /// `HarnessId` of the agent.
@@ -482,10 +492,67 @@ impl Translator {
         line
     }
 
+    /// Puts what the person gave the project into what opens the session,
+    /// and says what the agent goes without: once in a conversation, as it
+    /// begins.
+    fn give(&self, params: &mut Value) -> Vec<Out> {
+        let given = &self.given;
+        let (mut without, mut says) = (Vec::new(), Vec::new());
+        if let Some(words) = &given.instructions {
+            if self.takes_words {
+                params["_meta"]["antigravity"]["systemPrompt"] = json!({ "append": words.text });
+            } else if !self.is_given_in_its_settings {
+                without.push("instructions");
+            }
+        }
+        let mut folders: Vec<&Path> = Vec::new();
+        if !given.folders.is_empty() {
+            if self.takes_folders {
+                folders.extend(given.folders.iter().map(PathBuf::as_path));
+            } else if self.id == HarnessId::OPENCODE {
+                // It is let into them by its permissions.
+                let odd = given
+                    .folders
+                    .iter()
+                    .filter(|folder| !crate::given::is_plain(folder));
+                says.extend(odd.map(|folder| {
+                    let folder = loft_harness::modes::line(&folder.to_string_lossy(), 200);
+                    format!("OpenCode can’t be given {folder}: there is a * or ? in its name.")
+                }));
+            } else {
+                without.push("folders");
+            }
+        }
+        if let Some(skills) = given
+            .skills
+            .as_ref()
+            .filter(|_| !self.is_given_in_its_settings)
+        {
+            match self.takes_folders && self.is_antigravity {
+                true => folders.push(&skills.root),
+                false => without.push("skills"),
+            }
+        }
+        if !folders.is_empty() {
+            params["additionalDirectories"] = json!(folders);
+        }
+        says.extend(given::goes_without(&self.agent, &without));
+        let says = says.into_iter().filter(|_| self.resume.is_none());
+        says.map(|text| Self::notice(NoticeLevel::Warning, text))
+            .collect()
+    }
+
     fn open_session(&mut self) -> Vec<Out> {
         let mut params = json!({ "cwd": self.cwd, "mcpServers": self.mcp_servers_json() });
+        let without = self.give(&mut params);
+        let mut out = self.open_session_with(params);
+        out.extend(without);
+        out
+    }
+
+    fn open_session_with(&mut self, mut params: Value) -> Vec<Out> {
         if self.is_kiro && self.mode == Some(PermissionMode::FullAccess) {
-            params["_meta"] = json!({ "kiro": { "policyPreset": ["allow-all"] } });
+            params["_meta"]["kiro"] = json!({ "policyPreset": ["allow-all"] });
         }
         match self.resume.clone() {
             Some(id) if self.load_session => {
@@ -1513,6 +1580,12 @@ impl Translator {
                 self.resume_session = caps
                     .pointer("/sessionCapabilities/resume")
                     .is_some_and(|v| !v.is_null());
+                self.takes_folders = caps
+                    .pointer("/sessionCapabilities/additionalDirectories")
+                    .is_some_and(Value::is_object);
+                self.takes_words = self.is_antigravity
+                    && caps.pointer("/_meta/antigravity/systemPrompt/append")
+                        == Some(&Value::Bool(true));
                 self.steering = result
                     .pointer("/_meta/steering/supported")
                     .and_then(Value::as_bool)
@@ -6945,6 +7018,80 @@ mod tests {
                 |e| matches!(e, HarnessEvent::Notice { text, .. } if text.contains("and this"))
             ));
         }
+    }
+
+    /// What the person gave the project goes along as the session opens, as
+    /// far as the agent says it takes it. The rest is said once.
+    #[test]
+    fn what_the_person_gave_the_project_goes_along() {
+        let words = json!({ "_meta": { "antigravity": { "systemPrompt": { "append": true } } } });
+        let folders = json!({ "sessionCapabilities": { "additionalDirectories": {} } });
+        let with = |mut caps: Value, more: Value| {
+            let more = more.as_object().unwrap().clone();
+            caps.as_object_mut().unwrap().extend(more);
+            caps
+        };
+        let all = with(words.clone(), folders.clone());
+        let opens = |id: &str, caps: &Value, resume: Option<&str>| {
+            let resume = resume.map(str::to_owned);
+            let mut t = Translator::new("Agent", "/tmp/probe".into(), None, None, resume, vec![]);
+            t.id = id.into();
+            t.is_antigravity = id == HarnessId::ANTIGRAVITY;
+            t.given = Given {
+                instructions: Some(loft_harness::given::Instructions {
+                    text: "Use tabs.".into(),
+                    file: None,
+                }),
+                folders: vec!["/docs".into()],
+                skills: Some(loft_harness::given::Skills {
+                    root: "/copy".into(),
+                    folder: "/copy/.agents/skills".into(),
+                }),
+            };
+            let id = t.initialize()["id"].clone();
+            let caps = with(json!({ "loadSession": true }), caps.clone());
+            let result = json!({ "protocolVersion": 1, "agentCapabilities": caps });
+            let out =
+                t.on_line(&json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string());
+            let params = sends(&out)[0]["params"].clone();
+            let said: Vec<String> = events(&out)
+                .into_iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::Notice { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let told = params.pointer("/_meta/antigravity/systemPrompt/append");
+            let folders = params["additionalDirectories"].clone();
+            (told.cloned(), folders, said.join(" "))
+        };
+        let antigravity = HarnessId::ANTIGRAVITY;
+        for resume in [None, Some("S")] {
+            let (told, folders, said) = opens(antigravity, &all, resume);
+            assert_eq!(told, Some(json!("Use tabs.")), "{resume:?}");
+            assert_eq!(folders, json!(["/docs", "/copy"]), "{resume:?}");
+            assert_eq!(said, "");
+        }
+        // An older one takes less, and says so as the conversation begins.
+        let (told, given, said) = opens(antigravity, &folders, None);
+        assert_eq!((told, given), (None, json!(["/docs", "/copy"])));
+        assert!(
+            said.contains("instructions") && !said.contains("skills"),
+            "{said}"
+        );
+        let (told, given, said) = opens(antigravity, &json!({}), None);
+        assert_eq!((told, given), (None, Value::Null));
+        for what in ["instructions", "folders", "skills"] {
+            assert!(said.contains(what), "{said}");
+        }
+        assert_eq!(opens(antigravity, &json!({}), Some("S")).2, "");
+        // Another agent takes folders at most, whatever it says of words.
+        let (told, given, said) = opens(HarnessId::COPILOT, &all, None);
+        assert_eq!((told, given), (None, json!(["/docs"])));
+        assert!(
+            said.contains("instructions") && said.contains("skills"),
+            "{said}"
+        );
     }
 
     #[test]

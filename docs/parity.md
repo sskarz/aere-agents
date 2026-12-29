@@ -5,18 +5,18 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 - **Rust code read:** pull request 27 at `77298e8`.
 - **How:** by reading the code and docs of both. Nothing was built, run or seen on a screen, so looks, distances and movement are not judged here. "Has it" means that the code is there, not that it was tried.
 - **Left out:** browser-only features, the iPhone apps, the keyboard.
-- **In work** = being built by others now: a project's Context tab, plan cards and a thread's status line in the app, agent and model for threads as one setting. The Context tab's branch wasn't read.
+- **In work** = being built by others now.
 - **Size:** small = up to a day's piece, medium = a pull request of its own, large = several. These are guesses from the code.
 - **Blocks** = would someone comparing the two by hand run into it at once, so that comparing before it is done makes little sense?
 - **Paths:** today's are under `Aere Browser/Agents/` or `docs/features/`; Rust's are under `crates/`, and `ui/` stands for `crates/loft-ui/src/`.
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 47 | 0 |
+| Has it | 50 | 0 |
 | Differs | 39 | 26 |
 | Missing | 28 | 18 |
-| In work | 4 | 4 |
-| **All** | **118** | **48** |
+| In work | 1 | 1 |
+| **All** | **118** | **45** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -125,17 +125,17 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Words for a project without threads | **Missing**: the tab is blank | small | yes |
 | Lines when agents pass notes ("Asked t3…", "t3 reported back") | **Has it**, other wording (`ui/project/cards.rs`) | small | no |
 | A paper note flies between chat and thread (`Projects/ProjectNoteFlight.swift`) | **Missing** | small | no |
-| Plan card for several threads (`project-lead.md`) | **In work**: the engine has it | small | yes |
+| Plan card for several threads (`project-lead.md`) | Has it (`ui/project/plan.rs`) | small | no |
 | "While you were away" line (`Projects/AwaySummaryRow.swift`) | **Has it** (`ui/project/cards.rs`); wording by the Mac's own model is missing | small | no |
 | Forwarded messages between projects and threads (`forwarded-messages.md`) | **Has it** | – | no |
 | "Answer your other projects" switch (`Projects/ProjectAnswers.swift`) | **Missing**: prepared in the engine, no switch | small | no |
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
 | Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Missing** | medium | no |
-| Instructions and skills of a project | **In work** (Context tab) | large | yes |
+| Instructions and skills of a project | Has it (`ui/project/given.rs`) | large | no |
 | A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **Missing**: planned after the Context tab (part 4) | large | yes |
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Missing**: same | large | yes |
 | Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Differs**: one page in Settings: name, icon, agent and model, workspace, remove (`ui/settings/projects.rs`) | medium | yes |
-| Models: coordinator and threads apart, "Automatic" (`project-models.md`) | **In work** as one setting for threads; "Automatic" wasn't found | medium | yes |
+| Models: coordinator and threads apart, "Automatic" (`project-models.md`) | Has it (`ui/settings/project_models.rs`) | medium | no |
 | Mute a project's notifications | **Missing** | small | no |
 | Thread safety: warnings about the same file, "Changed the real folder", a check before merging, Bring In…, Ask t3 to Fix Conflicts (`thread-safety.md`) | **Differs**: "Merge into <base>" with a conflict check; the warnings and "ask to fix" are missing | medium | no |
 | Copies left over, and what they take (settings) | **Has it** (`ui/settings/worktrees.rs`) | – | no |

@@ -122,6 +122,8 @@ struct Snapshot {
     update: bool,
     agents: Vec<(String, String)>,
     last_agent: HarnessId,
+    /// A project's thread with a model picked for it alone.
+    own_model: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,6 +161,8 @@ struct Pick {
 enum Does {
     Agent(String),
     Model(String),
+    /// The thread takes its project's model again, whatever it will be.
+    ProjectsModel,
     /// Asks the agent for its models again.
     Refresh,
     Update,
@@ -321,6 +325,10 @@ impl Snapshot {
                 Place::Thread => Some("Only for this thread.".into()),
             };
             rows.extend(note.map(|note| Row::Note(note.into())));
+            if self.own_model {
+                let again = "Same as the project’s threads";
+                rows.push(Row::Pick(Pick::new(again, false, Does::ProjectsModel)));
+            }
             rows.push(self.asks_again());
         }
         rows
@@ -601,6 +609,8 @@ impl ModelPicker {
             Some((t, ..)) if t.number().is_some() => Place::Thread,
             _ => Place::Chat,
         };
+        let own_model =
+            place == Place::Thread && thread.as_ref().is_some_and(|(t, ..)| t.own_model);
         let (harness, started, running, waiting_bg, current_model, current_effort) = match thread {
             Some((t, started, running, waiting_bg)) => {
                 (t.harness, started, running, waiting_bg, t.model, t.effort)
@@ -646,6 +656,7 @@ impl ModelPicker {
             update: store.agent_update(&harness).is_some(),
             agents,
             last_agent: store.default_harness.clone(),
+            own_model,
             harness,
         }
     }
@@ -702,6 +713,9 @@ impl ModelPicker {
                     self.pick_model(model, &snap, cx);
                 }
             }
+            Does::ProjectsModel => {
+                (self.store).update(cx, |s, cx| s.set_model(id, None, agent, cx))
+            }
             Does::Mode(level, mode) => (self.store).update(cx, |s, cx| {
                 s.set_permission_mode(id, level, mode, agent, cx)
             }),
@@ -717,8 +731,12 @@ impl ModelPicker {
     /// How hard it thinks stays, unless the new model has no such level.
     fn pick_model(&mut self, model: &ModelInfo, snap: &Snapshot, cx: &mut Context<Self>) {
         let id = self.thread_id.clone();
-        let target = (!model.is_default).then(|| model.id.clone());
+        let in_project = snap.place != Place::Chat;
+        // (`None` in a project: what the project has for it.)
+        let target = (in_project || !model.is_default).then(|| model.id.clone());
         let is_current = is_current(model, snap.current_model.as_deref());
+        // The model it has because its project has it is now picked for it.
+        let is_kept = in_project && !snap.own_model;
         let effort = snap.current_effort.clone();
         let effort = effort.filter(|e| model.efforts.contains(e));
         let effort_changed = effort != snap.current_effort;
@@ -730,7 +748,7 @@ impl ModelPicker {
             }
         }
         self.store.update(cx, |s, cx| {
-            if !is_current {
+            if !is_current || is_kept {
                 s.set_model(id.clone(), target, agent.clone(), cx);
             }
             if effort_changed {
@@ -1531,6 +1549,7 @@ mod tests {
                 ("mine".into(), "Mine".into()),
             ],
             last_agent: HarnessId::claude(),
+            own_model: false,
         }
     }
 
@@ -1667,6 +1686,9 @@ mod tests {
         let rows = said(snap.model_rows(""));
         assert_eq!(rows[1], "Update Codex");
         assert!(rows.contains(&"(Only for this thread.)".into()));
+        snap.own_model = true;
+        let rows = said(snap.model_rows(""));
+        assert!(rows.contains(&"Same as the project’s threads".into()));
     }
 
     #[test]

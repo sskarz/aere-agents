@@ -25,7 +25,9 @@ mod pages;
 mod plan_use;
 mod ports;
 mod project_artifacts;
+mod project_context;
 mod project_files;
+mod project_models;
 mod project_notes;
 mod project_tools;
 mod projects;
@@ -330,6 +332,8 @@ impl Default for CoreOptions {
 pub struct Core {
     store: Mutex<Store>,
     projects: projects::Projects,
+    /// Where the things are that the person gave each project.
+    places: Option<project_context::Places>,
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
@@ -376,6 +380,8 @@ pub struct Core {
     /// session's own list lacks).
     models_listed: Mutex<std::collections::HashSet<String>>,
     who_pays: who_pays::WhoPays,
+    /// When a chat last had to wait for an agent's list (`project_models`).
+    models_asked: Mutex<HashMap<String, std::time::Instant>>,
     /// Slash commands per (harness, folder), with when they were asked.
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
@@ -408,6 +414,8 @@ pub struct Core {
     /// Threads to carry on when their usage limit resets, and when that is
     /// (`limits.rs`).
     limit_resumes: Mutex<HashMap<ThreadId, i64>>,
+    /// What the person gave their projects, that agents who run have.
+    agents_folders: Mutex<HashMap<ThreadId, Vec<PathBuf>>>,
     limit_wake: Arc<tokio::sync::Notify>,
     /// The id the next queued message gets.
     queued_ids: std::sync::atomic::AtomicU64,
@@ -601,6 +609,7 @@ impl Core {
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
+            places: opts.paths.as_ref().map(project_context::Places::of),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
             earlier: Default::default(),
@@ -627,6 +636,7 @@ impl Core {
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
             who_pays: Default::default(),
+            models_asked: Mutex::default(),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
@@ -638,6 +648,7 @@ impl Core {
             config_rev: tokio::sync::watch::channel(0).0,
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
+            agents_folders: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
@@ -2357,16 +2368,7 @@ impl Core {
             Request::SetProjectDefaults {
                 project_id,
                 defaults,
-            } => {
-                let mut project = self
-                    .with_store(|s| s.project(&project_id))?
-                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-                project.defaults = defaults;
-                self.commit(vec![Event::ProjectUpdated {
-                    project: project.clone(),
-                }])?;
-                Ok(Response::Project { project })
-            }
+            } => self.set_project_defaults(&project_id, defaults).await,
             Request::CloneProject {
                 parent,
                 source,
@@ -2414,6 +2416,10 @@ impl Core {
             } => {
                 self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
+            }
+            Request::ProjectContext { project_id } => self.project_context(&project_id).await,
+            Request::ChangeProjectContext { project_id, change } => {
+                self.change_project_context(&project_id, change).await
             }
             Request::StartPlanned {
                 project_id,
@@ -2969,14 +2975,7 @@ impl Core {
                 thread_id,
                 model,
                 agent,
-            } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel {
-                    model,
-                    agent,
-                    reply,
-                })
-                .await
-            }
+            } => self.set_model(&thread_id, model, agent).await,
             Request::SetEffort {
                 thread_id,
                 effort,
@@ -2994,15 +2993,7 @@ impl Core {
                 harness,
                 model,
                 effort,
-            } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetHarness {
-                    harness,
-                    model,
-                    effort,
-                    reply,
-                })
-                .await
-            }
+            } => self.set_agent(&thread_id, harness, model, effort).await,
             Request::SetThreadWorkspace {
                 thread_id,
                 worktree,
@@ -3414,6 +3405,9 @@ impl Core {
         if let Err(err) = self.forget_artifacts(&project, false).await {
             tracing::warn!(project = %id, err = %err.message, "its artifacts stay");
         }
+        if let Err(err) = self.forget_context(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "its context stays");
+        }
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
@@ -3421,6 +3415,9 @@ impl Core {
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {
             tracing::warn!(project = %id, err = %err.message, "some of its notes stay");
+        }
+        if let Err(err) = self.forget_context(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "some of its context stays");
         }
         if let Err(err) = self.forget_artifacts(&project, true).await {
             tracing::warn!(project = %id, err = %err.message, "some of its artifacts stay");
@@ -3559,7 +3556,10 @@ impl Core {
         title: Option<String>,
     ) -> CoreResult<Response> {
         let project = self.project(&project_id)?;
-        let harness = self.projects_harness(&project, harness);
+        let harness = match self.is_chats(&project) {
+            true => self.projects_harness(&project, harness),
+            false => self.threads_agent(&project, harness),
+        };
         self.create_in(ThreadId::new(), &project, harness, title)
             .map(|thread| Response::Thread { thread })
     }
@@ -3574,6 +3574,7 @@ impl Core {
     ) -> CoreResult<Thread> {
         let mut thread = self.new_thread(id, project, harness, title)?;
         thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+        self.seat_new(project, &mut thread);
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
@@ -3613,6 +3614,8 @@ impl Core {
                 continue;
             };
             thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+            // From before a project had a say in it.
+            thread.own_model = thread.model.is_some();
             if thread.role.is_some() {
                 self.commit(vec![Event::ThreadUpdated { thread }])?;
             }
@@ -3646,9 +3649,11 @@ impl Core {
             None => self.default_workspace(&project.root_path),
         };
         let (model, permission_mode, effort) = thread_defaults(&self.config(), &harness);
-        // A model and effort set for the project's agent.
+        // An effort set for the project's agent. (Its model comes with the
+        // thread's part in the project: `seat_new`.)
         let own = d.agent.as_ref() == Some(&harness);
-        let model = d.model.clone().filter(|_| own).or(model);
+        let is_chat = own && self.is_chats(project);
+        let model = d.model.clone().filter(|_| is_chat).or(model);
         let effort = d.effort.clone().filter(|_| own).or(effort);
         Ok(Thread {
             id,
@@ -3690,6 +3695,7 @@ impl Core {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         })
     }
 

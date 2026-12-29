@@ -145,7 +145,8 @@ impl Call {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Start {
-    pub agent: Agent,
+    /// None: the project's own.
+    pub agent: Option<Agent>,
     /// None: named from the task.
     pub title: Option<String>,
     /// Empty when only the person's message is to go there.
@@ -182,7 +183,8 @@ pub enum To {
 /// A thread of a plan, for the person to start.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Planned {
-    pub agent: Agent,
+    /// None: the project's own.
+    pub agent: Option<Agent>,
     pub title: String,
     pub task: String,
 }
@@ -380,7 +382,7 @@ fn plan(given: &mut Fields) -> Result<Vec<Planned>, Refusal> {
     let list = given.objects("threads")?;
     if list.is_empty() {
         return Err(Refusal::new(
-            "propose_threads needs threads: a list of {agent, title, task}.",
+            "propose_threads needs threads: a list of {title, task}.",
         ));
     }
     if list.len() > limits::PLANNED_THREADS {
@@ -775,12 +777,18 @@ impl Fields {
         Ok(self.number("last")?.unwrap_or(usual).clamp(1, most))
     }
 
-    fn agent(&mut self) -> Result<Agent, Refusal> {
-        let agent = self.word("agent")?.as_deref().and_then(Agent::named);
-        agent.ok_or_else(|| {
+    /// None: it is left to the project.
+    fn agent(&mut self) -> Result<Option<Agent>, Refusal> {
+        let Some(name) = self.word("agent")? else {
+            return Ok(None);
+        };
+        let agent = Agent::named(&name).ok_or_else(|| {
             let names = Agent::ALL.map(Agent::name).join(", ");
-            Refusal(format!("{} needs agent: one of {names}.", self.tool))
-        })
+            Refusal(format!(
+                "agent is one of {names}. Leave it out for the project's own."
+            ))
+        })?;
+        Ok(Some(agent))
     }
 
     /// `pass_on`: true for "latest", false for "none".

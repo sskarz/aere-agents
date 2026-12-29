@@ -13,6 +13,7 @@ pub mod ids;
 pub mod model;
 pub mod pages;
 pub mod pay;
+pub mod project_models;
 pub mod thread_ref;
 pub mod voice;
 pub mod workbench;
@@ -1214,6 +1215,17 @@ pub enum Request {
         file: String,
         version: String,
     },
+    /// What the person gave a project for its agents
+    /// (`Response::ProjectContext`).
+    ProjectContext {
+        project_id: ProjectId,
+    },
+    /// The person changes that. Agents have it from their next start on
+    /// (`Response::ProjectContext`).
+    ChangeProjectContext {
+        project_id: ProjectId,
+        change: ContextChange,
+    },
     /// What a project's agents made, the newest change first; of the "Chats"
     /// project, what those chats made (`Response::Artifacts`).
     ListArtifacts {
@@ -1680,6 +1692,9 @@ pub enum Response {
     BrowserApp {
         app: BrowserApp,
     },
+    ProjectContext {
+        context: ProjectContext,
+    },
     Notes {
         notes: NotesOverview,
     },
@@ -1926,6 +1941,10 @@ pub enum Event {
     ModelsChanged {
         harness: HarnessId,
     },
+    /// The person changed what they gave this project for its agents.
+    ProjectContextChanged {
+        project_id: ProjectId,
+    },
     /// An artifact of this project, or a comment on one, was made, changed or
     /// deleted.
     ArtifactsChanged {
@@ -1949,6 +1968,7 @@ impl Event {
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
             | Event::ModelsChanged { .. }
+            | Event::ProjectContextChanged { .. }
             | Event::ArtifactsChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
@@ -1976,6 +1996,7 @@ impl Event {
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
                 | Event::ModelsChanged { .. }
+                | Event::ProjectContextChanged { .. }
                 | Event::ArtifactsChanged { .. }
         )
     }

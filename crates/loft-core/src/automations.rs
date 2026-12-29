@@ -308,7 +308,8 @@ impl Core {
         let (model, mode, effort) = crate::thread_defaults(&self.config(), &harness);
         let own = project.defaults.agent.as_ref() == Some(&harness);
         let id = ThreadId::new();
-        let (cwd, workspace) = if self.is_chats(&project) {
+        let is_chat = self.is_chats(&project);
+        let (cwd, workspace) = if is_chat {
             // A chat: a folder of its own.
             let own = Path::new(&project.root_path).join(id.as_str());
             std::fs::create_dir_all(&own).map_err(internal)?;
@@ -322,7 +323,7 @@ impl Core {
             (project.root_path.clone(), ThreadWorkspace::Local)
         };
         let now = now_ms();
-        let thread = Thread {
+        let mut thread = Thread {
             id: id.clone(),
             project_id: project.id.clone(),
             title: a.spec.name.clone(),
@@ -332,7 +333,7 @@ impl Core {
                 .spec
                 .model
                 .clone()
-                .or_else(|| project.defaults.model.clone().filter(|_| own))
+                .or_else(|| project.defaults.model.clone().filter(|_| own && is_chat))
                 .or(model),
             permission_mode: a.spec.permission_mode.or(mode),
             mode_id: None,
@@ -379,7 +380,11 @@ impl Core {
                 },
             )?,
             doing: None,
+            own_model: a.spec.model.is_some(),
         };
+        if !thread.own_model {
+            self.seat_new(&project, &mut thread);
+        }
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
@@ -413,7 +418,12 @@ impl Core {
                 Err(bad(format!("unknown agent `{h}`")))
             };
         }
-        [project.defaults.agent.clone(), Some(HarnessId::claude())]
+        let own = self.threads_agent(project, HarnessId::claude());
+        if project.defaults.agent.is_some() && self.harness(&own).is_none() {
+            // Another one never does the work unasked.
+            return Err(bad(format!("unknown agent `{own}`")));
+        }
+        [Some(own), Some(HarnessId::claude())]
             .into_iter()
             .flatten()
             .find(|h| self.harness(h).is_some())

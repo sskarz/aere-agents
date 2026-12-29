@@ -23,6 +23,7 @@ pub(crate) mod agents;
 mod appearance;
 mod browser;
 pub(crate) mod machines;
+mod project_models;
 mod projects;
 mod shortcuts;
 mod ssh;
@@ -206,13 +207,40 @@ pub fn refresh(cx: &mut App) {
 /// Open the settings window on one project's page.
 pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, cx: &mut App) {
     open(store, Some(Section::Projects), cx);
-    if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
-        let _ = view.update(cx, |v, cx| {
-            v.mobile_nav_open = false;
-            v.open_project(project);
-            cx.notify();
-        });
-    }
+    in_open(cx, |v| v.open_project(project));
+}
+
+/// What is asked of the settings that were just told to open. In a browser
+/// they are made a moment later.
+fn in_open(cx: &mut App, asks: impl FnOnce(&mut SettingsView) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
+            let _ = view.update(cx, |v, cx| {
+                v.mobile_nav_open = false;
+                asks(v);
+                cx.notify();
+            });
+        }
+    });
+}
+
+/// As a browser opens a project's page for the first time.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn open_project_over(
+    store: Entity<AppStore>,
+    project: loft_protocol::ProjectId,
+    cx: &mut App,
+) {
+    open_in_window(store, Some(Section::Projects), cx);
+    in_open(cx, |v| v.open_project(project));
+}
+
+/// The settings show this project's page.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn is_on(project: &loft_protocol::ProjectId, cx: &App) -> bool {
+    let view = cx.try_global::<SettingsWindow>();
+    let view = view.and_then(|there| there.1.upgrade());
+    view.is_some_and(|view| view.read(cx).projects.is_open(project))
 }
 
 /// Open the settings window on one agent's page.
@@ -221,13 +249,7 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     let Some(agent) = agents::AGENTS.iter().find(|(id, _)| *id == harness) else {
         return;
     };
-    if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
-        let _ = view.update(cx, |v, cx| {
-            v.mobile_nav_open = false;
-            v.agents.selected = agent.0;
-            cx.notify();
-        });
-    }
+    in_open(cx, |v| v.agents.selected = agent.0);
 }
 
 /// The agents the settings window has a page for: (harness id, name).

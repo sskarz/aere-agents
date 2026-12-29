@@ -691,7 +691,9 @@ impl WorkspaceView {
                 ..
             } => self.show_artifact(thread_id, artifact_id, window, cx),
             // (The project's own tabs hear of these.)
-            StoreEvent::ArtifactsChanged { .. } | StoreEvent::NotesChanged { .. } => {}
+            StoreEvent::ArtifactsChanged { .. }
+            | StoreEvent::ProjectContextChanged { .. }
+            | StoreEvent::NotesChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
                 self.open_panel();
                 let (t, i) = (thread_id.clone(), item_id.clone());

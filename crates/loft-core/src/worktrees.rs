@@ -717,6 +717,8 @@ impl Core {
                 if swept.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(55 * 60)) {
                     swept = Some(std::time::Instant::now());
                     c.check_all_landed().await;
+                    let core = c.clone();
+                    tokio::task::spawn_blocking(move || core.tidy_copies());
                 }
                 drop(c);
                 tokio::select! {

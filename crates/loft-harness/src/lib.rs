@@ -10,11 +10,13 @@ pub mod brought;
 pub mod counts;
 pub mod events;
 pub mod fake;
+pub mod given;
 pub mod modes;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
 pub use brought::{Brought, ProjectFiles};
+pub use given::{Given, Takes};
 
 use loft_protocol::{
     DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
@@ -78,6 +80,9 @@ pub struct SessionConfig {
     /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
     /// it may read or do changes with it.
     pub private_dir: Option<PathBuf>,
+    /// What the person gave the project for its agents, as far as this one
+    /// takes it ([`Harness::takes`]).
+    pub given: Given,
 }
 
 impl SessionConfig {
@@ -464,6 +469,10 @@ pub struct Offered {
 pub trait Harness: Send + Sync + 'static {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> Capabilities;
+    /// What it can be told of what the person gave a project.
+    fn takes(&self) -> Takes {
+        Takes::default()
+    }
     /// Whether this change needs a new process for the same conversation.
     fn permission_mode_requires_restart(
         &self,
@@ -479,6 +488,22 @@ pub trait Harness: Send + Sync + 'static {
     /// Only the project's files, not the person's own.
     fn project_files(&self, _cwd: &Path, _env: &HashMap<String, String>) -> Vec<Brought> {
         Vec::new()
+    }
+    /// The same of a folder the person gave the project beside its own
+    /// ([`Given`]), for an agent started with the person's own `args`. As
+    /// project files when it isn't known to take less from there.
+    fn folder_files(
+        &self,
+        folder: &Path,
+        env: &HashMap<String, String>,
+        _args: &[String],
+    ) -> Vec<Brought> {
+        self.project_files(folder, env)
+    }
+    /// The same of the copy of its skills, whose [`given::Skills::root`] is
+    /// `root`.
+    fn skill_files(&self, root: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        self.project_files(root, env)
     }
     /// Whether the agent can be started without what they bring
     /// ([`ProjectFiles::LeftOut`]).
