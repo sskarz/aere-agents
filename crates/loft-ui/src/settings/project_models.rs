@@ -24,6 +24,8 @@ struct Agent {
     id: HarnessId,
     name: String,
     offers: Vec<ModelInfo>,
+    /// Those the person took out of the menus.
+    hidden: Vec<String>,
 }
 
 impl SettingsView {
@@ -37,8 +39,9 @@ impl SettingsView {
         let used = project.defaults.agent.clone().unwrap_or(main.id.clone());
         self.store.update(cx, |store, cx| {
             for agent in [&main.id, &used] {
-                // (One that couldn't say isn't asked at every drawing.)
-                if !store.model_errors.contains_key(agent) {
+                // (One that couldn't say, or has none, isn't asked at every
+                // drawing.)
+                if !store.models.contains_key(agent) && !store.model_errors.contains_key(agent) {
                     store.ensure_models(agent.clone(), cx);
                 }
             }
@@ -131,18 +134,10 @@ impl SettingsView {
 /// threads have.
 fn agents(project: &Project, store: &AppStore) -> (Agent, Vec<Agent>) {
     let agent = |id: HarnessId, name: String| Agent {
-        offers: {
-            let hidden = store.hidden_models.get(id.as_str());
-            let picked =
-                [Seat::Coordinator, Seat::Threads].map(|s| project.defaults.picked(s, &id));
-            let is_shown = |m: &&ModelInfo| {
-                hidden.is_none_or(|hidden| !hidden.contains(&m.id))
-                    || picked.contains(&Some(m.id.as_str()))
-            };
-            let all = store.models.get(&id);
-            all.map(|all| all.iter().filter(is_shown).cloned().collect())
-                .unwrap_or_default()
-        },
+        offers: store.models.get(&id).cloned().unwrap_or_default(),
+        hidden: (store.hidden_models.get(id.as_str()))
+            .cloned()
+            .unwrap_or_default(),
         id,
         name,
     };
@@ -170,7 +165,7 @@ fn agents(project: &Project, store: &AppStore) -> (Agent, Vec<Agent>) {
 
 /// What a row's button says, and the line beside it.
 fn row(seat: Seat, agent: &Agent, defaults: &ProjectDefaults) -> (String, String) {
-    let Agent { id, name, offers } = agent;
+    let Agent { id, name, offers, .. } = agent;
     let picked = defaults.picked(seat, id);
     let its_own = || format!("{name}’s own");
     if offers.is_empty() {
@@ -219,7 +214,7 @@ impl List {
     /// Automatic and what `agent` lists. One of all is ticked, where the
     /// agent `is_used`.
     fn models(&self, mut menu: PopupMenu, agent: &Agent, is_used: bool) -> PopupMenu {
-        let Agent { id, name, offers } = agent;
+        let Agent { id, name, offers, .. } = agent;
         let picked = self.defaults.picked(self.seat, id);
         let picked = picked.filter(|picked| offers.is_empty() || offered(offers, picked).is_some());
         let first = match automatic(self.seat, id, offers) {
@@ -239,7 +234,11 @@ impl List {
         }
         let picked = picked.and_then(|picked| offered(offers, picked));
         for model in offers {
-            let is_on = is_used && picked.is_some_and(|picked| picked.id == model.id);
+            let is_picked = picked.is_some_and(|picked| picked.id == model.id);
+            if agent.hidden.contains(&model.id) && !is_picked {
+                continue;
+            }
+            let is_on = is_used && is_picked;
             let entry = self.entry(model.display_name.clone(), id, Some(model.id.clone()));
             menu = menu.item(entry.checked(is_on));
         }

@@ -375,6 +375,8 @@ pub struct Core {
     /// Harnesses whose `list_models` answered (with effort levels, which a
     /// session's own list lacks).
     models_listed: Mutex<std::collections::HashSet<String>>,
+    /// When a chat last had to wait for an agent's list (`project_models`).
+    models_asked: Mutex<HashMap<String, std::time::Instant>>,
     /// Slash commands per (harness, folder), with when they were asked.
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
@@ -626,6 +628,7 @@ impl Core {
             modes: Mutex::default(),
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
+            models_asked: Mutex::default(),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
@@ -3479,9 +3482,11 @@ impl Core {
             None => self.default_workspace(&project.root_path),
         };
         let (model, permission_mode, effort) = thread_defaults(&self.config(), &harness);
-        // A model and effort set for the project's agent.
+        // An effort set for the project's agent. (Its model comes with the
+        // thread's part in the project: `seat_new`.)
         let own = d.agent.as_ref() == Some(&harness);
-        let model = d.model.clone().filter(|_| own).or(model);
+        let is_chat = own && self.is_chats(project);
+        let model = d.model.clone().filter(|_| is_chat).or(model);
         let effort = d.effort.clone().filter(|_| own).or(effort);
         Ok(Thread {
             id,

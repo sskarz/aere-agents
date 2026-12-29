@@ -95,7 +95,8 @@ impl Core {
         harness: &HarnessId,
     ) -> (Option<String>, Option<PermissionMode>, Option<String>) {
         let (model, mode, effort) = crate::thread_defaults(&self.config(), harness);
-        (self.picked_for(thread, harness).or(model), mode, effort)
+        let projects = self.projects_model(thread, harness);
+        (projects.unwrap_or(model), mode, effort)
     }
 
     /// The mode `harness` runs with when `mode` is unset: the user's

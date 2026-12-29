@@ -13,10 +13,13 @@ use loft_protocol::{
     ThreadId, ThreadRole,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a message waits for an agent to say which models it has.
 const LIST_WAIT: Duration = Duration::from_secs(10);
+
+/// An agent that couldn't say is let be for this long.
+const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// `None`: a chat outside projects.
 pub(crate) fn seat(thread: &Thread) -> Option<Seat> {
@@ -39,46 +42,66 @@ impl Core {
         coordinator.map_or(otherwise, |thread| thread.harness)
     }
 
-    /// The model `thread`'s project has for it now, by what its agent was
-    /// last heard to offer. `None`: the project has no say.
-    pub(crate) fn projects_model(&self, thread: &Thread) -> Option<String> {
+    /// The model `thread` has with `harness` by its project, going by what
+    /// that agent was last heard to offer: `Some(None)` is the agent's own.
+    /// `None`: it isn't in a project, or that can't be told before the agent
+    /// said which it has.
+    pub(crate) fn projects_model(
+        &self,
+        thread: &Thread,
+        harness: &HarnessId,
+    ) -> Option<Option<String>> {
+        let seat = seat(thread)?;
         let project = self.project(&thread.project_id).ok()?;
-        self.model_in(&project.defaults, thread)
+        self.model_in(&project.defaults, seat, harness)
     }
 
-    fn model_in(&self, defaults: &ProjectDefaults, thread: &Thread) -> Option<String> {
+    fn model_in(
+        &self,
+        defaults: &ProjectDefaults,
+        seat: Seat,
+        harness: &HarnessId,
+    ) -> Option<Option<String>> {
         let models = lock(&self.models);
-        let offers = models.get(thread.harness.as_str());
+        let offers = models.get(harness.as_str());
         let offers = offers.map(Vec::as_slice).unwrap_or_default();
-        defaults.model_for(seat(thread)?, &thread.harness, offers)
-    }
-
-    /// What was picked for `thread`'s part in its project with `harness`.
-    pub(crate) fn picked_for(&self, thread: &Thread, harness: &HarnessId) -> Option<String> {
-        let project = self.project(&thread.project_id).ok()?;
-        let picked = project.defaults.picked(seat(thread)?, harness);
-        picked.map(str::to_owned)
+        let model = defaults.model_for(seat, harness, offers);
+        if model.is_none() && offers.is_empty() && has_automatic(harness) {
+            return None;
+        }
+        // Where the project has no say it is what any other chat begins with.
+        Some(model.or_else(|| crate::thread_defaults(&self.config(), harness).0))
     }
 
     /// The new `thread`, whose part in `project` is known by now, runs on
     /// what the project has for it.
     pub(crate) fn seat_new(&self, project: &Project, thread: &mut Thread) {
-        if let Some(model) = self.model_in(&project.defaults, thread) {
-            thread.model = Some(model);
+        let model =
+            seat(thread).and_then(|seat| self.model_in(&project.defaults, seat, &thread.harness));
+        if let Some(model) = model {
+            thread.model = model;
         }
     }
 
     /// Asks `thread`'s agent which models it has, if that is needed to know
-    /// what the project has for it and nobody asked yet.
+    /// what the project has for it. Not when it has said so, in a chat or
+    /// before, nor when it just couldn't.
     pub(crate) async fn know_models_for(self: &Arc<Self>, thread: &Thread) {
         let follows = seat(thread).is_some() && !thread.own_model;
-        if follows && has_automatic(&thread.harness) {
-            let (core, agent) = (self.clone(), thread.harness.clone());
-            let asked = tokio::spawn(async move { core.list_models(&agent, false).await });
-            // An agent that doesn't say runs on what the thread has. (What it
-            // says later counts the next time.)
-            let _ = tokio::time::timeout(LIST_WAIT, asked).await;
+        let agent = thread.harness.clone();
+        let is_known = || lock(&self.models).contains_key(agent.as_str());
+        if !follows || !has_automatic(&agent) || is_known() {
+            return;
         }
+        let asked = lock(&self.models_asked).insert(agent.0.clone(), Instant::now());
+        if asked.is_some_and(|at| at.elapsed() < ASKED_AGAIN_AFTER) {
+            return;
+        }
+        let (core, asks) = (self.clone(), agent.clone());
+        let asked = tokio::spawn(async move { core.list_models(&asks, false).await });
+        // An agent that doesn't say runs on what the thread has. (What it
+        // says later counts the next time.)
+        let _ = tokio::time::timeout(LIST_WAIT, asked).await;
     }
 
     /// The person picks a chat's model. In the coordinator's chat that is the
@@ -102,10 +125,10 @@ impl Core {
             Some(Seat::Threads) => model.is_some(),
             None => false,
         };
-        let (model, agent) = match (model, self.projects_model(&thread)) {
+        let (model, agent) = match self.projects_model(&thread, &thread.harness) {
             // What the project has is for the agent the chat had a moment ago.
-            (None, Some(model)) => (Some(model), Some(thread.harness)),
-            (model, _) => (model, agent),
+            Some(projects) if model.is_none() => (projects, Some(thread.harness)),
+            _ => (model, agent),
         };
         self.thread_call(id, |reply| ThreadCmd::SetModel {
             model,
@@ -167,7 +190,8 @@ impl Core {
                 picked.map(str::to_owned)
             };
             if picked(&before) != picked(&project.defaults) {
-                let model = self.model_in(&project.defaults, &chat);
+                let model = self.model_in(&project.defaults, Seat::Coordinator, &chat.harness);
+                let model = model.flatten();
                 self.thread_call(&chat.id, |reply| ThreadCmd::SetModel {
                     model,
                     own_model: false,

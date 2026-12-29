@@ -2342,24 +2342,17 @@ impl ThreadActor {
 
         let (default_model, _, default_effort) = self.core.defaults_for(&self.thread, &harness);
         let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
-        let had = saved.as_ref().filter(|s| s.model.is_some());
-        self.thread.own_model = match (&self.thread.role, &model, had) {
-            (None, ..) => false,
-            // A coordinator's is the project's.
-            (_, Some(_), _) => !self.thread.is_coordinator(),
-            (_, None, Some(had)) => had.own_model,
-            // The person's own for that agent, unless the project has one.
-            (_, None, None) => {
-                let picked = self.core.picked_for(&self.thread, &harness);
-                picked.is_none() && default_model.is_some()
-            }
-        };
+        // (A coordinator's is the project's.)
+        let was_own = saved.as_ref().is_some_and(|s| s.own_model);
+        let own_model = self.thread.number().is_some() && (model.is_some() || was_own);
+        self.thread.own_model = own_model;
+        let had_model = saved.as_ref().and_then(|s| s.model.clone());
+        // In a project it is what the project has now, not what it had then.
+        let had_model = had_model.filter(|_| own_model || self.thread.role.is_none());
 
         self.thread.harness = harness;
         self.thread.native_session_id = saved.as_ref().and_then(|s| s.native_session_id.clone());
-        self.thread.model = model
-            .or_else(|| saved.as_ref().and_then(|s| s.model.clone()))
-            .or(default_model);
+        self.thread.model = model.or(had_model).or(default_model);
         self.thread.effort = effort
             .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
             .or(default_effort);
@@ -4028,10 +4021,10 @@ impl ThreadActor {
         };
         self.files_by_mode = by_mode;
         if !self.thread.own_model
-            && let Some(model) = self.core.projects_model(&self.thread)
-            && self.thread.model.as_ref() != Some(&model)
+            && let Some(model) = (self.core).projects_model(&self.thread, &self.thread.harness)
+            && self.thread.model != model
         {
-            self.thread.model = Some(model);
+            self.thread.model = model;
             self.save_thread()?;
         }
         let given = match project_files {
