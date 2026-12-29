@@ -288,40 +288,52 @@ pub(crate) fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
 }
 
-/// Whether something in `line` is the person's: what they typed, and what they
-/// answered before they stopped the last of `turns`.
-fn has_persons(turns: &[Turn], line: &[QueuedMessage]) -> bool {
-    let last = turns.last();
-    let stopped = last.filter(|turn| Rest::after(turn) == Some(Rest::Stopped));
-    let end = stopped.and_then(|turn| turn.ended_at_ms);
-    line.iter().any(|m| match m.from {
-        None => true,
-        Some(MessageFrom::Answer) => end >= Some(m.queued_at_ms),
-        Some(_) => false,
-    })
-}
-
-fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
-    let turns = store.turns(coordinator)?;
-    let last = turns.last().and_then(Rest::after);
-    if turns.iter().all(|t| Rest::after(t) != Some(Rest::Stopped)) {
-        return Ok(last);
+/// When the person stopped the thread, if they and no agent wrote to it since.
+/// Its own agent may have begun turns by itself.
+fn stopped_at(store: &Store, id: &ThreadId, turns: &[Turn]) -> anyhow::Result<Option<i64>> {
+    let line = store.thread(id)?.and_then(|thread| thread.stopped_at_ms);
+    let is_stopped = |turn: &&Turn| Rest::after(turn) == Some(Rest::Stopped);
+    if line.is_none() && !turns.iter().any(|turn| is_stopped(&turn)) {
+        return Ok(None);
     }
-    // Its agent may have begun turns by itself since.
-    let items = store.items(coordinator)?;
-    let has_message = |turn: &Turn| {
-        items.iter().any(|item| {
-            item.turn_id.as_ref() == Some(&turn.id)
-                && matches!(item.body, ItemBody::UserMessage { .. })
+    let items = store.items(id)?;
+    let was_asked_for = |turn: &Turn| {
+        let of_it = items
+            .iter()
+            .filter(|i| i.turn_id.as_ref() == Some(&turn.id));
+        of_it.into_iter().any(|item| match item.body {
+            ItemBody::UserMessage { .. } => true,
+            // Another agent went on with what was asked for.
+            ItemBody::Handoff { carries_on, .. } => carries_on,
+            _ => false,
         })
     };
-    let since = turns.iter().rev().take_while(|t| !has_message(t)).count();
-    let with_it = turns.iter().rev().take(since + 1);
-    let is_stopped = with_it.map(Rest::after).any(|r| r == Some(Rest::Stopped));
-    Ok(if is_stopped {
-        Some(Rest::Stopped)
-    } else {
-        last
+    let since = turns.iter().rposition(was_asked_for);
+    let stopped = turns[since.unwrap_or(0)..].iter().filter(is_stopped);
+    let turn = stopped.map(|t| t.ended_at_ms.unwrap_or(t.started_at_ms));
+    let began = since.map(|at| turns[at].started_at_ms);
+    Ok(turn.chain(line.filter(|at| Some(*at) >= began)).max())
+}
+
+/// Whether the person said this: typed, answered or allowed it.
+fn is_their_word(message: &QueuedMessage) -> bool {
+    use MessageFrom::{Allowed, Answer};
+    matches!(message.from, None | Some(Answer | Allowed))
+}
+
+/// Whether something in `line` waits for the person, and with it all of it:
+/// what they typed, and what else they said before they stopped the thread.
+fn has_persons(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
+    let is_held =
+        |m: &QueuedMessage| is_their_word(m) && stopped_at.is_some_and(|at| m.queued_at_ms <= at);
+    line.iter().any(|m| m.from.is_none() || is_held(m))
+}
+
+fn rest_of(store: &Store, id: &ThreadId) -> anyhow::Result<Option<Rest>> {
+    let turns = store.turns(id)?;
+    Ok(match stopped_at(store, id, &turns)? {
+        Some(_) => Some(Rest::Stopped),
+        None => turns.last().and_then(Rest::after),
     })
 }
 
@@ -1741,14 +1753,23 @@ impl Core {
     /// Whether something of the person's is in `line`, the thread's queue: then
     /// all of it waits for them, no turn being one that completed.
     pub(crate) fn has_persons(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
-        let turns = self.with_store(|s| s.turns(id))?;
-        Ok(has_persons(&turns, line))
+        Ok(has_persons(self.stopped_at(id)?, line))
     }
 
-    /// When the thread's last turn ended.
-    pub(crate) fn last_end(&self, id: &ThreadId) -> CoreResult<Option<i64>> {
-        let last = self.with_store(|s| Ok(s.turns(id)?.pop()))?;
-        Ok(last.and_then(|turn| turn.ended_at_ms))
+    /// Whether what the person said before they stopped the thread is in
+    /// `line`, and nothing that they said since: a turn that its agent began
+    /// by itself doesn't bring that on.
+    pub(crate) fn stays_stopped(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
+        let Some(at) = self.stopped_at(id)? else {
+            return Ok(false);
+        };
+        let mut theirs = line.iter().filter(|m| is_their_word(m)).peekable();
+        Ok(theirs.peek().is_some() && theirs.all(|m| m.queued_at_ms <= at))
+    }
+
+    /// When the person stopped the thread, if nobody wrote to it since.
+    pub(crate) fn stopped_at(&self, id: &ThreadId) -> CoreResult<Option<i64>> {
+        self.with_store(|s| stopped_at(s, id, &s.turns(id)?))
     }
 
     /// The person stopped chat `id` while nothing ran in it: what is in line
@@ -2529,10 +2550,14 @@ impl Core {
                 let turns = s.turns(&id)?;
                 wait = cut_off_wait(&turns);
                 last = turns.last().map(|turn| turn.id.clone());
-                let is_persons = has_persons(&turns, &s.queue(&id)?);
+                let is_persons = has_persons(stopped_at(s, &id, &turns)?, &s.queue(&id)?);
                 Ok(match turns.last() {
                     None => false,
-                    Some(turn) if turn.status == TurnStatus::Completed => false,
+                    // Its agent may have begun this one by itself.
+                    Some(turn) if turn.status == TurnStatus::Completed => {
+                        let stopped = stopped_at(s, &id, &turns)?;
+                        stopped.is_some() && is_persons
+                    }
                     // After a turn that failed or was stopped, what the
                     // person wrote waits for them, unless it is given again.
                     Some(turn) if turn.error.as_deref() == Some(RESTARTED) => {

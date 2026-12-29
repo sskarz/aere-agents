@@ -12,7 +12,7 @@ use serde_json::Value;
 
 /// The most that wait for the person; the oldest makes room.
 pub(super) const MAX_HELD: usize = 5;
-/// In a request's `detail`: the turn that was to tell the agent of the yes,
+/// In a request's `detail`: the turns that were to tell the agent of the yes,
 /// and didn't.
 const UNTOLD: &str = "untold_in";
 /// The message that follows a yes. In Aere's words only: Codex's reviewer goes
@@ -51,6 +51,9 @@ impl ThreadActor {
         };
         if let Some(same) = open.iter_mut().find(is_same) {
             let mut request = same.clone();
+            if let Some(untold) = request.detail.get(UNTOLD) {
+                detail[UNTOLD] = untold.clone();
+            }
             request.detail = detail;
             return (self.core.commit(vec![Event::RequestUpdated { request }])).map(|_| ());
         }
@@ -286,7 +289,14 @@ fn unsaid(requests: Vec<RuntimeRequest>) -> impl Iterator<Item = RuntimeRequest>
 
 fn mark(request: &mut RuntimeRequest, turn: Option<&TurnId>) {
     if let Some(turn) = turn {
-        request.detail[UNTOLD] = Value::String(turn.to_string());
+        let detail = &mut request.detail[UNTOLD];
+        // Each of them, should several fail one after the other.
+        let mut all = detail.as_array().cloned().unwrap_or_default();
+        let turn = Value::String(turn.to_string());
+        if !all.contains(&turn) {
+            all.push(turn);
+        }
+        *detail = Value::Array(all);
     }
 }
 
@@ -340,7 +350,10 @@ pub(crate) fn put_away(
 /// Whether turn `turn` was to tell the agent of a yes, and didn't: whatever
 /// became of the card since, sent again it would tell of nothing.
 pub(crate) fn is_untold(requests: &[RuntimeRequest], turn: &TurnId) -> bool {
-    let is_it = |untold: &Value| untold.as_str() == Some(turn.as_str());
+    let is_it = |untold: &Value| {
+        let mut turns = untold.as_array().into_iter().flatten();
+        turns.any(|one| one.as_str() == Some(turn.as_str()))
+    };
     requests
         .iter()
         .any(|r| r.detail.get(UNTOLD).is_some_and(is_it))
@@ -366,4 +379,36 @@ fn expired(requests: impl Iterator<Item = RuntimeRequest>) -> Vec<Event> {
             Event::RequestUpdated { request }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two turns that failed before they told it, one after the other.
+    #[test]
+    fn each_turn_that_did_not_tell_it_is_known() {
+        let mut request = RuntimeRequest {
+            id: RequestId::new(),
+            thread_id: ThreadId::new(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::ToolApproval,
+            title: "ls".into(),
+            detail: serde_json::json!({ "command": "ls" }),
+            options: vec![],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: 0,
+            reply: None,
+        };
+        let (first, second) = (TurnId::new(), TurnId::new());
+        for turn in [&first, &second, &second] {
+            mark(&mut request, Some(turn));
+        }
+        assert_eq!(request.detail[UNTOLD].as_array().unwrap().len(), 2);
+        let requests = [request];
+        assert!(is_untold(&requests, &first) && is_untold(&requests, &second));
+        assert!(!is_untold(&requests, &TurnId::new()));
+    }
 }

@@ -1177,6 +1177,7 @@ async fn whoever_presses_stop_stops_a_switch_too() {
         assert_eq!(status(), if text == "limit" { "error" } else { "idle" });
         assert_eq!(d.sent(), [format!("claude (null): {text}")]);
         assert_eq!(d.thread().harness.as_str(), CLAUDE);
+        assert!(d.thread().stopped_at_ms.is_some());
     }
 }
 

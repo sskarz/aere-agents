@@ -1645,9 +1645,9 @@ impl ThreadActor {
             message
         };
         let mut message = self.queued(message);
-        if waits && let Some(end) = self.core.last_end(&self.thread.id)? {
+        if waits && let Some(at) = self.core.stopped_at(&self.thread.id)? {
             // Like what they said before they stopped it.
-            message.queued_at_ms = message.queued_at_ms.min(end);
+            message.queued_at_ms = message.queued_at_ms.min(at);
         }
         self.queue.push(message);
         let line = vec![self.queue_now()];
@@ -1656,7 +1656,9 @@ impl ThreadActor {
             return Err(err);
         }
         // Behind what else the person wrote it waits for them.
-        if self.turn.is_none() && !waits && self.queue.iter().all(|m| m.from.is_some()) {
+        if waits {
+            self.core.line_stopped(&self.thread.id);
+        } else if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
             self.core.begin_soon(&self.thread.id);
         }
         Ok(Response::Ok)
@@ -1963,6 +1965,11 @@ impl ThreadActor {
         }
         let was_to = was_changing || was_waiting || was_choosing;
         if was_to {
+            self.thread.stopped_at_ms = Some(now_ms());
+            if let Err(err) = self.save_quietly() {
+                // It is written with the thread's next change.
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "save when it was stopped");
+            }
             self.core.line_stopped(&self.thread.id);
         }
         Ok(was_to)
@@ -5296,8 +5303,15 @@ impl ThreadActor {
         let is_completed = status == TurnStatus::Completed;
         // One that was put away meanwhile stays so.
         let goes_on = (is_completed || is_held) && !self.thread.is_resolved();
-        self.send_next = goes_on && !self.queue.is_empty();
+        let line = &self.queue;
+        let is_stopped = goes_on
+            && !line.is_empty()
+            && (self.core.stays_stopped(&self.thread.id, line)).unwrap_or_default();
+        self.send_next = goes_on && !line.is_empty() && !is_stopped;
         self.turn_ended(status);
+        if is_stopped {
+            self.core.line_stopped(&self.thread.id);
+        }
         if is_completed
             && self.queue.is_empty()
             && let Some(turn_id) = finished_id
