@@ -10,14 +10,14 @@
 //! about to go, and the next one finishes it before anybody can see it.
 
 use crate::forks::harness_display;
-use crate::worktrees::blocking;
+use crate::worktrees::{blocking, slug_or};
 use crate::{Core, CoreResult, agent_env, harness_config, internal, lock, workbenches};
 use loft_git::contents::{self, Contents};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    Deletion, DeletionId, Doomed, ErrorBody, ErrorCode, Event, HarnessId, ItemBody, ItemId, Loses,
-    Project, ProjectId, Response, Takes, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
-    UnsavedCopy, WorkbenchPart,
+    Deletion, DeletionId, Doomed, ErrorBody, ErrorCode, Event, ForkSource, HarnessId, ItemBody,
+    ItemId, Loses, Project, ProjectId, Response, Takes, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace, UnsavedCopy, WorkbenchPart,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -31,6 +31,8 @@ use tokio::time::Instant;
 
 /// Somebody who takes it back at the last moment hears of it a little later.
 pub(crate) const MARGIN: Duration = Duration::from_millis(250);
+/// So long a new daemon waits for what is being deleted.
+const TO_FINISH: Duration = Duration::from_secs(10);
 /// How often an agent that doesn't start is asked to delete its own copies,
 /// once for each start of the daemon.
 const START_TRIES: u32 = 3;
@@ -40,6 +42,9 @@ const MAX_OWED: usize = 300;
 const LOOKS_AT_ONCE: usize = 4;
 const UNCOMMITTED: &str = "has changes that aren't committed";
 const LOOSE: &str = "has files beside the project's folders";
+const HAS_FILES: &str = "has files in it";
+const THREADS: &str = "A thread's copy";
+const CHATS: &str = "A chat's folder";
 
 /// What the person deleted that isn't gone yet.
 #[derive(Default)]
@@ -50,6 +55,8 @@ pub(crate) struct Deleting {
     /// Held while an agent is asked to delete its own copies.
     asks: tokio::sync::Mutex<()>,
     open: Mutex<HashMap<DeletionId, Open>>,
+    /// Told whenever there is no Undo for one any more, and when it is gone.
+    pub closes: Notify,
     /// Those that are being finished.
     going: Mutex<HashMap<DeletionId, Going>>,
     /// Held while a thread goes for good: of two that work in one folder, the
@@ -96,8 +103,25 @@ struct Ending {
     /// The copies the person was told of, by their paths, and what was in
     /// them.
     told: Vec<(String, String)>,
+    /// So many files they were told go with the chat's own folder.
+    #[serde(default)]
+    files: FilesTold,
     /// The agents that they know keep their own copies.
     keepers: Vec<HarnessId>,
+}
+
+/// The files in a chat's own folder, as the person was told of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct FilesTold {
+    count: u32,
+    has_more: bool,
+}
+
+impl FilesTold {
+    fn are_all(self, there: &workbenches::Beside) -> bool {
+        there.files <= self.count && (self.has_more || !there.has_more)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +145,8 @@ struct Saved {
     unsaid: Vec<(String, bool)>,
 }
 
-/// What becomes of the worktrees of threads that are deleted for good.
+/// What becomes of the worktrees of threads that are deleted for good, and of
+/// chats' own folders.
 pub(crate) struct Copies {
     /// `<home>/kept`
     root: PathBuf,
@@ -129,6 +154,7 @@ pub(crate) struct Copies {
     keep: bool,
     /// By path.
     told: HashMap<String, String>,
+    files: FilesTold,
     /// Those that stayed though the person wasn't told so.
     kept: Vec<Kept>,
 }
@@ -172,7 +198,8 @@ impl OwnCopy {
 #[derive(Debug, PartialEq, Eq)]
 struct Kept {
     path: PathBuf,
-    /// After "A thread's copy".
+    what: &'static str,
+    /// After `what`.
     because: String,
     is_problem: bool,
 }
@@ -225,6 +252,14 @@ impl Copies {
         .await;
     }
 
+    /// The same for the folder `dir` that was made for a chat alone, which
+    /// is called `title`.
+    pub(crate) async fn settle_own(&mut self, dir: PathBuf, title: &str) {
+        let (name, files) = (slug_or(title, "chat"), self.files);
+        self.goes(dir.clone(), move |to, _| settle_own(&dir, to, &name, files))
+            .await;
+    }
+
     async fn goes(
         &mut self,
         at: PathBuf,
@@ -245,12 +280,13 @@ impl Copies {
     }
 
     /// What the person hasn't been told, and whether something went wrong.
-    fn notice(&self) -> Option<(String, bool)> {
+    pub(crate) fn notice(&self) -> Option<(String, bool)> {
         let kept = &self.kept;
         let has_problem = kept.iter().any(|one| one.is_problem);
         let first = kept.iter().find(|one| one.is_problem).or(kept.first())?;
         let path = first.path.display();
-        let one = format!("A thread's copy {}, so it's kept in {path}.", first.because);
+        let (what, because) = (first.what, &first.because);
+        let one = format!("{what} {because}, so it's kept in {path}.");
         let more = match kept.len() - 1 {
             0 => String::new(),
             1 => " 1 more is kept too.".to_owned(),
@@ -263,6 +299,7 @@ impl Copies {
 fn stays(path: &Path, because: &str, is_problem: bool) -> Option<Kept> {
     Some(Kept {
         path: path.to_owned(),
+        what: THREADS,
         because: because.to_owned(),
         is_problem,
     })
@@ -368,6 +405,50 @@ fn settle_bench(bench: &Path, parts: &[WorkbenchPart], to: &Path, is_told: bool)
         tracing::warn!(%err, "a deleted thread's folder stays");
         stays(bench, "couldn't be removed", true)
     })
+}
+
+/// A chat's own folder goes with the files that the person was told of. One
+/// with others in it is kept, called `name`.
+fn settle_own(dir: &Path, to: &Path, name: &str, told: FilesTold) -> Option<Kept> {
+    let there = match workbenches::is_real(dir) {
+        true => workbenches::look_beside(dir, &[]),
+        // (Of a link only that itself goes.)
+        false => Ok(workbenches::Beside::default()),
+    };
+    let stays = |path: &Path, because: &str, is_problem| {
+        let kept = stays(path, because, is_problem)?;
+        Some(Kept {
+            what: CHATS,
+            ..kept
+        })
+    };
+    match there {
+        Ok(there) if told.are_all(&there) => {
+            let gone = std::fs::remove_dir_all(dir);
+            let err = gone.err().filter(|_| dir.symlink_metadata().is_ok())?;
+            tracing::warn!(%err, "a deleted chat's folder stays");
+            stays(dir, "couldn't be removed", true)
+        }
+        Ok(there) if there.is_known_to_git => stays(dir, "has a copy that git knows in it", false),
+        Ok(_) => {
+            let kept = place_for(to, name).and_then(|place| {
+                std::fs::rename(dir, &place)?;
+                Ok(place)
+            });
+            match kept {
+                Ok(place) if told == FilesTold::default() => stays(&place, HAS_FILES, false),
+                Ok(place) => stays(&place, "got more files after you were asked", false),
+                Err(err) => {
+                    tracing::warn!(%err, "a deleted chat's folder stays where it is");
+                    stays(dir, "couldn't be moved", true)
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "a deleted chat's folder can't be read");
+            stays(dir, "couldn't be looked through", true)
+        }
+    }
 }
 
 /// Where something called `own` can go in the folder `to`.
@@ -485,7 +566,10 @@ impl Core {
                 loses.working += 1;
             } else if has_left_something {
                 loses.background += 1;
-            } else if thread.is_started() && sessions_of(thread).is_empty() {
+            } else if thread.is_started()
+                && sessions_of(thread).is_empty()
+                && source_of(thread).is_none()
+            {
                 loses.unsaved += 1;
             }
         }
@@ -517,10 +601,12 @@ impl Core {
     pub(crate) async fn look_at_delete(&self, what: &Doomed) -> CoreResult<Takes> {
         let mut doom = self.doom(what)?;
         let copies = self.unsaved_copies(&doom).await?;
+        let files = self.files_that_go(&doom).await?;
         // (git took its time.)
         doom = self.doom(what)?;
         let mut loses = self.loses(&doom)?;
         loses.copies = copies;
+        (loses.files, loses.has_more_files) = (files.count, files.has_more);
         let kept_in = self.kept_dir();
         let home = std::env::home_dir();
         let own = home
@@ -633,6 +719,28 @@ impl Core {
         Ok(copies)
     }
 
+    /// The files in the folder that was made for the chat alone.
+    async fn files_that_go(&self, doom: &Doom) -> CoreResult<FilesTold> {
+        let [chat] = &doom.threads[..] else {
+            return Ok(FilesTold::default());
+        };
+        // (One that is set aside may be gone by the time this one goes.)
+        let others = self.with_store(|s| s.threads())?;
+        let others = others.iter().filter(|other| other.id != chat.id);
+        let Some(own) = self.own_chat_folder(chat, others) else {
+            return Ok(FilesTold::default());
+        };
+        let look = move || match workbenches::is_real(&own) {
+            true => workbenches::look_beside(&own, &[]).unwrap_or_default(),
+            false => workbenches::Beside::default(),
+        };
+        let there = tokio::task::spawn_blocking(look).await.map_err(internal)?;
+        Ok(FilesTold {
+            count: there.files,
+            has_more: there.has_more,
+        })
+    }
+
     // MARK: Deleting
 
     /// `Request::Delete`
@@ -667,6 +775,10 @@ impl Core {
         let project = doom.project.id.clone();
         // One thread's changes always stay.
         let keep = keep || !doom.is_project;
+        let files = FilesTold {
+            count: told.files,
+            has_more: told.has_more_files,
+        };
         let copies = told.copies;
         let copies_kept = copies.iter().filter(|c| keep || c.always_kept).count() as u32;
         let keepers = self.keepers(&doom.threads);
@@ -684,6 +796,7 @@ impl Core {
             folder: today(&doom.project),
             keep,
             told: copies.into_iter().map(|c| (c.path, c.mark)).collect(),
+            files,
             keepers: keepers.clone(),
         };
         let mut events = vec![match &ending.thread {
@@ -712,6 +825,7 @@ impl Core {
         lock(&self.deleting.open).insert(id.clone(), open);
         if let Err(err) = self.commit(events) {
             lock(&self.deleting.open).remove(&id);
+            self.deleting.closes.notify_waiters();
             return Err(err);
         }
         let until = Instant::now() + self.opts().undo_wait + MARGIN;
@@ -793,6 +907,7 @@ impl Core {
             return Err(not_there());
         }
         let open = lock(&self.deleting.open).remove(id).ok_or_else(not_there)?;
+        self.deleting.closes.notify_waiters();
         lock(&self.deleting.leaves).extend(new.clone());
         let (core, id) = (self.clone(), id.clone());
         let back = tokio::spawn(async move {
@@ -938,6 +1053,7 @@ impl Core {
         // (Whoever waits for all of them sees it in one or the other.)
         self.goes(id, &open);
         drop(all);
+        self.deleting.closes.notify_waiters();
         Some(self.no_way_back(id, open))
     }
 
@@ -983,9 +1099,10 @@ impl Core {
             self.finish_deletions(&open.ending.project, Some(&id)).await;
         }
         let (said, _) = self.finish_one(&open.ending).await;
-        lock(&self.deleting.going).remove(&id);
         open.says_gone.send_replace(true);
         self.say_settled(Some(&id), said);
+        lock(&self.deleting.going).remove(&id);
+        self.deleting.closes.notify_waiters();
         let said = self.ask_agents(&open.ending.keepers, false).await;
         self.say_settled(Some(&id), said);
     }
@@ -1012,6 +1129,7 @@ impl Core {
             folder: ending.folder.clone(),
             keep: ending.keep,
             told: ending.told.iter().cloned().collect(),
+            files: ending.files,
             kept: Vec::new(),
         };
         let threads = self.with_store(|s| match &ending.thread {
@@ -1093,6 +1211,7 @@ impl Core {
             folder: today(&doom.project),
             keep: true,
             told: Vec::new(),
+            files: FilesTold::default(),
             keepers: agents.map(|(agent, _)| HarnessId(agent)).collect(),
         };
         // Who needs its folder or its project waits for it.
@@ -1106,6 +1225,7 @@ impl Core {
         lock(&self.deleting.going).insert(id.clone(), going);
         let done = self.goes_at_once(&ending).await;
         lock(&self.deleting.going).remove(&id);
+        self.deleting.closes.notify_waiters();
         says_gone.send_replace(true);
         done?;
         let core = self.clone();
@@ -1144,11 +1264,37 @@ impl Core {
             folder: today(&self.project(project)?),
             keep: true,
             told: HashMap::new(),
+            files: FilesTold::default(),
             kept: Vec::new(),
         })
     }
 
     // MARK: The daemon stops and starts
+
+    /// Another daemon is to take this one's place: what can be taken back
+    /// now can be until its time is over, and what goes then is gone.
+    pub async fn wait_for_undo(&self) {
+        let is_open = || !lock(&self.deleting.open).is_empty() || self.has_chats_to_take_back();
+        let most = self.opts().undo_wait + 2 * MARGIN;
+        // (Who deletes one after the other doesn't keep it from that.)
+        self.wait_while(is_open, most).await;
+        // (Cut short, it might not say where it keeps something.)
+        let is_going = || !lock(&self.deleting.going).is_empty();
+        self.wait_while(is_going, TO_FINISH).await;
+    }
+
+    async fn wait_while(&self, is: impl Fn() -> bool, most: Duration) {
+        let is_over = async {
+            loop {
+                let closes = self.deleting.closes.notified();
+                if !is() {
+                    return;
+                }
+                closes.await;
+            }
+        };
+        let _ = tokio::time::timeout(most, is_over).await;
+    }
 
     /// The daemon stops: nobody can take anything back any more, and the next
     /// one finishes it.
@@ -1232,7 +1378,7 @@ impl Core {
 
     /// What the last daemon left is often finished before a window is there
     /// to hear of it.
-    fn say_to_a_window(&self, said: Option<(String, bool)>) {
+    pub(crate) fn say_to_a_window(&self, said: Option<(String, bool)>) {
         let Some(said) = said else { return };
         let is_heard = self.deleting_saved(|saved| {
             let is_heard = self.deleting.was_seen.load(Ordering::Relaxed);
@@ -1305,6 +1451,15 @@ impl Core {
         self.say_settled(None, said);
     }
 
+    /// A fork has begun, and doesn't need `source` any more: that may be of a
+    /// chat that was deleted.
+    pub(crate) fn source_was_read(self: &Arc<Self>, source: &ForkSource) {
+        if (self.owed_by(&source.harness)).contains(&source.native_session_id) {
+            let core = self.clone();
+            tokio::spawn(async move { core.ask_agents(&[], true).await });
+        }
+    }
+
     /// Ask the agents to delete what they still have of deleted chats. What
     /// the person has to know of that: `told` are those they know keep it.
     /// `is_again`: they were told about all but the last try.
@@ -1317,11 +1472,14 @@ impl Core {
         // Another chat may go on with the same one.
         let threads = self.with_store(|s| s.threads_and_aside()).ok()?;
         let held: HashSet<_> = threads.iter().flat_map(sessions_of).collect();
+        // (That one goes once the fork has read it.)
+        let unread: HashSet<_> = threads.iter().filter_map(source_of).collect();
         let owed = self.deleting_saved(|saved| {
             let before = saved.owed.len();
-            let is_held = |one: &Owed| held.contains(&(one.agent.clone(), one.chat.clone()));
-            saved.owed.retain(|one| !is_held(one));
-            (saved.owed.clone(), saved.owed.len() != before)
+            let of = |one: &Owed| (one.agent.clone(), one.chat.clone());
+            saved.owed.retain(|one| !held.contains(&of(one)));
+            let now = saved.owed.iter().filter(|one| !unread.contains(&of(one)));
+            (now.cloned().collect::<Vec<_>>(), saved.owed.len() != before)
         });
         let mut of_agents: BTreeMap<String, Vec<Owed>> = BTreeMap::new();
         for one in owed {
@@ -1479,6 +1637,12 @@ fn sessions_of(thread: &Thread) -> Vec<(String, String)> {
     all.sort_unstable();
     all.dedup();
     all
+}
+
+/// The agent's chat that `thread` goes on from, as a fork that hasn't begun.
+fn source_of(thread: &Thread) -> Option<(String, String)> {
+    let source = thread.parent.as_ref()?.source.as_ref()?;
+    Some((source.harness.0.clone(), source.native_session_id.clone()))
 }
 
 /// What lies in the workbench of `thread` beside the project's folders.

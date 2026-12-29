@@ -603,14 +603,21 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             .ok_or_else(|| ErrorBody::new(ErrorCode::Unsupported, "web access isn't available"))
     };
     match body {
-        // An upgrade waits for running turns; a user quit doesn't.
-        Request::Shutdown {
-            reason: loft_protocol::ShutdownReason::Upgrade,
-        } if hub.core.is_busy() => Err(ErrorBody::new(
-            ErrorCode::Conflict,
-            "agents are running; the update applies once they're done",
-        )),
         Request::Shutdown { reason } => {
+            // An upgrade waits for running turns, and until nothing can be
+            // taken back any more; a user quit doesn't.
+            if reason == loft_protocol::ShutdownReason::Upgrade {
+                let is_free = || match hub.core.is_busy() {
+                    true => Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "agents are running; the update applies once they're done",
+                    )),
+                    false => Ok(()),
+                };
+                is_free()?;
+                hub.core.wait_for_undo().await;
+                is_free()?;
+            }
             tracing::info!(?reason, "shutdown requested by client");
             let _ = hub.shutdown.send(true);
             Ok(Response::Ok)

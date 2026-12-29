@@ -9,10 +9,12 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ItemBody, ItemStatus, ProjectId, RequestStatus, Response, Thread,
-    ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus, WorktreeBase,
+    ErrorBody, ErrorCode, Event, ForkKind, ItemBody, ItemStatus, ProjectId, RequestStatus,
+    Response, Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus, WorktreeBase,
 };
 use loft_store::now_ms;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -425,6 +427,9 @@ impl Core {
         if let ThreadWorkspace::Worktree { path, branch, base } = &thread.workspace
             && !Path::new(path).exists()
         {
+            // (Deleting it waits for this too.)
+            let _guard = self.worktree_lock.lock().await;
+            self.load_thread(id)?;
             let (repo, dir, b) = (
                 self.repo_of_id(&thread)?,
                 PathBuf::from(path),
@@ -664,11 +669,17 @@ impl Core {
         };
         there(self)?;
         self.stop_thread_actor(id).await?;
+        self.keep_sources_of(id).await;
         // From here on it has no actor that would write it anew.
-        let thread = there(self)?;
+        let _last = self.deleting.last.lock().await;
+        let mut thread = there(self)?;
+        if thread.workspace != ThreadWorkspace::Local {
+            // Its folders may be on their way: they go with it.
+            drop(self.worktree_lock.lock().await);
+            thread = there(self)?;
+        }
         self.commit(self.end_what_ran(id)?)?;
         let project = self.with_store(|s| s.project_even_aside(&thread.project_id))?;
-        let _last = self.deleting.last.lock().await;
         let is_free = !self.shares_folder(&thread)?;
         let others: Vec<Thread> = (self.with_store(|s| s.threads_and_aside())?.into_iter())
             .filter(|other| other.id != *id)
@@ -741,12 +752,11 @@ impl Core {
         // folder: with the last who worked in it. (Nothing makes it anew for
         // one that is archived.)
         let attachments = self.opts().attachments_dir.join(id.as_str());
-        let chats = self.opts().chats_dir.clone();
+        if let Some(own) = self.own_chat_folder(&thread, &others) {
+            copies.settle_own(own, &thread.title).await;
+        }
         let cwd = PathBuf::from(&thread.cwd);
-        let is_own = !others.iter().any(|other| other.cwd == thread.cwd)
-            // (A fork is in the one of the chat it is from.)
-            && (thread.parent.is_some() || cwd.file_name().is_some_and(|n| n == id.as_str()));
-        let own_chat_dir = is_own && cwd.parent().is_some_and(|parent| same_dir(parent, &chats));
+        let is_own = is_made_for(&thread, &others);
         let scratch = self.opts().scratch_dir.clone();
         let own_made_dir = is_own
             && (cwd.parent().and_then(Path::parent)).is_some_and(|above| same_dir(above, &scratch));
@@ -754,9 +764,6 @@ impl Core {
         let _ = blocking(move || {
             let _ = std::fs::remove_dir_all(&attachments);
             crate::pages::capture::delete_all(&of_thread);
-            if own_chat_dir {
-                let _ = std::fs::remove_dir_all(&cwd);
-            }
             // In a project without a folder, what was made there may be all
             // there is of the work: only an empty one goes.
             if own_made_dir {
@@ -776,6 +783,37 @@ impl Core {
         Ok(())
     }
 
+    /// The chat `id` goes for good: its forks that haven't begun keep what
+    /// they need of it.
+    async fn keep_sources_of(self: &Arc<Self>, id: &ThreadId) {
+        let is_from = |t: &Thread| {
+            t.native_session_id.is_none()
+                && (t.parent.as_ref())
+                    .is_some_and(|p| p.thread_id == *id && p.kind == ForkKind::Native)
+        };
+        let forks = self.with_store(|s| s.threads()).unwrap_or_default();
+        for fork in forks.into_iter().filter(is_from) {
+            let keep = self.thread_call(&fork.id, |reply| ThreadCmd::KeepSource { reply });
+            if let Err(err) = keep.await {
+                tracing::warn!(thread = %fork.id, err = %err.message, "it doesn't know what it was forked from");
+            }
+        }
+    }
+
+    /// The folder that was made for `chat` alone, if none of `others` works
+    /// in it.
+    pub(crate) fn own_chat_folder<'a>(
+        &self,
+        chat: &Thread,
+        others: impl IntoIterator<Item = &'a Thread>,
+    ) -> Option<PathBuf> {
+        let cwd = PathBuf::from(&chat.cwd);
+        let is_ours = cwd
+            .parent()
+            .is_some_and(|at| same_dir(at, &self.opts().chats_dir));
+        (is_ours && is_made_for(chat, others)).then_some(cwd)
+    }
+
     /// Delete the archived threads that have been archived for longer than
     /// `threads.delete_archived_after_days` (0 = keep them). Returns how
     /// many went.
@@ -785,23 +823,38 @@ impl Core {
             return 0;
         }
         let cutoff = now_ms() - i64::from(days) * 24 * 60 * 60 * 1000;
-        let expired: Vec<ThreadId> = match self.with_store(|s| s.threads()) {
+        let expired: Vec<(ThreadId, ProjectId)> = match self.with_store(|s| s.threads()) {
             Ok(threads) => threads
                 .into_iter()
                 // Archiving stamps `updated_at_ms`.
                 .filter(|t| t.status == ThreadStatus::Archived && t.updated_at_ms < cutoff)
-                .map(|t| t.id)
+                .map(|t| (t.id, t.project_id))
                 .collect(),
             Err(_) => return 0,
         };
         let mut deleted = 0;
-        for id in expired {
-            match self.delete_thread(&id).await {
-                Ok(_) => deleted += 1,
+        let mut copies: HashMap<ProjectId, Copies> = HashMap::new();
+        for (id, project) in expired {
+            let goes = async {
+                let copies = match copies.entry(project) {
+                    Entry::Occupied(there) => there.into_mut(),
+                    Entry::Vacant(new) => {
+                        let its = self.keeps_copies(new.key())?;
+                        new.insert(its)
+                    }
+                };
+                self.delete_thread_with(&id, copies).await
+            };
+            match goes.await {
+                Ok(()) => deleted += 1,
                 Err(err) => {
                     tracing::warn!(thread = %id.as_str(), err = %err.message, "couldn't delete expired archived thread")
                 }
             }
+        }
+        // Where the files are that nobody was asked about.
+        for copies in copies.values() {
+            self.say_to_a_window(copies.notice());
         }
         if deleted > 0 {
             tracing::info!(deleted, days, "deleted expired archived threads");
@@ -840,6 +893,15 @@ impl Core {
             }
         })
     }
+}
+
+/// Whether the folder `thread` works in has its name, and none of `others`
+/// works there.
+fn is_made_for<'a>(thread: &Thread, others: impl IntoIterator<Item = &'a Thread>) -> bool {
+    let name = Path::new(&thread.cwd).file_name();
+    // (A fork is in the one of the chat it is from.)
+    (thread.parent.is_some() || name.is_some_and(|name| name == thread.id.as_str()))
+        && !others.into_iter().any(|other| other.cwd == thread.cwd)
 }
 
 /// Whether a thread's next message must first make it a worktree: a new

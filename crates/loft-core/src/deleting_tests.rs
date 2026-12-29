@@ -193,6 +193,7 @@ fn a_kept_folder_has_a_name_every_system_takes() {
 fn the_first_problem_is_said_and_the_rest_counted() {
     let kept = |path: &str, is_problem| Kept {
         path: path.into(),
+        what: THREADS,
         because: "couldn't be moved".into(),
         is_problem,
     };
@@ -201,6 +202,7 @@ fn the_first_problem_is_said_and_the_rest_counted() {
         folder: String::new(),
         keep: true,
         told: HashMap::new(),
+        files: FilesTold::default(),
         kept: Vec::new(),
     };
     assert_eq!(copies.notice(), None);
@@ -226,6 +228,8 @@ struct Told {
     takes: Takes,
     /// The chats it was asked to delete.
     asked: Vec<String>,
+    /// The chats it was started to go on from in a new one.
+    forked: Vec<String>,
 }
 
 /// The fake agent, with own copies of its chats.
@@ -236,9 +240,13 @@ impl Harness for Agent {
         HarnessId(HarnessId::FAKE.into())
     }
     fn capabilities(&self) -> Capabilities {
-        FakeHarness.capabilities()
+        Capabilities {
+            native_fork: true,
+            ..FakeHarness.capabilities()
+        }
     }
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        lock(&self.0).forked.extend(cfg.fork_from.clone());
         FakeHarness.open_session(cfg)
     }
     fn keeps_chats(&self) -> bool {
@@ -380,6 +388,34 @@ impl Machine {
         }
         id
     }
+}
+
+/// A fork of `chat` that works in the same folder.
+async fn fork(core: &Arc<Core>, chat: &ThreadId) -> Thread {
+    let fork = Request::ForkThread {
+        thread_id: chat.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    match core.handle(fork).await.unwrap() {
+        Response::Forked { thread, .. } => thread,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A chat outside projects, with a folder of its own.
+async fn own_chat(core: &Arc<Core>) -> Thread {
+    let new = Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+        folder: None,
+        own_copy: false,
+    };
+    let Response::Thread { thread } = core.handle(new).await.unwrap() else {
+        panic!("no chat")
+    };
+    write(core, &thread.id, "hello").await;
+    core.load_thread(&thread.id).unwrap()
 }
 
 async fn write(core: &Arc<Core>, chat: &ThreadId, text: &str) {
@@ -1497,4 +1533,259 @@ async fn what_was_allowed_in_a_project_goes_with_it() {
         assert_eq!(core.files_approved(on, &agent, &brought), is_there);
         assert_eq!(core.setup_approved(on, "make deps"), is_there);
     }
+}
+
+// MARK: What the second reader found
+
+/// A fork reads the chat it is from only with its first message.
+#[tokio::test]
+async fn a_fork_goes_on_from_a_chat_that_is_gone() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let session = core.load_thread(&id).unwrap().native_session_id.unwrap();
+    let first = fork(&core, &id).await;
+    // One of a fork that hasn't begun, and one that never will.
+    let second = fork(&core, &first.id).await;
+    let third = fork(&core, &id).await;
+    let kinds = [&first, &second, &third].map(|t| t.parent.as_ref().unwrap().kind);
+    assert_eq!(kinds, [loft_protocol::ForkKind::Native; 3]);
+    assert_eq!(look_at(&core, &chat(&first.id)).await.loses.unsaved, 0);
+
+    delete(&core, chat(&id), true).await;
+    // Out of sight or gone, it is the same.
+    write(&core, &first.id, "And then?").await;
+    ends(&core, &project).await;
+    write(&core, &second.id, "And then?").await;
+    assert_eq!(
+        lock(&machine.told).forked,
+        [session.clone(), session.clone()]
+    );
+    core.ask_agents(&[], false).await;
+    assert!(machine.asked().is_empty(), "the third may still begin");
+
+    // Also in the next daemon.
+    core.shutdown().await;
+    drop(core);
+    let core = machine.start(FOREVER);
+    core.spawn_deletions().await.unwrap();
+    assert!(machine.asked().is_empty());
+    write(&core, &third.id, "And then?").await;
+    assert_eq!(lock(&machine.told).forked.last(), Some(&session));
+    // Nothing needs it any more.
+    until("the agent is asked", || machine.asked().contains(&session)).await;
+    assert_eq!(machine.asked().len(), 1);
+    let begun = core.load_thread(&third.id).unwrap();
+    assert!(begun.parent.unwrap().source.is_none());
+}
+
+/// One that never begins doesn't keep it for ever.
+#[tokio::test]
+async fn what_only_a_deleted_fork_would_have_read_goes_too() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let session = core.load_thread(&id).unwrap().native_session_id.unwrap();
+    let fork = fork(&core, &id).await;
+    // The first one is still there, and its agent's chat with it.
+    let look = look_at(&core, &chat(&fork.id)).await;
+    assert!(look.keepers.is_empty() && !look.loses.asks());
+    delete(&core, chat(&id), true).await;
+    ends(&core, &project).await;
+    core.ask_agents(&[], false).await;
+    assert!(machine.asked().is_empty());
+    delete(&core, chat(&fork.id), true).await;
+    ends(&core, &project).await;
+    until("the agent is asked", || {
+        machine.asked() == [session.clone()]
+    })
+    .await;
+}
+
+/// The folder made for a chat goes with it, if the person knows what is in
+/// it.
+#[tokio::test]
+async fn files_in_a_chats_own_folder_are_named_before_they_go() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let empty = own_chat(&core).await;
+    let project = empty.project_id.clone();
+    let loses = look_at(&core, &chat(&empty.id)).await.loses;
+    assert_eq!((loses.files, loses.has_more_files), (0, false));
+    delete(&core, chat(&empty.id), true).await;
+    ends(&core, &project).await;
+    assert!(!Path::new(&empty.cwd).exists());
+
+    let named = own_chat(&core).await;
+    let folder = PathBuf::from(&named.cwd);
+    std::fs::create_dir(folder.join("site")).unwrap();
+    std::fs::write(folder.join("notes.md"), "mine").unwrap();
+    std::fs::write(folder.join("site/index.html"), "mine").unwrap();
+    assert_eq!(look_at(&core, &chat(&named.id)).await.loses.files, 2);
+    let deletion = delete(&core, chat(&named.id), true).await;
+    undo(&core, &deletion).await.unwrap();
+    assert!(folder.join("site/index.html").exists());
+    delete(&core, chat(&named.id), true).await;
+    ends(&core, &project).await;
+    assert!(!folder.exists() && !machine.kept().exists());
+
+    // Its agent went on in the background, and made another one.
+    let mut news = core.subscribe();
+    let grows = own_chat(&core).await;
+    std::fs::write(Path::new(&grows.cwd).join("one.txt"), "mine").unwrap();
+    delete(&core, chat(&grows.id), true).await;
+    std::fs::write(Path::new(&grows.cwd).join("two.txt"), "mine").unwrap();
+    ends(&core, &project).await;
+    let (_, said) = settled(&mut news).await;
+    let is_said = "A chat's folder got more files after you were asked, so it's kept in ";
+    assert!(said.starts_with(is_said), "{said}");
+    assert!(!Path::new(&grows.cwd).exists());
+    assert!(machine.kept_at("hello").join("two.txt").exists());
+}
+
+/// Old archived chats go by themselves, but not files that nobody was asked
+/// about.
+#[tokio::test]
+async fn files_of_old_archived_chats_are_kept_and_the_person_is_told_where() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    core.window_listens();
+    let mut news = core.subscribe();
+    let mut old = Vec::new();
+    for file in [None, Some("one.txt"), Some("two.txt")] {
+        let mut chat = own_chat(&core).await;
+        if let Some(file) = file {
+            std::fs::write(Path::new(&chat.cwd).join(file), "mine").unwrap();
+        }
+        chat.status = ThreadStatus::Archived;
+        chat.updated_at_ms = 1;
+        let is_old = Event::ThreadUpdated {
+            thread: chat.clone(),
+        };
+        core.commit(vec![is_old]).unwrap();
+        old.push(chat);
+    }
+    core.config
+        .write()
+        .unwrap()
+        .threads
+        .delete_archived_after_days = 7;
+    assert_eq!(core.delete_expired_archived().await, 3);
+    assert!(old.iter().all(|chat| !Path::new(&chat.cwd).exists()));
+    assert_eq!(machine.all_kept(), ["hello", "hello-2"]);
+    let (_, said) = settled(&mut news).await;
+    assert!(said.starts_with("A chat's folder has files in it, so it's kept in "));
+    assert!(said.ends_with(" 1 more is kept too."), "{said}");
+}
+
+/// A new daemon wouldn't know that this one hadn't said it yet.
+#[tokio::test]
+async fn what_is_kept_is_said_before_another_daemon_takes_over() {
+    let machine = Machine::new();
+    let core = machine.start(Duration::from_millis(100));
+    let mut news = core.subscribe();
+    let grows = own_chat(&core).await;
+    delete(&core, chat(&grows.id), true).await;
+    std::fs::write(Path::new(&grows.cwd).join("one.txt"), "mine").unwrap();
+    core.wait_for_undo().await;
+    let mut has_said = false;
+    while let Ok(new) = news.try_recv() {
+        has_said |=
+            matches!(new, BusMsg::Event(e) if matches!(e.event, Event::DeleteSettled { .. }));
+    }
+    assert!(has_said && !Path::new(&grows.cwd).exists());
+}
+
+/// Whoever lets another daemon take over leaves the person their Undo.
+#[tokio::test]
+async fn an_open_undo_is_waited_for() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let id = machine.chat(&core, &project, "hello").await;
+    let short = Duration::from_millis(100);
+    let is_free = async || {
+        tokio::time::timeout(short, core.wait_for_undo())
+            .await
+            .is_ok()
+    };
+    assert!(is_free().await);
+    let deletion = delete(&core, chat(&id), true).await;
+    assert!(!is_free().await);
+    let wait = tokio::spawn({
+        let core = core.clone();
+        async move { core.wait_for_undo().await }
+    });
+    undo(&core, &deletion).await.unwrap();
+    tokio::time::timeout(HUNG, wait).await.unwrap().unwrap();
+    assert_eq!(listed(&core), std::slice::from_ref(&id));
+    delete(&core, chat(&id), true).await;
+    assert!(!is_free().await);
+    ends(&core, &project).await;
+    assert!(is_free().await);
+}
+
+/// It is gone for good while git still makes its copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_is_being_made_goes_with_its_thread() {
+    let machine = Machine::new();
+    let core = machine.start(FOREVER);
+    let project = machine.project(&core).await;
+    let repo = machine.dir.path().join("work");
+    let (begun, goes_on) = (
+        machine.dir.path().join("begun"),
+        machine.dir.path().join("go"),
+    );
+    std::fs::write(repo.join(".gitattributes"), "*.slow filter=slow\n").unwrap();
+    std::fs::write(repo.join("a.slow"), "one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "slow"]);
+    let waits = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; cat",
+        begun.display(),
+        goes_on.display()
+    );
+    git(&repo, &["config", "filter.slow.smudge", &waits]);
+
+    let id = machine.chat(&core, &project, "").await;
+    let set = Request::SetThreadWorkspace {
+        thread_id: id.clone(),
+        worktree: true,
+        base: None,
+    };
+    core.handle(set).await.unwrap();
+    let send = Request::SendMessage {
+        thread_id: id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    };
+    let sends = tokio::spawn({
+        let core = core.clone();
+        async move { core.handle(send).await }
+    });
+    until("git makes it", || begun.exists()).await;
+    delete(&core, chat(&id), true).await;
+    let over = tokio::spawn({
+        let (core, project) = (core.clone(), project.clone());
+        async move { ends(&core, &project).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&goes_on, "").unwrap();
+    over.await.unwrap();
+    let _ = tokio::time::timeout(HUNG, sends)
+        .await
+        .expect("it is answered");
+    assert!(!is_stored(&core, &id));
+    assert_eq!(worktrees(&repo.to_string_lossy()), 1);
+    let left = std::fs::read_dir(machine.dir.path().join("home/worktrees"));
+    let left = left.into_iter().flatten().flatten();
+    let left: Vec<_> = left
+        .flat_map(|project| std::fs::read_dir(project.path()).into_iter().flatten())
+        .map(|copy| copy.unwrap().file_name())
+        .filter(|name| !name.to_string_lossy().contains(".removing-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
