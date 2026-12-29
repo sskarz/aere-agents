@@ -163,7 +163,7 @@ pub(crate) fn actions() -> Vec<Value> {
     vec![
         tool(
             "device_list",
-            "List the iOS simulators and Android emulators on this computer, and Android phones plugged in (`physical`; the person is asked before one is used): id, name, OS, state (stopped, booting, running), screen size, how a foldable is folded, and whether an agent is using it. When a platform can't run here, says what is missing.",
+            "List the iOS simulators and Android emulators on this computer, and Android phones plugged in (`physical`; below full access the person is asked before one is used): id, name, OS, state (stopped, booting, running), screen size, how a foldable is folded, and whether an agent is using it. When a platform can't run here, says what is missing.",
             json!({}),
             &[],
         ),
@@ -252,7 +252,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_app",
-            "Manage apps on a running device. install: a built app at an absolute path on this computer (an .app folder for an iOS simulator, an .apk for Android). launch, terminate, uninstall: by bundle id (iOS) or package name (Android). open_url: a web address or an app's own link. The person is asked before an app is installed or removed.",
+            "Manage apps on a running device. install: a built app at an absolute path on this computer (an .app folder for an iOS simulator, an .apk for Android). launch, terminate, uninstall: by bundle id (iOS) or package name (Android). open_url: a web address or an app's own link. Below full access the person is asked before an app is installed or removed.",
             with_id(json!({
                 "action": { "type": "string", "enum": ["install", "launch", "terminate", "uninstall", "open_url"] },
                 "path": { "type": "string", "description": "For install." },
@@ -299,7 +299,7 @@ pub(crate) fn actions() -> Vec<Value> {
         ),
         tool(
             "device_permission",
-            "Grant or revoke one of an app's permissions, without its prompt; the person is asked first. permission is the platform's own name: on iOS photos, camera, location, contacts, microphone, calendar, reminders, all…; on Android android.permission.CAMERA (or just CAMERA).",
+            "Grant or revoke one of an app's permissions, without its prompt; below full access the person is asked first. permission is the platform's own name: on iOS photos, camera, location, contacts, microphone, calendar, reminders, all…; on Android android.permission.CAMERA (or just CAMERA).",
             with_id(json!({
                 "app": { "type": "string", "description": "Bundle id (iOS) or package name (Android)." },
                 "permission": { "type": "string" },
@@ -844,7 +844,7 @@ pub fn button(name: &str) -> Option<DeviceButton> {
 }
 
 /// Yes or no: a JSON boolean, or a command line's word for one.
-fn flag(v: &Value) -> Option<bool> {
+pub(crate) fn flag(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => n.as_u64().filter(|n| *n <= 1).map(|n| n == 1),

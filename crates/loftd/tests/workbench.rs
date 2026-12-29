@@ -2333,7 +2333,7 @@ async fn a_secret_goes_into_its_file_and_nowhere_else() {
             let ClientEvent::Event { event, .. } = next(&mut env.rx).await else {
                 continue;
             };
-            heard.push_str(&format!("{event:?}"));
+            heard.push_str(&serde_json::to_string(&event).unwrap());
             let Event::RequestOpened { request } = event.event else {
                 continue;
             };

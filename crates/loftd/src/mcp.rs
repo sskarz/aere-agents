@@ -171,10 +171,10 @@ async fn project_tool(client: &Client, name: String, arguments: Value) -> Value 
 
 /// What every agent is told of these tools. What there is, not how to work:
 /// only what keeps the person safe is an order, and that stands in the tools
-/// themselves, because Codex doesn't show its model these notes.
+/// themselves: Codex's model sees only the beginning of these notes.
 const INSTRUCTIONS: &str = "Aere: `browser_execute` and `browser_act` use this chat's browser \
-tabs, which the person sees and uses too. The person is asked before a site is used for the first \
-time; a no holds for every way to it.";
+tabs, which the person sees and uses too. Below full access the person is asked before a site is \
+used for the first time; a no holds for every way to it.";
 
 async fn write(out: &mut tokio::io::Stdout, v: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(v)?;
@@ -802,12 +802,19 @@ fn target_args(args: &Value) -> Value {
 fn drag_end(end: Option<&Value>) -> Value {
     match end {
         Some(Value::Number(n)) => json!({ "ref_id": n }),
-        Some(Value::String(s)) => match s.trim().trim_start_matches("ref=").parse::<u32>() {
-            Ok(id) => json!({ "ref_id": id }),
-            Err(_) => json!({ "selector": s }),
-        },
+        Some(end @ Value::String(_)) => {
+            let mut id = end.clone();
+            match crate::mcp_groups::fits(&mut id, "integer") {
+                true => json!({ "ref_id": id }),
+                false => json!({ "selector": end }),
+            }
+        }
         Some(object @ Value::Object(_)) => {
-            command("", &target_args(object), &["ref_id", "selector", "x", "y"])
+            let mut object = object.clone();
+            if let Some(id) = object.get_mut("ref") {
+                crate::mcp_groups::fits(id, "integer");
+            }
+            command("", &target_args(&object), &["ref_id", "selector", "x", "y"])
                 .as_object()
                 .map(|m| {
                     let mut m = m.clone();
@@ -974,19 +981,24 @@ fn secret_request(thread: &ThreadId, args: &Value) -> std::result::Result<Reques
             path: path.to_owned(),
         });
     }
-    // Said as `request_secret` takes it.
-    if given("target").is_some() {
-        return parse_secret_request(thread, args);
+    for key in ["target", "path", "env_key", "delete"] {
+        let is_text = |value: &Value| value.is_null() || value.is_string();
+        if !args.get(key).is_none_or(is_text) {
+            return Err(format!("`{key}` has to be text"));
+        }
     }
     let is_env = |path: &str| {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        name.to_ascii_lowercase().starts_with(".env")
+        let name = name.to_ascii_lowercase();
+        name.starts_with(".env.") || name.ends_with(".env")
     };
     let target = match (given("path"), given("env_key")) {
         // The file would hold this one secret and nothing else.
         (Some(path), None) if is_env(path) => {
             return Err("a .env file needs `env_key`, the variable to set in it".to_owned());
         }
+        // Said as `request_secret` takes it.
+        _ if given("target").is_some() => given("target").unwrap_or_default(),
         (None, None) => "ephemeral_file",
         (Some(_), None) => "file",
         (Some(_), Some(_)) => "env_file",
@@ -994,6 +1006,12 @@ fn secret_request(thread: &ThreadId, args: &Value) -> std::result::Result<Reques
     };
     let mut args = args.as_object().cloned().unwrap_or_default();
     args.insert("target".into(), json!(target));
+    if let Some(ttl) = args.get_mut("ttl_seconds")
+        && !ttl.is_null()
+        && !crate::mcp_groups::fits(ttl, "integer")
+    {
+        return Err("`ttl_seconds` has to be a whole number".to_owned());
+    }
     parse_secret_request(thread, &Value::Object(args))
 }
 
@@ -1349,9 +1367,12 @@ mod tests {
         let old = json!({ "label": "Key", "target": "file", "path": "key.txt" });
         assert!(matches!(target(old), SecretTarget::File { .. }));
         assert_eq!(
-            target(json!({ "label": "Key", "ttl_seconds": 900 })),
+            target(json!({ "label": "Key", "ttl_seconds": "900" })),
             SecretTarget::EphemeralFile { ttl_seconds: 900 }
         );
+        // Not one of variables.
+        let envoy = json!({ "label": "Key", "path": ".envoy.yaml" });
+        assert!(matches!(target(envoy), SecretTarget::File { .. }));
         for wrong in [
             json!({}),
             json!("Key"),
@@ -1360,6 +1381,10 @@ mod tests {
             // It would replace every other variable.
             json!({ "label": "Key", "path": "/work/.env" }),
             json!({ "label": "Key", "path": "web\\.env.local" }),
+            json!({ "label": "Key", "path": "config/prod.env" }),
+            json!({ "label": "Key", "path": "/work/.env", "target": "file" }),
+            json!({ "label": "Key", "path": "a.txt", "env_key": 7 }),
+            json!({ "label": "Key", "ttl_seconds": "soon" }),
             json!({ "label": "Key", "target": "env_file", "path": ".env" }),
             json!({ "label": "Key", "env_key": "KEY" }),
             json!({ "delete": "/tmp/a", "label": "Key" }),
@@ -1454,6 +1479,14 @@ mod tests {
         let drag = browser_command("browser_drag", &json!({ "from": 1, "to": "#bin" })).unwrap();
         assert_eq!(drag["from"], json!({ "ref_id": 1 }));
         assert_eq!(drag["to"], json!({ "selector": "#bin" }));
+        for ends in [
+            json!({ "from": "[ref=1]", "to": "ref=2" }),
+            json!({ "from": { "ref": "1" }, "to": "2" }),
+        ] {
+            let drag = browser_command("browser_drag", &ends).unwrap();
+            assert_eq!(drag["from"], json!({ "ref_id": 1 }), "{ends}");
+            assert_eq!(drag["to"], json!({ "ref_id": 2 }), "{ends}");
+        }
         let wait =
             browser_command("browser_wait_for", &json!({ "text": "x", "timeout": 5 })).unwrap();
         assert_eq!(wait["timeout_ms"], 5);
