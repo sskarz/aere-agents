@@ -6,7 +6,7 @@
 //! per project.
 
 use crate::{Core, CoreResult, internal};
-use loft_protocol::{ErrorBody, ErrorCode, ProjectId};
+use loft_protocol::{ErrorBody, ErrorCode, FsRoot, Project, ProjectId, ThreadId};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -56,10 +56,28 @@ impl Core {
         &self,
         project: &ProjectId,
         commands: Vec<String>,
+        thread: Option<&ThreadId>,
     ) -> CoreResult<()> {
-        self.with_store(|s| s.project(project))?
+        let project = self
+            .with_store(|s| s.project(project))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-        self.allow(project.as_str(), commands)
+        let cwd = match thread {
+            Some(thread) if self.is_chats(&project) => {
+                Some(self.root_dir(&FsRoot::Thread(thread.clone()))?)
+            }
+            _ => None,
+        };
+        self.allow(&self.checks_key(&project, cwd.as_deref()), commands)
+    }
+
+    /// What a yes to the checks of a thread in `cwd` is kept under. Chats
+    /// outside projects have nothing in common but that: a yes in one folder
+    /// is none in another.
+    pub(crate) fn checks_key(&self, project: &Project, cwd: Option<&Path>) -> String {
+        match cwd {
+            Some(cwd) if self.is_chats(project) => format!("{} {}", project.id, cwd.display()),
+            _ => project.id.to_string(),
+        }
     }
 
     /// The person allowed `what` under `key`.

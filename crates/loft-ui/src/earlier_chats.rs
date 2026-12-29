@@ -36,6 +36,8 @@ const MOST_WIDTH: f32 = 320.;
 const MOST_HEIGHT: f32 = 380.;
 /// Over the first row and under the last.
 const MARGIN: f32 = 5.;
+/// Under the list, for the sheet's own line.
+const LINES: f32 = 3.;
 /// The room the search field takes.
 const SEARCH: f32 = 40.;
 const TITLE: f32 = 12.5;
@@ -83,6 +85,8 @@ pub(crate) struct EarlierChats {
     is_listed: bool,
     loading: bool,
     error: Option<SharedString>,
+    /// What didn't come is what follows, not the first page.
+    more_failed: bool,
     /// Counts what is asked, so that an answer to an older question is dropped.
     asked: usize,
     /// Pages asked for by this search.
@@ -119,9 +123,11 @@ impl EarlierChats {
                     this.searches_on(cx);
                 }
             }),
-            // Which chat is ticked.
-            cx.observe(&store, |this, _, cx| {
-                if this.is_open {
+            // Another chat is open now, or another one is ticked.
+            cx.observe(&store, |this, store, cx| {
+                if this.is_open && store.read(cx).selected != this.from {
+                    this.closes(cx);
+                } else if this.is_open {
                     cx.notify();
                 }
             }),
@@ -137,6 +143,7 @@ impl EarlierChats {
             is_listed: false,
             loading: false,
             error: None,
+            more_failed: false,
             asked: 0,
             searched: 0,
             opening: None,
@@ -199,6 +206,7 @@ impl EarlierChats {
         }
         self.loading = true;
         self.error = None;
+        self.more_failed = false;
         self.asked += 1;
         let asked = self.asked;
         let body = Request::EarlierChats {
@@ -236,8 +244,14 @@ impl EarlierChats {
             Ok(_) => {}
             Err(err) => {
                 if err.code == ErrorCode::Unsupported {
+                    // (Its clock goes, and the list with it.)
                     self.list_none.insert(self.harness.clone());
+                    self.closes(cx);
+                    let store = self.store.clone();
+                    store.update(cx, |store, cx| store.toast_error(err.message, cx));
+                    return;
                 }
+                self.more_failed = more;
                 self.error = Some(err.message.into());
             }
         }
@@ -282,8 +296,10 @@ impl EarlierChats {
     fn rows_now(&self, cx: &App) -> Vec<Row> {
         let agent = harness_name(&self.harness);
         let mut rows = vec![Row::Margin, Row::Heading];
-        if let Some(error) = &self.error {
-            rows.extend([Row::Note(error.clone()), Row::Press(Press::Again)]);
+        let error = (self.error.iter())
+            .flat_map(|error| [Row::Note(error.clone()), Row::Press(Press::Again)]);
+        if self.error.is_some() && !self.more_failed {
+            rows.extend(error);
         } else if !self.is_listed {
             rows.push(Row::Note(format!("Asking {agent} for its chats…").into()));
         } else {
@@ -297,7 +313,9 @@ impl EarlierChats {
                 rows.push(Row::Note(none.into()));
             }
             rows.extend(found.into_iter().map(Row::Chat));
-            if self.next.is_some() {
+            if self.error.is_some() {
+                rows.extend(error);
+            } else if self.next.is_some() {
                 rows.push(Row::Press(Press::More));
             }
         }
@@ -416,13 +434,15 @@ impl EarlierChats {
     fn picks(&mut self, row: usize, cx: &mut Context<Self>) {
         match self.rows.get(row) {
             Some(Row::Chat(ix)) => self.reopens(self.chats[*ix].clone(), cx),
-            Some(Row::Press(Press::More)) => self.load(true, cx),
-            Some(Row::Press(Press::Again)) => {
-                self.is_listed = false;
-                self.load(false, cx);
-            }
+            Some(Row::Press(press)) => self.presses(*press, cx),
             _ => {}
         }
+    }
+
+    fn presses(&mut self, press: Press, cx: &mut Context<Self>) {
+        let more = press == Press::More || self.more_failed;
+        self.is_listed &= more;
+        self.load(more, cx);
     }
 
     /// It goes on here: the chat it is already, or a new one with what was said in it.
@@ -638,6 +658,7 @@ impl EarlierChats {
                 note_line.into_any_element()
             }
             Row::Press(press) => {
+                let press = *press;
                 let said = match press {
                     Press::More if self.loading => "Loading…",
                     Press::More => "Show more",
@@ -658,7 +679,7 @@ impl EarlierChats {
                             .child(said),
                     )
                     .claims_press()
-                    .on_click(cx.listener(move |this, _, _, cx| this.picks(row, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.presses(press, cx)))
                     .into_any_element()
             }
             Row::Chat(ix) => {
@@ -705,11 +726,15 @@ impl EarlierChats {
                             .child(detail)
                     }))
                     .when(!is_on, |d| {
+                        // (Not by its row: a click is of the list that was drawn.)
+                        let chat = chat.clone();
                         d.cursor_pointer()
                             .hover(|d| d.bg(p.hover))
                             .rounded(px(6.))
                             .claims_press()
-                            .on_click(cx.listener(move |this, _, _, cx| this.picks(row, cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reopens(chat.clone(), cx);
+                            }))
                     });
                 let (list, chat) = (cx.entity(), chat.clone());
                 line.context_menu(move |menu, _, cx| Self::row_menu(&list, &chat, menu, cx))
@@ -730,20 +755,16 @@ impl Render for EarlierChats {
         let search = div()
             .relative()
             .mx(px(8.))
-            .overflow_hidden()
-            .when(!is_typed, |d| d.h_0())
+            .when(!is_typed, |d| d.h_0().overflow_hidden())
             .when(is_typed, |d| {
                 d.mt(px(8.))
                     .mb(px(SEARCH - 38.))
                     .h(px(30.))
-                    .child(ink::outline(Corners::Card, p.foreground))
+                    .flex()
+                    .items_center()
+                    .child(ink::outline(Corners::Row, p.foreground))
             })
-            .child(
-                Input::new(&self.search)
-                    .appearance(false)
-                    .small()
-                    .h(px(30.)),
-            );
+            .child(Input::new(&self.search).appearance(false).small());
         let list = v_virtual_list(
             cx.entity(),
             "earlier-chats",
@@ -775,7 +796,16 @@ impl Render for EarlierChats {
             }))
             .child(ink::sheet(p.foreground, &p))
             .child(search)
-            .child(div().relative().w_full().h(px(height)).child(list))
+            // (Within the sheet's lines.)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(height - LINES))
+                    .mb(px(LINES))
+                    .overflow_hidden()
+                    .child(list),
+            )
     }
 }
 
@@ -904,7 +934,11 @@ impl WorkspaceView {
             .ghost()
             .size(px(28.))
             .tooltip("Earlier chats")
-            .icon(Icon::new(IconName::Clock).text_color(p.foreground));
+            .icon(
+                Icon::new(IconName::Clock)
+                    .size(px(16.))
+                    .text_color(p.foreground),
+            );
         #[cfg(all(test, feature = "test-support"))]
         let trigger = trigger.debug_selector(|| "earlier chats".into());
         let keys = gpui_kit::Focusable::focus_handle(earlier.search.read(cx), cx);
@@ -939,7 +973,11 @@ impl WorkspaceView {
         };
         let (id, harness) = (thread.id.clone(), thread.harness.clone());
         let earlier = &self.earlier_chats;
-        earlier.update(cx, |list, cx| list.opens(harness, id, window, cx));
+        earlier.update(cx, |list, cx| {
+            // (`/resume`: a newer version of it may list them.)
+            list.list_none.remove(&harness);
+            list.opens(harness, id, window, cx);
+        });
         cx.notify();
     }
 
@@ -962,12 +1000,20 @@ impl WorkspaceView {
     }
 }
 
-/// Whether `typed` is what this agent's terminal calls opening an earlier chat.
-pub(crate) fn is_resume_command(harness: &str, typed: &str) -> bool {
+/// Whether `typed` is what this agent's terminal calls opening an earlier
+/// chat, whatever follows. A command the agent has itself, among `own`, is
+/// its own, and so are the other names for that one.
+pub(crate) fn is_resume_command(harness: &str, typed: &str, own: &[String]) -> bool {
+    let word = typed.split_whitespace().next();
+    let Some(word) = word.and_then(|word| word.strip_prefix('/')) else {
+        return false;
+    };
+    let names = names(harness);
+    let is_own = |name: &str| own.iter().any(|own| own.eq_ignore_ascii_case(name));
     !crate::host::IS_WEB
-        && names(harness)
-            .iter()
-            .any(|name| typed == format!("/{name}"))
+        && names.iter().any(|name| word.eq_ignore_ascii_case(name))
+        && !is_own(word)
+        && !is_own(names[0])
 }
 
 /// What the agent's own terminal calls it, the one that is shown first.
@@ -1096,11 +1142,25 @@ mod tests {
             ("codex", "/resume"),
             ("opencode", "/sessions"),
             ("antigravity", "/switch"),
+            ("codex", "/Resume yesterday's"),
         ] {
-            assert!(is_resume_command(agent, typed), "{agent} {typed}");
+            assert!(is_resume_command(agent, typed, &[]), "{agent} {typed}");
         }
-        assert!(!is_resume_command("codex", "/continue"));
-        assert!(!is_resume_command("copilot", "/resume"));
+        for (agent, typed) in [
+            ("codex", "/continue"),
+            ("codex", "/resumes"),
+            ("codex", "resume"),
+            ("codex", ""),
+            ("copilot", "/resume"),
+        ] {
+            assert!(!is_resume_command(agent, typed, &[]), "{agent} {typed}");
+        }
+        // The agent has one of that name itself.
+        let own = ["compact".into(), "resume".into()];
+        assert!(!is_resume_command("claude", "/resume", &own));
+        assert!(!is_resume_command("claude", "/continue", &own));
+        assert!(is_resume_command("opencode", "/sessions", &own));
+        assert!(!is_resume_command("opencode", "/resume", &own));
         assert_eq!(resume_command_info("opencode").unwrap().name, "sessions");
         assert!(resume_command_info("copilot").is_none());
     }

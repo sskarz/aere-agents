@@ -118,6 +118,10 @@ impl Harness for CodexHarness {
         earlier::list(&program(env, binary)?, env, after)
     }
 
+    fn goes_on_elsewhere(&self) -> bool {
+        true
+    }
+
     fn earlier_chat(
         &self,
         env: &std::collections::HashMap<String, String>,

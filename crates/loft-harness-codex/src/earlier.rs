@@ -5,7 +5,7 @@
 
 use crate::{Call, translate, with_app_server};
 use anyhow::Result;
-use loft_harness::earlier::{Gone, MOST_ITEMS, Past, chat, page};
+use loft_harness::earlier::{Gone, MOST_BYTES, MOST_ITEMS, Past, Said, chat, page};
 use loft_protocol::EarlierPage;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ pub(crate) fn read(binary: &Path, env: &HashMap<String, String>, id: &str) -> Re
 
 fn talk(server: &mut Call, id: &str) -> Result<Past> {
     // The newest first, and no more than are kept.
-    let (mut turns, mut count, mut cut) = (Vec::new(), 0, false);
+    let (mut turns, mut count, mut bytes, mut cut) = (Vec::new(), 0, 0, false);
     let mut params = json!({ "threadId": id, "limit": TURNS_ON_A_PAGE, "itemsView": "full",
         "sortDirection": "desc" });
     loop {
@@ -64,15 +64,16 @@ fn talk(server: &mut Call, id: &str) -> Result<Past> {
         };
         let is_last = some.is_empty();
         for turn in some {
-            let said = translate::said_in(&turn);
+            let mut said = translate::said_in(&turn);
             count += said.len();
+            bytes += said.iter_mut().map(Said::fit).sum::<usize>();
             turns.push(said);
         }
         let next = answer["nextCursor"].take();
         if is_last || !next.is_string() || next == params["cursor"] {
             break;
         }
-        if count >= MOST_ITEMS {
+        if count >= MOST_ITEMS || bytes >= MOST_BYTES {
             cut = true;
             break;
         }
@@ -202,8 +203,36 @@ mod tests {
         assert!(!past.is_cut());
         assert_eq!(texts(past), ["1", "2", "3", "4"]);
         let asked = asked(&program);
-        assert_eq!(asked[0]["params"]["threadId"], "id");
-        assert_eq!(asked[1]["params"]["cursor"], "c");
+        let mut params = asked[0]["params"].clone();
+        assert_eq!(
+            (&params["threadId"], &params["cursor"]),
+            (&json!("id"), &Value::Null)
+        );
+        assert_eq!(params["sortDirection"], "desc");
+        params["cursor"] = "c".into();
+        assert_eq!(asked[1]["params"], params);
+        assert_eq!(asked.len(), 2);
+    }
+
+    #[test]
+    fn a_chat_that_says_the_same_place_again_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = json!({ "result": { "data": [turn("1")], "nextCursor": "c" } });
+        let program = stand_in(dir.path(), &[part.clone(), part.clone(), part]);
+        read(&program, &env(), "id").unwrap();
+        assert_eq!(asked(&program).len(), 2);
+    }
+
+    #[test]
+    fn no_more_of_a_long_chat_is_asked_for_than_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns: Vec<Value> = (0..MOST_ITEMS + 1).map(|n| turn(&n.to_string())).collect();
+        let part = json!({ "result": { "data": turns, "nextCursor": "c" } });
+        let program = stand_in(dir.path(), &[part.clone(), part]);
+        let past = read(&program, &env(), "id").unwrap();
+        assert!(past.is_cut());
+        assert_eq!(texts(past).last().unwrap(), "0");
+        assert_eq!(asked(&program).len(), 1);
     }
 
     #[test]

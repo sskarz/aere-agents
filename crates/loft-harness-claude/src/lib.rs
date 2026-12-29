@@ -149,6 +149,10 @@ impl Harness for ClaudeHarness {
         earlier::list(env, after)
     }
 
+    fn goes_on_elsewhere(&self) -> bool {
+        true
+    }
+
     fn earlier_chat(
         &self,
         env: &std::collections::HashMap<String, String>,

@@ -1,14 +1,18 @@
 // Added for Aere Agents.
 use super::*;
 use crate::CoreOptions;
-use crate::tests::{git, thread_snapshot, wait_for};
+use crate::tests::{git, thread_snapshot, verify_asks, wait_for};
 use loft_harness::brought::Finder;
 use loft_harness::fake::FakeHarness;
 use loft_harness::{Brought, Capabilities, ProjectFiles, SessionConfig, SessionHandle, ToolImage};
-use loft_protocol::{DecisionKind, FsRoot, Request};
+use loft_protocol::{DecisionKind, Event, FsRoot, Request};
 use loft_store::Store;
 use serde_json::json;
 use std::sync::Mutex;
+
+/// What a session goes on with, and where.
+/// And whether it is told that its mode is nobody's pick.
+type Began = (Option<String>, PathBuf, bool);
 
 /// An agent that keeps chats, each with what was said in it.
 #[derive(Default, Clone)]
@@ -17,8 +21,21 @@ struct Keeper {
     said: Arc<Mutex<Vec<Said>>>,
     /// Reading one starts its program in the chat's folder.
     runs_there: bool,
-    /// How each of its sessions began: what it goes on with, and where.
-    sessions: Arc<Mutex<Vec<(Option<String>, PathBuf)>>>,
+    /// Its chats don't go on in another folder.
+    stays: bool,
+    /// How each of its sessions began.
+    sessions: Arc<Mutex<Vec<Began>>>,
+    /// Those that read a chat wait here for each other.
+    meet: Option<Arc<std::sync::Barrier>>,
+    /// Listing fails, and why.
+    fails: Arc<Mutex<Option<Fails>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Fails {
+    ListsNone,
+    Slow,
+    Ended,
 }
 
 impl Harness for Keeper {
@@ -46,6 +63,14 @@ impl Harness for Keeper {
         _: Option<PathBuf>,
         after: Option<&str>,
     ) -> anyhow::Result<EarlierPage> {
+        if let Some(fails) = *self.fails.lock().unwrap() {
+            use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+            return Err(match fails {
+                Fails::ListsNone => ListsNone.into(),
+                Fails::Slow => anyhow::Error::from(Timeout).context("asking"),
+                Fails::Ended => anyhow::Error::from(Disconnected).context("the agent ended"),
+            });
+        }
         let chats = self.chats.lock().unwrap().clone();
         let from: usize = after.map_or(0, |after| after.parse().unwrap());
         let next = (from + 3 < chats.len()).then(|| (from + 3).to_string());
@@ -61,6 +86,9 @@ impl Harness for Keeper {
         _: &Path,
         _: ProjectFiles,
     ) -> anyhow::Result<Past> {
+        if let Some(meet) = &self.meet {
+            meet.wait();
+        }
         anyhow::ensure!(id != "broken", "its file can't be read.");
         if id == "gone" {
             return Err(Gone.into());
@@ -71,12 +99,16 @@ impl Harness for Keeper {
         Ok(past)
     }
 
+    fn goes_on_elsewhere(&self) -> bool {
+        !self.stays
+    }
+
     fn reads_earlier_chats_in_their_folder(&self) -> bool {
         self.runs_there
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
-        let began = (cfg.resume.clone(), cfg.cwd.clone());
+        let began = (cfg.resume.clone(), cfg.cwd.clone(), cfg.left_mode);
         self.sessions.lock().unwrap().push(began);
         FakeHarness.open_session(cfg)
     }
@@ -294,7 +326,7 @@ async fn a_chat_opens_with_what_was_said_and_goes_on_in_its_session() {
     })
     .await;
     let sessions = bench.agent.sessions.lock().unwrap().clone();
-    assert_eq!(sessions, [(Some("a".into()), folder)]);
+    assert_eq!(sessions, [(Some("a".into()), folder, true)]);
     // What was there before isn't said to the agent again.
     let items = bench.items(&thread);
     assert_eq!(text(&items[5]), "Go on");
@@ -307,7 +339,11 @@ async fn a_chat_opens_with_what_was_said_and_goes_on_in_its_session() {
 
 #[tokio::test]
 async fn a_chat_that_is_here_already_is_opened_and_not_made_twice() {
-    let bench = Bench::new(Keeper::default());
+    // Both read it before either has it here.
+    let bench = Bench::new(Keeper {
+        meet: Some(Arc::new(std::sync::Barrier::new(2))),
+        ..Default::default()
+    });
     bench.keeps("a", "Login page", "site");
     bench.says([person("Fix it")]);
     bench.page(None).await;
@@ -435,9 +471,11 @@ async fn what_we_asked_is_no_chat_and_a_chats_own_folder_says_nothing() {
         (format!("/a/aere-agent-chat-{id}/site"), false),
         ("/chats/site".into(), false),
         (format!("/chats/{id}"), true),
+        (format!("/a/aere-agent-chat-{id}"), false),
+        (format!("/tmp/aere-agent-chat-{id}"), true),
     ] {
         assert_eq!(
-            is_own_folder(Path::new(&folder), Path::new("/chats")),
+            is_own_folder(Path::new(&folder), &["/chats".into(), "/tmp".into()]),
             own,
             "{folder}"
         );
@@ -465,6 +503,27 @@ async fn a_folder_that_is_gone() {
         assert!(expected.is_dir() && !folder.exists());
         assert_eq!(thread.native_session_id.as_deref(), Some(id));
     }
+}
+
+#[tokio::test]
+async fn a_chat_that_cant_go_on_elsewhere_is_a_new_one() {
+    let bench = Bench::new(Keeper {
+        stays: true,
+        ..Default::default()
+    });
+    bench.says([person("Hello")]);
+    let site = bench.keeps("a", "Site", "site");
+    bench.keeps("b", "Shop", "shop");
+    std::fs::remove_dir(site).unwrap();
+    bench.page(None).await;
+    let thread = bench.open("a").await.unwrap();
+    assert_eq!(
+        text(&bench.items(&thread)[0]),
+        "Couldn't reopen that chat: the folder it ran in can't be found. This is a new one."
+    );
+    assert_eq!(thread.native_session_id, None);
+    let thread = bench.open("b").await.unwrap();
+    assert_eq!(text(&bench.items(&thread)[0]), "Hello");
 }
 
 #[tokio::test]
@@ -536,6 +595,138 @@ async fn an_agent_isnt_started_among_files_nobody_allowed() {
     assert_eq!(text(&bench.items(&other)[0]), "Hello");
     let elsewhere = bench.open("c").await.unwrap();
     assert_ne!(text(&bench.items(&elsewhere)[0]), "Hello");
+    bench.send(&elsewhere).await;
+    wait_for(&bench.core, &elsewhere.id, |thread, _| {
+        thread.status == loft_protocol::ThreadStatus::WaitingApproval
+    })
+    .await;
+}
+
+/// Chats outside projects have a folder each, and a yes to one's checks is
+/// for that one.
+#[tokio::test]
+async fn a_yes_to_a_folders_checks_holds_only_there() {
+    let bench = Bench::new(Keeper::default());
+    for (id, folder) in [("a", "one"), ("b", "one"), ("c", "two")] {
+        let config = bench.keeps(id, id, folder).join(".agentloft");
+        std::fs::create_dir_all(&config).unwrap();
+        let check = "[[verify]]\nname = 'Test'\ncommand = 'echo ok'\n";
+        std::fs::write(config.join("config.toml"), check).unwrap();
+    }
+    bench.page(None).await;
+    let first = bench.open("a").await.unwrap();
+    let other = bench.open("b").await.unwrap();
+    let elsewhere = bench.open("c").await.unwrap();
+    for thread in [&first, &other, &elsewhere] {
+        assert_eq!(verify_asks(&bench.core, thread, None).await, ["echo ok"]);
+    }
+    let yes = Request::AllowCommands {
+        project_id: first.project_id.clone(),
+        commands: vec!["echo ok".into()],
+        thread_id: Some(first.id.clone()),
+    };
+    bench.core.handle(yes).await.unwrap();
+    assert!(verify_asks(&bench.core, &first, None).await.is_empty());
+    assert!(verify_asks(&bench.core, &other, None).await.is_empty());
+    assert_eq!(
+        verify_asks(&bench.core, &elsewhere, None).await,
+        ["echo ok"]
+    );
+}
+
+#[tokio::test]
+async fn a_chat_nobody_named_is_called_by_its_first_message() {
+    let bench = Bench::new(Keeper::default());
+    bench.keeps("a", "", "site");
+    bench.says([
+        reply("Hi", 1_000),
+        person("Please fix the login page"),
+        person("And now?"),
+    ]);
+    bench.page(None).await;
+    let thread = bench.open("a").await.unwrap();
+    assert_eq!(
+        thread.title,
+        first_words::title("Please fix the login page")
+    );
+    assert_ne!(thread.title, "New thread");
+}
+
+#[tokio::test]
+async fn a_chat_with_more_than_is_kept_says_so() {
+    let bench = Bench::new(Keeper::default());
+    bench.keeps("a", "Long", "site");
+    let most = loft_harness::earlier::MOST_ITEMS;
+    bench.says((0..=most).map(|n| person(&n.to_string())));
+    bench.page(None).await;
+    let thread = bench.open("a").await.unwrap();
+    let items = bench.core.with_store(|s| s.items(&thread.id)).unwrap();
+    assert_eq!(items.len(), most + 1);
+    let first: Vec<_> = items.iter().take(2).map(text).collect();
+    assert_eq!(first, ["The beginning of this chat isn't shown here.", "1"]);
+}
+
+#[tokio::test]
+async fn an_agent_that_doesnt_list_them_says_why() {
+    let bench = Bench::new(Keeper::default());
+    for (fails, code, why) in [
+        (
+            Fails::ListsNone,
+            ErrorCode::Unsupported,
+            "Fake doesn't list its earlier chats.",
+        ),
+        (
+            Fails::Slow,
+            ErrorCode::Harness,
+            "Fake didn't answer in time. Try again, or check it's signed in.",
+        ),
+        (
+            Fails::Ended,
+            ErrorCode::Harness,
+            "Couldn't get the chats: the agent ended",
+        ),
+    ] {
+        *bench.agent.fails.lock().unwrap() = Some(fails);
+        let list = Request::EarlierChats {
+            harness: bench.agent.id(),
+            after: None,
+        };
+        let refused = bench.core.handle(list).await.unwrap_err();
+        assert_eq!(refused.code, code);
+        // (The last one goes on as the standard library says it.)
+        assert!(refused.message.starts_with(why), "{}", refused.message);
+    }
+}
+
+/// Another window may be further down the list.
+#[tokio::test]
+async fn what_was_listed_stays_when_the_list_begins_again() {
+    let bench = Bench::new(Keeper::default());
+    for n in 0..5 {
+        bench.keeps(&n.to_string(), "Chat", "site");
+    }
+    let first = bench.page(None).await;
+    bench.page(first.next.as_deref()).await;
+    bench.page(None).await;
+    assert!(bench.open("4").await.is_ok());
+}
+
+#[tokio::test]
+async fn chats_removed_with_their_project_dont_come_back() {
+    let bench = Bench::new(Keeper::default());
+    let site = bench.keeps("a", "Login page", "site");
+    let mut thread = crate::tests::new_thread(&bench.core, &site).await;
+    thread.native_session_id = Some("a".into());
+    let event = Event::ThreadUpdated {
+        thread: thread.clone(),
+    };
+    bench.core.commit(vec![event]).unwrap();
+    assert_eq!(bench.titles().await.len(), 1);
+    let remove = Request::RemoveProject {
+        project_id: thread.project_id,
+    };
+    bench.core.handle(remove).await.unwrap();
+    assert_eq!(bench.titles().await, [""; 0]);
 }
 
 #[tokio::test]
@@ -589,6 +780,42 @@ async fn a_chat_in_the_home_folder_doesnt_show_the_apps_own_files() {
             .file_for_remote(&path.to_string_lossy())
             .is_some()
     };
-    assert!(shown(&bench.dir.join("notes.txt")));
+    // Nor does that one chat open all of the person's home to a browser
+    // elsewhere: what is under it isn't the chat's alone.
+    assert!(!shown(&bench.dir.join("notes.txt")));
+    assert!(!shown(&key));
+    let policy = crate::RemotePolicy {
+        allow_terminal: false,
+        allow_browser: true,
+    };
+    let is_open = |root: &FsRoot| {
+        let list = Request::ListDir {
+            root: root.clone(),
+            rel_path: String::new(),
+        };
+        let write = Request::WriteFile {
+            root: root.clone(),
+            rel_path: ".profile".into(),
+            content: "run me".into(),
+        };
+        let checks = [list, write].map(|req| bench.core.check_remote(&req, &policy).is_ok());
+        assert_eq!(checks[0], checks[1]);
+        checks[0]
+    };
+    assert!(!is_open(&root));
+    // Nor by another way to it.
+    bench.keeps("up", "Up", "x/..");
+    let site = bench.keeps("b", "Site", "site");
+    std::fs::write(site.join("page.html"), "mine").unwrap();
+    bench.page(None).await;
+    let up = bench.open("up").await.unwrap();
+    assert!(!is_open(&FsRoot::Thread(up.id)) && !shown(&bench.dir.join("notes.txt")));
+    let thread = bench.open("b").await.unwrap();
+    assert!(shown(&site.join("page.html")));
+    assert!(is_open(&FsRoot::Thread(thread.id)));
+    // Unless it is a project of theirs.
+    let home = bench.dir.to_string_lossy().into_owned();
+    bench.core.add_project(home, None).unwrap();
+    assert!(is_open(&root) && shown(&bench.dir.join("notes.txt")));
     assert!(!shown(&key));
 }

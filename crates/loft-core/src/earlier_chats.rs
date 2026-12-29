@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// So many of each agent's are known at a time, the ones listed last.
+/// So many of each agent's are known at a time.
 const MOST_LISTED: usize = 20_000;
 /// So many names and hidden ones are kept of each agent, the newest.
 const MOST_KEPT: usize = 10_000;
@@ -31,7 +31,7 @@ const OWN_FOLDER: &str = "aere-agent-chat-";
 
 #[derive(Default)]
 pub(crate) struct EarlierChats {
-    /// What each agent listed since its first page was asked for.
+    /// What each agent listed.
     listed: HashMap<HarnessId, HashMap<String, EarlierChat>>,
     /// `None` until the file was read.
     ours: Option<HashMap<HarnessId, Ours>>,
@@ -111,7 +111,7 @@ impl Core {
                 }
                 why
             })?;
-            core.as_shown(&harness, page, after.is_none())
+            core.as_shown(&harness, page)
         };
         tokio::task::spawn_blocking(list).await.map_err(internal)?
     }
@@ -135,18 +135,13 @@ impl Core {
     }
 
     /// What the agent listed as the person sees it, and remembered.
-    fn as_shown(
-        &self,
-        harness: &HarnessId,
-        mut page: EarlierPage,
-        is_first: bool,
-    ) -> CoreResult<EarlierPage> {
+    fn as_shown(&self, harness: &HarnessId, mut page: EarlierPage) -> CoreResult<EarlierPage> {
         let threads = self.with_store(|s| s.threads())?;
         let here: HashMap<&str, &Thread> = (threads.iter())
             .filter_map(|thread| Some((session_of(thread, harness)?, thread)))
             .collect();
         let asks = self.asks_dirs();
-        let chats_dir = self.opts().chats_dir.clone();
+        let places = self.places_of_own_folders();
         let file = self.earlier_chats_file();
         let mut kept = lock(&self.earlier_chats);
         let kept = &mut *kept;
@@ -163,7 +158,7 @@ impl Core {
             {
                 return false;
             }
-            chat.own_folder = folder.is_some_and(|folder| is_own_folder(folder, &chats_dir));
+            chat.own_folder = folder.is_some_and(|folder| is_own_folder(folder, &places));
             let thread = here.get(chat.id.as_str());
             chat.thread = thread.map(|thread| thread.id.clone());
             let ours = (thread.map(|thread| thread.title.as_str()))
@@ -177,11 +172,11 @@ impl Core {
             true
         });
         let listed = kept.listed.entry(harness.clone()).or_default();
-        if is_first {
+        // (Not with each first page: another window may be further down.)
+        if listed.len() + page.chats.len() > MOST_LISTED {
             listed.clear();
         }
-        let room = MOST_LISTED.saturating_sub(listed.len());
-        listed.extend((page.chats.iter().take(room)).map(|chat| (chat.id.clone(), chat.clone())));
+        listed.extend((page.chats.iter()).map(|chat| (chat.id.clone(), chat.clone())));
         Ok(page)
     }
 
@@ -299,25 +294,26 @@ impl Core {
         if !folder.is_absolute() {
             return None;
         }
-        if !folder.exists() && self.makes_folders_in(folder.parent()?) && chat.own_folder {
-            let _ = loft_config::private_dir(&folder);
+        // (In the temporary folder somebody else may have made it.)
+        let temp = std::env::temp_dir();
+        let temp = [loft_config::canonicalize(&temp).ok(), Some(temp)];
+        let is_in_temp = || temp.iter().flatten().any(|t| folder.parent() == Some(t));
+        if chat.own_folder && (!folder.exists() || is_in_temp()) {
+            loft_config::private_dir(&folder).ok()?;
         }
         folder.is_dir().then_some(folder)
     }
 
-    /// Whether chats' own folders are made in `parent`, by us or by today's
-    /// app.
-    fn makes_folders_in(&self, parent: &Path) -> bool {
+    /// Where chats' own folders are made, by us or by today's app.
+    fn places_of_own_folders(&self) -> Vec<PathBuf> {
         let env = self.env();
         let home = env.get("HOME").map(PathBuf::from);
         let homes = home
             .iter()
             .flat_map(|home| [home.join(".aere/chats"), home.join(".aere-dev/chats")]);
-        let mut places = homes.chain([std::env::temp_dir(), self.opts().chats_dir.clone()]);
-        let real =
-            |path: &Path| loft_config::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let parent = real(parent);
-        places.any(|place| real(&place) == parent)
+        let places = homes.chain([std::env::temp_dir(), self.opts().chats_dir.clone()]);
+        let both = |place: PathBuf| [loft_config::canonicalize(&place).ok(), Some(place)];
+        places.flat_map(both).flatten().collect()
     }
 
     /// What was said in the chat. Blocking.
@@ -328,6 +324,10 @@ impl Core {
         chat: &EarlierChat,
         folder: Option<&Path>,
     ) -> anyhow::Result<Told> {
+        anyhow::ensure!(
+            folder.is_some() || agent.goes_on_elsewhere(),
+            "the folder it ran in can't be found"
+        );
         let mut files = loft_harness::ProjectFiles::BringNothing;
         // Its program runs for that: not where the person would be asked
         // first what the folder's files may start.
@@ -362,6 +362,12 @@ impl Core {
         let agent = crate::forks::harness_display(&harness);
         let project = self.chats_project()?;
         let title = Some(chat.title.clone()).filter(|title| !title.is_empty());
+        // Nobody names it later: its first message was long ago.
+        let title = title.or_else(|| match &past {
+            Ok(Told::Past(past)) => Some(first_words::title(past.first_message()?)),
+            _ => None,
+        });
+        let title = title.filter(|title| !title.is_empty());
         let mut thread = self.new_thread(ThreadId::new(), &project, harness.clone(), title)?;
         thread.workspace = ThreadWorkspace::Local;
         let mut story = Story::new(&thread, chat.updated_at_ms.unwrap_or_else(now_ms));
@@ -494,20 +500,15 @@ fn is_copys_name(title: &str) -> bool {
     })
 }
 
-/// Whether `folder` was made for one chat, by us or by today's app.
-fn is_own_folder(folder: &Path, chats_dir: &Path) -> bool {
+/// Whether `folder` was made for one chat, by us or by today's app, in one
+/// of `places`.
+fn is_own_folder(folder: &Path, places: &[PathBuf]) -> bool {
     let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let is_ours = folder.parent().is_some_and(|parent| {
-        parent == chats_dir || loft_config::canonicalize(chats_dir).is_ok_and(|dir| dir == parent)
-    });
-    let id = match name.strip_prefix(OWN_FOLDER) {
-        Some(id) => id,
-        None if is_ours => name,
-        None => return false,
-    };
+    let id = name.strip_prefix(OWN_FOLDER).unwrap_or(name);
     uuid::Uuid::try_parse(id).is_ok()
+        && (folder.parent()).is_some_and(|parent| places.iter().any(|place| place == parent))
 }
 
 /// What the person is told when an agent couldn't be asked.

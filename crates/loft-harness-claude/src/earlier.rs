@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -28,6 +27,8 @@ const TAIL: u64 = 64 * 1024;
 const LONGEST_ENTRY: usize = 32 * 1024 * 1024;
 /// Of a longer file, only so much of its end is read.
 const LONGEST_FILE: u64 = 512 * 1024 * 1024;
+/// So many entries are looked at, the last ones.
+const MOST_ENTRIES: usize = if cfg!(test) { 1_000 } else { 500_000 };
 
 /// Where Claude Code keeps them.
 fn projects(env: &HashMap<String, String>) -> Option<PathBuf> {
@@ -172,7 +173,7 @@ fn first_words(entry: &Value) -> Option<String> {
 }
 
 fn about(kept: &Kept) -> Option<EarlierChat> {
-    let mut file = File::open(&kept.path).ok()?;
+    let mut file = loft_config::open_real_file(&kept.path).ok()?;
     let length = file.metadata().ok()?.len();
     let mut about = About::default();
     let mut read = |from: u64, most: u64, is_head: bool| -> Option<()> {
@@ -269,13 +270,16 @@ pub(crate) fn read(env: &HashMap<String, String>, id: &str) -> Result<Past> {
     let Some(kept) = kept else {
         return Err(Gone.into());
     };
-    let mut file = File::open(&kept.path).context("the chat's file can't be read")?;
+    let mut file =
+        loft_config::open_real_file(&kept.path).context("the chat's file can't be read")?;
     let length = file.metadata()?.len();
     let begin = length.saturating_sub(LONGEST_FILE);
     file.seek(SeekFrom::Start(begin))?;
-    let entries = places(BufReader::with_capacity(1 << 16, &file), begin)?;
+    // (Claude Code may be writing on.)
+    let now = BufReader::with_capacity(1 << 16, (&file).take(length - begin));
+    let (entries, are_all) = places(now, begin)?;
     let mut chat = Backwards::default();
-    let mut is_cut = begin > 0;
+    let mut is_cut = begin > 0 || !are_all;
     let counting = that_count(&entries);
     for at in counting.into_iter().rev() {
         if chat.is_full() {
@@ -297,8 +301,10 @@ pub(crate) fn read(env: &HashMap<String, String>, id: &str) -> Result<Past> {
     Ok(past)
 }
 
-/// Where the entries of a chat are, from `at` on, in their order.
-fn places(mut from: impl BufRead, mut at: u64) -> Result<Vec<Entry>> {
+/// Where the entries of a chat are, from `at` on, in their order, and
+/// whether that is all of them.
+fn places(mut from: impl BufRead, mut at: u64) -> Result<(Vec<Entry>, bool)> {
+    let mut are_all = true;
     let mut entries = Vec::new();
     let mut line = Vec::new();
     // Not from the beginning: the rest of a line that began before.
@@ -324,15 +330,24 @@ fn places(mut from: impl BufRead, mut at: u64) -> Result<Vec<Entry>> {
             }
         };
         let is_whole = !std::mem::take(&mut is_rest) && length == line.len();
-        if is_whole && let Ok(place) = serde_json::from_slice::<Place>(&line) {
-            entries.push(Entry {
+        let place = is_whole.then(|| serde_json::from_slice::<Place>(&line));
+        if let Some(Ok(place)) = place {
+            let entry = Entry {
                 from: at,
                 length,
                 place,
-            });
+            };
+            // (Others say nothing about where they belong.)
+            if entry.is_said() || entry.place.uuid.is_some() {
+                entries.push(entry);
+            }
+            if entries.len() >= 2 * MOST_ENTRIES {
+                entries.drain(..MOST_ENTRIES);
+                are_all = false;
+            }
         }
         if ended {
-            return Ok(entries);
+            return Ok((entries, are_all));
         }
         at += length as u64 + 1;
     }
@@ -404,6 +419,7 @@ mod tests {
     use super::*;
     use loft_harness::earlier::Said;
     use loft_protocol::ItemBody;
+    use std::fs::File;
     use std::io::Write as _;
     use std::time::{Duration, SystemTime};
 
@@ -540,12 +556,7 @@ mod tests {
         home.chat(A, 1, &[part]);
         home.chat(B, 1, &[json!({ "type": "attachment", "cwd": "/a" })]);
         home.chat("agent-7", 1, &[user("1", None, "Hi")]);
-        let folder = home
-            .chat("../../../out", 1, &[])
-            .parent()
-            .unwrap()
-            .to_owned();
-        std::fs::create_dir(folder.join(".claude")).ok();
+        home.chat("notes", 1, &[user("1", None, "Hi")]);
         assert_eq!(home.list(), []);
         // Nothing there at all.
         assert_eq!(Home::new().list(), []);
@@ -696,13 +707,44 @@ mod tests {
         );
         let good = user("1", None, "one").to_string();
         let text = format!("{{\"type\n\n{long}\n{good}\n{{\"type\":\"us");
-        let entries = places(text.as_bytes(), 0).unwrap();
+        let (entries, _) = places(text.as_bytes(), 0).unwrap();
         assert_eq!(entries.len(), 1);
         let from = entries[0].from as usize;
         assert_eq!(&text[from..from + entries[0].length], good);
         // From the middle of a line on.
-        let entries = places(&text.as_bytes()[from - 3..], from as u64 - 3).unwrap();
+        let (entries, _) = places(&text.as_bytes()[from - 3..], from as u64 - 3).unwrap();
         assert_eq!((entries.len(), entries[0].from as usize), (1, from));
+    }
+
+    #[test]
+    fn the_end_of_a_chat_with_very_many_entries_is_read() {
+        let home = Home::new();
+        let mut entries = vec![user("0", None, "first")];
+        for n in 1..2 * MOST_ENTRIES + 5 {
+            let (id, before) = (n.to_string(), (n - 1).to_string());
+            entries.push(reply(&id, &before, &id));
+        }
+        // (They say nothing about where they belong.)
+        entries.extend((0..MOST_ENTRIES).map(|_| json!({ "type": "mode" })));
+        home.chat(A, 1, &entries);
+        let past = read(&home.env(), A).unwrap();
+        assert!(past.is_cut());
+        let said: Vec<_> = past.into_said().map(|said| words(&said)).collect();
+        assert_eq!(said.last().unwrap(), &(2 * MOST_ENTRIES + 4).to_string());
+        assert!(!said.contains(&"> first".to_owned()));
+
+        // Never more of them at once than twice as many.
+        let lines = |entries: &[Value]| -> String {
+            let line = |entry: &Value| format!("{entry}\n");
+            entries.iter().map(line).collect()
+        };
+        let (kept, are_all) = places(lines(&entries).as_bytes(), 0).unwrap();
+        assert!(!are_all && kept.len() < 2 * MOST_ENTRIES);
+        assert!(kept.len() >= MOST_ENTRIES);
+        // What says nothing about where it belongs doesn't count.
+        entries.drain(10..2 * MOST_ENTRIES + 5);
+        let (kept, are_all) = places(lines(&entries).as_bytes(), 0).unwrap();
+        assert_eq!((kept.len(), are_all), (10, true));
     }
 
     #[test]

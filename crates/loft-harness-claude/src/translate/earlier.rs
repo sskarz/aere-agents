@@ -86,7 +86,7 @@ impl Backwards {
                 is_error: block["is_error"] == true,
                 images: tool_result_images(block.get("content")),
             };
-            self.bytes += result.output.len();
+            self.bytes += size(&result);
             self.results.insert(id.to_owned(), result);
         }
         // Not the person's: skills' texts, a summary, another agent's words.
@@ -165,12 +165,19 @@ impl Backwards {
             at_ms,
         );
         said.result = self.results.remove(str_at(block, "id")?);
+        // From here on it counts with its step.
+        self.bytes -= said.result.as_ref().map_or(0, size);
         // Without an end it was cut off.
         if said.result.as_ref().is_none_or(|result| result.is_error) {
             said.status = ItemStatus::Failed;
         }
         Some(said)
     }
+}
+
+fn size(result: &ToolResult) -> usize {
+    let images = result.images.iter().map(|image| image.data.len());
+    result.output.len() + images.sum::<usize>()
 }
 
 /// What the person typed of a text that is written down as theirs.
@@ -364,6 +371,20 @@ mod tests {
             said.iter().map(text).collect::<Vec<_>>(),
             ["Compacted the conversation"]
         );
+    }
+
+    #[test]
+    fn what_a_step_gave_counts_once() {
+        let mut chat = Backwards::default();
+        let output = "x".repeat(10_000);
+        chat.entry(&user(
+            json!([{ "type": "tool_result", "tool_use_id": "t", "content": output }]),
+        ));
+        assert!(chat.bytes >= 10_000, "also before its step is there");
+        chat.entry(&assistant(
+            json!([{ "type": "tool_use", "id": "t", "name": "Read", "input": {} }]),
+        ));
+        assert!((10_000..11_000).contains(&chat.bytes), "{}", chat.bytes);
     }
 
     #[test]

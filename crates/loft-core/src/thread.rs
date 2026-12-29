@@ -4096,8 +4096,8 @@ impl ThreadActor {
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         let (fork_from, fork_at, forks_mode) = self.native_fork_source();
-        let left_mode =
-            self.thread.permission_mode.is_none() && (forks_mode || self.left_mode(&self.thread));
+        let is_picked = self.thread.permission_mode.is_some() && !self.thread.mode_open;
+        let left_mode = !is_picked && (forks_mode || self.left_mode(&self.thread));
         if forks_mode {
             // This session may end before the agent is told. Saved with the
             // conversation's id.

@@ -1373,6 +1373,10 @@ pub enum Request {
     AllowCommands {
         project_id: ProjectId,
         commands: Vec<String>,
+        /// The chat whose checks they are. Outside projects each folder has
+        /// its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
     },
 }
 

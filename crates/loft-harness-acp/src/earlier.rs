@@ -55,6 +55,7 @@ pub(crate) fn read(
     cwd: &Path,
     files: ProjectFiles,
 ) -> Result<Past> {
+    let ran_in = cwd.to_string_lossy();
     // OpenCode finds a chat by its id alone (checked with 1.19.6), so it is
     // started where no project's files are.
     let is_opencode = agent.id == HarnessId::OPENCODE;
@@ -72,7 +73,7 @@ pub(crate) fn read(
         anyhow::bail!("{} can't reopen its earlier chats", agent.display);
     }
     let folder = cwd.to_string_lossy();
-    let mut replay = Replay::new(&agent.id, id, &folder);
+    let mut replay = Replay::new(&agent.id, id, &ran_in);
     let params = json!({ "sessionId": id, "cwd": folder, "mcpServers": [] });
     let loaded = probe.call_for(READ_WAIT, 1, "session/load", params, |message| {
         replay.on_message(message);
@@ -128,6 +129,8 @@ mod tests {
                 script.push_str(&format!("printf '%s\\n' '{said}'\n"));
             }
         }
+        // Whatever else it is asked, once it has no more to say.
+        script.push_str("exec >&-\ncat >> \"$0.asked\"\n");
         let path = dir.join("agent");
         loft_config::write_program(&path, &script).unwrap();
         path
@@ -187,6 +190,19 @@ mod tests {
             let err = list(&AcpHarness::copilot(), &env(), Some(program), None).unwrap_err();
             assert!(err.is::<ListsNone>(), "{err:#}");
         }
+    }
+
+    #[test]
+    fn one_that_ends_without_a_word_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent");
+        loft_config::write_program(&path, "#!/bin/sh\n").unwrap();
+        let err = list(&AcpHarness::opencode(), &env(), Some(path), None).unwrap_err();
+        assert!(!err.is::<ListsNone>(), "{err:#}");
+        // Not as one that is slow.
+        let timeout = std::sync::mpsc::RecvTimeoutError::Timeout;
+        let is_slow = err.chain().any(|e| e.downcast_ref() == Some(&timeout));
+        assert!(!is_slow, "{err:#}");
     }
 
     fn update(text: &str) -> Value {

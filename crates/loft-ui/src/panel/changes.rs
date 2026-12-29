@@ -513,6 +513,7 @@ impl ChangesView {
         let body = Request::AllowCommands {
             project_id,
             commands: ask.checks.into_iter().map(|c| c.command).collect(),
+            thread_id: Some(self.thread_id.clone()),
         };
         request_in(
             &self.store,

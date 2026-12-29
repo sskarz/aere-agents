@@ -2747,6 +2747,12 @@ impl WorkspaceView {
             .find(|t| &t.id == thread_id)
             .map(|t| t.harness.as_str().to_owned())
             .unwrap_or_default();
+        let own: Vec<String> = (self.store.read(cx).workspace.thread(thread_id))
+            .map(|t| {
+                let named = t.command_info.iter().map(|command| command.name.clone());
+                named.chain(t.slash_commands.iter().cloned()).collect()
+            })
+            .unwrap_or_default();
         let report = {
             use loft_protocol::{AgentInfoKind, HarnessId};
             match (harness.as_str(), typed.as_str()) {
@@ -2813,7 +2819,7 @@ impl WorkspaceView {
                     self.new_thread(None, None, cx);
                     true
                 }
-                other if crate::earlier_chats::is_resume_command(&harness, other) => {
+                other if crate::earlier_chats::is_resume_command(&harness, other, &own) => {
                     self.resume_command(thread_id, window, cx);
                     true
                 }

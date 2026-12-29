@@ -46,7 +46,7 @@ pub struct SessionConfig {
     pub modes: Vec<loft_protocol::ModeInfo>,
     /// The mode the conversation to resume began in by itself, if known.
     pub own_mode: Option<String>,
-    /// No mode is picked, but the conversation to resume or fork ran in one:
+    /// No mode is picked (or `mode_open`), but the conversation to resume or fork ran in one:
     /// an agent that keeps the last mode is to go back to its own.
     pub left_mode: bool,
     /// Resume this native session.
@@ -521,6 +521,11 @@ pub trait Harness: Send + Sync + 'static {
         _files: ProjectFiles,
     ) -> anyhow::Result<earlier::Past> {
         Err(earlier::ListsNone.into())
+    }
+    /// Whether an earlier chat goes on in the folder it is given, where its
+    /// own is gone. OpenCode stays in the old one, whatever it is told.
+    fn goes_on_elsewhere(&self) -> bool {
+        false
     }
     /// Whether [`Harness::earlier_chat`] starts the agent in the chat's own
     /// folder, where that folder's files could have it do something.

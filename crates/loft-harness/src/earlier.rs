@@ -48,15 +48,17 @@ impl std::fmt::Display for Gone {
 
 impl std::error::Error for Gone {}
 
+/// What can't be seen, or turns the writing round.
+fn unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// `text` as one line that can be shown, at most `most` characters of it:
 /// without what can't be seen or turns the writing round.
 pub fn line(text: &str, most: usize) -> String {
-    let unseen = |c: char| {
-        matches!(c,
-            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            | '\u{e0000}'..='\u{e0fff}')
-    };
     let (mut line, mut count, mut space) = (String::new(), 0, false);
     for c in text.chars() {
         if unseen(c) {
@@ -136,7 +138,8 @@ pub fn chat(id: &Value, title: &Value, folder: &Value, at: &Value) -> Option<Ear
 }
 
 fn is_folder(path: &str) -> bool {
-    !path.is_empty() && path.len() <= LONGEST_PATH && !path.chars().any(char::is_control)
+    let is_odd = |c: char| c.is_control() || unseen(c);
+    !path.is_empty() && path.len() <= LONGEST_PATH && !path.chars().any(is_odd)
 }
 
 /// What the agent listed. No more is asked for after a page with nothing on
@@ -258,6 +261,14 @@ impl Past {
         self.said.len()
     }
 
+    /// What the person asked first, of what is here.
+    pub fn first_message(&self) -> Option<&str> {
+        self.said.iter().find_map(|(said, _)| match &said.body {
+            ItemBody::UserMessage { text, .. } => Some(&text[..]),
+            _ => None,
+        })
+    }
+
     pub fn into_said(self) -> impl Iterator<Item = Said> {
         self.said.into_iter().map(|(said, _)| said)
     }
@@ -353,6 +364,18 @@ mod tests {
         );
         assert_eq!(page([], &json!("more")).next, None);
         assert_eq!(page(one(1), &json!("x".repeat(5000))).next, None);
+    }
+
+    #[test]
+    fn a_folder_whose_name_cant_be_read_is_none() {
+        let folder = |path: &str| {
+            let chat = chat(&json!("a"), &json!(""), &json!(path), &json!(null));
+            chat.unwrap().folder
+        };
+        assert_eq!(folder("/code/été 1").as_deref(), Some("/code/été 1"));
+        for path in ["", "/code/\u{202e}etis", "/a\u{200b}", "/a\nb"] {
+            assert_eq!(folder(path), None, "{path:?}");
+        }
     }
 
     #[test]

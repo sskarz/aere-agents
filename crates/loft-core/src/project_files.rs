@@ -729,6 +729,7 @@ mod tests {
         assert_eq!(bench.started(), [ProjectFiles::Allowed]);
         // The worktree is the project's.
         assert_eq!(bench.commands(Path::new(&now.cwd)).await, "Allowed");
+        assert_eq!(bench.commands(&project).await, "Allowed");
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@ use std::rc::Rc;
 struct Engine {
     pages: Vec<Vec<EarlierChat>>,
     fails: Option<ErrorBody>,
+    /// Opening or changing one fails.
+    refuses: Option<ErrorBody>,
     listed: usize,
     asked: Vec<Request>,
 }
@@ -80,12 +82,18 @@ impl Engine {
             }
             Request::OpenEarlierChat { .. } => {
                 self.asked.push(body.clone());
+                if let Some(why) = &self.refuses {
+                    return Err(why.clone());
+                }
                 return Ok(Response::Thread {
                     thread: thread("reopened"),
                 });
             }
             Request::RenameEarlierChat { .. } | Request::HideEarlierChat { .. } => {
                 self.asked.push(body.clone());
+                if let Some(why) = &self.refuses {
+                    return Err(why.clone());
+                }
             }
             _ => {}
         }
@@ -235,9 +243,77 @@ fn an_agent_that_doesnt_answer_is_asked_again(cx: &mut TestAppContext) {
     app.clicks("earlier chats");
     app.clicks("earlier chats");
     assert!(!app.sees("earlier chats"));
+    // `/resume` asks it again: it may be a newer one.
+    let listed = engine.borrow().listed;
+    app.view.update_in(app.cx, |view, window, cx| {
+        view.resume_command(&id("chat"), window, cx)
+    });
+    app.draws();
+    assert_eq!(engine.borrow().listed, listed + 1);
+    assert!(!app.sees("earlier chats"));
     is_of(&mut app, "reopened", HarnessId::CLAUDE);
     app.opens("reopened");
     assert!(app.sees("earlier chats"));
+}
+
+#[gpui::test]
+fn what_is_there_stays_when_more_cant_be_had(cx: &mut TestAppContext) {
+    let pages = vec![vec![kept("One", 3)], vec![kept("Two", 2)]];
+    let (mut app, engine) = with_kept(cx, pages);
+    app.clicks("earlier chats");
+    engine.borrow_mut().fails = Some(ErrorBody::new(ErrorCode::Internal, "It is busy."));
+    app.clicks("Show more");
+    assert!(app.sees("One") && app.sees("It is busy.") && !app.sees("Show more"));
+    engine.borrow_mut().fails = None;
+    app.clicks("Try again");
+    assert!(app.sees("One") && app.sees("Two") && !app.sees("Try again"));
+    assert_eq!(engine.borrow().listed, 3, "the first page isn't had again");
+}
+
+#[gpui::test]
+fn a_search_ends_though_there_is_always_more(cx: &mut TestAppContext) {
+    let pages = (0..60).map(|n| vec![kept(&format!("Chat {n}"), n)]);
+    let (mut app, engine) = with_kept(cx, pages.collect());
+    app.clicks("earlier chats");
+    app.cx.simulate_input("nowhere");
+    app.draws();
+    // The first page, and so many for each search.
+    let listed = engine.borrow().listed;
+    assert!((21..=1 + 7 * 20).contains(&listed), "{listed}");
+    app.cx.simulate_keystrokes("backspace");
+    app.draws();
+    assert!(engine.borrow().listed <= listed + 20);
+}
+
+/// The person was in another agent's chat by the time it came.
+#[gpui::test]
+fn a_late_list_isnt_another_agents(cx: &mut TestAppContext) {
+    let (mut app, _engine) = with_kept(cx, vec![vec![kept("One", 3)]]);
+    is_of(&mut app, "reopened", HarnessId::CLAUDE);
+    built::is_on_its_way();
+    app.clicks("earlier chats");
+    app.opens("reopened");
+    built::arrives();
+    app.draws();
+    assert!(!app.sees("One"), "the list closed with its chat");
+    app.opens("chat");
+    assert!(!app.sees("One"), "and stays closed");
+}
+
+#[gpui::test]
+fn one_that_cant_be_changed_is_still_there(cx: &mut TestAppContext) {
+    let (mut app, engine) = with_kept(cx, vec![vec![kept("One", 2)]]);
+    engine.borrow_mut().refuses = Some(ErrorBody::new(ErrorCode::Internal, "It is busy."));
+    app.clicks("earlier chats");
+    app.clicks("One");
+    assert_eq!(selected(&app), id("chat"));
+    assert!(app.sees("One"), "to try it again");
+    right_clicks(&mut app, "One");
+    app.cx.simulate_keystrokes("up enter");
+    app.draws();
+    app.waits(1_000);
+    assert_eq!(Engine::asked(&engine).len(), 2);
+    assert!(app.sees("One") && !app.sees("Undo"));
 }
 
 #[gpui::test]

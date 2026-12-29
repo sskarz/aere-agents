@@ -274,7 +274,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits |
+| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits. Elsewhere: not the folder of a chat that ran in the person's home itself, here and in the next two |
 | `read_file` | no | yes | |
 | `write_file` | no | yes | |
 | `read_path` | no | yes | Elsewhere: work folders, and files an agent named |
@@ -296,7 +296,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
-| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions. In a chat outside projects only for its folder |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |

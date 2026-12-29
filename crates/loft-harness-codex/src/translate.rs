@@ -925,7 +925,9 @@ impl Translator {
         let instructions = self.standing_note.clone();
         let request = match (self.resume.clone(), self.fork_from.clone()) {
             (Some(id), _) => {
-                let mut params = json!({ "threadId": id });
+                // Not where it ran before: that folder may be gone, and this
+                // is the one whose files the person was asked about.
+                let mut params = json!({ "threadId": id, "cwd": self.cwd });
                 if let Some(text) = instructions {
                     params["developerInstructions"] = json!(text);
                 }
@@ -3381,6 +3383,8 @@ mod tests {
         ] {
             let (called, params) = started(None, resume, fork);
             assert_eq!(called, method);
+            // Not where a conversation ran before.
+            assert_eq!(params["cwd"], "/w");
             // Nor which mode to run in, unless one was picked.
             assert!(params.get("approvalPolicy").is_none(), "{params}");
             assert!(params.get("developerInstructions").is_none(), "{params}");

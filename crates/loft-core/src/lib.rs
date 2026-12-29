@@ -3196,8 +3196,9 @@ impl Core {
             Request::AllowCommands {
                 project_id,
                 commands,
+                thread_id,
             } => {
-                self.allow_commands(&project_id, commands)?;
+                self.allow_commands(&project_id, commands, thread_id.as_ref())?;
                 Ok(Response::Ok)
             }
         }
@@ -3256,9 +3257,14 @@ impl Core {
             defaults: Default::default(),
             icon: None,
         };
-        self.commit(vec![Event::ProjectAdded {
+        let added = self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
-        }])?;
+        }]);
+        if let Err(err) = added {
+            // Asked for twice at once: the other one was first.
+            let there = self.with_store(|s| s.project_by_path(&project.root_path))?;
+            return there.map(|project| (project, false)).ok_or(err);
+        }
         Ok((project, true))
     }
 
@@ -3283,6 +3289,7 @@ impl Core {
         let threads = self.with_store(|s| s.threads())?;
         for t in threads.iter().filter(|t| &t.project_id == id) {
             self.delete_thread(&t.id).await?;
+            self.hide_sessions(t);
         }
         self.forget_notes(&project).await?;
         // (Its chats are gone already: this is no reason to keep it.)

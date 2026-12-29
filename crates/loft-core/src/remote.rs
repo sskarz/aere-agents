@@ -317,9 +317,40 @@ impl Core {
             threads
                 .into_iter()
                 .filter(|t| !t.cwd.is_empty())
-                .map(|t| PathBuf::from(t.cwd)),
+                .map(|t| PathBuf::from(t.cwd))
+                .filter(|cwd| !self.holds_a_home(cwd)),
         );
         Ok(roots)
+    }
+
+    /// Whether the person's home or ours is in `cwd`. An agent's earlier
+    /// chat may have run there, and that one chat doesn't open all of it to
+    /// a remote session. A project there does.
+    fn holds_a_home(&self, cwd: &Path) -> bool {
+        let real = |path: PathBuf| loft_config::canonicalize(&path).unwrap_or(path);
+        let env = self.env();
+        let person = env.get("HOME").or_else(|| env.get("USERPROFILE"));
+        let mut homes = person.map(PathBuf::from).into_iter().chain(self.home_dir());
+        let cwd = real(cwd.to_owned());
+        homes.any(|home| real(home).starts_with(&cwd))
+    }
+
+    /// Refuse a thread's folder where it is none to open (`holds_a_home`).
+    fn check_remote_root(&self, root: &FsRoot) -> CoreResult<()> {
+        let FsRoot::Thread(_) = root else {
+            return Ok(());
+        };
+        let cwd = self.root_dir(root)?;
+        let projects = || self.with_store(|s| s.projects());
+        if self.holds_a_home(&cwd)
+            && !(projects()?.iter()).any(|project| {
+                let root = loft_config::canonicalize(&project.root_path);
+                root.is_ok() && root.ok() == loft_config::canonicalize(&cwd).ok()
+            })
+        {
+            return Err(forbidden("All of the home folder"));
+        }
+        Ok(())
     }
 
     /// Where a remote session may read files by path: the work folders, plus
@@ -603,6 +634,19 @@ impl Core {
                 .map(|_| ())
                 .ok_or_else(|| forbidden(what))
         };
+        match req {
+            Request::ListDir { root, .. }
+            | Request::ReadFile { root, .. }
+            | Request::WriteFile { root, .. }
+            | Request::FindFiles { root, .. }
+            | Request::PageOpenFile { root, .. } => self.check_remote_root(root)?,
+            Request::GetDiff { thread_id, .. }
+            | Request::GitFileAction { thread_id, .. }
+            | Request::GitApplyPatch { thread_id, .. } => {
+                self.check_remote_root(&FsRoot::Thread(thread_id.clone()))?;
+            }
+            _ => {}
+        }
         match req {
             // Thread and conversation work: the product itself.
             Request::Ping
@@ -1663,6 +1707,7 @@ mod tests {
         let allow = Request::AllowCommands {
             project_id: f.project_id.clone(),
             commands: vec!["id".into()],
+            thread_id: None,
         };
         assert!(f.core.check_remote(&allow, &WEB).is_err());
         assert!(f.core.check_remote(&allow, &with_terminal).is_ok());

@@ -774,18 +774,24 @@ async fn each_tells_its_earlier_chats() {
         codex_settings(&mut computer, &model);
         claude_settings(&mut computer, &model);
         opencode_settings(&mut computer, &model, "project", json!({}));
+        let runs = |computer: &Computer, command: &str| {
+            let input = if name.as_str() == loft_protocol::HarnessId::CODEX {
+                json!({ "cmd": command })
+            } else {
+                json!({ "command": command, "description": "Run it" })
+            };
+            computer.calls(&["exec_command", "Bash", "bash"], input);
+        };
         let env = computer.env.clone();
         let none = tokio::task::block_in_place(|| agent.earlier_chats(&env, None, None)).unwrap();
         assert_eq!((none.chats.len(), none.next), (0, None), "{name}");
 
-        computer.calls(
-            &["exec_command", "shell_command", "Bash", "bash"],
-            json!({ "command": "echo hello", "cmd": "echo hello", "description": "Say hello" }),
-        );
+        runs(&computer, "echo hello");
         let mut cfg = computer.session(None);
         cfg.new_session_id = Some(uuid());
         let mut session = Session::open(agent, cfg);
-        assert!(session.turn(&computer).await.contains("hello"), "{name}");
+        let heard = session.turn(&computer).await;
+        assert!(heard.contains("hello"), "{name}: {heard}");
         let id = session.id.clone().unwrap();
         session.close().await;
 
@@ -821,13 +827,26 @@ async fn each_tells_its_earlier_chats() {
         );
         assert!(said.contains("echo hello"), "{name}: {said}");
 
-        // Reading it took nothing from it.
-        let mut cfg = computer.session(None);
-        cfg.resume = Some(id.clone());
-        let mut session = Session::open(agent, cfg);
-        session.turn(&computer).await;
-        assert_eq!(session.id.as_deref(), Some(&id[..]), "{name}");
-        session.close().await;
+        // Reading it took nothing from it. And where its folder is gone it
+        // works in the one it is given, or we know that it can't.
+        std::fs::create_dir(computer.path("elsewhere")).unwrap();
+        runs(&computer, "pwd");
+        for folder in ["project", "elsewhere"] {
+            if folder == "elsewhere" && !agent.goes_on_elsewhere() {
+                continue;
+            }
+            if folder == "elsewhere" {
+                std::fs::remove_dir_all(computer.path("project")).unwrap();
+            }
+            let mut cfg = computer.session(None);
+            cfg.resume = Some(id.clone());
+            cfg.cwd = computer.path(folder);
+            let mut session = Session::open(agent, cfg);
+            let heard = session.turn(&computer).await;
+            assert!(heard.contains(folder), "{name} in {folder}: {heard}");
+            assert_eq!(session.id.as_deref(), Some(&id[..]), "{name}");
+            session.close().await;
+        }
     }
 }
 
