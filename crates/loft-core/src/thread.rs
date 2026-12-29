@@ -1068,8 +1068,7 @@ impl ThreadActor {
                 let _ = reply.send(self.ask_person(question));
             }
             ThreadCmd::Dequeue { id, reply } => {
-                self.queue.retain(|m| m.id != id);
-                let _ = reply.send(self.save_queue().map(|_| Response::Ok));
+                let _ = reply.send(self.take_out(id));
             }
             ThreadCmd::MoveQueued { id, to, reply } => {
                 let res = if move_in_line(&mut self.queue, id, to) {

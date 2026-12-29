@@ -12,6 +12,10 @@ use loft_protocol::{ErrorBody, ErrorCode, ItemBody, ItemStatus, QueuedMessage, R
 /// What one message carries (`Core::store_attachments`).
 const MOST_FILES: usize = 10;
 
+fn no_longer_queued() -> ErrorBody {
+    ErrorBody::new(ErrorCode::NotFound, "that message is no longer queued")
+}
+
 impl ThreadActor {
     fn ways(&self) -> Option<Style> {
         let agent = Agent::of(self.thread.harness.as_str())?;
@@ -55,6 +59,19 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    /// Out of line, unless it went already: then it is no draft any more, and whoever takes it back mustn't get it twice.
+    pub(super) fn take_out(&mut self, id: u64) -> CoreResult<Response> {
+        let Some(index) = self.queue.iter().position(|m| m.id == id) else {
+            return Err(no_longer_queued());
+        };
+        let message = self.queue.remove(index);
+        if let Err(err) = self.save_queue() {
+            self.queue.insert(index, message);
+            return Err(err);
+        }
+        Ok(Response::Ok)
+    }
+
     /// The agent runs a tool: what waited for that goes in.
     pub(super) fn a_step_began(&mut self) {
         if self.for_the_turn.is_empty() || !self.runs_a_step() {
@@ -83,10 +100,7 @@ impl ThreadActor {
     pub(super) fn send_all_queued(&mut self, first: Option<u64>) -> CoreResult<Response> {
         if let Some(id) = first {
             let Some(index) = self.queue.iter().position(|m| m.id == id) else {
-                return Err(ErrorBody::new(
-                    ErrorCode::NotFound,
-                    "that message is no longer queued",
-                ));
+                return Err(no_longer_queued());
             };
             let before = self.queue.clone();
             let mut message = self.queue.remove(index);

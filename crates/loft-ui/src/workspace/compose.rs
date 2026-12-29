@@ -14,11 +14,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, actions, div, px,
+    Styled as _, WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{ThreadId, ThreadStatus};
 use std::collections::HashMap;
@@ -333,10 +333,25 @@ impl WorkspaceView {
             .drag_over::<DraggedThread>(move |s, _, _, _| {
                 s.bg(surface).border_2().border_color(accent.opacity(0.7))
             })
-            .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
-                s.border_1().border_color(accent)
-            })
             .child(hint)
+            .when(self.has_files_over(thread_id, cx), |d| {
+                d.child(
+                    v_flex()
+                        .debug_selector(|| "drop-files".into())
+                        .absolute()
+                        .inset(px(5.))
+                        .rounded(px(9.))
+                        .border(px(1.6))
+                        .border_dashed()
+                        .border_color(p.red)
+                        .bg(p.red.opacity(0.08))
+                        .items_center()
+                        .justify_end()
+                        .pb(px(8.))
+                        .text_color(p.red)
+                        .child("Drop to attach"),
+                )
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedThread, _, cx| {
                 let thread = ThreadRef::new(dragged.id.clone(), &dragged.title);
                 this.add_thread_ref(&for_thread, thread, cx);

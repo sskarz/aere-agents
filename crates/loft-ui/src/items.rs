@@ -2055,10 +2055,9 @@ fn queued_by_an_agent(
         .into_any_element()
 }
 
-/// A message waiting for the current turn to end, where it will land in
-/// the conversation: a dashed bubble you can send now (into the running
-/// turn), reorder (drag, or the arrows), take back to edit, or drop. The
-/// top one goes next.
+/// A message an agent wrote that waits, where it will land in the
+/// conversation. (The person's own stand over the message box:
+/// `workspace/box_parts.rs`.)
 fn render_queued(
     thread: &Entity<ThreadState>,
     state: &ThreadState,
@@ -2068,16 +2067,13 @@ fn render_queued(
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
-    use crate::store::StoreEvent;
-    use crate::workspace::DraggedQueued;
-    use gpui_kit::{AppContext as _, StyledImage as _};
+    use gpui_kit::StyledImage as _;
     let queue = &model.queue;
     let Some(ix) = queue.iter().position(|m| m.id == id) else {
         return div().into_any_element();
     };
     let q = &queue[ix];
     let thread_id = &state.id;
-    let count = queue.len();
     // The queue moves on by itself only after a turn that completed.
     let running = model.running_turn().is_some();
     let prev_id = ix.checked_sub(1).map(|i| queue[i].id);
@@ -2169,137 +2165,13 @@ fn render_queued(
             )
         });
     let may_send = !running || crate::model_picker::can_steer(&model.thread.harness);
-    // What the person answered or had passed on is theirs, and may do what they may.
-    let is_theirs = match &q.from {
-        None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None }) => {
-            q.most.is_none()
-        }
-        Some(_) => false,
-    };
-    if !is_theirs {
-        // The last turn was stopped or failed: nothing goes by itself.
-        let waits = q.is_held || (!running && ix == 0);
-        let thumbs = (!q.attachments.is_empty()).then_some(thumbs);
-        let parts = (thumbs, moves);
-        return queued_by_an_agent(
-            thread, state, store, model, q, waits, may_send, parts, p, cx,
-        );
-    }
-    // Threads attached as context show as chips, as in a sent message.
-    let (said, threads) = crate::thread_ref::split(&q.text);
-    let preview: String = said.chars().take(400).collect();
-    let drag = DraggedQueued {
-        thread_id: thread_id.clone(),
-        id,
-        text: said
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or(if threads.is_empty() {
-                "Image"
-            } else {
-                "Thread"
-            })
-            .to_owned(),
-    };
-    let drop_accent = p.accent;
-    let steer_tip = match crate::keymap::hint("steer", cx) {
-        _ if !running => "Send it now; the rest follow as each turn completes".to_owned(),
-        k if k.is_empty() => "Send into the running turn now".to_owned(),
-        k => format!("Send into the running turn now ({k} while typing)"),
-    };
-    let (drop_store, drop_thread) = (store.clone(), thread_id.clone());
-    v_flex()
-        .items_end()
-        .gap_1()
-        .child(
-            v_flex()
-                .id(SharedString::from(format!("queued-bubble-{id}")))
-                .max_w(relative(0.85))
-                .gap_2()
-                .px_4()
-                .py_2p5()
-                .rounded(px(16.))
-                .border_1()
-                .border_dashed()
-                .border_color(p.border)
-                .text_sm()
-                .text_color(p.muted_foreground)
-                // Drag one onto another to put it there.
-                .when(count > 1, |d| {
-                    d.cursor_grab()
-                        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-                        .drag_over::<DraggedQueued>(move |d, _, _, _| {
-                            d.border_color(drop_accent).border_2()
-                        })
-                        .on_drop(move |d: &DraggedQueued, _, cx| {
-                            if d.thread_id == drop_thread {
-                                drop_store
-                                    .update(cx, |s, cx| s.move_queued(&drop_thread, d.id, id, cx));
-                            }
-                        })
-                })
-                .when(!q.attachments.is_empty(), |d| d.child(thumbs))
-                .when(!threads.is_empty(), |d| {
-                    d.child(
-                        h_flex()
-                            .gap_2()
-                            .justify_end()
-                            .flex_wrap()
-                            .children(threads.iter().map(|t| crate::thread_ref::chip(t, p))),
-                    )
-                })
-                .when(!preview.is_empty(), |d| {
-                    d.child(div().line_clamp(4).child(preview))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_0p5()
-                .items_center()
-                .child(
-                    div()
-                        .px_1p5()
-                        .text_xs()
-                        .text_color(p.faint_foreground)
-                        .child(match (running, ix) {
-                            // The last turn was stopped or failed (or the
-                            // daemon restarted): nothing goes by itself.
-                            (false, 0) => "Queued · waiting for you",
-                            (true, 0) if count > 1 => "Queued · next",
-                            _ => "Queued",
-                        }),
-                )
-                .child(moves)
-                .when(may_send, |d| {
-                    d.child(
-                        action("queued-send", Some(IconName::ArrowUp), Some("Send now"))
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(steer_tip.clone())
-                                    .build(window, cx)
-                            })
-                            .on_click(on(
-                                |s, thread, id, _, cx| s.send_queued_now(thread, id, cx),
-                                0,
-                            )),
-                    )
-                })
-                .child(
-                    action("queued-edit", Some(IconName::SquarePen), None)
-                        .tooltip(tip("Edit"))
-                        .on_click(on(
-                            |_, thread_id, id, _, cx| {
-                                cx.emit(StoreEvent::EditQueued { thread_id, id })
-                            },
-                            0,
-                        )),
-                )
-                .child(
-                    action("queued-drop", Some(IconName::X), None)
-                        .tooltip(tip("Remove"))
-                        .on_click(on(|s, thread, id, _, cx| s.dequeue(&thread, id, cx), 0)),
-                ),
-        )
-        .into_any_element()
+    // The last turn was stopped or failed: nothing goes by itself.
+    let waits = q.is_held || (!running && ix == 0);
+    let thumbs = (!q.attachments.is_empty()).then_some(thumbs);
+    let parts = (thumbs, moves);
+    queued_by_an_agent(
+        thread, state, store, model, q, waits, may_send, parts, p, cx,
+    )
 }
 
 /// The agent's usage limit stopped the thread: say when it resets, and

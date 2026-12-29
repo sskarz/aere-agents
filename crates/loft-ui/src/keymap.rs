@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Every shortcut the app has, its default, and the user's own choice
 //! (`[ui.keys]` in config.toml: `new_thread = "cmd-shift-t"`, or `""` to
 //! turn one off). Applied at startup and again whenever the file changes.
@@ -337,11 +338,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
 
 /// Keys the composer handles itself (shown, not changeable).
 pub const FIXED: &[(&str, &str, &str)] = &[
-    (
-        "Conversation",
-        "Send (queued while the agent works)",
-        "enter",
-    ),
+    ("Conversation", "Send", "enter"),
     ("Conversation", "New line", "shift-enter"),
 ];
 

@@ -239,6 +239,25 @@ pub fn in_its_words(text: &str, agent: Agent, sent: &[&str]) -> Option<String> {
     })
 }
 
+/// Which of the choices "/model sonnet" means, by value or name: the one called so, else the first that starts with it,
+/// else the first with it inside.
+pub fn picked<'a>(
+    choices: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    wanted: &str,
+) -> Option<usize> {
+    let wanted = wanted.to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let find = |is: &dyn Fn(&str) -> bool| {
+        let mut choices = choices.clone();
+        choices.position(|(value, name)| is(&value.to_lowercase()) || is(&name.to_lowercase()))
+    };
+    find(&|word| word == wanted)
+        .or_else(|| find(&|word| word.starts_with(&wanted)))
+        .or_else(|| find(&|word| word.contains(&wanted)))
+}
+
 /// "/name words" in its two parts.
 fn split(text: &str) -> Option<(&str, &str)> {
     let text = text.trim().strip_prefix('/')?;
@@ -404,5 +423,25 @@ mod tests {
         // The list got shorter.
         assert_eq!(moved(Some(9), 3, false), Some(2));
         assert_eq!(moved(None, 0, true), None);
+    }
+
+    #[test]
+    fn a_choice_goes_by_its_value_or_its_name() {
+        let models = [
+            ("default", "Default (recommended)"),
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("sonnet[1m]", "Sonnet 5.6 (1M context)"),
+            ("sonnet", "Sonnet 5.6"),
+        ];
+        let pick = |wanted| picked(models.into_iter(), wanted);
+        assert_eq!(
+            pick("sonnet"),
+            Some(3),
+            "called so, before the one that starts with it"
+        );
+        assert_eq!(pick("OPUS"), Some(1));
+        assert_eq!(pick("1m"), Some(2));
+        assert_eq!(pick("gpt"), None);
+        assert_eq!(pick(""), None);
     }
 }

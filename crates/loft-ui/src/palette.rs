@@ -467,7 +467,7 @@ fn build(
                 "Stop turn",
                 IconName::Square,
                 Some(Box::new(Interrupt)),
-                |v, _, cx| v.interrupt(cx),
+                |v, window, cx| v.interrupt(window, cx),
             ));
         }
         // The project's actions (`.agentloft/config.toml`).

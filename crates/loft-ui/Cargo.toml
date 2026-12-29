@@ -27,6 +27,7 @@ base64.workspace = true
 # The web access pairing link as a QR code, for a phone's camera.
 qrcode = { version = "0.14", default-features = false }
 # Pen lines and the font of the titles.
+aere-box.workspace = true
 aere-cue.workspace = true
 aere-steps.workspace = true
 aere-ink.workspace = true

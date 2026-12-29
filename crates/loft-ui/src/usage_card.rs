@@ -201,7 +201,7 @@ struct Said {
 }
 
 /// What is in the agent's context, as it said last.
-fn context_of(model: &loft_client::model::ThreadModel) -> Option<ContextUse> {
+pub(crate) fn context_of(model: &loft_client::model::ThreadModel) -> Option<ContextUse> {
     let agent = &model.thread.harness;
     let of_agent = || {
         let turns = model.turns.iter().rev();

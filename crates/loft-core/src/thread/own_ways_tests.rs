@@ -224,6 +224,18 @@ async fn claude_reads_a_message_once_it_runs_a_tool() {
 }
 
 #[tokio::test]
+async fn a_message_that_went_cannot_be_taken_back() {
+    let mut chat = Chat::with("claude").await;
+    chat.steer("one").await;
+    let id = chat.line()[0].id;
+    chat.runs("t1");
+    chat.is_steered("one").await;
+    let thread_id = chat.id.clone();
+    let answer = chat.ask(Request::Dequeue { thread_id, id }).await;
+    assert_eq!(answer.unwrap_err().code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
 async fn what_claude_did_not_read_in_the_turn_is_the_next_message() {
     let mut chat = Chat::with("claude").await;
     chat.steer("one").await;
