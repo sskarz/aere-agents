@@ -101,7 +101,7 @@ impl Shown<'_> {
     }
 
     /// The window shows Settings instead, at this page.
-    fn settings(&mut self, section: Section) -> Entity<SettingsView> {
+    pub(super) fn settings(&mut self, section: Section) -> Entity<SettingsView> {
         let store = self.store.clone();
         let view = self.cx.update(|window, cx| {
             let view = cx.new(|cx| {

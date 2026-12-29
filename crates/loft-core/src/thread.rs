@@ -16,8 +16,11 @@ mod low_usage_tests;
 use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
 use crate::forks::harness_display;
+use crate::project_context::{GivenNow, Gives};
+use crate::project_files::{Answers, Brings};
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
+use loft_harness::given::Words;
 use loft_harness::modes::Picked;
 use loft_harness::{
     Brought, HandoffContext, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
@@ -26,9 +29,9 @@ use loft_harness::{
 use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
     HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LeftAgent,
-    LeftStage, LimitStop, MessageFrom, PermissionMode, QueuedMessage, RequestId, RequestKind,
-    RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole, ThreadStatus, Turn,
-    TurnId, TurnStatus, Writer,
+    LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode, QueuedMessage, RequestId,
+    RequestKind, RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole,
+    ThreadStatus, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -301,6 +304,8 @@ pub(crate) enum ThreadCmd {
     },
     SetModel {
         model: Option<String>,
+        /// As in [`Thread::own_model`].
+        own_model: bool,
         /// The agent it was picked for.
         agent: Option<HarnessId>,
         reply: Reply,
@@ -514,8 +519,9 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         setup_asked: None,
         setup_runs: None,
         files_found: None,
+        session_given: None,
         files_asked: None,
-        files_answered: None,
+        files_answered: Answers::default(),
         files_by_mode: false,
         agent_asked: HashMap::new(),
         secret_asked: HashMap::new(),
@@ -641,15 +647,18 @@ struct ThreadActor {
     setup_asked: Option<(RequestId, String)>,
     /// It runs: the row that says so, the command, and what ends it.
     setup_runs: Option<(ItemId, String, tokio::task::JoinSet<()>)>,
-    /// What the project's own files bring for this agent in this folder, as
-    /// it was found just now ([`Self::find_files`]).
-    files_found: Option<(HarnessId, String, Vec<Brought>)>,
+    /// What the project's own files bring for this agent in this folder, and
+    /// what the person gave the project, as it was found just now
+    /// ([`Self::find_files`]).
+    files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
+    /// What the running agent was given copies of: they stay as long.
+    session_given: Option<GivenNow>,
     /// What the project's own files bring for the agent, asked about before
     /// it starts: the request asking, and what was found.
-    files_asked: Option<(RequestId, Vec<Brought>)>,
+    files_asked: Option<(RequestId, Brings)>,
     /// The person's last answer to that in this thread: for which agent,
     /// and to what.
-    files_answered: Option<(HarnessId, Vec<Brought>, ProjectFiles)>,
+    files_answered: Answers,
     /// The session was allowed what the project's files bring only because
     /// the thread had full access.
     files_by_mode: bool,
@@ -1291,7 +1300,7 @@ impl ThreadActor {
                 let res = self.save_thread().map(|_| Response::Ok);
                 if full && res.is_ok() {
                     // More than an earlier answer about the project's files.
-                    self.files_answered = None;
+                    self.files_answered = Answers::default();
                     self.waits_for = None;
                 }
                 if res.is_err() {
@@ -1313,6 +1322,7 @@ impl ThreadActor {
             }
             ThreadCmd::SetModel {
                 model,
+                own_model,
                 agent,
                 reply,
             } => {
@@ -1328,6 +1338,7 @@ impl ThreadActor {
                     self.look_is_moot();
                 }
                 self.thread.model = model.clone();
+                self.thread.own_model = own_model;
                 if self.session_matches_harness()
                     && let Some(s) = &self.session
                 {
@@ -2362,6 +2373,11 @@ impl ThreadActor {
         }
         if harness == self.thread.harness {
             let mut changed = false;
+            // (A coordinator's is the project's.)
+            if model.is_some() && self.thread.number().is_some() && !self.thread.own_model {
+                self.thread.own_model = true;
+                changed = true;
+            }
             if model.is_some() && self.thread.model != model {
                 self.session_model = None;
                 self.thread.model = model;
@@ -2416,6 +2432,7 @@ impl ThreadActor {
                 entry.last_seen_ordinal = max_terminal;
             }
             entry.model = self.thread.model.clone();
+            entry.own_model = self.thread.own_model;
             entry.effort = self.thread.effort.clone();
             // The mode is the thread's: it may be taken back while another
             // agent runs.
@@ -2424,12 +2441,17 @@ impl ThreadActor {
 
         let (default_model, _, default_effort) = self.core.defaults_for(&self.thread, &harness);
         let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
+        // (A coordinator's is the project's.)
+        let was_own = saved.as_ref().is_some_and(|s| s.own_model);
+        let own_model = self.thread.number().is_some() && (model.is_some() || was_own);
+        self.thread.own_model = own_model;
+        let had_model = saved.as_ref().and_then(|s| s.model.clone());
+        // In a project it is what the project has now, not what it had then.
+        let had_model = had_model.filter(|_| own_model || self.thread.role.is_none());
 
         self.thread.harness = harness;
         self.thread.native_session_id = saved.as_ref().and_then(|s| s.native_session_id.clone());
-        self.thread.model = model
-            .or_else(|| saved.as_ref().and_then(|s| s.model.clone()))
-            .or(default_model);
+        self.thread.model = model.or(had_model).or(default_model);
         self.thread.effort = effort
             .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
             .or(default_effort);
@@ -3415,19 +3437,19 @@ impl ThreadActor {
 
     const FILES_REQUEST: &'static str = "agentloft-project-files";
 
-    fn ask_files(&mut self, harness: &dyn Harness, brought: Vec<Brought>) -> CoreResult<()> {
+    fn ask_files(&mut self, harness: &dyn Harness, brings: Brings) -> CoreResult<()> {
         let request =
-            crate::project_files::request(&self.thread.id, self.turn_id(), harness, &brought);
+            crate::project_files::request(&self.thread.id, self.turn_id(), harness, &brings);
         let id = request.id.clone();
         self.open_card(request, Self::FILES_REQUEST.to_owned())?;
-        self.files_asked = Some((id, brought));
+        self.files_asked = Some((id, brings));
         Ok(())
     }
 
     /// The person answered whether the project's files may have their say.
     fn answer_files(
         &mut self,
-        brought: Vec<Brought>,
+        brings: Brings,
         decision: DecisionKind,
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
@@ -3436,46 +3458,53 @@ impl ThreadActor {
         let Some(turn) = self.turn.clone() else {
             return Ok(Response::Ok);
         };
-        let went_on = self.after_files_asked(&turn, brought, decision, is_elsewhere);
+        let went_on = self.after_files_asked(&turn, brings, decision, is_elsewhere);
         self.or_fails(went_on)
     }
 
     fn after_files_asked(
         &mut self,
         turn: &Turn,
-        brought: Vec<Brought>,
+        brings: Brings,
         decision: DecisionKind,
         is_elsewhere: bool,
     ) -> CoreResult<()> {
         let leaves_out = self
             .core
             .harness(&self.thread.harness)
-            .is_some_and(|h| h.leaves_out(&brought));
+            .is_some_and(|harness| brings.can_be_left_out(&*harness));
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !is_elsewhere {
                     let project = &self.thread.project_id;
                     self.core
-                        .approve_files(project, &self.thread.harness, &brought);
+                        .approve_all(project, &self.thread.harness, &brings);
                 }
-                self.files_answered =
-                    Some((self.thread.harness.clone(), brought, ProjectFiles::Allowed));
+                self.files_answered.add(&self.thread.harness, &brings, true);
                 // Once more: the files may have changed while it was asked.
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny if leaves_out => {
+                let text = match (brings.own.is_empty(), brings.given.is_empty()) {
+                    (false, true) => "Started without this project's settings for the agent",
+                    (false, false) => {
+                        "Started without this project's settings for the agent, and without the \
+                         folders and skills you were asked about"
+                    }
+                    (true, _) => "Started without the folders and skills you were asked about",
+                };
                 let notice = self.new_item(
                     self.turn_id(),
                     ItemBody::Notice {
                         level: loft_protocol::NoticeLevel::Warning,
-                        text: "Started without this project's settings for the agent".into(),
+                        text: text.into(),
                     },
                     ItemStatus::Completed,
                 )?;
                 self.core
                     .commit(vec![Event::ItemUpserted { item: notice }])?;
-                self.files_answered =
-                    Some((self.thread.harness.clone(), brought, ProjectFiles::LeftOut));
+                self.files_answered
+                    .add(&self.thread.harness, &brings, false);
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny | DecisionKind::DenyAndStop => {
@@ -3682,15 +3711,15 @@ impl ThreadActor {
         if self.pending_start.is_none() || self.holds_prompt() {
             return;
         }
-        let asks = self.ensure_session().and_then(|brought| {
-            let Some(brought) = brought else {
+        let asks = self.ensure_session().and_then(|brings| {
+            let Some(brings) = brings else {
                 return Ok(false);
             };
             let harness = self
                 .core
                 .harness(&self.thread.harness)
                 .ok_or_else(|| ErrorBody::new(ErrorCode::Harness, "the agent is not available"))?;
-            self.ask_files(&*harness, brought).map(|()| true)
+            self.ask_files(&*harness, brings).map(|()| true)
         });
         match asks {
             Ok(false) => {}
@@ -3937,11 +3966,11 @@ impl ThreadActor {
             let cmd = cmd.clone();
             return self.answer_setup(cmd, decision, is_elsewhere);
         }
-        if let Some((id, brought)) = &self.files_asked
+        if let Some((id, brings)) = &self.files_asked
             && *id == request_id
         {
-            let brought = brought.clone();
-            return self.answer_files(brought, decision, is_elsewhere);
+            let brings = brings.clone();
+            return self.answer_files(brings, decision, is_elsewhere);
         }
         let native = self
             .requests
@@ -4107,10 +4136,14 @@ impl ThreadActor {
         let Some(harness) = self.core.harness(&self.thread.harness) else {
             return;
         };
+        self.core.know_models_for(&self.thread).await;
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
+        let project = self.thread.project_id.clone();
+        let answers = self.files_answered.clone();
         let find = move || {
             let brought = core.project_files(&*harness, Path::new(&cwd));
-            (harness.id(), cwd, brought)
+            let gives = core.given(&*harness, &project, &answers);
+            (harness.id(), cwd, brought, gives)
         };
         self.files_found = tokio::task::spawn_blocking(find).await.ok();
     }
@@ -4118,7 +4151,7 @@ impl ThreadActor {
     /// Starts the agent, unless it runs. What the project's files bring for
     /// it comes back when the person has to be asked about that first: then
     /// it isn't started.
-    fn ensure_session(&mut self) -> CoreResult<Option<Vec<Brought>>> {
+    fn ensure_session(&mut self) -> CoreResult<Option<Brings>> {
         if self.session.is_some() {
             return Ok(None);
         }
@@ -4131,36 +4164,60 @@ impl ThreadActor {
         let full = self.thread.permission_mode == Some(PermissionMode::FullAccess);
         let id = &self.thread.harness;
         let found = self.files_found.take();
-        let found = found.filter(|(agent, cwd, _)| agent == id && *cwd == self.thread.cwd);
-        let brought = match found {
-            Some((_, _, brought)) => brought,
-            None => self
-                .core
-                .project_files(&*harness, Path::new(&self.thread.cwd)),
+        let found = found.filter(|(agent, cwd, ..)| agent == id && *cwd == self.thread.cwd);
+        let give = || (self.core).given(&*harness, &self.thread.project_id, &self.files_answered);
+        let (own, mut gives) = match found {
+            Some((_, _, brought, gives)) => (brought, gives),
+            None => (
+                (self.core).project_files(&*harness, Path::new(&self.thread.cwd)),
+                give(),
+            ),
         };
-        let answered = self
-            .files_answered
-            .as_ref()
-            .filter(|(agent, asked, _)| agent == id && *asked == brought)
-            .map(|(_, _, answer)| *answer);
-        if brought.iter().any(|b| b.whole.is_none()) {
-            // It may change without a trace: the answer is for this once.
-            self.files_answered = None;
+        let answer = |brought: &[Brought]| {
+            let (project, here) = (&self.thread.project_id, &self.files_answered);
+            self.core.files_answer(project, id, here, brought)
+        };
+        if gives.brings.iter().any(|list| answer(list) == Some(true)) {
+            // Agreed to since it was looked up.
+            gives = give();
         }
-        let approved = |brought| {
-            self.core
-                .files_approved(&self.thread.project_id, id, brought)
+        let to_own = match own.is_empty() {
+            true => Some(true),
+            false => answer(&own),
         };
-        let (project_files, by_mode) = match answered {
-            _ if brought.is_empty() => (ProjectFiles::BringNothing, false),
-            // First of all: a no here holds whatever was said elsewhere.
-            Some(answer) => (answer, false),
-            None if approved(&brought) => (ProjectFiles::Allowed, false),
-            // The agent could run all of it anyway.
-            None if full => (ProjectFiles::Allowed, true),
-            None => return Ok(Some(brought)),
+        let mut given = std::mem::take(&mut gives.brings);
+        let is_without = given.iter().any(|list| answer(list) == Some(false));
+        given.retain(|list| answer(list).is_none());
+        let project_files = match to_own {
+            _ if own.is_empty() => ProjectFiles::BringNothing,
+            Some(false) => ProjectFiles::LeftOut,
+            _ => ProjectFiles::Allowed,
         };
+        let asks = Brings {
+            own: if to_own.is_none() { own } else { Vec::new() },
+            given,
+        };
+        // The agent could run all of it anyway with full access.
+        let by_mode = !asks.is_empty();
+        if by_mode && !full {
+            return Ok(Some(asks));
+        }
+        self.files_answered.used();
         self.files_by_mode = by_mode;
+        if !self.thread.own_model
+            && let Some(model) = (self.core).projects_model(&self.thread, &self.thread.harness)
+            && self.thread.model != model
+        {
+            self.thread.model = model;
+            self.save_thread()?;
+        }
+        let given = match is_without {
+            true => gives.without,
+            false => gives.given,
+        };
+        if harness.takes().instructions == Some(Words::Text) {
+            self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
+        }
         let opts = self.core.opts();
         let base_env = self.core.env();
         let hcfg = crate::harness_config(&self.core.config(), &self.thread.harness);
@@ -4251,12 +4308,14 @@ impl ThreadActor {
             },
             project_files,
             standing_note,
+            given,
             private_dir: opts.paths.as_ref().map(|paths| {
                 // As the computer names it, behind any link on the way.
                 let dir = paths.private_dir();
                 loft_config::canonicalize(&dir).unwrap_or(dir)
             }),
         };
+        let folders = cfg.given.folders.clone();
         // Before the start: one that is replaced meanwhile is another one.
         let program = self.core.program_of(&self.thread.harness);
         let session = harness
@@ -4268,17 +4327,59 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.session_given = Some((self.core).agent_has(&self.thread.id, folders, gives.held));
         self.program = program;
         self.session_key = key;
         self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
         self.unprompted = begins;
+        // Each start would say it again.
+        for text in gives.notices.into_iter().filter(|_| begins) {
+            self.on_harness_event(HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                text,
+            });
+        }
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
             self.thread.native_session_id = Some(id);
             self.save_thread()?;
         }
         Ok(None)
+    }
+
+    /// The agent starts with `now` as the project's instructions. In a
+    /// conversation that goes on it keeps the ones that began with (Claude
+    /// Code 2.1.358 and Codex 0.180.0 do, until they shorten it): it is told
+    /// of others with the next message.
+    fn keep_instructions(&mut self, now: Option<&str>) {
+        let has = |thread: &Thread, agent: &str| {
+            let session = thread.harness_sessions.get(agent);
+            session.and_then(|s| s.instructions.clone())
+        };
+        let agent = self.thread.harness.0.clone();
+        let goes_on = match self.thread.native_session_id.is_some() {
+            true => Some(has(&self.thread, &agent)),
+            false => self.native_fork_source().0.map(|_| {
+                let parent = self.thread.parent.as_ref();
+                let parent = parent.and_then(|p| self.core.load_thread(&p.thread_id).ok());
+                parent.and_then(|parent| has(&parent, &agent))
+            }),
+        };
+        let print = now.map(crate::project_context::print_of);
+        if goes_on.is_some_and(|had| had != print) {
+            self.add_note(match now {
+                Some(now) => format!(
+                    "[Agentloft: the user changed this project's instructions. These count from \
+                     now on, and none from before:]\n{now}\n[Agentloft: that is all of them.]"
+                ),
+                None => "[Agentloft: the user took this project's instructions away. None from \
+                         before count any more.]"
+                    .to_owned(),
+            });
+        }
+        let session = self.thread.harness_sessions.entry(agent).or_default();
+        session.instructions = print;
     }
 
     /// The agent hears of it with the next message.
@@ -4319,6 +4420,7 @@ impl ThreadActor {
             if self.turn.is_none() {
                 self.say_not_told();
             }
+            self.session_given = None;
             self.background_work_gone();
             self.forget_unprompted(harness);
         }
@@ -4910,6 +5012,7 @@ impl ThreadActor {
         self.say_what_ends("The agent's process ended.");
         self.core.session_pays_no_more(&self.thread.id);
         self.session = None;
+        self.session_given = None;
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;

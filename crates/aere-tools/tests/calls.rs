@@ -37,7 +37,7 @@ fn refuses(seat: Seat, name: &str, arguments: Value, words: &str) {
 
 fn told(agent: Agent, task: &str, forward: Forward) -> Start {
     Start {
-        agent,
+        agent: Some(agent),
         title: None,
         task: task.to_owned(),
         forward,
@@ -230,7 +230,7 @@ fn a_thread_is_started() {
             "workplace": "own_copy"
         }),
         Call::StartThread(Start {
-            agent: Agent::Codex,
+            agent: Some(Agent::Codex),
             title: Some("Build the page".to_owned()),
             task: "Build it.".to_owned(),
             forward: Forward::Latest,
@@ -263,8 +263,20 @@ fn a_thread_is_started() {
         json!({"agent": "claude", "pass_on": "none", "task": "\n"}),
         "start_thread needs task, or pass_on \"latest\" to forward the person's message.",
     );
-    let agents = "start_thread needs agent: one of claude, codex, antigravity, copilot, opencode.";
-    refuses(COORDINATOR, "start_thread", json!({"task": "Go"}), agents);
+    // The project's own agent, unless the person asks for another.
+    for agent in [json!({"task": "Go"}), json!({"agent": " ", "task": "Go"})] {
+        let its_own = Start {
+            agent: None,
+            ..told(Agent::Claude, "Go", Forward::IfThereIsOne)
+        };
+        reads(
+            COORDINATOR,
+            "start_thread",
+            agent,
+            Call::StartThread(its_own),
+        );
+    }
+    let agents = "agent is one of claude, codex, antigravity, copilot, opencode. Leave it out for the project's own.";
     refuses(
         COORDINATOR,
         "start_thread",
@@ -403,23 +415,23 @@ fn a_plan_is_shown_whole() {
         COORDINATOR,
         "propose_threads",
         json!({"threads": [
-            {"agent": "claude", "title": "Mockup", "task": "Draw it."},
+            {"title": "Mockup", "task": "Draw it."},
             {"agent": "codex", "task": "Build it."},
         ]}),
         Call::ProposeThreads(vec![
             Planned {
-                agent: Agent::Claude,
+                agent: None,
                 title: "Mockup".to_owned(),
                 task: "Draw it.".to_owned(),
             },
             Planned {
-                agent: Agent::Codex,
+                agent: Some(Agent::Codex),
                 title: "Build it.".to_owned(),
                 task: "Build it.".to_owned(),
             },
         ]),
     );
-    let needs = "propose_threads needs threads: a list of {agent, title, task}.";
+    let needs = "propose_threads needs threads: a list of {title, task}.";
     refuses(COORDINATOR, "propose_threads", json!({}), needs);
     refuses(
         COORDINATOR,

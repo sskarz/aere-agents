@@ -149,7 +149,9 @@ fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
             }
             (None, None) => "Waits for you".into(),
         },
-        (Group::Working, ThreadStatus::Running) => "Working".into(),
+        (Group::Working, ThreadStatus::Running) => (thread.doing.as_ref())
+            .and_then(|doing| first_line(&doing.text))
+            .unwrap_or_else(|| "Working".into()),
         (Group::Working, _) if thread.limit.is_some() => "Goes on when its limit resets".into(),
         (Group::Working, _) => match thread.waiting_on.first() {
             Some(what) => {
@@ -903,6 +905,24 @@ mod tests {
         let shown = list(&threads, true, None);
         assert_eq!(said(&shown), ["# Idle", "b: ", "2 done", "a: ", "z: "]);
         assert_eq!(list(&threads, true, Some(&shown)), shown);
+    }
+
+    #[test]
+    fn a_thread_that_works_says_what_it_is_at() {
+        let doing = json!({"text": "Runs the\u{202e} tests", "since_ms": 1});
+        let line = |status: &str| {
+            let thread = thread("a", json!({"status": status, "doing": doing}));
+            status_of(&thread)
+        };
+        assert_eq!(line("running"), "Runs the\\u{202e} tests");
+        // What it said while it worked is old then.
+        assert_eq!(line("waiting_approval"), "Waits for your answer");
+        assert_eq!(line("error"), "Stopped with an error");
+        assert_eq!(line("idle"), "");
+    }
+
+    fn status_of(thread: &Thread) -> String {
+        status(thread, Group::of(thread, false, None), None)
     }
 
     #[test]

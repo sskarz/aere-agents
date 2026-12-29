@@ -957,3 +957,125 @@ fn a_form_whose_card_stands_on_an_earlier_page_stays(cx: &mut TestAppContext) {
     assert_eq!(comes_back(&mut app, true), 1);
     assert_eq!(comes_back(&mut app, false), 0);
 }
+
+/// A plan's steps: titles, and the threads they became.
+fn planned(steps: &[(&str, Option<&str>)]) -> Item {
+    let steps = steps.iter().map(|(title, started)| {
+        let mut step = json!({"agent": "claude", "title": title, "task": format!("Do {title}")});
+        if let Some(started) = started {
+            step["started"] = json!(started);
+        }
+        step
+    });
+    let mut item = card(json!({"plan": {"items": steps.collect::<Vec<_>>()}}));
+    item.id = ItemId("plan".into());
+    item
+}
+
+impl Shown<'_> {
+    /// The steps that were started since it was asked last.
+    fn started(&mut self) -> Vec<Option<usize>> {
+        let sent = built::sent()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::StartPlanned { card, step, .. } => {
+                    assert_eq!(card.0, "plan");
+                    Some(step)
+                }
+                _ => None,
+            });
+        sent.collect()
+    }
+
+    /// The engine says yes to everything, or this.
+    fn is_answered(&mut self, refuses: Option<&'static str>) {
+        self.store.update(self.cx, |store, _| {
+            store.stand_in = Some(std::rc::Rc::new(move |_| match refuses {
+                None => Ok(loft_protocol::Response::Ok),
+                Some(why) => {
+                    let code = loft_protocol::ErrorCode::Conflict;
+                    Err(loft_protocol::ErrorBody::new(code, why))
+                }
+            }))
+        });
+    }
+}
+
+#[gpui::test]
+fn a_plan_starts_what_the_person_presses(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    app.is_answered(None);
+    app.gets_card(planned(&[("Docs", None), ("Tests", None)]));
+    app.started();
+    // Not with a press that was meant for what was there before.
+    app.clicks("start 1");
+    assert_eq!(app.started(), []);
+    app.waits(4_000);
+    built::is_on_its_way();
+    app.clicks("start 1");
+    assert_eq!(app.started(), [Some(1)]);
+    // Until the engine says, it can't be pressed again. The other one can.
+    assert!(app.sees("starting 1") && !app.sees("start 1") && app.sees("start 0"));
+    app.gets_card(planned(&[("Docs", None), ("Tests", Some("t1"))]));
+    built::arrives();
+    app.draws();
+    assert!(app.sees("started 1") && app.sees("start 0") && app.sees("start all"));
+    app.waits(4_000);
+    app.clicks("start all");
+    assert_eq!(app.started(), [None]);
+    app.gets_card(planned(&[("Docs", Some("t2")), ("Tests", Some("t1"))]));
+    app.draws();
+    assert!(!app.sees("start all") && !app.sees("start 0"));
+    // What it became is one press away.
+    app.waits(4_000);
+    app.clicks("started 1");
+    assert_eq!(app.selected(), Some(id(HELPER)));
+}
+
+#[gpui::test]
+fn a_whole_plan_is_started_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    app.is_answered(None);
+    app.gets_card(planned(&[("Docs", None), ("Tests", None)]));
+    app.waits(4_000);
+    app.started();
+    built::is_on_its_way();
+    app.clicks("start all");
+    assert_eq!(app.started(), [None]);
+    assert!(!app.sees("start all") && app.sees("starting 0") && app.sees("starting 1"));
+    built::arrives();
+}
+
+#[gpui::test]
+fn a_step_that_couldnt_be_started_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    app.is_answered(Some("There are enough threads"));
+    app.gets_card(planned(&[("Docs", None)]));
+    // One alone needs no button for all.
+    assert!(!app.sees("start all"));
+    app.waits(4_000);
+    app.clicks("start 0");
+    app.started();
+    assert!(app.sees("start 0") && !app.sees("starting 0"));
+    app.waits(4_000);
+    app.clicks("start 0");
+    assert_eq!(app.started(), [Some(0)]);
+}
+
+/// The thread it names was deleted, or is of another project.
+#[gpui::test]
+fn a_plans_thread_that_is_gone_opens_nothing(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    app.gets_card(planned(&[("Docs", Some("t9"))]));
+    app.waits(4_000);
+    app.clicks("started 0");
+    assert_eq!(app.selected(), Some(id(COORDINATOR)));
+}

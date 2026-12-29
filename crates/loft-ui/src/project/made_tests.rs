@@ -5,9 +5,14 @@
 use super::*;
 use loft_protocol::{
     ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
-    Response,
+    ProjectContext, ProjectFolder, ProjectSkill, Response,
 };
 use std::{cell::RefCell, rc::Rc};
+
+#[path = "given_tests.rs"]
+mod given_tests;
+#[path = "models_tests.rs"]
+mod models_tests;
 
 /// How the store knows the workspace it follows.
 const WORKSPACE: u64 = 9;
@@ -34,6 +39,14 @@ struct Kept {
     saves: i64,
     /// Who made the artifacts.
     maker: Option<&'static str>,
+    /// What the person gave the project.
+    context: ProjectContext,
+    /// The skills that were removed.
+    skills_gone: Vec<ProjectSkill>,
+    /// The folder that was removed last, and its place.
+    folder_gone: Option<(usize, ProjectFolder)>,
+    /// It knows nothing of what a project is given, or can't read any of it.
+    is_without_context: bool,
     /// Every request but the lists.
     asked: Vec<Request>,
 }
@@ -114,7 +127,9 @@ impl Kept {
     fn answers(&mut self, request: &Request) -> Result<Response, ErrorBody> {
         if !matches!(
             request,
-            Request::ListNotes { .. } | Request::ListArtifacts { .. }
+            Request::ListNotes { .. }
+                | Request::ListArtifacts { .. }
+                | Request::ProjectContext { .. }
         ) {
             self.asked.push(request.clone());
         }
@@ -125,6 +140,14 @@ impl Kept {
         let one = |id: &ArtifactId| id.0[MADE.len()..].parse::<usize>().unwrap();
         match request {
             Request::ListNotes { .. } => Ok(self.overview()),
+            Request::ProjectContext { .. } if self.is_without_context => {
+                Err(ErrorBody::new(ErrorCode::Unsupported, "it can't be read"))
+            }
+            Request::ProjectContext { .. } => Ok(self.given()),
+            Request::ChangeProjectContext { change, .. } => {
+                self.changes(change)?;
+                Ok(self.given())
+            }
             Request::ReadNote { file, .. } => Ok(self.one(file)),
             Request::SaveNote { draft, over, .. } => {
                 let file = format!("{}.md", draft.name);
@@ -282,6 +305,13 @@ impl Shown<'_> {
             let sub_id = WORKSPACE;
             store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
         });
+        self.draws();
+    }
+
+    /// By the menu of the Context tab.
+    fn begins_a_note(&mut self) {
+        self.clicks("add context");
+        self.cx.simulate_keystrokes("down enter");
         self.draws();
     }
 
@@ -862,7 +892,7 @@ fn a_new_note_that_was_left_is_in_the_list(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One"]));
     app.clicks("tab Context");
-    app.clicks("new note");
+    app.begins_a_note();
     app.types("Mine");
     app.clicks("leave note");
     app.clicks("note New note");
@@ -935,7 +965,7 @@ fn a_key_pressed_in_an_artifact_or_a_note_answers_no_request(cx: &mut TestAppCon
     is_silent(&mut app);
     // (Its name has the keys at first.)
     app.clicks("tab Context");
-    app.clicks("new note");
+    app.begins_a_note();
     app.types("Mine");
     is_silent(&mut app);
     app.waits(5_000);

@@ -138,6 +138,7 @@ impl Harness for StandIn {
             name: "hook".into(),
             what: "serve".into(),
             whole: Some("serve".into()),
+            is_cut: false,
         };
         lock(&self.brought).then_some(hook).into_iter().collect()
     }

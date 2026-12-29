@@ -821,6 +821,8 @@ impl Core {
             // Without links since the person chose it.
             let root = PathBuf::from(&project.root_path);
             roots.push((root.clone(), root));
+            let given = self.agents_folders(me).into_iter();
+            roots.extend(given.map(|folder| (folder.clone(), folder)));
         }
         Folders {
             base,

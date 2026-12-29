@@ -87,13 +87,16 @@ pub(crate) fn refused(message: String) -> ErrorBody {
 impl Core {
     /// The person's model, mode and effort for `harness` when it goes on with
     /// a thread. The one place for it: they are the agent's, whichever thread
-    /// it is, a project's coordinator and threads included.
+    /// it is. Only a model picked for that agent in the thread's project
+    /// comes before.
     pub(crate) fn defaults_for(
         &self,
-        _thread: &Thread,
+        thread: &Thread,
         harness: &HarnessId,
     ) -> (Option<String>, Option<PermissionMode>, Option<String>) {
-        crate::thread_defaults(&self.config(), harness)
+        let (model, mode, effort) = crate::thread_defaults(&self.config(), harness);
+        let projects = self.projects_model(thread, harness);
+        (projects.unwrap_or(model), mode, effort)
     }
 
     /// The mode `harness` runs with when `mode` is unset: the user's

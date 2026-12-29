@@ -24,7 +24,8 @@ pub struct Project {
 /// A project's own defaults for new threads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectDefaults {
-    /// The agent new threads use.
+    /// The agent new threads use. In a project with a coordinator, unset is
+    /// the coordinator's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<HarnessId>,
     /// Its model (for `agent`).
@@ -35,6 +36,13 @@ pub struct ProjectDefaults {
     /// `Some(true)`: a new worktree each; `Some(false)`: the checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
+    /// What the coordinator runs on, for each agent it was picked for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coordinator: BTreeMap<String, String>,
+    /// The models that were picked for threads with other agents than
+    /// `agent`: for a thread that is asked for with one of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, String>,
 }
 
 impl ProjectDefaults {
@@ -156,6 +164,10 @@ pub struct Thread {
     /// Working directory the agent runs in (repo root or worktree).
     pub cwd: String,
     pub model: Option<String>,
+    /// The model was picked for this chat alone: it doesn't follow what its
+    /// project has for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_model: bool,
     /// How much its agent may do. `None` = whatever the agent has by itself.
     /// With a `mode_id` whose level isn't known, the least there is.
     pub permission_mode: Option<PermissionMode>,
@@ -302,6 +314,9 @@ pub enum StartedBy {
 /// Per-harness session state kept across cross-harness handoffs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessSessionState {
+    /// As in [`Thread::own_model`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_model: bool,
     /// Provider's native session id for this harness on this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
@@ -327,6 +342,10 @@ pub struct HarnessSessionState {
     /// the ones `ListModels` answers with (OpenCode's differ by project).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<crate::ModeInfo>,
+    /// Which of the project's instructions this conversation has, for a
+    /// harness that keeps the ones it began with: a hash of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl Thread {
@@ -415,6 +434,7 @@ impl Thread {
             harness_sessions,
             role,
             doing,
+            own_model,
         } = self;
         Thread {
             id: id.clone(),
@@ -453,6 +473,7 @@ impl Thread {
             harness_sessions: harness_sessions.clone(),
             role: *role,
             doing: doing.clone(),
+            own_model: *own_model,
         }
     }
 }
@@ -1195,6 +1216,80 @@ pub struct NotesOverview {
     /// Deleted ones that can be put back, the last deleted first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gone: Vec<GoneNote>,
+}
+
+/// What the person gave a project for its agents, beside its folder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectContext {
+    /// The person's words for every chat of the project; empty when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<ProjectFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<ProjectSkill>,
+    /// Why some of it is missing here: it can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectFolder {
+    pub path: String,
+    pub added_at_ms: i64,
+    /// Not on a disk that was taken out, say. Then agents don't get it.
+    pub is_there: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectSkill {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub is_on: bool,
+    /// Why agents can't be given it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// The project's own copy of its folder, for the person to change.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextChange {
+    /// `over`: what the person was shown. `Conflict` if they are others by
+    /// now.
+    Instructions {
+        text: String,
+        over: String,
+    },
+    AddFolder {
+        path: String,
+    },
+    /// The folder itself stays. The last one can be put back.
+    RemoveFolder {
+        path: String,
+    },
+    RestoreFolder {
+        path: String,
+    },
+    /// The folder with the skill's SKILL.md, which is copied.
+    AddSkill {
+        path: String,
+    },
+    TurnSkill {
+        id: String,
+        is_on: bool,
+    },
+    /// The last one can be put back.
+    RemoveSkill {
+        id: String,
+    },
+    RestoreSkill {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

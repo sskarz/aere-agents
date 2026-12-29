@@ -30,6 +30,8 @@
     {"op": "press_card", "project_id": "$PROJECT", "thread_id": "$THREAD", "request_id": "00000000-0000-4000-8000-000000000000", "press": {"kind": "deny"}},
     {"op": "start_planned", "project_id": "$PROJECT", "card": "00000000-0000-4000-8000-000000000000"},
     {"op": "set_thread_resolved", "thread_id": "$THREAD", "resolved": false},
+    {"op": "project_context", "project_id": "$PROJECT"},
+    {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "instructions", "text": "x", "over": ""}},
     {"op": "list_notes", "project_id": "$PROJECT"},
     {"op": "read_note", "project_id": "$PROJECT", "file": "MEMORY.md"},
     {"op": "save_note", "project_id": "$PROJECT", "draft": {"name": "x", "description": "x", "body": "x"}},
@@ -183,6 +185,8 @@
     {"op": "voice_live_cancel", "id": 1}
   ],
   "too_far": [
+    {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_folder", "path": "$OUTSIDE"}},
+    {"op": "change_project_context", "project_id": "$PROJECT", "change": {"kind": "add_skill", "path": "$OUTSIDE"}},
     {"op": "add_project", "path": "$OUTSIDE"},
     {"op": "create_project", "parent": "$OUTSIDE", "name": "x"},
     {"op": "clone_project", "parent": "$OUTSIDE", "source": "x"},

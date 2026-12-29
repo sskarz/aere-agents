@@ -475,11 +475,25 @@ impl Core {
         self.harness(harness).is_some() && self.harness_bin(harness).is_ok()
     }
 
-    async fn start_for_agent(self: &Arc<Self>, caller: Caller, start: Start) -> Done {
-        let harness = HarnessId(start.agent.name().to_owned());
-        if !self.is_set_up(&harness) {
-            return Err(Problem::AgentNotSetUp(start.agent).into());
+    /// The one a coordinator asks for, or without a wish the one that the
+    /// person has for the project's threads. Never another one.
+    fn agent_there(&self, caller: &Caller, wish: Option<Agent>) -> Result<HarnessId, Refusal> {
+        let harness = match wish {
+            Some(wish) => HarnessId(wish.name().to_owned()),
+            None => self.threads_agent(&caller.project, caller.me.harness.clone()),
+        };
+        if self.is_set_up(&harness) {
+            return Ok(harness);
         }
+        Err(match wish {
+            Some(wish) => Problem::AgentNotSetUp(wish),
+            None => Problem::OwnAgentNotSetUp(agent(&harness)),
+        }
+        .into())
+    }
+
+    async fn start_for_agent(self: &Arc<Self>, caller: Caller, start: Start) -> Done {
+        let harness = self.agent_there(&caller, start.agent)?;
         let project = &caller.project.id;
         let persons = match start.forward {
             Forward::None => None,
@@ -548,7 +562,7 @@ impl Core {
         };
         let started = words::Started {
             thread: number(&thread),
-            agent: start.agent,
+            agent: agent(&thread.harness),
             nothing_to_copy: is_apart && !has_commits,
             uncommitted: (!left_out.is_empty()).then(|| words::Uncommitted {
                 folder: caller.project.root_path.clone(),
@@ -634,6 +648,7 @@ impl Core {
             return Err(refused(Problem::StartedTooMany));
         }
         thread.role = self.role_in(&project, by)?;
+        self.seat_new(&project, thread);
         let also = also(thread)?;
         let created = Event::ThreadCreated {
             thread: thread.clone(),

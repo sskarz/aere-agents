@@ -355,6 +355,10 @@ impl Core {
             | Request::RemoveProject { .. }
             | Request::SetProjectIcon { .. }
             | Request::SetProjectDefaults { .. } => return Err(not_an_agents("Managing projects")),
+            // It was given what is on when it started.
+            Request::ProjectContext { .. } | Request::ChangeProjectContext { .. } => {
+                return Err(not_an_agents("Handling a project's context"));
+            }
             // Its own tool for them says who it is.
             Request::ListNotes { .. }
             | Request::ReadNote { .. }

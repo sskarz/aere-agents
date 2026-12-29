@@ -10,18 +10,20 @@
 //! their own file and shell tools; Agentloft only renders and approves them.
 
 mod pay;
+mod given;
 mod project_files;
 mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::given::{SkillsIn, Words};
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
-    SessionConfig, SessionEnds, SessionHandle,
+    SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::borrow::Cow;
@@ -176,33 +178,59 @@ impl AcpHarness {
         args
     }
 
-    /// What keeps the agent out of Aere's private folder, for its
-    /// environment. Only OpenCode has a setting for it.
-    fn keep_out(&self, cfg: &SessionConfig) -> Option<(&'static str, String)> {
-        let folder = cfg.private_dir.as_ref()?;
+    /// What the person gave the project, and which folders are open and
+    /// closed to it, for the environment of OpenCode, which reads that there.
+    /// `None`: another agent, or their own settings there can't be added to.
+    fn give(&self, cfg: &SessionConfig) -> Option<(&'static str, String)> {
         if self.id != HarnessId::OPENCODE {
+            return None;
+        }
+        let name = given::OPENCODE_CONFIG;
+        let theirs = cfg.env.get(name).map(String::as_str);
+        let rules = |theirs: &str| {
+            let private = cfg.private_dir.as_deref();
+            opencode_permission(private, &cfg.given.folders, &cfg.cwd, theirs)
+        };
+        Some((name, given::opencode_config(&cfg.given, rules, theirs)?))
+    }
+
+    /// What keeps the agent out of Aere's private folder, and lets it into
+    /// those the person gave the project, for its environment. Only OpenCode
+    /// has a setting for it.
+    fn keep_out(&self, cfg: &SessionConfig) -> Option<(&'static str, String)> {
+        let private = cfg.private_dir.as_deref();
+        let folders = &cfg.given.folders;
+        if self.id != HarnessId::OPENCODE || (private.is_none() && folders.is_empty()) {
             return None;
         }
         let theirs = cfg.env.get(OPENCODE_PERMISSION);
         Some((
             OPENCODE_PERMISSION,
-            opencode_permission(folder, &cfg.cwd, theirs.map_or("", |t| t.trim())),
+            opencode_permission(private, folders, &cfg.cwd, theirs.map_or("", |t| t.trim())),
         ))
     }
 }
 
 /// Permissions as JSON, which OpenCode adds to those of its settings files.
+/// Its version 2 has no such variable, and gets the same rules in
+/// [`given::OPENCODE_CONFIG`].
 const OPENCODE_PERMISSION: &str = "OPENCODE_PERMISSION";
 
-/// The rule that keeps OpenCode out of `folder`, after what the person has in
-/// that variable themselves: the last rule that fits is the one that counts.
+/// The rules that let OpenCode into `folders` and keep it out of `private`.
+/// The last rule that fits is the one that counts, so what the person has in
+/// that variable themselves stands between the two.
 /// OpenCode asks about a folder outside the project as `external_directory`;
-/// the `*` keeps this a rule beside theirs of that name, not in its place.
+/// the `*`s keep these rules beside theirs of that name, not in its place.
 ///
-/// Where the project holds the folder (a person's home folder can be one),
+/// Where the project holds the private one (a person's home folder can be one),
 /// OpenCode asks about each file instead, by its path from the project's top
 /// or from the disk's.
-fn opencode_permission(folder: &Path, cwd: &Path, theirs: &str) -> String {
+fn opencode_permission(
+    private: Option<&Path>,
+    folders: &[PathBuf],
+    cwd: &Path,
+    theirs: &str,
+) -> String {
     let deny = |paths: Vec<String>| -> serde_json::Value {
         paths
             .into_iter()
@@ -210,12 +238,22 @@ fn opencode_permission(folder: &Path, cwd: &Path, theirs: &str) -> String {
             .collect()
     };
     let all = |path: &Path| path.join("*").to_string_lossy().into_owned();
-    let mut rule = serde_json::json!({
-        "external_directory*": deny(vec![folder.to_string_lossy().into_owned(), all(folder)])
-    });
+    let both = |path: &Path| vec![path.to_string_lossy().into_owned(), all(path)];
+    let folders = folders.iter().filter(|folder| given::is_plain(folder));
+    let opens: serde_json::Map<_, _> = folders
+        .flat_map(|folder| both(folder))
+        .map(|path| (path, serde_json::json!("allow")))
+        .collect();
+    let mut rule = serde_json::json!({});
+    if let Some(private) = private {
+        rule["external_directory*"] = deny(both(private));
+        // Version 2 doesn't look for folders in a command.
+        let named = deny(vec![format!("*{}*", private.to_string_lossy())]);
+        rule["shell*"] = named;
+    }
     let cwd = loft_config::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     let project = cwd.ancestors().find(|top| top.join(".git").exists());
-    if folder.starts_with(project.unwrap_or(&cwd)) {
+    if let Some(folder) = private.filter(|p| p.starts_with(project.unwrap_or(&cwd))) {
         let inside: Vec<String> = cwd
             .ancestors()
             .filter_map(|top| Some(all(folder.strip_prefix(top).ok()?)))
@@ -223,19 +261,26 @@ fn opencode_permission(folder: &Path, cwd: &Path, theirs: &str) -> String {
         rule["read*"] = deny(inside.clone());
         rule["edit*"] = deny(inside);
     }
-    let rule = rule.to_string();
-    let rest = rule.trim_start_matches('{');
-    match serde_json::from_str(theirs) {
+    let inside = |rules: &str| {
+        let rules = rules.trim();
+        let rules = rules.strip_prefix('{').unwrap_or(rules);
+        rules.strip_suffix('}').unwrap_or(rules).trim().to_owned()
+    };
+    let opens = match opens.is_empty() {
+        true => String::new(),
+        false => inside(&serde_json::json!({ "external_director*": opens }).to_string()),
+    };
+    let theirs = match serde_json::from_str(theirs) {
         // Not read and written again: the order of its rules counts too.
-        Ok(serde_json::Value::Object(rules)) if !rules.is_empty() => {
-            let open = theirs.strip_suffix('}').unwrap_or(theirs);
-            format!("{open},{rest}")
-        }
+        Ok(serde_json::Value::Object(_)) => inside(theirs),
         Ok(serde_json::Value::String(all)) => {
-            format!("{{\"*\":{},{rest}", serde_json::Value::from(all))
+            format!("\"*\":{}", serde_json::Value::from(all))
         }
-        _ => rule,
-    }
+        _ => String::new(),
+    };
+    let parts = [opens, theirs, inside(&rule.to_string())];
+    let parts = parts.into_iter().filter(|part| !part.is_empty());
+    format!("{{{}}}", parts.collect::<Vec<_>>().join(","))
 }
 
 /// The most a CLI may print when it is asked for its help or its usage.
@@ -622,6 +667,20 @@ impl Harness for AcpHarness {
         HarnessId(self.id.clone())
     }
 
+    fn takes(&self) -> Takes {
+        let (instructions, skills) = match self.id.as_str() {
+            HarnessId::OPENCODE => (Some(Words::File), Some(SkillsIn::Agents)),
+            HarnessId::ANTIGRAVITY => (Some(Words::Text), Some(SkillsIn::Agents)),
+            _ => (None, None),
+        };
+        Takes {
+            instructions,
+            skills,
+            // Or it says that it doesn't.
+            folders: true,
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             client_session_id: false,
@@ -756,6 +815,24 @@ impl Harness for AcpHarness {
         project_files::find(&self.id, cwd, env)
     }
 
+    fn folder_files(
+        &self,
+        folder: &Path,
+        env: &HashMap<String, String>,
+        _args: &[String],
+    ) -> Vec<Brought> {
+        self.skill_files(folder, env)
+    }
+
+    fn skill_files(&self, root: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        match self.id.as_str() {
+            // It may work there, and has nothing of it run.
+            HarnessId::OPENCODE => Vec::new(),
+            // Not tried with the others.
+            _ => self.project_files(root, env),
+        }
+    }
+
     fn leaves_out(&self, brought: &[Brought]) -> bool {
         project_files::leaves_out(&self.id, brought)
     }
@@ -770,12 +847,14 @@ impl Harness for AcpHarness {
             );
         }
         let binary = self.resolve_binary(&cfg)?;
+        let gave = self.give(&cfg);
         let mut cmd = Command::new(&binary);
         cmd.args(self.build_args(&binary, &cfg))
             .current_dir(&cfg.cwd)
             .env_clear()
             .envs(self.session_env(&cfg.env, cfg.project_files).iter())
             .envs(self.keep_out(&cfg))
+            .envs(gave.clone())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -809,6 +888,8 @@ impl Harness for AcpHarness {
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
         translator.env = cfg.env.clone();
+        translator.given = cfg.given.clone();
+        translator.is_given_in_its_settings = gave.is_some();
         // `cfg.allowed_tools` has no counterpart in ACP: these agents ask about
         // our own tools as about any other, and remember an "always" themselves.
         let (mut handle, ends) = SessionHandle::pair();
@@ -1288,6 +1369,7 @@ mod tests {
             allowed_tools: vec![],
             project_files: ProjectFiles::BringNothing,
             standing_note: None,
+            given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
         }
@@ -1302,7 +1384,7 @@ mod tests {
         assert_eq!(oc.keep_out(&c), None);
         c.private_dir = Some(folder.into());
         c.cwd = "/work".into();
-        let ours = r#""external_directory*":{"/home/me/.aere/private":"deny","/home/me/.aere/private/*":"deny"}}"#;
+        let ours = r#""external_directory*":{"/home/me/.aere/private":"deny","/home/me/.aere/private/*":"deny"},"shell*":{"*/home/me/.aere/private*":"deny"}}"#;
         // Theirs stay as they are, in their order, ahead of ours.
         for (theirs, start) in [
             (None, "{"),
@@ -1326,6 +1408,16 @@ mod tests {
             assert_eq!(value, format!("{start}{ours}"));
             serde_json::from_str::<serde_json::Value>(&value).unwrap();
         }
+        // A given folder is open, unless they say something else about it.
+        // One with letters that mean others in a rule is none.
+        c.given.folders = vec!["/docs".into(), "/any*".into(), "/an?y".into()];
+        let theirs = r#"{"external_directory":{"/docs/x":"deny"}}"#;
+        c.env = Arc::new(HashMap::from([(OPENCODE_PERMISSION.into(), theirs.into())]));
+        let (_, value) = oc.keep_out(&c).unwrap();
+        let open = r#"{"external_director*":{"/docs":"allow","/docs/*":"allow"},"#;
+        let between = r#""external_directory":{"/docs/x":"deny"},"#;
+        assert_eq!(value, format!("{open}{between}{ours}"));
+        c.given.folders.clear();
         // Beside it nothing is said about files, only in a project that holds
         // it.
         c.env = Arc::new(HashMap::new());
@@ -1921,6 +2013,55 @@ read -r line
             }
             let _ = session.commands.send(SessionCommand::Shutdown);
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// What the person gave the project reaches OpenCode, where it reads its
+    /// settings, and another agent isn't told that way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_opencode() {
+        for harness in [AcpHarness::opencode(), AcpHarness::copilot()] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = loft_config::canonicalize(temp.path()).unwrap();
+            let (log, binary) = (dir.join("has"), dir.join(&harness.binary_name));
+            let script = format!(
+                "#!/bin/sh\nprintf '%s' \"${}\" > '{log}.part'\nmv '{log}.part' '{log}'\ncat > /dev/null\n",
+                given::OPENCODE_CONFIG,
+                log = log.display(),
+            );
+            loft_config::write_program(&binary, script).unwrap();
+            let mut c = cfg(Vec::new());
+            c.cwd = dir.clone();
+            c.binary = Some(binary);
+            c.env = Arc::new(HashMap::from([(
+                "PATH".to_owned(),
+                std::env::var("PATH").unwrap(),
+            )]));
+            c.given.folders = vec!["/docs".into()];
+            c.given.instructions = Some(loft_harness::given::Instructions {
+                text: "Say quokka.".into(),
+                file: Some("/copy/instructions.md".into()),
+            });
+            c.given.skills = Some(loft_harness::given::Skills {
+                root: "/copy".into(),
+                folder: "/copy/.agents/skills".into(),
+            });
+            let session = harness.open_session(c).unwrap();
+            let mut has = None;
+            for _ in 0..3000 {
+                has = std::fs::read_to_string(&log).ok();
+                if has.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let has = has.unwrap();
+            let is_opencode = harness.id == HarnessId::OPENCODE;
+            for given in ["/copy/instructions.md", "/copy/.agents/skills", "/docs/*"] {
+                assert_eq!(has.contains(given), is_opencode, "{given}: {has}");
+            }
+            let _ = session.commands.send(SessionCommand::Shutdown);
         }
     }
 

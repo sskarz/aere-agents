@@ -1213,6 +1213,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
         // They are files (`aere-notes`): windows are told, nothing else.
         Event::NotesChanged { .. }
         | Event::ModelsChanged { .. }
+        | Event::ProjectContextChanged { .. }
         | Event::ArtifactsChanged { .. } => {}
     }
     Ok(())
@@ -1443,6 +1444,7 @@ mod tests {
             harness_sessions: Default::default(),
             role: None,
             doing: None,
+            own_model: false,
         }
     }
 

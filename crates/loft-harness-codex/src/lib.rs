@@ -10,13 +10,14 @@ pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::given::{SkillsIn, Words};
 use loft_harness::modes::Picked;
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
-    SessionConfig, SessionEnds, SessionHandle,
+    SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{DayTokens, HarnessId, PermissionMode};
 use std::path::PathBuf;
@@ -43,6 +44,14 @@ impl Harness for CodexHarness {
             native_fork: true,
             compact: true,
             inject_history: true,
+        }
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            instructions: Some(Words::Text),
+            skills: Some(SkillsIn::Agents),
+            folders: true,
         }
     }
 
@@ -124,6 +133,24 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
     ) -> Vec<Brought> {
         project_files::find(cwd, env)
+    }
+
+    /// It reads `.codex` only in the folder it was started in.
+    fn folder_files(
+        &self,
+        _: &std::path::Path,
+        _: &std::collections::HashMap<String, String>,
+        _: &[String],
+    ) -> Vec<Brought> {
+        Vec::new()
+    }
+
+    fn skill_files(
+        &self,
+        root: &std::path::Path,
+        _: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::of_skills(root)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -213,6 +240,7 @@ fn translator_for(cfg: &SessionConfig) -> Translator {
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
+    translator.given = cfg.given.clone();
     translator
 }
 
@@ -730,6 +758,7 @@ mod tests {
             allowed_tools: vec![],
             project_files: ProjectFiles::BringNothing,
             standing_note: None,
+            given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
         }
@@ -755,6 +784,17 @@ mod tests {
         assert_eq!(trust(ProjectFiles::Allowed, mode), level("trusted"));
         assert_eq!(trust(ProjectFiles::BringNothing, mode), level("trusted"));
         assert_eq!(trust(ProjectFiles::BringNothing, None), None);
+    }
+
+    /// Every account on the computer can read a program's arguments.
+    #[test]
+    fn the_projects_words_are_not_in_the_arguments() {
+        let mut c = cfg();
+        c.given.instructions = Some(loft_harness::given::Instructions {
+            text: "Say quokka.".into(),
+            file: Some("/words.md".into()),
+        });
+        assert!(!build_args(&c).iter().any(|a| a.contains("quokka")));
     }
 
     #[test]
@@ -996,6 +1036,45 @@ done
         let refused =
             starts(r#"{"id":1,"error":{"code":-32600,"message":"no such field"}}"#).unwrap_err();
         assert!(refused.contains("no such field"), "{refused}");
+    }
+
+    /// What the person gave the project reaches the program, and none of it
+    /// as an argument.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_project_was_given_reaches_the_program() {
+        use loft_harness::given::{Instructions, Skills};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (log, binary) = (dir.join("told"), dir.join("codex"));
+        let answers = [
+            (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+            (
+                r#""thread/start""#,
+                r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+            ),
+        ];
+        let script = loft_harness::fake::recorder(&answers, &log);
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.given.instructions = Some(Instructions {
+            text: "Say quokka.".into(),
+            file: None,
+        });
+        c.given.skills = Some(Skills {
+            root: "/copy".into(),
+            folder: "/copy/.agents/skills".into(),
+        });
+        let session = CodexHarness.open_session(c).unwrap();
+        let parts = [r#""thread/start""#, "Say quokka."];
+        loft_harness::fake::was_told(&log, &parts).await;
+        let told = std::fs::read_to_string(&log).unwrap();
+        let (args, said) = told.split_once('\n').unwrap();
+        assert!(!args.contains("quokka"), "{args}");
+        assert!(said.contains("/copy/.agents/skills"), "{said}");
+        let _ = session.commands.send(SessionCommand::Shutdown);
     }
 
     /// One too old to list its profiles still gives its models, and what

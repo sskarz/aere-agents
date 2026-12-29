@@ -50,6 +50,10 @@ struct Snapshot {
     models: Vec<ModelInfo>,
     models_loading: bool,
     agents: Vec<(String, String)>,
+    /// It is a project's coordinator, or one of its threads.
+    in_project: bool,
+    /// A project's thread with a model picked for it alone.
+    own_model: bool,
 }
 
 impl ModelPicker {
@@ -130,6 +134,9 @@ impl ModelPicker {
                 let running = m.running_turn().is_some() || waiting_bg;
                 (m.thread.clone(), started, running, waiting_bg)
             });
+        let chat = thread.as_ref().map(|(t, ..)| t);
+        let in_project = chat.is_some_and(|t| t.role.is_some());
+        let own_model = in_project && chat.is_some_and(|t| t.own_model && !t.is_coordinator());
         let (harness, started, running, waiting_bg, current_model, current_effort) = match thread {
             Some((t, started, running, waiting_bg)) => {
                 (t.harness, started, running, waiting_bg, t.model, t.effort)
@@ -165,6 +172,8 @@ impl ModelPicker {
             models,
             models_loading,
             agents: store.available_harnesses_all(),
+            in_project,
+            own_model,
         }
     }
 
@@ -234,8 +243,11 @@ impl ModelPicker {
         cx: &mut Context<Self>,
     ) {
         let thread_id = self.thread_id.clone();
-        let target = (!model.is_default).then(|| model.id.clone());
+        // (`None` in a project: what the project has for it.)
+        let target = (snap.in_project || !model.is_default).then(|| model.id.clone());
         let current = is_current(model, snap.current_model.as_deref());
+        // The model it has because its project has it is now picked for it.
+        let kept = snap.in_project && !snap.own_model && effort.is_none();
         let effort = effort.unwrap_or_else(|| {
             snap.current_effort
                 .clone()
@@ -244,7 +256,7 @@ impl ModelPicker {
         let effort_changed = effort != snap.current_effort;
         let agent = snap.harness.clone();
         self.store.update(cx, |s, cx| {
-            if !current {
+            if !current || kept {
                 s.set_model(thread_id.clone(), target, agent.clone(), cx);
             }
             if effort_changed {
@@ -264,6 +276,14 @@ impl ModelPicker {
                 cx.emit(PickerEvent::Close);
             }
         }
+    }
+
+    /// The thread takes its project's model again, whatever it will be.
+    fn follow_project(&mut self, cx: &mut Context<Self>) {
+        let (thread, agent) = (self.thread_id.clone(), self.snapshot(cx).harness);
+        self.store
+            .update(cx, |s, cx| s.set_model(thread, None, agent, cx));
+        cx.emit(PickerEvent::Close);
     }
 
     fn pick_effort(&mut self, level: usize, cx: &mut Context<Self>) {
@@ -466,6 +486,7 @@ impl ModelPicker {
             let current = is_current(model, snap.current_model.as_deref());
             let row = h_flex()
                 .id(SharedString::from(format!("picker-model-{ix}")))
+                .debug_selector(move || format!("model {ix}"))
                 .gap_2()
                 .items_center()
                 .h(px(30.))
@@ -511,7 +532,22 @@ impl ModelPicker {
             let heading = groups.heading(ix, p);
             list = list.child(v_flex().children(heading).children(header).child(row));
         }
-        column.child(list).into_any_element()
+        let project = snap.own_model.then(|| {
+            h_flex()
+                .id("picker-projects-model")
+                .debug_selector(|| "the project's model".into())
+                .flex_none()
+                .h(px(30.))
+                .mt_1()
+                .px_2()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|d| d.bg(p.hover))
+                .text_sm()
+                .child("Same as the project’s threads")
+                .on_click(cx.listener(|this, _, _, cx| this.follow_project(cx)))
+        });
+        column.child(list).children(project).into_any_element()
     }
 
     /// The effort ladder: a column beside the models, or (`narrow`, on a

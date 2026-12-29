@@ -4,6 +4,7 @@
 //! removal).
 
 use super::{Field, SettingsView};
+use crate::project::given::GivenView;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,7 +17,7 @@ use gpui_kit::{
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{HarnessId, ProjectDefaults, ProjectId};
+use loft_protocol::{ProjectDefaults, ProjectId};
 
 #[derive(Default)]
 pub(super) struct ProjectsPage {
@@ -24,13 +25,22 @@ pub(super) struct ProjectsPage {
     open: Option<ProjectId>,
     /// Its name field.
     name: Option<(ProjectId, Entity<InputState>, Subscription)>,
+    /// What the person gives its agents.
+    given: Option<(ProjectId, Entity<GivenView>)>,
     /// Remove is asking "sure?".
     confirming: bool,
 }
 
+#[cfg(all(test, feature = "test-support"))]
+impl ProjectsPage {
+    pub(super) fn is_open(&self, project: &ProjectId) -> bool {
+        self.open.as_ref() == Some(project)
+    }
+}
+
 impl SettingsView {
     /// Open a project's page (the sidebar's "Project Settings…").
-    pub(super) fn open_project(&mut self, id: ProjectId) {
+    pub(crate) fn open_project(&mut self, id: ProjectId) {
         self.projects.open = Some(id);
         self.projects.confirming = false;
     }
@@ -198,8 +208,9 @@ impl SettingsView {
             });
             self.projects.name = Some((id.clone(), input, sub));
         }
+        let given = self.given(&id, window, cx);
         let name_input = self.projects.name.as_ref().map(|(_, i, _)| i.clone());
-        let (pinned, threads, agents) = {
+        let (pinned, threads) = {
             let store = self.store.read(cx);
             let threads = store
                 .workspace
@@ -207,16 +218,9 @@ impl SettingsView {
                 .iter()
                 .filter(|t| t.project_id == id && t.status != loft_protocol::ThreadStatus::Archived)
                 .count();
-            (
-                store.pinned_projects.contains(&id),
-                threads,
-                store.available_harnesses(),
-            )
+            (store.pinned_projects.contains(&id), threads)
         };
-        // Models of the project's agent, for its menus.
-        if let Some(agent) = project.defaults.agent.clone() {
-            self.store.update(cx, |s, cx| s.ensure_models(agent, cx));
-        }
+        let models = self.project_models(&project, p, cx);
         let narrow = self.narrow;
         let card = |title: &str, body: gpui_kit::Div| {
             v_flex()
@@ -394,21 +398,16 @@ impl SettingsView {
                         ),
                     ),
             ))
+            .child(given)
+            .child(card("Models", models))
             .child(card(
                 "New threads",
-                v_flex()
-                    .child(self.setting_row(
-                        "Agent and model",
-                        "",
-                        self.agent_menus(&project, &agents, p, cx),
-                        p,
-                    ))
-                    .child(self.setting_row(
-                        "Workspace",
-                        "",
-                        self.workspace_menu(&project, p, cx),
-                        p,
-                    )),
+                v_flex().child(self.setting_row(
+                    "Workspace",
+                    "",
+                    self.workspace_menu(&project, p, cx),
+                    p,
+                )),
             ))
             .child(card(
                 "Danger",
@@ -420,6 +419,23 @@ impl SettingsView {
                 )),
             ))
             .into_any_element()
+    }
+
+    fn given(
+        &mut self,
+        project: &ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<GivenView> {
+        if let Some((id, view)) = &self.projects.given
+            && id == project
+        {
+            return view.clone();
+        }
+        let store = self.store.clone();
+        let view = cx.new(|cx| GivenView::new(store, project.clone(), window, cx));
+        self.projects.given = Some((project.clone(), view.clone()));
+        view
     }
 
     /// The icon, "Choose file…", and "Reset" once one was chosen.
@@ -489,197 +505,6 @@ impl SettingsView {
         let id = project.id.clone();
         self.store
             .update(cx, |s, cx| s.set_project_defaults(id, d, cx));
-    }
-
-    /// Agent, then its model, then the model's effort.
-    fn agent_menus(
-        &self,
-        project: &loft_protocol::Project,
-        agents: &[(&'static str, &'static str)],
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let _ = p;
-        let d = project.defaults.clone();
-        let view = cx.entity();
-        let models: Vec<loft_protocol::ModelInfo> = d
-            .agent
-            .as_ref()
-            .and_then(|a| self.store.read(cx).models.get(a).cloned())
-            .unwrap_or_default();
-        let agent_name = d
-            .agent
-            .as_ref()
-            .and_then(|a| agents.iter().find(|(id, _)| *id == a.as_str()))
-            .map(|(_, n)| (*n).to_owned())
-            .unwrap_or_else(|| "Default agent".into());
-        let agent_btn = {
-            let (view, project, agents) = (view.clone(), project.clone(), agents.to_vec());
-            let current = d.agent.clone();
-            Button::new("project-agent")
-                .small()
-                .outline()
-                .label(agent_name)
-                .dropdown_menu(move |mut menu, _, _| {
-                    let (v, pr) = (view.clone(), project.clone());
-                    menu = menu
-                        .item(
-                            PopupMenuItem::new("Default")
-                                .checked(current.is_none())
-                                .on_click(move |_, _, cx| {
-                                    v.update(cx, |this, cx| {
-                                        this.set_defaults(
-                                            &pr,
-                                            |d| {
-                                                *d = ProjectDefaults {
-                                                    worktree: d.worktree,
-                                                    ..Default::default()
-                                                }
-                                            },
-                                            cx,
-                                        )
-                                    })
-                                }),
-                        )
-                        .separator();
-                    for (id, name) in &agents {
-                        let (v, pr, id) = (view.clone(), project.clone(), *id);
-                        let checked = current.as_ref().is_some_and(|a| a.as_str() == id);
-                        menu = menu.item(PopupMenuItem::new(*name).checked(checked).on_click(
-                            move |_, _, cx| {
-                                v.update(cx, |this, cx| {
-                                    this.set_defaults(
-                                        &pr,
-                                        |d| {
-                                            // Another agent: its own models.
-                                            if d.agent.as_ref().map(HarnessId::as_str) != Some(id) {
-                                                d.model = None;
-                                                d.effort = None;
-                                            }
-                                            d.agent = Some(HarnessId(id.into()));
-                                        },
-                                        cx,
-                                    )
-                                })
-                            },
-                        ));
-                    }
-                    menu
-                })
-        };
-        let mut out = h_flex().gap_2().flex_wrap().child(agent_btn);
-        if d.agent.is_some() {
-            let model = d.model.as_ref().and_then(|m| {
-                models
-                    .iter()
-                    .find(|x| &x.id == m || x.resolved_id.as_deref() == Some(m.as_str()))
-            });
-            let model_label = match (&d.model, model) {
-                (Some(_), Some(m)) => m.display_name.clone(),
-                (Some(m), None) => crate::workspace::pretty_model(m),
-                (None, _) => "Agent's default model".into(),
-            };
-            let model_btn = {
-                let (view, project) = (view.clone(), project.clone());
-                let options: Vec<(String, String)> = models
-                    .iter()
-                    .map(|m| (m.id.clone(), m.display_name.clone()))
-                    .collect();
-                let current = d.model.clone();
-                Button::new("project-model")
-                    .small()
-                    .outline()
-                    .label(model_label)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let (v, pr) = (view.clone(), project.clone());
-                        menu = menu
-                            .item(
-                                PopupMenuItem::new("Agent's default")
-                                    .checked(current.is_none())
-                                    .on_click(move |_, _, cx| {
-                                        v.update(cx, |this, cx| {
-                                            this.set_defaults(
-                                                &pr,
-                                                |d| {
-                                                    d.model = None;
-                                                    d.effort = None;
-                                                },
-                                                cx,
-                                            )
-                                        })
-                                    }),
-                            )
-                            .separator();
-                        for (mid, name) in &options {
-                            let (v, pr, mid) = (view.clone(), project.clone(), mid.clone());
-                            let checked = current.as_deref() == Some(mid.as_str());
-                            menu = menu.item(
-                                PopupMenuItem::new(name.clone()).checked(checked).on_click(
-                                    move |_, _, cx| {
-                                        let mid = mid.clone();
-                                        v.update(cx, |this, cx| {
-                                            this.set_defaults(&pr, |d| d.model = Some(mid), cx)
-                                        })
-                                    },
-                                ),
-                            );
-                        }
-                        menu
-                    })
-            };
-            out = out.child(model_btn);
-            // Its efforts, when it has any.
-            let efforts = model.map(|m| m.efforts.clone()).unwrap_or_default();
-            if !efforts.is_empty() {
-                let label = d
-                    .effort
-                    .as_deref()
-                    .map(|e| crate::model_picker::effort_label(e).to_owned())
-                    .unwrap_or_else(|| "Default effort".into());
-                let (view, project) = (view.clone(), project.clone());
-                let current = d.effort.clone();
-                out = out.child(
-                    Button::new("project-effort")
-                        .small()
-                        .outline()
-                        .label(label)
-                        .dropdown_menu(move |mut menu, _, _| {
-                            let (v, pr) = (view.clone(), project.clone());
-                            menu = menu
-                                .item(
-                                    PopupMenuItem::new("Model's default")
-                                        .checked(current.is_none())
-                                        .on_click(move |_, _, cx| {
-                                            v.update(cx, |this, cx| {
-                                                this.set_defaults(&pr, |d| d.effort = None, cx)
-                                            })
-                                        }),
-                                )
-                                .separator();
-                            for e in &efforts {
-                                let (v, pr, e) = (view.clone(), project.clone(), e.clone());
-                                let checked = current.as_deref() == Some(e.as_str());
-                                menu = menu.item(
-                                    PopupMenuItem::new(
-                                        crate::model_picker::effort_label(&e).to_owned(),
-                                    )
-                                    .checked(checked)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let e = e.clone();
-                                            v.update(cx, |this, cx| {
-                                                this.set_defaults(&pr, |d| d.effort = Some(e), cx)
-                                            })
-                                        },
-                                    ),
-                                );
-                            }
-                            menu
-                        }),
-                );
-            }
-        }
-        out.into_any_element()
     }
 
     fn workspace_menu(
