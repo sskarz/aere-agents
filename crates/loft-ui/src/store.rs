@@ -1126,7 +1126,7 @@ pub struct AppStore {
     pub folded_threads: std::collections::HashSet<ThreadId>,
     /// Projects pinned to the top (sidebar and pickers), in pin order.
     pub pinned_projects: Vec<ProjectId>,
-    copies_own: named_projects::CopiesOwn,
+    chat_folders: named_projects::ChatFolders,
     /// Threads pinned to the top of the sidebar, in pin order.
     pub pinned_threads: Vec<ThreadId>,
     /// The GitHub account `gh` is signed in to: `None` = not asked yet,
@@ -1312,7 +1312,7 @@ impl AppStore {
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
         let inbox_read = load_inbox_read(&paths);
-        let copies_own = named_projects::CopiesOwn::load(&paths);
+        let chat_folders = named_projects::ChatFolders::load(&paths);
         let mut this = Self {
             runtime,
             paths,
@@ -1332,7 +1332,7 @@ impl AppStore {
             max_rows: 2,
             folded_threads,
             pinned_projects,
-            copies_own,
+            chat_folders,
             pinned_threads,
             github_login: None,
             next_in_new_pane: false,
@@ -2813,7 +2813,8 @@ impl AppStore {
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
             "folded_threads": threads, "pinned_projects": pinned,
             "pinned_threads": pinned_threads, "inbox_read": inbox_read, "set_aside": set_aside,
-            (named_projects::FOLDER_MODE): self.copies_own.saved(),
+            (named_projects::FOLDER_MODE): self.chat_folders.mode(),
+            (named_projects::FOLDERS): self.chat_folders.recent(),
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }
@@ -3209,10 +3210,6 @@ impl AppStore {
         self.pinned_projects.retain(|p| *p != project_id);
         self.save_sidebar();
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
-    }
-
-    pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
-        self.request(Request::AddProject { path, name: None }, cx, |_, _, _| {});
     }
 
     /// The built-in "Chats" project (threads without a project): its root

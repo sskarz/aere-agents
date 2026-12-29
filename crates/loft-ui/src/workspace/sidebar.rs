@@ -213,7 +213,7 @@ impl WorkspaceView {
                 .justify_between()
                 .child(add);
             let mut rows = side_rows::rows();
-            if lists.projects.is_empty() {
+            if lists.projects.is_empty() && self.store.read(cx).archived_projects().is_empty() {
                 rows = rows.child(side_rows::nothing("No projects yet.", p));
             }
             for of in &lists.projects {
@@ -270,7 +270,8 @@ impl WorkspaceView {
                     .child(list.flex_shrink_0()),
             )
             .child(self.sidebar_foot(p, cx))
-            .child(self.drop_hint(p))
+            .on_drag_move(cx.listener(Self::drags_over))
+            .children(self.drop_hint(p, cx))
             .into_any_element()
     }
 

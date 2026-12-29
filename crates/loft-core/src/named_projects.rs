@@ -3,13 +3,15 @@
 //! have a folder too.
 
 use crate::{Core, CoreResult, expand_tilde, internal, lock};
+use loft_git::Versions;
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, MAX_ICON_BYTES, MAX_PROJECT_FOLDERS, NewIcon, PickedFolder,
     Project, ProjectId, Request, Response, Stamp, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
-    WorkFolder, folder_name, project_name,
+    WorkFolder, folder_name, picture_kind, project_name,
 };
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(crate) const ARCHIVED: &str = "This project is archived. Unarchive it to go on.";
 const NO_COMMITS: &str = "This folder has no saved versions yet, so this thread works right in it.";
@@ -45,13 +47,15 @@ impl Place {
     }
 }
 
-/// Whether there can be copies of this folder.
-fn is_git(folder: &str) -> bool {
-    loft_git::repo_root(Path::new(folder)).is_some()
+/// Whether there can be copies of this folder. One that git can't tell now stays one: never taken for a folder without versions.
+pub(crate) fn is_git(folder: &str) -> bool {
+    !matches!(loft_git::versions(Path::new(folder)), Ok(Versions::NoGit))
 }
 
-fn is_there(folder: &str) -> bool {
-    Path::new(folder).is_dir()
+/// Whether the folder the person picked is there, and still that one: a link put in its place can lead anywhere.
+pub(crate) fn is_there(folder: &str) -> bool {
+    let folder = Path::new(folder);
+    folder.is_dir() && loft_config::canonicalize(folder).is_ok_and(|real| real == folder)
 }
 
 /// A folder of Aere's own, closed to other accounts of this computer.
@@ -85,6 +89,12 @@ impl Core {
             return Some(PathBuf::from(folder));
         }
         if self.is_chats(project) || self.works_in_made_folder(project) {
+            return None;
+        }
+        // One from before the project had this folder works in one of its own.
+        if thread.workspace == ThreadWorkspace::Local
+            && !Path::new(&thread.cwd).starts_with(&project.root_path)
+        {
             return None;
         }
         Some(PathBuf::from(&project.root_path))
@@ -147,11 +157,15 @@ impl Core {
             }
             [folder] => {
                 // (Nobody said anything about copies of it: then the settings count.)
-                let usual = folder.own_copy
-                    || project.folders.len() == 1
-                        && project.defaults.worktree.is_none()
-                        && self.wants_copies(&project.defaults);
+                let usual = match (project.folders.len(), project.defaults.worktree) {
+                    (1, None) => self.wants_copies(&project.defaults),
+                    _ => folder.own_copy,
+                };
                 let mut place = place_at(&folder.path, own_copy.unwrap_or(usual));
+                if !folder.is_git && own_copy.is_none() {
+                    // It never had versions, and nobody asked for a copy of it.
+                    place.notice = None;
+                }
                 place.notice = missing.or(place.notice);
                 Ok(place)
             }
@@ -221,36 +235,72 @@ impl Core {
 
     // MARK: Projects
 
+    /// `work`, which looks at folders, beside everything else: a disk can take its time.
+    async fn aside<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let core = self.clone();
+        let done = tokio::task::spawn_blocking(move || work(&core)).await;
+        done.map_err(internal)?
+    }
+
     /// What is asked about projects, their folders and those of chats.
-    pub(crate) async fn handle_named(&self, request: Request) -> CoreResult<Response> {
+    pub(crate) async fn handle_named(self: &Arc<Self>, request: Request) -> CoreResult<Response> {
         match request {
             Request::NewProject {
                 name,
                 folders,
                 icon,
-            } => self.new_project(&name, folders, icon),
+            } => {
+                self.aside(move |core| core.new_project(&name, folders, icon))
+                    .await
+            }
             Request::EditProject {
                 project_id,
                 name,
                 folders,
                 icon,
-            } => self.edit_project(&project_id, name, folders, icon),
+            } => {
+                let id = project_id.clone();
+                let look = move |core: &Self| {
+                    let had = core.project(&id)?.folders;
+                    let folders = folders.map(|picked| core.picked_folders(picked, &had));
+                    folders.transpose()
+                };
+                let folders = self.aside(look).await?;
+                // No thread gets its copy of the folders meanwhile.
+                let _guard = self.worktree_lock.lock().await;
+                self.aside(move |core| core.edit_project(&project_id, name, folders, icon))
+                    .await
+            }
             Request::ArchiveProject {
                 project_id,
                 archived,
             } => self.archive_project(&project_id, archived),
-            Request::LookAtFolder { path } => Ok(self.look_at_folder(&path)),
+            Request::LookAtFolder { path } => {
+                (self.aside(move |core| Ok(core.look_at_folder(&path)))).await
+            }
             Request::FindFolders { name } => self.find_folders(name).await,
             Request::CreateChat {
                 harness,
                 folder,
                 own_copy,
-            } => self.create_chat(harness, folder.as_deref(), own_copy),
+            } => {
+                self.aside(move |core| core.create_chat(harness, folder.as_deref(), own_copy))
+                    .await
+            }
             Request::SetChatFolder {
                 thread_id,
                 folder,
                 own_copy,
-            } => self.set_chat_folder(&thread_id, folder.as_deref(), own_copy),
+            } => {
+                let _guard = self.worktree_lock.lock().await;
+                self.aside(move |core| {
+                    core.set_chat_folder(&thread_id, folder.as_deref(), own_copy)
+                })
+                .await
+            }
             _ => Err(internal("not about a project")),
         }
     }
@@ -263,6 +313,21 @@ impl Core {
         Ok(())
     }
 
+    /// The same for what a thread is to do, whoever it is that wants it to.
+    pub(crate) fn check_thread_goes_on(&self, thread: &ThreadId) -> CoreResult<()> {
+        match self.with_store(|s| s.thread(thread))? {
+            Some(thread) => self.check_not_archived(&self.project(&thread.project_id)?),
+            // (Whoever does what is asked says so.)
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `thread`'s project is put away: nothing begins in it by itself.
+    pub(crate) fn is_put_away(&self, thread: &Thread) -> bool {
+        self.project(&thread.project_id)
+            .is_ok_and(|project| project.is_archived)
+    }
+
     /// Whether nothing that the person asks for puts an agent to work in a project that is put away.
     pub(crate) fn check_goes_on(&self, request: &Request) -> CoreResult<()> {
         let thread = match request {
@@ -271,6 +336,7 @@ impl Core {
             | Request::Steer { thread_id, .. }
             | Request::SendQueued { thread_id, .. }
             | Request::RetryTurn { thread_id, .. }
+            | Request::UnarchiveThread { thread_id }
             | Request::ResumeAtReset {
                 thread_id,
                 on: true,
@@ -281,27 +347,43 @@ impl Core {
             } => thread_id,
             _ => return Ok(()),
         };
-        match self.with_store(|s| s.thread(thread))? {
-            Some(thread) => self.check_not_archived(&self.project(&thread.project_id)?),
-            // (Whoever does what is asked says so.)
-            None => Ok(()),
-        }
+        self.check_thread_goes_on(thread)
+    }
+
+    /// What agents are kept out of.
+    pub(crate) fn private_dir(&self) -> Option<PathBuf> {
+        self.opts().paths.as_ref().map(|p| p.private_dir())
     }
 
     /// The folder as the disk has it, if the person may give it to a project or a chat.
-    fn picked(&self, path: &str) -> CoreResult<String> {
+    pub(crate) fn picked(&self, path: &str) -> CoreResult<String> {
         let path = expand_tilde(path.trim());
         let real = loft_config::canonicalize(&path)
             .map_err(|e| bad(format!("{}: {e}", path.display())))?;
         if !real.is_dir() {
             return Err(bad(format!("{} is not a directory", real.display())));
         }
-        // What agents are kept out of isn't given to them (nor what it lies in: a copy would hold it).
-        let closed = self.opts().paths.as_ref().map(|p| p.private_dir());
-        if let Some(closed) = closed.and_then(|c| loft_config::canonicalize(&c).ok())
-            && real.starts_with(&closed)
-        {
+        if real.parent().is_none() {
+            return Err(bad("A whole disk can't be worked in"));
+        }
+        // What agents are kept out of isn't given to them. (A folder it lies in is, the home folder say: `copy_untracked` leaves it out.)
+        let private = self.private_dir();
+        let is_in =
+            |dir: &Path| loft_config::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir));
+        if private.is_some_and(|private| is_in(&private)) {
             return Err(bad("Aere's own private folder can't be worked in"));
+        }
+        // What Aere makes for its threads goes with them.
+        let opts = self.opts();
+        let home = opts.paths.as_ref().map(|p| p.home.clone());
+        let is_home = home
+            .is_some_and(|home| loft_config::canonicalize(&home).is_ok_and(|home| home == real));
+        if is_home
+            || [&opts.chats_dir, &opts.scratch_dir, &opts.worktrees_dir]
+                .map(|d| is_in(d))
+                .contains(&true)
+        {
+            return Err(bad("Aere keeps its own things in that folder"));
         }
         Ok(real.to_string_lossy().into_owned())
     }
@@ -399,12 +481,12 @@ impl Core {
         Ok(project)
     }
 
-    /// `Request::EditProject`.
+    /// `Request::EditProject`, with the folders as they were looked at. Whoever calls this holds the worktrees' lock.
     pub(crate) fn edit_project(
         &self,
         id: &ProjectId,
         name: Option<String>,
-        folders: Option<Vec<PickedFolder>>,
+        folders: Option<Vec<WorkFolder>>,
         icon: Option<NewIcon>,
     ) -> CoreResult<Response> {
         let mut project = self.project(id)?;
@@ -415,11 +497,8 @@ impl Core {
             project.name = project_name(&name);
         }
         let before = project.folders.clone();
-        if let Some(folders) = folders {
-            let folders = self.picked_folders(folders, &project.folders)?;
-            if folders != before {
-                self.put_folders(&mut project, folders)?;
-            }
+        if let Some(folders) = folders.filter(|folders| *folders != before) {
+            self.put_folders(&mut project, folders)?;
         }
         let old_picture = project.icon.clone();
         self.put_icon(&mut project, icon)?;
@@ -437,27 +516,44 @@ impl Core {
 
     /// Threads of `project` in which nothing was said yet work where the project does now.
     pub(crate) fn place_unstarted(&self, project: &Project) -> CoreResult<()> {
-        let threads = self.with_store(|s| s.threads_of(&project.id))?;
-        for mut thread in threads {
-            if thread.is_started()
-                || thread.status != ThreadStatus::Idle
-                || thread.parent.is_some()
-                || !self.with_store(|s| s.turns(&thread.id))?.is_empty()
-            {
+        for thread in self.with_store(|s| s.threads_of(&project.id))? {
+            if !self.is_unstarted(&thread)? {
                 continue;
             }
-            if thread.is_coordinator() {
-                self.coordinators_place(project)?.give_to(&mut thread);
+            let place = if thread.is_coordinator() {
+                self.coordinators_place(project)?
             } else {
-                let place = self.place_in(project, &thread.id, None)?;
-                self.say_at_start(&thread.id, place.notice.clone());
-                place.give_to(&mut thread);
+                self.place_in(project, &thread.id, None)?
+            };
+            // As it is after the look at the disk: its first message may have come.
+            let Some(mut thread) = self.with_store(|s| s.thread(&thread.id))? else {
+                continue;
+            };
+            if !self.is_unstarted(&thread)? {
+                continue;
             }
+            lock(&self.pending_notes).remove(&thread.id);
+            self.say_at_start(&thread.id, place.notice.clone());
+            place.give_to(&mut thread);
             // One that was started for its list of commands has the old folder.
             lock(&self.threads).remove(&thread.id);
             self.save_thread(&thread)?;
         }
         Ok(())
+    }
+
+    /// Whether nothing was said in `thread` yet, and it has no folder that was made for it.
+    fn is_unstarted(&self, thread: &Thread) -> CoreResult<bool> {
+        Ok(!thread.is_started()
+            && thread.status == ThreadStatus::Idle
+            && thread.parent.is_none()
+            && matches!(
+                thread.workspace,
+                ThreadWorkspace::Local
+                    | ThreadWorkspace::NewWorktree { .. }
+                    | ThreadWorkspace::NewWorkbench { .. }
+            )
+            && self.with_store(|s| s.turns(&thread.id))?.is_empty())
     }
 
     /// `Request::ArchiveProject`.
@@ -471,6 +567,14 @@ impl Core {
             self.commit(vec![Event::ProjectUpdated {
                 project: project.clone(),
             }])?;
+            if !archived {
+                // What waited for its limit to reset wasn't told meanwhile.
+                for thread in self.with_store(|s| s.threads_of(id))? {
+                    if thread.status != ThreadStatus::Archived {
+                        self.limit_changed(&thread.id, thread.limit);
+                    }
+                }
+            }
         }
         Ok(Response::Project { project })
     }
@@ -491,7 +595,25 @@ impl Core {
                 own_copy: own_copy && is_git,
                 is_git,
             }];
-            self.commit(vec![Event::ProjectUpdated { project }])?;
+            // Its threads keep the folder they are of, whatever the project gets later.
+            let of_it = |thread: &Thread| match &thread.workspace {
+                ThreadWorkspace::Local => {
+                    !thread.is_coordinator() && thread.cwd == project.root_path
+                }
+                ThreadWorkspace::NewWorktree { .. }
+                | ThreadWorkspace::Worktree { .. }
+                | ThreadWorkspace::Released { .. } => true,
+                _ => false,
+            };
+            let mut events = Vec::new();
+            for mut thread in self.with_store(|s| s.threads_of(&project.id))? {
+                if thread.folder.is_none() && of_it(&thread) {
+                    thread.folder = Some(project.root_path.clone());
+                    events.push(Event::ThreadUpdated { thread });
+                }
+            }
+            events.push(Event::ProjectUpdated { project });
+            self.commit(events)?;
         }
         Ok(())
     }
@@ -538,28 +660,7 @@ impl Core {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|_| not_one())?;
-        // By what it is, whatever it was called. No SVG: that is a program's text more than a picture.
-        let ext = match &bytes[..] {
-            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "png",
-            [0xff, 0xd8, 0xff, ..] => "jpg",
-            [b'G', b'I', b'F', b'8', ..] => "gif",
-            [
-                b'R',
-                b'I',
-                b'F',
-                b'F',
-                _,
-                _,
-                _,
-                _,
-                b'W',
-                b'E',
-                b'B',
-                b'P',
-                ..,
-            ] => "webp",
-            _ => return Err(not_one()),
-        };
+        let ext = picture_kind(&bytes).ok_or_else(not_one)?;
         let dir = home.home.join("icons");
         std::fs::create_dir_all(&dir).map_err(internal)?;
         let mut at = now_ms();
@@ -649,12 +750,13 @@ impl Core {
     }
 }
 
-/// In `folder`, or in a copy of it if there is something to copy.
+/// In `folder`, or in a copy of it if there is something to copy. When git can't tell now, the copy is made with the first message, or that says
+/// why not: never right in the folder of somebody who wanted a copy.
 fn place_at(folder: &str, own_copy: bool) -> Place {
-    if !own_copy || !is_git(folder) {
+    if !own_copy {
         return Place::right_in(folder, None);
     }
-    if !loft_git::has_commits(Path::new(folder)) {
+    if let Ok(Versions::NoGit | Versions::Nothing) = loft_git::versions(Path::new(folder)) {
         return Place::right_in(folder, Some(NO_COMMITS.to_owned()));
     }
     Place {

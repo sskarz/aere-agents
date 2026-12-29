@@ -625,11 +625,7 @@ impl Render for FolderPicker {
                             .cursor_pointer()
                             .hover(|d| d.text_color(p.foreground))
                             .child("System picker…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let dir = this.dir.clone();
-                                cx.emit(FolderPickerEvent::Close);
-                                system_picker(this.store.clone(), dir, cx);
-                            })),
+                            .on_click(cx.listener(|_, _, _, cx| system_picker(cx))),
                     ),
             )
     }
@@ -652,20 +648,18 @@ fn key(k: &'static str, what: &'static str, p: &Palette) -> AnyElement {
 }
 
 /// The macOS folder dialog, for when it's really wanted.
-fn system_picker(store: Entity<AppStore>, _from: PathBuf, cx: &mut Context<FolderPicker>) {
+fn system_picker(cx: &mut Context<FolderPicker>) {
     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("Add project".into()),
+        prompt: Some("Add".into()),
     });
-    cx.spawn(async move |_, cx| {
+    cx.spawn(async move |this, cx| {
         if let Ok(Ok(Some(paths))) = rx.await
             && let Some(path) = paths.into_iter().next()
         {
-            store.update(cx, |s, cx| {
-                s.add_project(path.to_string_lossy().into_owned(), cx)
-            });
+            _ = this.update(cx, |_, cx| cx.emit(FolderPickerEvent::Pick(path)));
         }
     })
     .detach();

@@ -522,7 +522,7 @@ fn a_project_is_made_there_in_a_folder_of_its(cx: &mut TestAppContext) {
     app.settles();
     app.acts();
     // The folder's name does while there is no other.
-    app.clicks("project create");
+    app.clicks("create project");
     let acts = app.acts();
     let [
         MachineAct::AddProject {
@@ -660,12 +660,12 @@ fn return_makes_a_project_only_when_it_can_be_made(cx: &mut TestAppContext) {
     app.writes_in("Shed");
     app.keys("enter");
     assert_eq!(app.acts(), [], "it needs a folder");
-    assert!(app.sees("project create"), "and stays open");
+    assert!(app.sees("create project"), "and stays open");
     app.clicks("folder code");
     app.keys("enter");
     assert_eq!(app.acts().len(), 1);
     app.settles();
-    assert!(app.sees("project create"), "it says why it wasn't made");
+    assert!(app.sees("create project"), "it says why it wasn't made");
 }
 
 /// A machine may take its time. What the person does meanwhile isn't interrupted.
@@ -676,14 +676,14 @@ fn a_project_that_comes_late_doesnt_open_by_itself(cx: &mut TestAppContext) {
     new_project(&mut app);
     app.writes_in("Shed");
     built::is_on_its_way();
-    app.clicks("project create");
+    app.clicks("create project");
     let acts = app.acts();
     let [MachineAct::AddProject { id, .. }] = &acts[..] else {
         panic!("{acts:?}")
     };
     app.keys("escape");
     app.settles();
-    assert!(!app.sees("project create"));
+    assert!(!app.sees("create project"));
     built::arrives();
     let mut made = notes();
     made["id"] = json!(id);
@@ -723,7 +723,7 @@ fn return_uses_the_folder_that_was_picked(cx: &mut TestAppContext) {
     app.keys("enter");
     app.settles();
     assert!(!app.sees("use folder"));
-    app.clicks("project create");
+    app.clicks("create project");
     let acts = app.acts();
     assert!(
         matches!(&acts[..], [MachineAct::AddProject { folder, .. }] if folder == "/Users/a/code"),
@@ -767,7 +767,7 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
     // Another folder brings its own name, but not over one that was typed.
     app.clicks("folder code");
     app.clicks("folder music");
-    app.clicks("project create");
+    app.clicks("create project");
     let acts = app.acts();
     let [MachineAct::AddProject { name, icon, .. }] = &acts[..] else {
         panic!("{acts:?}")
@@ -781,7 +781,7 @@ fn a_new_project_is_asked_where_it_lives_only_with_other_machines(cx: &mut TestA
     app.settles();
     assert!(app.sees("project sheet") && !app.sees("other folder"));
     built::sent();
-    app.clicks("project create");
+    app.clicks("create project");
     app.settles();
     let sent = built::sent();
     assert!(

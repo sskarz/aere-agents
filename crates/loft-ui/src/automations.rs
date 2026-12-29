@@ -120,12 +120,13 @@ impl AutomationsPage {
             .as_ref()
             .and_then(|id| store.workspace.thread(id))
             .map(|t| t.project_id.clone())
+            .filter(|id| !store.away().contains(id))
             .or_else(|| {
                 store
                     .workspace
                     .projects
                     .iter()
-                    .find(|p| !store.is_chats(p))
+                    .find(|p| !store.is_chats(p) && !p.is_archived)
                     .map(|p| p.id.clone())
             });
         let default_harness = store.default_harness.clone();

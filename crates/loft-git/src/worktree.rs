@@ -248,8 +248,15 @@ fn dir_inside(checkout: &Path, dir: &str) -> bool {
 
 /// Copy untracked files matching `patterns` (paths relative to the repo,
 /// `*`/`?` in the last component) from the main checkout into a new
-/// worktree — the secrets and local config git doesn't carry.
-pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String> {
+/// worktree — the secrets and local config git doesn't carry. Nothing that
+/// is in `closed`, whatever leads there.
+pub fn copy_untracked(
+    from: &Path,
+    to: &Path,
+    patterns: &[String],
+    closed: Option<&Path>,
+) -> Vec<String> {
+    let closed = closed.and_then(|c| c.canonicalize().ok());
     let mut copied = Vec::new();
     for pattern in patterns {
         let (dir, name) = match pattern.rsplit_once('/') {
@@ -271,7 +278,14 @@ pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String
                 format!("{dir}/{file}")
             };
             // `symlink_metadata`: a link there that leads nowhere yet counts.
-            if !is_file || !wildcard(name, &file) || to.join(&rel).symlink_metadata().is_ok() {
+            let is_closed = closed.as_ref().is_some_and(|closed| {
+                (entry.path().canonicalize()).map_or(true, |real| real.starts_with(closed))
+            });
+            if !is_file
+                || is_closed
+                || !wildcard(name, &file)
+                || to.join(&rel).symlink_metadata().is_ok()
+            {
                 continue;
             }
             // Looked at before the folders are made: one may be a link.
@@ -294,7 +308,7 @@ pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String
 
 /// Top-level `.env*` files (the default `copy` list).
 pub fn copy_env_files(from: &Path, to: &Path) -> Vec<String> {
-    copy_untracked(from, to, &[".env*".to_owned()])
+    copy_untracked(from, to, &[".env*".to_owned()], None)
 }
 
 /// `*` and `?` glob match on one path component.
@@ -356,7 +370,11 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
     }
     match aside_of(path) {
         Some(aside) if std::fs::rename(path, &aside).is_ok() => {
-            prune(repo)?;
+            // It is gone: a repository that can't be told (its disk isn't
+            // there) finds out by itself.
+            if let Err(err) = prune(repo) {
+                tracing::warn!(repo = %repo.display(), "a removed worktree's repository: {err:#}");
+            }
             delete_in_background(aside);
             Ok(())
         }
@@ -1020,7 +1038,7 @@ mod tests {
         std::fs::write(from.join("conf/local"), "l").unwrap();
         let copy = |patterns: &[&str]| {
             let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
-            copy_untracked(&from, &to, &patterns)
+            copy_untracked(&from, &to, &patterns, None)
         };
         let absolute = format!("{}/*", outside.path().display());
         assert!(copy(&["../*", "conf/../../*", &absolute]).is_empty());
@@ -1079,6 +1097,36 @@ mod tests {
                 "the set-aside folder stayed"
             );
         }
+    }
+
+    #[test]
+    fn remove_goes_on_without_the_repository() {
+        let dir = repo();
+        let parent = tempfile::tempdir().unwrap();
+        let wt = parent.path().join("wt");
+        add(dir.path(), &wt, "agentloft/x", "main").unwrap();
+        drop(dir);
+        let nowhere = parent.path().join("nowhere");
+        remove(&nowhere, &wt, true).unwrap();
+        assert!(!wt.exists());
+        for name in set_aside_in(parent.path()) {
+            assert!(gone(&parent.path().join(name)), "its files stayed");
+        }
+    }
+
+    #[test]
+    fn nothing_is_copied_out_of_a_closed_folder() {
+        let from = tempfile::tempdir().unwrap();
+        let (from, to) = (from.path(), tempfile::tempdir().unwrap());
+        let closed = from.join("home/private");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::write(closed.join("app.key"), "k").unwrap();
+        std::fs::write(from.join("home/open.key"), "o").unwrap();
+        let patterns = ["home/private/*", "home/*", "way/*"].map(str::to_owned);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&closed, from.join("way")).unwrap();
+        let copied = copy_untracked(from, to.path(), &patterns, Some(&closed));
+        assert_eq!(copied, ["home/open.key"]);
     }
 
     #[test]
@@ -1219,6 +1267,7 @@ mod tests {
                 "config/*.local.json".into(),
                 "../etc/*".into(),
             ],
+            None,
         );
         assert_eq!(copied, vec![".env", ".env.local", "config/db.local.json"]);
         assert!(wildcard("a?c*", "abcdef") && !wildcard("*.json", "x.jsonl"));

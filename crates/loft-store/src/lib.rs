@@ -711,7 +711,10 @@ impl Store {
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
-        self.query_data("SELECT data FROM projects ORDER BY created_at_ms", [])
+        self.query_data(
+            "SELECT data FROM projects ORDER BY created_at_ms, rowid",
+            [],
+        )
     }
 
     pub fn project(&self, id: &ProjectId) -> Result<Option<Project>> {

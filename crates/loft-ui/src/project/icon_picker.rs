@@ -109,6 +109,8 @@ fn with_picture(
         .child("Use a picture…")
         .claims_press()
         .on_click(move |_, window, cx| {
+            // The panel stands over the window: what it was opened from goes first.
+            window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
             let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
                 files: true,
                 directories: false,

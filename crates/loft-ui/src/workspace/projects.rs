@@ -10,9 +10,13 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    Div, ExternalPaths, InteractiveElement, Interactivity, Stateful, StyleRefinement, Styled,
+    Div, DragMoveEvent, ExternalPaths, InteractiveElement, Interactivity, Stateful,
+    StyleRefinement, Styled,
 };
 use loft_protocol::{Project, Request, Response, Thread, folder_name};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// What the window keeps of it.
@@ -20,13 +24,74 @@ use std::rc::Rc;
 pub(super) struct Projects {
     /// Whose icon is being picked, under its page's name.
     picks_icon_of: Option<ProjectId>,
+    /// That stood open: it goes with its page.
+    has_shown_icons: Cell<bool>,
     search: Option<Entity<FolderSearch>>,
     /// Whose folder menu is open.
     folder_menu: Option<ThreadId>,
-    /// "New Chat in Another Folder": the next new chat opens its folder menu.
-    opens_folder_menu: bool,
-    /// Whether these folders have saved versions; unknown while they are looked at.
-    is_git: HashMap<String, Option<bool>>,
+    /// "New Chat in Another Folder", asked for in this chat: the next new one opens its folder menu.
+    opens_folder_menu: Option<ThreadId>,
+    /// Whether these folders have saved versions, once the engine said so.
+    is_git: HashMap<String, bool>,
+    /// The folders it was asked about.
+    asked: HashSet<String>,
+    /// Sent while the engine still moved the chat to its folder: it goes once it is there. (`true`: into the running turn.)
+    sends_when_placed: Option<(ThreadId, bool)>,
+    /// What is dragged over the sidebar.
+    dragged: Option<Dragged>,
+}
+
+struct Dragged {
+    paths: Vec<PathBuf>,
+    /// What a drop makes of it, if it is a folder.
+    drop: Option<FolderDrop>,
+}
+
+/// One folder dropped on the sidebar.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct FolderDrop {
+    path: String,
+    /// The project that works there already.
+    known: Option<(ProjectId, String)>,
+}
+
+impl FolderDrop {
+    fn title(&self) -> String {
+        match &self.known {
+            Some((_, project)) => format!("Drop to go to {project}"),
+            None => "Drop to make a project".into(),
+        }
+    }
+
+    fn note(&self) -> String {
+        let name = folder_name(&self.path);
+        match &self.known {
+            Some((_, project)) => {
+                format!("{name} is already the folder of the {project} project.")
+            }
+            None => {
+                format!("A new project that works in {name}. Your tabs stay where they are.")
+            }
+        }
+    }
+}
+
+/// An app and the like is a folder to the disk only.
+fn is_package(path: &Path) -> bool {
+    const PACKAGES: [&str; 8] = [
+        "app",
+        "bundle",
+        "framework",
+        "photoslibrary",
+        "rtfd",
+        "pages",
+        "key",
+        "numbers",
+    ];
+    let ending = path
+        .extension()
+        .map(|it| it.to_string_lossy().to_lowercase());
+    cfg!(target_os = "macos") && ending.is_some_and(|it| PACKAGES.contains(&it.as_str()))
 }
 
 /// Something of ours that a menu opens from.
@@ -103,7 +168,7 @@ impl WorkspaceView {
         });
     }
 
-    pub(super) fn edit_project(
+    pub(crate) fn edit_project(
         &mut self,
         id: &ProjectId,
         window: &mut Window,
@@ -118,66 +183,122 @@ impl WorkspaceView {
         });
     }
 
-    /// Folders dropped on the sidebar: the one that already has its project opens it, else the sheet for a new one with them.
+    /// What dropping this on the sidebar does: nothing, if it isn't one folder of this computer.
+    pub(crate) fn folder_drop(&self, paths: &[PathBuf], cx: &App) -> Option<FolderDrop> {
+        let store = self.store.read(cx);
+        let [path] = paths else {
+            return None;
+        };
+        if store.is_elsewhere() || !path.is_dir() || is_package(path) {
+            return None;
+        }
+        let path = loft_config::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let path = path.to_string_lossy().into_owned();
+        let works_in = |p: &&Project| p.folders.iter().any(|folder| folder.path == path);
+        let mut open = store.workspace.projects.iter().filter(|p| !p.is_archived);
+        let known = open.find(works_in).map(|p| (p.id.clone(), p.name.clone()));
+        Some(FolderDrop { path, known })
+    }
+
+    /// A folder dropped on the sidebar: if it has its project that opens, else the sheet for a new one with it.
     pub(crate) fn drop_folders(
         &mut self,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.store.read(cx).is_elsewhere() {
+        self.projects.dragged = None;
+        cx.notify();
+        let Some(drop) = self.folder_drop(paths.paths(), cx) else {
+            return;
+        };
+        match drop.known {
+            Some((id, _)) => self
+                .store
+                .update(cx, |store, cx| store.open_project(id, cx)),
+            None => self.new_project(vec![drop.path], None, window, cx),
+        }
+    }
+
+    /// Something is dragged from another program, over the sidebar or beside it.
+    pub(super) fn drags_over(
+        &mut self,
+        event: &DragMoveEvent<ExternalPaths>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.bounds.contains(&event.event.position) {
+            if self.projects.dragged.take().is_some() {
+                cx.notify();
+            }
             return;
         }
-        let folders = paths.paths().iter().filter(|path| path.is_dir());
-        let folders: Vec<String> = folders
-            .map(|path| loft_config::canonicalize(path).unwrap_or_else(|_| path.clone()))
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        let known = match &folders[..] {
-            [] => return,
-            [one] => {
-                let projects = &self.store.read(cx).workspace.projects;
-                let works_in = |p: &&Project| p.folders.iter().any(|folder| folder.path == *one);
-                let mut open = projects.iter().filter(|p| !p.is_archived);
-                open.find(works_in).map(|p| (p.id.clone(), p.name.clone()))
-            }
-            _ => None,
-        };
-        let Some((id, name)) = known else {
-            return self.new_project(folders, None, window, cx);
-        };
-        let words = format!("{name} already works in {}.", folder_name(&folders[0]));
-        self.store.update(cx, |store, cx| {
-            store.open_project(id, cx);
-            store.tell(words, cx);
-        });
+        let paths = event.drag(cx).paths();
+        if (self.projects.dragged.as_ref()).is_some_and(|dragged| dragged.paths == paths) {
+            return;
+        }
+        // (Looked up once per drag: it asks the disk.)
+        let paths = paths.to_vec();
+        let drop = self.folder_drop(&paths, cx);
+        self.projects.dragged = Some(Dragged { paths, drop });
+        cx.notify();
     }
 
-    /// Over the sidebar while folders are dragged there.
-    pub(super) fn drop_hint(&self, p: &Palette) -> impl IntoElement + use<> {
-        div()
-            .absolute()
-            .left(px(12.))
-            .right(px(12.))
-            .bottom(px(12.))
-            .h(px(64.))
-            .invisible()
-            .group_drag_over::<ExternalPaths>("sidebar", |d| d.visible())
-            .child(ink::sheet(p.red, p))
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Drop to make a project"),
-            )
+    /// Over the end of the sidebar's list while a folder is dragged there: what it would become.
+    pub(super) fn drop_hint(&mut self, p: &Palette, cx: &App) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            self.projects.dragged = None;
+        }
+        let drop = self.projects.dragged.as_ref()?.drop.as_ref()?;
+        let hint = div();
+        #[cfg(all(test, feature = "test-support"))]
+        let hint = hint.debug_selector(|| "drop hint".into());
+        let line = |size: f32| div().w_full().text_center().text_size(px(size));
+        Some(
+            hint.absolute()
+                .left(px(4.))
+                .right(px(4.))
+                .bottom(px(8.))
+                .h(px(92.))
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(2.))
+                        .rounded(px(12.))
+                        .bg(p.background)
+                        .border_2()
+                        .border_dashed()
+                        .border_color(p.red),
+                )
+                .child(
+                    v_flex()
+                        .relative()
+                        .size_full()
+                        .pt(px(10.))
+                        .px(px(12.))
+                        .items_center()
+                        .child(Icon::new(IconName::Folder).size(px(22.)).text_color(p.red))
+                        .child(
+                            line(13.)
+                                .mt(px(6.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .truncate()
+                                .child(drop.title()),
+                        )
+                        .child(
+                            line(11.5)
+                                .mt(px(2.))
+                                .line_height(px(15.))
+                                .line_clamp(2)
+                                .child(drop.note()),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
-    /// "Archived · 2" under the projects: a menu that brings one back.
+    /// "Archived 2" under the projects: a menu that brings one back.
     pub(super) fn archived_row(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
         let away: Vec<(ProjectId, String)> = (self.store.read(cx).archived_projects().into_iter())
             .map(|project| (project.id.clone(), project.name.clone()))
@@ -185,20 +306,28 @@ impl WorkspaceView {
         if away.is_empty() {
             return None;
         }
-        let title = format!("Archived · {}", away.len());
-        let row = side_rows::more_row("archived-projects", title, false, 0, 0., p);
+        let line = p.muted_foreground;
+        let lid = div().h(px(4.)).border_b(px(1.2)).border_color(line);
+        let picture = (div().w(px(14.)).h(px(12.)).rounded(px(3.)))
+            .border(px(1.2))
+            .border_color(line)
+            .child(lid);
+        let row = side_rows::SideRow {
+            detail: Some(away.len().to_string().into()),
+            hint: Some("Archived".into()),
+            is_faded: true,
+            ..side_rows::SideRow::new("archived-projects", picture, "Archived")
+        };
+        let row = side_rows::side_row(row, p);
         let store = self.store.clone();
         let menu = Opens(row).dropdown_menu(move |mut menu, _, _| {
-            for (id, name) in &away {
-                let (store, id) = (store.clone(), id.clone());
+            for (project, name) in &away {
+                let (at, id) = (store.clone(), project.clone());
                 let back = PopupMenuItem::new(format!("Bring back {name}"));
                 menu = menu.item(back.on_click(move |_, _, cx| {
-                    store.update(cx, |s, cx| s.bring_back_project(id.clone(), true, cx));
+                    at.update(cx, |s, cx| s.bring_back_project(id.clone(), true, cx));
                 }));
-            }
-            menu = menu.separator();
-            for (id, name) in &away {
-                let (store, id, of) = (store.clone(), id.clone(), name.clone());
+                let (store, id, of) = (store.clone(), project.clone(), name.clone());
                 let delete = PopupMenuItem::new(format!("Delete {name}…"));
                 menu = menu.item(delete.on_click(move |_, window, cx| {
                     confirm_remove_project(store.clone(), id.clone(), of.clone(), window, cx)
@@ -225,7 +354,7 @@ impl WorkspaceView {
         }
         let id = store.workspace.thread(thread)?.project_id.clone();
         let store = self.store.clone();
-        let red = p.red;
+        let (red, faint) = (p.red, p.border);
         let back = div()
             .id("bring-project-back")
             .text_color(p.foreground)
@@ -246,9 +375,9 @@ impl WorkspaceView {
                 .gap(px(4.))
                 .items_center()
                 .justify_center()
-                .bg(p.muted)
+                .bg(gpui_kit::checkerboard(faint, 3.))
                 .border_b_1()
-                .border_color(p.border)
+                .border_color(faint)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted_foreground)
@@ -263,6 +392,7 @@ impl WorkspaceView {
         self.store
             .update(cx, |store, cx| store.open_project(id.clone(), cx));
         self.projects.picks_icon_of = Some(id);
+        self.projects.has_shown_icons.set(false);
         cx.notify();
     }
 
@@ -275,8 +405,9 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let icon = crate::project_icon::badge(project, size, p);
-        if self.projects.picks_icon_of.as_ref() != Some(&project.id) {
-            return icon;
+        let is_picking = self.projects.picks_icon_of.as_ref() == Some(&project.id);
+        if is_picking {
+            self.projects.has_shown_icons.set(true);
         }
         let (stamp, has_picture) = (project.stamp, project.icon.is_some());
         let (view, id) = (cx.entity().downgrade(), project.id.clone());
@@ -293,12 +424,13 @@ impl WorkspaceView {
         Popover::new("page-icon-popover")
             .anchor(gpui_kit::Anchor::TopLeft)
             .p_0()
-            .open(true)
+            .open(is_picking)
+            // (Only "Change Icon…" opens it.)
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !open {
                     this.projects.picks_icon_of = None;
-                    cx.notify();
                 }
+                cx.notify();
             }))
             .trigger(Opens(div().id("page-icon").child(icon)))
             .content(move |_, _, cx| {
@@ -316,6 +448,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.goes_with(thread, has_begun);
         if !(self.store.read(cx).workspace.projects.iter())
             .any(|project| project.id == thread.project_id && self.store.read(cx).is_chats(project))
         {
@@ -329,6 +462,7 @@ impl WorkspaceView {
                     .into_any_element(),
             );
         }
+        self.sends_once_placed(thread, window, cx);
         let folder = thread.folder.clone();
         let mode = folder.as_ref().and_then(|folder| {
             let has_versions = thread.workspace.is_apart() || self.has_versions(folder, cx)?;
@@ -338,26 +472,76 @@ impl WorkspaceView {
         Some(line.child(picker).children(mode).into_any_element())
     }
 
-    /// Whether the folder can be worked on in a copy: asked once.
-    fn has_versions(&mut self, folder: &str, cx: &mut Context<Self>) -> Option<bool> {
-        if let Some(known) = self.projects.is_git.get(folder) {
-            return *known;
+    /// What was open for another chat or project isn't any more, once the person is at this one.
+    fn goes_with(&mut self, thread: &Thread, has_begun: bool) {
+        if !self.rendering_focused {
+            return;
         }
-        let path = folder.to_owned();
-        self.projects.is_git.insert(path.clone(), None);
-        let look = Request::LookAtFolder { path: path.clone() };
-        let store = self.store.clone();
-        crate::store::request_in(&store, look, cx, move |this: &mut Self, answer, cx| {
-            match answer {
-                Ok(Response::Folders { folders }) => {
-                    let is_git = folders.first().is_some_and(|folder| folder.is_git);
-                    this.projects.is_git.insert(path, Some(is_git));
-                }
-                _ => drop(this.projects.is_git.remove(&path)),
+        let open = &mut self.projects;
+        open.folder_menu.take_if(|of| *of != thread.id || has_begun);
+        open.sends_when_placed.take_if(|(of, _)| *of != thread.id);
+        (open.opens_folder_menu).take_if(|from| *from != thread.id && has_begun);
+        if open.has_shown_icons.get() {
+            (open.picks_icon_of).take_if(|project| *project != thread.project_id);
+        }
+    }
+
+    /// What was asked for didn't work: nothing opens later because of it.
+    pub(super) fn opens_nothing_more(&mut self) {
+        self.projects.opens_folder_menu = None;
+        self.projects.sends_when_placed = None;
+        if !self.projects.has_shown_icons.get() {
+            self.projects.picks_icon_of = None;
+        }
+    }
+
+    /// Whether what is typed has to wait: the chat's folder was picked a moment ago, and its agent would start in the one before.
+    pub(super) fn waits_for_its_folder(
+        &mut self,
+        thread: &ThreadId,
+        steer: bool,
+        cx: &App,
+    ) -> bool {
+        let is_placing = self.store.read(cx).is_placing(thread);
+        if is_placing {
+            self.projects.sends_when_placed = Some((thread.clone(), steer));
+        }
+        is_placing
+    }
+
+    fn sends_once_placed(&mut self, thread: &Thread, window: &Window, cx: &mut Context<Self>) {
+        let waits = &mut self.projects.sends_when_placed;
+        if self.store.read(cx).is_placing(&thread.id) {
+            return;
+        }
+        let Some((id, steer)) = waits.take_if(|(of, _)| *of == thread.id) else {
+            return;
+        };
+        cx.defer_in(window, move |this, window, cx| {
+            if let Some(composer) = this.composers.get(&id).cloned() {
+                this.submit(&id, &composer, window, cx, steer);
             }
-            cx.notify();
         });
-        None
+    }
+
+    /// Whether the folder can be worked on in a copy, as far as it is known. It is asked once, and again after the connection was lost or when the
+    /// folder's menu opens: never with every picture drawn, also when the answer is an error.
+    fn has_versions(&mut self, folder: &str, cx: &mut Context<Self>) -> Option<bool> {
+        if matches!(self.store.read(cx).conn, ConnState::Disconnected(_)) {
+            self.projects.asked.clear();
+        } else if self.projects.asked.insert(folder.to_owned()) {
+            let path = folder.to_owned();
+            let look = Request::LookAtFolder { path: path.clone() };
+            let store = self.store.clone();
+            crate::store::request_in(&store, look, cx, move |this: &mut Self, answer, cx| {
+                if let Ok(Response::Folders { folders }) = answer {
+                    let is_git = folders.first().is_some_and(|folder| folder.is_git);
+                    this.projects.is_git.insert(path, is_git);
+                    cx.notify();
+                }
+            });
+        }
+        self.projects.is_git.get(folder).copied()
     }
 
     fn begun_in(
@@ -370,25 +554,31 @@ impl WorkspaceView {
         let name = folder_name(&folder).to_owned();
         let detail = match &thread.workspace {
             ThreadWorkspace::Worktree { branch, .. } => format!("{name} · own copy · {branch}"),
-            _ => tilde_path_str(&folder),
+            _ if thread.workspace.is_apart() => format!("{name} · own copy"),
+            _ => format!("{name} · in this folder"),
+        };
+        let title = match thread.workspace.is_apart() {
+            true => format!("{name} · own copy"),
+            false => name,
         };
         let is_here = !self.store.read(cx).is_elsewhere();
         let cwd = std::path::PathBuf::from(&thread.cwd);
         let view = cx.entity().downgrade();
-        line_button("chat-folder", Some(IconName::Folder), name, true, p)
+        let from = thread.id.clone();
+        line_button("chat-folder", Some(IconName::Folder), title, true, p)
             .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
             .map(Opens)
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, move |mut menu, _, _| {
                 if is_here {
                     let cwd = cwd.clone();
                     let show = PopupMenuItem::new(SHOW_IN);
                     menu = menu.item(show.on_click(move |_, _, cx| cx.open_with_system(&cwd)));
                 }
-                let view = view.clone();
+                let (view, from) = (view.clone(), from.clone());
                 let another = PopupMenuItem::new("New Chat in Another Folder");
                 menu.item(another.on_click(move |_, _, cx| {
                     _ = view.update(cx, |this, cx| {
-                        this.projects.opens_folder_menu = true;
+                        this.projects.opens_folder_menu = Some(from.clone());
                         this.store.update(cx, |store, cx| store.new_chat(None, cx));
                     });
                 }))
@@ -442,14 +632,18 @@ impl WorkspaceView {
             }
         };
         let (id, now) = (thread.id.clone(), thread.folder.clone());
-        if self.rendering_focused && std::mem::take(&mut self.projects.opens_folder_menu) {
+        if self.rendering_focused && self.projects.opens_folder_menu.take().is_some() {
             self.projects.folder_menu = Some(id.clone());
             let (search, now) = (search.clone(), now.clone());
             window.defer(cx, move |window, cx| {
                 search.update(cx, |search, cx| search.opens(now, window, cx));
             });
         }
-        let is_open = self.projects.folder_menu.as_ref() == Some(&thread.id);
+        let is_open =
+            self.rendering_focused && self.projects.folder_menu.as_ref() == Some(&thread.id);
+        if is_open {
+            search.update(cx, |search, cx| search.works_in(now.clone(), cx));
+        }
         let title = match &now {
             Some(folder) => folder_name(folder).to_owned(),
             None => "Add folder".to_owned(),
@@ -477,6 +671,7 @@ impl WorkspaceView {
             .on_open_change(cx.listener(move |this, open: &bool, window, cx| {
                 this.projects.folder_menu = open.then(|| id.clone());
                 if *open {
+                    this.projects.asked.clear();
                     search.update(cx, |search, cx| search.opens(now.clone(), window, cx));
                 }
                 cx.notify();
@@ -573,6 +768,25 @@ mod tests {
         assert_eq!(
             folders_of(&project(&["/code/site", "/code/app/"])),
             "site, app"
+        );
+    }
+
+    #[test]
+    fn a_drop_says_what_it_would_do() {
+        let mut drop = FolderDrop {
+            path: "/code/site".into(),
+            known: None,
+        };
+        assert_eq!(drop.title(), "Drop to make a project");
+        assert_eq!(
+            drop.note(),
+            "A new project that works in site. Your tabs stay where they are."
+        );
+        drop.known = Some((ProjectId("g".into()), "Garden".into()));
+        assert_eq!(drop.title(), "Drop to go to Garden");
+        assert_eq!(
+            drop.note(),
+            "site is already the folder of the Garden project."
         );
     }
 }

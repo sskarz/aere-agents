@@ -12,19 +12,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-struct Home {
-    core: Arc<Core>,
-    dir: tempfile::TempDir,
+pub(crate) struct Home {
+    pub core: Arc<Core>,
+    pub dir: tempfile::TempDir,
 }
 
 impl Home {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let core = Self::start(dir.path());
         Self { core, dir }
     }
 
-    fn start(dir: &Path) -> Arc<Core> {
+    pub(crate) fn start(dir: &Path) -> Arc<Core> {
         let paths = loft_config::Paths::new(dir.join("home"));
         std::fs::create_dir_all(paths.private_dir()).unwrap();
         Core::new(
@@ -45,14 +45,14 @@ impl Home {
     }
 
     /// A folder with a file in it, as the engine writes it.
-    fn folder(&self, name: &str) -> String {
+    pub(crate) fn folder(&self, name: &str) -> String {
         let at = self.dir.path().join("work").join(name);
         std::fs::create_dir_all(&at).unwrap();
         std::fs::write(at.join("a.txt"), format!("{name}\n")).unwrap();
         real(&at)
     }
 
-    fn repo(&self, name: &str) -> String {
+    pub(crate) fn repo(&self, name: &str) -> String {
         let at = self.folder(name);
         let run = |args: &[&str]| git(Path::new(&at), args);
         run(&["init", "-q", "-b", "main"]);
@@ -63,7 +63,7 @@ impl Home {
         at
     }
 
-    async fn project(&self, name: &str, folders: &[&str]) -> Project {
+    pub(crate) async fn project(&self, name: &str, folders: &[&str]) -> Project {
         let new = Request::NewProject {
             name: name.into(),
             folders: folders.iter().map(|f| picked(f)).collect(),
@@ -72,7 +72,7 @@ impl Home {
         project_in(self.core.handle(new).await.unwrap())
     }
 
-    async fn edit(&self, project: &Project, folders: Vec<PickedFolder>) -> Project {
+    pub(crate) async fn edit(&self, project: &Project, folders: Vec<PickedFolder>) -> Project {
         let edit = Request::EditProject {
             project_id: project.id.clone(),
             name: None,
@@ -82,7 +82,7 @@ impl Home {
         project_in(self.core.handle(edit).await.unwrap())
     }
 
-    async fn thread(&self, project: &Project) -> Thread {
+    pub(crate) async fn thread(&self, project: &Project) -> Thread {
         let new = Request::CreateThread {
             project_id: project.id.clone(),
             harness: fake(),
@@ -91,7 +91,7 @@ impl Home {
         thread_in(self.core.handle(new).await.unwrap())
     }
 
-    async fn chat(&self, folder: Option<&str>, own_copy: bool) -> Thread {
+    pub(crate) async fn chat(&self, folder: Option<&str>, own_copy: bool) -> Thread {
         let new = Request::CreateChat {
             harness: fake(),
             folder: folder.map(str::to_owned),
@@ -101,7 +101,7 @@ impl Home {
     }
 
     /// The thread once the agent answered `text`.
-    async fn say(&self, thread: &ThreadId, text: &str) -> Thread {
+    pub(crate) async fn say(&self, thread: &ThreadId, text: &str) -> Thread {
         let before = thread_snapshot(&self.core, thread).1.len();
         self.send(thread, text).await.unwrap();
         wait_for(&self.core, thread, |_, turns| {
@@ -111,7 +111,7 @@ impl Home {
         self.now(thread)
     }
 
-    async fn send(&self, thread: &ThreadId, text: &str) -> crate::CoreResult<Response> {
+    pub(crate) async fn send(&self, thread: &ThreadId, text: &str) -> crate::CoreResult<Response> {
         let send = Request::SendMessage {
             thread_id: thread.clone(),
             text: text.into(),
@@ -120,11 +120,15 @@ impl Home {
         self.core.handle(send).await
     }
 
-    fn now(&self, thread: &ThreadId) -> Thread {
+    pub(crate) fn now(&self, thread: &ThreadId) -> Thread {
         thread_snapshot(&self.core, thread).0
     }
 
-    async fn archive(&self, thread: &ThreadId, force: bool) -> crate::CoreResult<Response> {
+    pub(crate) async fn archive(
+        &self,
+        thread: &ThreadId,
+        force: bool,
+    ) -> crate::CoreResult<Response> {
         let thread_id = thread.clone();
         (self
             .core
@@ -133,30 +137,30 @@ impl Home {
     }
 }
 
-fn fake() -> HarnessId {
+pub(crate) fn fake() -> HarnessId {
     HarnessId(HarnessId::FAKE.into())
 }
 
-fn real(at: &Path) -> String {
+pub(crate) fn real(at: &Path) -> String {
     let at = loft_config::canonicalize(at).unwrap();
     at.to_string_lossy().into_owned()
 }
 
-fn picked(path: &str) -> PickedFolder {
+pub(crate) fn picked(path: &str) -> PickedFolder {
     PickedFolder {
         path: path.into(),
         own_copy: None,
     }
 }
 
-fn project_in(answer: Response) -> Project {
+pub(crate) fn project_in(answer: Response) -> Project {
     match answer {
         Response::Project { project } => project,
         other => panic!("{other:?}"),
     }
 }
 
-fn thread_in(answer: Response) -> Thread {
+pub(crate) fn thread_in(answer: Response) -> Thread {
     match answer {
         Response::Thread { thread } => thread,
         other => panic!("{other:?}"),
@@ -389,7 +393,7 @@ async fn a_workbench_that_cant_be_made_leaves_nothing_behind() {
     });
     let env = loft_config::process_env();
     let fill = crate::workbenches::Fill::Again(parts.into());
-    let made = crate::workbenches::make(&bench, fill, "aere/", "x", &env);
+    let made = crate::workbenches::make(&bench, fill, "aere/", "x", &env, None);
     assert!(made.is_err());
     assert!(!bench.exists());
     let trees = git(Path::new(&app), &["worktree", "list"]);

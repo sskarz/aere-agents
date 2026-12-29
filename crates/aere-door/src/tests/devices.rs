@@ -1457,6 +1457,54 @@ async fn a_project_needs_only_a_name_and_a_phone_hears_its_icon_once() {
     assert!(room.press(conn, &rename("e")).await.is_some());
 }
 
+/// A project's picture goes to the phone, and nothing that is none: then its stamp does.
+#[tokio::test]
+async fn only_a_small_picture_stands_in_for_a_stamp() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let png = |size: usize| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(size, 7);
+        bytes
+    };
+    let mut now = room.engine.state().projects[0].clone();
+    let id = now.id.to_string();
+    let stamp = now.stamp.name();
+    for (name, bytes, is_shown) in [
+        ("small.png", png(100), true),
+        ("large.png", png(100_001), false),
+        ("notes.png", b"a secret".to_vec(), false),
+        ("empty.png", Vec::new(), false),
+    ] {
+        let file = room.home.join(name);
+        std::fs::write(&file, bytes).expect("written");
+        now.icon = Some(file.to_string_lossy().into_owned());
+        let project = now.clone();
+        room.engine
+            .happen(loft_protocol::Event::ProjectUpdated { project });
+        // (It hears it, and then says it.)
+        room.wait(Duration::ZERO).await;
+        room.wait(SECOND).await;
+        // (Nothing is said again that is the same.)
+        let lists = room
+            .events(conn)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Projects { projects } => Some(*projects),
+                _ => None,
+            });
+        let mut its = lists.flat_map(|all| all.projects);
+        let icon = its
+            .find(|one| one.id.to_string().eq_ignore_ascii_case(&id))
+            .and_then(|one| one.icon);
+        match icon {
+            Some(icon) if is_shown => assert!(icon.starts_with("picture\niVBOR"), "{icon}"),
+            Some(icon) => assert_eq!(icon, stamp, "{name}"),
+            None => assert!(name != "small.png" && name != "large.png", "{name}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_chat_in_a_folder_is_outside_projects() {
     let mut room = Room::new();
@@ -1475,4 +1523,20 @@ async fn a_chat_in_a_folder_is_outside_projects() {
         2,
         "no project was made for it"
     );
+    assert!(!made.workspace.is_apart(), "it was to be the files");
+
+    // A copy, unless the person said otherwise.
+    let ways = [
+        json!({ "ownCopy": true, "picks": {} }),
+        json!({ "picks": {} }),
+    ];
+    for (n, setup) in ways.into_iter().enumerate() {
+        let new = new_chat(
+            &format!("b{n}"),
+            json!({ "chat": format!("AB12CD34-0000-4000-8000-0000000000F{n}"), "folder": "~/code/other", "setup": setup }),
+        );
+        assert_eq!(room.press(conn, &new).await, None);
+        let made = room.engine.state().threads.last().cloned().expect("a chat");
+        assert!(made.workspace.is_apart(), "{:?}", made.workspace);
+    }
 }

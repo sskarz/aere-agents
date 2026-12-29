@@ -721,8 +721,9 @@ impl Core {
         Some(private.join("setup-approved.json"))
     }
 
-    /// Whether the user allowed exactly `cmd` as `project`'s worktree setup.
-    pub(crate) fn setup_approved(&self, project: &ProjectId, cmd: &str) -> bool {
+    /// Whether the user allowed exactly `cmd` as the worktree setup of what a
+    /// thread works on ([`Core::works_on`]).
+    pub(crate) fn setup_approved(&self, works_on: &str, cmd: &str) -> bool {
         let mut approved = lock(&self.setup_approved);
         if approved.is_empty()
             && let Some(file) = self.setup_approvals_file()
@@ -731,14 +732,14 @@ impl Core {
         {
             *approved = saved;
         }
-        approved.get(project.as_str()).is_some_and(|c| c == cmd)
+        approved.get(works_on).is_some_and(|c| c == cmd)
     }
 
-    /// Remember that the user allowed `cmd` as `project`'s setup (until the
+    /// Remember that the user allowed `cmd` as the setup there (until the
     /// project's config names another command).
-    pub(crate) fn approve_setup(&self, project: &ProjectId, cmd: &str) {
+    pub(crate) fn approve_setup(&self, works_on: &str, cmd: &str) {
         let mut approved = lock(&self.setup_approved);
-        approved.insert(project.as_str().to_owned(), cmd.to_owned());
+        approved.insert(works_on.to_owned(), cmd.to_owned());
         if let Some(file) = self.setup_approvals_file()
             && let Ok(json) = serde_json::to_vec_pretty(&*approved)
             && let Err(err) = loft_config::replace_private(&file, &json)
@@ -911,6 +912,7 @@ impl Core {
         message: Outgoing,
         way: Way,
     ) -> CoreResult<Response> {
+        self.check_thread_goes_on(id)?;
         let _ = self.env_async().await;
         Box::pin(self.ensure_workspace(id, &message.text)).await?;
         self.thread_call(id, |reply| match way {
@@ -2366,7 +2368,11 @@ impl Core {
                             .map_err(internal)?;
                         Some(dest.to_string_lossy().into_owned())
                     }
-                    (icon, _) => icon,
+                    // By its real name, however it was written.
+                    (icon, _) => icon.map(|icon| {
+                        loft_config::canonicalize(&icon)
+                            .map_or(icon, |real| real.to_string_lossy().into_owned())
+                    }),
                 };
                 let before = std::mem::replace(&mut project.icon, icon);
                 self.commit(vec![Event::ProjectUpdated {
@@ -3359,9 +3365,10 @@ impl Core {
             }
             Request::AllowCommands {
                 project_id,
+                thread_id,
                 commands,
             } => {
-                self.allow_commands(&project_id, commands)?;
+                self.allow_commands(&project_id, thread_id.as_ref(), commands)?;
                 Ok(Response::Ok)
             }
         }
@@ -3390,23 +3397,25 @@ impl Core {
         name: Option<String>,
         own_copy: bool,
     ) -> CoreResult<(Project, bool)> {
-        let path = expand_tilde(&path);
-        let canonical = loft_config::canonicalize(&path).map_err(|e| {
-            ErrorBody::new(ErrorCode::BadRequest, format!("{}: {e}", path.display()))
-        })?;
-        if !canonical.is_dir() {
-            return Err(ErrorBody::new(
-                ErrorCode::BadRequest,
-                format!("{} is not a directory", canonical.display()),
-            ));
-        }
-        let root_path = canonical.to_string_lossy().into_owned();
-        if let Some(project) = self.with_store(|s| s.project_by_path(&root_path))? {
+        let chats = loft_config::canonicalize(&self.opts().chats_dir).ok();
+        let is_chats = chats.is_some_and(|chats| {
+            loft_config::canonicalize(expand_tilde(&path)).is_ok_and(|path| path == chats)
+        });
+        let root_path = match is_chats {
+            true => (loft_config::canonicalize(expand_tilde(&path)).map_err(internal)?)
+                .to_string_lossy()
+                .into_owned(),
+            false => self.picked(&path)?,
+        };
+        // One that is put away stays so: the folder gets a new one.
+        let there = self.with_store(|s| s.projects())?;
+        let mut there = there
+            .into_iter()
+            .filter(|p| p.root_path == root_path && !p.is_archived);
+        if let Some(project) = there.next() {
             return Ok((project, false));
         }
-        let is_chats =
-            loft_config::canonicalize(&self.opts().chats_dir).is_ok_and(|chats| chats == canonical);
-        let is_git = !is_chats && loft_git::repo_root(&canonical).is_some();
+        let is_git = !is_chats && named_projects::is_git(&root_path);
         let folder = loft_protocol::WorkFolder {
             path: root_path.clone(),
             own_copy: is_git && (own_copy || self.config().worktrees.mode == "worktree"),
@@ -4622,6 +4631,8 @@ fn expand_tilde(path: &str) -> PathBuf {
 mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod named_places_tests;
 #[cfg(test)]
 mod named_projects_tests;
 #[cfg(test)]

@@ -10,10 +10,33 @@ pub const MAX_PROJECT_FOLDERS: usize = 32;
 /// The largest picture a project's icon may be, before base64: clients make it small themselves.
 pub const MAX_ICON_BYTES: usize = 1024 * 1024;
 
-/// A project's name as it is kept: one line, not too long, never empty.
+/// What kind of picture `bytes` are, whatever the file is called: how its name ends. No SVG: that is a program's text more than a picture.
+pub fn picture_kind(bytes: &[u8]) -> Option<&'static str> {
+    let starts = |with: &[u8]| bytes.starts_with(with);
+    match () {
+        () if starts(b"\x89PNG\r\n\x1a\n") => Some("png"),
+        () if starts(b"\xff\xd8\xff") => Some("jpg"),
+        () if starts(b"GIF8") => Some("gif"),
+        () if starts(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => Some("webp"),
+        () => None,
+    }
+}
+
+/// Characters that show nothing: they turn the direction of what follows, or
+/// say something only a program reads. The two joiners are left (U+200C and
+/// U+200D): some languages and emoji need them.
+pub fn unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A project's name as it is kept: one line that can be read, not too long, never empty.
 pub fn project_name(said: &str) -> String {
     let one_line: String = said
         .chars()
+        .filter(|c| !unseen(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let name: String = one_line.trim().chars().take(MAX_PROJECT_NAME).collect();
@@ -66,6 +89,8 @@ pub struct PickedFolder {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FoundFolder {
     pub path: String,
+    /// Only one that is looked at by itself (`Request::LookAtFolder`) says
+    /// so.
     #[serde(default)]
     pub is_git: bool,
 }

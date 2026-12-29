@@ -395,6 +395,7 @@ impl WorkspaceView {
         };
         let allowed = client.request(Request::AllowCommands {
             project_id,
+            thread_id: None,
             commands: vec![action.command.clone()],
         });
         cx.spawn_in(window, async move |this, cx| {

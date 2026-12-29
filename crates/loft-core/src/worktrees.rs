@@ -192,6 +192,7 @@ impl Core {
         };
         let project_cfg = loft_config::ProjectConfig::load(&repo);
         let setup = project_cfg.worktree.setup.clone();
+        let private = self.private_dir();
         let wanted = again
             .as_ref()
             .map(|(path, _, base)| (path.clone(), base.clone()));
@@ -221,7 +222,8 @@ impl Core {
                 n += 1;
             }
             wt::add(&repo, &path, &branch, &start)?;
-            let copied = wt::copy_untracked(&repo, &path, &project_cfg.worktree.copy);
+            let copied =
+                wt::copy_untracked(&repo, &path, &project_cfg.worktree.copy, private.as_deref());
             tracing::info!(branch, path = %path.display(), ?copied, "worktree created");
             Ok((
                 ThreadWorkspace::Worktree {

@@ -13,18 +13,19 @@ use aere_ink::Corners;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
-    ExternalPaths, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    ExternalPaths, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    MAX_PROJECT_FOLDERS, NewIcon, PickedFolder, Project, Request, Response, Stamp, ThreadId,
-    WorkFolder, folder_name,
+    FoundFolder, MAX_PROJECT_FOLDERS, NewIcon, PickedFolder, Project, Request, Response, Stamp,
+    ThreadId, WorkFolder, folder_name,
 };
 use std::rc::Rc;
 
@@ -50,8 +51,11 @@ pub(crate) struct ProjectSheet {
     picture: Option<NewIcon>,
     has_new_icon: bool,
     folders: Vec<WorkFolder>,
-    /// So many folders are looked at right now: what they are decides how they are worked in.
-    looking: usize,
+    /// The folders just added that are still looked at, as they were added: what they are decides how they are worked in.
+    looking: Vec<String>,
+    /// Takes the keys for the folders; the one they are for has a mark.
+    keys: FocusHandle,
+    marked: usize,
     is_making: bool,
     problem: Option<SharedString>,
     picks_icon: bool,
@@ -207,8 +211,10 @@ impl ProjectSheet {
             stamp,
             picture: None,
             has_new_icon: false,
-            folders: there,
-            looking: 0,
+            folders: there.clone(),
+            looking: vec![],
+            keys: cx.focus_handle(),
+            marked: 0,
             is_making: false,
             problem: None,
             picks_icon: false,
@@ -220,6 +226,9 @@ impl ProjectSheet {
         };
         for path in folders {
             this.add_folder(path, window, cx);
+        }
+        for folder in there {
+            this.looks_again(folder.path, cx);
         }
         this
     }
@@ -233,7 +242,7 @@ impl ProjectSheet {
         let has_letter = self.typed_name(cx).chars().any(char::is_alphabetic);
         let may_be_there = match &self.elsewhere {
             Some((there, _)) => there.read(cx).may_make(cx),
-            None => self.looking == 0,
+            None => self.looking.is_empty(),
         };
         has_letter && may_be_there && !self.is_making
     }
@@ -289,36 +298,54 @@ impl ProjectSheet {
         cx.notify();
     }
 
-    /// One more folder. The engine says what it is: it may be on its computer only.
+    /// One more folder, at its place in the list at once. What it is the engine says: it may be on its computer only.
     fn add_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.looking += 1;
         self.problem = None;
-        let look = Request::LookAtFolder { path };
+        cx.notify();
+        if self.folders.iter().any(|folder| folder.path == path) {
+            return;
+        }
+        if self.folders.len() == MAX_PROJECT_FOLDERS {
+            let most = format!("A project has at most {MAX_PROJECT_FOLDERS} folders.");
+            self.problem = Some(most.into());
+            return;
+        }
+        self.folders.push(WorkFolder {
+            path: path.clone(),
+            is_git: false,
+            own_copy: false,
+        });
+        self.looking.push(path.clone());
+        // The first one names it, once it is known to be there.
+        let is_unnamed = self.typed_name(cx).is_empty() && self.folders.len() == 1;
         let window = window.window_handle();
-        let store = self.store.clone();
-        request_in(&store, look, cx, move |this: &mut Self, answer, cx| {
-            this.looking -= 1;
-            cx.notify();
-            let found = match answer {
-                Ok(Response::Folders { folders }) => folders.into_iter().next(),
-                Ok(_) => None,
-                Err(err) => return this.problem = Some(err.message.into()),
+        self.looks_at(path, cx, move |this, path, found, cx| {
+            this.looking.retain(|it| *it != path);
+            let at = this.folders.iter().position(|folder| folder.path == path);
+            // (Taken off the list meanwhile.)
+            let Some(at) = at else {
+                return;
             };
-            let Some(found) = found else {
-                return this.problem = Some("Can't find this folder".into());
+            let found = match found {
+                Ok(found) => found,
+                Err(problem) => {
+                    this.folders.remove(at);
+                    return this.problem = Some(problem);
+                }
             };
-            if this.folders.iter().any(|f| f.path == found.path)
-                || this.folders.len() == MAX_PROJECT_FOLDERS
-            {
+            // (A link, or another way to write one that is there.)
+            let mut others = this.folders.iter().enumerate();
+            if others.any(|(ix, folder)| ix != at && folder.path == found.path) {
+                this.folders.remove(at);
                 return;
             }
             let name = folder_name(&found.path).to_owned();
-            this.folders.push(WorkFolder {
+            this.folders[at] = WorkFolder {
                 own_copy: found.is_git,
                 is_git: found.is_git,
                 path: found.path,
-            });
-            if this.typed_name(cx).is_empty() {
+            };
+            if is_unnamed && this.typed_name(cx).is_empty() {
                 let field = this.name.clone();
                 // (The field takes its words from its window.)
                 cx.defer(move |cx| {
@@ -328,6 +355,72 @@ impl ProjectSheet {
                 });
             }
         });
+    }
+
+    /// A folder the project has already may have become a repository since: then its threads get copies of their own, as they would in a new one. What
+    /// can't be looked at stays as it was.
+    fn looks_again(&mut self, path: String, cx: &mut Context<Self>) {
+        self.looks_at(path, cx, |this, path, found, _| {
+            let folder = this.folders.iter_mut().find(|folder| folder.path == path);
+            if let (Some(folder), Ok(found)) = (folder, found)
+                && found.is_git
+                && !folder.is_git
+            {
+                (folder.is_git, folder.own_copy) = (true, true);
+            }
+        });
+    }
+
+    fn looks_at(
+        &mut self,
+        path: String,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, String, Result<FoundFolder, SharedString>, &mut Context<Self>)
+        + 'static,
+    ) {
+        let look = Request::LookAtFolder { path: path.clone() };
+        let store = self.store.clone();
+        request_in(&store, look, cx, move |this: &mut Self, answer, cx| {
+            let found = match answer {
+                Ok(Response::Folders { folders }) => folders.into_iter().next(),
+                Ok(_) => None,
+                Err(err) => return then(this, path, Err(err.message.into()), cx),
+            };
+            let found = found.ok_or_else(|| "Can't find this folder".into());
+            then(this, path, found, cx);
+            cx.notify();
+        });
+    }
+
+    fn remove_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.folders.retain(|folder| folder.path != path);
+        self.looking.retain(|it| it != path);
+        self.marked = self.marked.min(self.folders.len().saturating_sub(1));
+        self.problem = None;
+        cx.notify();
+    }
+
+    fn sets_copies(&mut self, path: &str, own_copy: bool, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.path == path) {
+            folder.own_copy = own_copy && folder.is_git;
+        }
+        cx.notify();
+    }
+
+    /// The arrow keys go through the folders, ⌫ takes one off the list.
+    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "down" => self.marked = (self.marked + 1).min(self.folders.len().saturating_sub(1)),
+            "up" => self.marked = self.marked.saturating_sub(1),
+            "backspace" | "delete" => {
+                if let Some(folder) = self.folders.get(self.marked) {
+                    let path = folder.path.clone();
+                    self.remove_folder(&path, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -480,6 +573,7 @@ impl ProjectSheet {
         ix: usize,
         folder: &WorkFolder,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let parent = folder.path.trim_end_matches(['/', '\\']);
@@ -492,6 +586,7 @@ impl ProjectSheet {
             true => "Own copy per thread",
             false => "Threads share this folder",
         };
+        let is_marked = self.marked == ix && self.keys.is_focused(window);
         let small = |text: String| {
             div()
                 .truncate()
@@ -503,40 +598,34 @@ impl ProjectSheet {
         let at = cx.entity().downgrade();
         let (is_git, own_copy) = (folder.is_git, folder.own_copy);
         let path = folder.path.clone();
+        let items = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            if is_git {
+                for (title, copies) in [("Own copy per thread", true), ("Work right in it", false)]
+                {
+                    let (at, path) = (at.clone(), path.clone());
+                    let item = PopupMenuItem::new(title).checked(own_copy == copies);
+                    menu = menu.item(item.on_click(move |_, _, cx| {
+                        _ = at.update(cx, |this, cx| this.sets_copies(&path, copies, cx));
+                    }));
+                }
+                menu = menu.separator();
+            }
+            let (at, path) = (at.clone(), path.clone());
+            menu.item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
+                _ = at.update(cx, |this, cx| this.remove_folder(&path, cx));
+            }))
+        };
         let more = Button::new(("folder-more", ix))
             .ghost()
             .xsmall()
-            .icon(IconName::Ellipsis)
+            .icon(IconName::ChevronDown)
             .cursor_pointer()
-            .dropdown_menu(move |mut menu, _, _| {
-                if is_git {
-                    for (title, copies) in
-                        [("Own copy per thread", true), ("Work right in it", false)]
-                    {
-                        let (at, path) = (at.clone(), path.clone());
-                        let item = PopupMenuItem::new(title).checked(own_copy == copies);
-                        menu = menu.item(item.on_click(move |_, _, cx| {
-                            _ = at.update(cx, |this, cx| {
-                                let folder = this.folders.iter_mut().find(|f| f.path == path);
-                                if let Some(folder) = folder {
-                                    folder.own_copy = copies;
-                                }
-                                cx.notify();
-                            });
-                        }));
-                    }
-                    menu = menu.separator();
-                }
-                let (at, path) = (at.clone(), path.clone());
-                menu.item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
-                    _ = at.update(cx, |this, cx| {
-                        this.folders.retain(|f| f.path != path);
-                        cx.notify();
-                    });
-                }))
-            });
-        h_flex()
-            .id(("project-folder", ix))
+            .dropdown_menu(items.clone());
+        let full = folder.path.clone();
+        let row = h_flex().id(("project-folder", ix));
+        #[cfg(all(test, feature = "test-support"))]
+        let row = row.debug_selector(|| format!("sheet folder {ix}"));
+        row.relative()
             .mx(px(-6.))
             .h(px(58.))
             .pl(px(10.))
@@ -544,6 +633,18 @@ impl ProjectSheet {
             .items_start()
             .rounded(px(8.))
             .hover(|d| d.bg(p.hover))
+            .when(is_marked, |d| {
+                d.child(ink::outline(Corners::Row, p.foreground))
+            })
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.marked = ix;
+                    this.keys.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
             .child(
                 div()
                     .pt(px(9.))
@@ -562,16 +663,17 @@ impl ProjectSheet {
                             .text_size(px(13.))
                             .line_height(px(18.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(folder.name().to_owned()),
+                            .child(cut(folder.name(), NAME)),
                     )
-                    .child(small(crate::workspace::tilde_path_str(parent)))
+                    .child(small(cut(&crate::workspace::tilde_path_str(parent), PATH)))
                     .child(small(mode.to_owned())),
             )
             .child(div().pt(px(10.)).flex_none().child(more))
+            .context_menu(items)
     }
 
     /// Everything about its folders.
-    fn render_folders(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_folders(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some((there, _)) = &self.elsewhere {
             let (its, heading) = (there.read(cx), there.read(cx).heading(cx));
             let can_look = its.problem(cx).is_none();
@@ -582,7 +684,10 @@ impl ProjectSheet {
                 .into_any_element();
         }
         let rows: Vec<_> = (self.folders.iter().enumerate())
-            .map(|(ix, folder)| self.render_folder(ix, folder, p, cx).into_any_element())
+            .map(|(ix, folder)| {
+                let row = self.render_folder(ix, folder, p, window, cx);
+                row.into_any_element()
+            })
             .collect();
         let has_some = !rows.is_empty();
         let add = match &self.search {
@@ -597,7 +702,14 @@ impl ProjectSheet {
         v_flex()
             .gap(px(4.))
             .child(small_caps("FOLDERS (OPTIONAL)", p).mb(px(4.)))
-            .children(rows)
+            .when(has_some, |d| {
+                let keys = self.keys.clone().tab_stop(true);
+                let list = v_flex()
+                    .id("project-folders")
+                    .gap(px(4.))
+                    .track_focus(&keys);
+                d.child(list.on_key_down(cx.listener(Self::on_key)).children(rows))
+            })
             .child(div().when(has_some, |d| d.mt(px(4.))).child(add))
             .into_any_element()
     }
@@ -662,6 +774,22 @@ impl ProjectSheet {
     }
 }
 
+/// So many letters of a folder's name and of where it is have room.
+const NAME: usize = 46;
+const PATH: usize = 62;
+
+/// What is too long loses its middle: a path's two ends say the most.
+fn cut(text: &str, most: usize) -> String {
+    let letters = text.chars().count();
+    if letters <= most {
+        return text.to_owned();
+    }
+    let end = (most - 1) / 2;
+    let start: String = text.chars().take(most - 1 - end).collect();
+    let end: String = text.chars().skip(letters - end).collect();
+    format!("{start}…{end}")
+}
+
 /// The picture that was just picked, before the engine has it.
 fn picture_of(data: &str) -> Option<gpui_kit::ImageSource> {
     use base64::Engine as _;
@@ -679,7 +807,7 @@ fn small_caps(text: &str, p: &Palette) -> gpui_kit::Div {
 }
 
 impl Render for ProjectSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let (title, button) = match (&self.what, self.is_making) {
             (For::New(_), false) => ("New project", "Create"),
@@ -695,7 +823,7 @@ impl Render for ProjectSheet {
             .px(px(6.))
             .child(ink::outline(Corners::Row, p.foreground))
             .child(Input::new(&self.name).appearance(false).w_full());
-        let folders = div().child(self.render_folders(&p, cx));
+        let folders = div().child(self.render_folders(&p, window, cx));
         let folders = match self.switched > 0 && !cx.reduce_motion() {
             true => folders
                 .with_animation(
@@ -719,7 +847,7 @@ impl Render for ProjectSheet {
             .disabled(!self.can_create(cx))
             .on_click(cx.listener(|this, _, _, cx| this.create(cx)));
         #[cfg(all(test, feature = "test-support"))]
-        let create = create.debug_selector(|| "project create".into());
+        let create = create.debug_selector(|| "create project".into());
         let sheet = v_flex().id("project-sheet");
         #[cfg(all(test, feature = "test-support"))]
         let sheet = sheet.debug_selector(|| "project sheet".into());
@@ -763,5 +891,18 @@ impl Render for ProjectSheet {
                     )
                     .child(create),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_path_loses_its_middle() {
+        assert_eq!(cut("~/code/site", 11), "~/code/site");
+        assert_eq!(cut("~/code/a/very/site", 11), "~/cod…/site");
+        assert_eq!(cut("äöüäöüäöü", 5), "äö…öü");
+        assert_eq!(cut("äöüäöüäöü", 5).chars().count(), 5);
     }
 }

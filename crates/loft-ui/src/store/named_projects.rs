@@ -4,29 +4,47 @@
 use super::{AppStore, StoreEvent, load_list};
 use gpui_kit::Context;
 use loft_protocol::{NewIcon, Project, ProjectId, Request, Response, ThreadId};
-use std::cmp::Reverse;
-use std::path::Path;
+use std::collections::HashSet;
 
 /// So many folders are offered again.
 const RECENT: usize = 5;
 /// In the window's own file: how new chats work in a folder, once the person picked "Your files".
 pub(super) const FOLDER_MODE: &str = "chats_work_in";
 const YOUR_FILES: &str = "your_files";
+/// There too: the folders picked last.
+pub(super) const FOLDERS: &str = "folders_picked";
 
-/// Whether new chats get a copy of their own of a folder with saved versions.
-pub(super) struct CopiesOwn(pub bool);
+/// Where chats outside projects work.
+pub(super) struct ChatFolders {
+    /// Whether new chats get a copy of their own of a folder with saved versions.
+    copies_own: bool,
+    /// The ones picked last, the newest first.
+    recent: Vec<String>,
+    /// Chats whose folder the engine was asked to change and hasn't yet.
+    placing: HashSet<ThreadId>,
+}
 
-impl CopiesOwn {
+impl ChatFolders {
     pub fn load(paths: &loft_config::Paths) -> Self {
         let said = load_list::<String>(paths, FOLDER_MODE);
-        Self(!said.iter().any(|mode| mode == YOUR_FILES))
+        let mut recent = load_list::<String>(paths, FOLDERS);
+        recent.truncate(RECENT);
+        Self {
+            copies_own: !said.iter().any(|mode| mode == YOUR_FILES),
+            recent,
+            placing: HashSet::new(),
+        }
     }
 
-    pub fn saved(&self) -> Vec<&'static str> {
-        match self.0 {
+    pub fn mode(&self) -> Vec<&'static str> {
+        match self.copies_own {
             true => vec![],
             false => vec![YOUR_FILES],
         }
+    }
+
+    pub fn recent(&self) -> &[String] {
+        &self.recent
     }
 }
 
@@ -49,6 +67,18 @@ impl AppStore {
         (self.workspace.thread(thread))
             .and_then(|thread| self.project(&thread.project_id))
             .is_some_and(|project| project.is_archived)
+    }
+
+    /// What the window's own file has for this.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn kept(&self, key: &str) -> Vec<String> {
+        load_list(&self.paths, key)
+    }
+
+    /// The projects that were put away.
+    pub(crate) fn away(&self) -> HashSet<&ProjectId> {
+        let away = self.workspace.projects.iter().filter(|p| p.is_archived);
+        away.map(|p| &p.id).collect()
     }
 
     pub(crate) fn change_project_icon(
@@ -91,9 +121,11 @@ impl AppStore {
             project_id: project_id.clone(),
             archived: false,
         };
-        self.request(request, cx, move |store, _, cx| {
+        self.request(request, cx, move |store, answer, cx| {
             if opens {
                 store.open_project(project_id, cx);
+            } else if let Response::Project { project } = answer {
+                store.tell(format!("{} is back.", project.name), cx);
             }
         });
     }
@@ -106,26 +138,34 @@ impl AppStore {
         });
     }
 
-    /// The folders chats outside projects worked in last, then the projects', each once.
+    /// The folders the person picked last, the newest first.
     pub(crate) fn recent_folders(&self) -> Vec<String> {
-        let mut chats: Vec<_> = (self.workspace.threads.iter())
-            .filter_map(|thread| Some((thread.created_at_ms, thread.folder.as_ref()?)))
-            .collect();
-        chats.sort_by_key(|(at, _)| Reverse(*at));
+        self.chat_folders.recent.clone()
+    }
+
+    /// The projects' folders, the newest project's first.
+    pub(crate) fn projects_folders(&self) -> Vec<String> {
         let mut projects: Vec<&Project> = self.workspace.projects.iter().collect();
-        projects.sort_by_key(|project| Reverse(project.created_at_ms));
-        let theirs = projects.into_iter().flat_map(|p| &p.folders);
-        let all = (chats.into_iter().map(|(_, folder)| folder)).chain(theirs.map(|f| &f.path));
-        let mut recent: Vec<String> = Vec::new();
-        for folder in all {
-            if recent.len() == RECENT {
-                break;
-            }
-            if !recent.contains(folder) && (self.is_elsewhere() || Path::new(folder).is_dir()) {
-                recent.push(folder.clone());
-            }
+        projects.sort_by_key(|project| std::cmp::Reverse(project.created_at_ms));
+        let folders = projects.into_iter().flat_map(|p| &p.folders);
+        folders.map(|folder| folder.path.clone()).collect()
+    }
+
+    /// The person picked this folder: it is offered again.
+    pub(crate) fn picked_folder(&mut self, path: &str) {
+        let recent = &mut self.chat_folders.recent;
+        if recent.first().is_some_and(|first| first == path) {
+            return;
         }
-        recent
+        recent.retain(|it| it != path);
+        recent.insert(0, path.to_owned());
+        recent.truncate(RECENT);
+        self.save_sidebar();
+    }
+
+    /// Where it works isn't settled yet.
+    pub(crate) fn is_placing(&self, thread: &ThreadId) -> bool {
+        self.chat_folders.placing.contains(thread)
     }
 
     /// Where a chat that hasn't begun works. `own_copy` is what the person picked, which new chats keep to.
@@ -137,16 +177,29 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         if let Some(own_copy) = own_copy
-            && own_copy != self.copies_own.0
+            && own_copy != self.chat_folders.copies_own
         {
-            self.copies_own.0 = own_copy;
+            self.chat_folders.copies_own = own_copy;
             self.save_sidebar();
         }
         let request = Request::SetChatFolder {
-            thread_id,
-            own_copy: folder.is_some() && self.copies_own.0,
+            thread_id: thread_id.clone(),
+            own_copy: folder.is_some() && self.chat_folders.copies_own,
             folder,
         };
-        self.request(request, cx, |_, _, _| {});
+        self.chat_folders.placing.insert(thread_id.clone());
+        self.request_result(request, cx, move |store, answer, cx| {
+            store.chat_folders.placing.remove(&thread_id);
+            match answer {
+                Ok(Response::Thread { thread }) => {
+                    if let Some(folder) = &thread.folder {
+                        store.picked_folder(folder);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => store.fail(err.message, cx),
+            }
+            cx.notify();
+        });
     }
 }
