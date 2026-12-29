@@ -2884,6 +2884,9 @@ impl WorkspaceView {
         let mut parts = Vec::new();
         let is_typed = !typed.is_empty();
         if is_typed {
+            self.store.update(cx, |store, cx| {
+                crate::media::typed(store, thread_id, &typed, cx);
+            });
             parts.push(typed);
         }
         parts.extend(pasted.into_iter().map(|p| p.trim_end().to_owned()));
@@ -3283,6 +3286,7 @@ impl WorkspaceView {
         let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
             return;
         };
+        crate::media::offered(&self.store, thread_id, text, cx);
         let composer = self.composer_for(&thread, window, cx);
         composer.update(cx, |c, cx| {
             let current = c.value().to_string();
@@ -5122,6 +5126,8 @@ impl WorkspaceView {
             && let Some(draft) = draft
             && composer.read(cx).value().is_empty()
         {
+            let id = thread.read(cx).id.clone();
+            crate::media::offered(&self.store, &id, &draft, cx);
             composer.update(cx, |c, cx| c.set_value(draft, window, cx));
         }
         if thread.read(cx).model.is_some() {

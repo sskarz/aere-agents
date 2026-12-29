@@ -7,7 +7,7 @@
 mod tests;
 mod text;
 
-pub(crate) use text::{set_apart, to_copy};
+pub(crate) use text::{fence_of, set_apart, to_copy};
 
 use crate::image_preview::Pic;
 use crate::store::{AppStore, ThreadState, request_in};
@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 use loft_protocol::{ItemBody, MediaFound, MediaKind, Request, Response, ThreadId};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use web_time::Instant;
@@ -47,11 +47,13 @@ const NODE: &str = "aere-media";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Named {
     /// As written: a web address, a `data:` one, or a file's path.
-    pub target: String,
+    pub target: SharedString,
     /// The agent's words for it.
     pub words: String,
     /// The address it links to (`[![words](picture)](address)`).
     pub link: Option<String>,
+    /// What it is known by here: its address, or a short name for one that is a whole picture.
+    pub key: SharedString,
 }
 
 fn is_data(target: &str) -> bool {
@@ -60,16 +62,40 @@ fn is_data(target: &str) -> bool {
 }
 
 fn web_address(target: &str) -> Option<url::Url> {
+    // (One that is a whole picture isn't read each time.)
+    if is_data(target) {
+        return None;
+    }
     let url = url::Url::parse(target).ok()?;
     let is_web = matches!(url.scheme(), "https" | "http") && url.has_host();
     is_web.then_some(url)
 }
 
 impl Named {
+    fn new(target: String, words: String, link: Option<String>) -> Self {
+        let target = SharedString::from(target);
+        let key = match is_data(&target) {
+            true => {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut hash = std::hash::DefaultHasher::new();
+                target.hash(&mut hash);
+                format!("data:{:x}-{}", hash.finish(), target.len()).into()
+            }
+            false => target.clone(),
+        };
+        Self {
+            target,
+            words,
+            link,
+            key,
+        }
+    }
+
     /// As far as its address tells. (A web address without an ending is most likely a picture.)
     fn kind(&self) -> MediaKind {
         if is_data(&self.target) {
-            let about = self.target[5..].to_ascii_lowercase();
+            let about = self.target[5..].split([';', ',']).next();
+            let about = about.unwrap_or_default().to_ascii_lowercase();
             return match about.split('/').next() {
                 Some("video") => MediaKind::Video,
                 Some("audio") => MediaKind::Audio,
@@ -119,10 +145,70 @@ impl Named {
     }
 }
 
-/// What is known of each one a chat names, by its address.
+/// What is known of each one a chat names, by its key.
 #[derive(Default)]
 pub(crate) struct Shelf {
-    looks: HashMap<String, Look>,
+    looks: HashMap<SharedString, Look>,
+    /// The addresses the person typed in this chat's message box.
+    typed: HashSet<String>,
+    /// Those that came into it another way: an agent can have written them.
+    offered: HashSet<String>,
+}
+
+/// The addresses in what a person writes.
+fn addresses(words: &str) -> impl Iterator<Item = String> {
+    let around = |c: char| "()<>[]{}\"'`,.;:!?*\u{201c}\u{201d}".contains(c);
+    let words = words.split_whitespace();
+    words.filter_map(move |word| Some(web_address(word.trim_matches(around))?.into()))
+}
+
+/// `words` came into the message box of `thread` by a press instead of by typing: a quote, a proposed message, one that came back.
+pub(crate) fn offered(
+    store: &gpui_kit::Entity<AppStore>,
+    thread: &ThreadId,
+    words: &str,
+    cx: &mut App,
+) {
+    if !words.contains("://") {
+        return;
+    }
+    if let Some(thread) = store.read(cx).threads.get(thread).cloned() {
+        thread.update(cx, |thread, _| {
+            thread.media.offered.extend(addresses(words))
+        });
+    }
+}
+
+/// The person sends `words`, which they wrote in the message box of `thread` themselves: a picture at an address in them may load.
+pub(crate) fn typed(store: &AppStore, thread: &ThreadId, words: &str, cx: &mut App) {
+    if !words.contains("://") {
+        return;
+    }
+    let Some(thread) = store.threads.get(thread).cloned() else {
+        return;
+    };
+    thread.update(cx, |thread, cx| {
+        // (An agent may have proposed the message.)
+        let proposed = thread
+            .model
+            .as_ref()
+            .and_then(|m| m.thread.suggestion.clone());
+        let proposed: HashSet<_> = addresses(&proposed.unwrap_or_default()).collect();
+        let offered = &thread.media.offered;
+        let own = addresses(words).filter(|a| !proposed.contains(a) && !offered.contains(a));
+        // (Or copied from an answer.)
+        let items = thread.model.as_ref().map_or(&[][..], |m| &m.items);
+        let is_said = |address: &String| {
+            items.iter().any(|item| match &item.body {
+                ItemBody::AssistantMessage { text } => text.contains(address.as_str()),
+                _ => false,
+            })
+        };
+        let own: Vec<_> = own.filter(|address| !is_said(address)).collect();
+        thread.media.typed.extend(own);
+        thread.media.may_have_changed();
+        cx.notify();
+    });
 }
 
 #[derive(Default, Clone)]
@@ -143,18 +229,26 @@ impl Look {
 }
 
 impl Shelf {
-    /// A step ended: what waits or wasn't there may be now.
+    /// A step ended: what waits or wasn't there may be now, and a file can have been written again.
     pub(crate) fn may_have_changed(&mut self) {
         self.may_have_changed_beside("");
+        for (key, look) in &mut self.looks {
+            let is_file = || !is_data(key) && web_address(key).is_none();
+            let is_there = matches!(
+                look.found,
+                Some(MediaFound::File { .. } | MediaFound::Other { .. })
+            );
+            look.is_stale |= is_there && is_file();
+        }
     }
 
     /// The person allowed `allowed`, which can allow others too.
     fn may_have_changed_beside(&mut self, allowed: &str) {
         let others = self.looks.iter_mut().filter(|(one, _)| *one != allowed);
-        for (target, look) in others {
+        for (key, look) in others {
             look.is_stale |= match look.found {
                 Some(MediaFound::Asks) => true,
-                Some(MediaFound::Missing) => web_address(target).is_none(),
+                Some(MediaFound::Missing) => !is_data(key) && web_address(key).is_none(),
                 None => look.is_looking,
                 _ => false,
             };
@@ -162,15 +256,17 @@ impl Shelf {
     }
 }
 
-/// Looks for `target`, which the person pressed or which is about to be seen.
+/// Looks for `named`, which the person pressed or which is about to be seen.
 fn look(
     thread: &mut ThreadState,
     store: &Entity<AppStore>,
-    target: String,
+    named: Named,
     pressed: bool,
     cx: &mut Context<ThreadState>,
 ) {
-    let look = thread.media.looks.entry(target.clone()).or_default();
+    let Named { target, key, .. } = named;
+    let typed = web_address(&target).is_some_and(|url| thread.media.typed.contains(url.as_str()));
+    let look = thread.media.looks.entry(key.clone()).or_default();
     if look.is_looking || !(pressed || look.is_wanted()) {
         return;
     }
@@ -183,27 +279,32 @@ fn look(
     }
     let find = Request::FindMedia {
         thread_id: thread.id.clone(),
-        target: target.clone(),
+        target: target.to_string(),
         pressed,
+        typed,
     };
     request_in(store, find, cx, move |thread, answer, cx| {
         let found = match answer {
             Ok(Response::Media { found }) => found,
             _ => MediaFound::Offline,
         };
-        let Some(look) = thread.media.looks.get_mut(&target) else {
+        let Some(look) = thread.media.looks.get_mut(&key) else {
             return;
         };
         look.is_looking = false;
         let is_new = look.found.as_ref() != Some(&found);
         if is_new {
-            let is_shown = matches!(found, MediaFound::File { .. });
-            look.came = is_shown.then(Instant::now);
+            if let MediaFound::File { path, version, .. } = &found {
+                crate::pictures::is_version(Path::new(path), *version);
+                // (One that was shown and is written again just changes.)
+                let is_first = !matches!(look.found, Some(MediaFound::File { .. }));
+                look.came = is_first.then(|| cx.background_executor().now());
+            }
             look.found = Some(found);
         }
         let is_drawn_again = is_new || pressed || look.is_stale;
         if pressed {
-            thread.media.may_have_changed_beside(&target);
+            thread.media.may_have_changed_beside(&key);
         }
         if is_drawn_again {
             thread.media_changed_size(&target, cx);
@@ -218,25 +319,26 @@ pub(crate) fn in_answers(view: TextView, chat: Option<ThreadId>) -> TextView {
         let Node::Html(comment) = node else {
             return None;
         };
-        let all = text::read(&comment.value)?;
+        let (before, all) = text::read(&comment.value)?;
         let join = |of: fn(&Named) -> String| {
             let all: Vec<_> = all.iter().map(of).collect();
             all.join(" ")
         };
         let (words, markdown) = (join(Named::name), join(Named::markdown));
-        let node = MarkdownNode::new(NODE, all);
+        let node = MarkdownNode::new(NODE, (before, all));
         Some(node.text(words).markdown(markdown))
     })
     .markdown_block_renderer(NODE, move |node, window, cx| {
-        let all = node.data::<Vec<Named>>().map_or(&[][..], Vec::as_slice);
-        let at = node.source_range().map_or(0, |range| range.start);
-        tiles(all, at, chat.as_ref(), window, cx)
+        match node.data::<(usize, Vec<Named>)>() {
+            Some((before, all)) => tiles(all, *before, chat.as_ref(), window, cx),
+            None => div().into_any_element(),
+        }
     })
 }
 
 fn tiles(
     all: &[Named],
-    at: usize,
+    before: usize,
     chat: Option<&ThreadId>,
     window: &mut Window,
     cx: &mut App,
@@ -252,7 +354,7 @@ fn tiles(
         .map(|one| match &thread {
             Some(thread) => {
                 let looks = &thread.read(cx).media.looks;
-                looks.get(&one.target).cloned().unwrap_or_default()
+                looks.get(&one.key).cloned().unwrap_or_default()
             }
             // Nobody to ask.
             None => Look {
@@ -271,15 +373,15 @@ fn tiles(
             .iter()
             .zip(&looks)
             .filter(|(_, look)| look.is_wanted())
-            .map(|(one, _)| one.target.clone())
+            .map(|(one, _)| one.clone())
             .collect();
         if !wanted.is_empty() {
             // (The chat is being drawn.)
             let (store, thread) = (store.clone(), thread.clone());
             cx.defer(move |cx| {
                 thread.update(cx, |thread, cx| {
-                    for target in wanted {
-                        look(thread, &store, target, false, cx);
+                    for named in wanted {
+                        look(thread, &store, named, false, cx);
                     }
                 });
             });
@@ -308,7 +410,8 @@ fn tiles(
         .items_start()
         .gap(px(GAP))
         .children(faces.into_iter().enumerate().map(|(n, face)| {
-            let id = SharedString::from(format!("media-{at}-{n}"));
+            // (Its place in the answer, which stays while more is written.)
+            let id = SharedString::from(format!("media-{}", before + n));
             of.tile(id, face, is_alone, window, cx)
         }))
         .into_any_element()
@@ -387,7 +490,14 @@ impl Tiles {
             _ => false,
         };
         let is_here = matches!(&look.found, Some(MediaFound::File { .. }) if !cant_play);
-        let host = web_address(&named.target)
+        // (Where a press goes, as in `press`.)
+        let link = named
+            .link
+            .as_deref()
+            .filter(|_| look.found != Some(MediaFound::Asks));
+        let host = link
+            .and_then(web_address)
+            .or_else(|| web_address(&named.target))
             .filter(|_| look.found.is_some() && !is_here)
             .and_then(|url| url.host_str().map(str::to_owned));
         let words = named.name();
@@ -481,7 +591,10 @@ impl Tiles {
             all.join("\n")
         };
         let menu = self.menu(&face);
-        let came = face.look.came.map(|came| came.elapsed());
+        let came = face
+            .look
+            .came
+            .map(|came| cx.background_executor().now().duration_since(came));
         let comes_in = came.filter(|since| *since < COMES_IN && !cx.reduce_motion());
         let frame = div()
             .id(id.clone())
@@ -575,7 +688,20 @@ impl Tiles {
         let picture = img(source)
             .size_full()
             .rounded(px(RADIUS))
-            .object_fit(ObjectFit::Cover);
+            .object_fit(ObjectFit::Cover)
+            .with_fallback({
+                // Its start was fine, the rest isn't.
+                let (name, colour) = (face.name.clone(), self.p.muted_foreground);
+                move || {
+                    div()
+                        .p(px(12.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(colour)
+                        .child(name.clone())
+                        .into_any_element()
+                }
+            });
         Some(picture.into_any_element())
     }
 
@@ -642,10 +768,10 @@ impl Tiles {
         };
         let again = || -> Option<Press> {
             let (thread, store) = self.thread.clone().zip(self.store.clone())?;
-            let target = face.named.target.clone();
+            let named = face.named.clone();
             Some(Box::new(move |_, cx| {
-                let target = target.clone();
-                thread.update(cx, |thread, cx| look(thread, &store, target, true, cx));
+                let named = named.clone();
+                thread.update(cx, |thread, cx| look(thread, &store, named, true, cx));
             }))
         };
         let found = face.look.found.as_ref();
@@ -687,7 +813,8 @@ impl Tiles {
         face: &Face,
     ) -> Option<impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static>
     {
-        let pic = self.pic(face);
+        // (Both read the file, which has to be on this computer.)
+        let pic = self.pic(face).filter(|_| !self.is_elsewhere);
         let address = web_address(&face.named.target).map(String::from);
         // Not one that is kept for the chat.
         let own = match &face.look.found {

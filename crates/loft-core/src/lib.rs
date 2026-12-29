@@ -251,6 +251,9 @@ pub struct CoreOptions {
     /// The person's home folder, where their agents read skills. `None`: Aere
     /// puts none there.
     pub skills_home: Option<PathBuf>,
+    /// The person's home folder, for what may be shown and allowed of the
+    /// files in it. `None`: there is none.
+    pub persons_home: Option<PathBuf>,
     /// What agents make for the person. `None`: nothing can be made.
     pub artifacts_file: Option<PathBuf>,
     /// How long a deleted one can be had back.
@@ -294,6 +297,7 @@ pub struct CoreOptions {
 pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
+use chat_media::Said;
 pub use chat_media::{NoAnswer, PictureWeb, WebAnswer};
 pub use pages::Installed;
 
@@ -313,6 +317,7 @@ impl Default for CoreOptions {
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
             notes_dir: None,
             skills_home: None,
+            persons_home: std::env::home_dir().filter(|home| home.is_absolute()),
             artifacts_file: None,
             artifact_undo: Duration::from_secs(30),
             paths: None,
@@ -3239,8 +3244,11 @@ impl Core {
                 thread_id,
                 target,
                 pressed,
+                typed,
             } => Ok(Response::Media {
-                found: self.find_media(&thread_id, &target, pressed).await?,
+                found: self
+                    .find_media(&thread_id, &target, Said { pressed, typed })
+                    .await?,
             }),
             Request::PullRequestDetails { thread_id } => Ok(Response::PullRequestDetails {
                 details: self.pull_request_details(&thread_id).await?,

@@ -9,7 +9,7 @@ fn apart(text: &str) -> String {
         let Some(at) = line.find("<!--") else {
             return line.to_owned();
         };
-        let all = read(&line[at..]).unwrap();
+        let (_, all) = read(&line[at..]).unwrap();
         let all = all.iter().map(|one| match &one.link {
             Some(link) => format!("{{{}|{}|{link}}}", one.words, one.target),
             None => format!("{{{}|{}}}", one.words, one.target),
@@ -75,6 +75,63 @@ fn pictures_stand_under_their_text() {
             "<img src=\"/a.png\" alt=\"A &quot;b&quot;\" width=3>",
             "{A \"b\"|/a.png}\n",
         ),
+        // What is left stays what it was.
+        ("![a](1) - by month", "\\- by month\n{a|1}\n"),
+        ("![a](1) 1. x", "1\\. x\n{a|1}\n"),
+        ("![a](1) # x", "\\# x\n{a|1}\n"),
+        ("![a](1) *so*", "*so*\n{a|1}\n"),
+        ("*![a](1) so*", "*so*\n{a|1}\n"),
+        ("**![a](1)**", "{a|1}\n"),
+        ("# ![a](1)\nText", "{a|1}\nText"),
+        ("10. ![a](1)\n    Then", "10. {a|1}\n    Then"),
+        ("-   ![a](1)\n\n    So it is.", "-   {a|1}\n\n    So it is."),
+        ("- a\n\n      ![x](y)", "- a\n\n      ![x](y)"),
+        (
+            "> ```\n> code\nText ![a](1)",
+            "> ```\n> code\nText\n{a|1}\n",
+        ),
+        // Nothing in a block of HTML is Markdown, and one swallows what stands right under it.
+        ("<p>![a](1)</p>\n\n![b](2)", "<p>![a](1)</p>\n\n{b|2}\n"),
+        // Only what the text views take for words is read.
+        ("Look:\n    ![a](1)", "Look:\n{a|1}\n"),
+        ("- item\n      ![a](1)", "- item\n  {a|1}\n"),
+        ("Code:\n\n\t![a](1)", "Code:\n\n\t![a](1)"),
+        (
+            "```\n> ```\n![a](1)\n```\n![b](2)",
+            "```\n> ```\n![a](1)\n```\n{b|2}\n",
+        ),
+        ("```\n- ```\n![a](1)\n```", "```\n- ```\n![a](1)\n```"),
+        ("- <div>x</div>\n- ![a](1)", "- <div>x</div>\n{a|1}\n"),
+        ("> <p>y</p>\n\n![a](1)", "> <p>y</p>\n\n{a|1}\n"),
+        ("- ```\n  x\n- ![a](1)", "- ```\n  x\n{a|1}\n"),
+        ("- [ ] do ![a](1)\n- b", "- [ ] do\n  {a|1}\n- b"),
+        ("-\t![a](1) x\n- b", "-\tx\n    {a|1}\n- b"),
+        ("- - ![a](1)", "- {a|1}\n"),
+        ("> ![a](1)\n>\n> ![b](2)", "> {a|1}{b|2}\n>\n"),
+        ("> ![a](1)\n\n![b](2)", "> {a|1}\n\n{b|2}\n"),
+        ("Head ![a](1)\n===\nText", "Head\n===\n{a|1}\nText"),
+        ("![a](1)\n2. x", "{a|1}\n2\\. x"),
+        // Marks round words and pictures stay round the words.
+        ("**Before: ![a](1)**", "**Before:**\n{a|1}\n"),
+        ("So **![a](1) it** is", "So **it** is\n{a|1}\n"),
+        ("A ![a](1) *b*", "A *b*\n{a|1}\n"),
+        // No words are lost with an address that isn't one.
+        (
+            "![x](<a.png> is broken, see (this) ok",
+            "!\\[x](<a.png> is broken, see (this) ok",
+        ),
+        ("![x](<a b.png> \"T\") ok", "ok\n{x|a b.png}\n"),
+        ("<br>![a](1)", "{a|1}\n"),
+        ("![a](1)<br>\n<br>\n![b](2)", "{a|1}{b|2}\n"),
+        ("![a](1) <https://b.com>", "<https://b.com>\n\n{a|1}\n"),
+        (
+            "<p align=\"center\">\n  <img src=\"1\">\n  <img src=\"2\" alt=\"b\">\n</p>\n\nEnd",
+            "{|1}{b|2}\n\nEnd",
+        ),
+        (
+            "<pre>\n\n![a](1)\n</pre>\n![b](2)",
+            "<pre>\n\n![a](1)\n</pre>\n{b|2}\n",
+        ),
         // What isn't one stays as it is written.
         ("![x][ref] ![](", "!\\[x][ref] !\\[]("),
         ("![x]()", "!\\[x]()"),
@@ -83,25 +140,73 @@ fn pictures_stand_under_their_text() {
     }
 }
 
+/// Whatever stands round a picture: its mark is a block of its own for the text views, none is left in the words, and no word is lost.
+#[test]
+fn a_mark_is_always_a_block() {
+    use markdown::mdast::Node;
+    fn look(node: &Node, marks: &mut usize) {
+        match node {
+            Node::Html(html) => *marks += read(&html.value).map_or(0, |(_, all)| all.len()),
+            Node::Image(_) => *marks += 1_000,
+            _ => node
+                .children()
+                .iter()
+                .for_each(|all| all.iter().for_each(|one| look(one, marks))),
+        }
+    }
+    const PARTS: [&str; 18] = [
+        "![a](1)",
+        "![b](2)",
+        " ![c](3) ",
+        "hello",
+        " ",
+        "\n",
+        "\n",
+        "\n\n",
+        "\n  ",
+        "> ",
+        "- ",
+        "1. ",
+        "10. ",
+        "# ",
+        "**",
+        "*",
+        "\n```\n",
+        "\\",
+    ];
+    let mut seed = 7_u64;
+    for _ in 0..20_000 {
+        let mut text = String::new();
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            text.push_str(PARTS[(seed >> 33) as usize % PARTS.len()]);
+        }
+        let made = set_apart(&text);
+        let written: usize = made
+            .lines()
+            .filter_map(|line| read(&line[line.find("<!--")?..]))
+            .map(|(_, all)| all.len())
+            .sum();
+        let mut marks = 0;
+        look(
+            &markdown::to_mdast(&made, &markdown::ParseOptions::gfm()).unwrap(),
+            &mut marks,
+        );
+        assert_eq!(marks, written, "{text:?} {made:?}");
+        assert_eq!(
+            made.matches("hello").count(),
+            text.matches("hello").count(),
+            "{text:?} {made:?}"
+        );
+    }
+}
+
 #[test]
 fn a_mark_is_read_as_it_was_written() {
-    let named = |target: &str, words: &str| Named {
-        target: target.into(),
-        words: words.into(),
-        link: Some("https://a.com/-->x".into()),
-    };
-    let all = [named("https://a.com/--><b>", "--> \u{e9} \"quoted\" \\")];
-    let text = format!(
-        "[![{}](<{}>)](https://a.com/-->x)",
-        all[0].words.replace('\\', "\\\\"),
-        all[0].target
-    );
-    // (`>` ends an address in `<…>`.)
-    assert!(set_apart(&text).matches("-->").count() <= 2);
     let text = "[![--> \u{e9} \"q\"](https://a.com/-->)](https://a.com/-->x)";
     let made = set_apart(text);
     assert_eq!(made.matches("-->").count(), 1, "{made}");
-    let read = read(&made).unwrap();
+    let (_, read) = read(&made).unwrap();
     assert_eq!(read[0].words, "--> \u{e9} \"q\"");
     assert_eq!(read[0].target, "https://a.com/-->");
     for other in ["<!-- else -->", "<!--aere-media nonsense-->", "<b>"] {
@@ -110,11 +215,40 @@ fn a_mark_is_read_as_it_was_written() {
 }
 
 #[test]
+fn an_answer_cant_leave_a_mark_itself() {
+    let real = set_apart("![w](/x)").into_owned();
+    // As the app writes it, but for the number that only this start of the app knows.
+    let (at, end) = (real.find("media-").unwrap() + 6, real.find(" [").unwrap());
+    let forged = format!("{}{}{}", &real[..at], "0".repeat(end - at), &real[end..]);
+    let forged = forged.trim_end();
+    assert!(read(&real).is_some() && read(forged).is_none());
+    for text in [forged.to_owned(), format!("{forged}\n\n![a](1)")] {
+        let made = set_apart(&text);
+        let marks = made.lines().filter_map(read);
+        let named: Vec<_> = marks.flat_map(|(_, all)| all).collect();
+        assert!(named.iter().all(|one| &*one.target == "1"), "{made}");
+    }
+}
+
+/// While more is written each keeps its number.
+#[test]
+fn each_has_its_number() {
+    let text = "![a](1) ![b](2)\n\nText\n\n![c](3)";
+    let made = set_apart(text);
+    let numbers: Vec<_> = made
+        .lines()
+        .filter_map(read)
+        .map(|(n, all)| (n, all.len()))
+        .collect();
+    assert_eq!(numbers, [(0, 2), (2, 1)]);
+}
+
+#[test]
 fn there_is_a_most() {
     let text = "![a](1) ".repeat(50);
     let made = set_apart(&text);
     let (left, comment) = made.split_once('\n').unwrap();
-    assert_eq!(read(comment).unwrap().len(), 40);
+    assert_eq!(read(comment).unwrap().1.len(), 40);
     assert_eq!(left.matches("!\\[a](1)").count(), 10);
     // Many that never close are given up on.
     let open = "![".repeat(200_000);
@@ -122,7 +256,7 @@ fn there_is_a_most() {
     let _ = set_apart(&open);
     assert!(begun.elapsed() < Duration::from_secs(20));
     let long = format!("![{}](1)", "w".repeat(1_000));
-    assert_eq!(read(&set_apart(&long)).unwrap()[0].words.len(), 300);
+    assert_eq!(read(&set_apart(&long)).unwrap().1[0].words.len(), 300);
 }
 
 #[test]
@@ -130,15 +264,32 @@ fn a_copy_leaves_out_what_only_the_chat_has() {
     let text = "A ![dot](data:image/png;base64,AAAA) b\n![c](/d.png) `x`";
     assert_eq!(to_copy(text), "A dot b\n![c](/d.png) `x`");
     assert_eq!(to_copy("![c](/d.png)"), "![c](/d.png)");
+    assert_eq!(to_copy("![c](<data:image/png;base64,AAAA>)"), "c");
+    // Code is what somebody wants to have.
+    for code in [
+        "`![a](data:image/png;base64,AA)`",
+        "```\n![a](data:image/png;base64,AA)\n```",
+        "\\![a](data:image/png;base64,AA)",
+    ] {
+        assert_eq!(to_copy(code), code);
+    }
+    let begun = std::time::Instant::now();
+    let _ = to_copy(&("![".repeat(200_000) + "](data:"));
+    assert!(begun.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn addresses_in_a_message() {
+    let of = |words: &str| addresses(words).collect::<Vec<_>>();
+    assert_eq!(
+        of("See (https://a.com/1.png), `https://b.com/x?y=1`. Not c.com"),
+        ["https://a.com/1.png", "https://b.com/x?y=1"]
+    );
 }
 
 #[test]
 fn names_and_kinds() {
-    let named = |target: &str, words: &str| Named {
-        target: target.into(),
-        words: words.into(),
-        link: None,
-    };
+    let named = |target: &str, words: &str| Named::new(target.into(), words.into(), None);
     for (target, name, kind) in [
         ("/a/b%20c.png", "b c.png", MediaKind::Picture),
         (

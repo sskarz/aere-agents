@@ -46,6 +46,14 @@ pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::Image
     image(path, thread).unwrap_or_else(blank_image)
 }
 
+/// What a picture fetched from the daemon is kept as. (One that was written
+/// again is another one.)
+fn image_key(path: &Path, thread: Option<&ThreadId>) -> String {
+    let thread = thread.map_or("", ThreadId::as_str);
+    let version = crate::pictures::version(path);
+    format!("{thread}\u{0}{version}\u{0}{}", path.display())
+}
+
 /// A picture with nothing to see.
 pub fn blank_image() -> gpui_kit::ImageSource {
     /// A 1×1 transparent GIF.
@@ -253,7 +261,7 @@ mod imp {
         if let Some(thread) = thread
             && let Some(client) = elsewhere::client_of_thread(thread)
         {
-            let key = format!("{}\u{0}{}", thread.as_str(), path.display());
+            let key = super::image_key(path, Some(thread));
             let (path, thread) = (path.to_path_buf(), thread.clone());
             return elsewhere::picture(key, path.clone(), client, move |offset| {
                 loft_protocol::Request::ReadPath {
@@ -272,7 +280,7 @@ mod imp {
         if let Some(thread) = thread
             && elsewhere::client_of_thread(thread).is_some()
         {
-            let key = format!("{}\u{0}{}", thread.as_str(), path.display());
+            let key = super::image_key(path, Some(thread));
             return elsewhere::ratio(&key);
         }
         crate::items::image_ratio(path)
@@ -857,13 +865,6 @@ mod imp {
         .detach();
     }
 
-    fn image_key(path: &Path, thread: Option<&ThreadId>) -> String {
-        match thread {
-            Some(thread) => format!("{}\u{0}{}", thread.as_str(), path.display()),
-            None => path.to_string_lossy().into_owned(),
-        }
-    }
-
     /// The picture cached under `key`; if there is none yet, `request` is
     /// sent for it and the windows redraw when it arrives. `name` helps
     /// tell its format.
@@ -955,7 +956,7 @@ mod imp {
     }
 
     pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
-        let key = image_key(path, thread);
+        let key = super::image_key(path, thread);
         let path_str = path.to_string_lossy().into_owned();
         let thread = thread.cloned();
         picture(key, path.to_path_buf(), move |offset| Request::ReadPath {
@@ -967,7 +968,7 @@ mod imp {
 
     /// Width ÷ height of a cached image fetched from the daemon.
     pub fn image_ratio(path: &Path, thread: Option<&ThreadId>) -> Option<f32> {
-        let key = image_key(path, thread);
+        let key = super::image_key(path, thread);
         with(|h| match h.images.get(&key) {
             Some(Picture::Ready(_, _, ratio)) => *ratio,
             _ => None,

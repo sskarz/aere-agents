@@ -1,17 +1,26 @@
 // Changed for Aere Agents: new here.
 //! Takes the pictures, videos and sounds an answer names, `![words](address)`, out of its Markdown: each stands under the text it was
 //! written in, neighbours together. What is left in their place is a comment that only [`read`] understands, one line in the same list
-//! or quote.
+//! or quote. An agent can't write one: a number that changes with each start of the app stands in it. Where paragraphs, tables and code
+//! are says the parser that the text views use.
 
 use super::Named;
+use markdown::mdast::Node;
 use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::LazyLock;
 
 /// Of one answer; the rest stays text.
 const MOST: usize = 40;
 const MOST_WORDS: usize = 300;
 /// A line of openers that never close isn't read to its end again and again.
 const MOST_MISSED: usize = 8;
-const STARTS: &str = "<!--aere-media ";
+/// The parser takes long over thousands that never close.
+const MOST_OPENED: usize = 2_000;
+/// Quotes and lists in one another.
+const MOST_DEEP: usize = 32;
+static STARTS: LazyLock<String> =
+    LazyLock::new(|| format!("<!--aere-media-{} ", uuid::Uuid::new_v4().simple()));
 const ENDS: &str = "-->";
 
 /// `text` with its pictures set apart.
@@ -19,198 +28,339 @@ pub(crate) fn set_apart(text: &str) -> Cow<'_, str> {
     if !text.contains("![") && !text.contains("<img") {
         return text.into();
     }
-    let mut made = Made::default();
-    let mut left = MOST;
-    // The mark a block of code began with.
-    let mut fence: Option<(u8, usize)> = None;
-    let (mut is_paragraph, mut is_table, mut is_list) = (false, false, false);
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        let place = Place::of(line);
-        let rest = &line[place.at..];
-        let words = rest.trim_end();
-        let mark = fence_of(words);
-        if let Some((mark, length)) = fence {
-            let closes =
-                |(other, long): (u8, usize)| other == mark && long >= length && words.len() == long;
-            fence = fence.filter(|_| !fence_of(words).is_some_and(closes));
-            made.push(line);
-            continue;
-        }
-        if words.is_empty() && !place.is_item {
-            made.blank(line);
-            (is_paragraph, is_table) = (false, false);
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        is_list = place.is_item || (is_list && (is_paragraph || indent >= 2));
-        let is_code = !is_list && !is_paragraph && indent >= 4;
-        let goes_on = is_paragraph && !place.is_item && !starts_block(words);
-        if mark.is_some() || is_code {
-            fence = mark.filter(|_| !is_code);
-            is_paragraph = false;
-            made.end();
-            made.push(line);
-            continue;
-        }
-        if !goes_on {
-            let below = lines.peek().map(|below| &below[Place::of(below).at..]);
-            is_table = words.contains('|') && below.is_some_and(is_table_line);
-        }
-        let taken = match picture_tag(words) {
-            Some(one) if left > 0 => {
-                left -= 1;
-                Some((String::new(), vec![one]))
-            }
-            _ => take(words, &mut left, is_table),
-        };
-        is_paragraph = !words.starts_with('#');
-        match taken {
-            None => {
-                if !goes_on {
-                    made.end();
-                }
-                made.push(line);
-            }
-            // Nothing else: it stands in the place of the line, with what stands above it.
-            Some((text, found)) if text.is_empty() && !found.is_empty() => {
-                let prefix = if goes_on { place.under } else { place.beside };
-                made.add(prefix, found);
-                is_paragraph = goes_on;
-            }
-            Some((text, found)) => {
-                if !goes_on {
-                    made.end();
-                }
-                made.push(&line[..place.at]);
-                made.push(&text);
-                made.push(&line[place.at + words.len()..]);
-                if !found.is_empty() {
-                    made.is_under_table |= is_table;
-                    made.add(place.under, found);
-                }
-            }
-        }
+    if is_too_much(text) {
+        return text.replace("![", "!\\[").into();
     }
-    made.end();
+    let mut made = Made::of(text);
+    made.blocks(&parsed(text), 0);
+    made.rest();
     made.out.into()
 }
 
-/// What is written so far.
-#[derive(Default)]
-struct Made {
-    out: String,
-    /// Pictures that stand under what comes last, and before what they stand; the empty lines after it.
-    waiting: Option<(String, Vec<Named>)>,
-    blanks: String,
-    is_under_table: bool,
+fn is_too_much(text: &str) -> bool {
+    text.matches("![").nth(MOST_OPENED).is_some()
 }
 
-impl Made {
-    fn push(&mut self, text: &str) {
-        self.out.push_str(text);
+fn parsed(text: &str) -> Vec<Node> {
+    match markdown::to_mdast(text, &options()) {
+        Ok(Node::Root(root)) => root.children,
+        _ => Vec::new(),
+    }
+}
+
+/// Those of gpui-kit's text views (`parse_options` there).
+fn options() -> markdown::ParseOptions {
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    options
+}
+
+/// Where `node` is written.
+fn range(node: &Node) -> Option<Range<usize>> {
+    let at = node.position()?;
+    Some(at.start.offset..at.end.offset)
+}
+
+/// What is written so far.
+struct Made<'a> {
+    text: &'a str,
+    /// How much of it is written.
+    done: usize,
+    out: String,
+    waiting: Option<Waiting>,
+    left: usize,
+    /// How many came before, in the whole answer.
+    before: usize,
+}
+
+/// Pictures that stand under what comes last, and before what they stand; the empty lines after it.
+struct Waiting {
+    /// `None`: their line has begun.
+    prefix: Option<String>,
+    found: Vec<Named>,
+    blanks: String,
+    /// They would be a part of what stands above them.
+    is_after_blank: bool,
+}
+
+/// A block without its pictures.
+#[derive(Default)]
+struct Read {
+    /// Those before its first word.
+    above: Vec<Named>,
+    rest: String,
+    under: Vec<Named>,
+}
+
+impl<'a> Made<'a> {
+    fn of(text: &'a str) -> Self {
+        Self {
+            text,
+            done: 0,
+            out: String::with_capacity(text.len()),
+            waiting: None,
+            left: MOST,
+            before: 0,
+        }
     }
 
-    fn blank(&mut self, line: &str) {
-        let to = match self.waiting {
-            Some(_) => &mut self.blanks,
-            None => &mut self.out,
+    fn blocks(&mut self, nodes: &[Node], depth: usize) {
+        if depth > MOST_DEEP {
+            return;
+        }
+        for node in nodes {
+            match node {
+                // One that is nothing but a picture is no item.
+                Node::ListItem(item) if item.children.len() == 1 && item.checked.is_none() => {
+                    let one = &item.children[0];
+                    if !self.block(one, range(node).map(|item| item.start)) {
+                        self.blocks(&item.children, depth + 1);
+                    }
+                }
+                _ if self.block(node, None) => {}
+                _ => {
+                    if let Some(children) = node.children() {
+                        self.blocks(children, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets the pictures of `node` apart if it is a block of words; `false` if it isn't one. `item`: where the list item begins that it
+    /// is all of.
+    fn block(&mut self, node: &Node, item: Option<usize>) -> bool {
+        let is_table = matches!(node, Node::Table(_));
+        let is_heading = matches!(node, Node::Heading(_));
+        let is_words = is_table || is_heading || matches!(node, Node::Paragraph(_));
+        if !is_words && !matches!(node, Node::Html(_)) {
+            return false;
+        }
+        let Some(mut at) = range(node).filter(|at| at.start >= self.done) else {
+            return true;
         };
-        to.push_str(line);
+        // (A tab can belong to its list by half.)
+        let own = self.text.get(at.clone()).unwrap_or_default();
+        at.start += own.len() - own.trim_start_matches([' ', '\t']).len();
+        let Some(own) = self.text.get(at.clone()) else {
+            return true;
+        };
+        let read = match node {
+            Node::Html(html) => only_pictures(&html.value)
+                .filter(|found| found.len() <= self.left)
+                .map(|above| {
+                    self.left -= above.len();
+                    Read {
+                        above,
+                        ..Read::default()
+                    }
+                }),
+            _ => read_block(own, is_table, is_heading, &mut self.left),
+        };
+        let Some(read) = read else {
+            return true;
+        };
+        let line = self.text[..at.start].rfind('\n').map_or(0, |end| end + 1);
+        let start = match item {
+            Some(item) if read.rest.is_empty() && item >= line => item,
+            _ => at.start,
+        };
+        let under = under(&self.text[line..start]);
+        let has_words = !read.rest.is_empty();
+        if !read.above.is_empty() {
+            self.stands_at(start, &under, read.above);
+        } else {
+            self.up_to(start);
+        }
+        self.done = at.end;
+        if has_words {
+            if self.waiting.is_some() {
+                self.end();
+                self.out.push_str(&under);
+            }
+            self.out.push_str(&read.rest);
+        }
+        if !read.under.is_empty() {
+            let is_html = |line: &str| line.trim_start_matches([' ', '\t', '>']).starts_with('<');
+            self.waiting = Some(Waiting {
+                prefix: Some(under),
+                found: read.under,
+                blanks: String::new(),
+                is_after_blank: is_table || read.rest.lines().any(is_html),
+            });
+        }
+        // The end of its line is written with them.
+        if self.waiting.is_some() {
+            let after = &self.text[self.done..];
+            let line = after.trim_start_matches([' ', '\t', '\r']);
+            if line.starts_with('\n') {
+                self.done += after.len() - line.len() + 1;
+            }
+        }
+        true
     }
 
-    fn add(&mut self, prefix: String, found: Vec<Named>) {
-        let (_, all) = self.waiting.get_or_insert_with(|| (prefix, Vec::new()));
-        all.extend(found);
+    /// `found` stand in the place of the words that begin at `start`: with those that wait right above.
+    fn stands_at(&mut self, start: usize, under: &str, found: Vec<Named>) {
+        let between = &self.text[self.done..start];
+        let is_blank = |text: &str| text.bytes().all(|c| b" \t\r\n>".contains(&c));
+        let (lines, line) = between.split_at(between.rfind('\n').map_or(0, |end| end + 1));
+        if let Some(waiting) = &mut self.waiting
+            && is_blank(between)
+            && waiting.prefix.as_deref() == Some(under)
+        {
+            waiting.blanks.push_str(lines);
+            waiting.found.extend(found);
+            self.done = start;
+            return;
+        }
+        self.up_to(start - line.len());
+        self.end();
+        let begins = !is_blank(line);
+        if begins {
+            self.out.push_str(line);
+        }
+        self.done = start;
+        self.waiting = Some(Waiting {
+            prefix: (!begins).then(|| under.to_owned()),
+            found,
+            blanks: String::new(),
+            is_after_blank: false,
+        });
+    }
+
+    fn up_to(&mut self, at: usize) {
+        if at > self.done {
+            self.end();
+            self.out.push_str(&self.text[self.done..at]);
+            self.done = at;
+        }
     }
 
     /// The block they stand under ended.
     fn end(&mut self) {
-        let is_under_table = std::mem::take(&mut self.is_under_table);
-        let Some((prefix, found)) = self.waiting.take() else {
+        let Some(waiting) = self.waiting.take() else {
             return;
         };
-        if !self.out.is_empty() && !self.out.ends_with('\n') {
-            self.out.push('\n');
+        if let Some(prefix) = &waiting.prefix {
+            if !self.out.is_empty() && !self.out.ends_with('\n') {
+                self.out.push('\n');
+            }
+            if waiting.is_after_blank {
+                self.out.push_str(prefix.trim_end());
+                self.out.push('\n');
+            }
+            self.out.push_str(prefix);
         }
-        if is_under_table {
-            // (Else it would be one more row.)
-            self.out.push_str(prefix.trim_end());
-            self.out.push('\n');
-        }
-        self.out.push_str(&prefix);
-        self.out.push_str(&written(&found));
+        self.out.push_str(&written(self.before, &waiting.found));
+        self.before += waiting.found.len();
         self.out.push('\n');
-        self.out.push_str(&std::mem::take(&mut self.blanks));
+        self.out.push_str(&waiting.blanks);
+    }
+
+    fn rest(&mut self) {
+        self.up_to(self.text.len());
+        self.end();
     }
 }
 
-/// The lists and quotes a line stands in.
-struct Place {
-    /// Where its own text begins.
-    at: usize,
-    /// What a block under this line begins with, and one that stands instead of its list item.
-    under: String,
-    beside: String,
-    is_item: bool,
-}
-
-impl Place {
-    fn of(line: &str) -> Self {
-        let bytes = line.trim_end_matches(['\n', '\r']).as_bytes();
-        let mut place = Self {
-            at: 0,
-            under: String::new(),
-            beside: String::new(),
-            is_item: false,
-        };
-        loop {
-            let from = place.at;
-            while matches!(bytes.get(place.at), Some(b' ' | b'\t')) {
-                place.at += 1;
-            }
-            place.under.push_str(&line[from..place.at]);
-            let rest = &bytes[place.at..];
-            if rest.first() == Some(&b'>') {
-                place.under.push('>');
-                place.at += 1;
-                if rest.get(1) == Some(&b' ') {
-                    place.under.push(' ');
-                    place.at += 1;
-                }
-                if !place.is_item {
-                    place.beside.clone_from(&place.under);
-                }
-                continue;
-            }
-            if !place.is_item {
-                place.beside.clone_from(&place.under);
-            }
-            let Some(mark) = item_mark(rest) else {
-                return place;
-            };
-            place.is_item = true;
-            place.under.extend(std::iter::repeat_n(' ', mark));
-            place.at += mark;
+/// What a line under one that begins with `prefix` begins with, to stand in the same lists and quotes.
+fn under(prefix: &str) -> String {
+    // (The box of a task is a part of its words; a footnote's words stand four in.)
+    let prefix = match prefix.rfind('[') {
+        Some(note) if prefix[note..].starts_with("[^") => return " ".repeat(note + 4),
+        Some(task) => &prefix[..task],
+        None => prefix,
+    };
+    let mut under = String::new();
+    for c in prefix.chars() {
+        match c {
+            '>' => under.push('>'),
+            '\t' => under.extend(std::iter::repeat_n(' ', 4 - under.len() % 4)),
+            _ => under.push(' '),
         }
     }
+    under
 }
 
-/// How long the mark of a list item is that `text` begins with, with the space after it.
-fn item_mark(text: &[u8]) -> Option<usize> {
-    let digits = text.iter().take_while(|c| c.is_ascii_digit()).count();
-    let mark = match (digits, text.get(digits)?) {
-        (0, b'-' | b'*' | b'+') => 1,
-        (1..=9, b'.' | b')') => digits + 1,
-        _ => return None,
-    };
-    let rest = &text[mark..];
-    let is_rule = digits == 0 && rest.iter().all(|c| [text[0], b' '].contains(c));
-    let has_text = matches!(rest.first(), Some(b' ')) && !rest.trim_ascii().is_empty();
-    (has_text && !is_rule).then_some(mark + 1)
+/// `None` if nothing in it changes.
+fn read_block(own: &str, is_table: bool, is_heading: bool, left: &mut usize) -> Option<Read> {
+    let mut read = Read::default();
+    let mut is_changed = false;
+    // (The line under a heading's words.)
+    let line = Some(own.trim_end().rfind('\n').map_or(0, |end| end + 1));
+    let line = line.filter(|line| is_heading && *line > 0);
+    let (own, line) = own.split_at(line.unwrap_or(own.len()));
+    for line in own.split_inclusive('\n') {
+        let words = line.trim_start_matches([' ', '\t', '>']);
+        let words = if read.rest.is_empty() { line } else { words };
+        let at = line.len() - words.len();
+        let words = words.trim_end();
+        let taken = match picture_tag(words) {
+            Some(one) if *left > 0 => {
+                *left -= 1;
+                Some((String::new(), vec![one]))
+            }
+            _ => take(words, left, is_table),
+        };
+        let is_first = read.rest.is_empty();
+        // (`<br>` between pictures would begin a block of HTML, and it shows nothing.)
+        if taken.is_none() && is_first && is_changed && is_only_tags(words) {
+            continue;
+        }
+        let Some((text, found)) = taken else {
+            // (What stood above it is gone.)
+            match is_first && is_changed {
+                true => {
+                    let words = words.trim_start_matches([' ', '\t', '>']);
+                    read.rest.push_str(&plainly(words));
+                    read.rest
+                        .push_str(&line[at + line[at..].trim_end().len()..]);
+                }
+                false => read.rest.push_str(line),
+            }
+            continue;
+        };
+        is_changed = true;
+        if text.is_empty() {
+            match is_first {
+                true => read.above.extend(found),
+                false => read.under.extend(found),
+            }
+            continue;
+        }
+        read.rest.push_str(&line[..at]);
+        read.rest.push_str(&text);
+        read.rest.push_str(&line[at + words.len()..]);
+        read.under.extend(found);
+    }
+    if !read.rest.is_empty() {
+        read.rest.push_str(line);
+        let words = read.rest.trim_end_matches(['\n', '\r']).len();
+        read.rest.truncate(words);
+    }
+    is_changed.then_some(read)
 }
 
-fn fence_of(text: &str) -> Option<(u8, usize)> {
+/// `<br>`, `</b></p>`: nothing in it shows.
+fn is_only_tags(text: &str) -> bool {
+    let mut left = text.trim_start();
+    while let Some(tag) = left.strip_prefix('<') {
+        let is_tag = tag.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic());
+        let Some(end) = tag
+            .find('>')
+            .filter(|end| is_tag && !tag[..*end].contains(':'))
+        else {
+            return false;
+        };
+        left = tag[end + 1..].trim_start();
+    }
+    left.is_empty()
+}
+
+/// The mark a block of code begins or ends with, and how long it is.
+pub(crate) fn fence_of(text: &str) -> Option<(u8, usize)> {
     let mark = *text
         .as_bytes()
         .first()
@@ -220,16 +370,21 @@ fn fence_of(text: &str) -> Option<(u8, usize)> {
     is_fence.then_some((mark, length))
 }
 
-/// Whether a line with this text ends the paragraph above it.
-fn starts_block(text: &str) -> bool {
-    text.starts_with(['#', '<'])
-        || (text.len() >= 3 && text.bytes().all(|c| matches!(c, b'*' | b'_')))
-}
-
-/// The line under a table's first: `|---|:-:|`.
-fn is_table_line(text: &str) -> bool {
-    let text = text.trim();
-    text.contains('-') && text.bytes().all(|c| matches!(c, b'|' | b'-' | b':' | b' '))
+/// The pictures of a block of HTML that has nothing else to show: `<p align="center"><img …></p>`.
+fn only_pictures(block: &str) -> Option<Vec<Named>> {
+    if block.starts_with("<!--") {
+        return None;
+    }
+    let (mut found, mut left) = (Vec::new(), block);
+    while let Some(at) = left.find('<') {
+        let end = at + left[at..].find('>')? + 1;
+        if !left[..at].trim().is_empty() {
+            return None;
+        }
+        found.extend(picture_tag(&left[at..end]));
+        left = &left[end..];
+    }
+    (left.trim().is_empty() && !found.is_empty()).then_some(found)
 }
 
 /// `text` without its pictures, and the pictures; `None` if nothing in it is changed. Not in `code`, and not `\![escaped]`. One that can't
@@ -255,8 +410,31 @@ fn take(text: &str, left: &mut usize, keeps_words: bool) -> Option<(String, Vec<
                     }
                     found.push(one);
                     at = end;
-                    // The spaces round it become one.
-                    if !keeps_words && (out.is_empty() || out.ends_with([' ', '\t'])) {
+                    // What stood round it alone goes too: `**![a](b)**`.
+                    let marks = out
+                        .bytes()
+                        .rev()
+                        .take_while(|c| matches!(c, b'*' | b'_'))
+                        .count();
+                    let marks = &out[out.len() - marks..];
+                    if !keeps_words && !marks.is_empty() && text[at..].starts_with(marks) {
+                        at += marks.len();
+                        out.truncate(out.len() - marks.len());
+                    }
+                    if keeps_words {
+                        continue;
+                    }
+                    // The spaces round it become one, and none beside a mark: `**So: ![a](b)**`.
+                    let after = text[at..].trim_start_matches(['*', '_']);
+                    let closes = after.len() < text.len() - at
+                        && !after.starts_with(|c: char| c.is_alphanumeric());
+                    if closes {
+                        out.truncate(out.trim_end().len());
+                    }
+                    let unmarked = out.trim_end_matches(['*', '_']);
+                    let opens = unmarked.is_empty()
+                        || unmarked.len() < out.len() && unmarked.ends_with([' ', '\t']);
+                    if opens || out.ends_with([' ', '\t']) {
                         at += bytes[at..].iter().take_while(|c| **c == b' ').count();
                     }
                     continue;
@@ -274,8 +452,49 @@ fn take(text: &str, left: &mut usize, keeps_words: bool) -> Option<(String, Vec<
         out.push_str(&text[at..end]);
         at = end;
     }
-    let out = if keeps_words { &out } else { out.trim() };
-    Some((out.to_owned(), found))
+    if keeps_words {
+        return Some((out, found));
+    }
+    let out = out.trim();
+    // A heading of nothing but pictures is none.
+    if !found.is_empty() && (out.bytes().all(|c| c == b'#') || is_only_tags(out)) {
+        return Some((String::new(), found));
+    }
+    let is_rule = out.bytes().all(|c| b"*_-= ".contains(&c));
+    let is_new_start = !found.is_empty() && (is_rule || first_word(text) != first_word(out));
+    Some((
+        if is_new_start {
+            plainly(out)
+        } else {
+            out.to_owned()
+        },
+        found,
+    ))
+}
+
+fn first_word(text: &str) -> &str {
+    text.split([' ', '\t']).next().unwrap_or_default()
+}
+
+/// `text`, which didn't begin its line, so that it is the start of no list, heading or line.
+fn plainly(text: &str) -> String {
+    let word = first_word(text);
+    let is_of = |signs: &[u8]| word.bytes().all(|c| signs.contains(&c));
+    let digits = word.bytes().take_while(u8::is_ascii_digit).count();
+    let at = match word.as_bytes() {
+        [] => return text.to_owned(),
+        [b'>', ..] => 0,
+        [b'-' | b'+' | b'*'] => 0,
+        [b'#', ..] if word.len() <= 6 && is_of(b"#") => 0,
+        [b'-', ..] if is_of(b"-") => 0,
+        [b'=', ..] if is_of(b"=") => 0,
+        [b'*' | b'_', ..] if text.bytes().all(|c| b"*_ ".contains(&c)) => 0,
+        _ if fence_of(text).is_some() => 0,
+        // `1.` is written `1\.`.
+        [.., b'.' | b')'] if digits > 0 && digits + 1 == word.len() => digits,
+        _ => return text.to_owned(),
+    };
+    format!("{}\\{}", &text[..at], &text[at..])
 }
 
 fn next_char(text: &str, at: usize) -> usize {
@@ -314,12 +533,8 @@ fn picture_at(text: &str, at: usize) -> Option<(Named, usize)> {
     let close = closing(bytes, at + 1, b'[', b']')?;
     let (target, end) = address(text, close + 1)?;
     let words = text[at + 2..close].trim();
-    let one = Named {
-        target,
-        words: words.chars().take(MOST_WORDS).collect(),
-        link: None,
-    };
-    Some((one, end))
+    let words = words.chars().take(MOST_WORDS).collect();
+    Some((Named::new(target, words, None), end))
 }
 
 /// The address in the brackets at `at`, without its title, and the place after them.
@@ -332,8 +547,14 @@ fn address(text: &str, at: usize) -> Option<(String, usize)> {
     // Codex writes a path between `<` and `>`, so that it can have spaces.
     if let Some(inner) = inner.strip_prefix('<') {
         let close = inner.find('>')?;
-        let bracket = close + inner[close..].find(')')?;
-        let end = text.len() - inner.len() + bracket + 1;
+        let after = inner[close + 1..].trim_start();
+        // (After it only a title.)
+        let after = match after.chars().next()? {
+            ')' => after,
+            quote @ ('"' | '\'') => after[1..].split_once(quote)?.1.trim_start(),
+            _ => return None,
+        };
+        let end = text.len() - after.strip_prefix(')')?.len();
         return Some((inner[..close].to_owned(), end)).filter(|(found, _)| !found.is_empty());
     }
     let close = closing(bytes, at, b'(', b')')?;
@@ -383,47 +604,79 @@ fn picture_tag(text: &str) -> Option<Named> {
         Some(said.replace("&quot;", "\"").replace("&amp;", "&"))
     };
     let words = says("alt").unwrap_or_default();
-    Some(Named {
-        target: says("src").filter(|target| !target.is_empty())?,
-        words: words.trim().chars().take(MOST_WORDS).collect(),
-        link: None,
-    })
+    let words = words.trim().chars().take(MOST_WORDS).collect();
+    let target = says("src").filter(|target| !target.is_empty())?;
+    Some(Named::new(target, words, None))
 }
 
 /// (In JSON a sign can be written as its number, so nothing in it ends the comment.)
-fn written(found: &[Named]) -> String {
-    let found = serde_json::to_string(found).unwrap_or_default();
+fn written(before: usize, found: &[Named]) -> String {
+    let found = serde_json::to_string(&(before, found)).unwrap_or_default();
     let found = found.replace('-', "\\u002d").replace('>', "\\u003e");
-    format!("{STARTS}{found}{ENDS}")
+    format!("{}{found}{ENDS}", *STARTS)
 }
 
-/// What [`set_apart`] left in the place of pictures.
-pub(super) fn read(comment: &str) -> Option<Vec<Named>> {
-    let found = comment.trim().strip_prefix(STARTS)?.strip_suffix(ENDS)?;
-    let mut found: Vec<Named> = serde_json::from_str(found).ok()?;
-    found.truncate(MOST);
-    Some(found)
+/// What [`set_apart`] left in the place of pictures: how many came before in the answer, and these.
+pub(super) fn read(comment: &str) -> Option<(usize, Vec<Named>)> {
+    let found = comment.trim().strip_prefix(&**STARTS)?;
+    serde_json::from_str(found.strip_suffix(ENDS)?).ok()
 }
 
 /// An answer as the person copies it: a picture that is written into it whole is left as its words.
 pub(crate) fn to_copy(text: &str) -> Cow<'_, str> {
-    if !text.contains("](data:") {
+    if !text.contains("data:") || !text.contains("![") || is_too_much(text) {
         return text.into();
     }
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("![") {
-        let is_whole = |(one, _): &(Named, usize)| super::is_data(&one.target);
-        // (One line of it: a picture's address has no other.)
-        let line = &rest[at..rest[at..].find('\n').map_or(rest.len(), |end| at + end)];
-        let (words, end) = match picture_at(line, 0).filter(is_whole) {
-            Some((one, end)) => (one.words, end),
-            None => ("![".to_owned(), 2),
-        };
-        out.push_str(&rest[..at]);
-        out.push_str(&words);
-        rest = &rest[at + end..];
-    }
-    out.push_str(rest);
+    let mut out = String::with_capacity(text.len());
+    let done = whole(&parsed(text), text, 0, 0, &mut out);
+    out.push_str(&text[done..]);
     out.into()
+}
+
+/// Goes through the blocks of words; what was written before the first is at `done`.
+fn whole(nodes: &[Node], text: &str, done: usize, depth: usize, out: &mut String) -> usize {
+    let mut done = done;
+    for node in nodes {
+        if matches!(node, Node::Paragraph(_) | Node::Heading(_) | Node::Table(_)) {
+            let own = range(node).filter(|at| at.start >= done);
+            if let Some((at, own)) = own.and_then(|at| Some((at.clone(), text.get(at)?))) {
+                out.push_str(&text[done..at.start]);
+                for line in own.split_inclusive('\n') {
+                    without_whole(line, out);
+                }
+                done = at.end;
+            }
+        } else if let Some(children) = node.children().filter(|_| depth <= MOST_DEEP) {
+            done = whole(children, text, done, depth + 1, out);
+        }
+    }
+    done
+}
+
+fn without_whole(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let (mut at, mut misses) = (0, 0);
+    while at < bytes.len() {
+        let end = match bytes[at] {
+            b'\\' => next_char(line, at + 1),
+            b'`' => after_code(bytes, at),
+            b'!' if bytes[at..].starts_with(b"![") && misses < MOST_MISSED => {
+                match picture_at(line, at) {
+                    Some((one, end)) if super::is_data(&one.target) => {
+                        out.push_str(&one.words);
+                        at = end;
+                        continue;
+                    }
+                    Some((_, end)) => end,
+                    None => {
+                        misses += 1;
+                        at + 2
+                    }
+                }
+            }
+            _ => next_char(line, at),
+        };
+        out.push_str(&line[at..end]);
+        at = end;
+    }
 }

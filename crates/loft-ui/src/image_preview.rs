@@ -47,13 +47,6 @@ impl Pic {
         }
     }
 
-    fn bytes(&self) -> Option<Vec<u8>> {
-        match self {
-            Pic::Loaded { image, .. } => Some(image.bytes().to_vec()),
-            Pic::File { path, .. } => loft_docs::pictures::read(path).ok(),
-        }
-    }
-
     fn image(&self) -> Option<Image> {
         match self {
             Pic::Loaded { image, .. } => Some(image.image().clone()),
@@ -95,6 +88,21 @@ pub fn copy(pic: &Pic, cx: &mut App) {
     }
 }
 
+/// Beside its place first: `to` can be the same file, also by another name.
+fn copy_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut read = std::fs::File::open(from)?;
+    let folder = to.parent().unwrap_or(std::path::Path::new("."));
+    let aside = folder.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+    // (Both are closed before the new one takes its place.)
+    let copied = std::fs::File::create_new(&aside)
+        .and_then(move |mut made| std::io::copy(&mut read, &mut made))
+        .and_then(|_| std::fs::rename(&aside, to));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&aside);
+    }
+    copied
+}
+
 /// Ask where to save a copy, then write it.
 pub fn save_as(pic: Pic, cx: &mut App) {
     let dir = std::env::home_dir()
@@ -103,11 +111,20 @@ pub fn save_as(pic: Pic, cx: &mut App) {
         .or_else(std::env::home_dir)
         .unwrap_or_else(|| PathBuf::from("/"));
     let rx = cx.prompt_for_new_path(&dir, Some(&pic.name()));
+    let aside = cx.background_executor().clone();
     cx.spawn(async move |_| {
-        if let Ok(Ok(Some(path))) = rx.await
-            && let Some(bytes) = pic.bytes()
-        {
-            let _ = std::fs::write(path, bytes);
+        let Ok(Ok(Some(path))) = rx.await else {
+            return;
+        };
+        // (A video is large.)
+        let saved = aside.spawn(async move {
+            match &pic {
+                Pic::Loaded { image, .. } => std::fs::write(path, image.bytes()),
+                Pic::File { path: own, .. } => copy_file(own, &path),
+            }
+        });
+        if let Err(err) = saved.await {
+            tracing::warn!(%err, "a picture couldn't be saved");
         }
     })
     .detach();
@@ -725,4 +742,24 @@ pub fn strip(id: impl Into<SharedString>, pics: Vec<Pic>, p: &Palette) -> AnyEle
         );
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod copy_tests {
+    #[test]
+    fn a_copy_never_empties_its_own_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let (own, new) = (folder.path().join("a.png"), folder.path().join("b.png"));
+        std::fs::write(&own, "picture").unwrap();
+        super::copy_file(&own, &own).unwrap();
+        assert_eq!(std::fs::read(&own).unwrap(), b"picture");
+        std::fs::hard_link(&own, &new).unwrap();
+        super::copy_file(&own, &new).unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&own).unwrap(), b"picture");
+        std::fs::remove_file(&own).unwrap();
+        assert!(super::copy_file(&own, &new).is_err());
+        assert_eq!(std::fs::read(&new).unwrap(), b"picture");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
 }

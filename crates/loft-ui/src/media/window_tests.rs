@@ -12,6 +12,7 @@ const ASKS: &str = "https://a.example/1.png";
 const BESIDE: &str = "https://a.example/2.png";
 const LINK: &str = "https://b.example/page";
 
+/// What the person typed is asked for as if they pressed it.
 type Asked = Rc<RefCell<Vec<(String, bool)>>>;
 
 impl Shown<'_> {
@@ -25,21 +26,26 @@ impl Shown<'_> {
         self.store.update(self.cx, |store, _| {
             store.stand_in = Some(Rc::new(move |body| {
                 let Request::FindMedia {
-                    target, pressed, ..
+                    target,
+                    pressed,
+                    typed,
+                    ..
                 } = body
                 else {
                     return Ok(Response::Ok);
                 };
+                let pressed = &(*pressed || *typed);
                 engine.borrow_mut().push((target.clone(), *pressed));
                 is_allowed.set(is_allowed.get() || *pressed);
                 let picture = MediaFound::File {
                     path: FILE.into(),
                     kind: MediaKind::Picture,
                     size: Some((300, 150)),
+                    version: 1,
                 };
                 Ok(Response::Media {
                     found: match target.as_str() {
-                        FILE => picture,
+                        FILE | "/work/a&b.png" => picture,
                         ASKS | BESIDE if is_allowed.get() => picture,
                         ASKS | BESIDE => MediaFound::Asks,
                         LINK => MediaFound::Link {
@@ -128,7 +134,10 @@ fn pictures_are_looked_for_and_a_press_shows_those_that_wait(cx: &mut TestAppCon
     });
     steps(&mut app, "chat", "step", "completed", step);
     app.draws();
-    assert_eq!(sorted(&asked), [once(GONE)]);
+    // (Or written the one that shows again.)
+    let mut now = vec![once(GONE), once(FILE)];
+    now.sort();
+    assert_eq!(sorted(&asked), now);
     assert!(app.sees("media line https://b.example/page"));
 }
 
@@ -169,4 +178,70 @@ fn a_message_shows_no_pictures(cx: &mut TestAppContext) {
     app.draws();
     assert!(!app.sees("media picture /work/a.png") && !app.sees("media line /work/a.png"));
     assert_eq!(sorted(&asked), []);
+}
+
+/// Only what they typed in the box of this chat themselves, not what an agent proposed there.
+#[gpui::test]
+fn the_engine_hears_which_address_the_person_typed(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let asked = app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    app.state("chat").update(app.cx, |state, _| {
+        let thread = &mut state.model.as_mut().unwrap().thread;
+        thread.suggestion = Some(format!("Look at {BESIDE}"));
+    });
+    let words = format!("Show me {ASKS}, and {BESIDE}");
+    app.store.update(app.cx, |store, cx| {
+        crate::media::typed(store, &ThreadId("chat".into()), &words, cx);
+    });
+    app.answers(
+        "chat",
+        "one",
+        &format!("![One]({ASKS})\n\n![Two]({BESIDE})"),
+    );
+    let all = [(ASKS.to_owned(), true), (BESIDE.to_owned(), false)];
+    assert_eq!(sorted(&asked), all);
+}
+
+/// A quote, a recalled message or one that an answer already has isn't typing.
+#[gpui::test]
+fn words_that_came_by_a_press_are_not_typed(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let asked = app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    app.answers("chat", "one", &format!("I would show {BESIDE}"));
+    let chat = ThreadId("chat".into());
+    let store = app.store.clone();
+    app.cx.update(|_, cx| {
+        crate::media::offered(&store, &chat, &format!("> See {ASKS}"), cx);
+        let sent = format!("> See {ASKS}\n\nand {BESIDE}");
+        store.update(cx, |store, cx| crate::media::typed(store, &chat, &sent, cx));
+    });
+    app.answers(
+        "chat",
+        "two",
+        &format!("![One]({ASKS})\n\n![Two]({BESIDE})"),
+    );
+    let all = [(ASKS.to_owned(), false), (BESIDE.to_owned(), false)];
+    assert_eq!(sorted(&asked), all);
+}
+
+/// In HTML the address is written another way.
+#[gpui::test]
+fn a_picture_in_html_gets_its_room(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    let text = format!("<img src=\"/work/a&amp;b.png\">\n\n![Gone]({GONE})");
+    app.answers("chat", "one", &text);
+    app.answers("chat", "two", &format!("![Page]({LINK})"));
+    let mut top = |what| f32::from(app.cx.debug_bounds(what).unwrap().origin.y);
+    let (line, page) = (
+        top("media line /work/gone.png"),
+        top("media line https://b.example/page"),
+    );
+    assert!(page >= line + 44., "{line} {page}");
 }

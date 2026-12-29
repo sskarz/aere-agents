@@ -4,8 +4,8 @@
 //!
 //! - A picture on the web loads by itself only when asking for it tells nobody more than they could have learned already: it is on a big
 //!   public host where the picture's owner sees no requests (`address::is_open`); the agent got a page of its site itself and this very
-//!   address stood in one; the person let the agent use that site, wrote the address, or pressed it (or another of that host while it
-//!   waited). Any other waits for a press.
+//!   address stood in one; the person let the agent use that site, typed the address in this chat, or pressed it (or another of that
+//!   host while it waited). Any other waits for a press.
 //! - A file is read by itself only from the chat's folders, its own pictures, temporary folders and where agents put the pictures they make,
 //!   or when a finished step of the chat worked with it (`places`). Any other waits for a press.
 //! - Of videos and sounds nothing is loaded before they are played.
@@ -41,7 +41,7 @@ use web::{Got, Leave};
 /// How long a picture from the web may take, and looking for a file.
 const LOADING: Duration = Duration::from_secs(25);
 const FINDING: Duration = Duration::from_secs(10);
-/// How many load at a time.
+/// How many load at a time, and how many files are looked at.
 const AT_ONCE: usize = 4;
 /// How many pictures of sites that a chat's agent read are asked for by themselves, all sites together. A page can offer thousands and have
 /// the agent choose, and the choice says something too.
@@ -62,6 +62,14 @@ pub(crate) struct ChatMedia {
     /// Those that are looked for, so that one that stands in a chat twice loads once.
     finding: Mutex<HashMap<(ThreadId, String), Turn>>,
     loading: Semaphore,
+    looking: Semaphore,
+}
+
+/// What the person did about one, as their app says.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Said {
+    pub pressed: bool,
+    pub typed: bool,
 }
 
 impl Default for ChatMedia {
@@ -70,6 +78,7 @@ impl Default for ChatMedia {
             desks: Mutex::default(),
             finding: Mutex::default(),
             loading: Semaphore::new(AT_ONCE),
+            looking: Semaphore::new(AT_ONCE),
         }
     }
 }
@@ -85,6 +94,8 @@ struct Desk {
     allowed_files: HashSet<PathBuf>,
     /// Addresses whose site sends on to where they may not go without a press. Each look would be another request there.
     sent_elsewhere: HashSet<String>,
+    /// Those that are gone or no pictures: not asked for again without a press.
+    failed: HashMap<String, MediaFound>,
     /// What was asked for by itself, by place.
     asked: HashMap<String, HashSet<String>>,
     asked_of_sites: usize,
@@ -143,7 +154,7 @@ impl Desk {
         &mut self,
         url: &Url,
         may_use_site: impl FnOnce() -> bool,
-        person_wrote: impl FnOnce() -> bool,
+        person_typed: bool,
     ) -> Option<Leave> {
         if self.pressed.contains(url.as_str()) {
             return Some(Leave::Anywhere);
@@ -163,7 +174,7 @@ impl Desk {
             Leave::ItsSite
         } else if is_open(url) {
             Leave::OpenHosts
-        } else if person_wrote() {
+        } else if person_typed {
             Leave::Anywhere
         } else if self.was_read(url) {
             Leave::ItsSite
@@ -263,6 +274,7 @@ fn keep(folder: &Path, name: &str, format: Format, bytes: &[u8]) -> Option<Media
         path: file.to_string_lossy().into_owned(),
         kind: format.kind(),
         size,
+        version: file.metadata().map_or(0, |about| places::version(&about)),
     })
 }
 
@@ -340,10 +352,12 @@ impl Core {
         self: &Arc<Self>,
         thread: &ThreadId,
         target: &str,
-        pressed: bool,
+        said: Said,
     ) -> CoreResult<MediaFound> {
         let thread = self.load_thread(thread)?;
-        let key = (thread.id.clone(), target.to_owned());
+        let address = web_address(target);
+        let key = address.as_ref().map_or(target, Url::as_str).to_owned();
+        let key = (thread.id.clone(), key);
         let turn = {
             let mut finding = lock(&self.media.finding);
             // Nobody waits for these any more.
@@ -355,12 +369,13 @@ impl Core {
         let scheme = target.get(..5);
         if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
             let target = target.to_owned();
+            let _looking = self.media.looking.acquire().await.map_err(internal)?;
             let found = blocking(move || of_data(&target, &folder)).await?;
             return Ok(found.unwrap_or(MediaFound::Missing));
         }
-        match web_address(target) {
-            Some(url) => self.find_on_web(&thread, url, folder, pressed).await,
-            None => self.find_file(thread, target, folder, pressed).await,
+        match address {
+            Some(url) => self.find_on_web(&thread, url, folder, said).await,
+            None => self.find_file(thread, target, folder, said.pressed).await,
         }
     }
 
@@ -372,10 +387,10 @@ impl Core {
         pressed: bool,
     ) -> CoreResult<MediaFound> {
         let (core, target) = (self.clone(), target.to_owned());
+        let _looking = self.media.looking.acquire().await.map_err(internal)?;
         let look = blocking(move || -> CoreResult<MediaFound> {
-            let (project, items) =
-                core.with_store(|s| Ok((s.project(&thread.project_id)?, s.items(&thread.id)?)))?;
-            let home = std::env::home_dir().filter(|home| home.is_absolute());
+            let project = core.with_store(|s| s.project(&thread.project_id))?;
+            let home = core.opts().persons_home.clone();
             let mut folders = vec![folder];
             if !thread.cwd.is_empty() {
                 folders.push(thread.cwd.clone().into());
@@ -406,6 +421,12 @@ impl Core {
                 desk.map(|desk| desk.allowed_files.clone())
                     .unwrap_or_default()
             };
+            let found = places.find(&target, |path| allowed.contains(path));
+            if found != MediaFound::Asks {
+                return Ok(found);
+            }
+            // (Reading what the agent did takes the longest.)
+            let items = core.with_store(|s| s.items(&thread.id))?;
             allowed.extend(items.iter().flat_map(worked_with).flat_map(spelled));
             Ok(places.find(&target, |path| allowed.contains(path)))
         });
@@ -421,7 +442,7 @@ impl Core {
         thread: &Thread,
         url: Url,
         folder: PathBuf,
-        pressed: bool,
+        said: Said,
     ) -> CoreResult<MediaFound> {
         let address = url.as_str().to_owned();
         let link = || MediaFound::Link {
@@ -441,7 +462,7 @@ impl Core {
         let here = (folder.clone(), name.clone());
         let found = blocking(move || {
             let file = kept(&here.0, &here.1)?;
-            Some(places::found(&file, &file))
+            Some(places::found(&file))
         });
         if let Some(found @ MediaFound::File { .. }) = found.await? {
             return Ok(found);
@@ -451,16 +472,20 @@ impl Core {
                 let site = Site::of(&address).map(Wanted::Site);
                 site.is_some_and(|site| self.sites.allows(&thread.id, &site))
             };
-            // Asked before the lock is taken: it reads the chat.
-            let person_wrote = self.person_wrote(thread, &address)?;
+            // (In a project other agents write to a chat, too, and the message box can hold their words.)
+            let person_typed = said.typed && self.is_persons_own(thread)?;
             let mut desks = lock(&self.media.desks);
             let desk = desks.entry(thread.id.clone()).or_default();
-            if pressed {
+            if said.pressed {
                 desk.allow(&url);
+                desk.failed.remove(&address);
             }
-            let is_elsewhere = !pressed && desk.sent_elsewhere.contains(&address);
+            if let Some(failed) = desk.failed.get(&address) {
+                return Ok(failed.clone());
+            }
+            let is_elsewhere = !said.pressed && desk.sent_elsewhere.contains(&address);
             let leave = (!is_elsewhere)
-                .then(|| desk.leave(&url, may_use_site, || person_wrote))
+                .then(|| desk.leave(&url, may_use_site, person_typed))
                 .flatten();
             if leave.is_none() && desk.waiting.len() < MOST_WAITING {
                 desk.waiting.insert(address.clone());
@@ -491,7 +516,7 @@ impl Core {
                 .map(|found| (found, folder))
                 .ok_or(Got::Nothing)
         });
-        Ok(match got.await? {
+        let found = match got.await? {
             Ok((found, folder)) => {
                 // Deleted while it loaded: nothing of the chat stays.
                 if self.with_store(|s| s.thread(&thread.id))?.is_none() {
@@ -522,7 +547,15 @@ impl Core {
             Err(Got::Missing) => MediaFound::Missing,
             Err(Got::Offline) => MediaFound::Offline,
             Err(Got::Nothing | Got::Bytes(..)) => link(),
-        })
+        };
+        if matches!(found, MediaFound::Missing | MediaFound::Link { .. }) {
+            let mut desks = lock(&self.media.desks);
+            let desk = desks.entry(thread.id.clone()).or_default();
+            if desk.failed.len() < MOST_WAITING {
+                desk.failed.insert(address, found.clone());
+            }
+        }
+        Ok(found)
     }
 
     fn is_pressed(&self, thread: &ThreadId, address: &str) -> bool {
@@ -531,22 +564,11 @@ impl Core {
         desk.is_some_and(|desk| desk.pressed.contains(address))
     }
 
-    /// Whether `address` stands in a message of the person's own. (In a project other agents write to a chat too, so there it isn't always
-    /// theirs.)
-    fn person_wrote(&self, thread: &Thread, address: &str) -> CoreResult<bool> {
-        let (project, items) =
-            self.with_store(|s| Ok((s.project(&thread.project_id)?, s.items(&thread.id)?)))?;
+    /// Whether only the person writes to it.
+    fn is_persons_own(&self, thread: &Thread) -> CoreResult<bool> {
+        let project = self.with_store(|s| s.project(&thread.project_id))?;
         let is_chat = project.is_some_and(|project| self.is_chats(&project));
-        if !is_chat || thread.parent.is_some() {
-            return Ok(false);
-        }
-        let mut own = items.iter().filter_map(|item| match &item.body {
-            ItemBody::UserMessage {
-                text, from: None, ..
-            } => Some(text),
-            _ => None,
-        });
-        Ok(own.any(|text| address::addresses(text).any(|found| found == address)))
+        Ok(is_chat && thread.parent.is_none())
     }
 
     /// Once a start: what was kept too long.

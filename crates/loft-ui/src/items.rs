@@ -61,13 +61,13 @@ fn on_another_computer(path: &std::path::Path, cwd: &std::path::Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
     thread_local! {
-        static RATIOS: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<f32>>> =
+        static RATIOS: std::cell::RefCell<std::collections::HashMap<(u64, std::path::PathBuf), Option<f32>>> =
             Default::default();
     }
     RATIOS.with(|cache| {
         *cache
             .borrow_mut()
-            .entry(path.to_path_buf())
+            .entry((crate::pictures::version(path), path.to_path_buf()))
             .or_insert_with(|| {
                 // Opening a pipe would wait for its other end.
                 std::fs::metadata(path).ok().filter(|file| file.is_file())?;
@@ -159,7 +159,7 @@ pub(crate) fn code_blocks(view: TextView) -> TextView {
                         .filter(|l| !l.is_empty())
                         .map(|lang| div().text_xs().text_color(p.muted_foreground).child(lang)),
                 )
-                .child(copy_button(id, code, "Copy code", &p))
+                .child(copy_button(id, move || code.clone(), "Copy code", &p))
         })
 }
 
@@ -260,7 +260,7 @@ pub(crate) fn is_long_message(text: &str) -> bool {
 /// read as HTML. Code (fenced, indented, or in backticks) is left alone.
 pub(crate) fn user_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 16 + 8);
-    let mut in_fence = false;
+    let mut in_fence: Option<(u8, usize)> = None;
     // A list is open: indented lines belong to its items, not to code.
     let mut in_list = false;
     // The line before was blank, or code: an indented line after it is code.
@@ -272,9 +272,17 @@ pub(crate) fn user_markdown(text: &str) -> String {
         };
         let trimmed = body.trim_start();
         let indent = body.len() - trimmed.len();
-        let fence = indent < 4 && (trimmed.starts_with("```") || trimmed.starts_with("~~~"));
-        if fence || in_fence {
-            in_fence ^= fence;
+        let fence = crate::media::fence_of(trimmed).filter(|_| indent < 4);
+        if fence.is_some() || in_fence.is_some() {
+            in_fence = match (in_fence, fence) {
+                (None, fence) => fence,
+                (Some((mark, length)), Some((other, long)))
+                    if mark == other && long >= length && trimmed.trim_end().len() == long =>
+                {
+                    None
+                }
+                (open, _) => open,
+            };
             out.push_str(body);
             out.push_str(ending);
             code_may_start = false;
@@ -301,7 +309,8 @@ pub(crate) fn user_markdown(text: &str) -> String {
         while let Some(ch) = rest.chars().next() {
             let after = &rest[ch.len_utf8()..];
             if ch == '`' {
-                in_code = !in_code;
+                // (One that never closes begins nothing.)
+                in_code = !in_code && after.contains('`');
             } else if ch == '!' && !in_code && after.starts_with('[') {
                 // Only agents show pictures this way.
                 out.push_str("!\\[");
@@ -869,7 +878,10 @@ fn render_item_spaced(
                                         .group_hover(group, |d| d.visible())
                                         .child(copy_button(
                                             copy_id,
-                                            sent.clone(),
+                                            {
+                                                let sent = sent.clone();
+                                                move || sent.clone()
+                                            },
                                             "Copy message",
                                             p,
                                         )),
@@ -3858,7 +3870,10 @@ fn render_turn_footer(
     let copy = (!reply.is_empty()).then(|| {
         copy_button(
             format!("copy-turn-{}", turn.id),
-            crate::media::to_copy(&reply.join("\n\n")).into_owned(),
+            {
+                let reply = reply.join("\n\n");
+                move || crate::media::to_copy(&reply).into_owned()
+            },
             "Copy response",
             p,
         )
@@ -4007,7 +4022,7 @@ pub(crate) fn just_copied(id: &str) -> bool {
 /// A small copy-to-clipboard icon button; it shows ✓ "Copied" briefly.
 fn copy_button(
     id: String,
-    text: String,
+    text: impl Fn() -> String + 'static,
     tooltip: &'static str,
     p: &Palette,
 ) -> gpui_kit::component::button::Button {
@@ -4025,7 +4040,7 @@ fn copy_button(
         .when(copied, |b| b.text_color(p.success))
         .tooltip(if copied { "Copied" } else { tooltip })
         .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text()));
             mark_copied(key.clone(), window, cx);
         })
 }

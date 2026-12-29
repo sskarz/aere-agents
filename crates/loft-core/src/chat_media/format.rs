@@ -2,6 +2,7 @@
 //! The pictures, videos and sounds a chat shows: by their names, by what a server calls them, and by their first bytes.
 
 use loft_protocol::MediaKind;
+use std::io::Read as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -150,6 +151,8 @@ impl Format {
                 b"M4A " | b"M4B " => M4a,
                 _ => Mp4,
             },
+            // (Older ones begin with any of their parts.)
+            _ if [b"moov", b"mdat", b"wide"].iter().any(|part| has(*part, 4)) => Mov,
             [0x1a, 0x45, 0xdf, 0xa3, ..] => Webm,
             [b'O', b'g', b'g', b'S', ..] => Ogg,
             [b'f', b'L', b'a', b'C', ..] => Flac,
@@ -179,6 +182,14 @@ pub(crate) const MOST_SVG_BYTES: usize = 2 * 1024 * 1024;
 
 /// How wide and high a picture is, upright, from its first bytes. `None`: it is broken, or too large to be opened.
 pub(crate) fn size(format: Format, bytes: &[u8]) -> Option<(u32, u32)> {
+    size_in(format, std::io::Cursor::new(bytes))
+}
+
+/// The same, without all of a file in memory.
+pub(crate) fn size_in(
+    format: Format,
+    mut file: impl std::io::BufRead + std::io::Seek,
+) -> Option<(u32, u32)> {
     use image::ImageDecoder as _;
     let known = match format {
         Png => image::ImageFormat::Png,
@@ -188,10 +199,15 @@ pub(crate) fn size(format: Format, bytes: &[u8]) -> Option<(u32, u32)> {
         Bmp => image::ImageFormat::Bmp,
         Ico => image::ImageFormat::Ico,
         Tiff => image::ImageFormat::Tiff,
-        Svg => return size_of_drawing(bytes),
+        Svg => {
+            let mut bytes = Vec::new();
+            let mut start = file.take(MOST_SVG_BYTES as u64 + 1);
+            start.read_to_end(&mut bytes).ok()?;
+            return size_of_drawing(&bytes);
+        }
         _ => return None,
     };
-    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), known);
+    let reader = image::ImageReader::with_format(&mut file, known);
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MOST_PIXELS {
@@ -281,7 +297,7 @@ mod tests {
         for (format, ending) in ALL {
             assert_eq!(Format::of_name(&format!("a.{ending}")), Some(format));
         }
-        let bytes: [(&[u8], Option<Format>); 14] = [
+        let bytes: [(&[u8], Option<Format>); 15] = [
             (b"\x89PNG\r\n", Some(Png)),
             (b"RIFF1234WEBPVP8 ", Some(Webp)),
             (b"RIFF1234WAVEfmt ", Some(Wav)),
@@ -289,6 +305,7 @@ mod tests {
             (b"\0\0\0\x20ftypisom", Some(Mp4)),
             (b"\0\0\0\x20ftypqt  ", Some(Mov)),
             (b"\0\0\0\x20fty", None),
+            (b"\0\0\0\x08wide\0\0", Some(Mov)),
             (b"ID3\x04", Some(Mp3)),
             (b"\xff\xfb\x90", Some(Mp3)),
             (b" \n<svg xmlns=''>", Some(Svg)),

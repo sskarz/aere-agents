@@ -5068,7 +5068,11 @@ impl ThreadState {
         let Some(model) = &self.model else {
             return;
         };
-        let names = |item: &&loft_protocol::Item| matches!(&item.body, ItemBody::AssistantMessage { text } if text.contains(target));
+        // (An address in HTML has its signs written out.)
+        let names = |item: &&loft_protocol::Item| {
+            matches!(&item.body, ItemBody::AssistantMessage { text }
+            if text.contains(target) || text.contains("<img") && text.replace("&amp;", "&").replace("&quot;", "\"").contains(target))
+        };
         let items = model.items.iter().filter(names);
         let rows: Vec<_> = items.filter_map(|i| self.row_of_item(&i.id)).collect();
         self.scroller.update(cx, |s, cx| {

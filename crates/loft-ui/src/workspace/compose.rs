@@ -106,6 +106,7 @@ impl WorkspaceView {
             Step::Stay => true,
             Step::Show(text) => {
                 self.recall_threads(thread_id, &text, cx);
+                crate::media::offered(&self.store, thread_id, &text, cx);
                 // An edit like any other: it can be undone, and the draft
                 // follows it.
                 composer.update(cx, |c, cx| {
@@ -147,6 +148,7 @@ impl WorkspaceView {
         let Some(text) = text else {
             return false;
         };
+        crate::media::offered(&self.store, thread_id, &text, cx);
         // An edit like any other: it can be undone, and the draft follows.
         composer.update(cx, |c, cx| c.replace(text, window, cx));
         true
@@ -365,6 +367,7 @@ impl WorkspaceView {
         let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
             return;
         };
+        crate::media::offered(&self.store, thread_id, block, cx);
         let composer = self.composer_for(&thread, window, cx);
         composer.update(cx, |c, cx| {
             let typed = c.value().to_string();
