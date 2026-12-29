@@ -267,6 +267,7 @@ pub struct WorkspaceView {
     >,
     picker_open: bool,
     pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
+    pub(crate) earlier_chats: Entity<crate::earlier_chats::EarlierChats>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
     /// The forms for open questions and plans (kept while open, so what
@@ -472,6 +473,12 @@ impl WorkspaceView {
             let store = store.clone();
             cx.new(|_| crate::usage_card::UsageCard::new(store))
         };
+        let earlier_chats = {
+            let store = store.clone();
+            cx.new(|cx| crate::earlier_chats::EarlierChats::new(store, window, cx))
+        };
+        // (Whether it is open, and has a menu open, is said to the popover.)
+        cx.observe(&earlier_chats, |_, _, cx| cx.notify()).detach();
         Self {
             focus: cx.focus_handle(),
             store,
@@ -524,6 +531,7 @@ impl WorkspaceView {
             model_pickers: HashMap::new(),
             picker_open: false,
             usage_card,
+            earlier_chats,
             branch_picker: None,
             branch_picker_open: false,
             draft_saves: HashMap::new(),
@@ -1778,6 +1786,7 @@ impl WorkspaceView {
                     .detach();
                 }
                 "dock" => self.toggle_terminal(window, cx),
+                "history" => self.open_earlier_chats(window, cx),
                 "browser" => self
                     .panel
                     .update(cx, |p, cx| p.show(Tab::Browser, window, cx)),
@@ -2804,6 +2813,10 @@ impl WorkspaceView {
                     self.new_thread(None, None, cx);
                     true
                 }
+                other if crate::earlier_chats::is_resume_command(&harness, other) => {
+                    self.resume_command(thread_id, window, cx);
+                    true
+                }
                 "/fork" => {
                     let tid = thread_id.clone();
                     let h = HarnessId(harness.clone());
@@ -3779,7 +3792,12 @@ impl WorkspaceView {
                         }
                         _ => Vec::new(),
                     });
-                for cmd in loft_protocol::app_builtin_commands() {
+                let resume = thread
+                    .and_then(|t| crate::earlier_chats::resume_command_info(t.harness.as_str()));
+                for cmd in loft_protocol::app_builtin_commands()
+                    .into_iter()
+                    .chain(resume)
+                {
                     if !commands.iter().any(|c| c.name == cmd.name) {
                         commands.push(cmd);
                     }
@@ -4798,6 +4816,9 @@ impl WorkspaceView {
         let actions = title
             .as_ref()
             .and_then(|(_, thread)| self.actions_control(thread, p, cx));
+        let earlier_chats = title
+            .as_ref()
+            .and_then(|(_, thread)| self.earlier_chats_button(thread, p, cx));
         // Room for the traffic lights, growing as the sidebar slides shut.
         let lights = if narrow {
             0.
@@ -4901,6 +4922,7 @@ impl WorkspaceView {
                 d.children(self.others_waiting(p, cx))
             })
             .children(actions)
+            .children(earlier_chats)
             .into_any_element()
     }
 

@@ -22,6 +22,7 @@ mod completion;
 mod context_inspector;
 mod cue;
 mod details;
+mod earlier_chats;
 mod embed;
 mod file_icons;
 mod file_links;

@@ -759,6 +759,78 @@ async fn an_agent_goes_on_counting_when_it_comes_back() {
     }
 }
 
+/// What each keeps of a chat, listed and read once it isn't running, and
+/// gone on with after that.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn each_tells_its_earlier_chats() {
+    let codex = loft_harness_codex::CodexHarness;
+    let claude = loft_harness_claude::ClaudeHarness;
+    let opencode = loft_harness_acp::AcpHarness::opencode();
+    let agents: [&dyn Harness; 3] = [&codex, &claude, &opencode];
+    for agent in agents {
+        let name = agent.id();
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let env = computer.env.clone();
+        let none = tokio::task::block_in_place(|| agent.earlier_chats(&env, None, None)).unwrap();
+        assert_eq!((none.chats.len(), none.next), (0, None), "{name}");
+
+        computer.calls(
+            &["exec_command", "shell_command", "Bash", "bash"],
+            json!({ "command": "echo hello", "cmd": "echo hello", "description": "Say hello" }),
+        );
+        let mut cfg = computer.session(None);
+        cfg.new_session_id = Some(uuid());
+        let mut session = Session::open(agent, cfg);
+        assert!(session.turn(&computer).await.contains("hello"), "{name}");
+        let id = session.id.clone().unwrap();
+        session.close().await;
+
+        let (page, past) = tokio::task::block_in_place(|| {
+            let page = agent.earlier_chats(&env, None, None).unwrap();
+            let files = loft_harness::ProjectFiles::BringNothing;
+            let past = agent
+                .earlier_chat(&env, None, &id, &computer.path("project"), files)
+                .unwrap();
+            (page, past)
+        });
+        let [chat] = &page.chats[..] else {
+            panic!("{name}: {page:?}");
+        };
+        assert_eq!(chat.id, id, "{name}");
+        let folder = chat.folder.as_deref().map(PathBuf::from).unwrap();
+        let folder = loft_config::canonicalize(&folder).unwrap();
+        assert_eq!(folder, computer.path("project"), "{name}");
+        let age = loft_store::now_ms() - chat.updated_at_ms.unwrap();
+        assert!((-1_000..HUNG.as_millis() as i64).contains(&age), "{name}");
+        let bodies: Vec<_> = past.into_said().map(|said| said.body).collect();
+        let said = format!("{bodies:?}");
+        let is = |what: fn(&loft_protocol::ItemBody) -> bool| bodies.iter().any(what);
+        use loft_protocol::ItemBody::{AssistantMessage, ToolCall, UserMessage};
+        assert!(
+            is(|b| matches!(b, UserMessage { text, .. } if text == "go")),
+            "{name}: {said}"
+        );
+        assert!(is(|b| matches!(b, ToolCall { .. })), "{name}: {said}");
+        assert!(
+            is(|b| matches!(b, AssistantMessage { .. })),
+            "{name}: {said}"
+        );
+        assert!(said.contains("echo hello"), "{name}: {said}");
+
+        // Reading it took nothing from it.
+        let mut cfg = computer.session(None);
+        cfg.resume = Some(id.clone());
+        let mut session = Session::open(agent, cfg);
+        session.turn(&computer).await;
+        assert_eq!(session.id.as_deref(), Some(&id[..]), "{name}");
+        session.close().await;
+    }
+}
+
 fn codex_settings(computer: &mut Computer, model: &str) {
     // Said outright: on Windows Codex asks the system where home is.
     let codex_home = computer.path("person").join(".codex");

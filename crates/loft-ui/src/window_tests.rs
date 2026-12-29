@@ -984,3 +984,6 @@ fn a_message_names_the_question_that_was_there_to_read(cx: &mut TestAppContext) 
 
 #[path = "usage_tests.rs"]
 mod usage;
+
+#[path = "earlier_chats_tests.rs"]
+mod earlier_chats;

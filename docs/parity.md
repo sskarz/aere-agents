@@ -12,11 +12,11 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 
 | | Rows | Block the comparison |
 |---|---|---|
-| Has it | 29 | 0 |
+| Has it | 30 | 0 |
 | Differs | 50 | 37 |
-| Missing | 33 | 21 |
+| Missing | 32 | 20 |
 | In work | 6 | 5 |
-| **All** | **118** | **63** |
+| **All** | **118** | **62** |
 
 **Whoever finishes a row changes it here in the same pull request**: "Has it", and no in the last column. Which piece a row belongs to is in [`pieces.md`](pieces.md), 22 to 33.
 
@@ -47,7 +47,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Four plain chips in the box: agent, model, permissions, thinking; they shorten when narrow (`agent-experience-page.md`) | **Differs**: one button (logo, model, effort) that opens one window with agents as tabs, models, an effort ladder and the mode (`ui/model_picker.rs`) | medium | yes |
 | Permission names and their one-line explanations (`Pane/UI/AgentPanePermissions.swift`) | **Differs**: "Read-only (plan)", "Ask before acting", "Auto-accept edits", "Auto", "Full access", "The agent's own default" (`mode_label` in `ui/workspace.rs`) | small | yes |
 | Folder line: any folder, recent ones, search for folders, Own copy or Your files, Show in Finder, New Chat in Another Folder (`agent-chats-and-folders.md`) | **Differs**: a button picks "No folder" or a project, plus a worktree and base branch picker; a chat outside projects can't get just any folder (`ui/new_in.rs`, `ui/branch_picker.rs`) | medium | yes |
-| Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Differs**: "project › title" with the underline, place, pull request, project actions; usage is a button in the message box; no history, + or × | medium | yes |
+| Header: name with a red underline, usage ring, history clock, to the side, +, × (`Pane/UI/AgentPaneHeader.swift`) | **Differs**: "project › title" with the underline, place, pull request, project actions; usage is a button in the message box; no + or × | medium | yes |
 | A name being found shows a pen, then writes itself in | **Missing** | small | no |
 | Double-click the name in the header to rename | **Missing** there (the title is text to select); the sidebar can | small | yes |
 | Names: person's first, then the agent's, then the Mac's own model, then the first words | **Differs**: no on-device model; an agent can be asked for a title (`loft-core/src/titles.rs`) | small | no |
@@ -63,7 +63,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | "+" opens Files, Photos, Screenshot as tiles (`Pane/UI/AgentPaneAttachments.swift`) | **Differs**: one button that picks files; paste and drop work; no Screenshot, no Photos | small | yes |
 | Up to 10 files of 50 MB each | **Differs**: 10 of 20 MB (`ui/attachments.rs`) | small | no |
 | Lists go on by themselves: Return after "1." writes "2.", numbers stay right (`Pane/UI/ListContinuation.swift`) | **Missing** | small | yes |
-| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Differs**: the agent's commands plus one set for all agents (/model, /diff, /verify, /inbox, /issues, /prompts, /pr, /board, /skills, /rules, /btw, /new, /fork, /context, /usage, /cost). /resume, /rename, /copy, /permissions, /login, /help and /exit are missing | medium | yes |
+| "/" lists what that agent's own terminal has: /new, /clear, /resume, /model, /permissions, /usage, /rename, /copy, /status, /mcp, /login… (`Pane/UI/AgentPaneAereCommands.swift`) | **Differs**: the agent's commands plus one set for all agents (/model, /diff, /verify, /inbox, /issues, /prompts, /pr, /board, /skills, /rules, /btw, /new, /fork, /context, /usage, /cost), and /resume by each agent's own name for it. /rename, /copy, /permissions, /login, /help and /exit are missing | medium | yes |
 | Each agent's own keys for queueing and steering while it works: Return, Tab, ⌃Return, ↑, ⌥↑, Esc (`agent-queue-steer.md`) | **Differs**: one rule for all: Return queues, ⌘Return steers | medium | yes |
 | Queued messages: Edit, Remove, send now (`Pane/UI/AgentPaneQueue.swift`) | **Has it**, and they can be moved up and down (`ui/items.rs`) | – | no |
 | Esc stops the agent | **Differs**: ⌘. or the button; Esc doesn't | small | yes |
@@ -92,7 +92,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Answered questions stay as "You answered Codex" (`Pane/UI/AgentPaneAnswersRow.swift`) | **Differs**: "Answered" and "Asked N questions" | small | no |
 | Aere's own `ask_person` for every agent | **Has it** | – | no |
 | What Codex's reviewer held back | **In work** | small | no |
-| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Missing** | large | yes |
+| History clock: the agent's own earlier chats, also from its terminal, open and go on (`m18-agent-pane.md`) | **Has it** (`ui/earlier_chats.rs`, `core/src/earlier_chats.rs`), and typing searches them. Deleting one that is a chat here asks first, as everywhere in the app | – | no |
 | An agent can look up earlier chats (`earlier-chat-and-memory.md`) | **Has it** (`earlier_chat`) | – | no |
 
 ## 5. Deleting, archiving, undo
