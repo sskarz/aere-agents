@@ -315,7 +315,7 @@ async fn an_upgrade_waits_for_an_open_undo() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("home"));
     let daemon = start(&paths).await;
-    let (client, _rx) = connect(&paths).await;
+    let (client, rx) = connect(&paths).await;
     let new = Request::CreateChat {
         harness: HarnessId(HarnessId::FAKE.into()),
         folder: None,
@@ -347,6 +347,9 @@ async fn an_upgrade_waits_for_an_open_undo() {
     let made_way = tokio::time::timeout(Duration::from_secs(5), upgrade).await;
     made_way.expect("no longer than that").unwrap().unwrap();
     daemon.shutdown().await;
+    // (As above: an old connection keeps a new daemon from the pipe on Windows.)
+    drop(client);
+    drop(rx);
 
     let daemon = start(&paths).await;
     let (client, _rx) = connect(&paths).await;
