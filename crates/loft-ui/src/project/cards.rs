@@ -319,7 +319,7 @@ pub(crate) fn render(
             line(who, &format!("{how}{}", text.trim()))
         }
         Ok(CardKind::Artifact { .. }) if item.thread_id.is_there().is_some() => {
-            crate::workspace::machines::artifact_there(store, item, words, p)
+            crate::workspace::machines::artifact_there(store, item, words.clone(), p)
         }
         Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
             super::artifact::chat_card(artifact, item, store, p)

@@ -78,7 +78,7 @@ pub(super) fn new_menu(
                     // (Once the menu is gone, so that the field has the keys.)
                     window.defer(cx, move |window, cx| {
                         if machine != HERE {
-                            return make::open(&store, Some(machine), window, cx);
+                            return make::open(&store, machine, view, window, cx);
                         }
                         if let Some(view) = view.upgrade() {
                             crate::new_in::open_sources(view, &store, window, cx);
@@ -168,7 +168,7 @@ pub(super) fn project_menu(
     let (store, key, id) = (store.clone(), machine.id.clone(), project.id.clone());
     move |menu, _, cx| {
         let there = store.read(cx).other_machines.get(&key);
-        let Some((machine, project)) = there.and_then(|m| Some((m, project(m, &id)?))) else {
+        let Some((machine, project)) = there.and_then(|m| Some((m, super::project(m, &id)?))) else {
             return menu;
         };
         let open = {
@@ -229,18 +229,20 @@ fn buttons(ok: &'static str, is_danger: bool) -> DialogFooter {
 }
 
 /// Asks for a name. `note` stands under the field.
-fn ask_name(
+pub(super) fn ask_name(
     title: String,
     note: String,
     name: String,
+    ok: &'static str,
     window: &mut Window,
     cx: &mut App,
     then: impl Fn(String, &mut App) + 'static,
 ) {
+    let end = name.len();
     let field = cx.new(|cx| InputState::new(window, cx).default_value(name));
     field.update(cx, |field, cx| {
         field.focus(window, cx);
-        field.select_all(window, cx);
+        field.set_selected_range(0..end, cx);
     });
     let then = std::rc::Rc::new(then);
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -260,7 +262,7 @@ fn ask_name(
                             .child(note.clone()),
                     ),
             )
-            .footer(buttons("Rename", false))
+            .footer(buttons(ok, false))
             .on_ok(move |_, _, cx| {
                 let name = read.read(cx).value().trim().to_owned();
                 then(name, cx);
@@ -276,7 +278,7 @@ fn rename_machine(store: Entity<AppStore>, machine: Machine, window: &mut Window
         said::noun(&machine.kind)
     );
     let id = machine.id;
-    ask_name(title, note, machine.name, window, cx, move |name, cx| {
+    ask_name(title, note, machine.name, "Rename", window, cx, move |name, cx| {
         let act = MachineAct::Rename { name };
         store.update(cx, |s, cx| s.do_there(&id, act, cx));
     });
@@ -295,7 +297,7 @@ fn rename_project(
         machine.name
     );
     let (key, id, before) = (machine.id.clone(), project.id, project.name.clone());
-    ask_name(title, note, project.name, window, cx, move |name, cx| {
+    ask_name(title, note, project.name, "Rename", window, cx, move |name, cx| {
         if name.is_empty() || name == before {
             return;
         }

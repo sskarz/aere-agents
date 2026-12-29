@@ -85,7 +85,7 @@ impl Others {
     pub fn read(
         &mut self,
         reader: u64,
-        machine: String,
+        (machine, name): (String, &str),
         chat: Id,
         wake: Arc<Notify>,
         now: Instant,
@@ -95,7 +95,7 @@ impl Others {
         });
         // It may be here already: another window shows it.
         wake.notify_one();
-        let mirror = Mirror::new(&machine, chat);
+        let mirror = Mirror::new(&machine, self.name_of(&machine).unwrap_or(name), chat);
         let new = Reader {
             machine,
             chat,

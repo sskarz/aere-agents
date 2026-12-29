@@ -113,7 +113,7 @@ fn chat(entries: Vec<Entry>) -> Chat {
 
 fn told(chat: &Chat) -> App {
     let mut app = App::default();
-    app.hear(Mirror::new("a key", chat.id).tell(Some(chat), 5_000));
+    app.hear(Mirror::new("a key", "Mac mini", chat.id).tell(Some(chat), 5_000));
     app
 }
 
@@ -154,7 +154,7 @@ fn every_change_leads_to_the_same_chat() {
             random as usize % most
         };
         let mut now = chat(Vec::new());
-        let mut mirror = Mirror::new("a key", now.id);
+        let mut mirror = Mirror::new("a key", "Mac mini", now.id);
         let mut app = App::default();
         let mut next = 1;
         for step in 0..60 {
@@ -228,7 +228,7 @@ fn an_answer_that_comes_in_costs_only_its_new_words() {
         Entry::new(2, "agent", "G"),
     ]);
     now.state.turn_seconds = Some(1.0);
-    let mut mirror = Mirror::new("a key", now.id);
+    let mut mirror = Mirror::new("a key", "Mac mini", now.id);
     let mut app = App::default();
     app.hear(mirror.tell(Some(&now), 5_000));
     for _ in 0..3 {
@@ -248,7 +248,7 @@ fn an_answer_that_comes_in_costs_only_its_new_words() {
 fn what_went_from_the_front_stays() {
     let entry = |n| Entry::new(n, "agent", format!("Number {n}"));
     let mut now = chat((1..=5).map(entry).collect());
-    let mut mirror = Mirror::new("a key", now.id);
+    let mut mirror = Mirror::new("a key", "Mac mini", now.id);
     let mut app = App::default();
     app.hear(mirror.tell(Some(&now), 5_000));
     for n in 6..20 {
@@ -258,10 +258,16 @@ fn what_went_from_the_front_stays() {
         app.hear(mirror.tell(Some(&now), 5_000));
     }
     assert_eq!((app.items.len(), app.whole), (19, 1));
+    // Who comes later is told that there was more.
+    let late = told(&now);
+    assert_eq!(late.items.len(), 6);
+    let note = late.items.values().next().map(|item| &item.body);
+    let words = "Earlier messages are on Mac mini.";
+    assert!(matches!(note, Some(ItemBody::Notice { text, .. }) if text == words));
     // The oldest steps of many, too.
     let tools = |count: usize| (0..count).map(|_| tool("read", "completed")).collect();
     now = chat(vec![steps(1, tools(3), true)]);
-    let mut mirror = Mirror::new("a key", now.id);
+    let mut mirror = Mirror::new("a key", "Mac mini", now.id);
     let mut app = App::default();
     app.hear(mirror.tell(Some(&now), 5_000));
     let activity = now.entries[0].activity.as_mut().expect("steps");
@@ -392,7 +398,7 @@ fn what_cant_be_drawn_is_shown_in_words() {
 #[test]
 fn one_that_is_gone_keeps_what_was_seen() {
     let now = chat(vec![Entry::new(1, "agent", "Hello")]);
-    let mut mirror = Mirror::new("a key", now.id);
+    let mut mirror = Mirror::new("a key", "Mac mini", now.id);
     let mut app = App::default();
     app.hear(mirror.tell(Some(&now), 5_000));
     app.hear(mirror.tell(None, 5_000));
@@ -401,7 +407,7 @@ fn one_that_is_gone_keeps_what_was_seen() {
     assert_eq!(app.items.len(), 1);
     assert_eq!(mirror.tell(None, 5_000), []);
     // Never there at all.
-    let told = Mirror::new("a key", now.id).tell(None, 5_000);
+    let told = Mirror::new("a key", "Mac mini", now.id).tell(None, 5_000);
     assert!(matches!(
         &told[..],
         [Told::Snapshot(Snapshot::MachineChat { state, .. })] if state.is_gone
@@ -430,7 +436,7 @@ fn wild_numbers_do_no_harm() {
     }
     let many = (0..2_000).map(|n| Entry::new(n, "agent", "x")).collect();
     let app = told(&chat(many));
-    assert_eq!(app.items.len(), 800);
+    assert_eq!(app.items.len(), 801);
     assert!(app.state.is_some_and(|state| state.is_cut));
     let mut asks = chat(Vec::new());
     let ask = json!({ "id": "r", "tool": tool("execute", "pending"), "options": [] });

@@ -50,6 +50,9 @@ impl WorkspaceView {
 
     /// ⌘W.
     pub(super) fn close_innermost(&mut self, cx: &mut Context<Self>) {
+        if self.store.read(cx).place_shown().is_some() {
+            return self.close_place(cx);
+        }
         let innermost = self.innermost(cx);
         let Some(shown) = self.store.read(cx).selected.clone() else {
             return;
@@ -92,6 +95,9 @@ impl WorkspaceView {
 
     /// ⌘[ and Esc in a project's thread: its project's page. Whether there was anywhere to go back to.
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.store.read(cx).place_shown().is_some() {
+            return self.back_in_place(cx);
+        }
         let Innermost::Thread(project) = self.innermost(cx) else {
             return false;
         };

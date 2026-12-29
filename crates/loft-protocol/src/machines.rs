@@ -164,6 +164,12 @@ pub struct MachineChat {
     /// It finished, and the person hasn't looked at it since.
     #[serde(default)]
     pub is_unseen: bool,
+    /// The branch it works on, when it has its own copy of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The addresses of its pull requests, the newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<String>,
 }
 
 impl MachineChat {

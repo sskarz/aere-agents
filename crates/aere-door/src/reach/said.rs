@@ -95,6 +95,9 @@ impl Said {
     }
 }
 
+/// Beside one chat's line.
+const MAX_PULLS: usize = 3;
+
 fn chats(all: Vec<Thread>, rows: &mut usize) -> Vec<MachineChat> {
     let kept = all.len().min(*rows);
     *rows -= kept;
@@ -135,6 +138,14 @@ fn chat(one: Thread) -> MachineChat {
         line: one_line(&one.line, MAX_NAME),
         at_ms: at_ms.map(|at| (at * 1_000.0) as i64),
         is_unseen: one.is_unseen == Some(true),
+        // (It is copied as it is: one with something hidden in it is left out.)
+        branch: one
+            .branch
+            .filter(|branch| branch.len() <= 255 && one_line(branch, 255) == *branch),
+        pulls: (one.pulls.into_iter().flatten())
+            .filter(|pull| pull.len() <= 1_000 && pull.starts_with("https://"))
+            .take(MAX_PULLS)
+            .collect(),
     }
 }
 

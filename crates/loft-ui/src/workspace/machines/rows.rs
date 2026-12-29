@@ -129,7 +129,7 @@ fn curtain(rows: impl IntoElement, height: f32, open: f32) -> Div {
 impl WorkspaceView {
     /// What opens or closes moves on by a frame. Before the left side is drawn.
     pub(in super::super) fn move_machines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let home = self.store.read(cx).paths.home.clone();
+        let home = self.store.read(cx).paths().home.clone();
         load_folds(&home, cx);
         let store = self.store.read(cx);
         let is_searching = !self.query.is_empty();

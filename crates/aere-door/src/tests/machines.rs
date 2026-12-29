@@ -1054,7 +1054,7 @@ async fn the_person_does_things_there() {
         let one = &mut two.all[0];
         let now = one.room.now.steady;
         one.others
-            .read(reader, machine.clone(), id, wake.clone(), now);
+            .read(reader, (machine.clone(), "Mac mini"), id, wake.clone(), now);
     }
     two.settle().await;
     for reader in [1, 2] {

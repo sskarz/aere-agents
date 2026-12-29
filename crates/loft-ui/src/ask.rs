@@ -49,6 +49,8 @@ pub struct AskForm {
     agent: SharedString,
     /// The project whose coordinator's chat shows it, when it isn't the chat that asked.
     on_card_of: Option<loft_protocol::ProjectId>,
+    /// It stands in the chat that asked, where it has keys of its own.
+    is_its_own: bool,
     questions: Vec<Question>,
     /// The question on show.
     current: usize,
@@ -205,6 +207,7 @@ impl AskForm {
             store,
             agent,
             on_card_of: None,
+            is_its_own: true,
             current: 0,
             other,
             feedback,
@@ -229,7 +232,24 @@ impl AskForm {
     ) -> Self {
         Self {
             on_card_of: Some(project),
+            is_its_own: false,
             ..Self::new(request, store, thread, false, window, cx)
+        }
+    }
+
+    /// A question of a chat on another machine, in that chat.
+    pub(crate) fn from_there(
+        project: loft_protocol::ProjectId,
+        request: RuntimeRequest,
+        store: Entity<AppStore>,
+        agent: SharedString,
+        takes_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            on_card_of: Some(project),
+            ..Self::new(request, store, agent, takes_keys, window, cx)
         }
     }
 
@@ -596,7 +616,7 @@ impl AskForm {
                 .min_w_0()
                 .truncate()
                 .text_color(p.muted_foreground);
-            top = top.child(if self.on_card_of.is_some() {
+            top = top.child(if !self.is_its_own {
                 // From there to the thread that asks. The name stands alone: in a sentence it could pass for the app's words.
                 who.text_sm()
                     .child(self.agent.clone())
@@ -770,7 +790,7 @@ impl AskForm {
                     )
                     // Picking gives the form the keys (1–9, ↩) again.
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.on_card_of.is_none() {
+                        if this.is_its_own {
                             window.focus(&this.focus, cx);
                         }
                         this.pick(ix, o, window, cx)
@@ -861,7 +881,7 @@ impl AskForm {
                                 })),
                         )
                     })
-                    .when(self.on_card_of.is_none(), |d| {
+                    .when(self.is_its_own, |d| {
                         d.child(
                             div()
                                 .text_xs()
@@ -1242,7 +1262,7 @@ impl Render for AskForm {
         div()
             .relative()
             // (The shortcuts are for the chat's own.)
-            .when(self.on_card_of.is_none(), |d| {
+            .when(self.is_its_own, |d| {
                 d.child(crate::items::mark_seen(&self.store, &self.request.id, cx))
                     .track_focus(&self.focus)
             })

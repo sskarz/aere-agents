@@ -32,6 +32,8 @@ pub enum Told {
 /// For one window that shows the chat.
 pub(crate) struct Mirror {
     id: ThreadId,
+    /// What the machine is called.
+    name: String,
     seq: u64,
     /// The number of its first item, another with each whole telling.
     next: u64,
@@ -48,9 +50,10 @@ struct Shown {
 }
 
 impl Mirror {
-    pub fn new(machine: &str, chat: aere_wire::Id) -> Self {
+    pub fn new(machine: &str, name: &str, chat: aere_wire::Id) -> Self {
         Self {
             id: ThreadId::there(machine, &chat.to_string()),
+            name: name.to_owned(),
             seq: 0,
             next: ROOM,
             shown: None,
@@ -88,6 +91,9 @@ impl Mirror {
         let mut chat = chat.clone();
         let older = chat.entries.len().saturating_sub(MAX_ENTRIES);
         chat.entries.drain(..older);
+        // (The number before the first one's is nobody's.)
+        let is_cut = chat.is_cut || older > 0;
+        let note = is_cut.then(|| self.note(self.next - 1));
         let places = self.places(chat.entries.len());
         self.seq += 1;
         let shown = Shown {
@@ -101,13 +107,31 @@ impl Mirror {
             seq: self.seq,
             thread: shown.thread.clone(),
             turns: shown.turn.iter().cloned().collect(),
-            items: items.collect(),
+            items: note.into_iter().chain(items).collect(),
             requests: Vec::new(),
             queue: Vec::new(),
             older: false,
             outline: Vec::new(),
         }));
         self.shown = Some(shown);
+    }
+
+    /// Over a chat that is told from its middle on.
+    fn note(&self, ordinal: u64) -> Item {
+        Item {
+            id: self.item_id(ordinal),
+            thread_id: self.id.clone(),
+            turn_id: None,
+            ordinal,
+            status: ItemStatus::Completed,
+            body: ItemBody::Notice {
+                level: NoticeLevel::Info,
+                text: format!("Earlier messages are on {}.", self.name),
+            },
+            updated_at_ms: 0,
+            parent_id: None,
+            started_at_ms: Some(0),
+        }
     }
 
     fn places(&mut self, count: usize) -> Vec<u64> {

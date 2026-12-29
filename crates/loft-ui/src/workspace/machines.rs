@@ -27,6 +27,8 @@ mod transcript;
 
 pub(super) use page::ThereView;
 pub(crate) use transcript::artifact_there;
+#[expect(unused_imports, reason = "for the sheet of a new project")]
+pub(crate) use make::where_tiles;
 
 use crate::project::cards::{Asks, Wants};
 use crate::store::{AppStore, ThreadState};
@@ -38,6 +40,7 @@ use loft_protocol::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// This computer, where the others are named by their keys.
 const HERE: &str = "this";
@@ -65,6 +68,8 @@ struct Followed {
     sub: Option<u64>,
     /// `None`: nothing has come yet.
     state: Option<MachineChatState>,
+    /// The question in it.
+    ask: Option<Rc<aere_wire::Ask>>,
     thread: Entity<ThreadState>,
 }
 
@@ -81,6 +86,8 @@ pub(crate) struct OtherMachines {
     /// Chats that begin with their first message, which isn't sent yet.
     unsent: HashSet<ThreadId>,
     open: Option<Place>,
+    /// To be opened as soon as the machine lists it: it was just made there.
+    wanted: Option<Place>,
 }
 
 impl OtherMachines {
@@ -88,9 +95,6 @@ impl OtherMachines {
         self.open.as_ref()
     }
 
-    pub fn all(&self) -> &[Machine] {
-        &self.all
-    }
 
     pub fn get(&self, machine: &str) -> Option<&Machine> {
         self.all.iter().find(|m| m.id == machine)
@@ -98,6 +102,10 @@ impl OtherMachines {
 
     fn state(&self, chat: &ThreadId) -> Option<&MachineChatState> {
         self.chats.get(chat)?.state.as_ref()
+    }
+
+    fn ask(&self, chat: &ThreadId) -> Option<&Rc<aere_wire::Ask>> {
+        self.chats.get(chat)?.ask.as_ref()
     }
 
     fn thread(&self, chat: &ThreadId) -> Option<&Entity<ThreadState>> {
@@ -183,6 +191,7 @@ impl AppStore {
                 snapshot: Snapshot::MachineChat { state, .. },
                 ..
             } => {
+                chat.ask = ask::read(&state).map(Rc::new);
                 chat.state = Some(state);
                 cx.notify();
             }
@@ -217,7 +226,34 @@ impl AppStore {
             all.iter().any(|m| Some(m.id.as_str()) == machine)
         });
         self.follow_what_is_open(cx);
+        self.open_wanted(cx);
         cx.notify();
+    }
+
+    fn open_wanted(&mut self, cx: &mut Context<Self>) {
+        let is_there = self.other_machines.wanted.as_ref().is_some_and(|place| {
+            let What::Project { id, .. } = &place.what else {
+                return false;
+            };
+            let machine = self.other_machines.get(&place.machine);
+            machine.is_some_and(|machine| project(machine, id).is_some())
+        });
+        if is_there && let Some(place) = self.other_machines.wanted.take() {
+            self.open_place(place, cx);
+        }
+    }
+
+    /// Opens a project that was just made there, as soon as it is listed.
+    fn open_when_there(&mut self, place: Place, within: std::time::Duration, cx: &mut Context<Self>) {
+        self.other_machines.wanted = Some(place.clone());
+        self.open_wanted(cx);
+        cx.spawn(async move |store, cx| {
+            cx.background_executor().timer(within).await;
+            _ = store.update(cx, |s, _| {
+                s.other_machines.wanted.take_if(|wanted| *wanted == place);
+            });
+        })
+        .detach();
     }
 
     /// The chats on the screen.
@@ -257,6 +293,7 @@ impl AppStore {
                 let followed = Followed {
                     sub: None,
                     state: None,
+                    ask: None,
                     thread,
                 };
                 self.other_machines.chats.insert(id.clone(), followed);
@@ -300,6 +337,7 @@ impl AppStore {
         self.leave_selected();
         self.unfold_machine(&place.machine.clone(), cx);
         self.other_machines.open = Some(place);
+        self.other_machines.wanted = None;
         self.follow_what_is_open(cx);
         for chat in self.chats_open() {
             self.see_there(&chat, cx);
@@ -309,6 +347,7 @@ impl AppStore {
 
     /// Something of this computer's is opened instead.
     pub(crate) fn leave_place(&mut self, cx: &mut Context<Self>) {
+        self.other_machines.wanted = None;
         if self.other_machines.open.take().is_some() {
             self.follow_what_is_open(cx);
             cx.notify();
@@ -370,6 +409,24 @@ impl AppStore {
             what: What::Chat { id: chat },
         };
         self.open_place(place, cx);
+    }
+
+    /// Its first message is there.
+    fn began_there(&mut self, chat: &ThreadId, cx: &mut Context<Self>) {
+        self.other_machines.unsent.remove(chat);
+        self.follow_what_is_open(cx);
+        cx.notify();
+    }
+
+    /// The agents of a machine that is asked for them for the first time.
+    fn look_for_agents(&mut self, machine: &str, cx: &mut Context<Self>) {
+        let found = self.other_machines.get(machine);
+        let is_unasked = found.is_some_and(|m| {
+            m.is_on() && !m.looks_for_agents && m.agents.as_ref().is_some_and(Vec::is_empty)
+        });
+        if is_unasked {
+            self.act_there(machine, MachineAct::LookForAgents, cx, |_, _, _| {});
+        }
     }
 
     /// A chat there, by its id here.
@@ -462,14 +519,14 @@ impl AppStore {
     ) -> Option<MachineAct> {
         let there = &self.other_machines;
         // The machine knows both by ids of its own, which are looked up in what came from it.
-        if let Some(ask) = there.state(thread).and_then(|state| ask::read(state))
+        if let Some(ask) = there.ask(thread)
             && request_there(thread, &ask.id) == *request
         {
             let options = ask.question.as_ref().map(|q| &*q.options);
             let (option, words) = in_its_words(press, options.unwrap_or_default());
             return Some(MachineAct::Answer {
                 chat: thread.is_there()?.1.into(),
-                request: ask.id,
+                request: ask.id.clone(),
                 option,
                 words,
             });
@@ -554,7 +611,7 @@ pub(crate) fn request_there(chat: &ThreadId, id: &str) -> RequestId {
 /// What was pressed, as the other machine reads it: the button's name, or words. Several choices go as the words on them.
 fn in_its_words(
     press: CardPress,
-    options: &[aere_wire::QuestionOption],
+    options: &[aere_wire::Choice],
 ) -> (Option<String>, Option<Vec<String>>) {
     let button = |name: &str| (Some(name.to_owned()), None);
     match press {
@@ -587,7 +644,7 @@ struct Kept {
 impl AppStore {
     fn is_folded(&self, machine: &str, cx: &App) -> bool {
         cx.try_global::<Folded>()
-            .and_then(|f| f.0.get(&self.paths.home))
+            .and_then(|f| f.0.get(&self.paths().home))
             .is_some_and(|f| f.contains(machine))
     }
 
@@ -598,10 +655,10 @@ impl AppStore {
     }
 
     fn fold_machine(&self, machine: &str, fold: bool, cx: &mut App) {
-        load_folds(&self.paths.home, cx);
+        load_folds(&self.paths().home, cx);
         let all = &self.other_machines.all;
         let global = cx.global_mut::<Folded>();
-        let Some(folded) = global.0.get_mut(&self.paths.home) else {
+        let Some(folded) = global.0.get_mut(&self.paths().home) else {
             return;
         };
         if fold {
@@ -616,7 +673,7 @@ impl AppStore {
         };
         kept.folded.sort();
         if let Ok(json) = serde_json::to_vec_pretty(&kept) {
-            _ = crate::host::write(&folds_file(&self.paths.home), &json);
+            _ = crate::host::write(&folds_file(&self.paths().home), &json);
         }
     }
 }
@@ -643,4 +700,96 @@ fn load_folds(home: &Path, cx: &mut App) {
 pub(super) struct InWindow {
     side: rows::Side,
     page: Option<Entity<ThereView>>,
+}
+
+/// "Field Notes, on Mac mini".
+pub(super) fn title(store: &AppStore) -> Option<String> {
+    let place = store.place_shown()?;
+    let machine = store.other_machines.get(&place.machine)?;
+    let name = match &place.what {
+        What::Project { id, .. } => project(machine, id).map(|p| p.name.clone()),
+        What::Chat { id } => find(machine, id).map(|(chat, _)| chat.title.clone()),
+    };
+    let name = name.filter(|name| !name.is_empty());
+    Some(match name {
+        Some(name) => format!("{name}, on {}", machine.name),
+        None => format!("On {}", machine.name),
+    })
+}
+
+impl super::WorkspaceView {
+    /// The page of what is open on another machine.
+    pub(super) fn place_page(
+        &mut self,
+        window: &mut super::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ThereView>> {
+        self.store.read(cx).place_shown()?;
+        let store = self.store.clone();
+        let page = &mut self.there.page;
+        let page = page.get_or_insert_with(|| cx.new(|cx| ThereView::new(store, window, cx)));
+        Some(page.clone())
+    }
+
+    /// The strip over it. `room`: as wide as the page is.
+    pub(super) fn place_header(
+        &mut self,
+        page: &Entity<ThereView>,
+        room: f32,
+        p: &super::Palette,
+        window: &mut super::Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        use super::*;
+        let narrow = theme::is_narrow(window);
+        // Room for the traffic lights, growing as the sidebar slides shut.
+        let lights = match narrow {
+            true => 0.,
+            false => (TRAFFIC_LIGHTS_INSET - 16.) * (1. - self.sidebar_amount),
+        };
+        let left = match (narrow, self.sidebar_open) {
+            (true, _) => 10.,
+            (false, true) => 20.,
+            (false, false) => 14.,
+        };
+        let inside = page.update(cx, |page, cx| {
+            page.width = room;
+            page.header(corner_width(), p, window, cx)
+        });
+        h_flex()
+            .id("titlebar")
+            .on_click(titlebar_double_click)
+            .moves_window()
+            .h(px(HEADER_HEIGHT))
+            .flex_shrink_0()
+            .pl(px(left + lights))
+            .gap(px(10.))
+            .items_center()
+            .when(!self.sidebar_open, |d| {
+                d.child(icon_button(
+                    "show-sidebar",
+                    IconName::PanelLeft,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_open = true;
+                        cx.notify();
+                    }),
+                ))
+            })
+            .child(inside)
+            .into_any_element()
+    }
+
+    /// Esc and ⌘[ on such a page. Whether there was anything to go back from.
+    pub(super) fn back_in_place(&mut self, cx: &mut Context<Self>) -> bool {
+        let page = self.there.page.clone();
+        page.is_some_and(|page| page.update(cx, |page, cx| page.back(cx)))
+    }
+
+    /// ⌘W: the innermost thing, then the page itself.
+    pub(super) fn close_place(&mut self, cx: &mut Context<Self>) {
+        if !self.back_in_place(cx) {
+            self.store.update(cx, |s, cx| s.leave_place(cx));
+        }
+    }
 }

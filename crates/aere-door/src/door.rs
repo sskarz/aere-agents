@@ -895,7 +895,13 @@ impl Running {
                 machine,
                 chat,
                 wake,
-            } => self.others.read(reader, machine, chat, wake, now.steady),
+            } => {
+                let mut devices = self.host.gate.devices().iter();
+                let device = devices.find(|device| device.id == machine);
+                let name = device.map_or("the other machine", |device| &device.name);
+                self.others
+                    .read(reader, (machine, name), chat, wake, now.steady);
+            }
             Msg::Tell { reader, told } => {
                 let new = self.others.tell(reader, now.unix.saturating_mul(1_000));
                 told.send(new).ok();

@@ -1122,7 +1122,7 @@ pub struct AppStore {
     pub github_login: Option<Option<String>>,
     /// The next thread selected goes into a new pane (not the focused one).
     next_in_new_pane: bool,
-    selection_revision: u64,
+    pub(crate) selection_revision: u64,
     /// Commands an agent offers in a folder, asked without a session
     /// (Codex's skills), by (harness, folder); `None` while asking.
     pub commands: HashMap<(String, String), Option<Vec<loft_protocol::SlashCommandInfo>>>,
