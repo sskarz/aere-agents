@@ -4000,32 +4000,33 @@ impl AppStore {
     /// it then, whether or not this window is still open). If the daemon
     /// doesn't take it, it goes back to the composer.
     pub fn enqueue(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
-        self.queue(thread_id, message, false, cx);
+        self.queue(thread_id, message, None, cx);
     }
 
-    /// The same with what the person typed in the message box: it answers
-    /// the question the agent waits with.
-    pub fn enqueue_typed(
+    /// What the person typed in the message box with the question `asked`
+    /// before them: the answer to that. If it no longer waits, a message.
+    pub fn answer(
         &mut self,
         thread_id: ThreadId,
+        asked: RequestId,
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
-        self.queue(thread_id, message, true, cx);
+        self.queue(thread_id, message, Some(asked), cx);
     }
 
     fn queue(
         &mut self,
         thread_id: ThreadId,
         message: Outgoing,
-        typed: bool,
+        answers: Option<RequestId>,
         cx: &mut Context<Self>,
     ) {
         let body = Request::Enqueue {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
             attachments: message.attachments(),
-            typed,
+            answers,
         };
         self.hand_over(thread_id, message, body, cx, |_, _, _, _| false);
     }
@@ -4302,7 +4303,7 @@ impl AppStore {
         decision: DecisionKind,
         cx: &mut Context<Self>,
     ) {
-        self.respond_with(thread_id, request_id, decision, None, cx);
+        self.respond_with(thread_id, request_id, decision, None, cx, |_, _| {});
     }
 
     /// Answer a request, with answers to its questions or feedback on its
@@ -4314,6 +4315,7 @@ impl AppStore {
         decision: DecisionKind,
         reply: Option<loft_protocol::RequestReply>,
         cx: &mut Context<Self>,
+        not_taken: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
@@ -4330,25 +4332,27 @@ impl AppStore {
             decision,
             DecisionKind::AllowOnce | DecisionKind::AllowSession
         );
-        self.request(
-            Request::RespondRequest {
-                thread_id,
-                request_id,
-                decision,
-                reply,
-            },
-            cx,
-            move |store, _, cx| {
-                if sets_up_a_browser {
-                    store.browser_allowed(cx);
-                }
-                if allowed {
-                    // It may have been for the project's own commands: the
-                    // daemon is asked again, which keeps them.
-                    store.commands.retain(|_, listed| listed.is_none());
-                }
-            },
-        );
+        let request = Request::RespondRequest {
+            thread_id,
+            request_id,
+            decision,
+            reply,
+        };
+        self.request_result(request, cx, move |store, result, cx| {
+            if let Err(err) = result {
+                store.fail(err.message, cx);
+                not_taken(store, cx);
+                return;
+            }
+            if sets_up_a_browser {
+                store.browser_allowed(cx);
+            }
+            if allowed {
+                // It may have been for the project's own commands: the
+                // daemon is asked again, which keeps them.
+                store.commands.retain(|_, listed| listed.is_none());
+            }
+        });
     }
 
     /// Submit (or cancel) an out-of-band secret request. The value goes

@@ -1501,6 +1501,7 @@ impl State {
 }
 
 /// How a chat of a project hears what the person typed.
+#[derive(PartialEq, Eq)]
 pub(crate) enum Heard {
     /// It is a message: send it.
     Message,
@@ -1632,21 +1633,27 @@ impl Core {
 
     // MARK: The person
 
-    /// The person typed `text` in the box of thread `id`.
-    pub(crate) async fn person_typed(self: &Arc<Self>, id: &ThreadId, text: &str) -> Heard {
+    /// The person wrote `text` to thread `id`, before them the question
+    /// `answers`: it is the answer if that waits alone in the chat's box.
+    pub(crate) async fn person_typed(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        text: &str,
+        answers: Option<&RequestId>,
+    ) -> Heard {
+        let asked = answers.and_then(|asked| wire(asked.as_str()));
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(id)?;
             let (project, chat) = (known.project.clone(), known.chat());
             let home = state.homes.get_mut(&project)?;
-            let typed = if !loft_protocol::can_be_answer(text) {
-                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
-                Typed::Message
+            if asked.is_some() && home.inbox.asks_in_the_box(chat) == asked {
+                let typed = home.inbox.typed(now, chat, None, text);
+                if typed != Typed::Message {
+                    return Some((project, Heard::Answer));
+                }
             } else {
-                home.inbox.typed(now, chat, None, text)
-            };
-            if typed != Typed::Message {
-                return Some((project, Heard::Answer));
+                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
             }
             if let Some(project) = wire(project.as_str()) {
                 state.talk.person_wrote(project);
@@ -1660,25 +1667,6 @@ impl Core {
         // Older cards stand above the message, and an answer is a step.
         self.do_steps(&project).await;
         heard
-    }
-
-    /// The person wrote to thread `id` without its box: whatever it asks isn't
-    /// answered by that.
-    pub(crate) async fn person_wrote(self: &Arc<Self>, id: &ThreadId) {
-        let project = self.with_projects(|state| {
-            let now = state.clock.now();
-            let known = state.chats.get(id)?;
-            let (project, chat) = (known.project.clone(), known.chat());
-            let home = state.homes.get_mut(&project)?;
-            home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
-            if let Some(project) = wire(project.as_str()) {
-                state.talk.person_wrote(project);
-            }
-            Some(project)
-        });
-        if let Some(project) = project {
-            self.do_steps(&project).await;
-        }
     }
 
     /// What the person typed didn't get to the chat after all.
@@ -2055,6 +2043,14 @@ impl Core {
                 project: project.clone(),
                 number: step.number,
             };
+            let words = match &step.what {
+                Do::Answer {
+                    chat,
+                    request,
+                    reply: Reply::Words(words),
+                } => Some((*chat, *request, words.clone())),
+                _ => None,
+            };
             if let Err(err) = self.do_step(&done, step.what).await {
                 // Something is wrong here: that may pass.
                 if err.code == ErrorCode::Internal && self.is_done_later(&done) {
@@ -2068,8 +2064,45 @@ impl Core {
                     self.is_done_later(&done);
                     return;
                 }
+                if let Some((chat, request, words)) = words {
+                    self.say_instead(project, chat, request, words).await;
+                }
             }
         }
+    }
+
+    /// The question was gone before the person's `words` got there: they are a
+    /// message like any other.
+    pub(crate) async fn say_instead(
+        self: &Arc<Self>,
+        project: &ProjectId,
+        chat: Chat,
+        request: Id,
+        words: String,
+    ) {
+        let thread = match chat {
+            Chat::Coordinator => self.coordinator_of(project),
+            Chat::Thread(id) => Some(ThreadId(plain(id))),
+        };
+        let Some(thread) = thread else { return };
+        let asked = self.with_store(|s| s.requests(&thread)).unwrap_or_default();
+        let request = RequestId(plain(request));
+        // It has them already where only the step's number wasn't written.
+        let is_lost = asked.iter().find(|it| it.id == request).is_some_and(|it| {
+            let mut answers = it.reply.iter().flat_map(|reply| &reply.answers);
+            !answers.any(|given| given.answers.contains(&words))
+        });
+        if !is_lost {
+            return;
+        }
+        let message = Outgoing::typed(words, Vec::new());
+        // Not here: what it does may take a step of its own.
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = core.send_in(&thread, message, crate::Way::Queue).await {
+                tracing::warn!(%thread, err = %err.message, "the person's words had no place to go");
+            }
+        });
     }
 
     fn is_done_later(&self, step: &StepDone) -> bool {
