@@ -695,6 +695,57 @@ fn question(what: &str) -> String {
     first.chain(chars).chain(['?']).collect()
 }
 
+impl Core {
+    /// Keep the pictures a tool answered with (an image file it read, a
+    /// screenshot) with the thread's attachments, so the chat can show what
+    /// the agent saw; they go when the thread does.
+    pub(crate) fn store_images(
+        &self,
+        thread: &loft_protocol::ThreadId,
+        images: Vec<loft_harness::ToolImage>,
+    ) -> Vec<AttachmentRef> {
+        use base64::Engine as _;
+        const MAX_COUNT: usize = 10;
+        const MAX_BYTES: usize = 20 * 1024 * 1024;
+        if images.is_empty() {
+            return Vec::new();
+        }
+        let dir = self.opts().attachments_dir.join(thread.as_str());
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(%thread, %err, "can't keep a tool's pictures");
+            return Vec::new();
+        }
+        let mut stored = Vec::new();
+        for image in images.into_iter().take(MAX_COUNT) {
+            // Base64 is 4 characters per 3 bytes: too big is known undecoded.
+            if image.data.len() / 4 * 3 > MAX_BYTES {
+                continue;
+            }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data.trim())
+            else {
+                continue;
+            };
+            let ext = match image.mime.as_str() {
+                "image/jpeg" => "jpg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                _ => "png",
+            };
+            let path = dir.join(format!("tool-{}.{ext}", uuid::Uuid::now_v7()));
+            if let Err(err) = std::fs::write(&path, bytes) {
+                tracing::warn!(%thread, %err, "can't keep a tool's picture");
+                continue;
+            }
+            stored.push(AttachmentRef {
+                name: format!("image.{ext}"),
+                mime: image.mime,
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        stored
+    }
+}
+
 impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
@@ -3362,9 +3413,9 @@ impl ThreadActor {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !is_elsewhere {
-                    let project = &self.thread.project_id;
+                    let (project, cwd) = (&self.thread.project_id, Path::new(&self.thread.cwd));
                     self.core
-                        .approve_files(project, &self.thread.harness, &brought);
+                        .approve_files(project, cwd, &self.thread.harness, &brought);
                 }
                 self.files_answered =
                     Some((self.thread.harness.clone(), brought, ProjectFiles::Allowed));
@@ -4021,8 +4072,12 @@ impl ThreadActor {
             self.files_answered = None;
         }
         let approved = |brought| {
-            self.core
-                .files_approved(&self.thread.project_id, id, brought)
+            self.core.files_approved(
+                &self.thread.project_id,
+                Path::new(&self.thread.cwd),
+                id,
+                brought,
+            )
         };
         let (project_files, by_mode) = match answered {
             _ if brought.is_empty() => (ProjectFiles::BringNothing, false),
@@ -4212,53 +4267,8 @@ impl ThreadActor {
 
     // -- harness events -----------------------------------------------------
 
-    /// Keep the pictures a tool answered with (an image file it read, a
-    /// screenshot) with the thread's attachments, so the chat can show what
-    /// the agent saw; they go when the thread does.
     fn store_tool_images(&self, images: Vec<loft_harness::ToolImage>) -> Vec<AttachmentRef> {
-        use base64::Engine as _;
-        const MAX_COUNT: usize = 10;
-        const MAX_BYTES: usize = 20 * 1024 * 1024;
-        if images.is_empty() {
-            return Vec::new();
-        }
-        let dir = self
-            .core
-            .opts()
-            .attachments_dir
-            .join(self.thread.id.as_str());
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(thread = %self.thread.id, %err, "can't keep a tool's pictures");
-            return Vec::new();
-        }
-        let mut stored = Vec::new();
-        for image in images.into_iter().take(MAX_COUNT) {
-            // Base64 is 4 characters per 3 bytes: too big is known undecoded.
-            if image.data.len() / 4 * 3 > MAX_BYTES {
-                continue;
-            }
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data.trim())
-            else {
-                continue;
-            };
-            let ext = match image.mime.as_str() {
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                _ => "png",
-            };
-            let path = dir.join(format!("tool-{}.{ext}", uuid::Uuid::now_v7()));
-            if let Err(err) = std::fs::write(&path, bytes) {
-                tracing::warn!(thread = %self.thread.id, %err, "can't keep a tool's picture");
-                continue;
-            }
-            stored.push(AttachmentRef {
-                name: format!("image.{ext}"),
-                mime: image.mime,
-                path: path.to_string_lossy().into_owned(),
-            });
-        }
-        stored
+        self.core.store_images(&self.thread.id, images)
     }
 
     fn on_harness_event(&mut self, event: HarnessEvent) {

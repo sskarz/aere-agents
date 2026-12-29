@@ -3,6 +3,9 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
+mod earlier;
+pub use earlier::said_in;
+
 use loft_harness::counts::Counts;
 use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{

@@ -206,6 +206,10 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
 | `create_chat` | no | yes | |
+| `earlier_chats` | no | no | An agent's own chats, also from its terminal: they are from anywhere on this computer |
+| `open_earlier_chat` | no | no | Only one that was listed, in the folder the agent says it ran in |
+| `rename_earlier_chat` | no | no | |
+| `hide_earlier_chat` | no | no | The agent keeps it |
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
 | `press_card` | no | yes | The person's answer on a card in the coordinator's chat |

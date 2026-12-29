@@ -4,6 +4,9 @@
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
 //! in tests. Unknown message types are ignored (tolerant parsing, PLAN §2.10).
 
+mod earlier;
+pub use earlier::{Backwards, spoken};
+
 use loft_harness::counts::{Counts, add_models, claude_models, dollars};
 use loft_harness::modes::{Picked, fits, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};

@@ -32,32 +32,41 @@ fn print_of(brought: &[Brought]) -> Option<String> {
     Some(format!("{:x}", hash.finalize()))
 }
 
-/// Where the answers are kept: apart from the project's commands.
-fn key(project: &ProjectId, harness: &HarnessId) -> String {
-    format!("{project}/{harness}")
-}
-
 impl Core {
+    /// Where the answers for `harness` in `cwd` are kept: apart from the
+    /// project's commands. Chats outside projects can be in any folder, so
+    /// that a yes in one holds only there.
+    fn files_key(&self, project: &ProjectId, cwd: &Path, harness: &HarnessId) -> String {
+        let known = self.with_store(|s| s.project(project)).ok().flatten();
+        if known.is_some_and(|project| !self.is_chats(&project)) {
+            return format!("{project}/{harness}");
+        }
+        format!("{project}/{harness} {}", cwd.display())
+    }
+
     pub(crate) fn files_approved(
         &self,
         project: &ProjectId,
+        cwd: &Path,
         harness: &HarnessId,
         brought: &[Brought],
     ) -> bool {
-        print_of(brought).is_some_and(|print| self.is_allowed(&key(project, harness), &print))
+        print_of(brought)
+            .is_some_and(|print| self.is_allowed(&self.files_key(project, cwd, harness), &print))
     }
 
     /// Remember the yes to `brought`, with the project's allowed commands.
     pub(crate) fn approve_files(
         &self,
         project: &ProjectId,
+        cwd: &Path,
         harness: &HarnessId,
         brought: &[Brought],
     ) {
         let Some(print) = print_of(brought) else {
             return;
         };
-        if let Err(err) = self.allow(&key(project, harness), vec![print]) {
+        if let Err(err) = self.allow(&self.files_key(project, cwd, harness), vec![print]) {
             tracing::warn!(err = %err.message, "couldn't keep the approval of a project's files");
         }
         // The agent's commands there may be more now.
@@ -97,7 +106,7 @@ impl Core {
                 && t.harness == id
                 && t.permission_mode == Some(PermissionMode::FullAccess)
         });
-        if full || project.is_some_and(|p| self.files_approved(&p, &id, &brought)) {
+        if full || project.is_some_and(|p| self.files_approved(&p, cwd, &id, &brought)) {
             return Some(ProjectFiles::Allowed);
         }
         harness
@@ -820,10 +829,10 @@ mod tests {
         };
         let (project, agent) = (ProjectId::new(), HarnessId::claude());
         let yes = [one("a", Some("x")), one("b", Some("y"))];
-        core.approve_files(&project, &agent, &yes);
-        assert!(core.files_approved(&project, &agent, &yes));
-        assert!(!core.files_approved(&ProjectId::new(), &agent, &yes));
-        assert!(!core.files_approved(&project, &bench.agent.id(), &yes));
+        core.approve_files(&project, &bench.dir, &agent, &yes);
+        assert!(core.files_approved(&project, &bench.dir, &agent, &yes));
+        assert!(!core.files_approved(&ProjectId::new(), &bench.dir, &agent, &yes));
+        assert!(!core.files_approved(&project, &bench.dir, &bench.agent.id(), &yes));
         for other in [
             vec![one("a", Some("x"))],
             vec![one("a", Some("x")), one("b", Some("z"))],
@@ -831,18 +840,21 @@ mod tests {
             vec![one("ax", Some("")), one("b", Some("y"))],
             vec![one("a", Some("x")), one("b", None)],
         ] {
-            assert!(!core.files_approved(&project, &agent, &other), "{other:?}");
+            assert!(
+                !core.files_approved(&project, &bench.dir, &agent, &other),
+                "{other:?}"
+            );
         }
-        core.approve_files(&project, &agent, &[one("a", None)]);
-        assert!(!core.files_approved(&project, &agent, &[one("a", None)]));
+        core.approve_files(&project, &bench.dir, &agent, &[one("a", None)]);
+        assert!(!core.files_approved(&project, &bench.dir, &agent, &[one("a", None)]));
         // Kept for the next start, apart from the project's own commands.
         let again = Bench::core(&bench.dir.join("again"), &bench.agent);
-        assert!(!again.files_approved(&project, &agent, &yes));
+        assert!(!again.files_approved(&project, &bench.dir, &agent, &yes));
         let kept = |core: &Core| core.opts().paths.as_ref().unwrap().private_dir();
         let file = "commands-allowed.json";
         std::fs::copy(kept(core).join(file), kept(&again).join(file)).unwrap();
         let again = Bench::core(&bench.dir.join("again"), &bench.agent);
-        assert!(again.files_approved(&project, &agent, &yes));
+        assert!(again.files_approved(&project, &bench.dir, &agent, &yes));
         let print = print_of(&yes).unwrap();
         assert!(!again.command_allowed(&project, &print));
     }

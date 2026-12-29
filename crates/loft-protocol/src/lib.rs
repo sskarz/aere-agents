@@ -9,6 +9,7 @@ pub mod artifacts;
 pub mod automation;
 pub mod devices;
 pub mod door;
+pub mod earlier;
 pub mod ids;
 pub mod model;
 pub mod pages;
@@ -20,6 +21,7 @@ pub use artifacts::*;
 pub use automation::*;
 pub use devices::*;
 pub use door::*;
+pub use earlier::*;
 pub use ids::*;
 pub use model::*;
 pub use pages::*;
@@ -222,6 +224,34 @@ pub enum Request {
     /// `Response::Thread`.
     CreateChat {
         harness: HarnessId,
+    },
+    /// The agent's own earlier chats, the ones from its terminal too, the
+    /// newest first. `after`: the `next` of the page before. Answers
+    /// `Response::EarlierChats`.
+    EarlierChats {
+        harness: HarnessId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
+    /// Go on with one of the chats that `EarlierChats` listed, in the folder
+    /// it ran in. Answers `Response::Thread`: the one that has it already, or
+    /// a new one with what was said in it.
+    OpenEarlierChat {
+        harness: HarnessId,
+        id: String,
+    },
+    /// The person's own name for a listed chat. The agent isn't told.
+    RenameEarlierChat {
+        harness: HarnessId,
+        id: String,
+        title: String,
+    },
+    /// Leave a chat out of Aere's lists, or (`hidden: false`) take that back.
+    /// The agent keeps its copy.
+    HideEarlierChat {
+        harness: HarnessId,
+        id: String,
+        hidden: bool,
     },
     CreateThread {
         project_id: ProjectId,
@@ -1559,6 +1589,9 @@ pub enum Response {
     },
     Thread {
         thread: Thread,
+    },
+    EarlierChats {
+        page: EarlierPage,
     },
     DirListing {
         entries: Vec<DirEntry>,

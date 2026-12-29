@@ -392,6 +392,10 @@ impl Core {
             | Request::Steer { .. }
             | Request::Interrupt { .. }
             | Request::CreateChat { .. }
+            | Request::EarlierChats { .. }
+            | Request::OpenEarlierChat { .. }
+            | Request::RenameEarlierChat { .. }
+            | Request::HideEarlierChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
             | Request::StartPlanned { .. }

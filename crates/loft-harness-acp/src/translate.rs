@@ -7,6 +7,9 @@
 //! 1.15) and were checked against OpenCode 2.2.5's real output. Parsing is
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
+mod earlier;
+pub use earlier::Replay;
+
 use crate::subagents::SubagentNotice;
 use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};

@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod earlier;
 mod project_files;
 pub mod translate;
 
@@ -106,6 +107,26 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
     ) -> Vec<Brought> {
         project_files::find(cwd, env)
+    }
+
+    fn earlier_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(&program(env, binary)?, env, after)
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+        id: &str,
+        _cwd: &std::path::Path,
+        _files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(&program(env, binary)?, env, id)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -327,6 +348,19 @@ fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     stdin.send(line)
 }
 
+fn program(
+    env: &std::collections::HashMap<String, String>,
+    binary: Option<PathBuf>,
+) -> Result<PathBuf> {
+    binary.map_or_else(
+        || {
+            loft_config::which("codex", env.get("PATH").map_or("", String::as_str))
+                .context("`codex` not found on PATH")
+        },
+        Ok,
+    )
+}
+
 /// Ask a short-lived `codex app-server` for its models and its modes.
 fn probe_models(
     binary: &std::path::Path,
@@ -368,6 +402,25 @@ fn app_server_calls(
     env: &std::collections::HashMap<String, String>,
     calls: &[(&str, serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
+    with_app_server(binary, env, Duration::from_secs(15), |server| {
+        let calls = calls.iter();
+        calls
+            .map(|(method, params)| server(method, params.clone()))
+            .collect()
+    })
+}
+
+/// A request to a running `codex app-server` and its `result`. The outer
+/// error is the program's own: it said nothing in time, or is gone.
+type Call<'a> = dyn FnMut(&str, serde_json::Value) -> Result<Result<serde_json::Value>> + 'a;
+
+/// Talk to a short-lived `codex app-server`, for `limit` at most.
+fn with_app_server<T>(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    limit: Duration,
+    talk: impl FnOnce(&mut Call) -> Result<T>,
+) -> Result<T> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
@@ -383,7 +436,7 @@ fn app_server_calls(
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
     let rx = answers(stdout);
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + limit;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -411,16 +464,16 @@ fn app_server_calls(
             anyhow::bail!("initialize: {err}");
         }
         send(serde_json::json!({"method": "initialized"}))?;
-        let mut answers = Vec::new();
-        for (id, (method, params)) in (2..).zip(calls) {
+        let mut id = 1;
+        talk(&mut |method, params| {
+            id += 1;
             send(serde_json::json!({"id": id, "method": method, "params": params}))?;
             let mut reply = wait_for(id)?;
-            answers.push(match reply.get("error") {
+            Ok(match reply.get("error") {
                 Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
                 None => Ok(reply["result"].take()),
-            });
-        }
-        Ok(answers)
+            })
+        })
     })();
     drop(child);
     result

@@ -143,6 +143,9 @@ impl Core {
         {
             return Err(bad("path resolves outside the project"));
         }
+        if self.is_the_engines_own(&full) {
+            return Err(bad("the app's own files aren't shown"));
+        }
         Ok((base, full))
     }
 

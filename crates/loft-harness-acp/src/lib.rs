@@ -9,6 +9,7 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod earlier;
 mod project_files;
 mod subagents;
 pub mod translate;
@@ -336,19 +337,35 @@ impl<'a> AcpProbe<'a> {
         id: u64,
         method: &str,
         params: serde_json::Value,
+        on_other: impl FnMut(&serde_json::Value),
+    ) -> Result<serde_json::Value> {
+        self.call_for(Duration::from_secs(20), id, method, params, on_other)
+    }
+
+    /// [`Self::call`], answered within `limit`.
+    fn call_for(
+        &mut self,
+        limit: Duration,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
         mut on_other: impl FnMut(&serde_json::Value),
     ) -> Result<serde_json::Value> {
         use std::io::Write as _;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + limit;
         let msg =
             serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let stdin = self.stdin.as_mut().context("ACP agent stdin closed")?;
         writeln!(stdin, "{msg}")?;
         stdin.flush()?;
         loop {
-            let v = self
-                .next(deadline)
-                .with_context(|| format!("the agent didn't answer `{method}`"))?;
+            let Some(v) = self.next(deadline) else {
+                use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+                let is_late = std::time::Instant::now() >= deadline;
+                let why = if is_late { Timeout } else { Disconnected };
+                let why = anyhow::Error::new(why);
+                return Err(why.context(format!("the agent didn't answer `{method}`")));
+            };
             if v.get("id") == Some(&serde_json::json!(id)) && v.get("method").is_none() {
                 if let Some(err) = v.get("error") {
                     if err.get("code").and_then(serde_json::Value::as_i64) == Some(-32000)
@@ -732,6 +749,30 @@ impl Harness for AcpHarness {
 
     fn leaves_out(&self, brought: &[Brought]) -> bool {
         project_files::leaves_out(&self.id, brought)
+    }
+
+    fn earlier_chats(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(self, env, binary, after)
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        id: &str,
+        cwd: &Path,
+        files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(self, env, binary, id, cwd, files)
+    }
+
+    fn reads_earlier_chats_in_their_folder(&self) -> bool {
+        self.id != HarnessId::OPENCODE
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {

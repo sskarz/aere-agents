@@ -293,6 +293,18 @@ impl Core {
         self.opts().paths.as_ref().map(|p| p.home.clone())
     }
 
+    /// Whether `path` is in the folder that is closed to agents and to other
+    /// machines: it has the keys.
+    pub(crate) fn is_the_engines_own(&self, path: &Path) -> bool {
+        let Some(own) = self.opts().paths.as_ref().map(|paths| paths.private_dir()) else {
+            return false;
+        };
+        match (real_path(path), loft_config::canonicalize(&own)) {
+            (Some(path), Ok(own)) => path.starts_with(own),
+            _ => path.starts_with(own),
+        }
+    }
+
     /// Folders Agentloft works in: every project and every thread's folder
     /// (worktrees included).
     fn work_roots(&self) -> CoreResult<Vec<PathBuf>> {
@@ -458,6 +470,10 @@ impl Core {
             },
             None => full,
         };
+        // A chat may work in the home folder, and that has everything in it.
+        if roots.is_some() && self.is_the_engines_own(&full) {
+            return None;
+        }
         std::fs::metadata(&full)
             .is_ok_and(|m| m.is_file())
             .then_some(full)
@@ -867,6 +883,12 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
+            Request::EarlierChats { .. }
+            | Request::OpenEarlierChat { .. }
+            | Request::RenameEarlierChat { .. }
+            | Request::HideEarlierChat { .. } => {
+                Err(forbidden("Looking through an agent's earlier chats"))
+            }
             Request::SetUpAgent { .. } => Err(forbidden("Setting up an agent")),
             Request::WebStatus
             | Request::WebRotateToken

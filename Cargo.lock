@@ -5557,6 +5557,7 @@ version = "0.0.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "libc",
  "loft-config",
  "loft-protocol",
@@ -5597,6 +5598,7 @@ dependencies = [
  "loft-harness",
  "loft-protocol",
  "loft-view",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

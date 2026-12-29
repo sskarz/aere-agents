@@ -2,6 +2,7 @@
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 
+mod earlier;
 mod project_files;
 pub mod translate;
 
@@ -137,6 +138,26 @@ impl Harness for ClaudeHarness {
         env: &std::collections::HashMap<String, String>,
     ) -> Vec<Brought> {
         project_files::find(cwd, env)
+    }
+
+    fn earlier_chats(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        after: Option<&str>,
+    ) -> Result<loft_protocol::EarlierPage> {
+        earlier::list(env, after)
+    }
+
+    fn earlier_chat(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        id: &str,
+        _cwd: &Path,
+        _files: ProjectFiles,
+    ) -> Result<loft_harness::earlier::Past> {
+        earlier::read(env, id)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
