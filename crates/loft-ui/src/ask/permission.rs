@@ -7,6 +7,7 @@ use crate::command_text::words_on_a_line;
 use crate::items::{asked_lines, decision_words};
 use crate::store::AppStore;
 use crate::theme::Palette;
+use aere_steps::OURS;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
@@ -15,9 +16,6 @@ use gpui_kit::{
     px, relative,
 };
 use loft_protocol::{DecisionKind, HarnessId, RequestKind, RuntimeRequest};
-
-/// What the engine's own tools are called in front of agents.
-const OURS: &str = "mcp__agentloft__";
 
 /// What `browser_act`, `device` and `automation` do: the names in
 /// `loftd`'s `mcp_groups.rs`. One that is missing here is only not named.
@@ -72,18 +70,9 @@ const ON_A_DEVICE: [&str; 16] = [
 ];
 const WITH_AUTOMATIONS: [&str; 5] = ["list", "create", "update", "delete", "run"];
 
-/// The engine's own tool that `req` calls, when it stands for many actions:
-/// what a yes to all of it covers. An agent remembers a yes by
-/// the tool's name, whichever action it was given for.
+/// What a yes to the whole tool covers, when `req` calls one of the engine's own that stands for many actions.
 pub(crate) fn many_actions(req: &RuntimeRequest) -> Option<&'static str> {
-    let tool = req.detail.get("tool")?.as_str()?.strip_prefix(OURS)?;
-    match tool {
-        "browser_act" => Some("everything it does in Aere's browser"),
-        "device" => Some("everything it does on devices"),
-        "automation" => Some("everything it does with automations"),
-        "secret" => Some("asking for secrets and deleting them"),
-        _ => None,
-    }
+    aere_steps::many_actions(req.detail.get("tool")?.as_str()?)
 }
 
 /// Where another chat is answered: "chat-1a2b3c4d".
