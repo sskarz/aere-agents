@@ -156,6 +156,11 @@ fn threads_that_take_part_may_write_twice_each() {
         }
         count
     };
+    // Its first one counts it in.
+    assert_eq!(sent(&mut slowly, 2..5), 6);
+    assert_eq!(slowly.send(thread(5, 100), id(1), None), Ok(()));
+    slowly.talk.person_wrote(id(100));
+
     assert_eq!(sent(&mut slowly, 10..50), 80);
     assert_eq!(slowly.talk.exchanges(id(100)), 80);
     assert_eq!(slowly.talk.exchanges(id(200)), 0);
@@ -171,6 +176,10 @@ fn threads_that_take_part_may_write_twice_each() {
         40,
         "they are part of what it asked for"
     );
+
+    slowly.talk.started_alone(id(100), id(10));
+    slowly.talk.person_wrote(id(100));
+    assert_eq!(sent(&mut slowly, 10..50), 80, "the person knows of them");
 }
 
 #[test]
@@ -219,6 +228,15 @@ fn one_side_stops_after_sixty_messages_with_all_others() {
     let to = id(301);
     let full = Err(Unsent::AcrossInAllFull);
     assert_eq!(slowly.send(one, to, Some(to)), full);
+    // Whichever of the two numbers is the smaller one.
+    let middle = coordinator(250, 250);
+    for other in [150, 151, 350] {
+        for _ in 0..Talk::MAX_ACROSS {
+            let other = id(other);
+            assert_eq!(slowly.send(middle, other, Some(other)), Ok(()));
+        }
+    }
+    assert_eq!(slowly.send(middle, to, Some(to)), full);
     let other = coordinator(5, 500);
     assert_eq!(slowly.send(other, to, Some(to)), Ok(()), "not its side");
     slowly.talk.person_wrote(id(100));

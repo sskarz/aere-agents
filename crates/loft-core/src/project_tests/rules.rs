@@ -11,6 +11,7 @@ use loft_protocol::{
     ThreadWorkspace,
 };
 
+mod across;
 mod deleted;
 mod once;
 
@@ -170,7 +171,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
 }
 
 impl Working {
-    fn ends(&self, status: TurnStatus) {
+    pub(super) fn ends(&self, status: TurnStatus) {
         self.events.send(HarnessEvent::TurnCompleted {
             status,
             usage: None,
@@ -196,14 +197,14 @@ impl Lead {
         newest_thread(self.core(), &self.project)
     }
 
-    async fn message(&self, thread: &Thread, text: &str) -> Answered {
+    pub(super) async fn message(&self, thread: &Thread, text: &str) -> Answered {
         let to = format!("t{}", thread.number().unwrap());
         self.call("message_thread", json!({ "thread": to, "text": text }))
             .await
     }
 
     /// The person writes in any chat.
-    async fn person(&self, chat: &ThreadId, text: &str) -> loft_protocol::Turn {
+    pub(super) async fn person(&self, chat: &ThreadId, text: &str) -> loft_protocol::Turn {
         let send = Request::SendMessage {
             thread_id: chat.clone(),
             text: text.to_owned(),
@@ -213,11 +214,11 @@ impl Lead {
         self.turns(chat).pop().unwrap()
     }
 
-    fn turns(&self, chat: &ThreadId) -> Vec<loft_protocol::Turn> {
+    pub(super) fn turns(&self, chat: &ThreadId) -> Vec<loft_protocol::Turn> {
         self.core().with_store(|s| s.turns(chat)).unwrap()
     }
 
-    fn waiting(&self, chat: &ThreadId) -> Vec<String> {
+    pub(super) fn waiting(&self, chat: &ThreadId) -> Vec<String> {
         let queue = self.core().with_store(|s| s.queue(chat)).unwrap();
         queue.into_iter().map(|m| m.text).collect()
     }
@@ -620,56 +621,6 @@ async fn the_persons_message_waits_behind_an_agents() {
     assert_eq!(lead.told(&passed)[0].0, "Paint it red.\ndo: pass");
 }
 
-/// Another project's coordinator hears whose message it is, and none goes to
-/// one that may do more.
-#[tokio::test]
-async fn another_project_is_written_to_by_name() {
-    let lead = Lead::new(rest).await;
-    let to = |name: &str, text: &str| {
-        lead.call("message_thread", json!({ "project": name, "text": text }))
-    };
-    let other = other_project(&lead, "Site").await;
-    let nobody = to("Site", "Hi").await;
-    assert!(nobody.is_error, "{}", nobody.text);
-    let theirs = coordinator_of(lead.core(), &other, LEAD).await.id;
-    lead.person(&theirs, "Begin.").await;
-    lead.rests(&theirs).await;
-    let unknown = to("Sight", "Hi").await;
-    assert!(
-        unknown.is_error && unknown.text.contains("Site"),
-        "{}",
-        unknown.text
-    );
-    assert!(to("work", "Hi").await.is_error);
-
-    lead.mode(&theirs, PermissionMode::FullAccess).await;
-    assert!(to("Site", "Hi").await.is_error);
-    assert_eq!(lead.told(&theirs).len(), 1);
-    lead.mode(&theirs, PermissionMode::ReadOnly).await;
-    let sent = to("site", "Hi there").await;
-    assert!(!sent.is_error, "{}", sent.text);
-    until("it is read", || lead.told(&theirs).len() == 2).await;
-    let from = MessageFrom::OtherProject {
-        name: "work".into(),
-    };
-    assert_eq!(lead.told(&theirs)[1], ("Hi there".to_owned(), Some(from)));
-
-    // Whether it may answer by itself is the person's setting.
-    let heard = |text: &str| {
-        let log = crate::lock(&lead.machine.log);
-        let mut all = log.heard.iter().filter(|heard| heard.contains(text));
-        all.next().cloned().unwrap_or_default()
-    };
-    let allowed = "the person themselves turned on";
-    assert!(!heard("Hi there").to_lowercase().contains(allowed));
-    lead.rests(&theirs).await;
-    lead.core().config.write().unwrap().projects.answer_others = true;
-    let sent = to("site", "And now").await;
-    assert!(!sent.is_error, "{}", sent.text);
-    until("it is read", || !heard("And now").is_empty()).await;
-    assert!(heard("And now").to_lowercase().contains(allowed));
-}
-
 /// "t1" is this project's, also when another one has a t1.
 #[tokio::test]
 async fn a_number_is_one_of_its_own_project() {
@@ -761,7 +712,9 @@ async fn an_exchange_has_an_end() {
         let asked = ask(nth).await;
         assert!(!asked.is_error, "{nth}: {}", asked.text);
     }
-    assert!(ask(100).await.is_error);
+    let refused = ask(100).await;
+    assert!(refused.is_error);
+    assert!(refused.text.contains("6 messages"), "{}", refused.text);
     lead.person_writes("Go on.").await;
     let asked = ask(101).await;
     assert!(!asked.is_error, "{}", asked.text);
@@ -1714,7 +1667,17 @@ async fn a_thread_with_uncommitted_work_isnt_done_yet() {
     let ThreadWorkspace::Worktree { path, .. } = &thread.workspace else {
         panic!("{:?}", thread.workspace)
     };
+    let list = || lead.call("list_threads", json!({}));
+    assert!(!list().await.text.contains("uncommitted changes"));
     std::fs::write(Path::new(path).join("new"), "b").unwrap();
+    // The coordinator sees it, and of whom.
+    lead.thread("Look too.").await;
+    let list = list().await.text;
+    let with: Vec<_> = list
+        .lines()
+        .filter(|l| l.contains("uncommitted changes"))
+        .collect();
+    assert!(with.len() == 1 && with[0].starts_with("- t1 "), "{list}");
     // In a turn of its own: what it says of being done counts at its end.
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread.id);
     let report = |text: &str| {

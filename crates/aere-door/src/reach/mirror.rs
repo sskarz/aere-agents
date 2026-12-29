@@ -462,6 +462,9 @@ fn written_by(from: &str) -> MessageFrom {
     if let Some(number) = number(from) {
         return MessageFrom::Thread { number };
     }
+    if let Some(outsider) = outsider(from) {
+        return outsider;
+    }
     match from {
         "the coordinator, forwarding your message" => MessageFrom::Forwarded { note: None },
         Entry::THREAD_UPDATES => MessageFrom::Updates {
@@ -472,13 +475,54 @@ fn written_by(from: &str) -> MessageFrom {
         "an agent's automation" => MessageFrom::Automation,
         other => {
             let name = other.strip_prefix("the coordinator of ").unwrap_or(other);
-            let name = name.strip_suffix(" (answers allowed)").unwrap_or(name);
+            // (Without the marks it can be part of the name.)
+            let (name, may_answer) = match without_allowed(name) {
+                (quoted, true) if quoted.ends_with('\u{201D}') => (quoted, true),
+                _ => (name, false),
+            };
             let name = name.trim_matches(['\u{201C}', '\u{201D}']);
             MessageFrom::OtherProject {
                 name: one_line(name, 200),
+                thread: None,
+                answers: false,
+                may_answer,
             }
         }
     }
+}
+
+fn without_allowed(from: &str) -> (&str, bool) {
+    match from.strip_suffix(crate::chat::MAY_ANSWER) {
+        Some(from) => (from, true),
+        None => (from, false),
+    }
+}
+
+/// A thread of another project there, or a chat outside projects: "thread t3 of “Site” (chat-1a2b3c4d)". Its id is only that address, by
+/// which nothing here is opened.
+fn outsider(from: &str) -> Option<MessageFrom> {
+    let (from, may_answer) = without_allowed(from);
+    let (called, address) = from.strip_suffix(')')?.rsplit_once(" (")?;
+    let digits = address.strip_prefix("chat-")?;
+    if digits.len() != 8 || !digits.bytes().all(|one| one.is_ascii_hexdigit()) {
+        return None;
+    }
+    let thread = ThreadId(address.to_owned());
+    let (who, name) = called.strip_suffix('\u{201D}')?.split_once('\u{201C}')?;
+    if who == "the chat " {
+        let title = one_line(name, 200);
+        return Some(MessageFrom::OtherChat { title, thread });
+    }
+    Some(MessageFrom::OtherThread {
+        number: who
+            .strip_prefix("thread t")?
+            .strip_suffix(" of ")?
+            .parse()
+            .ok()?,
+        project: one_line(name, 200),
+        thread,
+        may_answer,
+    })
 }
 
 fn is_going(tool: &Tool) -> bool {

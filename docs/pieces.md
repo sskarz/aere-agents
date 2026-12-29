@@ -308,6 +308,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 - After 35. Coordinators, threads and chats outside projects write to another project's coordinator by its name and get the answer back.
 - The chat shows only the words, with "From the coordinator of “Browser”" over them. It is never the person's yes.
 - Whether a project answers others unasked is a setting; taking a permission to answer back keeps the sender's address.
+- **Built** (`crates/loft-core/src/project_tools/across.rs`, `docs/who-may.md`). Stricter here: a first message goes only to one that may do no more than the writer. Not tried with real agents yet.
 - OpenCode's instruction line names the tool too. The spec is `docs/features/project-to-project.md` in aere-browser.
 
 ### 37. Agents that set themselves up: `crates/loft-core`, `crates/loft-ui`

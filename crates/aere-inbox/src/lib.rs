@@ -7,7 +7,8 @@
 //!   chat. While nobody has written there yet, the cards are kept for the person's first message.
 //! - **The coordinator's agent gets notes**, one line for each event and never a transcript, with the threads' words marked as data.
 //!   Those that come close together go as one message, only while the coordinator is free, after the other threads at work, and only so
-//!   often without a word from the person: [`MAX_WITHOUT_PERSON`] times, or twice for each thread there is something to say about.
+//!   often without a word from the person: [`MAX_WITHOUT_PERSON`] times, or twice for each thread there is something to say about. What
+//!   comes along with one of those ([`SAME_ROUND`]) isn't counted, [`MAX_ALONG`] times for each thread.
 //! - **The person hears once, when the work is done.** While other threads work, what the coordinator writes to a note is folded into the
 //!   note's line, and the note says how things stand, as facts. What they still have to hear then ([`TELLS_AFTER`] at most, while they
 //!   are here) is told with the last note, or by unfolding what the coordinator wrote last. A thread that failed or is stuck is told at
@@ -73,12 +74,12 @@ pub use ask::{Chat, NOT_ALL, Press, Reply, Settled, Wants, ask_person_answer};
 pub use away::{AwayLine, AwayPart, Piece, Standing, time_away};
 pub use forward::NotForwarded;
 pub use inbox::{
-    Before, Chance, Do, Event, GATHERS, Inbox, MAX_CARDS, MAX_REPORTS, MAX_WAIT_FOR_ITS_OWN,
-    MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, Outlook, QUIET, REPORT_CHARACTERS,
-    REPORTS_PER_MINUTE, Report, Reported, SAME_ROUND, Shown, Step, TELLS_AFTER, THEY_WAIT, TurnEnd,
-    Typed, Unreadable,
+    Before, Chance, Do, Event, GATHERS, Inbox, MAX_ALONG, MAX_CARDS, MAX_REPORTS,
+    MAX_WAIT_FOR_ITS_OWN, MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, Outlook, QUIET,
+    REPORT_CHARACTERS, REPORTS_PER_MINUTE, Report, Reported, SAME_ROUND, Shown, Step, TELLS_AFTER,
+    THEY_WAIT, TurnEnd, Typed, Unreadable,
 };
-pub use note::{MAX_NOTES, MAX_REPORT_NOTES, NOTE_CHARACTERS, Origin};
+pub use note::{MAX_NOTES, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, NOTE_CHARACTERS, Origin};
 pub use phrase::{Phrase, PhraseInput};
 pub use separation::{Separation, StartedBy, separation};
 pub use source::{ANSWER_SOURCE, ANSWERS_SWITCH, Source};

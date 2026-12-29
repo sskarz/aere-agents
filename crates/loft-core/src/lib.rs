@@ -327,7 +327,7 @@ pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use pages::Installed;
-pub use turns::{TurnRules, memory::is_short_of_memory};
+pub use turns::TurnRules;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -380,6 +380,8 @@ pub struct Core {
     starting_threads: Mutex<()>,
     /// Which turns may run now, and which wait.
     turns: Arc<turns::Turns>,
+    /// Lists of threads look into this many copies at once, together.
+    git_looks: Arc<tokio::sync::Semaphore>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -679,6 +681,7 @@ impl Core {
             servers: Default::default(),
             starting_threads: Mutex::default(),
             turns: Arc::new(turns::Turns::new(opts.turns.clone())),
+            git_looks: Arc::new(tokio::sync::Semaphore::new(project_tools::LOOKS_AT_ONCE)),
             deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
