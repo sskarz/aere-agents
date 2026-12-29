@@ -26,7 +26,7 @@ use serde::Deserialize as _;
 /// How many threads the line about what the person missed names before "+5 more".
 const AWAY_PARTS: usize = 3;
 /// A title on a card, and a permission's words, at the longest. The engine keeps them shorter.
-const TITLE_CHARACTERS: usize = 200;
+pub(super) const TITLE_CHARACTERS: usize = 200;
 const TOOL_CHARACTERS: usize = 400;
 /// More lines than these are run together.
 const MOST_LINES: usize = 12;
@@ -36,7 +36,7 @@ fn plain_id(id: Id) -> String {
     uuid::Uuid::from(id).to_string()
 }
 
-fn one_line(text: &str, most: usize) -> String {
+pub(super) fn one_line(text: &str, most: usize) -> String {
     crate::command_text::words_on_a_line(text, most)
         .trim()
         .to_owned()
@@ -203,7 +203,7 @@ fn who(store: &AppStore, thread: &ThreadId, then: &str, after: &str) -> Who {
 }
 
 /// An agent's words as they were written, but not so many lines that the start is pushed out of sight.
-fn in_sight(text: &str) -> String {
+pub(super) fn in_sight(text: &str) -> String {
     let text = crate::command_text::words(text);
     match text.lines().count() > MOST_LINES {
         true => text.lines().collect::<Vec<_>>().join(" "),
@@ -299,6 +299,9 @@ pub(crate) fn render(
                 how => format!("{}. ", one_line(how, 80)),
             };
             line(who, &format!("{how}{}", text.trim()))
+        }
+        Ok(CardKind::Plan { items }) => {
+            super::plan::render(thread, store, state, model, item, &items, p, cx)
         }
         Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
             super::artifact::chat_card(artifact, item, store, p)

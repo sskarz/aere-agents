@@ -3274,6 +3274,39 @@ impl AppStore {
         });
     }
 
+    /// The person starts what is on a plan's card in `chat`: one `step`, or all.
+    pub(crate) fn start_planned(
+        &mut self,
+        chat: Entity<ThreadState>,
+        project_id: ProjectId,
+        card: ItemId,
+        step: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed = (card.clone(), step);
+        let is_new = chat.update(cx, |chat, cx| {
+            cx.notify();
+            chat.plans_starting.insert(pressed.clone())
+        });
+        if !is_new {
+            return;
+        }
+        let request = Request::StartPlanned {
+            project_id,
+            card,
+            step,
+        };
+        self.request_result(request, cx, move |store, result, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.plans_starting.remove(&pressed);
+                cx.notify();
+            });
+            if let Err(err) = result {
+                store.fail(err.message, cx);
+            }
+        });
+    }
+
     /// Nothing is left for a thread to do, or there is again: one of a project is resolved, a chat is put away.
     pub fn set_done(&mut self, thread_id: ThreadId, resolved: bool, cx: &mut Context<Self>) {
         let thread = self.workspace.thread(&thread_id);
@@ -4643,6 +4676,8 @@ pub struct ThreadState {
     pub expanded: HashMap<ItemId, bool>,
     /// The forms of questions on cards from the project's threads.
     pub(crate) card_forms: HashMap<RequestId, Entity<crate::ask::AskForm>>,
+    /// What the person pressed Start for on a plan's card, `None` for all of it, until the engine answers.
+    pub(crate) plans_starting: std::collections::HashSet<(ItemId, Option<usize>)>,
     /// Goes up when a card from the project's threads comes or changes.
     pub(crate) card_changes: usize,
     /// Reports asked for in this window (`/context`, `/usage`); not saved.
@@ -4706,6 +4741,7 @@ impl ThreadState {
             ticker: None,
             cards: Vec::new(),
             card_forms: HashMap::new(),
+            plans_starting: Default::default(),
             card_changes: 0,
             reveal: None,
             live_spawned: Default::default(),
