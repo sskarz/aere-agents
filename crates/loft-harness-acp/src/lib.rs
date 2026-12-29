@@ -456,6 +456,12 @@ impl<'a> AcpProbe<'a> {
     }
 }
 
+/// Whether a call got no answer, not even that it failed: the agent is stuck,
+/// or gone.
+fn says_nothing(err: &anyhow::Error) -> bool {
+    err.is::<std::sync::mpsc::RecvTimeoutError>() || err.is::<std::io::Error>()
+}
+
 impl Drop for AcpProbe<'_> {
     fn drop(&mut self) {
         // The agent exits when its input ends, and may leave a service of its
@@ -814,8 +820,11 @@ impl Harness for AcpHarness {
         let mut done = Vec::new();
         for (n, id) in (1..).zip(ids) {
             let session = serde_json::json!({ "sessionId": id });
-            let deleted = probe.call(n, "session/delete", session, |_| {});
-            done.push(deleted.map(|_| ()));
+            match probe.call(n, "session/delete", session, |_| {}) {
+                // It is asked for the others anew.
+                Err(err) if says_nothing(&err) => break,
+                deleted => done.push(deleted.map(|_| ())),
+            }
         }
         Ok(Some(done))
     }
@@ -1852,6 +1861,21 @@ read -r l
             let (done, sent) = ask(name, says);
             assert!(done.is_none(), "{name}");
             assert_eq!(sent, "", "{name}");
+        }
+        // It ends before it has answered them all, or any.
+        for answered in [1, 0] {
+            let fake = dir.path().join(format!("ends-{answered}"));
+            let answers = [
+                r#"echo '{"jsonrpc":"2.0","id":0,"result":{"agentCapabilities":{"sessionCapabilities":{"delete":{}}}}}'"#,
+                r#"echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#,
+            ];
+            let mut script = "#!/bin/sh\n".to_owned();
+            for answer in &answers[..=answered] {
+                script += &format!("read -r l; {answer}\n");
+            }
+            loft_config::write_program(&fake, script).unwrap();
+            let done = AcpHarness::opencode().delete_chats(&env, Some(fake), &ids);
+            assert_eq!(done.unwrap().unwrap().len(), answered);
         }
     }
 

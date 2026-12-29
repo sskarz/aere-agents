@@ -217,7 +217,7 @@ impl Core {
     }
 
     /// Whether the person deleted the chat, here or as a thread.
-    fn is_deleted_chat(&self, harness: &HarnessId, id: &str) -> CoreResult<bool> {
+    pub(crate) fn is_deleted_chat(&self, harness: &HarnessId, id: &str) -> CoreResult<bool> {
         if self.sessions_aside(harness)?.contains(id) || self.owed_by(harness).contains(id) {
             return Ok(true);
         }

@@ -138,10 +138,19 @@ impl Harness for CodexHarness {
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`codex` not found on PATH")?,
         };
-        let calls: Vec<_> = (ids.iter())
-            .map(|id| ("thread/delete", serde_json::json!({ "threadId": id })))
-            .collect();
-        let answers = app_server_calls(&binary, env, &calls)?;
+        // (However many there are.)
+        let limit = Limit::Each(CALLS_WAIT);
+        let answers = with_app_server(&binary, env, limit, |server| {
+            let mut answers = Vec::new();
+            for id in ids {
+                match server("thread/delete", serde_json::json!({ "threadId": id })) {
+                    Ok(answer) => answers.push(answer),
+                    // It is asked for the others anew.
+                    Err(_) => break,
+                }
+            }
+            Ok(answers)
+        })?;
         let said = |answer: &Result<_>, what: &str| {
             let why = answer.as_ref().err();
             why.is_some_and(|err| format!("{err}").contains(what))
@@ -540,8 +549,11 @@ fn app_server_calls(
     env: &std::collections::HashMap<String, String>,
     calls: &[(&str, serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
-    app_server_calls_within(binary, env, calls, Duration::from_secs(15))
+    app_server_calls_within(binary, env, calls, CALLS_WAIT)
 }
+
+/// How long its answers may take.
+const CALLS_WAIT: Duration = Duration::from_secs(15);
 
 /// How long the list of its plugins may take: it reads each one's files.
 const MARKETS_WAIT: Duration = Duration::from_secs(30);
@@ -552,7 +564,7 @@ fn app_server_calls_within(
     calls: &[(&str, serde_json::Value)],
     within: Duration,
 ) -> Result<Vec<Result<serde_json::Value>>> {
-    with_app_server(binary, env, within, |server| {
+    with_app_server(binary, env, Limit::All(within), |server| {
         let mut answers = Vec::new();
         for (method, params) in calls {
             match server(method, params.clone()) {
@@ -570,11 +582,20 @@ fn app_server_calls_within(
 /// error is the program's own: it said nothing in time, or is gone.
 type Call<'a> = dyn FnMut(&str, serde_json::Value) -> Result<Result<serde_json::Value>> + 'a;
 
+/// How long a `codex app-server` may take.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// For all that it is asked.
+    All(Duration),
+    /// For each answer.
+    Each(Duration),
+}
+
 /// Talk to a short-lived `codex app-server`, for `limit` at most.
 fn with_app_server<T>(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
-    limit: Duration,
+    limit: Limit,
     talk: impl FnOnce(&mut Call) -> Result<T>,
 ) -> Result<T> {
     use std::io::Write as _;
@@ -592,8 +613,13 @@ fn with_app_server<T>(
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
     let rx = answers(stdout);
-    let deadline = std::time::Instant::now() + limit;
+    let (Limit::All(within) | Limit::Each(within)) = limit;
+    let in_all = std::time::Instant::now() + within;
     let wait_for = |id: u64| -> Result<serde_json::Value> {
+        let deadline = match limit {
+            Limit::All(_) => in_all,
+            Limit::Each(within) => std::time::Instant::now() + within,
+        };
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let v = rx
@@ -1521,6 +1547,20 @@ read -r l
         }
         let old = r#""error":{"code":-32600,"message":"Invalid request: unknown variant `thread/delete`"}"#;
         assert!(ask("old", [old; 3]).0.is_none());
+        // It ends before it has answered them all, or any.
+        let ends = r#""result":{}}'; exit; echo '{"#;
+        let (some, sent) = ask("some", [r#""result":{}"#, ends, fails]);
+        assert_eq!((some.unwrap().len(), sent.lines().count()), (2, 2));
+        let fake = dir.path().join("none");
+        let script =
+            "#!/bin/sh\nread -r l; echo '{\"id\":1,\"result\":{}}'; read -r l; read -r l\n";
+        loft_config::write_program(&fake, script).unwrap();
+        let none = CodexHarness.delete_chats(&env, Some(fake), &ids).unwrap();
+        assert!(none.unwrap().is_empty());
+        // Without a hello it hasn't started.
+        let fake = dir.path().join("broken");
+        loft_config::write_program(&fake, "#!/bin/sh\n").unwrap();
+        assert!(CodexHarness.delete_chats(&env, Some(fake), &ids).is_err());
     }
 
     #[test]

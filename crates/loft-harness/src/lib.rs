@@ -579,7 +579,8 @@ pub trait Harness: Send + Sync + 'static {
     /// Have the agent delete its own copies of chats (`native_session_id`),
     /// through what it has for that: its files are never touched. Blocking
     /// (starts the CLI once). For each whether it did, also when it had none
-    /// any more. `Ok(None)`: it can't delete chats.
+    /// any more: fewer, if it stopped answering at the next one. `Ok(None)`:
+    /// it can't delete chats.
     fn delete_chats(
         &self,
         _env: &HashMap<String, String>,
