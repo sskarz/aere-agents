@@ -1770,6 +1770,9 @@ pub enum MediaFound {
         kind: MediaKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<(u32, u32)>,
+        /// Another number once the file was written again.
+        #[serde(default)]
+        version: u64,
     },
     /// A video or sound on the web, of which nothing was loaded.
     Web {

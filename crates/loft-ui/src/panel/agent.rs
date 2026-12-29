@@ -101,7 +101,7 @@ impl Render for AgentView {
             let stale = self.report.as_ref().is_none_or(|(t, _)| *t != text);
             if stale {
                 let md = cx.new(|cx| {
-                    TextViewState::markdown(&crate::items::sized_images(&text), cx).selectable(true)
+                    TextViewState::markdown(&crate::media::set_apart(&text), cx).selectable(true)
                 });
                 self.report = Some((text, md));
             }

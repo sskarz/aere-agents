@@ -339,7 +339,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `refresh_pull_request` | no | yes | |
 | `pull_request_details` | no | yes | |
 | `look_up_pulls` | no | yes | Elsewhere: those of the chat's own repository, and those whose address stands in one of its answers |
-| `find_media` | no | yes | It may ask the web for one picture, by the rules of `docs/network.md`. Elsewhere: files as for `read_path` |
+| `find_media` | no | yes | It may ask the web for one picture, by the rules of `docs/network.md`. Whoever has the person's own key says themselves that the person pressed it or typed its address, a paired browser too. Elsewhere: files as for `read_path` |
 | `list_issues` | no | yes | |
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |

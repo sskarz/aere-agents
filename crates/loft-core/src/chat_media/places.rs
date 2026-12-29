@@ -4,7 +4,8 @@
 
 use super::format::{self, Format};
 use loft_protocol::{MediaFound, MediaKind};
-use std::path::{Component, Path, PathBuf};
+use std::io::{Read as _, Seek as _};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 pub(super) struct Places {
     /// What a path that isn't whole is from.
@@ -57,8 +58,53 @@ fn is_the_persons(folder: &Path, home: &Path) -> bool {
         || folder.parent() == Some(home) && OWN.iter().any(|name| folder.ends_with(name))
 }
 
+/// The other computer that `path` is on. (Only Windows has such paths: it connects there with the person's sign-in as soon as somebody
+/// looks.)
+fn share(path: &Path) -> Option<Prefix<'_>> {
+    let Some(Component::Prefix(start)) = path.components().next() else {
+        return None;
+    };
+    let is_disk = matches!(start.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+    (!is_disk).then(|| start.kind())
+}
+
+/// Whether a link on the way to `path` leads to a place for which `is_far` holds. None is followed there.
+pub(super) fn leads_far(path: &Path, is_far: impl Fn(&Path) -> bool) -> bool {
+    const MOST_LINKS: usize = 40;
+    let mut links = 0;
+    let mut left: Vec<PathBuf> = path.components().map(|c| c.as_os_str().into()).collect();
+    left.reverse();
+    let mut here = PathBuf::new();
+    while let Some(part) = left.pop() {
+        if part.as_os_str() == ".." {
+            here.pop();
+            continue;
+        }
+        let next = here.join(&part);
+        if is_far(&next) {
+            return true;
+        }
+        let Ok(to) = std::fs::read_link(&next) else {
+            here = next;
+            continue;
+        };
+        links += 1;
+        if links > MOST_LINKS || is_far(&to) {
+            return true;
+        }
+        if to.is_absolute() {
+            here = PathBuf::new();
+        }
+        left.extend(to.components().rev().map(|c| PathBuf::from(c.as_os_str())));
+    }
+    false
+}
+
 /// The ways `target` can be meant: agents write "My%20Folder" and "My Folder".
+///
+/// None of them is on another computer, unless the chat works there.
 pub(super) fn spellings(target: &str, base: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let is_here = |path: &PathBuf| share(path).is_none_or(|there| share(base) == Some(there));
     let path = |text: &str| -> Option<PathBuf> {
         let path = match text.strip_prefix("~/") {
             Some(rest) => home?.join(rest),
@@ -78,6 +124,7 @@ pub(super) fn spellings(target: &str, base: &Path, home: Option<&Path>) -> Vec<P
         return url
             .and_then(|url| url.to_file_path().ok())
             .map(|path| plain(&path))
+            .filter(is_here)
             .into_iter()
             .collect();
     }
@@ -88,6 +135,7 @@ pub(super) fn spellings(target: &str, base: &Path, home: Option<&Path>) -> Vec<P
     {
         all.push(other);
     }
+    all.retain(is_here);
     all
 }
 
@@ -115,14 +163,20 @@ impl Places {
         }))
         .cloned()
         .collect();
-        let mut is_gone = false;
-        for path in spellings(target, &self.base, self.home.as_deref()) {
+        let all = spellings(target, &self.base, self.home.as_deref());
+        // Nothing that a press could bring.
+        let mut is_gone = all.is_empty();
+        let is_far =
+            |path: &Path| share(path).is_some_and(|there| share(&self.base) != Some(there));
+        for path in all {
             let is_allowed = may(&path);
             let all: [&[PathBuf]; 4] = [&own, &folders, &self.temporary, &temporary];
             if !is_allowed && !is_in(&path, &all) {
                 continue;
             }
-            let Ok(file) = loft_config::canonicalize(&path) else {
+            let file = (!cfg!(windows) || !leads_far(&path, is_far))
+                .then(|| loft_config::canonicalize(&path).ok());
+            let Some(file) = file.flatten() else {
                 is_gone = true;
                 continue;
             };
@@ -137,10 +191,10 @@ impl Places {
             if !about.is_file() || (!is_allowed && is_temporary && !self.is_ours(&about)) {
                 return MediaFound::Missing;
             }
-            if !is_allowed && is_far(&about) {
+            if !is_allowed && is_in_the_cloud(&about) {
                 return MediaFound::Asks;
             }
-            return found(&file, &path);
+            return found(&file);
         }
         if is_gone {
             MediaFound::Missing
@@ -165,46 +219,68 @@ impl Places {
 
 /// Only in iCloud: reading it would bring it here.
 #[cfg(target_os = "macos")]
-fn is_far(about: &std::fs::Metadata) -> bool {
+fn is_in_the_cloud(about: &std::fs::Metadata) -> bool {
     const DATALESS: u32 = 0x4000_0000;
     std::os::macos::fs::MetadataExt::st_flags(about) & DATALESS != 0
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_far(_: &std::fs::Metadata) -> bool {
+fn is_in_the_cloud(_: &std::fs::Metadata) -> bool {
     false
 }
 
-/// What `file` is, which the agent wrote as `named`.
-pub(super) fn found(file: &Path, named: &Path) -> MediaFound {
-    use std::io::Read as _;
+/// What `file` is: by the ending of its own name, not of the one the agent wrote (`film.mp4` can lead to a program), and by its first
+/// bytes. It may be handed to the program that opens such files.
+pub(super) fn found(file: &Path) -> MediaFound {
     let path = file.to_string_lossy().into_owned();
-    let of_name = |path: &Path| Format::of_name(&path.to_string_lossy());
-    let format = match of_name(file).or_else(|| of_name(named)) {
-        Some(format) if format.is_shown() => format,
-        _ => return MediaFound::Other { path },
+    let named = Format::of_name(&path).filter(|format| format.is_shown());
+    let Some(kind) = named.map(Format::kind) else {
+        return MediaFound::Other { path };
     };
-    let mut size = None;
-    if format.kind() == MediaKind::Picture {
-        // (Its first bytes say what it really is, and how large.)
-        let mut bytes = Vec::new();
-        let read =
-            std::fs::File::open(file).and_then(|open| open.take(MOST_READ).read_to_end(&mut bytes));
-        let real = Format::of_bytes(&bytes).filter(|real| real.kind() == MediaKind::Picture);
-        size = read
-            .ok()
-            .and(real)
-            .and_then(|real| format::size(real, &bytes));
+    let Some((real, size, version)) = look_into(file) else {
+        return MediaFound::Missing;
+    };
+    if kind == MediaKind::Picture {
         if size.is_none() {
             return MediaFound::Missing;
         }
+    } else if real.is_none_or(|real| real.kind() == MediaKind::Picture) {
+        // (Whether it is a sound or a video, both begin alike.)
+        return MediaFound::Other { path };
     }
     MediaFound::File {
         path,
-        kind: format.kind(),
+        kind,
         size,
+        version,
     }
 }
 
-/// More of a picture's file isn't read.
+/// What a file's first bytes say it is, a picture's size, and which version of it this is.
+type Seen = (Option<Format>, Option<(u32, u32)>, u64);
+
+fn look_into(file: &Path) -> Option<Seen> {
+    let mut open = std::fs::File::open(file).ok()?;
+    let about = open.metadata().ok()?;
+    let mut start = Vec::new();
+    (&mut open).take(512).read_to_end(&mut start).ok()?;
+    open.rewind().ok()?;
+    let real = Format::of_bytes(&start);
+    let is_picture = |real: &Format| real.kind() == MediaKind::Picture;
+    let size = real
+        .filter(is_picture)
+        .filter(|_| about.len() <= MOST_READ)
+        .and_then(|real| format::size_in(real, std::io::BufReader::new(open)));
+    Some((real, size, version(&about)))
+}
+
+/// Another one once it was written again.
+pub(super) fn version(about: &std::fs::Metadata) -> u64 {
+    let written = about.modified().ok();
+    let since = written.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    let at = since.map_or(0, |since| since.as_nanos() as u64);
+    at ^ about.len().rotate_left(40)
+}
+
+/// A larger picture isn't opened.
 const MOST_READ: u64 = 100 * 1024 * 1024;

@@ -1092,8 +1092,10 @@ impl Core {
                 thread_id,
                 target,
                 pressed,
+                typed,
             } => {
-                let found = self.find_media(&thread_id, &target, pressed).await?;
+                let said = crate::Said { pressed, typed };
+                let found = self.find_media(&thread_id, &target, said).await?;
                 let core = self.clone();
                 // Nothing is said of a file that this browser can't read.
                 let found = tokio::task::spawn_blocking(move || match &found {

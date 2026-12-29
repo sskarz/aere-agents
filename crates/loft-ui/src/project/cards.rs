@@ -342,7 +342,7 @@ pub(crate) fn render(
             super::artifact::chat_card(artifact, item, store, p)
         }
         _ => quiet(p)
-            .child(crate::command_text::words(words))
+            .child(div().min_w_0().child(crate::command_text::words(words)))
             .into_any_element(),
     }
 }

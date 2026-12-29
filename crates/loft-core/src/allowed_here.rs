@@ -266,7 +266,10 @@ impl Core {
             _ => return Ok(None),
         };
         let project = self.project(&thread.project_id)?;
-        let roots = roots(&[&project.root_path, &thread.cwd], std::env::home_dir());
+        let roots = roots(
+            &[&project.root_path, &thread.cwd],
+            self.opts().persons_home.clone(),
+        );
         let private = self.opts().paths.as_ref().map(|p| p.private_dir());
         let private = private.and_then(|dir| resolved(&dir));
         let is_change = what == Allowed::Edit;

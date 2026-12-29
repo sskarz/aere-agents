@@ -39,6 +39,7 @@ mod issue_picker;
 mod items;
 mod just_came;
 pub mod keymap;
+mod media;
 mod mode_menu;
 mod model_picker;
 mod named;

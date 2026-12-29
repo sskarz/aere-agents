@@ -207,10 +207,25 @@ impl Asset for Decoded {
     }
 }
 
+thread_local! {
+    static VERSIONS: std::cell::RefCell<HashMap<std::path::PathBuf, u64>> = Default::default();
+}
+
+/// The file at `path` is this version of it: one that was written again is
+/// read again.
+pub(crate) fn is_version(path: &std::path::Path, version: u64) {
+    VERSIONS.with_borrow_mut(|all| all.insert(path.to_path_buf(), version));
+}
+
+pub(crate) fn version(path: &std::path::Path) -> u64 {
+    VERSIONS.with_borrow(|all| all.get(path).copied().unwrap_or_default())
+}
+
 /// The picture file at `path` on this computer, read and decoded off the main
 /// thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file(path: std::path::PathBuf) -> ImageSource {
+    let path = (version(&path), path);
     ImageSource::Custom(Arc::new(move |window, cx| {
         shown::<DecodedFile>(&path, window, cx)
     }))
@@ -221,11 +236,11 @@ enum DecodedFile {}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Asset for DecodedFile {
-    type Source = std::path::PathBuf;
+    type Source = (u64, std::path::PathBuf);
     type Output = Decoding;
 
     fn load(
-        path: std::path::PathBuf,
+        (_, path): (u64, std::path::PathBuf),
         cx: &mut App,
     ) -> impl Future<Output = Decoding> + Send + 'static {
         let svg = cx.svg_renderer();

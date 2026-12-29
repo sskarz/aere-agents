@@ -67,8 +67,9 @@ fn is_card(item: &loft_protocol::Item) -> bool {
 /// What of a turn's `work` stays in view while it is folded under "Worked
 /// for …": what the user said along the way (a steer is part of the
 /// conversation, not of the agent's work), agents still at work, views
-/// the agent drew (they are part of its answer, not a step towards it), and
-/// what came from the project's threads meanwhile.
+/// the agent drew (they are part of its answer, not a step towards it),
+/// what the user answered to its questions, and what came from the
+/// project's threads meanwhile.
 fn shown_when_folded(
     items: &[loft_protocol::Item],
     work: &[usize],
@@ -78,7 +79,12 @@ fn shown_when_folded(
         .copied()
         .filter(|&i| {
             let item = &items[i];
-            is_said(item) || is_card(item) || crate::view::is_view(item) || still_running(i)
+            let is_asked = crate::ask::is_question(item);
+            is_said(item)
+                || is_card(item)
+                || is_asked
+                || crate::view::is_view(item)
+                || still_running(i)
         })
         .collect()
 }
@@ -171,6 +177,14 @@ mod steer_tests {
         // An agent still running stays too, in order.
         assert_eq!(shown_when_folded(&items, &work, |i| i == 3), [2, 3]);
         assert!(shown_when_folded(&items, &[1, 3], |_| false).is_empty());
+        // And what they answered to a question.
+        let mut asked = items.clone();
+        asked[3].body = serde_json::from_value(serde_json::json!({
+            "kind": "tool_call", "tool": "AskUserQuestion", "tool_kind": "other", "title": "", "input": {},
+            "output": null, "is_error": false,
+        }))
+        .unwrap();
+        assert_eq!(shown_when_folded(&asked, &[1, 3], |_| false), [3]);
     }
 
     #[test]
@@ -4839,6 +4853,8 @@ pub struct ThreadState {
     pub markdown: HashMap<ItemId, Entity<TextViewState>>,
     /// What the answers name, as links.
     pub(crate) named: HashMap<ItemId, crate::named::Made>,
+    /// The pictures, videos and sounds the answers name.
+    pub(crate) media: crate::media::Shelf,
     /// The views agents drew (`show_ui`, ADR-0018): each one's page, and
     /// the watch kept on its height.
     views: HashMap<ItemId, (crate::view::Shown, gpui_kit::Subscription)>,
@@ -4936,6 +4952,7 @@ impl ThreadState {
             scroller,
             markdown: HashMap::new(),
             named: HashMap::new(),
+            media: Default::default(),
             views: HashMap::new(),
             expanded: HashMap::new(),
             now_line: NowLine::default(),
@@ -5191,6 +5208,25 @@ impl ThreadState {
             }
         });
         cx.notify();
+    }
+
+    /// What the answers call `target` takes another room.
+    pub(crate) fn media_changed_size(&mut self, target: &str, cx: &mut Context<Self>) {
+        let Some(model) = &self.model else {
+            return;
+        };
+        // (An address in HTML has its signs written out.)
+        let names = |item: &&loft_protocol::Item| {
+            matches!(&item.body, ItemBody::AssistantMessage { text }
+            if text.contains(target) || text.contains("<img") && text.replace("&amp;", "&").replace("&quot;", "\"").contains(target))
+        };
+        let items = model.items.iter().filter(names);
+        let rows: Vec<_> = items.filter_map(|i| self.row_of_item(&i.id)).collect();
+        self.scroller.update(cx, |s, cx| {
+            for row in rows {
+                s.remeasure_items(row..row + 1, cx);
+            }
+        });
     }
 
     /// Scroll to a message: now if it's loaded, else once it is.
@@ -5902,6 +5938,11 @@ impl ThreadState {
                     self.sync_markdown(&item.id, &item.body, cx);
                 }
                 self.sync_view(item, cx);
+                if item.status != ItemStatus::InProgress
+                    && crate::media::may_bring_files(&item.body)
+                {
+                    self.media.may_have_changed();
+                }
                 if is_card(item) {
                     self.cards_changed(cx);
                 }
@@ -5928,6 +5969,10 @@ impl ThreadState {
         // A turn's changes came in: its card appears under it.
         if let Event::TurnUpdated { turn } = &env.event {
             self.remeasure_turn_footer(&turn.id, cx);
+            // (What runs beside its steps can have written files too.)
+            if turn.status.is_terminal() {
+                self.media.may_have_changed();
+            }
         }
         cx.notify();
     }
@@ -6184,7 +6229,7 @@ impl ThreadState {
             return;
         };
         if let Some(md) = self.markdown.get(item) {
-            let text = crate::items::sized_images(&text).into_owned();
+            let text = crate::media::set_apart(&text).into_owned();
             md.update(cx, |md, cx| {
                 // Set to something else first: the same text is no change.
                 md.set_text("", cx);
@@ -6202,7 +6247,7 @@ impl ThreadState {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let text = &*crate::items::sized_images(text);
+        let text = &*crate::media::set_apart(text);
         match markdown.get(id) {
             Some(md) => md.update(cx, |md, cx| md.set_text(text, cx)),
             None => {

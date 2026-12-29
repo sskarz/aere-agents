@@ -1261,11 +1261,14 @@ pub enum Request {
     /// What the chat may show for a picture, video or sound that its agent
     /// named as `target`: a file, or an address on the web, which this may
     /// load from there (`Response::Media`). `pressed`: the person pressed it.
+    /// `typed`: they typed this very address in the chat's message box.
     FindMedia {
         thread_id: ThreadId,
         target: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pressed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
     },
     /// Open GitHub issues for `project_id`'s repository (`Response::Issues`).
     ListIssues {

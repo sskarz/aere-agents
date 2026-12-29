@@ -3114,6 +3114,9 @@ impl WorkspaceView {
             }
         }
         let images = self.attachments.remove(thread_id).unwrap_or_default();
+        self.store.update(cx, |store, cx| {
+            crate::media::typed(store, thread_id, &typed, cx);
+        });
         self.fill_box(thread_id, composer, "", window, cx);
         let message = crate::store::Outgoing::new(text, images);
         self.cue.update(cx, |cue, cx| cue.sent(cx));
@@ -3420,6 +3423,7 @@ impl WorkspaceView {
         let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
             return;
         };
+        crate::media::offered(&self.store, thread_id, text, cx);
         let composer = self.composer_for(&thread, window, cx);
         composer.update(cx, |c, cx| {
             let current = c.value().to_string();
@@ -5051,6 +5055,8 @@ impl WorkspaceView {
             && let Some(draft) = draft
             && composer.read(cx).value().is_empty()
         {
+            let id = thread.read(cx).id.clone();
+            crate::media::offered(&self.store, &id, &draft, cx);
             composer.update(cx, |c, cx| c.set_value(draft, window, cx));
         }
         if thread.read(cx).model.is_some() {

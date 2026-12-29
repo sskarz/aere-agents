@@ -1040,3 +1040,6 @@ mod earlier_chats;
 mod header;
 #[path = "pay_tests.rs"]
 mod pay;
+
+#[path = "media/window_tests.rs"]
+mod media;

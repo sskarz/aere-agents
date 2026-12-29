@@ -36,6 +36,11 @@ use web_time::Instant;
 pub(crate) const QUESTION_TOOL: &str = "AskUserQuestion";
 pub(crate) const PLAN_TOOL: &str = "ExitPlanMode";
 
+/// Whether `item` is a question to the person, and what they answered.
+pub(crate) fn is_question(item: &Item) -> bool {
+    matches!(&item.body, ItemBody::ToolCall { tool, .. } if tool == QUESTION_TOOL)
+}
+
 /// A request answered through a form rather than approval buttons.
 pub(crate) fn is_form(req: &RuntimeRequest) -> bool {
     matches!(

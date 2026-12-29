@@ -60,33 +60,18 @@ fn on_another_computer(path: &std::path::Path, cwd: &std::path::Path) -> bool {
     there.is_some() && there != prefix(cwd)
 }
 
-/// Where Markdown images in a reply come from: files on this Mac load
-/// from disk (see [`local_image_path`]); nothing is loaded from the web.
-pub(crate) fn local_images(
-    cwd: String,
-    thread: Option<loft_protocol::ThreadId>,
-) -> impl Fn(&gpui_kit::SharedUri) -> gpui_kit::ImageSource + Send + Sync + 'static {
-    move |uri: &gpui_kit::SharedUri| match local_image_path(uri.as_ref(), &cwd) {
-        // From this computer's disk, or through the daemon in a browser or
-        // a window on another computer.
-        Some(path) => crate::host::image_or_blank(&path, thread.as_ref()),
-        // What an agent says never makes the app fetch an address by itself.
-        None => crate::host::blank_image(),
-    }
-}
-
 /// Width ÷ height of the image file at `path`, read from its header
 /// (cached).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
     thread_local! {
-        static RATIOS: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<f32>>> =
+        static RATIOS: std::cell::RefCell<std::collections::HashMap<(u64, std::path::PathBuf), Option<f32>>> =
             Default::default();
     }
     RATIOS.with(|cache| {
         *cache
             .borrow_mut()
-            .entry(path.to_path_buf())
+            .entry((crate::pictures::version(path), path.to_path_buf()))
             .or_insert_with(|| {
                 // Opening a pipe would wait for its other end.
                 std::fs::metadata(path).ok().filter(|file| file.is_file())?;
@@ -96,77 +81,21 @@ pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
     })
 }
 
-/// An image that stands as a block of its own in a reply.
-struct ReplyImage {
-    src: String,
-    alt: String,
-}
-
-const REPLY_IMAGE_NODE: &str = "reply-image";
-
-/// The `src` and `alt` of a lone `<img …>` tag.
-fn parse_img_tag(html: &str) -> Option<ReplyImage> {
-    let tag = html.trim();
-    let lower = tag.to_ascii_lowercase();
-    if !lower.starts_with("<img") || !tag.ends_with('>') || tag[1..].contains('<') {
-        return None;
-    }
-    let attr = |name: &str| -> Option<String> {
-        let at = lower.find(&format!(" {name}="))? + name.len() + 2;
-        let rest = &tag[at..];
-        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let end = rest[1..].find(quote)?;
-        Some(rest[1..1 + end].to_string())
-    };
-    let src = attr("src").filter(|s| !s.is_empty())?;
-    let alt = attr("alt").unwrap_or_default().replace("&quot;", "\"");
-    Some(ReplyImage { src, alt })
-}
-
-/// A block that is just one image: an HTML block holding an `<img>`, or a
-/// paragraph whose only content is one.
-fn reply_image_block(node: &gpui_kit::component::text::markdown_ast::Node) -> Option<ReplyImage> {
-    use gpui_kit::component::text::markdown_ast::Node;
-    match node {
-        Node::Html(html) => parse_img_tag(&html.value),
-        Node::Paragraph(para) => {
-            let mut found = None;
-            for child in &para.children {
-                match child {
-                    Node::Html(html) if found.is_none() => {
-                        found = Some(parse_img_tag(&html.value)?)
-                    }
-                    Node::Break(_) => {}
-                    Node::Text(t) if t.value.trim().is_empty() => {}
-                    _ => return None,
-                }
-            }
-            found
-        }
-        _ => None,
-    }
-}
-
-/// A reply's Markdown view: local images load from disk, an image on its
-/// own is drawn by us so it can be clicked for a large preview and
-/// right-clicked to copy or save, and a file's path in backticks is a link
-/// that opens the file in `thread`'s side panel.
+/// A reply's Markdown view: its pictures, videos and sounds are shown by
+/// [`crate::media`], and a file's path in backticks is a link that opens the
+/// file in `thread`'s side panel.
 pub(crate) fn reply_text_view(
     view: TextView,
     cwd: String,
     thread: Option<loft_protocol::ThreadId>,
 ) -> TextView {
-    use gpui_kit::component::menu::ContextMenuExt as _;
-    use gpui_kit::component::text::MarkdownNode;
-    let render_cwd = cwd.clone();
     // A Markdown link to a local file ([name](/abs/path:line)) opens in the
     // side panel, like the inline-code paths the FileLinks plugin makes. The
     // default handler would hand the bare path (no scheme, a `:line` suffix)
     // to the system, which can't open it (Finder error -50).
     let link_cwd = cwd.clone();
     let link_thread = thread.clone();
-    let image_thread = thread.clone();
-    let source_thread = thread.clone();
+    let view = crate::media::in_answers(view, thread.clone());
     code_blocks(view)
         .plugin(crate::file_links::FileLinks {
             cwd: cwd.clone(),
@@ -196,79 +125,9 @@ pub(crate) fn reply_text_view(
                 _ => crate::file_links::open_outside(url, cx),
             }
         })
-        .image_source(local_images(cwd, source_thread))
-        .markdown_block_parser(|node, _| {
-            let image = reply_image_block(node)?;
-            let markdown = format!("![{}]({})", image.alt, image.src);
-            Some(
-                MarkdownNode::new(REPLY_IMAGE_NODE, image)
-                    .text(markdown.clone())
-                    .markdown(markdown),
-            )
-        })
-        .markdown_block_renderer(REPLY_IMAGE_NODE, move |node, window, cx| {
-            let Some(image) = node.data::<ReplyImage>() else {
-                return div().into_any_element();
-            };
-            let p = Palette::of(cx);
-            let id = SharedString::from(format!(
-                "reply-image-{}",
-                node.source_range().map(|r| r.start).unwrap_or_default()
-            ));
-            // A video or a sound plays where it stands.
-            if let Some(path) = local_image_path(&image.src, &render_cwd)
-                && crate::video::plays(&path)
-                && !crate::windows::store_of(window, cx)
-                    .is_some_and(|s| s.read(cx).remote().is_some())
-            {
-                return crate::video::player(id, path, window, cx);
-            }
-            let w = (REPLY_IMAGE_WIDTH as f32)
-                .min((f32::from(window.viewport_size().width) - 48.).max(160.));
-            let frame = div()
-                .id(id)
-                .w(px(w))
-                .max_w_full()
-                .rounded(px(10.))
-                .overflow_hidden()
-                .border_1()
-                .border_color(p.border)
-                .cursor_pointer()
-                .child({
-                    use gpui_kit::StyledImage as _;
-                    // An explicit size in its own proportions: the image
-                    // element otherwise takes the picture's pixel height and
-                    // leaves it floating in a tall box.
-                    let ratio = local_image_path(&image.src, &render_cwd)
-                        .and_then(|path| crate::host::image_ratio(&path, image_thread.as_ref()))
-                        .unwrap_or(1.);
-                    gpui_kit::img(local_images(render_cwd.clone(), image_thread.clone())(
-                        &gpui_kit::SharedUri::from(image.src.clone()),
-                    ))
-                    .w(px(w))
-                    .max_w_full()
-                    .h(px(w / ratio))
-                    .object_fit(gpui_kit::ObjectFit::Contain)
-                });
-            match local_image_path(&image.src, &render_cwd) {
-                Some(path) => {
-                    let pic = crate::image_preview::Pic::file(path, image_thread.clone());
-                    let open = pic.clone();
-                    frame
-                        .on_click(move |_, window, cx| {
-                            crate::image_preview::open(open.clone(), window, cx)
-                        })
-                        .context_menu(crate::image_preview::menu(pic))
-                        .into_any_element()
-                }
-                None => {
-                    let url = image.src.clone();
-                    frame
-                        .on_click(move |_, _, cx| crate::file_links::open_outside(&url, cx))
-                        .into_any_element()
-                }
-            }
-        })
+        // One that still stands in the text: nothing an agent says makes the
+        // app read a file or fetch an address by itself.
+        .image_source(|_: &gpui_kit::SharedUri| crate::host::blank_image())
 }
 
 /// Tallest a code block grows before it scrolls inside itself.
@@ -304,13 +163,9 @@ pub(crate) fn code_blocks(view: TextView) -> TextView {
                         .filter(|l| !l.is_empty())
                         .map(|lang| div().text_xs().text_color(p.muted_foreground).child(lang)),
                 )
-                .child(copy_button(id, code, "Copy code", &p))
+                .child(copy_button(id, move || code.clone(), "Copy code", &p))
         })
 }
-
-/// Width images in replies are shown at (the Markdown view draws images
-/// without a size at text height).
-const REPLY_IMAGE_WIDTH: u32 = 360;
 
 /// As much of a reply that is still being written as can be read: without the
 /// link or picture its last line ends in the middle of. `[name](</a long/pa`
@@ -385,85 +240,6 @@ fn link_end(rest: &str) -> Option<usize> {
     rest[from..].find(')').map(|at| from + at)
 }
 
-/// Give each Markdown image in a reply a line of its own and a width, so
-/// it shows as a picture rather than a text-sized glyph. Code is left alone.
-pub(crate) fn sized_images(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains("![") {
-        return text.into();
-    }
-    let mut out = String::with_capacity(text.len() + 64);
-    let mut in_fence = false;
-    for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-            in_fence = !in_fence;
-            out.push_str(line);
-            continue;
-        }
-        if in_fence || !line.contains("![") {
-            out.push_str(line);
-            continue;
-        }
-        // Outside lists and quotes an image becomes a block of its own,
-        // which the reply view draws as a clickable picture. Inside them it
-        // stays in the item's text, on a line of its own.
-        let block = !nested_line(line);
-        let mut rest = line;
-        let mut in_code = false;
-        while !rest.is_empty() {
-            if rest.starts_with('`') {
-                in_code = !in_code;
-                out.push('`');
-                rest = &rest[1..];
-                continue;
-            }
-            if !in_code
-                && rest.starts_with("![")
-                && let Some(close) = rest.find("](")
-                && let Some(end) = link_end(&rest[close + 2..])
-            {
-                let alt = &rest[2..close];
-                let address = &rest[close + 2..close + 2 + end];
-                let url = match address.strip_prefix('<').and_then(|a| a.split_once('>')) {
-                    Some((url, _)) => url,
-                    None => address.split_whitespace().next().unwrap_or(""),
-                };
-                if !alt.contains(']') && !url.is_empty() {
-                    let len = out.trim_end_matches([' ', '\t']).len();
-                    out.truncate(len);
-                    if block {
-                        // A blank line before and after: an HTML block
-                        // can't interrupt a paragraph, and runs on until
-                        // a blank line.
-                        if !out.is_empty() && !out.ends_with("\n\n") {
-                            out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
-                        }
-                    } else if !out.is_empty() && !out.ends_with('\n') {
-                        out.push_str("  \n");
-                    }
-                    let alt = alt.replace('"', "&quot;");
-                    let url = url.replace('"', "%22");
-                    out.push_str(&format!(
-                        "<img src=\"{url}\" alt=\"{alt}\" width=\"{REPLY_IMAGE_WIDTH}\">"
-                    ));
-                    rest = &rest[close + 2 + end + 1..];
-                    if block {
-                        out.push_str("\n\n");
-                        rest = rest.trim_start_matches([' ', '\t']);
-                    } else if !rest.trim().is_empty() {
-                        out.push_str("  \n");
-                        rest = rest.trim_start_matches([' ', '\t']);
-                    }
-                    continue;
-                }
-            }
-            let ch = rest.chars().next().expect("non-empty");
-            out.push(ch);
-            rest = &rest[ch.len_utf8()..];
-        }
-    }
-    out.into()
-}
-
 /// A line inside a list item or a quote (indented, or starting with a
 /// marker), where a blank line would break the container.
 fn nested_line(line: &str) -> bool {
@@ -488,7 +264,7 @@ pub(crate) fn is_long_message(text: &str) -> bool {
 /// read as HTML. Code (fenced, indented, or in backticks) is left alone.
 pub(crate) fn user_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 16 + 8);
-    let mut in_fence = false;
+    let mut in_fence: Option<(u8, usize)> = None;
     // A list is open: indented lines belong to its items, not to code.
     let mut in_list = false;
     // The line before was blank, or code: an indented line after it is code.
@@ -500,9 +276,17 @@ pub(crate) fn user_markdown(text: &str) -> String {
         };
         let trimmed = body.trim_start();
         let indent = body.len() - trimmed.len();
-        let fence = indent < 4 && (trimmed.starts_with("```") || trimmed.starts_with("~~~"));
-        if fence || in_fence {
-            in_fence ^= fence;
+        let fence = crate::media::fence_of(trimmed).filter(|_| indent < 4);
+        if fence.is_some() || in_fence.is_some() {
+            in_fence = match (in_fence, fence) {
+                (None, fence) => fence,
+                (Some((mark, length)), Some((other, long)))
+                    if mark == other && long >= length && trimmed.trim_end().len() == long =>
+                {
+                    None
+                }
+                (open, _) => open,
+            };
             out.push_str(body);
             out.push_str(ending);
             code_may_start = false;
@@ -529,7 +313,13 @@ pub(crate) fn user_markdown(text: &str) -> String {
         while let Some(ch) = rest.chars().next() {
             let after = &rest[ch.len_utf8()..];
             if ch == '`' {
-                in_code = !in_code;
+                // (One that never closes begins nothing.)
+                in_code = !in_code && after.contains('`');
+            } else if ch == '!' && !in_code && after.starts_with('[') {
+                // Only agents show pictures this way.
+                out.push_str("!\\[");
+                rest = &after[1..];
+                continue;
             } else if ch == '<'
                 && !in_code
                 && after.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c))
@@ -1004,7 +794,7 @@ fn render_item_spaced(
                     let open = state.is_expanded(&fold_key, false);
                     let folded = long && !open;
                     // Markdown, as in a reply: what was pasted from one
-                    // (lists, code, pictures) looks the way it did there.
+                    // (lists, code) looks the way it did there.
                     let cwd = state
                         .model
                         .as_ref()
@@ -1016,7 +806,7 @@ fn render_item_spaced(
                         Some(md) => crate::text::view(md),
                         None => crate::text::markdown(
                             SharedString::from(format!("user-md-{}", item.id)),
-                            sized_images(&user_markdown(text)).into_owned(),
+                            user_markdown(text),
                         )
                         .selectable(true),
                     };
@@ -1092,7 +882,10 @@ fn render_item_spaced(
                                         .group_hover(group, |d| d.visible())
                                         .child(copy_button(
                                             copy_id,
-                                            sent.clone(),
+                                            {
+                                                let sent = sent.clone();
+                                                move || sent.clone()
+                                            },
                                             "Copy message",
                                             p,
                                         )),
@@ -1118,7 +911,7 @@ fn render_item_spaced(
                 None => reply_text_view(
                     crate::text::markdown(
                         SharedString::from(format!("md-{}", item.id)),
-                        sized_images(text).into_owned(),
+                        crate::media::set_apart(text).into_owned(),
                     ),
                     cwd,
                     thread_id,
@@ -1359,7 +1152,7 @@ pub(crate) fn news_line(
             Some(read) => crate::text::view(read),
             None => crate::text::markdown(
                 SharedString::from(format!("news-md-{}", item.id)),
-                sized_images(&user_markdown(text)).into_owned(),
+                user_markdown(text),
             )
             .selectable(true),
         };
@@ -3959,7 +3752,10 @@ fn render_turn_footer(
     let copy = (!reply.is_empty()).then(|| {
         copy_button(
             format!("copy-turn-{}", turn.id),
-            reply.join("\n\n"),
+            {
+                let reply = reply.join("\n\n");
+                move || crate::media::to_copy(&reply).into_owned()
+            },
             "Copy response",
             p,
         )
@@ -4109,7 +3905,7 @@ pub(crate) fn just_copied(id: &str) -> bool {
 /// A small copy-to-clipboard icon button; it shows ✓ "Copied" briefly.
 fn copy_button(
     id: String,
-    text: String,
+    text: impl Fn() -> String + 'static,
     tooltip: &'static str,
     p: &Palette,
 ) -> gpui_kit::component::button::Button {
@@ -4127,7 +3923,7 @@ fn copy_button(
         .when(copied, |b| b.text_color(p.success))
         .tooltip(if copied { "Copied" } else { tooltip })
         .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text()));
             mark_copied(key.clone(), window, cx);
         })
 }
@@ -4287,32 +4083,6 @@ mod tests {
     use loft_protocol::*;
 
     #[test]
-    fn reply_images_get_a_line_and_a_width() {
-        let out = sized_images("Here: ![Loft](/tmp/a.png) nice");
-        assert_eq!(
-            out,
-            "Here:\n\n<img src=\"/tmp/a.png\" alt=\"Loft\" width=\"360\">\n\nnice"
-        );
-        assert_eq!(
-            sized_images("**1. Loft**\n![Loft](/tmp/a.png)\n\n**2.**"),
-            "**1. Loft**\n\n<img src=\"/tmp/a.png\" alt=\"Loft\" width=\"360\">\n\n\n\n**2.**"
-        );
-        // In a list it stays in the item.
-        assert_eq!(
-            sized_images("- see ![x](/a.png)"),
-            "- see  \n<img src=\"/a.png\" alt=\"x\" width=\"360\">"
-        );
-        assert_eq!(sized_images("`![x](y)`"), "`![x](y)`");
-        assert_eq!(sized_images("```\n![x](y)\n```\n"), "```\n![x](y)\n```\n");
-        assert_eq!(sized_images("no images"), "no images");
-        // As Codex writes a path with spaces.
-        assert_eq!(
-            sized_images("![x](</my (own)/a b.png>)"),
-            sized_images("![x](/A)").replace("/A", "/my (own)/a b.png")
-        );
-    }
-
-    #[test]
     fn a_link_shows_once_it_is_whole() {
         let whole = "See [a](/b), [the \u{e4} page](</my (own) site/index.html>)";
         let shown = |upto: usize| arrived(&whole[..upto]);
@@ -4348,24 +4118,6 @@ mod tests {
         }
         let long = format!("[{}", "a".repeat(3000));
         assert_eq!(arrived(&long), long);
-    }
-
-    #[test]
-    fn lone_img_tags_parse() {
-        let img = parse_img_tag("<img src=\"/tmp/a.png\" alt=\"A &quot;b&quot;\" width=\"360\">")
-            .unwrap();
-        assert_eq!(
-            (img.src.as_str(), img.alt.as_str()),
-            ("/tmp/a.png", "A \"b\"")
-        );
-        assert!(parse_img_tag("<img alt=\"x\">").is_none());
-        assert!(parse_img_tag("<img src=\"a\"> <b>").is_none());
-        assert!(parse_img_tag("<p>hi</p>").is_none());
-        assert_eq!(local_image_path("https://x.dev/a.png", "/w"), None);
-        assert_eq!(
-            local_image_path("a.png", "/w"),
-            Some(std::path::PathBuf::from("/w/a.png"))
-        );
     }
 
     fn tool(kind: ToolKind) -> Item {

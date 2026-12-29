@@ -2,7 +2,7 @@
 use super::*;
 use crate::{CoreOptions, RemotePolicy};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{HarnessId, ItemId, MessageFrom, ProjectId, Request, Response};
+use loft_protocol::{HarnessId, ItemId, ProjectId, Request, Response};
 use loft_store::Store;
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -203,7 +203,7 @@ fn url(address: &str) -> Url {
 
 /// With nobody who allowed the site or wrote the address.
 fn by_itself(desk: &mut Desk, address: &str) -> Option<Leave> {
-    desk.leave(&url(address), || false, || false)
+    desk.leave(&url(address), || false, false)
 }
 
 #[test]
@@ -213,13 +213,13 @@ fn only_open_hosts_load_by_themselves() {
     assert_eq!(by_itself(&mut desk, open), Some(Leave::OpenHosts));
     let other = "https://a.com/x.png";
     assert_eq!(by_itself(&mut desk, other), None);
-    let site = desk.leave(&url(other), || true, || false);
+    let site = desk.leave(&url(other), || true, false);
     assert_eq!(site, Some(Leave::ItsSite));
-    let wrote = desk.leave(&url(other), || false, || true);
+    let wrote = desk.leave(&url(other), || false, true);
     assert_eq!(wrote, Some(Leave::Anywhere));
     // Not one that does something or has a key in it, whoever wrote it.
     for other in ["https://a.com/unsubscribe", "https://a.com/x.png?token=1"] {
-        assert_eq!(desk.leave(&url(other), || true, || true), None, "{other}");
+        assert_eq!(desk.leave(&url(other), || true, true), None, "{other}");
     }
 }
 
@@ -250,7 +250,7 @@ fn a_press_is_for_what_waited_then() {
 #[test]
 fn a_place_and_all_places_have_a_limit() {
     let mut desk = Desk::default();
-    let mut ask = |address: &str| desk.leave(&url(address), || true, || false).is_some();
+    let mut ask = |address: &str| desk.leave(&url(address), || true, false).is_some();
     // However many hosts a site has.
     for n in 0..12 {
         assert_eq!(ask(&format!("https://h{n}.a.com/x.png")), n < 8, "{n}");
@@ -303,6 +303,8 @@ fn what_stood_in_a_page_that_the_agent_got() {
 
 // MARK: - Files
 
+const FILM: &[u8] = b"\0\0\0\x20ftypisom";
+
 fn wrote(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let file = dir.join(name);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -324,7 +326,9 @@ fn files_show_from_the_chats_own_places() {
     };
     wrote(&work, "a b.png", &png(3, 2));
     wrote(&work, "broken.png", b"\x89PNG");
-    wrote(&work, "film.MP4", b"");
+    wrote(&work, "film.MP4", FILM);
+    wrote(&work, "sound.m4a", FILM);
+    wrote(&work, "script.mp4", b"#!/bin/sh\n");
     wrote(&work, "notes.txt", b"");
     wrote(&work, "new.heic", b"");
     wrote(&top, "tmp/t.png", &png(1, 1));
@@ -335,6 +339,7 @@ fn files_show_from_the_chats_own_places() {
         path: file.to_string_lossy().into_owned(),
         kind: MediaKind::Picture,
         size: Some(size),
+        version: places::version(&file.metadata().unwrap()),
     };
     let ab = picture(work.join("a b.png"), (3, 2));
     for spelled in ["a b.png", "a%20b.png", "./x/../a b.png", "~/work/a b.png"] {
@@ -357,40 +362,74 @@ fn files_show_from_the_chats_own_places() {
         ),
         "{film:?}"
     );
-    for other in ["notes.txt", "new.heic"] {
+    assert!(matches!(
+        find("sound.m4a"),
+        MediaFound::File {
+            kind: MediaKind::Audio,
+            ..
+        }
+    ));
+    for other in ["notes.txt", "new.heic", "script.mp4"] {
         assert!(matches!(find(other), MediaFound::Other { .. }), "{other}");
     }
-    let temporary = top.join("tmp/t.png");
+    let temporary = top.join("tmp").join("t.png");
     assert_eq!(
         find(&temporary.to_string_lossy()),
         picture(temporary, (1, 1))
     );
 
     // Outside nobody looks, not even whether it is there.
-    for outside in [
-        "../far.png",
-        "../not there.png",
-        "~/far.png",
-        "mailto:a",
-        "",
-    ] {
+    for outside in ["../far.png", "../not there.png", "~/far.png"] {
         assert_eq!(find(outside), MediaFound::Asks, "{outside}");
+    }
+    // No file's name: a press would bring nothing.
+    for not in ["mailto:a", "sandbox:/mnt/data/a.png", "ftp://a.com/a.png"] {
+        assert_eq!(find(not), MediaFound::Missing, "{not}");
     }
     let once = near.find("../far.png", |path| path == far);
     assert_eq!(once, picture(far, (1, 1)));
     // The whole home folder, one it is in, or one of the person's own is no chat's place.
-    wrote(&home, "Documents/d.png", &png(1, 1));
-    for (folder, file) in [
-        (home.clone(), "~/far.png"),
-        (top.clone(), "~/far.png"),
-        (home.join("Documents"), "~/Documents/d.png"),
-    ] {
+    for (folder, file) in [(home.clone(), "~/far.png"), (top.clone(), "~/far.png")] {
         assert_eq!(
             places(&[&folder]).find(file, |_| false),
             MediaFound::Asks,
             "{file}"
         );
     }
+    for own in [
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Pictures",
+        "Movies",
+        "Videos",
+        "Music",
+        "Library",
+    ] {
+        wrote(&home, &format!("{own}/x/d.png"), &png(1, 1));
+        let file = format!("~/{own}/x/d.png");
+        let of = |folder: PathBuf| places(&[&folder]).find(&file, |_| false);
+        assert_eq!(of(home.join(own)), MediaFound::Asks, "{own}");
+        // One in it that the person works in is.
+        let inside = of(home.join(own).join("x"));
+        assert!(matches!(inside, MediaFound::File { .. }), "{own}");
+    }
+}
+
+/// A picture that is written again is another one.
+#[test]
+fn a_file_has_a_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let version = |size| {
+        let file = wrote(dir.path(), "a.png", &png(size, 1));
+        match places::found(&file) {
+            MediaFound::File { version, .. } => version,
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = version(1);
+    // (Its length is another one, should the clock stand still.)
+    assert_ne!(first, version(900));
 }
 
 /// A link in the chat's folder isn't a way out of it.
@@ -405,6 +444,8 @@ fn links_are_followed_first() {
     let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, work.join(name)).unwrap();
     link("a.png", "same.png");
     link("../secret.png", "out.png");
+    wrote(&work, "run.command", FILM);
+    link("run.command", "film.mp4");
     let places = Places {
         base: work.clone(),
         folders: vec![work.clone()],
@@ -416,6 +457,51 @@ fn links_are_followed_first() {
         MediaFound::File { .. }
     ));
     assert_eq!(places.find("out.png", |_| false), MediaFound::Asks);
+    // What it is, its own name says, not the link's: a press could run it.
+    let film = places.find("film.mp4", |_| false);
+    assert!(matches!(&film, MediaFound::Other { path } if path.ends_with("run.command")));
+}
+
+/// On Windows a link can lead to another computer, which is asked as soon as somebody looks there.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_far_is_seen_before_it_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = loft_config::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(top.join("in")).unwrap();
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, top.join(name)).unwrap();
+    link("/far/away", "out");
+    link("../out/x", "in/deep");
+    link("round", "round");
+    link("in", "same");
+    let leads = |name: &str| places::leads_far(&top.join(name), |path| path.starts_with("/far"));
+    for (name, is_far) in [
+        ("out", true),
+        ("out/a.png", true),
+        ("same/deep/a.png", true),
+        ("round/a.png", true),
+        ("same/a.png", false),
+        ("in/../a.png", false),
+    ] {
+        assert_eq!(leads(name), is_far, "{name}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn another_computer_isnt_asked() {
+    let base = Path::new(r"C:\work");
+    for far in [
+        r"\\there\s\a.png",
+        "//there/s/a.png",
+        "file://there/s/a.png",
+        r"\\.\pipe\a.png",
+    ] {
+        assert!(places::spellings(far, base, None).is_empty(), "{far}");
+    }
+    let there = Path::new(r"\\there\s\work");
+    assert_eq!(places::spellings(r"\\there\s\a.png", there, None).len(), 1);
+    assert!(places::spellings(r"\\else\s\a.png", there, None).is_empty());
 }
 
 #[test]
@@ -499,6 +585,7 @@ impl Desktop {
         let dir = tempfile::tempdir().unwrap();
         let top = loft_config::canonicalize(dir.path()).unwrap();
         let web = Arc::new(Web::default());
+        std::fs::create_dir(top.join("home")).unwrap();
         let core = Core::new(
             Store::open(&top.join("db.sqlite")).unwrap(),
             vec![Arc::new(FakeHarness)],
@@ -506,6 +593,7 @@ impl Desktop {
                 attachments_dir: top.join("attachments"),
                 chats_dir: top.join("chats"),
                 pictures: Some(web.clone()),
+                persons_home: Some(top.join("home")),
                 ..Default::default()
             },
         );
@@ -538,11 +626,18 @@ impl Desktop {
         }
     }
 
-    async fn asks(&self, target: &str, pressed: bool) -> MediaFound {
+    async fn presses(&self, target: &str) -> MediaFound {
+        let pressed = true;
+        let typed = false;
+        self.asks(target, Said { pressed, typed }).await
+    }
+
+    async fn asks(&self, target: &str, said: Said) -> MediaFound {
         let find = Request::FindMedia {
             thread_id: self.chat.clone(),
             target: target.into(),
-            pressed,
+            pressed: said.pressed,
+            typed: said.typed,
         };
         match self.core.handle(find).await {
             Ok(Response::Media { found }) => found,
@@ -551,17 +646,21 @@ impl Desktop {
     }
 
     async fn finds(&self, target: &str) -> MediaFound {
-        self.asks(target, false).await
+        self.asks(target, Said::default()).await
     }
 
     fn gets(&self, body: ItemBody) {
+        self.has(ItemStatus::Completed, body);
+    }
+
+    fn has(&self, status: ItemStatus, body: ItemBody) {
         let items = self.core.with_store(|s| s.items(&self.chat)).unwrap();
         let item = Item {
             id: ItemId::new(),
             thread_id: self.chat.clone(),
             turn_id: None,
             ordinal: items.len() as u64,
-            status: ItemStatus::Completed,
+            status,
             body,
             updated_at_ms: 0,
             parent_id: None,
@@ -584,11 +683,11 @@ impl Desktop {
         });
     }
 
-    fn writes(&self, text: &str, from: Option<MessageFrom>) {
+    fn writes(&self, text: &str) {
         self.gets(ItemBody::UserMessage {
             text: text.into(),
             attachments: Vec::new(),
-            from,
+            from: None,
         });
     }
 }
@@ -623,6 +722,7 @@ async fn a_picture_loads_once_and_is_kept() {
         thread_id: desk.chat.clone(),
         target: open.into(),
         pressed: false,
+        typed: false,
     };
     let policy = RemotePolicy::default();
     let afar = desk.core.handle_remote(find, &policy).await;
@@ -639,12 +739,12 @@ async fn another_waits_for_a_press() {
     desk.web.picture(one);
     desk.web.picture(beside);
     // In a project others write to a chat, too.
-    desk.writes(&format!("Look at {one}"), None);
+    desk.writes(&format!("Look at {one}"));
     for target in [one, beside] {
         assert_eq!(desk.finds(target).await, MediaFound::Asks);
     }
     assert!(desk.web.asked().is_empty());
-    assert!(is_picture(&desk.asks(one, true).await));
+    assert!(is_picture(&desk.presses(one).await));
     assert!(is_picture(&desk.finds(beside).await));
     assert_eq!(desk.web.asked(), [one, beside]);
     // Never this computer's own network, nor one that isn't safe.
@@ -652,7 +752,7 @@ async fn another_waits_for_a_press() {
         let link = MediaFound::Link {
             address: target.into(),
         };
-        assert_eq!(desk.asks(target, true).await, link);
+        assert_eq!(desk.presses(target).await, link);
     }
     assert!(desk.web.asked().is_empty());
 }
@@ -666,19 +766,104 @@ async fn one_that_is_sent_elsewhere_isnt_asked_for_again() {
     assert_eq!(desk.finds(one).await, MediaFound::Asks);
     assert_eq!(desk.finds(one).await, MediaFound::Asks);
     assert_eq!(desk.web.asked(), [one]);
-    assert!(is_picture(&desk.asks(one, true).await));
+    assert!(is_picture(&desk.presses(one).await));
 }
 
 #[tokio::test]
-async fn an_address_the_person_wrote_in_a_chat_loads() {
+async fn an_address_the_person_typed_in_a_chat_loads() {
+    let typed = Said {
+        typed: true,
+        pressed: false,
+    };
     let desk = Desktop::new(true).await;
     let [own, others] = ["https://a.com/1.png", "https://a.com/2.png"];
     desk.web.picture(own);
     desk.web.picture(others);
-    desk.writes(&format!("Show me ({own})."), None);
-    desk.writes(&format!("Show {others}"), Some(MessageFrom::Answer));
-    assert!(is_picture(&desk.finds(own).await));
+    // What stands in a message isn't always theirs: a button in what an agent drew writes some, too.
+    desk.writes(&format!("Show {others}"));
     assert_eq!(desk.finds(others).await, MediaFound::Asks);
+    assert!(is_picture(&desk.asks(own, typed).await));
+    // In a project other agents write to a chat, too.
+    let desk = Desktop::new(false).await;
+    desk.web.picture(own);
+    assert_eq!(desk.asks(own, typed).await, MediaFound::Asks);
+    assert!(desk.web.asked().is_empty());
+}
+
+/// Only what the agent got, and only once it is done.
+#[tokio::test]
+async fn a_step_that_isnt_done_or_failed_brings_nothing() {
+    let desk = Desktop::new(false).await;
+    let page = "https://b.com/2.png";
+    desk.web.picture(page);
+    let file = "/not/there/a.png";
+    for (status, is_error) in [
+        (ItemStatus::InProgress, false),
+        (ItemStatus::Failed, false),
+        (ItemStatus::Completed, true),
+    ] {
+        let step = |tool_kind, input| ItemBody::ToolCall {
+            tool: "Tool".into(),
+            tool_kind,
+            title: String::new(),
+            input,
+            output: Some(page.into()),
+            is_error,
+            images: Vec::new(),
+        };
+        desk.has(
+            status,
+            step(ToolKind::FileRead, json!({ "file_path": file })),
+        );
+        desk.has(
+            status,
+            step(ToolKind::WebFetch, json!({ "url": "https://b.com" })),
+        );
+        for target in [file, page] {
+            assert_eq!(
+                desk.finds(target).await,
+                MediaFound::Asks,
+                "{status:?} {target}"
+            );
+        }
+    }
+    assert!(desk.web.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_site_the_person_allowed_loads_in_that_chat() {
+    let desk = Desktop::new(false).await;
+    let [one, other] = ["https://a.com/1.png", "https://b.com/1.png"];
+    desk.web.picture(one);
+    desk.web.picture(other);
+    desk.core.allow_site_for_test(&desk.chat, one);
+    assert!(is_picture(&desk.finds(one).await));
+    assert_eq!(desk.finds(other).await, MediaFound::Asks);
+    // Not in another one.
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let create = Request::CreateThread {
+        project_id: desk.project.clone(),
+        harness,
+        title: None,
+    };
+    let Ok(Response::Thread { thread }) = desk.core.handle(create).await else {
+        panic!("no chat");
+    };
+    let found = desk.core.find_media(&thread.id, one, Said::default()).await;
+    assert_eq!(found.unwrap(), MediaFound::Asks);
+}
+
+/// Each address on the way is looked up anew.
+#[tokio::test]
+async fn a_name_on_the_way_that_leads_home_isnt_asked() {
+    let desk = Desktop::new(false).await;
+    let one = "https://a.com/x";
+    desk.web.has(one, Page::Sends("https://home.com/x"));
+    desk.web.picture("https://home.com/x");
+    let home = vec!["10.0.0.1".parse().unwrap()];
+    lock(&desk.web.names).insert("home.com".into(), home);
+    assert_eq!(desk.presses(one).await, MediaFound::Offline);
+    assert_eq!(desk.web.asked(), [one]);
 }
 
 #[tokio::test]
@@ -726,6 +911,14 @@ async fn what_isnt_a_picture_opens_or_plays() {
     assert_eq!(desk.finds(&at("off.png")).await, MediaFound::Offline);
     assert_eq!(desk.finds(&at("none.png")).await, MediaFound::Missing);
     desk.web.asked();
+    // What failed is asked for again only after a press.
+    for failed in ["page.png", "none.png"] {
+        desk.finds(&at(failed)).await;
+    }
+    assert!(desk.web.asked().is_empty());
+    desk.web.picture(&at("none.png"));
+    assert!(is_picture(&desk.presses(&at("none.png")).await));
+    desk.web.asked();
     // By its name it is known without asking.
     assert_eq!(
         desk.finds("https://a.com/x.mov").await,
@@ -757,7 +950,7 @@ async fn a_file_a_step_worked_with_shows() {
     assert_eq!(desk.finds(outside).await, MediaFound::Missing);
     let other = "/not/there/b.png";
     assert_eq!(desk.finds(other).await, MediaFound::Asks);
-    assert_eq!(desk.asks(other, true).await, MediaFound::Missing);
+    assert_eq!(desk.presses(other).await, MediaFound::Missing);
     assert_eq!(desk.finds(other).await, MediaFound::Missing);
 
     // What a browser elsewhere can't read isn't there for it.
@@ -765,6 +958,7 @@ async fn a_file_a_step_worked_with_shows() {
         thread_id: desk.chat.clone(),
         target,
         pressed: true,
+        typed: false,
     };
     let policy = RemotePolicy::default();
     let found = |answer| match answer {
