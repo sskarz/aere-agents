@@ -486,6 +486,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         pending_note: None,
         unheard: None,
         yes_on_its_way: Vec::new(),
+        yes_not_told: Vec::new(),
         core,
         thread,
         session: None,
@@ -580,9 +581,11 @@ struct ThreadActor {
     /// The note in this turn's prompt, until the agent does something: said
     /// again with the next one if the turn ends without that.
     unheard: Option<String>,
-    /// What the person allowed that went out with this turn's prompt, as it
-    /// was before: a turn the agent never began hasn't told it.
+    /// What the person allowed that went to the session, as it was before,
+    /// until that says the agent was told.
     yes_on_its_way: Vec<RuntimeRequest>,
+    /// Of these, what the agent won't be told, now that its turn failed.
+    yes_not_told: Vec<RuntimeRequest>,
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
@@ -3083,6 +3086,7 @@ impl ThreadActor {
                 "the agent session closed; the message wasn't sent",
             ));
         }
+        self.yes_on_its_way.extend(yes);
         Ok(Response::Ok)
     }
 
@@ -3739,7 +3743,7 @@ impl ThreadActor {
                 Some("The agent session closed before the turn started.".into()),
             );
         } else {
-            self.yes_on_its_way = yes;
+            self.yes_on_its_way.extend(yes);
         }
     }
 
@@ -4218,7 +4222,11 @@ impl ThreadActor {
             // Give the adapter a moment to close stdin and stop the child.
             let mut events = session.events;
             let stopped = tokio::time::timeout(self.core.opts().stop_wait, async {
-                while events.recv().await.is_some() {}
+                while let Some(event) = events.recv().await {
+                    if let HarnessEvent::ToldAllowed(told) = event {
+                        self.yes_was_told(&told);
+                    }
+                }
             })
             .await;
             if stopped.is_err()
@@ -4227,6 +4235,10 @@ impl ThreadActor {
                 // Its adapter hangs too. Forgotten below, nothing else
                 // would end it.
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
+            }
+            self.yes_not_told.append(&mut self.yes_on_its_way);
+            if self.turn.is_none() {
+                self.say_not_told();
             }
             self.background_work_gone();
             self.forget_unprompted(harness);
@@ -4675,6 +4687,8 @@ impl ThreadActor {
                 detail,
                 approval,
             } => self.hold_back(kind, title, detail, approval)?,
+            HarnessEvent::ToldAllowed(told) => self.yes_was_told(&told),
+            HarnessEvent::NotToldAllowed(untold) => self.yes_goes_nowhere(&untold),
             HarnessEvent::RequestResolved { native_id } => {
                 self.resolve_request(&native_id, None)?;
             }
@@ -4813,6 +4827,7 @@ impl ThreadActor {
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
+        self.yes_not_told.append(&mut self.yes_on_its_way);
         self.background_work_gone();
         self.forget_unprompted(harness);
         if let Some(pid) = self.session_pid.take() {
@@ -4832,6 +4847,8 @@ impl ThreadActor {
                 tracing::error!(%err, "failed to record session loss");
             }
             self.left_open.clear();
+        } else {
+            self.say_not_told();
         }
     }
 
@@ -5026,7 +5043,7 @@ impl ThreadActor {
         self.goes_ahead = false;
         self.pending_handoff_ctx = None;
         let was_turn_started = std::mem::take(&mut self.turn_started);
-        let on_its_way = std::mem::take(&mut self.yes_on_its_way);
+        let ends = self.turn_id();
         let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
@@ -5136,16 +5153,11 @@ impl ThreadActor {
             // A yes that came while it was being stopped, too.
             events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
         } else {
-            let never_began = status == TurnStatus::Failed && !was_turn_started;
-            let unheard = on_its_way.into_iter().filter(|_| never_began);
-            if self.yes_waits() {
-                // That message tells of these too.
-                events.extend(unheard.map(|request| Event::RequestUpdated { request }));
-            } else {
-                events.extend(held::asked_again(unheard));
+            events.extend(self.not_told(ends.as_ref()));
+            if !self.yes_waits() {
                 // Its message went with this turn, which may never have begun.
                 let unsaid = if status == TurnStatus::Failed {
-                    self.ask_again()
+                    self.ask_again(ends.as_ref())
                 } else {
                     self.forget_yes()
                 };

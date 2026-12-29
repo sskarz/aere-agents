@@ -559,7 +559,7 @@ impl Core {
 impl Core {
     /// What thread `id` was doing ended with its actor: neither the next
     /// start of the daemon nor its coordinator has to take it for cut off.
-    fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
+    pub(crate) fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
         let (turns, items, requests, line) = self.with_store(|s| {
             let ran = (s.running_turns()?, s.in_progress_items()?);
             Ok((ran.0, ran.1, s.requests(id)?, s.queue(id)?))

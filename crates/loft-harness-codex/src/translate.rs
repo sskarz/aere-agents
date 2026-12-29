@@ -1195,11 +1195,17 @@ impl Translator {
     fn not_begun(&mut self, status: TurnStatus, error: Option<String>) -> Vec<Out> {
         self.own_turn_pending = false;
         self.stop_asked = false;
-        self.queued.clear();
-        self.allowed.clear();
+        let mut allowed = std::mem::take(&mut self.allowed);
+        let queued = std::mem::take(&mut self.queued);
+        allowed.extend(queued.into_iter().flat_map(|(message, _)| message.allowed));
+        for message in &mut self.steer_backlog {
+            allowed.append(&mut message.allowed);
+        }
         let mut out = self.deny_open();
         if status == TurnStatus::Interrupted {
             out.push(Out::Event(HarnessEvent::Unsent));
+        } else if !allowed.is_empty() {
+            out.push(Out::Event(HarnessEvent::NotToldAllowed(allowed)));
         }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
@@ -2288,6 +2294,10 @@ impl Translator {
     /// Say what the person allowed. It is about this conversation: another
     /// one that took its place knows nothing of it.
     fn say_allowed(&mut self, allowed: Vec<Value>, thread: &str) -> Vec<Out> {
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+        let told = Out::Event(HarnessEvent::ToldAllowed(allowed.clone()));
         let here = |one: &Value| one.get("threadId").and_then(Value::as_str) == Some(thread);
         let (here, elsewhere): (Vec<_>, Vec<_>) = allowed.into_iter().partition(here);
         let void = (!elsewhere.is_empty()).then(|| {
@@ -2301,7 +2311,7 @@ impl Translator {
             let method = "thread/approveGuardianDeniedAction";
             Out::Send(self.request(Pending::AllowHeld, method, one))
         });
-        void.into_iter().chain(said).collect()
+        [told].into_iter().chain(void).chain(said).collect()
     }
 
     /// Codex asks before a step, or has a question. The person answers every
@@ -4645,6 +4655,53 @@ echo two"###,
         let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
         let out = opened(&mut t);
         assert_eq!(methods(&out), ["skills/list", ALLOW, "turn/start"]);
+    }
+
+    fn allowed_events(out: &[Out]) -> Vec<&HarnessEvent> {
+        let events = out.iter().filter_map(|o| match o {
+            Out::Event(
+                event @ (HarnessEvent::ToldAllowed(_) | HarnessEvent::NotToldAllowed(_)),
+            ) => Some(event),
+            _ => None,
+        });
+        events.collect()
+    }
+
+    /// The person's yes counts as told when it goes out, and as not told
+    /// when Codex refuses to open the conversation. Until then nothing says
+    /// either.
+    #[test]
+    fn it_is_said_whether_codex_was_told_what_is_allowed() {
+        let yes = || vec![yes_in("T1")];
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let out = t.start_turn_with_handoff(go_ahead(yes()), None);
+        assert!(allowed_events(&out).is_empty());
+        // Another one, written into the turn that hasn't begun.
+        assert!(allowed_events(&t.steer(go_ahead(yes()))).is_empty());
+        let open = all_sent(t.open_thread());
+        let refused = json!({ "id": open[0]["id"], "error": { "code": 1, "message": "no" } });
+        let out = t.on_line(&refused.to_string());
+        let said = allowed_events(&out);
+        let [HarnessEvent::NotToldAllowed(both)] = &said[..] else {
+            panic!("{said:?}")
+        };
+        assert_eq!(both.len(), 2);
+
+        // Codex has it, and refuses the turn itself.
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let out = t.start_turn_with_handoff(go_ahead(yes()), None);
+        assert!(
+            matches!(&allowed_events(&out)[..], [HarnessEvent::ToldAllowed(one)] if *one == yes())
+        );
+        let start = all_sent(out).pop().unwrap();
+        let refused = json!({ "id": start["id"], "error": { "code": 1, "message": "no" } });
+        assert!(allowed_events(&t.on_line(&refused.to_string())).is_empty());
+
+        // After a stop there is nothing to say.
+        let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        let _ = t.start_turn_with_handoff(go_ahead(yes()), None);
+        assert!(allowed_events(&t.interrupt()).is_empty());
     }
 
     /// Wherever the message still was when the person stopped, what they

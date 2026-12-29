@@ -753,7 +753,10 @@ impl Core {
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<Outgoing> {
-        let items = self.with_store(|s| s.items(thread_id))?;
+        let (items, requests) =
+            self.with_store(|s| Ok((s.items(thread_id)?, s.requests(thread_id)?)))?;
+        let is_untold = thread::held::is_untold(&requests, turn_id);
+        let mut left_out = false;
         let mut by: Option<Option<loft_protocol::MessageFrom>> = None;
         let mut texts = Vec::new();
         let mut images = Vec::new();
@@ -767,6 +770,10 @@ impl Core {
                 from,
             } = item.body
             {
+                if is_untold && from == Some(loft_protocol::MessageFrom::Allowed) {
+                    left_out = true;
+                    continue;
+                }
                 // All of it counts as the first one's. That is no more than
                 // it is, but for what an agent wrote into the person's.
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
@@ -782,6 +789,12 @@ impl Core {
                         .filter(|a| std::path::Path::new(&a.path).is_file()),
                 );
             }
+        }
+        if texts.is_empty() && images.is_empty() && left_out {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "the agent didn't hear what you allowed",
+            ));
         }
         if texts.is_empty() && images.is_empty() {
             return Err(ErrorBody::new(
@@ -1618,7 +1631,11 @@ impl Core {
                 _ => None,
             });
             let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
-            events.extend(thread::held::cut_off(requests, &line.unwrap_or(before)));
+            events.extend(thread::held::cut_off(
+                &turn.id,
+                requests,
+                &line.unwrap_or(before),
+            ));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
             turn.error = Some(projects::RESTARTED.into());
@@ -2895,17 +2912,6 @@ impl Core {
             Request::RetryTurn { thread_id, turn_id } => {
                 let _ = self.env_async().await;
                 let message = self.turn_prompt(&thread_id, &turn_id)?;
-                if message.from == Some(loft_protocol::MessageFrom::Allowed) {
-                    let (turns, requests) =
-                        self.with_store(|s| Ok((s.turns(&thread_id)?, s.requests(&thread_id)?)))?;
-                    let turn = turns.iter().find(|turn| turn.id == turn_id);
-                    if turn.is_some_and(|turn| thread::held::is_asked_again(&requests, turn)) {
-                        return Err(ErrorBody::new(
-                            ErrorCode::Conflict,
-                            "the agent didn't hear what you allowed: allow it again",
-                        ));
-                    }
-                }
                 self.send_in(&thread_id, message, Way::Send).await
             }
             Request::DeleteThread { thread_id } => {

@@ -6,12 +6,15 @@ use super::{Outgoing, StepDone, ThreadActor};
 use crate::{CoreResult, now_ms};
 use loft_protocol::{
     DecisionKind, ErrorBody, ErrorCode, Event, HELD, MessageFrom, QueuedMessage, RequestId,
-    RequestKind, RequestStatus, Response, RuntimeRequest, ThreadId, Turn,
+    RequestKind, RequestStatus, Response, RuntimeRequest, ThreadId, TurnId,
 };
 use serde_json::Value;
 
 /// The most that wait for the person; the oldest makes room.
 pub(super) const MAX_HELD: usize = 5;
+/// In a request's `detail`: the turn that was to tell the agent of the yes,
+/// and didn't.
+const UNTOLD: &str = "untold_in";
 /// The message that follows a yes. In Aere's words only: Codex's reviewer goes
 /// by what the person says, so nothing of the agent's stands in it, and it is
 /// no leave for anything that the approval before it doesn't name.
@@ -36,6 +39,7 @@ impl ThreadActor {
         let what = |detail: &serde_json::Map<String, Value>| {
             let mut what = detail.clone();
             what.remove(HELD);
+            what.remove(UNTOLD);
             what.remove("decision_reason");
             what
         };
@@ -106,9 +110,49 @@ impl ThreadActor {
         Ok(())
     }
 
+    /// The session told the agent of these.
+    pub(super) fn yes_was_told(&mut self, told: &[Value]) {
+        self.yes_on_its_way
+            .retain(|r| !told.contains(&r.detail[HELD]));
+    }
+
+    /// The session won't tell the agent of these; the turn's end follows.
+    pub(super) fn yes_goes_nowhere(&mut self, untold: &[Value]) {
+        let is_it = |r: &mut RuntimeRequest| untold.contains(&r.detail[HELD]);
+        self.yes_not_told
+            .extend(self.yes_on_its_way.extract_if(.., is_it));
+    }
+
+    /// What the agent was not told, when turn `turn` was to: asked for again,
+    /// unless a message in line tells of it.
+    pub(super) fn not_told(&mut self, turn: Option<&TurnId>) -> Vec<Event> {
+        let untold = std::mem::take(&mut self.yes_not_told).into_iter();
+        if !self.yes_waits() {
+            return asked_again(untold, turn);
+        }
+        untold
+            .map(|mut request| {
+                mark(&mut request, turn);
+                Event::RequestUpdated { request }
+            })
+            .collect()
+    }
+
+    /// The same, with no turn running.
+    pub(super) fn say_not_told(&mut self) {
+        let events = self.not_told(None);
+        if !events.is_empty()
+            && let Err(err) = self.core.commit(events)
+        {
+            tracing::error!(thread = %self.thread.id, err = %err.message, "ask again for what was allowed");
+        }
+    }
+
     /// The same, to be written down with what else happens.
     pub(super) fn drop_yes(&mut self) -> CoreResult<Vec<Event>> {
         let mut events = self.forget_yes()?;
+        self.yes_on_its_way.clear();
+        self.yes_not_told.clear();
         let before = self.queue.len();
         self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
         if self.queue.len() < before {
@@ -124,8 +168,8 @@ impl ThreadActor {
 
     /// The turn that was to tell the agent failed before it could: the cards
     /// are back.
-    pub(super) fn ask_again(&self) -> CoreResult<Vec<Event>> {
-        Ok(asked_again(self.unsaid()?.into_iter()))
+    pub(super) fn ask_again(&self, turn: Option<&TurnId>) -> CoreResult<Vec<Event>> {
+        Ok(asked_again(self.unsaid()?.into_iter(), turn))
     }
 
     /// The message that tells of a yes waits in line.
@@ -207,10 +251,21 @@ fn unsaid(requests: Vec<RuntimeRequest>) -> impl Iterator<Item = RuntimeRequest>
     })
 }
 
+fn mark(request: &mut RuntimeRequest, turn: Option<&TurnId>) {
+    if let Some(turn) = turn {
+        request.detail[UNTOLD] = Value::String(turn.to_string());
+    }
+}
+
 /// Opened anew, so that whoever was told of the yes shows the card again.
-pub(super) fn asked_again(requests: impl Iterator<Item = RuntimeRequest>) -> Vec<Event> {
+/// `turn` was to tell the agent of it.
+fn asked_again(
+    requests: impl Iterator<Item = RuntimeRequest>,
+    turn: Option<&TurnId>,
+) -> Vec<Event> {
     requests
         .map(|mut request| {
+            mark(&mut request, turn);
             request.status = RequestStatus::Open;
             request.decision = None;
             request.opened_at_ms = now_ms();
@@ -219,13 +274,17 @@ pub(super) fn asked_again(requests: impl Iterator<Item = RuntimeRequest>) -> Vec
         .collect()
 }
 
-/// Aere ended in a turn of a thread with these requests; `line` is what waits
+/// Aere ended in `turn` of a thread with these requests; `line` is what waits
 /// in it now. A yes with no message left to tell of it is asked for again.
-pub(crate) fn cut_off(requests: Vec<RuntimeRequest>, line: &[QueuedMessage]) -> Vec<Event> {
+pub(crate) fn cut_off(
+    turn: &TurnId,
+    requests: Vec<RuntimeRequest>,
+    line: &[QueuedMessage],
+) -> Vec<Event> {
     if line.iter().any(|m| m.from == Some(MessageFrom::Allowed)) {
         return Vec::new();
     }
-    asked_again(unsaid(requests))
+    asked_again(unsaid(requests), Some(turn))
 }
 
 /// The chat with these requests is put away: no yes of before is given in it
@@ -245,16 +304,13 @@ pub(crate) fn put_away(
     events
 }
 
-/// Whether turn `last` never told the agent of the yes it was for: that is
-/// asked for again.
-pub(crate) fn is_asked_again(requests: &[RuntimeRequest], last: &Turn) -> bool {
-    requests.iter().any(|r| {
-        r.status == RequestStatus::Open
-            && r.is_held()
-            && last
-                .ended_at_ms
-                .is_some_and(|ended| r.opened_at_ms >= ended)
-    })
+/// Whether turn `turn` was to tell the agent of a yes, and didn't: whatever
+/// became of the card since, sent again it would tell of nothing.
+pub(crate) fn is_untold(requests: &[RuntimeRequest], turn: &TurnId) -> bool {
+    let is_it = |untold: &Value| untold.as_str() == Some(turn.as_str());
+    requests
+        .iter()
+        .any(|r| r.detail.get(UNTOLD).is_some_and(is_it))
 }
 
 pub(super) fn approvals(yes: &[RuntimeRequest]) -> Vec<Value> {

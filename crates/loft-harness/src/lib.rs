@@ -348,6 +348,13 @@ pub enum HarnessEvent {
         detail: serde_json::Value,
         approval: serde_json::Value,
     },
+    /// These of [`TurnInput::allowed`] have gone to the agent: just before
+    /// their message, or for good without it, when it can't take them. Until
+    /// then they are asked for again if the session ends. After an
+    /// interrupt nothing more is said of them.
+    ToldAllowed(Vec<serde_json::Value>),
+    /// These never will: the turn that is about to end failed before.
+    NotToldAllowed(Vec<serde_json::Value>),
     /// How full the agent's context is after its latest step.
     ContextUsed(loft_protocol::ContextUse),
     /// The agent's marker for the turn so far (see `Turn::native_turn`).

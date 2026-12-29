@@ -8,10 +8,13 @@ use super::{
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{Core, CoreOptions};
 use loft_harness::fake::FakeHarness;
-use loft_harness::{Brought, Capabilities, Harness, SessionCommand, SessionConfig, SessionHandle};
+use loft_harness::{
+    Brought, Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle,
+};
 use loft_protocol::{
     DecisionKind, Event, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
-    RequestStatus, Response, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, TurnStatus,
+    RequestStatus, Response, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, Turn, TurnId,
+    TurnStatus,
 };
 use loft_store::Store;
 use std::collections::HashMap;
@@ -23,8 +26,10 @@ const OTHER: &str = "other";
 const ASKS: &str = "asks";
 /// With this one it hears nothing.
 const DEAF: &str = "deaf";
-/// With this one it ends at the first message, before it begins with it.
+/// With this one it ends at the first message, before that has gone out.
 const ENDS: &str = "ends";
+/// With this one it ends right after it was told what is allowed.
+const TOLD: &str = "told";
 
 /// The same agent under another name.
 struct Other;
@@ -42,11 +47,17 @@ impl Harness for Other {
         if cfg.cwd.join(DEAF).exists() {
             return Ok(SessionHandle::pair().0);
         }
-        if cfg.cwd.join(ENDS).exists() {
+        let is_told = cfg.cwd.join(TOLD).exists();
+        if is_told || cfg.cwd.join(ENDS).exists() {
             let (handle, mut ends) = SessionHandle::pair();
             tokio::spawn(async move {
                 while let Some(command) = ends.commands.recv().await {
-                    if matches!(command, SessionCommand::StartTurn(_)) {
+                    if let SessionCommand::StartTurn(input) = command {
+                        // Codex says so before anything goes to it.
+                        ends.emit(HarnessEvent::TurnStarted);
+                        if is_told {
+                            ends.emit(HarnessEvent::ToldAllowed(input.allowed));
+                        }
                         break;
                     }
                 }
@@ -114,6 +125,15 @@ impl Room {
         };
         self.id = thread.id;
         self
+    }
+
+    /// Whether the message of `turn` was sent again.
+    async fn retry(&self, turn: &Turn) -> bool {
+        let retry = Request::RetryTurn {
+            thread_id: self.id.clone(),
+            turn_id: turn.id.clone(),
+        };
+        self.core.handle(retry).await.is_ok()
     }
 
     fn folder(&self) -> std::path::PathBuf {
@@ -487,8 +507,9 @@ async fn a_yes_that_was_cut_off_is_not_lost() {
     let room = room.again();
     let line = room.line();
     assert_eq!(line.len(), 1, "{line:?}");
-    assert_eq!(cut_off(room.requests(), &line), []);
-    let [Event::RequestOpened { request }] = &cut_off(room.requests(), &[])[..] else {
+    let turn = TurnId::new();
+    assert_eq!(cut_off(&turn, room.requests(), &line), []);
+    let [Event::RequestOpened { request }] = &cut_off(&turn, room.requests(), &[])[..] else {
         panic!("{:?}", room.requests())
     };
     assert_eq!(request.title, "Shell: push");
@@ -519,15 +540,51 @@ async fn a_yes_the_agent_never_heard_is_asked_for_again() {
         assert_eq!(room.open().len(), 1, "{never_hears}");
         std::fs::remove_file(room.dir.path().join(never_hears)).unwrap();
         // Not told of a yes that nobody has given again.
-        let retry = Request::RetryTurn {
-            thread_id: room.id.clone(),
-            turn_id: unheard.id,
-        };
-        assert!(room.core.handle(retry).await.is_err());
+        assert!(!room.retry(&unheard).await);
         room.allow(0).await;
         room.done(3).await;
         assert!(room.heard().contains("push"));
     }
+}
+
+/// After a no to what is asked again, trying once more tells of no yes.
+#[tokio::test]
+async fn a_no_to_what_is_asked_again_stays_one() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push").await;
+    std::fs::write(room.dir.path().join(ENDS), "").unwrap();
+    let room = room.again();
+    room.allow(0).await;
+    room.done(2).await;
+    let unheard = thread_snapshot(&room.core, &room.id).1.remove(1);
+    std::fs::remove_file(room.dir.path().join(ENDS)).unwrap();
+    assert!(room.answer(&room.open()[0].id, DecisionKind::Deny).await);
+    assert!(!room.retry(&unheard).await);
+    room.done(2).await;
+    room.heard_nothing().await;
+}
+
+/// The agent has the yes, whatever became of the turn: it isn't given twice.
+#[tokio::test]
+async fn a_yes_the_agent_has_is_not_asked_for_again() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push").await;
+    std::fs::write(room.dir.path().join(TOLD), "").unwrap();
+    let room = room.again();
+    room.allow(0).await;
+    room.done(2).await;
+    let failed = thread_snapshot(&room.core, &room.id).1.remove(1);
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(room.open(), []);
+    std::fs::remove_file(room.dir.path().join(TOLD)).unwrap();
+    assert!(
+        room.retry(&failed).await,
+        "its message still has to be heard"
+    );
+    room.done(3).await;
+    assert_eq!(room.heard(), "");
 }
 
 /// Aere ended before the message went, and nothing gives it again.

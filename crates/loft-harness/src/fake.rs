@@ -185,6 +185,7 @@ async fn run(mut ends: SessionEnds, session_id: String) {
             SessionCommand::StartTurn(input) => {
                 turn_no += 1;
                 let text = with_allowed(&input.prompt_text(), &input.allowed);
+                ends.emit(HarnessEvent::ToldAllowed(input.allowed));
                 if !run_turn(&mut ends, &mut background, turn_no, &text).await {
                     return;
                 }
@@ -650,6 +651,7 @@ async fn run_turn(
                 Some(SessionCommand::Shutdown) | None => return false,
                 Some(SessionCommand::Steer(input)) => {
                     steered.push(with_allowed(&input.text, &input.allowed));
+                    ends.emit(HarnessEvent::ToldAllowed(input.allowed));
                 }
                 Some(_) => {}
             }

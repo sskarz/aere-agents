@@ -1014,7 +1014,9 @@ impl Lead {
 /// The agent never heard of a yes: the project asks for it again.
 #[tokio::test]
 async fn a_card_that_is_back_is_back_in_the_project() {
-    use loft_protocol::{Event, HELD, RequestId, RequestKind, RequestStatus, RuntimeRequest};
+    use loft_protocol::{
+        Event, HELD, RequestId, RequestKind, RequestStatus, RuntimeRequest, TurnId,
+    };
     let it = Lead::new(rest).await;
     it.person_writes("Begin.").await;
     assert!(!it.start("one").await.is_error);
@@ -1050,8 +1052,12 @@ async fn a_card_that_is_back_is_back_in_the_project() {
     };
     core.commit(vec![allowed]).unwrap();
     until("the card is answered", || open() == 0).await;
-    core.commit(crate::thread::held::cut_off(vec![request], &[]))
-        .unwrap();
+    core.commit(crate::thread::held::cut_off(
+        &TurnId::new(),
+        vec![request],
+        &[],
+    ))
+    .unwrap();
     until("the card is open", || open() == 1).await;
 }
 
