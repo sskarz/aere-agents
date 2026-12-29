@@ -163,6 +163,8 @@ Its links have the address in angle brackets, so that it can have spaces: `[name
 
 A thread takes the agent's title until the person names it or the engine is started again.
 
+If an ACP agent refuses the model that was picked, or has none such, the chat goes back to the one the agent is on, and that is what it says and asks for from then on (`HarnessEvent::StaysOnModel`). A session that merely starts without listing the picked model leaves the pick alone: another start may have it. So does a thread that follows its project's model: it asks for that again when it starts.
+
 Copilot was tried only up to its sign-in (1.0.129), without an account. Everything after that is tested with a stand-in.
 
 The Mac app's `AgentAdapterCopies` has no counterpart here: it looks after copies of the connector Claude Code needs there, and this engine runs `claude` itself.

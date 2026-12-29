@@ -353,6 +353,13 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             match command {
                 SessionCommand::Shutdown => break,
                 SessionCommand::Interrupt => crate::lock(&working.log).stops += 1,
+                SessionCommand::SetModel(Some(asked)) if asked.starts_with("refused") => {
+                    let ran_on = crate::lock(&working.log).ran_on.clone();
+                    let mut its = ran_on.into_iter().rev().filter(|(agent, _)| *agent == id);
+                    let now = its.next().and_then(|(_, model)| model).expect("a model");
+                    let asked = Some(asked);
+                    ends.emit(HarnessEvent::StaysOnModel { asked, now });
+                }
                 SessionCommand::SetModel(model) => {
                     crate::lock(&working.log).ran_on.push((id, model));
                 }
