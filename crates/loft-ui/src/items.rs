@@ -733,14 +733,23 @@ pub fn render_row(
         Row::Work {
             turn_ix,
             open,
+            behind,
+            ..
+        } if (model.turns.get(*turn_ix)).is_some_and(|turn| !turn.status.is_terminal()) => {
+            let turn = &model.turns[*turn_ix];
+            render_now_line(thread, state, model, turn, *open, behind, p, window, cx)
+        }
+        Row::Work {
+            turn_ix,
+            open,
             stats,
+            ..
         } => render_work_header(thread, model, *turn_ix, *open, stats, p),
         Row::WorkRollup {
             key,
             steps,
-            tools,
             expanded,
-        } => render_work_rollup(thread, model, key, *steps, tools, *expanded, p),
+        } => render_work_rollup(thread, model, key, steps, *expanded, p),
         Row::WorkStep {
             reasoning,
             tools,
@@ -1412,15 +1421,100 @@ pub(crate) fn human_duration(ms: i64) -> String {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-/// The header over a turn's work: live while it runs, a fold once done.
-/// Collapsible in both states once the turn has at least one step.
+/// What a running turn's agent does now, in one line that changes: the
+/// steps are behind it, a press opens them above it.
+#[allow(clippy::too_many_arguments)]
+fn render_now_line(
+    thread: &Entity<ThreadState>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    turn: &loft_protocol::Turn,
+    open: bool,
+    behind: &[usize],
+    p: &Palette,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let Some(shown) = state.now_line.shown() else {
+        return div().into_any_element();
+    };
+    let (mut verb, mut rest) = state.now_line.fades(cx);
+    if cx.reduce_motion() {
+        (verb, rest) = (1., 1.);
+    } else if verb.min(rest) < 1. {
+        window.request_animation_frame();
+    }
+    let link = Some(shown.link).filter(|link| {
+        let has_room = !crate::theme::is_narrow(window);
+        has_room && !link.is_empty()
+    });
+    let turn_id = turn.id.clone();
+    let clicked = thread.clone();
+    let line = h_flex()
+        .id(SharedString::from(format!("work-{}", turn.id.0)))
+        .debug_selector(|| "now-line".into())
+        .min_w_0()
+        .max_w_full()
+        .gap(px(10.))
+        .items_center()
+        .text_color(p.muted_foreground)
+        .child(ink::wave(p))
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap(px(5.))
+                .when(!shown.verb.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .opacity(verb)
+                            .child(shown.verb.clone()),
+                    )
+                })
+                .children(link.map(|link| div().flex_none().opacity(rest).child(link)))
+                .when(!shown.rest.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .opacity(rest)
+                            .child(shown.rest.clone()),
+                    )
+                })
+                .children((shown.others()).map(|more| div().flex_none().opacity(rest).child(more))),
+        )
+        .children(
+            (shown.clock(state.engine_ms(cx)))
+                .map(|took| div().flex_none().child(human_duration(took))),
+        )
+        .when(open || !behind.is_empty(), |d| {
+            d.child(chevron(open))
+                .cursor_pointer()
+                .hover(|d| d.text_color(p.foreground))
+                .on_click(move |_, _, cx| {
+                    clicked.update(cx, |t, cx| t.toggle_work(&turn_id, cx));
+                })
+        });
+    // Folded steps still show what their tools saw.
+    let behind: Vec<&Item> = behind.iter().filter_map(|&i| model.items.get(i)).collect();
+    v_flex()
+        .w_full()
+        .gap_1()
+        .children(tool_pictures(&behind, &model.thread.cwd, p))
+        .child(h_flex().w_full().min_w_0().child(line))
+        .into_any_element()
+}
+
+/// The header over a finished turn's work, which folds under it.
 fn render_work_header(
     thread: &Entity<ThreadState>,
     model: &ThreadModel,
@@ -1432,13 +1526,12 @@ fn render_work_header(
     let Some(turn) = model.turns.get(turn_ix) else {
         return div().into_any_element();
     };
-    let running = !turn.status.is_terminal();
     let elapsed = turn.ended_at_ms.unwrap_or_else(now_ms) - turn.started_at_ms;
     let turn_id = turn.id.clone();
     let thread = thread.clone();
     let clickable = stats.steps > 0;
     // A folded turn still shows the pictures its tools saw.
-    let pictures = (!open && !running)
+    let pictures = (!open)
         .then(|| {
             let work: Vec<&Item> = model
                 .items
@@ -1459,27 +1552,14 @@ fn render_work_header(
         h_flex()
             .id(SharedString::from(format!("work-{}", turn.id.0)))
             .min_w_0()
-            .gap(px(if running { 10. } else { 6. }))
+            .gap(px(6.))
             .items_center()
+            .text_sm()
             .text_color(p.muted_foreground)
-            .map(|d| {
-                if running {
-                    d.child(ink::wave(p))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .child("Working"),
-                        )
-                        .child(took)
-                } else {
-                    d.text_sm()
-                        .child(div().min_w_0().truncate().child(match stats.label() {
-                            Some(done) => format!("{done} · {took}"),
-                            None => format!("Thought for {took}"),
-                        }))
-                }
-            })
+            .child(div().min_w_0().truncate().child(match stats.label() {
+                Some(done) => format!("{done} · {took}"),
+                None => format!("Thought for {took}"),
+            }))
             .when(clickable, |d| {
                 d.child(chevron(open))
                     .cursor_pointer()
@@ -1500,76 +1580,105 @@ fn render_work_header(
     }
 }
 
-/// Compact bar folding older completed steps in a running turn's rolling window.
+fn is_failed(item: &Item) -> bool {
+    item.status == ItemStatus::Failed
+        || matches!(&item.body, ItemBody::ToolCall { is_error: true, .. })
+}
+
+/// Stop ended this step. Agents say then that it failed, or that it was
+/// refused, and end the turn right after.
+pub(crate) fn was_stopped(model: &ThreadModel, item: &Item) -> bool {
+    const AFTER: i64 = 2000;
+    if item.status != ItemStatus::Declined && !is_failed(item) {
+        return false;
+    }
+    let turn = (model.turns.iter().rev()).find(|turn| Some(&turn.id) == item.turn_id.as_ref());
+    let ended = turn.filter(|turn| turn.status == TurnStatus::Interrupted);
+    let asked = (model.request_for_item(&item.id)).and_then(|request| request.decision);
+    ended
+        .and_then(|turn| turn.ended_at_ms)
+        .is_some_and(|ended| item.updated_at_ms.saturating_add(AFTER) >= ended)
+        && !matches!(asked, Some(DecisionKind::Deny | DecisionKind::DenyAndStop))
+}
+
+/// "Read 2 files, ran 1 command · 1 failed · 12s".
+fn folded_label(tools: &[&Item]) -> String {
+    let of = |status: ItemStatus| tools.iter().filter(move |item| item.status == status);
+    let declined = of(ItemStatus::Declined).count();
+    let runs = of(ItemStatus::InProgress).count();
+    let failed = (tools.iter())
+        .filter(|item| item.status != ItemStatus::Declined && is_failed(item))
+        .count();
+    let done: Vec<&Item> = (tools.iter().copied())
+        .filter(|item| !matches!(item.status, ItemStatus::Declined | ItemStatus::InProgress))
+        .collect();
+    let mut said = vec![summarize(&done)];
+    for (n, what) in [
+        (failed, "failed"),
+        (declined, "not allowed"),
+        (runs, "running"),
+    ] {
+        said.push(if n > 0 {
+            format!("{n} {what}")
+        } else {
+            String::new()
+        });
+    }
+    let began = tools.iter().filter_map(|item| item.started_at_ms).min();
+    let ended = tools.iter().map(|item| item.updated_at_ms).max();
+    let took = began.zip(ended).map_or(0, |(began, ended)| ended - began);
+    if runs == 0 && took >= 1000 {
+        said.push(human_duration(took));
+    }
+    said.retain(|part| !part.is_empty());
+    if tools.is_empty() {
+        return "Thought".to_owned();
+    }
+    said.join(" · ")
+}
+
+/// Steps of a running turn that something else came after, folded: like the
+/// line over a finished turn's work.
 fn render_work_rollup(
     thread: &Entity<ThreadState>,
     model: &ThreadModel,
     key: &loft_protocol::ItemId,
-    steps: usize,
-    tools: &[usize],
+    steps: &[usize],
     expanded: bool,
     p: &Palette,
 ) -> AnyElement {
-    let tool_items: Vec<&Item> = tools.iter().filter_map(|&i| model.items.get(i)).collect();
-    let tool_summary = (!tool_items.is_empty()).then(|| summarize(&tool_items));
-    let label = format!(
-        "{} {} earlier {}",
-        if expanded { "Hide" } else { "Show" },
-        steps,
-        if steps == 1 { "step" } else { "steps" }
-    );
+    let steps = steps.iter().filter_map(|&i| model.items.get(i));
+    let tools: Vec<&Item> = steps
+        .filter(|item| matches!(item.body, ItemBody::ToolCall { .. }))
+        .collect();
     let toggle_key = key.clone();
     let thread = thread.clone();
-    let bar = h_flex()
+    let line = h_flex()
         .id(SharedString::from(format!("rollup-{}", key.0)))
-        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .gap(px(6.))
         .items_center()
-        .justify_between()
-        .gap_2()
-        .px_2p5()
-        .py(px(5.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.muted.opacity(0.45))
-        .text_xs()
+        .text_sm()
         .text_color(p.muted_foreground)
         .cursor_pointer()
-        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-        .child(
-            h_flex()
-                .flex_none()
-                .gap_1p5()
-                .items_center()
-                .child(chevron(expanded))
-                .child(label),
-        )
-        .when_some(tool_summary, |d, summary| {
-            d.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(p.faint_foreground)
-                    .child(summary),
-            )
-        })
+        .hover(|d| d.text_color(p.foreground))
+        .child(div().min_w_0().truncate().child(folded_label(&tools)))
+        .child(chevron(expanded))
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
             thread.update(cx, |t, cx| t.toggle_rollup(key, cx));
         });
     // Folded steps still show what their tools saw.
-    let pictures = (!expanded && !tool_items.is_empty())
-        .then(|| tool_pictures(&tool_items, &model.thread.cwd, p))
+    let pictures = (!expanded)
+        .then(|| tool_pictures(&tools, &model.thread.cwd, p))
         .flatten();
-    match pictures {
-        Some(pictures) => v_flex()
-            .w_full()
-            .gap_1()
-            .child(bar)
-            .child(pictures)
-            .into_any_element(),
-        None => bar.into_any_element(),
-    }
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(h_flex().w_full().min_w_0().child(line))
+        .children(pictures)
+        .into_any_element()
 }
 
 /// One paired step on a turn's vertical timeline rail: an optional thought
@@ -1592,10 +1701,7 @@ fn render_work_step(
     let tools_running = tool_items
         .iter()
         .any(|i| i.status == ItemStatus::InProgress);
-    let tools_failed = tool_items.iter().any(|i| {
-        matches!(i.status, ItemStatus::Failed)
-            || matches!(&i.body, ItemBody::ToolCall { is_error: true, .. })
-    });
+    let tools_failed = (tool_items.iter()).any(|i| is_failed(i) && !was_stopped(model, i));
     let open_requests = open_approvals(model, &tool_items);
 
     // Vertical timeline rail with dot aligned to the first line of content.
@@ -2894,8 +3000,9 @@ pub(crate) fn tool_line(
     }
     let cwd = model.thread.cwd.as_str();
     let running = item.status == ItemStatus::InProgress;
-    let failed = matches!(item.status, ItemStatus::Failed) || *is_error;
-    let declined = item.status == ItemStatus::Declined;
+    let stopped = was_stopped(model, item);
+    let failed = !stopped && (matches!(item.status, ItemStatus::Failed) || *is_error);
+    let declined = !stopped && item.status == ItemStatus::Declined;
     let output = output.as_ref().filter(|o| !o.trim().is_empty());
     // Read/Edit/Write open the file in the panel; others expand their output.
     let file = matches!(tool_kind, ToolKind::FileRead | ToolKind::FileChange)
@@ -3027,7 +3134,7 @@ pub(crate) fn tool_line(
         .text_sm()
         .min_w_0()
         .rounded(px(6.))
-        .child(status_icon(running, failed, declined, p))
+        .child(status_icon(running, failed, declined || stopped, p))
         .child(
             div()
                 .flex_shrink_0()
@@ -3052,6 +3159,10 @@ pub(crate) fn tool_line(
         )
         .when(declined, |d| {
             d.child(div().text_xs().text_color(p.warning).child("denied"))
+        })
+        .when(stopped, |d| {
+            let word = div().text_xs().text_color(p.muted_foreground);
+            d.child(word.child("stopped"))
         });
     let row = if clickable {
         let thread = thread.clone();
@@ -3210,7 +3321,7 @@ pub(crate) fn subagent_status(model: &ThreadModel, item: &Item) -> SubagentStatu
         .filter(|i| i.parent_id.as_ref() == Some(&item.id))
         .collect();
     let background = in_background(item);
-    let stopped = item.status == ItemStatus::Declined;
+    let stopped = item.status == ItemStatus::Declined || was_stopped(model, item);
     let running = subagent_running(item);
     let failed = matches!(item.status, ItemStatus::Failed | ItemStatus::Declined)
         || matches!(&item.body, ItemBody::ToolCall { is_error: true, .. });
@@ -4608,6 +4719,81 @@ mod tests {
         let refs: Vec<&Item> = items.iter().collect();
         assert_eq!(summarize(&refs), "Ran 2 commands, read 1 file");
         assert_eq!(summarize(&[&tool(ToolKind::FileChange)]), "Edited 1 file");
+    }
+
+    /// A chat with one turn.
+    fn chat(status: &str, ended: i64) -> ThreadModel {
+        use serde_json::json;
+        let thread = json!({
+            "id": "chat", "project_id": "p", "title": "", "cwd": "/", "harness": "fake", "status": "idle",
+            "created_at_ms": 0, "updated_at_ms": 0,
+        });
+        let turn = json!({
+            "id": "turn", "thread_id": "chat", "ordinal": 0, "status": status, "started_at_ms": 0, "ended_at_ms": ended,
+        });
+        ThreadModel::from_snapshot(loft_protocol::Snapshot::Thread {
+            seq: 1,
+            thread: serde_json::from_value(thread).unwrap(),
+            turns: vec![serde_json::from_value(turn).unwrap()],
+            items: vec![],
+            requests: vec![],
+            queue: vec![],
+            older: false,
+            outline: vec![],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_step_that_stop_ended_is_no_failure() {
+        let step = |status, ended| {
+            let mut item = tool(ToolKind::Command);
+            (item.status, item.updated_at_ms) = (status, ended);
+            item.turn_id = Some(serde_json::from_value("turn".into()).unwrap());
+            item
+        };
+        let mut model = chat("interrupted", 20_000);
+        let last = step(ItemStatus::Failed, 19_900);
+        assert!(was_stopped(&model, &last));
+        assert!(was_stopped(&model, &step(ItemStatus::Declined, 19_900)));
+        assert_eq!(subagent_status(&model, &last).subtitle, "Stopped");
+        assert!(!was_stopped(&model, &step(ItemStatus::Completed, 19_900)));
+        // One that ended long before did so by itself.
+        assert!(!was_stopped(&model, &step(ItemStatus::Failed, 3000)));
+        // The person's no is one, also when it ends the turn.
+        let refused = step(ItemStatus::Declined, 19_900);
+        let mut request = asks(RequestKind::ToolApproval, "", serde_json::Value::Null);
+        request.item_id = Some(refused.id.clone());
+        request.decision = Some(DecisionKind::DenyAndStop);
+        model.requests = vec![request];
+        assert!(!was_stopped(&model, &refused));
+        assert!(!was_stopped(&chat("completed", 20_000), &last));
+    }
+
+    #[test]
+    fn a_fold_says_what_did_not_go_well() {
+        let step = |status, began, ended| {
+            let mut item = tool(ToolKind::Command);
+            item.status = status;
+            (item.started_at_ms, item.updated_at_ms) = (Some(began), ended);
+            item
+        };
+        let label = |items: &[Item]| folded_label(&items.iter().collect::<Vec<_>>());
+        let mut items = vec![step(ItemStatus::Completed, 1000, 1900)];
+        assert_eq!(label(&items), "Ran 1 command");
+        items.push(step(ItemStatus::Failed, 2000, 13_000));
+        items.push(step(ItemStatus::Declined, 3000, 3000));
+        assert_eq!(
+            label(&items),
+            "Ran 2 commands · 1 failed · 1 not allowed · 12s"
+        );
+        items.push(step(ItemStatus::InProgress, 4000, 4000));
+        assert_eq!(
+            label(&items),
+            "Ran 2 commands · 1 failed · 1 not allowed · 1 running"
+        );
+        assert_eq!(label(&items[2..3]), "1 not allowed");
+        assert_eq!(label(&[]), "Thought");
     }
 
     #[test]

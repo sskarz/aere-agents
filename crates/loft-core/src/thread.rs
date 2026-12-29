@@ -164,6 +164,14 @@ pub(crate) enum ThreadCmd {
         step: Option<StepDone>,
         reply: Reply,
     },
+    /// The person's `words` that came too late for what they were about, and
+    /// the `message` that tells the agent of them.
+    PutInLine {
+        message: Outgoing,
+        words: String,
+        step: StepDone,
+        reply: Reply,
+    },
     /// Send what waits in the queue, if nothing runs.
     Kick {
         reply: Reply,
@@ -1003,10 +1011,19 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.deliver(message, room, step));
             }
+            ThreadCmd::PutInLine {
+                message,
+                words,
+                step,
+                reply,
+            } => {
+                let _ = reply.send(self.put_in_line(message, words, step));
+            }
             ThreadCmd::Kick { reply } => {
                 self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
-                let res = if is_busy {
+                // They may have put it away while this was on its way.
+                let res = if is_busy || projects::is_put_away(&self.thread) {
                     Ok(Response::Ok)
                 } else {
                     self.send_first_queued()
@@ -1605,6 +1622,38 @@ impl ThreadActor {
             return waits(!self.is_clear());
         }
         waits(true)
+    }
+
+    /// The person's words, too late for what they were about: in line in any
+    /// case, written down in one stroke with the `step`. Where they stopped or
+    /// put this away since, they are one more message of theirs, which waits
+    /// for them as those do.
+    fn put_in_line(
+        &mut self,
+        message: Outgoing,
+        words: String,
+        step: StepDone,
+    ) -> CoreResult<Response> {
+        // How the last turn ended says whether they stopped it.
+        self.write_end()?;
+        let waits = self.core.waits_for_person(&self.thread)?;
+        let message = if waits && loft_protocol::can_be_answer(&words) {
+            Outgoing::typed(words, Vec::new())
+        } else {
+            message
+        };
+        let message = self.queued(message);
+        self.queue.push(message);
+        let line = vec![self.queue_now()];
+        if let Err(err) = self.core.commit_step(line, Some(step)) {
+            self.queue.pop();
+            return Err(err);
+        }
+        // Behind what else the person wrote it waits for them.
+        if self.turn.is_none() && !waits && self.queue.iter().all(|m| m.from.is_some()) {
+            self.core.begin_soon(&self.thread.id);
+        }
+        Ok(Response::Ok)
     }
 
     /// Whether this thread may do more than who wrote.
@@ -3924,15 +3973,17 @@ impl ThreadActor {
         let plan = request.kind == RequestKind::Plan;
         // Written down first: an answer the agent has can't be given again.
         self.resolve_request_with(&native, Some(decision), answer.clone())?;
-        commands
-            .send(SessionCommand::Respond {
-                native_request_id: native.clone(),
-                decision,
-                reply: answer,
-            })
-            .map_err(|_| internal("harness session closed"))?;
+        let told = commands.send(SessionCommand::Respond {
+            native_request_id: native.clone(),
+            decision,
+            reply: answer,
+        });
         if decision == DecisionKind::DenyAndStop {
             self.take_back_yes()?;
+        }
+        if told.is_err() {
+            self.wasnt_told(&request_id);
+            return Err(internal("harness session closed"));
         }
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
@@ -5526,6 +5577,25 @@ impl ThreadActor {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Its answer was written down, but the agent is gone: whoever looks for
+    /// it there mustn't take it for given.
+    fn wasnt_told(&self, id: &RequestId) {
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id));
+        let answered = requests.map(|all| all.into_iter().find(|it| it.id == *id));
+        let taken_back = answered.and_then(|request| {
+            let Some(mut request) = request else {
+                return Ok(());
+            };
+            (request.decision, request.reply) = (None, None);
+            self.core
+                .commit(vec![Event::RequestUpdated { request }])
+                .map(|_| ())
+        });
+        if let Err(err) = taken_back {
+            tracing::warn!(err = %err.message, "an answer that wasn't given stays written down");
+        }
     }
 
     /// The agent handed the person a browser tab (`Some`), or the person
