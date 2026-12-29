@@ -209,3 +209,6 @@ ghostty-vt-sys = { path = "vendor/ghostty-vt-sys" }
 # zbus 5 with RUSTSEC-2026-0724 fixed, which zbus fixed in 6.9 only; GPUI needs
 # 5 (vendor/zbus/AERE.md).
 zbus = { path = "vendor/zbus" }
+# markdown 1 without two panics that an agent's answer could end the app with
+# (vendor/markdown/AERE.md).
+markdown = { path = "vendor/markdown" }
