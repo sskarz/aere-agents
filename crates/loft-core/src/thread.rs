@@ -5,10 +5,13 @@
 
 mod low_usage;
 mod new_version;
+mod own_ways;
 mod starts_again;
 pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod low_usage_tests;
+#[cfg(test)]
+mod own_ways_tests;
 
 use crate::agent_limits::{has_more, writer};
 use crate::agent_versions::Installed;
@@ -216,6 +219,8 @@ pub(crate) enum ThreadCmd {
         reply: Reply,
     },
     Interrupt {
+        /// Not because a thread above this one is stopped.
+        by_person: bool,
         reply: Reply,
     },
     /// Hold a message until the running turn completes (see
@@ -235,6 +240,11 @@ pub(crate) enum ThreadCmd {
     },
     SendQueued {
         id: u64,
+        reply: Reply,
+    },
+    /// See `Request::SendQueueNow`.
+    SendQueueNow {
+        first: Option<u64>,
         reply: Reply,
     },
     /// Carry on when the usage limit resets, or don't.
@@ -475,6 +485,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         carries_on: false,
         needs_mode: false,
         send_next: false,
+        goes_after_stop: false,
+        for_the_turn: Vec::new(),
         unwritten_end: None,
         goes_back: false,
         limit_tries: 0,
@@ -553,6 +565,10 @@ struct ThreadActor {
     needs_mode: bool,
     /// A turn completed with messages queued: send the first.
     send_next: bool,
+    /// The person stopped the turn, and what is in line goes right after.
+    goes_after_stop: bool,
+    /// Those in line that go into the running turn once the agent runs a tool.
+    for_the_turn: Vec<u64>,
     unwritten_end: Option<UnwrittenEnd>,
     /// The message of the turn that ends now is in line again.
     goes_back: bool,
@@ -963,7 +979,11 @@ impl ThreadActor {
                 let _ = reply.send(sent);
             }
             ThreadCmd::Steer { message, reply } => {
-                let _ = reply.send(self.steer(message, false));
+                let _ = reply.send(if message.from.is_none() && self.waits_for_a_step() {
+                    self.wait_for_a_step(message)
+                } else {
+                    self.steer(message, false)
+                });
             }
             ThreadCmd::Enqueue { message, reply } => {
                 let res = match self.question_for(&message) {
@@ -1059,6 +1079,9 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res.map(|_| Response::Ok));
             }
+            ThreadCmd::SendQueueNow { first, reply } => {
+                let _ = reply.send(self.send_all_queued(first));
+            }
             ThreadCmd::SendQueued { id, reply } => {
                 self.person_goes_on();
                 let _ = reply.send(self.send_queued(id));
@@ -1141,8 +1164,12 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.show_view(title, html, make));
             }
-            ThreadCmd::Interrupt { reply } => {
-                let _ = reply.send(self.interrupt());
+            ThreadCmd::Interrupt { by_person, reply } => {
+                let _ = reply.send(if by_person {
+                    self.stopped_by_person()
+                } else {
+                    self.interrupt()
+                });
             }
             ThreadCmd::AgentInfo { kind, reply } => {
                 // Starts the agent if it isn't running (it answers at once),
@@ -1695,7 +1722,7 @@ impl ThreadActor {
             !self.is_too_much(m.most.as_ref()) && (!is_stopped || is_persons(m))
         };
         match self.queue.iter().position(may_go) {
-            Some(first) => self.send_from_queue(first),
+            Some(first) => self.send_with_the_next(first),
             None => Ok(Response::Ok),
         }
     }
@@ -4437,6 +4464,7 @@ impl ThreadActor {
                 self.items.insert(native_id, item.id.clone());
                 self.core.live().insert(item.id.clone(), item.clone());
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
+                self.a_step_began();
             }
             HarnessEvent::ItemDelta {
                 native_id,
@@ -5111,7 +5139,10 @@ impl ThreadActor {
         // for the thread to be idle.
         let is_completed = status == TurnStatus::Completed;
         // One that was put away meanwhile stays so.
-        let goes_on = (is_completed || is_held) && !self.thread.is_resolved();
+        let was_stopped = std::mem::take(&mut self.goes_after_stop);
+        let goes_after = was_stopped && status == TurnStatus::Interrupted;
+        let goes_on = (is_completed || is_held || goes_after) && !self.thread.is_resolved();
+        self.for_the_turn.clear();
         self.send_next = goes_on && !self.queue.is_empty();
         self.turn_ended(status);
         if is_completed

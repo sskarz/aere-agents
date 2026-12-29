@@ -133,6 +133,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-box"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "aere-chrome"
 version = "0.0.0"
 dependencies = [
@@ -5474,6 +5481,7 @@ name = "loft-core"
 version = "0.0.13"
 dependencies = [
  "aere-artifacts",
+ "aere-box",
  "aere-chrome",
  "aere-inbox",
  "aere-limits",

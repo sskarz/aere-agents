@@ -220,6 +220,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `dequeue` | no | yes | |
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
+| `send_queue_now` | no | yes | It stops the running turn first |
 | `resume_at_reset` | no | yes | |
 | `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
 | `interrupt` | no | yes | Stops the running turn; or, where the agent has to start again and only waits for its background work, that work |

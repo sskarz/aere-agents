@@ -401,6 +401,7 @@ impl Core {
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
+            | Request::SendQueueNow { .. }
             | Request::ResumeAtReset { .. }
             | Request::HandOff { .. }
             | Request::RevertTurn { .. }

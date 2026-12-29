@@ -276,6 +276,14 @@ pub enum Request {
         thread_id: ThreadId,
         id: u64,
     },
+    /// What is queued goes now, message `first` before the others: a running
+    /// turn is stopped for it, as `Interrupt` does. It goes as it would after
+    /// a turn that completed: as the agent takes it, together or one a turn.
+    SendQueueNow {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<u64>,
+    },
     /// For a thread its agent's usage limit stopped (`Thread::limit`):
     /// carry on by itself when the limit resets (`on`), or don't.
     ResumeAtReset {
