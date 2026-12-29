@@ -19,6 +19,10 @@ pub(super) struct Shop {
     /// So many more than are answered.
     more: u32,
     look: PluginLook,
+    /// The files of what was looked at are gone. Once.
+    is_forgotten: bool,
+    /// Too many windows look at one.
+    is_stopped: bool,
     /// Why nothing can be fetched, or added.
     refuses: Option<&'static str>,
     plugins_gone: Vec<(ProjectPlugin, Vec<ProjectTool>)>,
@@ -106,6 +110,12 @@ impl Kept {
                 })
             }
             Request::LookAtPlugin { .. } if shop.refuses.is_some() => no(shop.refuses.unwrap()),
+            Request::LookAtPlugin { .. } if shop.is_stopped => {
+                Err(ErrorBody::new(ErrorCode::Stopped, "It was closed."))
+            }
+            Request::AddPlugin { .. } if std::mem::take(&mut shop.is_forgotten) => {
+                Err(ErrorBody::new(ErrorCode::NotFound, "Its files are gone."))
+            }
             Request::LookAtPlugin { look, .. } => {
                 let is_there = shop.look.plugin.is_some();
                 Ok(Response::PluginLook {
@@ -262,8 +272,13 @@ fn a_press_that_comes_too_soon_adds_nothing(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(shop(&["Notion"]));
     app.opens_the_market();
+    built::is_on_its_way();
     app.clicks("plugin Notion");
+    app.waits(1_000);
+    built::arrives();
     app.draws();
+    // (However long the card was there: what is on it has just come.)
+    assert!(app.sees("key NOTION_KEY"));
     app.clicks("save plugin");
     app.cx.simulate_keystrokes("enter");
     app.draws();
@@ -347,6 +362,80 @@ fn a_card_that_is_closed_while_it_saves_isnt_forgotten(cx: &mut TestAppContext) 
     built::arrives();
     app.settles();
     assert_eq!(*said.borrow(), ["Notion wasn’t saved. There is no room."]);
+    // Then what was fetched for it goes.
+    assert!(asked(&engine).iter().any(stops));
+}
+
+/// The engine waited an hour, or was started again: the card fetches it once more, and the person looks at it again.
+#[gpui::test]
+fn a_plugin_whose_files_are_gone_is_fetched_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(shop(&["Notion"]));
+    app.opens_the_market();
+    app.looks_at_plugin("plugin Notion");
+    app.types("abc");
+    asked(&engine);
+    engine.borrow_mut().shop.is_forgotten = true;
+    app.clicks("save plugin");
+    app.settles();
+    assert!(app.sees("plugin card") && !app.sees("plugin status"));
+    let looks = |request: &Request| matches!(request, Request::LookAtPlugin { .. });
+    let since = asked(&engine);
+    assert_eq!(since.iter().filter(|request| looks(request)).count(), 1);
+    // What was typed is still there. Nothing is added before it is pressed again.
+    app.clicks("save plugin");
+    let added = adds(&engine);
+    let [Request::AddPlugin { keys, .. }] = &added[..] else {
+        panic!("{added:?}")
+    };
+    assert_eq!(keys.len(), 1);
+}
+
+#[gpui::test]
+fn a_look_that_was_stopped_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = shop(&["Notion"]);
+    kept.shop.is_stopped = true;
+    let engine = app.has_made(kept);
+    app.opens_the_market();
+    app.looks_at_plugin("plugin Notion");
+    assert!(app.sees("plugin status") && app.sees("try again"));
+    engine.borrow_mut().shop.is_stopped = false;
+    app.clicks("try again");
+    app.settles();
+    assert!(app.sees("save plugin") && !app.sees("try again"));
+}
+
+/// A plugin that only has tools says what it starts, with no warning over it.
+#[gpui::test]
+fn what_its_tools_start_can_be_seen_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = shop(&["Notion"]);
+    kept.shop.look.scripts = None;
+    kept.shop.look.runs = vec!["Tools: npx -y notion".into()];
+    app.has_made(kept);
+    app.opens_the_market();
+    app.looks_at_plugin("plugin Notion");
+    assert!(app.sees("what it starts") && !app.sees("runs by itself"));
+    app.clicks("what it runs");
+    app.draws();
+    assert!(app.sees("all it runs"));
+}
+
+/// Its picture and its new version come from the marketplaces.
+#[gpui::test]
+fn a_project_with_plugins_hears_of_the_marketplaces(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = shop(&[]);
+    kept.has_plugin("Notion");
+    let engine = app.has_made(kept);
+    app.clicks("tab Context");
+    app.settles();
+    asked(&engine);
+    app.hears_that(Event::MarketplacesChanged);
+    app.draws();
+    let is_it = |request: &Request| matches!(request, Request::ProjectContext { .. });
+    assert!(asked(&engine).iter().any(is_it));
 }
 
 #[gpui::test]

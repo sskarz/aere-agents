@@ -14,6 +14,8 @@ pub enum Failure {
     Busy,
     TooBig,
     Unreachable,
+    /// It is at another address now. (It isn't followed there: only the one that was asked for vouches for it.)
+    Moved,
     /// Nobody waits for it any more.
     Stopped,
 }
@@ -27,6 +29,7 @@ impl From<Failure> for Refusal {
             Failure::Busy | Failure::Unreachable => {
                 "Aere couldn’t download it. Check your connection, then try again."
             }
+            Failure::Moved => "It has moved, and its marketplace doesn’t say so yet.",
             Failure::Stopped => "It was stopped.",
         };
         Self(why.into())

@@ -203,6 +203,29 @@ fn whose_server_it_is_can_be_said_before_it_starts() {
     assert_eq!(of("https://${HOST}/mcp"), own("HOST"));
     assert_eq!(of("${URL}"), own("URL"));
     assert!(of("https://me:${WORD}@acme.example/mcp").2);
+    assert_eq!(of("https://a.com:8443/mcp"), host("a.com:8443"));
+}
+
+#[test]
+fn where_a_key_goes_is_said_as_it_will_be_filled_in() {
+    // One that is asked for elsewhere is filled in here too, whatever this place has for it.
+    let mut recipe = Recipe {
+        url: Some("https://${KEY:-api}.acme.example/mcp".into()),
+        ..Recipe::default()
+    };
+    assert_eq!(recipe.host().unwrap(), "api.acme.example");
+    let address = |recipe: &Recipe, keys: &BTreeMap<String, String>| {
+        let Launch::Web { url, .. } = recipe.launch(keys, None, None).unwrap() else {
+            panic!("an address")
+        };
+        url.to_string()
+    };
+    // The key of one of its other servers stays out of it.
+    let keys = map(&[("KEY", "s3cret")]);
+    assert_eq!(address(&recipe, &keys), "https://api.acme.example/mcp");
+    recipe.headers = map(&[("Authorization", "Bearer ${KEY}")]);
+    assert_eq!(recipe.host().unwrap(), "….acme.example");
+    assert_eq!(address(&recipe, &keys), "https://s3cret.acme.example/mcp");
 }
 
 #[test]

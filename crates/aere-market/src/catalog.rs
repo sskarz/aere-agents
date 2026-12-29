@@ -469,7 +469,8 @@ fn made(said: Said<'_>) -> Option<Listing> {
         description: line(&said.description.unwrap_or_default(), 600),
         maker: said
             .maker
-            .map(|maker| line(&maker, 60))
+            // (It stands before what is said of where it is from, and mustn't look like more of that.)
+            .map(|maker| line(&maker.replace('·', " "), 30))
             .filter(|maker| !maker.is_empty()),
         kind: said.category.as_deref().and_then(kind),
         homepage: homepage.map(String::from),
@@ -616,6 +617,11 @@ fn join(card: &mut Listing, other: &Listing) {
         .find(|own| own.market == offer.market)
     {
         // The same marketplace read twice (its file, and what Claude Code says of it): the one that names a commit.
+        // (Of two commits the words of one say nothing about the files of the other.)
+        Some(own)
+            if own.source.is_fixed()
+                && offer.source.is_fixed()
+                && own.source.version != offer.source.version => {}
         Some(own) => {
             if offer.source.is_fixed() && !own.source.is_fixed() {
                 own.source = offer.source.clone();

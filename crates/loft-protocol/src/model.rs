@@ -1440,7 +1440,8 @@ pub enum ContextChange {
     RestoreTool {
         id: String,
     },
-    /// Forgets the person's sign-in to it, and tells its service.
+    /// Forgets the person's sign-in to it, and tells its service. One of a
+    /// plugin's: to all of the plugin's.
     SignOutOfTool {
         id: String,
     },

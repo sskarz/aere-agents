@@ -58,9 +58,16 @@ impl Given {
     pub fn new(store: Entity<AppStore>, project: ProjectId, cx: &mut Context<Self>) -> Self {
         let subs = [
             cx.subscribe(&store, |this, _, event, cx| {
-                if let StoreEvent::ProjectContextChanged { project_id } = event
-                    && *project_id == this.project
-                {
+                let is_it = match event {
+                    StoreEvent::ProjectContextChanged { project_id } => *project_id == this.project,
+                    // (A plugin may have a picture now, or another version.)
+                    StoreEvent::MarketplacesChanged => {
+                        let context = this.context.as_ref();
+                        context.is_some_and(|context| !context.plugins.is_empty())
+                    }
+                    _ => false,
+                };
+                if is_it {
                     this.ask(cx);
                 }
             }),

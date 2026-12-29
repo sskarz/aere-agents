@@ -5,7 +5,7 @@ use crate::markets::Times;
 use crate::web::{Patience, get};
 use crate::*;
 use aere_kit::{
-    CODEX_REPO, Contents, Files, Hook, MAX_PLUGIN_FILES, Market, Offer, Plugin, PluginServer,
+    CODEX_REPO, Contents, Files, Hook, MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, Market, Offer, Plugin, PluginServer,
     PluginSkill, Refusal, Source, When, too_big,
 };
 use aere_servers::Recipe;
@@ -320,6 +320,45 @@ fn a_plugin_in_several_marketplaces_is_one_card() {
 }
 
 #[test]
+fn what_one_list_says_of_a_commit_isnt_said_of_another() {
+    let at_commit = |commit: &str| Source {
+        version: Some(commit.into()),
+        ..at("acme/tools", "a")
+    };
+    let of = |source: Source, manifest: Option<&str>| {
+        let mut own = offer("claude", source);
+        own.manifest = manifest.map(str::to_owned);
+        vec![card("acme", vec![own])]
+    };
+    let one = |first: Vec<Listing>, second: Vec<Listing>| {
+        let cards = merged([&first[..], &second]);
+        assert_eq!(cards.len(), 1);
+        cards[0].offers[0].clone()
+    };
+    let same = one(of(at_commit(COMMIT), None), of(at_commit(COMMIT), Some("{}")));
+    assert_eq!(same.manifest.as_deref(), Some("{}"));
+    let other = one(of(at_commit(COMMIT), None), of(at_commit(LATER), Some("{}")));
+    assert_eq!((other.source, other.manifest), (at_commit(COMMIT), None));
+    let named = one(of(at("acme/tools", "a"), Some("{}")), of(at_commit(LATER), None));
+    assert_eq!(named.source, at_commit(LATER));
+}
+
+#[test]
+fn a_makers_name_is_only_a_name() {
+    let said = |name: &str, maker: &str| {
+        let said = json!({"plugins": [{"name": name, "source": "./a", "author": {"name": maker}}]});
+        file(&said, &market("claude"), "acme/tools")
+    };
+    let maker = |maker: &str| said("a", maker).remove(0).maker.unwrap();
+    assert_eq!(maker("Acme · From Claude Code"), "Acme From Claude Code");
+    assert!(maker(&"long ".repeat(20)).chars().count() <= 31);
+    // Nor is one of ours.
+    for name in ["aere", "aere-notes", "Aere Notes"] {
+        assert!(said(name, "x").is_empty(), "{name}");
+    }
+}
+
+#[test]
 fn another_plugin_of_the_same_name_is_never_taken_for_it() {
     let mine = Market::of_repo("me/market");
     let claude = [card(
@@ -499,6 +538,15 @@ fn a_broken_or_huge_archive_is_refused() {
         .unwrap();
     let huge = tar.into_inner().unwrap().finish().unwrap();
     assert_eq!(untar(&huge[..], "", &never).unwrap_err(), too_big);
+    // Or in the usual place.
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_ustar();
+    header.set_path("tools-1/a.md").unwrap();
+    header.set_size(MAX_PLUGIN_BYTES + 1);
+    header.set_cksum();
+    tar.append(&header, &b"x"[..]).unwrap();
+    let huge = tar.into_inner().unwrap().finish().unwrap();
+    assert_eq!(untar(&huge[..], "", &never).unwrap_err(), too_big);
     // Nobody waits for it any more.
     assert!(untar(&made[..], "", &|| true).is_err());
 }
@@ -565,6 +613,13 @@ fn a_zip_is_unpacked_or_refused() {
     let all: Vec<String> = (0..=MAX_PLUGIN_FILES).map(|n| format!("f{n}")).collect();
     let all: Vec<_> = all.iter().map(|name| (name.as_str(), 0o644, "")).collect();
     assert_eq!(unzip(&zipped(&all)), too_big());
+    // One that says it is bigger than it is makes no room for it.
+    let mut huge = zipped(&[("a", 0o644, "hello")]);
+    let at = (0..huge.len()).filter(|at| huge[*at..].starts_with(b"PK\x01\x02"));
+    let at = at.last().unwrap() + 24;
+    let size = (MAX_PLUGIN_BYTES + 1) as u32;
+    huge[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    assert_eq!(unzip(&huge), too_big());
 }
 
 // -- looking at a plugin ----------------------------------------------------------------------
@@ -625,12 +680,22 @@ fn a_plugin_is_looked_at() {
         [&*other_address, &*other_address],
         "a broken one isn't kept"
     );
+    // One that is closed while its files are unpacked leaves the archive to the next.
+    let checks = AtomicUsize::new(0);
+    let soon = || checks.fetch_add(1, Relaxed) > 0;
+    assert!(Look::at(&other, &web, &archives, &soon).is_err());
+    look(&other).unwrap();
+    assert_eq!(web.asked(), Vec::<String>::new());
     assert!(archives.tidy(false).is_some());
     assert_eq!(archives.tidy(true), None);
     look(&other).unwrap();
     assert_eq!(web.asked(), [&*other_address]);
-    let left = std::fs::read_dir(dir.path().join("a")).unwrap().count();
-    assert_eq!(left, 0, "nobody else sees it");
+    let left = || std::fs::read_dir(dir.path().join("a")).unwrap().count();
+    if cfg!(unix) {
+        assert_eq!(left(), 0, "nobody else sees it");
+    }
+    archives.tidy(true);
+    assert_eq!(left(), 0);
     // The one it says to use, whatever is in its name.
     let tagged = Source {
         version: Some("feature/one two".into()),
@@ -875,10 +940,12 @@ fn all_marketplaces_are_one_list() {
     );
     assert_eq!(it.markets.failed(), []);
     assert_eq!(it.card("claudes").installs, 7);
-    assert!(
-        it.heard.load(Relaxed) >= 7,
-        "at the start, and once for each"
-    );
+    // At the start, and once for each (the last a moment after it was read).
+    let end = Instant::now() + Duration::from_secs(60);
+    while it.heard.load(Relaxed) < 7 {
+        assert!(Instant::now() < end, "{} times", it.heard.load(Relaxed));
+        std::thread::sleep(Duration::from_millis(2));
+    }
 
     // OpenAI's has its words and pictures in the plugins' own manifests.
     let linear = it.card("linear");
@@ -1001,6 +1068,13 @@ fn the_person_adds_a_marketplace() {
         why("me/other"),
         "me/other has no marketplace Aere can read."
     );
+    let moved = raw("me/was", catalog::FILES[0]);
+    it.web.put(&moved, Err(Failure::Moved));
+    it.web.put(raw("me/was", catalog::FILES[1]), Err(Failure::Moved));
+    assert_eq!(
+        why("me/was"),
+        "me/was has another name on GitHub now. Type that one."
+    );
     assert_eq!(
         markets.add("https://github.com/me/tools").as_deref(),
         Ok("me/tools")
@@ -1105,6 +1179,7 @@ fn what_a_plugin_brings_is_said_in_words() {
     let program = Recipe {
         command: Some("/opt/tools/run".into()),
         env: pairs("OTHER", "${OTHER}"),
+        folder: Some("app".into()),
         optional: vec!["OTHER".into()],
         ..Recipe::default()
     };
@@ -1139,7 +1214,7 @@ fn what_a_plugin_brings_is_said_in_words() {
         [
             (
                 "Acme key",
-                "Create one in Settings. Only mcp.acme.com gets it."
+                "Only mcp.acme.com gets it. Its maker says: “Create one in Settings.”"
             ),
             ("OTHER", "Only run gets it. You can leave it empty."),
             ("MY_HOST", "Its tools are there."),
@@ -1160,6 +1235,7 @@ fn what_a_plugin_brings_is_said_in_words() {
         event("Stop"),
         event("New"),
         When::Programs,
+        When::Workflow,
     ];
     contents.hooks = Vec::from(all.map(|when| Hook {
         when,
@@ -1168,11 +1244,22 @@ fn what_a_plugin_brings_is_said_in_words() {
     assert_eq!(
         words::scripts(&contents).unwrap(),
         "In Claude Code chats of this project, when a chat starts, when the agent finishes, at other times, \
-         and when the agent runs a command by one of its names."
+         when the agent runs a command by one of its names, and when the agent starts one of its workflows."
     );
+    let other = aere_servers::words::quoted("${OTHER}");
     assert_eq!(
-        words::runs(&contents)[2..],
-        ["Stop: x", "New: x", "A command called: x"]
+        words::runs(&contents),
+        [
+            "Tools: https://mcp.acme.com/mcp, X-Key: ${ACME_TOKEN}",
+            &format!("Tools: OTHER={other} /opt/tools/run, in app"),
+            "Tools: https://${MY_HOST}/mcp",
+            "SessionStart: x",
+            "SessionStart: x",
+            "Stop: x",
+            "New: x",
+            "A command called: x",
+            "A workflow, in: x"
+        ]
     );
     contents.skills = vec![PluginSkill {
         id: "release".into(),
@@ -1191,7 +1278,7 @@ fn what_a_plugin_brings_is_said_in_words() {
         hooks: contents.hooks,
         ..Contents::default()
     };
-    assert_eq!(words::brings(&only_scripts), "5 scripts");
+    assert_eq!(words::brings(&only_scripts), "6 scripts");
     let others = &words::agents(&only_scripts)[1].1;
     assert_eq!(others, "Nothing: it is made for Claude Code");
 }
@@ -1204,6 +1291,7 @@ fn a_refusal_is_a_sentence() {
         Failure::Busy,
         Failure::TooBig,
         Failure::Unreachable,
+        Failure::Moved,
         Failure::Stopped,
     ] {
         assert!(Refusal::from(failure).0.ends_with('.'));
@@ -1254,7 +1342,7 @@ fn a_key_that_cant_be_taken_is_named() {
     assert_eq!(refuses(host, Some("a\nb"), &[]).unwrap(), odd);
     assert!(refuses(host, Some(&"a".repeat(8001)), &[]).is_some());
     // What is typed is never in what is said.
-    let bad = refuses(Some("evil.com/x y@"), Some("abc"), &[]).unwrap();
+    let bad = refuses(Some("my server"), Some("abc"), &[]).unwrap();
     assert_eq!(
         bad,
         "MY_HOST isn’t an address Aere can use. Look at how its maker writes it."

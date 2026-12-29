@@ -185,6 +185,8 @@ impl Kits {
             let since = std::fs::symlink_metadata(path).and_then(|about| about.modified());
             since.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > UNDO_FOR))
         };
+        // (A plugin's files are as old as they were in the project. How long they wait isn't this one's to say.)
+        let waiting = self.taken_plugins.files();
         let mut ended = Ok(());
         for kit in copies::inside(&self.folder)? {
             let mut over = vec![kit.join("removed")];
@@ -192,7 +194,8 @@ impl Kits {
                 let all = copies::inside(&kit.join(of)).unwrap_or_default();
                 over.extend(all.into_iter().filter(|path| skills::is_half_made(path)));
             }
-            for path in over.into_iter().filter(|path| is_over(path)) {
+            over.retain(|path| is_over(path) && !waiting.contains(path));
+            for path in over {
                 // One that can't go doesn't keep the others.
                 ended = ended.and(copies::erase(&path));
             }

@@ -68,6 +68,10 @@ impl Shelf {
 
     /// The marketplace has the plugin in this version.
     fn has(&self, version: &str) {
+        self.has_with(version, SERVERS);
+    }
+
+    fn has_with(&self, version: &str, servers: &str) {
         let list = json!({"name": "acme", "plugins": [{
             "name": "acme-notes", "description": "Notes for Acme", "version": version,
             "author": {"name": "Acme"}, "source": "./notes"}]});
@@ -75,7 +79,7 @@ impl Shelf {
         let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         for (path, text) in [
             (".claude-plugin/plugin.json", r#"{"name": "acme-notes"}"#),
-            (".mcp.json", SERVERS),
+            (".mcp.json", servers),
             ("hooks/hooks.json", HOOKS),
             ("server", SERVER),
             ("skills/notes/SKILL.md", NOTES),
@@ -250,7 +254,12 @@ async fn a_plugin_is_found_looked_at_and_added() {
     assert_eq!(look.plugin, None);
     assert_eq!(look.from, format!("By Acme · From {REPO}"));
     assert_eq!(look.brings, "Tools and 2 skills");
-    assert_eq!(look.runs, ["SessionStart: ./start"]);
+    // All of it, what its tools are started with too.
+    assert_eq!(look.runs.len(), 2);
+    let tool = &look.runs[0];
+    assert!(tool.starts_with("Tools: ACME="), "{tool}");
+    assert!(tool.contains("${CLAUDE_PLUGIN_ROOT}/server"), "{tool}");
+    assert_eq!(look.runs[1], "SessionStart: ./start");
     assert!(look.scripts.is_some());
     assert_eq!(look.asks.len(), 1);
     assert_eq!(
@@ -283,7 +292,7 @@ async fn a_plugin_is_found_looked_at_and_added() {
     assert!(place.finds(PluginSearch::default()).await.cards[0].is_added);
     // Once is enough.
     let no = place.adds("one", keys(KEY)).await.unwrap_err();
-    assert_eq!(no.code, ErrorCode::Conflict);
+    assert_eq!(no.code, ErrorCode::NotFound);
 
     let thread = place.thread().await;
     let open = place.opens(&thread, &tool.id).await;
@@ -349,7 +358,7 @@ async fn an_update_is_shown_first_and_keeps_its_key() {
     assert_eq!((look.id, look.plugin), (None, Some(plugin.id.clone())));
     assert!(look.asks[0].has_one);
     let no = place.adds("same", vec![]).await.unwrap_err();
-    assert_eq!(no.code, ErrorCode::Conflict);
+    assert_eq!(no.code, ErrorCode::NotFound);
 
     shelf.has("2");
     place.reads_again().await;
@@ -365,6 +374,12 @@ async fn an_update_is_shown_first_and_keeps_its_key() {
     assert_eq!(look.id, None);
     assert!(look.no_update.is_some(), "{look:?}");
     let (id, new) = (plugin.id.clone(), keys("another"));
+    let odd = ContextChange::SavePluginKeys {
+        id: id.clone(),
+        keys: keys("two\nlines"),
+    };
+    let no = place.tries(odd).await.unwrap_err();
+    assert!(no.message.contains("line break"), "{}", no.message);
     let there = place.gives(ContextChange::SavePluginKeys { id, keys: new });
     assert_eq!(there.await.tools[0].id, tool.id);
 
@@ -386,9 +401,19 @@ async fn an_update_is_shown_first_and_keeps_its_key() {
 #[tokio::test]
 async fn a_plugin_goes_with_its_tools_and_comes_back_with_them() {
     let (place, _shelf) = place(ALL).await;
-    let _ = place.core.servers.put_back.set(Duration::from_millis(500));
     let (plugin, tool) = place.has_acme().await;
     let thread = place.thread().await;
+    for is_on in [false, true] {
+        // Off is off for whoever has it already.
+        let open = place.opens(&thread, &tool.id).await;
+        open.asks("seen", 3);
+        let id = plugin.id.clone();
+        place.gives(ContextChange::TurnPlugin { id, is_on }).await;
+        match is_on {
+            false => open.ends(),
+            true => {}
+        }
+    }
     let open = place.opens(&thread, &tool.id).await;
     open.asks("seen", 3);
     let id = plugin.id.clone();
@@ -407,6 +432,8 @@ async fn a_plugin_goes_with_its_tools_and_comes_back_with_them() {
     let no = place.tries(ContextChange::TurnTool { id, is_on }).await;
     assert_eq!(no.unwrap_err().code, ErrorCode::Conflict);
 
+    // (Now it goes at once.)
+    let _ = place.core.servers.put_back.set(Duration::from_millis(1));
     let id = plugin.id.clone();
     place.gives(ContextChange::RemovePlugin { id }).await;
     super::until("its data is gone", || !place.saved(&plugin).exists()).await;
@@ -423,7 +450,7 @@ async fn what_was_fetched_goes_when_nobody_looks_any_more() {
     let stop = Request::StopLookingAtPlugin { look };
     place.core.handle(stop).await.unwrap();
     let no = place.adds("one", keys(KEY)).await.unwrap_err();
-    assert_eq!(no.code, ErrorCode::Conflict);
+    assert_eq!(no.code, ErrorCode::NotFound);
     // Nor is it another project's.
     place.looks("one", card()).await.unwrap();
     let path = place.path("more");
@@ -437,7 +464,7 @@ async fn what_was_fetched_goes_when_nobody_looks_any_more() {
         keys: keys(KEY),
     };
     let no = place.core.handle(add).await.unwrap_err();
-    assert_eq!(no.code, ErrorCode::Conflict);
+    assert_eq!(no.code, ErrorCode::NotFound);
     // Of many windows, the last ones count.
     for look in ["a", "b", "c", "d"] {
         place.looks(look, card()).await.unwrap();
@@ -449,15 +476,78 @@ async fn what_was_fetched_goes_when_nobody_looks_any_more() {
 #[tokio::test]
 async fn only_pictures_a_marketplace_names_are_fetched() {
     let (place, shelf) = place(ALL).await;
-    shelf.put(LOGO, "<svg></svg>");
     let file = place.path("secret.png");
     std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
-    for logo in [LOGO.to_owned(), file] {
-        let project_id = place.project.clone();
-        let ask = Request::PluginIcon { project_id, logo };
-        let got = place.core.handle(ask).await.unwrap();
-        assert_eq!(got, Response::PluginIcon { data: None });
+    // On the server such pictures are on: only one of these is in the marketplace.
+    let of = |name: &str| format!("https://www.gstatic.com/antigravity/{name}.svg");
+    for logo in [LOGO, &of("named"), &of("other")] {
+        shelf.put(logo, "<svg></svg>");
     }
+    let archive = "https://www.gstatic.com/antigravity/pictured.zip";
+    let list = json!({"plugins": [{"name": "pictured", "logo": of("named"),
+        "source": {"type": "archive", "url": archive, "sha256": "ab".repeat(32)}}]});
+    let its = aere_market::catalog::ANTIGRAVITY_FILES[0];
+    shelf.put(its, list.to_string());
+    let is_there = |found: &PluginsFound| found.cards.iter().any(|card| card.name == "Pictured");
+    let end = std::time::Instant::now() + HUNG;
+    while !is_there(&place.finds(PluginSearch::default()).await) {
+        assert!(std::time::Instant::now() < end, "it never came");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (logo, is_given) in [
+        (of("named"), true),
+        (of("other"), false),
+        (LOGO.to_owned(), false),
+        (file, false),
+    ] {
+        let project_id = place.project.clone();
+        let asked = logo.clone();
+        let ask = Request::PluginIcon { project_id, logo };
+        let Response::PluginIcon { data } = place.core.handle(ask).await.unwrap() else {
+            panic!("no answer")
+        };
+        assert_eq!(data.is_some(), is_given, "{asked}");
+    }
+}
+
+/// It is one service to the person, however many servers it has.
+#[tokio::test]
+async fn signing_out_of_a_plugin_is_out_of_all_of_it() {
+    let (place, shelf) = place(ALL).await;
+    let two = r#"{"mcpServers": {"a": {"type": "http", "url": "https://a.example/mcp"},
+        "b": {"type": "http", "url": "https://b.example/mcp"}}}"#;
+    shelf.has_with("1", two);
+    place.reads_again().await;
+    place.looks("one", card()).await.unwrap();
+    let (_, context) = place.adds("one", vec![]).await.unwrap();
+    let kit = place.core.kit_of(&place.project).unwrap();
+    for tool in kit.tools().unwrap() {
+        assert!(kit.keep_sign_in(&tool, "signed").unwrap());
+    }
+    let signed_in = |context: &ProjectContext| {
+        let done = context.tools.iter().filter(|tool| tool.sign_in.is_done);
+        done.count()
+    };
+    assert_eq!(signed_in(&place.context().await), 2);
+    let id = context.tools[1].id.clone();
+    let there = place.gives(ContextChange::SignOutOfTool { id }).await;
+    assert_eq!(signed_in(&there), 0);
+    assert!(kit.all_sign_ins().is_empty());
+}
+
+#[tokio::test]
+async fn a_project_that_goes_takes_what_its_plugins_saved() {
+    let (place, _shelf) = place(ALL).await;
+    let (plugin, tool) = place.has_acme().await;
+    let thread = place.thread().await;
+    let open = place.opens(&thread, &tool.id).await;
+    open.asks("seen", 3);
+    assert!(place.saved(&plugin).join("seen").exists());
+    let project_id = place.project.clone();
+    let remove = Request::RemoveProject { project_id };
+    place.core.handle(remove).await.unwrap();
+    open.ends();
+    super::until("its data is gone", || !place.saved(&plugin).exists()).await;
 }
 
 #[tokio::test]

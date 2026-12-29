@@ -1047,7 +1047,7 @@ fn one_that_is_ended_lets_go_of_whoever_waits() {
     let (says, begun) = channel();
     let says = Mutex::new(says);
     // Neither the server nor the wait for it ends by itself before the test gives up.
-    let (_held, never) = channel::<()>();
+    let (held, never) = channel::<()>();
     let never = Mutex::new(never);
     let there = site(move |_, _| {
         says.lock().unwrap().send(()).unwrap();
@@ -1071,6 +1071,7 @@ fn one_that_is_ended_lets_go_of_whoever_waits() {
     assert_eq!(heads.hears.recv_timeout(LONG), Ok(Heard::Over));
     server.say(call(1));
     drop(server);
+    drop(held);
     // Nothing came after it, and nobody is left who could say something.
     let after = heads.hears.recv_timeout(LONG);
     assert_eq!(after, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));

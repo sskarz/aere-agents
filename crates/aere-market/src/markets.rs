@@ -245,7 +245,7 @@ impl Markets {
             }
         }
         (self.hears)();
-        let count = asks.len().min(LISTS_AT_ONCE);
+        let (count, mut started) = (asks.len().min(LISTS_AT_ONCE), 0);
         let asks = Arc::new(Mutex::new(VecDeque::from(asks)));
         for _ in 0..count {
             let (markets, asks) = (self.clone(), asks.clone());
@@ -260,9 +260,14 @@ impl Markets {
                 }
             };
             let thread = std::thread::Builder::new().name("marketplace".into());
-            if let Err(err) = thread.spawn(read_all) {
-                tracing::warn!(%err, "a marketplace can't be asked");
+            match thread.spawn(read_all) {
+                Ok(_) => started += 1,
+                Err(err) => tracing::warn!(%err, "a marketplace can't be asked"),
             }
+        }
+        if started == 0 {
+            // (Nobody takes them: they are asked for at the next look.)
+            self.state().going = 0;
         }
     }
 
@@ -271,12 +276,13 @@ impl Markets {
         let reading = std::panic::AssertUnwindSafe(|| self.reading(ask));
         let reading = std::panic::catch_unwind(reading).unwrap_or_else(|_| Err(broken()));
         let now = Instant::now();
-        let is_there = match &ask.from {
-            From::Repo(repo) if ask.key != "claude" => self.added().contains(repo),
-            _ => true,
-        };
         {
             let mut state = self.state();
+            // (Held with it: nobody takes it out in between.)
+            let is_there = match &ask.from {
+                From::Repo(repo) if ask.key != "claude" => self.added().contains(repo),
+                _ => true,
+            };
             match reading {
                 // (The person took it out meanwhile.)
                 _ if !is_there => {}
@@ -466,8 +472,12 @@ impl Markets {
         };
         may_add()?;
         let list = self.file_of(&repo, &Market::of_repo(&repo));
-        let list =
-            list.map_err(|_| Refusal(format!("{repo} has no marketplace Aere can read.")))?;
+        let list = list.map_err(|why| {
+            Refusal(match why == Failure::Moved.into() {
+                true => format!("{repo} has another name on GitHub now. Type that one."),
+                false => format!("{repo} has no marketplace Aere can read."),
+            })
+        })?;
         {
             let mut state = self.state();
             // (Two windows can add one at the same time.)

@@ -249,6 +249,14 @@ impl fmt::Debug for Taken {
     }
 }
 
+impl Taken {
+    /// Where the files of all of them wait.
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        let taken = lock(&self.0);
+        taken.values().map(|last| last.files.clone()).collect()
+    }
+}
+
 struct Last {
     time: u64,
     at: usize,
@@ -301,6 +309,27 @@ impl Kit {
         let text = serde_json::to_vec_pretty(&List { plugins }).map_err(io::Error::other)?;
         let file = self.folder.join("plugins.json");
         Ok(loft_config::replace_private(&file, &text)?)
+    }
+
+    /// `work` changes the lists of plugins, tools and keys. When one of them can't be saved, none is changed.
+    pub(crate) fn all_or_none<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let files = ["plugins.json", "tools.json", "keys.json"].map(|name| self.folder.join(name));
+        let mut before = Vec::new();
+        for file in files {
+            let text = read(&file)?;
+            before.push((file, text));
+        }
+        work().inspect_err(|_| {
+            for (file, text) in before {
+                _ = match text {
+                    Some(text) => loft_config::replace_private(&file, text.as_bytes()),
+                    None => fs::remove_file(&file),
+                };
+            }
+        })
     }
 
     /// The one the project has of a card of the marketplace: by where its files are from, not by what it is called.
@@ -452,14 +481,18 @@ impl Kit {
         let done = fs::rename(making, &to)
             .map_err(Refusal::from)
             .and_then(|()| {
-                self.save_kept(&kept)?;
-                self.save_tools(&tools)?;
-                self.save_plugins(plugins)
+                self.all_or_none(|| {
+                    self.save_kept(&kept)?;
+                    self.save_tools(&tools)?;
+                    self.save_plugins(plugins)
+                })
             });
-        if done.is_err() && has_old {
+        if done.is_err() {
             // As it was.
             _ = fs::rename(&to, making);
-            _ = fs::rename(&aside, &to);
+            if has_old {
+                _ = fs::rename(&aside, &to);
+            }
         } else {
             _ = erase(&aside);
         }
@@ -490,8 +523,10 @@ impl Kit {
             }
         }
         if !changed.is_empty() {
-            self.save_kept(&kept)?;
-            self.save_tools(&tools)?;
+            self.all_or_none(|| {
+                self.save_kept(&kept)?;
+                self.save_tools(&tools)
+            })?;
         }
         Ok(changed)
     }
@@ -547,8 +582,10 @@ impl Kit {
             tool.id
         });
         let its = its.collect();
-        self.save_plugins(plugins)?;
-        self.save_tools(&tools)?;
+        self.all_or_none(|| {
+            self.save_plugins(plugins)?;
+            self.save_tools(&tools)
+        })?;
         Ok(its)
     }
 
@@ -571,11 +608,14 @@ impl Kit {
             sign_ins.extend(kept.sign_ins.remove_entry(&tool.id));
         }
         // The list first: a plugin in it always has its tools and its files.
-        self.save_plugins(plugins)?;
-        self.save_tools(&tools)?;
-        if !keys.is_empty() || !sign_ins.is_empty() {
-            self.save_kept(&kept)?;
-        }
+        self.all_or_none(|| {
+            self.save_plugins(plugins)?;
+            self.save_tools(&tools)?;
+            match keys.is_empty() && sign_ins.is_empty() {
+                true => Ok(()),
+                false => self.save_kept(&kept),
+            }
+        })?;
         let files = self.aside();
         // (They may be gone already.)
         _ = fs::rename(self.plugins_folder().join(id), &files);
@@ -603,20 +643,22 @@ impl Kit {
     pub fn put_plugin_back(&self, id: &str) -> Result<(), Refusal> {
         let _alone = self.alone();
         let mut plugins = self.plugins()?;
-        if plugins.iter().any(|plugin| plugin.id == id) {
-            return Ok(());
-        }
+        let is_back = plugins.iter().any(|plugin| plugin.id == id);
         let mut taken = lock(&self.taken_plugins.0);
         let Some(last) = taken.get(&self.folder).filter(|last| last.plugin.id == id) else {
-            return no("It can’t be put back any more. Add it again.");
+            return match is_back {
+                true => Ok(()),
+                false => no("It can’t be put back any more. Add it again."),
+            };
         };
-        let is_there = |plugin: &Plugin| plugin.source.is_same_place(&last.plugin.source);
+        let is_there =
+            |plugin: &Plugin| plugin.id == id || plugin.source.is_same_place(&last.plugin.source);
         if plugins.len() >= MAX_PLUGINS || plugins.iter().any(is_there) {
             return no("Another plugin took its place.");
         }
         let place = self.plugins_folder().join(id);
         fs::rename(&last.files, &place)?;
-        let done = (|| {
+        let done = self.all_or_none(|| {
             let mut kept = self.read_kept()?;
             kept.keys.extend(last.keys.clone());
             kept.sign_ins.extend(last.sign_ins.clone());
@@ -628,7 +670,7 @@ impl Kit {
             self.save_tools(&tools)?;
             plugins.insert(last.at.min(plugins.len()), last.plugin.clone());
             self.save_plugins(plugins)
-        })();
+        });
         match done {
             Ok(()) => drop(taken.remove(&self.folder)),
             Err(_) => _ = fs::rename(&place, &last.files),

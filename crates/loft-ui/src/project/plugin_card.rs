@@ -13,9 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, Context,
+    Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
@@ -106,6 +106,10 @@ pub(crate) struct PluginCard {
     /// The engine's number for what it fetched for this card.
     number: String,
     state: State,
+    /// How often it was asked for: only the last answer counts.
+    asked: u32,
+    /// Its fields are made there.
+    window: AnyWindowHandle,
     /// It can be read since then.
     since: Instant,
     look: Option<PluginLook>,
@@ -127,6 +131,7 @@ impl PluginCard {
         at: PluginAt,
         first: First,
         has_behind: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let pictures = plugin_pictures::of(&store, cx);
@@ -139,6 +144,8 @@ impl PluginCard {
             first,
             number: uuid::Uuid::new_v4().to_string(),
             state: State::Loading,
+            asked: 0,
+            window: window.window_handle(),
             since: cx.background_executor().now(),
             look: None,
             keys: Vec::new(),
@@ -150,8 +157,9 @@ impl PluginCard {
         }
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load(&mut self, cx: &mut Context<Self>) {
         self.state = State::Loading;
+        self.asked += 1;
         self.problem = None;
         cx.notify();
         let request = Request::LookAtPlugin {
@@ -159,8 +167,11 @@ impl PluginCard {
             look: self.number.clone(),
             at: self.at.clone(),
         };
-        let window = window.window_handle();
-        request_in(&self.store.clone(), request, cx, move |_, answer, cx| {
+        let (window, asked) = (self.window, self.asked);
+        request_in(&self.store.clone(), request, cx, move |this, answer, cx| {
+            if this.asked != asked {
+                return;
+            }
             let this = cx.entity().downgrade();
             // (Its fields are made in the window.)
             cx.defer(move |cx| {
@@ -181,7 +192,11 @@ impl PluginCard {
         let look = match answer {
             Ok(Response::PluginLook { look }) => *look,
             Ok(_) => return,
-            Err(err) if err.code == ErrorCode::Stopped => return,
+            // (The person looks at more of them than the engine keeps, in other windows.)
+            Err(err) if err.code == ErrorCode::Stopped => {
+                self.state = State::Failed("It was stopped.".into());
+                return;
+            }
             Err(err) => {
                 self.state = State::Failed(on_a_line(&err.message));
                 return;
@@ -284,6 +299,7 @@ impl PluginCard {
         cx.notify();
         let (card, project) = (cx.weak_entity(), self.project.clone());
         let (name, had) = (called(&look.name), look.plugin.clone());
+        let number = self.number.clone();
         // (The person may close the card meanwhile: then it is said in the window how it went.)
         self.store.clone().update(cx, |store, cx| {
             store.request_result(request, cx, move |store, answer, cx| {
@@ -292,10 +308,13 @@ impl PluginCard {
                     Ok(Response::ProjectContext { context }) => (had, context),
                     Ok(_) => return,
                     Err(err) => {
-                        let why = on_a_line(&err.message);
-                        let is_there = card.update(cx, |card, cx| card.wasnt_saved(&why, cx));
+                        let is_there = card.update(cx, |card, cx| card.wasnt_saved(&err, cx));
                         if is_there.is_err() {
+                            let why = on_a_line(&err.message);
                             store.fail(format!("{name} wasn’t saved. {why}"), cx);
+                            // (The card left it to this.)
+                            let request = Request::StopLookingAtPlugin { look: number };
+                            store.request_result(request, cx, |_, _, _| {});
                         }
                         return;
                     }
@@ -307,10 +326,16 @@ impl PluginCard {
         });
     }
 
-    fn wasnt_saved(&mut self, why: &str, cx: &mut Context<Self>) {
+    fn wasnt_saved(&mut self, err: &ErrorBody, cx: &mut Context<Self>) {
         self.state = State::Ready;
-        self.problem = Some(why.to_owned());
+        self.problem = Some(on_a_line(&err.message));
         cx.notify();
+        if err.code == ErrorCode::NotFound {
+            // The engine waited an hour, or was started again: it is fetched once more. What was typed stays, and the person presses again,
+            // for it may be another version. (Not in here: the store is being changed.)
+            let this = cx.weak_entity();
+            cx.defer(move |cx| _ = this.update(cx, |this, cx| this.load(cx)));
+        }
     }
 
     fn is_saved(&mut self, cx: &mut Context<Self>) {
@@ -359,9 +384,18 @@ pub(crate) fn open(
     cx: &mut App,
 ) {
     let has_behind = behind.is_some();
-    let card =
-        cx.new(|cx| PluginCard::new(store.clone(), project.clone(), at, first, has_behind, cx));
-    card.update(cx, |card, cx| card.load(window, cx));
+    let card = cx.new(|cx| {
+        PluginCard::new(
+            store.clone(),
+            project.clone(),
+            at,
+            first,
+            has_behind,
+            window,
+            cx,
+        )
+    });
+    card.update(cx, |card, cx| card.load(cx));
     let sub = window.observe(&card, cx, move |card, window, cx| {
         if card.read(cx).is_open {
             return;
@@ -488,7 +522,8 @@ impl PluginCard {
             let said = format!("{}: {}", called(name), on_a_line(why));
             line("Left out", said, p.foreground)
         }));
-        if let Some(scripts) = &look.scripts {
+        if !look.runs.is_empty() {
+            let has_scripts = look.scripts.is_some();
             let words = match self.shows_runs {
                 true => "Hide what it runs",
                 false => "See what it runs",
@@ -510,16 +545,21 @@ impl PluginCard {
             });
             lines.push(
                 v_flex()
-                    .debug_selector(|| "runs by itself".into())
+                    .debug_selector(|| match has_scripts {
+                        true => "runs by itself".into(),
+                        false => "what it starts".into(),
+                    })
                     .py(px(4.))
                     .gap(px(2.))
                     .text_size(px(13.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Runs things by itself"),
-                    )
-                    .child(div().text_color(p.danger).child(on_a_line(scripts)))
+                    .when_some(look.scripts.as_ref(), |d, scripts| {
+                        d.child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Runs things by itself"),
+                        )
+                        .child(div().text_color(p.danger).child(on_a_line(scripts)))
+                    })
                     .child(h_flex().child(turns))
                     .children(runs)
                     .into_any_element(),
@@ -585,7 +625,7 @@ impl PluginCard {
                 d.child(
                     named("try again", Button::new("try-again"))
                         .label("Try Again")
-                        .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
                 )
             })
             .when(saves, |d| {

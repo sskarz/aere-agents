@@ -7137,6 +7137,7 @@ mod tests {
             t.id = id.into();
             t.is_antigravity = id == HarnessId::ANTIGRAVITY;
             t.given = Given {
+                plugins: Vec::new(),
                 instructions: Some(loft_harness::given::Instructions {
                     text: "Use tabs.".into(),
                     file: None,

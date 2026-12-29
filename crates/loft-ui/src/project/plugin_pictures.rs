@@ -5,6 +5,7 @@
 //! Only what is on the screen is asked for, a few at a time.
 
 use super::given::tile;
+use super::went_away;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::{
@@ -12,7 +13,7 @@ use gpui_kit::{
     Hsla, IntoElement as _, ParentElement as _, RenderImage, SharedString, Styled as _, WeakEntity,
     div, img, px, rgb,
 };
-use loft_protocol::{ProjectId, Request, Response};
+use loft_protocol::{ErrorBody, ProjectId, Request, Response};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +41,8 @@ enum State {
     OnItsWay,
     Here(Small),
     Missing(Instant),
+    /// The engine was away. It is asked when it is back.
+    Unasked,
 }
 
 pub(crate) struct Pictures {
@@ -79,6 +82,7 @@ impl Pictures {
         match self.all.get(logo) {
             Some(State::Here(small)) => return Some(small.clone()),
             Some(State::Missing(since)) if since.elapsed() > AGAIN => {}
+            Some(State::Unasked) if !self.is_away(cx) => {}
             Some(_) => return None,
             None => {}
         }
@@ -95,6 +99,16 @@ impl Pictures {
         self.waiting.push_back((project.clone(), logo.to_owned()));
         self.goes_on(cx);
         None
+    }
+
+    fn lost(&self, err: &ErrorBody, cx: &App) -> bool {
+        let store = self.store.upgrade();
+        store.is_some_and(|store| went_away(&store, err, cx))
+    }
+
+    fn is_away(&self, cx: &App) -> bool {
+        let store = self.store.upgrade();
+        store.is_none_or(|store| store.read(cx).client().is_none())
     }
 
     fn goes_on(&mut self, cx: &mut Context<Self>) {
@@ -114,6 +128,10 @@ impl Pictures {
             request_in(&store, request, cx, |this, answer, cx| {
                 let bytes = match answer {
                     Ok(Response::PluginIcon { data }) => data,
+                    Err(err) if this.lost(&err, cx) => {
+                        this.is_known(logo, State::Unasked, cx);
+                        return;
+                    }
                     _ => None,
                 };
                 let Some(bytes) = bytes else {
@@ -144,6 +162,10 @@ impl Pictures {
             }),
             None => State::Missing(Instant::now()),
         };
+        self.is_known(logo, state, cx);
+    }
+
+    fn is_known(&mut self, logo: String, state: State, cx: &mut Context<Self>) {
         self.all.insert(logo, state);
         self.going -= 1;
         self.goes_on(cx);

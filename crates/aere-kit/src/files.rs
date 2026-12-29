@@ -8,6 +8,7 @@ use crate::take::{As, Entry, Kind, open_real, stays, take};
 use crate::{MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, Refusal, is_unseen, no, shown};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use unicode_normalization::UnicodeNormalization as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
@@ -34,9 +35,17 @@ pub fn too_big<T>() -> Result<T, Refusal> {
     ))
 }
 
+/// (A Mac also takes the two ways of writing an "é" for one.)
 fn folded(path: &str) -> String {
-    path.to_uppercase().to_lowercase()
+    let same: String = path.nfc().collect();
+    same.to_uppercase().to_lowercase().nfc().collect()
 }
+
+/// How many folders may be in each other, and how long all of their names may be. (Every one on the way to a file is remembered.)
+const MAX_DEPTH: usize = 40;
+const MAX_NAME: usize = 1000;
+/// How long a chain of links may be.
+const MAX_LINKED: usize = 40;
 
 /// "a/b/" as its names. Refused: one that could lead elsewhere, here or on another system.
 pub fn parts(path: &str) -> Result<Vec<&str>, Refusal> {
@@ -48,7 +57,8 @@ pub fn parts(path: &str) -> Result<Vec<&str>, Refusal> {
             || name.chars().any(is_unseen)
             || cfg!(windows) && !aere_fetch::is_plain(name)
     };
-    if path.starts_with('/') || names.iter().any(is_odd) {
+    let is_long = names.len() > MAX_DEPTH || path.len() > MAX_NAME;
+    if path.starts_with('/') || is_long || names.iter().any(is_odd) {
         return no("The plugin has a file with a name Aere can’t use.");
     }
     Ok(names)
@@ -121,7 +131,7 @@ impl Files {
     /// Puts what each link leads to in its place. One that leads out of the plugin, to nothing, or in a circle is left out.
     pub fn follow(&mut self) -> Result<(), Refusal> {
         // (A link to a link: again, as long as that changes something.)
-        while !self.links.is_empty() {
+        for _ in 0..MAX_LINKED {
             let links = std::mem::take(&mut self.links);
             let (before, mut left) = (links.len(), Vec::new());
             let waiting: BTreeSet<String> = links.iter().map(|link| link.0.clone()).collect();
@@ -162,7 +172,7 @@ impl Files {
                     self.add(&path, file)?;
                 }
             }
-            if left.len() == before {
+            if left.is_empty() || left.len() == before {
                 break;
             }
             self.links = left;
@@ -201,6 +211,14 @@ impl Files {
     /// The file at `path`, as a disk that knows no capitals would find it.
     pub fn get(&self, path: &str) -> Option<&File> {
         self.files.get(self.names.get(&folded(path))?)
+    }
+
+    /// How the file or folder that such a disk finds at `path` is written.
+    pub fn written(&self, path: &str) -> Option<&str> {
+        let name = self.names.get(&folded(path))?;
+        // (A name stays known when its file is taken.)
+        let is_there = self.files.contains_key(name) || self.is_folder(name);
+        is_there.then_some(name)
     }
 
     pub fn is_folder(&self, path: &str) -> bool {

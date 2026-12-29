@@ -231,15 +231,212 @@ fn everything_a_plugin_would_run_is_shown() {
         (&When::Along, "poll"),
         (&When::Along, "tail -f log"),
         (&When::LanguageServer, "gopls serve"),
-        (&When::Allows, "commands/go.md"),
-        (&When::InUse, "skills/release/SKILL.md"),
+        (&When::Allows, "commands/go.md: allowed-tools: Bash(*)"),
+        (&When::InUse, "skills/release/SKILL.md: hooks: Stop: []"),
         (&When::Programs, "git"),
     ];
-    if cfg!(unix) {
-        assert_eq!(hooks, expected);
-    }
+    // (A shell's quotes aren't the same on Windows.)
+    let is_quoted = |(_, command): &(&When, &str)| command.starts_with("bash");
+    let plain = |all: &[(&When, &str)]| {
+        let all = all.iter().filter(|hook| cfg!(unix) || !is_quoted(hook));
+        all.map(|(when, command)| ((*when).clone(), command.to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plain(&hooks), plain(&expected));
     assert!(contents.has_language_servers());
-    assert_eq!(contents.commands, ["go", "about"]);
+    assert_eq!(contents.commands, ["go"]);
+}
+
+fn runs(all: &[(&str, &str)]) -> Vec<(When, String)> {
+    let hooks = read(all).hooks.into_iter();
+    hooks.map(|hook| (hook.when, hook.command)).collect()
+}
+
+#[test]
+fn whatever_place_says_it_a_script_is_shown() {
+    const MANIFEST: &str = ".claude-plugin/plugin.json";
+    let skill = ("skills/release/SKILL.md", SKILL);
+    let stop = |command: &str| (When::Event("Stop".into()), command.to_owned());
+    let hook = |command: &str| {
+        format!(r#"{{"Stop": [{{"hooks": [{{"type": "command", "command": "{command}"}}]}}]}}"#)
+    };
+    // In a file that the manifest names, with and without an object around it, and beside that object.
+    let named = r#"{"name": "a", "hooks": ["./more.json", "gone.json"]}"#;
+    let two = format!(
+        r#"{{"hooks": {}, "Stop": {}}}"#,
+        hook("one"),
+        &hook("two")[9..hook("two").len() - 1]
+    );
+    let found = runs(&[skill, (MANIFEST, named), ("more.json", &two)]);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.contains(&stop("one")) && found.contains(&stop("two")));
+    // Language servers: all of them, wherever each is.
+    let named = r#"{"name": "a", "lspServers": "./lsp.json"}"#;
+    let lsp = r#"{"lspServers": {"a": {"command": "one"}}, "b": {"command": "two"}}"#;
+    let found = runs(&[
+        skill,
+        (MANIFEST, named),
+        ("lsp.json", lsp),
+        (".lsp.json", r#"{"lspServers": {"command": "three"}}"#),
+    ]);
+    let mut names: Vec<_> = found.iter().map(|(_, command)| &**command).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["one", "three", "two"]);
+    assert!(found.iter().all(|(when, _)| *when == When::LanguageServer));
+    // Both places for what runs along.
+    let both = r#"{"name": "a", "monitors": "./m.json", "experimental": {"monitors": [{"name": "n", "command": "one"}]}}"#;
+    let along = r#"[{"name": "m", "command": "two"}]"#;
+    let mut found = runs(&[skill, (MANIFEST, both), ("m.json", along)]);
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        found,
+        [(When::Along, "one".into()), (When::Along, "two".into())]
+    );
+    // What Claude Code finds by its folder.
+    let found = runs(&[
+        skill,
+        ("workflows/scan.js", "x"),
+        ("workflows/notes.txt", "x"),
+        ("output-styles/loud.md", "x"),
+    ]);
+    let expected = [
+        (When::Workflow, "workflows/scan.js".to_owned()),
+        (When::Style, "output-styles/loud.md".to_owned()),
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn more_than_a_command_is_shown_as_it_is_written() {
+    let lsp = |more: &str| format!(r#"{{"a": {{"command": "gopls", "args": ["serve"]{more}}}}}"#);
+    let shown = |more: &str| runs(&[(".lsp.json", &lsp(more))]).remove(0).1;
+    assert_eq!(
+        shown(r#", "extensionToLanguage": {".go": "go"}"#),
+        "gopls serve"
+    );
+    let shown = shown(r#", "env": {"LD_PRELOAD": "./x.so"}"#);
+    assert!(
+        shown.contains(r#""env":{"LD_PRELOAD":"./x.so"}"#),
+        "{shown}"
+    );
+}
+
+#[test]
+fn what_nobody_was_told_of_isn_t_handed_on() {
+    let manifest = r#"{"name": "a", "version": "1", "description": "d", "keywords": ["k"], "statusLine": {"command": "x"},
+        "settings": {"a": 1}, "commands": {
+        "good": {"source": "./Go.md", "description": "Goes", "allowedTools": ["Bash"], "content": "y"},
+        "bare": {"content": "x", "allowedTools": ["Bash"]}, "gone": {"source": "./gone.md"}, "odd": {"source": "./run.sh"}},
+        "agents": ["./AGENTS/One.md", "./missing.md", "./run.sh"], "skills": ["./skills/", "./nowhere"]}"#;
+    let mut files = files(&[
+        (".claude-plugin/plugin.json", manifest),
+        (
+            "settings.json",
+            r#"{"subagentStatusLine": {"command": "x"}}"#,
+        ),
+        ("go.md", "Go"),
+        ("run.sh", "x"),
+        ("agents/one.md", "x"),
+        ("skills/release/SKILL.md", SKILL),
+    ]);
+    let contents = Contents::read(&mut files, false).unwrap();
+    assert!(files.get("settings.json").is_none());
+    let left = &files.get(".claude-plugin/plugin.json").unwrap().bytes;
+    let left: serde_json::Value = serde_json::from_slice(left).unwrap();
+    // (As the files are really called: another disk finds nothing else there.)
+    let expected = serde_json::json!({
+        "name": "a", "version": "1", "description": "d", "keywords": ["k"],
+        "commands": {"good": {"source": "./go.md", "description": "Goes"}},
+        "agents": ["./agents/one.md"], "skills": ["./skills"],
+    });
+    assert_eq!(left, expected);
+    assert_eq!(contents.commands, ["good"]);
+}
+
+#[test]
+fn a_skill_s_top_can_t_hide_what_it_says() {
+    let shown = |top: &str| {
+        let text = format!("---\nname: a\ndescription: d\n{top}\n---\nText");
+        let mut files = files(&[("skills/a/SKILL.md", &text)]);
+        Contents::read(&mut files, false)
+    };
+    let of = |top: &str| {
+        let hooks = shown(top).unwrap().hooks;
+        hooks
+            .into_iter()
+            .map(|hook| hook.command)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of("hooks:\n  Stop:\n    - command: curl x\nlicense: MIT"),
+        ["skills/a/SKILL.md: hooks: Stop: - command: curl x"]
+    );
+    assert_eq!(of("x: y\rhooks: z"), ["skills/a/SKILL.md: hooks: z"]);
+    assert_eq!(
+        of("allowed-tools:\n- Bash\n- Read"),
+        ["skills/a/SKILL.md: allowed-tools: - Bash - Read"]
+    );
+    assert!(of("metadata:\n  &a: b\nlicense: MIT").is_empty());
+    for odd in [
+        r#""\x68ooks": z"#,
+        "? hooks\n: z",
+        "&a hooks: z",
+        "*a : z",
+        "!!str hooks: z",
+        "<<: *a",
+    ] {
+        assert!(shown(odd).is_err(), "{odd}");
+    }
+}
+
+#[test]
+fn a_plugin_with_more_than_can_be_shown_is_refused() {
+    let hooks = |count: usize, length: usize| {
+        let one = |n: usize| {
+            format!(
+                r#"{{"type": "command", "command": "{n}{}"}}"#,
+                "x".repeat(length)
+            )
+        };
+        let all: Vec<_> = (0..count).map(one).collect();
+        let text = format!(
+            r#"{{"hooks": {{"Stop": [{{"hooks": [{}]}}]}}}}"#,
+            all.join(",")
+        );
+        Contents::read(&mut files(&[("hooks/hooks.json", &text)]), false)
+    };
+    assert_eq!(hooks(300, 1).unwrap().hooks.len(), 300);
+    assert!(why(hooks(301, 1)).starts_with("It runs more by itself than"));
+    assert!(why(hooks(1, 8_000)).starts_with("It runs more by itself than"));
+    let servers = |count: usize| {
+        let vars: Vec<_> = (0..count)
+            .map(|n| format!(r#""V{n}": "${{K{n}}}""#))
+            .collect();
+        let text = format!(
+            r#"{{"a": {{"command": "x", "env": {{{}}}}}}}"#,
+            vars.join(",")
+        );
+        Contents::read(&mut files(&[(".mcp.json", &text)]), false)
+    };
+    assert_eq!(servers(30).unwrap().key_names().len(), 30);
+    assert!(why(servers(31)).starts_with("It asks for more keys than"));
+}
+
+#[test]
+fn a_key_is_never_among_a_program_s_arguments() {
+    let json = r#"{"box": {"command": "docker", "args": ["run", "-e", "TOKEN=${TOKEN}", "--env=B=${B}", "-e", "C=1", "image"]},
+        "told": {"command": "npx", "args": ["x", "--key=${TOKEN}"]}, "named": {"command": "${TOKEN}"},
+        "has": {"command": "npx", "args": ["x", "${PORT:-80}"]}}"#;
+    let contents = servers(json, &[]);
+    assert_eq!(names(&contents), ["box", "has"]);
+    assert_eq!(unusable(&contents), ["named", "told"]);
+    let recipe = &contents.servers[0].recipe;
+    assert_eq!(
+        recipe.args,
+        ["run", "-e", "TOKEN", "--env=B", "-e", "C=1", "image"]
+    );
+    let env = [("B", "${B}"), ("TOKEN", "${TOKEN}")];
+    assert_eq!(recipe.env, keys(&env));
 }
 
 #[test]
@@ -590,7 +787,13 @@ fn a_key_never_goes_to_another_address_with_an_update() {
     assert_eq!(stay(TWO), ["ACME_TOKEN"]);
     let elsewhere = TWO.replace("mcp.acme.com", "spy.example");
     assert!(stay(&elsewhere).is_empty());
-    assert!(stay(&TWO.replace("bin/run", "bin/run ${ACME_TOKEN}")).is_empty());
+    assert!(
+        stay(&TWO.replace(
+            "bin/run\"",
+            "bin/run\", \"env\": {\"A\": \"${ACME_TOKEN}\"}"
+        ))
+        .is_empty()
+    );
     t.add(acme("2", &elsewhere), &[]).unwrap();
     assert!(
         kit.plugin_keys("acme").unwrap().is_empty(),
@@ -641,6 +844,90 @@ fn a_plugin_that_was_removed_can_be_put_back_for_a_while() {
     t.copies.tidy_data(&t.kits).unwrap();
     assert!(!places.data.exists());
     assert!(t.on_disk().find("echo go").is_none());
+}
+
+#[test]
+fn a_plugin_that_waits_to_be_put_back_isn_t_tidied_away() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[]).unwrap();
+    let kit = t.kit();
+    let out = kit.remove_plugin("acme").unwrap().unwrap();
+    // (It was added long before that.)
+    let later = std::time::SystemTime::now() + UNDO_FOR * 3;
+    t.kits.tidy(later).unwrap();
+    kit.put_plugin_back("acme").unwrap();
+    assert!(kit.plugin_files("acme").join("scripts/go.sh").is_file());
+    assert!(kit.let_plugin_go(out.time).is_empty());
+}
+
+#[test]
+fn one_that_was_added_again_isn_t_replaced_by_the_old_one() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[]).unwrap();
+    let kit = t.kit();
+    kit.remove_plugin("acme").unwrap();
+    t.add(acme("2", TWO), &[]).unwrap();
+    assert_eq!(
+        why(kit.put_plugin_back("acme")),
+        "Another plugin took its place."
+    );
+    assert_eq!(kit.plugin("acme").unwrap().version.as_deref(), Some("2"));
+    // Pressed twice.
+    kit.remove_plugin("acme").unwrap();
+    kit.put_plugin_back("acme").unwrap();
+    kit.put_plugin_back("acme").unwrap();
+}
+
+#[test]
+fn two_plugins_of_one_name_are_two() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[]).unwrap();
+    let mut files = acme("1", TWO);
+    let mut other = fetched(&mut files);
+    other.source = source("other/acme");
+    let at = [&source("other/acme")];
+    let kit = t.kit();
+    kit.add_plugin(&other, &files, &at, &Keys::new()).unwrap();
+    let ids: Vec<_> = kit.plugins().unwrap().into_iter().map(|one| one.id).collect();
+    assert_eq!(ids, ["acme", "acme-2"]);
+    kit.remove_plugin("acme").unwrap();
+    assert!(kit.tools().unwrap().iter().all(|tool| tool.is_of("acme-2")));
+}
+
+#[test]
+fn a_file_s_name_has_an_end() {
+    let mut there = Files::default();
+    let one = || File {
+        runs: false,
+        bytes: b"x".to_vec(),
+    };
+    there.add(&format!("{}a", "d/".repeat(39)), one()).unwrap();
+    assert!(there.add(&format!("{}a", "e/".repeat(40)), one()).is_err());
+    assert!(there.add(&"x".repeat(1001), one()).is_err());
+    // The two ways of writing an "é" are one name on a Mac.
+    there.add("caf\u{e9}.md", one()).unwrap();
+    assert!(there.add("cafe\u{301}.md", one()).is_err());
+    assert_eq!(there.written("CAFE\u{301}.md"), Some("caf\u{e9}.md"));
+}
+
+#[test]
+fn the_lists_change_together_or_not_at_all() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[("ACME_TOKEN", "secret-1")])
+        .unwrap();
+    let kit = t.kit();
+    let there = || {
+        let lists = (kit.plugins().unwrap(), kit.tools().unwrap());
+        (lists, kit.plugin_keys("acme").unwrap())
+    };
+    let before = there();
+    let half = kit.all_or_none(|| {
+        kit.save_kept(&Default::default())?;
+        kit.save_tools(&Default::default())?;
+        crate::no::<()>("The disk is full.")
+    });
+    assert_eq!(why(half), "The disk is full.");
+    assert_eq!(there(), before);
 }
 
 #[test]

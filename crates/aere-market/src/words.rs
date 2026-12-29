@@ -2,6 +2,8 @@
 //! keys go.
 
 use aere_kit::{Contents, When};
+use aere_servers::Recipe;
+use aere_servers::words::quoted;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn count(number: usize, one: &str) -> String {
@@ -126,11 +128,12 @@ pub fn scripts(contents: &Contents) -> Option<String> {
         return None;
     }
     let times = contents.hooks.iter().map(|hook| match &hook.when {
-        When::Along | When::Module => "all the time a chat is open",
+        When::Along | When::Module | When::Style => "all the time a chat is open",
         When::LanguageServer => "when the agent works on code",
         When::InUse => "while one of its skills or helper agents is used",
         When::Allows => "without asking you while one of its skills or helper agents is used",
         When::Programs => "when the agent runs a command by one of its names",
+        When::Workflow => "when the agent starts one of its workflows",
         When::Event(event) => match event.as_str() {
             "SessionStart" => "when a chat starts",
             "SessionEnd" => "when a chat ends",
@@ -151,8 +154,24 @@ pub fn scripts(contents: &Contents) -> Option<String> {
     ))
 }
 
-/// All of it, one each: "SessionStart: node start.js".
+/// How one of its servers is started, or where it is, with everything that is said to it: "KEY=${KEY} npx -y notes, in app".
+fn starts(recipe: &Recipe) -> String {
+    if recipe.is_web() {
+        let headers = recipe.headers.iter();
+        let headers = headers.map(|(name, value)| format!(", {name}: {value}"));
+        return recipe.target() + &headers.collect::<String>();
+    }
+    let vars = recipe.env.iter();
+    let vars = vars.map(|(name, value)| format!("{name}={} ", quoted(value)));
+    let folder = recipe.folder.as_ref().filter(|folder| !folder.is_empty());
+    let folder = folder.map(|folder| format!(", in {}", quoted(folder)));
+    vars.collect::<String>() + &recipe.target() + &folder.unwrap_or_default()
+}
+
+/// All of it, one each: "Tools: npx -y notes", "SessionStart: node start.js".
 pub fn runs(contents: &Contents) -> Vec<String> {
+    let servers = contents.servers.iter();
+    let servers = servers.map(|server| format!("Tools: {}", starts(&server.recipe)));
     let runs = contents.hooks.iter().map(|hook| {
         let when = match &hook.when {
             When::Along => "Beside every chat",
@@ -161,11 +180,13 @@ pub fn runs(contents: &Contents) -> Vec<String> {
             When::InUse => "Scripts of its own, in",
             When::Allows => "What it may do without asking, in",
             When::Programs => "A command called",
+            When::Workflow => "A workflow, in",
+            When::Style => "How the agent answers, in",
             When::Event(event) => event,
         };
         format!("{when}: {}", hook.command)
     });
-    runs.collect()
+    servers.chain(runs).collect()
 }
 
 /// Something the person has to give a plugin, as it is asked for.
@@ -174,7 +195,7 @@ pub struct Asked {
     pub name: String,
     /// Its maker's word for it, or its name.
     pub title: String,
-    /// Its maker's words about it, then what Aere knows: "Create one in Settings. Only api.example.com gets it."
+    /// What Aere knows, then its maker's words, as theirs: "Only api.example.com gets it. Its maker says: “Create one in Settings.”"
     pub help: String,
     /// It is where its server is, and nothing else: not a key.
     pub is_address: bool,
@@ -186,16 +207,15 @@ pub fn asked(contents: &Contents) -> Vec<Asked> {
     let of = |name: String| {
         let users = || {
             let all = contents.servers.iter().map(|server| &server.recipe);
-            all.filter(|recipe| recipe.uses(&name) > 0)
+            all.filter(|recipe| recipe.key_names().contains(&name))
         };
-        let is_place = |recipe: &aere_servers::Recipe| {
+        let is_place = |recipe: &Recipe| {
             recipe.address_name().as_ref() == Some(&name) && recipe.uses(&name) == 1
         };
         let is_address = users().next().is_some() && users().all(is_place);
         let is_optional = users().all(|recipe| recipe.optional.contains(&name));
         let wish = contents.asks.get(&name);
         let mut help: Vec<String> = Vec::new();
-        help.extend(wish.map(|wish| wish.help.clone()));
         help.push(match is_address {
             true => "Its tools are there.".into(),
             false => used(contents, &name),
@@ -203,6 +223,9 @@ pub fn asked(contents: &Contents) -> Vec<Asked> {
         if is_optional {
             help.push("You can leave it empty.".into());
         }
+        let says = wish.map(|wish| wish.help.as_str());
+        let says = says.filter(|says| !says.is_empty());
+        help.extend(says.map(|says| format!("Its maker says: “{says}”")));
         help.retain(|part| !part.is_empty());
         let title = wish.map(|wish| wish.title.clone());
         let title = title.filter(|title| !title.is_empty());

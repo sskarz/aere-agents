@@ -19,7 +19,7 @@ use url::Url;
 
 const MAX_ARCHIVE: u64 = 80 * 1024 * 1024;
 /// How long the last archive is kept for the next card.
-const KEPT_FOR: Duration = Duration::from_secs(600);
+pub const KEPT_FOR: Duration = Duration::from_secs(600);
 
 /// What the person is shown before they add it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +60,9 @@ impl Look {
             let unpacked = untar(BufReader::new(&*archive), &source.path, is_stopped);
             // (A broken one would be broken for ten minutes.)
             let (files, commit) = unpacked.inspect_err(|_| {
-                archives.tidy(true);
+                if !is_stopped() {
+                    archives.tidy(true);
+                }
             })?;
             let really = Source {
                 version: commit,

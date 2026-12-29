@@ -50,7 +50,7 @@ pub struct Blank {
 }
 
 impl Blank {
-    fn is_asked(&self) -> bool {
+    pub fn is_asked(&self) -> bool {
         self.fallback.is_none() && !self.is_place
     }
 }
@@ -219,15 +219,25 @@ impl Recipe {
     pub fn host(&self) -> Option<String> {
         const MARK: &str = "aere-blank";
         let site = self.site().filter(|_| self.address_name().is_none())?;
-        let asked = blanks(site).into_iter().filter(Blank::is_asked);
-        let marks = asked.map(|blank| (blank.name, MARK.to_owned())).collect();
-        let site = filled(site, &marks, None);
-        let site = match site.contains("://") {
-            true => site,
-            false => format!("https://{site}"),
+        // As it will be filled in, all of it: one that is asked for elsewhere is given here too, whatever this place has for it.
+        let marks = (self.key_names().into_iter()).map(|name| (name, MARK.to_owned()));
+        let filled = filled(self.url.as_deref()?, &marks.collect(), None);
+        let has_host = |url: &Url| url.host_str().is_some_and(|host| !host.is_empty());
+        let url = Url::parse(&filled).ok().filter(has_host);
+        let url = url.or_else(|| {
+            Url::parse(&format!("https://{filled}"))
+                .ok()
+                .filter(has_host)
+        });
+        let Some(url) = url else {
+            // (It is refused before anybody is shown this.)
+            return Some(site.to_owned());
         };
-        let url = Url::parse(&site).ok()?;
-        Some(url.host_str()?.replace(MARK, "…"))
+        let host = url.host_str()?.replace(MARK, "…");
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        })
     }
 
     /// `keys`, with what was typed for its address as the address needs it: "https://me.example.com/" where only the host goes.
@@ -276,8 +286,10 @@ impl Recipe {
         places: Option<&Places>,
         path: Option<&str>,
     ) -> Option<Launch> {
-        let mut keys = self.fitted(keys);
+        // (One of the plugin's other servers may ask for something that this one has a value for.)
         let asked = self.key_names();
+        let mut keys = self.fitted(keys);
+        keys.retain(|name, _| asked.contains(name));
         let given = |name: &String| keys.get(name).filter(|key| !key.is_empty()).cloned();
         let secrets: Vec<String> = asked.iter().filter_map(given).collect();
         let is_left = |name: &&String| given(name).is_none() && !self.optional.contains(name);

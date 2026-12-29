@@ -141,7 +141,9 @@ impl Drop for Begins {
 
 /// Not one of the runtime's threads: it would wait for this one when the
 /// daemon ends.
-async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> CoreResult<T> {
+pub(crate) async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> CoreResult<T> {
     let (tx, rx) = oneshot::channel();
     let run = move || {
         let _ = tx.send(work());
@@ -976,11 +978,23 @@ impl Core {
 
     pub(crate) async fn sign_out_of_tool(&self, project: &ProjectId, id: &str) -> CoreResult<()> {
         let id = id_of(id)?;
-        self.stop_sign_in(id);
-        let drop = move |kit: &Kit| kit.drop_sign_in(id, None);
-        if let Some(gone) = self.with_kit(project, drop).await? {
-            self.end_sign_in(&gone);
-            self.close_tool(id);
+        // (A plugin is signed out of as one: its other tools go with it.)
+        let all = move |kit: &Kit| {
+            let part = kit.tool(id)?.plugin;
+            let is_its = |tool: &aere_kit::Tool| {
+                let of = tool.plugin.as_ref().map(|part| &part.id);
+                tool.id == id || of.is_some() && of == part.as_ref().map(|part| &part.id)
+            };
+            let tools = kit.tools()?.into_iter().filter(is_its);
+            Ok(tools.map(|tool| tool.id).collect::<Vec<_>>())
+        };
+        for id in self.with_kit(project, all).await? {
+            self.stop_sign_in(id);
+            let drop = move |kit: &Kit| kit.drop_sign_in(id, None);
+            if let Some(gone) = self.with_kit(project, drop).await? {
+                self.end_sign_in(&gone);
+                self.close_tool(id);
+            }
         }
         Ok(())
     }

@@ -9,9 +9,12 @@
 //! Nothing is asked for before the person opens the marketplace, and nothing
 //! in a plugin runs before they saw what would, and added it.
 
+use crate::project_servers::aside;
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal, lock};
 use aere_kit::{Contents, Fetched, Files, Keys, Kit, Market, Offer, Plugin, Source};
-use aere_market::{Archives, Kind, Listing, Look, Markets, Own, Pictures, Web, catalog, words};
+use aere_market::{
+    Archives, KEPT_FOR, Kind, Listing, Look, Markets, Own, Pictures, Web, catalog, words,
+};
 use loft_protocol::{
     Event, HarnessId, Marketplace, PluginAsk, PluginAt, PluginCard, PluginKind, PluginLook,
     PluginSearch, PluginsFound, ProjectId, ProjectPlugin, Response, ToolKey,
@@ -290,7 +293,8 @@ impl Core {
             let there = catalog::markets(&cards).into_iter();
             PluginsFound {
                 cards: shown.collect(),
-                count: found.len() as u32,
+                // (There are no more to ask for.)
+                count: (found.len() as u32).min(MOST_CARDS),
                 markets: (there.map(|market| Marketplace {
                     name: market.name().to_owned(),
                     id: market.0,
@@ -314,8 +318,8 @@ impl Core {
         work: impl FnOnce(&Markets) -> Result<T, aere_kit::Refusal> + Send + 'static,
     ) -> CoreResult<T> {
         let markets = self.shop().ok_or_else(closed)?.markets.clone();
-        let done = tokio::task::spawn_blocking(move || work(&markets)).await;
-        done.map_err(internal)?.map_err(|why| refused(why.0))
+        let done = aside(move || work(&markets)).await?;
+        done.map_err(|why| refused(why.0))
     }
 
     pub(crate) async fn add_marketplace(self: &Arc<Self>, repo: String) -> CoreResult<Response> {
@@ -359,7 +363,7 @@ impl Core {
                 || (kit.plugins().unwrap_or_default().iter()).any(|plugin| is_it(&plugin.logo));
             is_known.then(|| pictures.get(&logo, &*web)).flatten()
         };
-        let data = tokio::task::spawn_blocking(get).await.map_err(internal)?;
+        let data = aside(get).await?;
         Ok(Response::PluginIcon {
             data: data.map(Into::into),
         })
@@ -416,7 +420,9 @@ impl Core {
         {
             let mut looks = lock(&shop.looks);
             if looks.len() >= MOST_LOOKS && !looks.contains_key(&id) {
-                let oldest = looks.iter().min_by_key(|(_, look)| look.since);
+                // (One that is there first: it can be fetched again.)
+                let age = |look: &Looking| (look.fetched.is_none(), look.since);
+                let oldest = looks.iter().min_by_key(|(_, look)| age(look));
                 let oldest = oldest.map(|(id, _)| id.clone());
                 if let Some(look) = oldest.and_then(|id| looks.remove(&id)) {
                     look.is_stopped.store(true, Ordering::Relaxed);
@@ -481,14 +487,21 @@ impl Core {
                     contents: found.contents,
                 },
                 files: found.files,
-                sources: card.offers.iter().map(|of| of.source.clone()).collect(),
+                // (The one that was pressed, should the project have two of these.)
+                sources: match &asked.plugin {
+                    Some(had) => vec![had.source.clone()],
+                    None => card.offers.iter().map(|of| of.source.clone()).collect(),
+                },
             };
             Ok((PluginLook { plugin, ..look }, Some(ready)))
         };
-        let looked = tokio::task::spawn_blocking(work).await.map_err(internal)?;
+        let looked = aside(work).await?;
         let mut looks = lock(&shop.looks);
         let is_it = |look: &&mut Looking| Arc::ptr_eq(&look.is_stopped, &is_stopped);
         let Some(looking) = looks.get_mut(&id).filter(is_it) else {
+            drop(looks);
+            // (An archive may have come with it.)
+            self.tidy_shop();
             return Err(ErrorBody::new(ErrorCode::Stopped, "It was closed."));
         };
         let (mut look, ready) = match looked {
@@ -543,7 +556,9 @@ impl Core {
                         _ => return,
                     }
                 };
-                tokio::time::sleep(left.max(Duration::from_secs(1))).await;
+                // (An archive that comes meanwhile has no longer than this.)
+                let left = left.clamp(Duration::from_secs(1), KEPT_FOR);
+                tokio::time::sleep(left).await;
             }
         });
     }
@@ -556,7 +571,11 @@ impl Core {
         keys: Vec<ToolKey>,
     ) -> CoreResult<Response> {
         let of = self.project(project)?;
-        let gone = || refused("Aere doesn’t have its files any more. Open it again.");
+        // (The app looks again by itself.)
+        let gone = || {
+            let why = "Aere doesn’t have its files any more. Open it again.";
+            ErrorBody::new(ErrorCode::NotFound, why)
+        };
         let shop = self.shop().ok_or_else(closed)?;
         let ready = (lock(&shop.looks).get(&look))
             .filter(|look| look.project == *project)

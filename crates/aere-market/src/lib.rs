@@ -19,7 +19,7 @@ mod web;
 pub mod words;
 
 pub use catalog::{Kind, Listing};
-pub use look::{Archives, Look};
+pub use look::{Archives, KEPT_FOR, Look};
 pub use markets::{MAX_ADDED, Markets, Own};
 pub use pictures::Pictures;
 pub use web::{Failure, Web};

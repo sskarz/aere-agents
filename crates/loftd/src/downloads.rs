@@ -111,6 +111,10 @@ impl aere_market::Web for Downloads {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND | StatusCode::GONE => return Err(Failure::NotThere),
             StatusCode::TOO_MANY_REQUESTS => return Err(Failure::TooOften),
+            StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT => return Err(Failure::Moved),
             other if other.is_server_error() => return Err(Failure::Busy),
             _ => return Err(Failure::Unreachable),
         }
@@ -409,7 +413,7 @@ mod tests {
         }
         let (other, asked) = server(whole.into());
         let away = format!("HTTP/1.1 302 Found\r\nLocation: {other}\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(get(&away, 5), Err(Failure::Unreachable));
+        assert_eq!(get(&away, 5), Err(Failure::Moved));
         assert!(asked.try_recv().is_err());
         // Nobody waits for it any more.
         let (address, _asked) = server(whole.into());
