@@ -474,7 +474,7 @@ fn build(
             ));
         }
         // The project's actions (`.agentloft/config.toml`).
-        for action in store.project_actions(&t.project_id).iter() {
+        for action in store.thread_actions(&t.id).iter() {
             let (id, name) = (t.id.clone(), action.name.clone());
             let mut e = entry(
                 format!("Run: {}", action.name),

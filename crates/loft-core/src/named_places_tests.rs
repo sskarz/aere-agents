@@ -307,8 +307,11 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
     let (thread, gone) = (home.thread(&project).await, home.thread(&project).await);
     home.say(&thread.id, "hello").await;
     home.archive(&gone.id, false).await.unwrap();
-    // One message is worked on, the next one waits for it.
-    home.send(&thread.id, "slow").await.unwrap();
+    // One message is worked on, for as long as its question is open, and the next one waits for it.
+    home.send(&thread.id, "approve").await.unwrap();
+    let is_asked =
+        |t: &Thread, _: &[loft_protocol::Turn]| t.status == ThreadStatus::WaitingApproval;
+    wait_for(&home.core, &thread.id, is_asked).await;
     let thread_id = thread.id.clone();
     let in_line = Request::Enqueue {
         thread_id: thread_id.clone(),
@@ -318,6 +321,14 @@ async fn nothing_begins_in_a_project_that_is_put_away() {
     };
     home.core.handle(in_line).await.unwrap();
     put_away(&home, &project, true).await;
+    let requests = home.core.with_store(|s| s.requests(&thread.id)).unwrap();
+    let answer = Request::RespondRequest {
+        thread_id: thread_id.clone(),
+        request_id: requests[0].id.clone(),
+        decision: loft_protocol::DecisionKind::AllowOnce,
+        reply: None,
+    };
+    home.core.handle(answer).await.unwrap();
     let at_rest = |t: &Thread, turns: &[loft_protocol::Turn]| {
         t.status == ThreadStatus::Idle && turns.iter().all(|t| t.status.is_terminal())
     };
@@ -597,4 +608,92 @@ fn work_that_is_nowhere_else_is_noticed() {
     // A folder stands where the link was: an agent replaced it.
     std::fs::create_dir(bench.join("notes")).unwrap();
     assert!(holds());
+}
+
+/// What the app and other agents have to say doesn't wake one either.
+#[tokio::test]
+async fn an_archived_project_is_told_nothing_until_it_is_back() {
+    let home = Home::new();
+    let project = home.project("Old", &[]).await;
+    let thread = home.thread(&project).await;
+    home.say(&thread.id, "hello").await;
+    let news = async || {
+        let message = crate::Outgoing {
+            text: "a thread is done".into(),
+            from: Some(loft_protocol::MessageFrom::Updates),
+            ..Default::default()
+        };
+        let told = home
+            .core
+            .thread_call(&thread.id, |reply| crate::thread::ThreadCmd::Deliver {
+                message,
+                room: crate::thread::Room::Now,
+                step: None,
+                reply,
+            });
+        told.await
+    };
+    put_away(&home, &project, true).await;
+    let refused = news().await.unwrap_err();
+    assert_eq!(refused.message, crate::named_projects::ARCHIVED);
+    assert_eq!(thread_snapshot(&home.core, &thread.id).1.len(), 1);
+    put_away(&home, &project, false).await;
+    news().await.unwrap();
+}
+
+/// An agent that may write beside the folder can't lead the next one elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_isnt_led_out_of_the_folder_that_was_picked() {
+    let home = Home::new();
+    for own_copy in [false, true] {
+        let name = format!("app-{own_copy}");
+        let folder = home.repo(&name);
+        let chat = home.chat(Some(&folder), own_copy).await;
+        let secret = home.repo(&format!("secret-{own_copy}"));
+        let aside = format!("{folder}-aside");
+        std::fs::rename(&folder, &aside).unwrap();
+        std::os::unix::fs::symlink(&secret, &folder).unwrap();
+        let refused = home.send(&chat.id, "hello").await.unwrap_err();
+        let why = format!("{name} isn't where it was ({folder}).");
+        assert_eq!(refused.message, why);
+        // It is put back.
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&aside, &folder).unwrap();
+        home.say(&chat.id, "hello").await;
+    }
+}
+
+#[tokio::test]
+async fn an_action_runs_in_the_folder_it_is_from() {
+    let home = Home::new();
+    let (one, two) = (home.folder("one"), home.folder("two"));
+    for (folder, command) in [(&one, "echo 1"), (&two, "echo 2")] {
+        let at = Path::new(folder).join(".agentloft");
+        std::fs::create_dir_all(&at).unwrap();
+        let text = format!("[[actions]]\nname = 'Dev'\ncommand = '{command}'\n");
+        std::fs::write(at.join("config.toml"), text).unwrap();
+    }
+    let project = home.project("P", &[&one, &two]).await;
+    let thread = home.thread(&project).await;
+    let actions = async || {
+        let ask = Request::ProjectActions {
+            project_id: project.id.clone(),
+            thread_id: Some(thread.id.clone()),
+        };
+        match home.core.handle(ask).await.unwrap() {
+            Response::Actions { actions } => actions,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(actions().await, []);
+    home.say(&thread.id, "hello").await;
+    let all = actions().await;
+    let names: Vec<_> = all.iter().map(|a| (&*a.name, a.allowed)).collect();
+    assert_eq!(names, [("one: Dev", false), ("two: Dev", false)]);
+    let in_two = crate::workbenches::in_entry("two", "echo 2");
+    assert_eq!(all[1].command, in_two);
+    allow(&home, &thread, vec![in_two]).await;
+    let allowed: Vec<_> = actions().await.iter().map(|a| a.allowed).collect();
+    assert_eq!(allowed, [false, true]);
 }

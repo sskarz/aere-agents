@@ -3773,3 +3773,22 @@ async fn the_person_is_told_which_threads_a_new_coordinator_cant_write_to() {
     d.pick(CLAUDE).await;
     assert_eq!(warned(&d).len(), 1);
 }
+
+#[tokio::test]
+async fn nobody_takes_over_in_an_archived_project() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.send("wait for the limit").await;
+    let project_id = d.thread().project_id;
+    let archive = Request::ArchiveProject {
+        project_id,
+        archived: true,
+    };
+    d.ask(archive).await.unwrap();
+    d.go.notify_one();
+    d.turns(1).await;
+    d.looks(1).await;
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.low), (CLAUDE, None));
+    assert_eq!(d.handoffs().len(), 0);
+}

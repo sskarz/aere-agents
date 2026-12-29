@@ -177,6 +177,7 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
+        crate::named_projects::check_place(&thread)?;
         let project = self.project(&thread.project_id)?;
         let repo = self.repo_of_id(&thread)?;
         let prefix = self.config().worktrees.branch_prefix.clone();
@@ -533,7 +534,10 @@ impl Core {
                 if dir.exists() {
                     wt::remove(&repo, &dir, force)?;
                 }
-                wt::prune(&repo)?;
+                if let Err(err) = wt::prune(&repo) {
+                    // (Its repository is gone, say. The copy is too, and mustn't hold the thread.)
+                    tracing::warn!(repo = %repo.display(), "git keeps a worktree in mind: {err:#}");
+                }
                 if !landed {
                     return Ok(None);
                 }

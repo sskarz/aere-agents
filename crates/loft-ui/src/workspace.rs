@@ -693,7 +693,7 @@ impl WorkspaceView {
                 if *error {
                     // (The chat for it couldn't be made.)
                     self.runs_when_open = None;
-                    self.opens_nothing_more();
+                    self.opens_nothing_more(cx);
                 }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;

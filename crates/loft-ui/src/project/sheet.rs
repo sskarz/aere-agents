@@ -106,8 +106,18 @@ fn open(
             .close_button(false)
             // What was typed isn't lost to a click beside it.
             .overlay_closable(false)
-            // Return is the name field's, and may make nothing yet.
-            .on_ok(|_, _, _| false)
+            // Return is the name field's or the list's, and may make nothing yet.
+            .on_ok({
+                let sheet = content.clone();
+                move |_, window, cx| {
+                    sheet.update(cx, |sheet, cx| {
+                        if sheet.keys.is_focused(window) {
+                            sheet.create(cx);
+                        }
+                    });
+                    false
+                }
+            })
             .child(content.clone())
     });
     (sheet.read(cx).name.clone()).update(cx, |name, cx| name.focus(window, cx));
@@ -202,8 +212,6 @@ impl ProjectSheet {
             own_copy: false,
         });
         self.looking.push(path.clone());
-        // The first one names it, once it is known to be there.
-        let is_unnamed = self.typed_name(cx).is_empty() && self.folders.len() == 1;
         let window = window.window_handle();
         self.looks_at(path, cx, move |this, path, found, cx| {
             this.looking.retain(|it| *it != path);
@@ -231,7 +239,8 @@ impl ProjectSheet {
                 is_git: found.is_git,
                 path: found.path,
             };
-            if is_unnamed && this.typed_name(cx).is_empty() {
+            // The first that is known to be there names it.
+            if this.typed_name(cx).is_empty() {
                 let field = this.name.clone();
                 // (The field takes its words from its window.)
                 cx.defer(move |cx| {
@@ -294,8 +303,14 @@ impl ProjectSheet {
     }
 
     /// The arrow keys go through the folders, ⌫ takes one off the list.
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // (Not what was meant for a button or a field among them.)
+        if !self.keys.is_focused(window) {
+            return;
+        }
         match event.keystroke.key.as_str() {
+            // Held down it doesn't empty the list.
+            "backspace" | "delete" if event.is_held => {}
             "down" => self.marked = (self.marked + 1).min(self.folders.len().saturating_sub(1)),
             "up" => self.marked = self.marked.saturating_sub(1),
             "backspace" | "delete" => {
@@ -590,17 +605,14 @@ impl ProjectSheet {
                 .into_any_element(),
             None => self.drop_zone(has_some, p, cx),
         };
+        // (All of it has the keys: the list goes with its last folder, and they went to the window behind.)
         v_flex()
+            .id("project-folders")
+            .track_focus(&self.keys.clone().tab_stop(has_some))
+            .on_key_down(cx.listener(Self::on_key))
             .gap(px(4.))
             .child(small_caps("FOLDERS (OPTIONAL)", p).mb(px(4.)))
-            .when(has_some, |d| {
-                let keys = self.keys.clone().tab_stop(true);
-                let list = v_flex()
-                    .id("project-folders")
-                    .gap(px(4.))
-                    .track_focus(&keys);
-                d.child(list.on_key_down(cx.listener(Self::on_key)).children(rows))
-            })
+            .when(has_some, |d| d.child(v_flex().gap(px(4.)).children(rows)))
             .child(div().when(has_some, |d| d.mt(px(4.))).child(add))
             .into_any_element()
     }

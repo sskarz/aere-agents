@@ -1300,7 +1300,7 @@ impl AppStore {
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
         let inbox_read = load_inbox_read(&paths);
-        let chat_folders = named_projects::ChatFolders::load(&paths);
+        let chat_folders = named_projects::ChatFolders::load(&paths, remote.is_some());
         let mut this = Self {
             runtime,
             paths,
@@ -2319,6 +2319,9 @@ impl AppStore {
                         ) {
                             self.note_where_things_are();
                         }
+                        if let Event::ThreadCreated { thread } = &event.event {
+                            self.notes_folder(thread);
+                        }
                         if let Event::ThreadUpdated { thread } = &event.event {
                             self.note_unread(thread, cx);
                             self.on_status_change(&thread.id, before, thread.status, cx);
@@ -2778,7 +2781,7 @@ impl AppStore {
             "folded_threads": threads, "pinned_projects": pinned,
             "pinned_threads": pinned_threads, "inbox_read": inbox_read, "set_aside": set_aside,
             (named_projects::FOLDER_MODE): self.chat_folders.mode(),
-            (named_projects::FOLDERS): self.chat_folders.recent(),
+            (named_projects::FOLDERS): self.kept_folders(),
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }

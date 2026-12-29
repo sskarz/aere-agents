@@ -786,6 +786,12 @@ impl State {
                             is_muted: false,
                         };
                         home.inbox.hear(now, named);
+                        // What waited while it was archived is told now.
+                        if let Some(id) = home.coordinator.clone().filter(|_| !project.is_archived)
+                            && !coordinators.contains(&id)
+                        {
+                            coordinators.push(id);
+                        }
                     }
                 }
                 Event::ProjectRemoved { project_id } => {
@@ -2406,6 +2412,7 @@ impl Core {
             r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
         };
         if open.any(|r| r.id == request_id && begins(r))
+            && self.check_thread_goes_on(thread).is_ok()
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.

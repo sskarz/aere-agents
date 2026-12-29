@@ -941,9 +941,12 @@ pub enum Request {
     },
     /// The commands a project runs often (`[[actions]]` in its
     /// `.agentloft/config.toml`), read from the file as it is now. Answers
-    /// `Response::Actions`: none when it has no such file.
+    /// `Response::Actions`: none when it has no such file. For a thread,
+    /// those of the folders it works on.
     ProjectActions {
         project_id: ProjectId,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
     },
     // -- web access (ADR-0016); local clients only -------------------------
     /// Web access as it stands: listening or not, the pairing link, and the

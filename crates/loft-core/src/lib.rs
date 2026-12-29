@@ -2683,12 +2683,16 @@ impl Core {
                     .map_err(internal)??;
                 Ok(Response::File { file })
             }
-            Request::ProjectActions { project_id } => {
+            Request::ProjectActions {
+                project_id,
+                thread_id,
+            } => {
                 let core = self.clone();
-                let actions =
-                    tokio::task::spawn_blocking(move || core.project_actions(&project_id))
-                        .await
-                        .map_err(internal)??;
+                let actions = tokio::task::spawn_blocking(move || {
+                    core.project_actions(&project_id, thread_id.as_ref())
+                })
+                .await
+                .map_err(internal)??;
                 Ok(Response::Actions { actions })
             }
             Request::ReadPath {

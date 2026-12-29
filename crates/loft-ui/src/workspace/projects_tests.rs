@@ -352,7 +352,8 @@ fn its_icon_is_picked_on_its_page(cx: &mut TestAppContext) {
         .update(app.cx, |view, cx| view.change_icon(garden, cx));
     app.catches_up(&engine);
     app.clicks("pick Moss");
-    app.catches_up(&engine);
+    // (At once, before the engine said that it is Moss.)
+    app.draws();
     app.clicks("pick Leaf");
     app.catches_up(&engine);
     let stamp = Stamp {
@@ -604,4 +605,67 @@ fn a_file_window_that_does_not_open_is_no_dead_button(cx: &mut TestAppContext) {
     app.draws();
     assert_eq!(*picked.borrow(), None);
     assert_eq!(app.is_told(), 1);
+}
+
+/// The keys stay with the sheet, also when its last folder is gone.
+#[gpui::test]
+fn the_keys_never_leave_the_sheet(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    let opens = |app: &mut Shown, folders: &[&str]| {
+        let folders = folders.iter().map(|path| path.to_string()).collect();
+        app.view.update_in(app.cx, |view, window, cx| {
+            view.new_project(folders, None, window, cx)
+        });
+        app.catches_up(&engine);
+    };
+    opens(&mut app, &["/papers", "/music"]);
+    app.clicks("sheet folder 0");
+    let held = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    app.cx.simulate_event(held);
+    app.draws();
+    assert!(app.cx.debug_bounds("sheet folder 1").is_some());
+    app.cx.simulate_keystrokes("backspace backspace");
+    app.draws();
+    assert!(app.cx.debug_bounds("sheet folder 0").is_none());
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(!app.has_sheet());
+    // Return makes the project, also from a folder's row.
+    opens(&mut app, &["/papers"]);
+    app.clicks("sheet folder 0");
+    app.cx.simulate_keystrokes("enter");
+    app.catches_up(&engine);
+    assert!(!app.has_sheet());
+    assert_eq!(engine.borrow().projects.len(), 1);
+}
+
+#[gpui::test]
+fn the_folder_picked_last_counts(cx: &mut TestAppContext) {
+    use crate::items::built::{arrives, is_on_its_way};
+    let mut app = Shown::new(cx);
+    let engine = app.works_on(vec![]);
+    app.opens("blank");
+    is_on_its_way();
+    for folder in ["/papers", "/music", "/code/site"] {
+        app.store.update(app.cx, |s, cx| {
+            s.set_chat_folder(id("blank"), Some(folder.into()), None, cx)
+        });
+    }
+    app.draws();
+    arrives();
+    app.catches_up(&engine);
+    let asked = engine.borrow().asked.clone();
+    let folders = asked.iter().filter_map(|request| match request {
+        Request::SetChatFolder { folder, .. } => folder.as_deref(),
+        _ => None,
+    });
+    assert_eq!(folders.collect::<Vec<_>>(), ["/papers", "/code/site"]);
+    assert_eq!(app.folder_now().as_deref(), Some("/code/site"));
+    let is_placing = |s: &AppStore, _: &App| s.is_placing(&id("blank"));
+    assert!(!app.store.read_with(app.cx, is_placing));
 }
