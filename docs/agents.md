@@ -6,6 +6,7 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 - The person's own environment, the way their login shell sets it up, and the folder of the thread.
 - Aere's tools, as one MCP server named `agentloft`. The notes that say when to use them come with the server, not with the prompt.
+- Aere's skills (`aere-projects`, `aere-artifacts`, `aere-memory`), as files in the agent's own folder for skills, if the app is the installed one. An agent finds them there like the person's own, in its terminal too, and reads one when it needs it.
 - The model and the effort the person picked. Nothing is sent for one they didn't pick.
 - The mode, see below.
 - What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. "Continue where you left off." it says in two cases: after a usage limit, if the person asked for that (`threads.resume_at_reset`), and to an agent that takes over from one that was cut off.
@@ -58,6 +59,10 @@ An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (1
 Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again. Only what was allowed for its browser (a site) and for a phone or simulator stays allowed: that is kept with the thread, until the engine stops (ADR-0017 §11, ADR-0020) or another agent takes the thread over.
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
+
+## When an agent has a new version
+
+A chat whose agent has had nothing to do (the list above) for 8 seconds (30 after work in the background) moves to the version that is installed, if that is another one and was seen to start (`Harness::starts`): its agent is ended, and the next message starts the new one. How a new one is noticed is in `loft-core/src/agent_versions.rs`. While the new one doesn't start, or nobody knows yet, an agent with nothing to do isn't ended after `idle_timeout_minutes` either: the chat would come back on one that is broken. `starts` must also say yes when nobody is signed in; `each_starts_with_nobody_signed_in` in `crates/loftd/tests/real_agents.rs` asks the real programs.
 
 ## Codex's commands
 

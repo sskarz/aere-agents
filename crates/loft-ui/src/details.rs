@@ -1230,6 +1230,7 @@ impl Render for DetailsCard {
                 ThreadStatus::Running => (p.accent, None),
                 ThreadStatus::WaitingApproval => (p.warning, Some("Approve")),
                 ThreadStatus::Error => (p.danger, Some("Failed")),
+                _ if thread.needs_person() => (p.warning, Some("Waits for you")),
                 _ if thread.is_waiting() => (p.accent, Some("Waiting")),
                 _ => (p.success, None),
             };

@@ -245,6 +245,7 @@ const MAX_REPORT: u64 = 1024 * 1024;
 fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("--help")
+        .current_dir(loft_config::ask_dir().ok()?)
         .env_clear()
         .envs(env.iter())
         .stdin(Stdio::null())
@@ -423,7 +424,7 @@ fn probe_session(
 ) -> Result<Offered> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux)
     // whose project settings anyone could have planted.
-    let cwd = loft_config::private_temp_dir("agentloft-ask")?;
+    let cwd = loft_config::ask_dir()?;
     let mut probe = AcpProbe::spawn(binary, args, env, &cwd, auth_hint)?;
     let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
     let mut initial_models = None;
@@ -509,7 +510,7 @@ fn probe_commands(
     let workdir = if !cwd.is_empty() && Path::new(cwd).is_dir() {
         PathBuf::from(cwd)
     } else {
-        loft_config::private_temp_dir("agentloft-ask")?
+        loft_config::ask_dir()?
     };
     let mut probe = AcpProbe::spawn(binary, args, env, &workdir, auth_hint)?;
     let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
@@ -677,6 +678,14 @@ impl Harness for AcpHarness {
         )
     }
 
+    fn starts(&self, env: &HashMap<String, String>, binary: &Path) -> Result<()> {
+        let args = self.agent_args(binary, env);
+        let cwd = loft_config::ask_dir()?;
+        let mut probe = AcpProbe::spawn(binary, &args, env, &cwd, None)?;
+        let hello = translate::initialize_params();
+        probe.call(0, "initialize", hello, |_| {}).map(|_| ())
+    }
+
     fn list_commands(
         &self,
         env: &HashMap<String, String>,
@@ -840,7 +849,7 @@ fn probe_antigravity_usage(
     commands_wait: Duration,
     zone: &impl chrono::TimeZone,
 ) -> Result<serde_json::Value> {
-    let cwd = loft_config::private_temp_dir("agentloft-ask")?;
+    let cwd = loft_config::ask_dir()?;
     let mut env = env.clone();
     env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
     // It works for no thread, and gets no key to the engine.

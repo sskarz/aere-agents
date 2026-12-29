@@ -10,7 +10,9 @@ use futures::stream::{self, BoxStream, StreamExt as _};
 use loft_protocol::*;
 use serde_json::json;
 
-use crate::engine::{Change, Engine, Made, NewChat};
+use uuid::Uuid;
+
+use crate::engine::{Change, Engine, Made, MadeThing, NewChat, ServedFile};
 
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
@@ -20,6 +22,8 @@ pub const CHATS: &str = "ab12cd34-0000-4000-8000-0000000000cc";
 
 #[derive(Default)]
 pub struct Fake(Mutex<State>);
+
+type Files = Vec<(&'static str, Vec<u8>)>;
 
 #[derive(Default)]
 pub struct State {
@@ -42,6 +46,55 @@ pub struct State {
     pub meanwhile: Vec<Event>,
     /// The next request with this in its `{:?}` is refused.
     pub refuses: Option<(&'static str, ErrorBody)>,
+    /// The next message waits for this.
+    pub is_held_up: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// How many of the next looks at the projects fail.
+    pub cant_look: usize,
+    /// And at one chat too.
+    pub cant_look_at_chats: bool,
+    pub forgets: bool,
+    /// The settings can't be written.
+    pub cant_set: bool,
+    /// What an artifact is can't be read, but its files can.
+    pub cant_say_what: bool,
+    pub notes: Vec<FakeNote>,
+    /// Someone else writes this into the first note just before the next one is saved.
+    pub overtaken_by: Option<&'static str>,
+    /// The project, what it is, and the bytes of its files: every version has the same.
+    pub made: Vec<(Uuid, MadeThing, Files)>,
+    /// The files that were read from the store.
+    pub served: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct FakeNote {
+    pub project: &'static str,
+    pub info: NoteInfo,
+    pub body: String,
+    pub is_gone: bool,
+}
+
+/// Some systems don't tell `A.md` from `a.md`.
+fn is_called(note: &FakeNote, file: &str) -> bool {
+    note.info.file.eq_ignore_ascii_case(file)
+}
+
+pub fn note(project: &'static str, file: &str, body: &str) -> FakeNote {
+    let info = NoteInfo {
+        file: file.into(),
+        name: file.trim_end_matches(".md").into(),
+        description: body.lines().next().unwrap_or_default().into(),
+        is_rule: false,
+        bytes: body.len() as u64,
+        by: Some("t3 (Codex)".into()),
+        at_ms: Some(2_500),
+    };
+    FakeNote {
+        project,
+        info,
+        body: body.into(),
+        is_gone: false,
+    }
 }
 
 pub fn thread(id: &str, project: &str) -> Thread {
@@ -150,6 +203,8 @@ impl Fake {
                     | Request::ListModels { .. }
                     | Request::ListCommands { .. }
                     | Request::PlanLimits { .. }
+                    | Request::ListNotes { .. }
+                    | Request::ReadNote { .. }
             )
         };
         asked.into_iter().filter(|one| !looks(one)).collect()
@@ -211,6 +266,8 @@ impl State {
                     error: None,
                     update: None,
                     auth: None,
+                    is_ours: false,
+                    can_be_set_up: false,
                 },
             },
             Request::ListModels { .. } => {
@@ -240,7 +297,7 @@ impl State {
             Request::PlanLimits { .. } => Response::AgentInfo {
                 info: json!({ "subscription_type": "max", "rate_limits": { "limits": [
                     { "group": "session", "percent": 40.0, "resets_at": "2026-12-27T12:00:05Z" },
-                ] } }),
+                ] }, "days": [{ "date": "2026-12-25", "tokens": 7 }] }),
             },
             Request::Enqueue { .. } if self.is_queueing => Response::Ok,
             Request::Enqueue {
@@ -280,12 +337,151 @@ impl State {
                 self.happen(Event::ThreadCreated { thread });
                 Response::Thread { thread: made }
             }
+            Request::ListNotes { project_id } => {
+                let of = |one: &&FakeNote| one.project == project_id.as_str();
+                let (gone, here): (Vec<_>, _) =
+                    self.notes.iter().filter(of).partition(|one| one.is_gone);
+                let notes = here.into_iter().map(|one| one.info.clone()).collect();
+                let gone = gone.into_iter().map(|one| GoneNote {
+                    file: one.info.file.clone(),
+                    version: NoteVersion {
+                        id: "last".into(),
+                        at_ms: 1,
+                        by: "the person".into(),
+                    },
+                });
+                let notes = NotesOverview {
+                    index: Some("The index".into()),
+                    notes,
+                    gone: gone.collect(),
+                };
+                Response::Notes { notes }
+            }
+            Request::ReadNote { project_id, file } => {
+                self.note(&project_id, &file).map(Self::as_read)?
+            }
+            Request::SaveNote {
+                project_id,
+                draft,
+                over,
+            } => {
+                if let Some(words) = self.overtaken_by.take() {
+                    self.notes[0].body = words.into();
+                }
+                let file = match &over {
+                    Some(over) => over.file.clone(),
+                    None => format!("{}.md", draft.name.to_lowercase().replace(' ', "-")),
+                };
+                let is_it =
+                    |one: &FakeNote| one.project == project_id.as_str() && is_called(one, &file);
+                let old = self.notes.iter().find(|one| is_it(one) && !one.is_gone);
+                let is_gone = old.is_none() && over.as_ref().is_some_and(|it| !it.text.is_empty());
+                let has_changed =
+                    |old: &FakeNote| over.is_none_or(|it| it.text != format!("---\n{}", old.body));
+                if is_gone || old.is_some_and(has_changed) {
+                    let words = "This note was changed meanwhile.";
+                    return Err(ErrorBody::new(ErrorCode::Conflict, words));
+                }
+                let was_rule = old.is_some_and(|old| old.info.is_rule);
+                self.notes.retain(|one| !is_it(one));
+                let known = [CHATS, PROJECT].into_iter();
+                let project = known.clone().find(|id| *id == project_id.as_str());
+                let mut new = note(project.expect("a project"), &file, &draft.body);
+                new.info.name = draft.name;
+                // As the engine does with a device's.
+                new.info.is_rule = was_rule;
+                new.info.by = Some("the person".into());
+                if !draft.description.is_empty() {
+                    new.info.description = draft.description;
+                }
+                self.notes.insert(0, new.clone());
+                self.happen(Event::NotesChanged { project_id });
+                Self::as_read(&mut new)
+            }
+            Request::DeleteNote { project_id, file } => {
+                self.note(&project_id, &file)?.is_gone = true;
+                self.happen(Event::NotesChanged { project_id });
+                Response::Ok
+            }
+            Request::RestoreNote {
+                project_id,
+                file,
+                version,
+            } => {
+                assert_eq!(version, "last");
+                let mut notes = self.notes.iter_mut();
+                let one =
+                    notes.find(|one| one.project == project_id.as_str() && one.info.file == file);
+                let one = one.expect("a note");
+                one.is_gone = false;
+                self.happen(Event::NotesChanged { project_id });
+                Response::Ok
+            }
+            Request::RenameArtifact { artifact_id, title } => {
+                self.made(&artifact_id).title = title;
+                self.changed(&artifact_id)
+            }
+            Request::MakeArtifactLatest {
+                artifact_id,
+                version,
+            } => {
+                let versions = &mut self.made(&artifact_id).versions;
+                let old = versions.iter().find(|one| one.version == version);
+                let mut new = old.expect("a version").clone();
+                new.version = versions[0].version + 1;
+                new.by = "you".into();
+                versions.insert(0, new);
+                self.changed(&artifact_id)
+            }
+            Request::DeleteArtifact { artifact_id } => {
+                let changed = self.changed(&artifact_id);
+                self.made
+                    .retain(|(id, ..)| id.to_string() != artifact_id.as_str());
+                changed
+            }
             Request::DeleteThread { thread_id } => {
                 self.happen(Event::ThreadDeleted { thread_id });
                 Response::Ok
             }
             _ => Response::Ok,
         })
+    }
+
+    fn note(&mut self, project: &ProjectId, file: &str) -> Result<&mut FakeNote, ErrorBody> {
+        let gone = ErrorBody::new(ErrorCode::NotFound, "that note isn't there");
+        let mut notes = self.notes.iter_mut();
+        let is_it = |one: &&mut FakeNote| {
+            one.project == project.as_str() && is_called(one, file) && !one.is_gone
+        };
+        notes.find(is_it).ok_or(gone)
+    }
+
+    fn as_read(one: &mut FakeNote) -> Response {
+        Response::Note {
+            note: one.info.clone(),
+            text: format!("---\n{}", one.body),
+            body: format!("{}\n", one.body),
+            versions: Vec::new(),
+        }
+    }
+
+    fn made(&mut self, id: &ArtifactId) -> &mut MadeThing {
+        let mut made = self.made.iter_mut();
+        let (_, thing, _) = made
+            .find(|(one, ..)| one.to_string() == id.as_str())
+            .expect("an artifact");
+        thing
+    }
+
+    /// Its answer isn't looked at.
+    fn changed(&mut self, id: &ArtifactId) -> Response {
+        let project_id = self.made(id).project.clone();
+        self.happen(Event::ArtifactsChanged {
+            project_id,
+            artifact_id: id.clone(),
+            open_in: None,
+        });
+        Response::Ok
     }
 
     fn look(&self, topic: Topic) -> Result<Snapshot, ErrorBody> {
@@ -321,7 +517,16 @@ impl State {
 
 impl Engine for Fake {
     fn ask(&self, request: Request) -> BoxFuture<'_, Result<Response, ErrorBody>> {
-        async { self.state().answer(request) }.boxed()
+        async {
+            if matches!(request, Request::Enqueue { .. }) {
+                let held_up = self.state().is_held_up.take();
+                if let Some(held_up) = held_up {
+                    held_up.await.expect("it goes on");
+                }
+            }
+            self.state().answer(request)
+        }
+        .boxed()
     }
 
     fn new_chat(&self, new: NewChat) -> BoxFuture<'_, Result<Made<Thread>, ErrorBody>> {
@@ -359,6 +564,10 @@ impl Engine for Fake {
         async {
             let mut state = self.state();
             let is_all = topic == Topic::Workspace;
+            if (is_all || state.cant_look_at_chats) && state.cant_look > 0 {
+                state.cant_look -= 1;
+                return Err(ErrorBody::new(ErrorCode::Internal, "the disk is busy"));
+            }
             let snapshot = state.look(topic);
             if is_all {
                 state.go_on_meanwhile();
@@ -395,5 +604,99 @@ impl Engine for Fake {
 
     fn is_chats(&self, project: &Project) -> bool {
         project.id.as_str() == CHATS
+    }
+
+    fn chats(&self) -> BoxFuture<'_, Result<ProjectId, ErrorBody>> {
+        async {
+            let mut state = self.state();
+            let is_there = state.projects.iter().any(|one| one.id.as_str() == CHATS);
+            if !is_there {
+                let project = project(CHATS, "Chats", "/c");
+                state.happen(Event::ProjectAdded { project });
+            }
+            Ok(ProjectId(CHATS.into()))
+        }
+        .boxed()
+    }
+
+    fn remembers(&self) -> bool {
+        !self.state().forgets
+    }
+
+    fn set_remembers(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            if state.cant_set {
+                return Err(ErrorBody::new(ErrorCode::Internal, "read-only"));
+            }
+            state.forgets = !on;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn artifacts(
+        &self,
+        project: ProjectId,
+    ) -> BoxFuture<'_, Result<Vec<(ArtifactInfo, bool)>, ErrorBody>> {
+        async move {
+            let state = self.state();
+            let made = state
+                .made
+                .iter()
+                .filter(|(_, one, _)| one.project == project);
+            let all = made.map(|(id, one, _)| {
+                let newest = &one.versions[0];
+                let info = ArtifactInfo {
+                    id: ArtifactId(id.to_string()),
+                    project_id: project.clone(),
+                    thread_id: ThreadId(CHAT.into()),
+                    handle: "a4".into(),
+                    kind: one.kind,
+                    agent: None,
+                    title: one.title.clone(),
+                    summary: "Sums".into(),
+                    by: newest.by.clone(),
+                    version: newest.version,
+                    created_at_ms: 1,
+                    updated_at_ms: newest.at_ms,
+                };
+                (info, one.picture.is_some())
+            });
+            Ok(all.collect())
+        }
+        .boxed()
+    }
+
+    fn artifact(&self, id: Uuid) -> BoxFuture<'_, Result<Option<MadeThing>, ErrorBody>> {
+        async move {
+            let state = self.state();
+            if state.cant_say_what {
+                return Err(ErrorBody::new(ErrorCode::Internal, "the disk is busy"));
+            }
+            let found = state.made.iter().find(|(one, ..)| *one == id);
+            Ok(found.map(|(_, thing, _)| thing.clone()))
+        }
+        .boxed()
+    }
+
+    fn artifact_file(
+        &self,
+        id: Uuid,
+        version: u32,
+        file: String,
+    ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            state.served.push(format!("{file} of v{version}"));
+            let found = state.made.iter().find(|(one, ..)| *one == id);
+            let found =
+                found.and_then(|(_, _, files)| files.iter().find(|(name, _)| *name == file));
+            Ok(found.map(|(_, data)| ServedFile {
+                mime: "text/html".into(),
+                data: data.clone().into(),
+            }))
+        }
+        .boxed()
     }
 }

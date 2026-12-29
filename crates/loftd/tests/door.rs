@@ -185,8 +185,11 @@ impl Line {
 }
 
 fn device() -> DeviceHandshake {
-    let identity = Arc::new(Identity::new());
-    DeviceHandshake::new(identity, "Laptop", DeviceKind::Mac, None, None)
+    device_of(DeviceKind::Mac)
+}
+
+fn device_of(kind: DeviceKind) -> DeviceHandshake {
+    DeviceHandshake::new(Arc::new(Identity::new()), "Laptop", kind, None, None)
 }
 
 /// What the chat's agent has said, over all that was told until now.
@@ -298,9 +301,12 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
 
 /// Another machine that was allowed.
 async fn let_in(env: &mut Env) -> Line {
+    let_in_as(env, device()).await
+}
+
+async fn let_in_as(env: &mut Env, mut laptop: DeviceHandshake) -> Line {
     let share = Request::DoorShare { on: true };
     env.app.request(share).await.unwrap();
-    let mut laptop = device();
     let mut line = Line::over_ssh(&env.paths);
     line.say(&laptop.hello()).await;
     let step = line.step(&mut laptop).await;
@@ -420,6 +426,78 @@ async fn a_project_goes_on_from_another_machine() {
     env.daemon.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_phone_keeps_notes_here() {
+    let mut env = Env::start().await;
+    let folder = env._dir.path().join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let add = Request::AddProject {
+        path: folder.to_string_lossy().into_owned(),
+        name: None,
+    };
+    let Response::Project { project } = env.app.request(add).await.unwrap() else {
+        panic!()
+    };
+    let own: Id = project.id.as_str().parse().unwrap();
+    let mut line = let_in_as(&mut env, device_of(DeviceKind::Phone)).await;
+    // What agents made in it: nothing yet, and that is said.
+    let made = line.told(|event| match event {
+        Told::Artifacts { project, items } if project == own => Some(items),
+        _ => None,
+    });
+    assert!(made.await.is_empty());
+    line.say(&json!({ "notes": { "_0": true } })).await;
+    for (id, owner) in [("a", own), ("b", Id::NO_PROJECT)] {
+        let save = json!({ "owner": owner, "name": "Units", "text": "Kelvin, never Celsius" });
+        line.say(&json!({ "changeNote": { "id": id, "_1": { "save": save } } }))
+            .await;
+    }
+    let forget = json!({ "remember": { "_0": false } });
+    line.say(&json!({ "changeNote": { "id": "c", "_1": forget } }))
+        .await;
+    let notes = line
+        .told(|event| match event {
+            Told::Notes { notes } if !notes.is_on => Some(notes),
+            Told::Done { id, problem } => {
+                assert_eq!(problem, None, "{id}");
+                None
+            }
+            _ => None,
+        })
+        .await;
+    let groups = notes.groups.iter().chain(notes.projects.iter().flatten());
+    let all = groups.flat_map(|group| group.notes.iter().map(|note| (group.id, note)));
+    let all: Vec<_> = all.map(|(of, note)| (of, &*note.name, &*note.by)).collect();
+    let by = "Saved by you";
+    assert_eq!(all, [(Id::NO_PROJECT, "Units", by), (own, "Units", by)]);
+
+    let file = &notes.groups[0].notes[0].file;
+    line.say(&json!({ "note": { "id": "d", "owner": own, "file": file } }))
+        .await;
+    let text = line.told(|event| match event {
+        Told::Note { text, .. } => Some(text),
+        _ => None,
+    });
+    assert_eq!(text.await.as_deref(), Some("Kelvin, never Celsius"));
+    let config = std::fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(config.contains("remember_chats = false"), "{config}");
+
+    // The person turns it on again here, when nothing else is told any more.
+    let quiet = tokio::time::timeout(Duration::from_secs(2), line.told(|_| None::<()>)).await;
+    assert!(quiet.is_err());
+    let on = Request::ChangeSetting {
+        key: "threads.remember_chats".into(),
+        value: json!(true),
+    };
+    env.app.request(on).await.unwrap();
+    line.told(|event| match event {
+        Told::Notes { notes } => notes.is_on.then_some(()),
+        _ => None,
+    })
+    .await;
+    env.daemon.shutdown().await;
+}
+
 /// It asked before anybody was there to be told.
 #[tokio::test]
 async fn a_question_from_before_is_shown_to_whoever_comes() {
@@ -486,6 +564,42 @@ async fn an_agents_program_is_told_that_this_isnt_for_it() {
     env.daemon.shutdown().await;
 }
 
+/// The page is closed: every window hears that one asks, and nothing else of the door.
+#[tokio::test]
+async fn one_that_asks_is_heard_of_without_the_page() {
+    let mut env = Env::start().await;
+    let share = Request::DoorShare { on: true };
+    assert_eq!(env.app.request(share).await.unwrap(), Response::Ok);
+    env.app.unsubscribe(env.page);
+    let asks = env.app.subscribe(Topic::DoorAsks);
+
+    let mut laptop = device();
+    let mut line = Line::over_ssh(&env.paths);
+    line.say(&laptop.hello()).await;
+    let step = line.step(&mut laptop).await;
+    let DeviceStep::ShowCode(code) = step else {
+        panic!("the person is asked: {step:?}");
+    };
+    let hears = async |env: &mut Env| loop {
+        if let ClientEvent::Snapshot { sub_id, snapshot } = env.events.recv().await.unwrap()
+            && sub_id == asks
+            && let Snapshot::Door { status } = snapshot
+        {
+            return status;
+        }
+    };
+    let mut status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
+    let asking = status.asking.take().unwrap();
+    assert_eq!((&asking.name[..], &asking.code), ("Laptop", &code));
+    assert_eq!(status, DoorStatus::default());
+
+    // It gave up.
+    drop(line);
+    let status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
+    assert_eq!(status, DoorStatus::default());
+    env.daemon.shutdown().await;
+}
+
 /// The port opens with the page and goes with it, and a program on this
 /// computer hears nothing there.
 #[tokio::test]
@@ -509,6 +623,8 @@ async fn it_listens_only_while_the_page_is_open() {
     assert!(said.is_empty(), "{said:?}");
 
     env.app.subscribe(Topic::Door);
+    // Every window follows this one, whatever it shows: that opens nothing.
+    env.app.subscribe(Topic::DoorAsks);
     env.app.unsubscribe(env.page);
     let status = env
         .shows(|status| !status.is_looking && status.port.is_none())

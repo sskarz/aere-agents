@@ -138,13 +138,49 @@ After 12, on 15. The project's page with its coordinator and threads, the questi
 
 The Context tab shows tools and skills as pictures (picked 2026-12-26): the instructions on top, then a grid of icons with the marketplace as the last tile, then folders and notes in one list by name and last change. Pressing the instructions opens the project's settings. An icon gets a white tile, because many are black and vanish on a dark one; an entry without one shows its first letter. **Spec:** the Context tab and `ProjectPluginCatalog` in aere-browser, once they have it. The project's page keeps to piece 15's rules for long chats.
 
+A project's settings hold who coordinates and who works in its threads, each as an agent and its model *together*: one pick, and every new thread starts with exactly that, whoever starts it. The coordinator names another agent only when the person asks for it, and a picked one that is gone is never replaced unasked. (The Mac app kept a model for each agent, so a pick under another agent changed nothing; [its pull request 446](https://github.com/sskarz/aere-browser/pull/446).)
+
+While an agent asks something, a message written in the message box *is* the answer, as if typed under "something else": the question closes and no second message goes out. The box says so ("Answer Claude Code…"). The engine does it when a message comes to wait for the end of the turn (`Enqueue` with `typed`: Enter in the app, any message of a phone; not what a button says for the person, such as Review): only when that question is the one thing open in the chat and offers choices beside an answer of one's own (Codex may ask without choices). Files go along as a message beside it. Approvals, secrets, fields of a form and commands (`/compact`) stay what they are, and so do "into the running turn now" and a message that names another chat, which gives the right to read it. A phone's message counts only when the question has been up for two seconds: one sent sooner was about something else. If the question is over by then, it is a message like any other. With several questions, or an answer begun on the card, the app and the door put the words into the question that is shown, and the agent gets all of it together at the end; if the question goes away before, the app puts them back into the message box. In a project's chats `Inbox::typed` says which question it is, as before; the rest is the same.
+
 ### 17. First start and settings: `crates/loft-ui`
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
+**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its chats aren't shown here yet.
+
+### 19. What a chat used: `crates/aere-wire`, `loft-core/src/usage.rs`, `loft-ui/src/settings/usage.rs`
+
+On 17. Only what an agent reports itself is shown, never an estimate, and what it doesn't report is left out. So the costs and savings that agentloft works out from models.dev's prices go, with the prices (`loft-config/src/pricing.rs`, `loftd/src/prices.rs`) and their connection in [network.md](network.md).
+
+The usage card then says what the Mac app's and the iPhone app's say (**Spec:** `RemoteUsage.swift` in aere-browser, once [its pull request 439](https://github.com/sskarz/aere-browser/pull/439) is merged): the last reply and the whole chat, each with its total, what was read from and written to the cache, new input, answer, thinking and models; what was spent; the account's days. All fields are optional, in `aere-wire` too. Where they come from:
+
+- Claude Code: `usage_update.cumulativeUsage` of its adapter after 0.119.2, the whole chat with its subagents, by model. (Here Claude Code runs without that adapter: look for the same in what it says itself.) The adapter's `session.tokenUsage` stays off, it takes the usage out of the prompt's answer.
+- Codex: what `thread/tokenUsage/updated`'s total gained in the turn; `account/usage/read` for the account's days, with a ChatGPT sign-in only. Its price for a chat is an estimate of its own, and left out.
+- OpenCode and Antigravity: the usage in the prompt's answer.
+
+**Done when** each agent's recorded lines give these numbers, one that reports nothing shows nothing, and the engine asks nobody for prices.
+
+**Built.** Each agent's own counts: `loft-harness/src/counts.rs` and its harness. The card: `loft-ui/src/usage_card.rs`. For phones: `wire_use` in `aere-door/src/agents.rs`. Still to do: compare with pull request 439 once it is merged.
+
+### 20. Open chats take an agent's new version: `loft-core/src/agent_versions.rs`, `thread/new_version.rs`
+
+Asked for on 2026-12-27, for every agent: nobody should have to restart one after an update. As aere-browser does it since [its pull request 444](https://github.com/sskarz/aere-browser/pull/444).
+
+**In:** a chat keeps which program its agent was started from. After an update here, 8 seconds after each time a chat's agent has nothing left to do (30 after work of its own in the background, which it may still have something to say about), and with a message that comes later than that, it is looked at again; so an agent that updated itself, or was updated in a terminal, is seen too. The new version is first started by itself, without a conversation and with nobody signed in. Then each chat ends its agent as one that has had nothing to do for long, and the next message starts the new version, in the same conversation, with the model, mode and effort the chat has ([agents.md](agents.md) says what counts as something to do). One that doesn't start takes no chat along, is tried again after 10 minutes, and Settings ▸ Agents says why. Nothing moves while an update runs. **Not seen:** launchers that stay the same (Volta, asdf); and something a command left running that the agent doesn't know of either (`npm run dev &`), which ends with the agent as it does after 10 minutes without work. Trying a new version signs nobody in, but whether a Mac asks about its keychain then has to be looked at there.
+
+### 21. What pays for a chat
+
+Asked for on 2026-12-27, for every agent: whether a chat runs on a plan or on an API key has to be plain. Built for the Mac and iPhone first; the look is the one picked there ("on the model").
+
+**In:** a small tag on the model in the message box, and the model list in groups by whom the models come from, each heading with its tag and where a key comes from (the agent's own sign-in, or the name of a variable). It is only what the agent itself says or what decides it for sure (OpenCode: the provider in the model's name, and the first of its connections). Not known means no tag. `aere-wire` gets an optional `pay` on each model choice, once the Mac's is merged. Beside pieces 17 and 19.
+
+**Rules:** no part of a key is ever read into the app, shown or logged. No prices.
+
+**Done when** each agent's recorded answers give the right tag for a plan, a key and neither, and a chat that moves to another model or agent shows the new one's.
+
 ### 18. Installers and updates: `packaging/`, `xtask`
 
-Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB). Publishing anything needs Sanskar's yes, each time.
+Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB), and `agents`, the agents' programs it may have downloaded (250 to 420 MB each). Publishing anything needs Sanskar's yes, each time.
 
 ## Later
 

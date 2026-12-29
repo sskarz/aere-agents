@@ -16,6 +16,9 @@ use web_time::Instant;
 
 /// The most pixels one picture is kept with: 64 MB.
 const MAX_PIXELS: u64 = 16_000_000;
+/// A small one, which is drawn beside many others.
+const MAX_PIXELS_OF_SMALL: u64 = 1_000_000;
+const MAX_BYTES_OF_SMALL: usize = 1024 * 1024;
 /// One in a document, which is never shown larger than the panel.
 const MAX_PIXELS_IN_DOCUMENT: u64 = 4_000_000;
 /// The most pixels the pictures of one document may decode to together. The
@@ -46,6 +49,13 @@ impl SafeImage {
                 None
             }
         }
+    }
+
+    /// One of many small ones.
+    pub fn small(format: ImageFormat, bytes: Vec<u8>) -> Option<Self> {
+        let is_small = bytes.len() <= MAX_BYTES_OF_SMALL;
+        let small = is_small.then(|| check(format, bytes, MAX_PIXELS_OF_SMALL))?;
+        small.ok().map(|(image, _)| image)
     }
 
     pub fn bytes(&self) -> &[u8] {

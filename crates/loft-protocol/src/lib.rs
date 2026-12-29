@@ -5,6 +5,7 @@
 //! length-delimited JSON (`u32` big-endian length prefix) carrying [`ClientMsg`]
 //! and [`ServerMsg`].
 
+pub mod artifacts;
 pub mod automation;
 pub mod devices;
 pub mod door;
@@ -15,6 +16,7 @@ pub mod thread_ref;
 pub mod voice;
 pub mod workbench;
 
+pub use artifacts::*;
 pub use automation::*;
 pub use devices::*;
 pub use door::*;
@@ -249,6 +251,10 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// The person typed it in the message box, not a button for them: it
+        /// answers the question the agent waits with.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
     },
     /// Take a queued message out: dropped, or back to the composer.
     Dequeue {
@@ -496,6 +502,12 @@ pub enum Request {
     /// done; an error carries the end of the command's output.
     UpdateHarness {
         harness: HarnessId,
+    },
+    /// Set up an agent that isn't installed, or sign in to it. Only from the
+    /// app on the daemon's computer.
+    SetUpAgent {
+        harness: HarnessId,
+        action: AgentAction,
     },
     /// Files under a root matching `query` fuzzily (composer `@` mentions).
     FindFiles {
@@ -1146,6 +1158,17 @@ pub enum Request {
         request_id: RequestId,
         press: CardPress,
     },
+    /// The person starts what the coordinator proposed on a plan's card, item
+    /// `card` of its chat: one `step`, or all that aren't started (`None`).
+    /// The card says which threads they are, in the same stroke. If one can't
+    /// be started, the others are all the same. `Conflict`: they were started
+    /// already. `Unsupported`: enough of the coordinator's threads are open.
+    StartPlanned {
+        project_id: ProjectId,
+        card: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<usize>,
+    },
     /// A thread of a project is done, or isn't after all
     /// (`Response::Thread`).
     SetThreadResolved {
@@ -1182,6 +1205,119 @@ pub enum Request {
         project_id: ProjectId,
         file: String,
         version: String,
+    },
+    /// What a project's agents made, the newest change first; of the "Chats"
+    /// project, what those chats made (`Response::Artifacts`).
+    ListArtifacts {
+        project_id: ProjectId,
+    },
+    /// One of them, its versions and the comments on it that aren't answered
+    /// yet (`Response::Artifact`, as for each change of one below).
+    ReadArtifact {
+        artifact_id: ArtifactId,
+    },
+    /// Show a version (`None`: the latest) in a page of the daemon's browser
+    /// that reaches nothing but the library sites. Answers `Response::Page`: subscribe to
+    /// [`Topic::Page`] and send it input as any page. Asked for again, the
+    /// version keeps its page and takes the new size and look. A new version
+    /// is another page. The page closes a while after its last viewer left.
+    ///
+    /// A link the person clicks there comes back as [`PageAction::Open`]:
+    /// the artifact chose the address, so show it to them before it opens.
+    ArtifactOpen {
+        artifact_id: ArtifactId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+        width: u32,
+        height: u32,
+        scale: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_dark: bool,
+    },
+    /// A small picture of its latest version, for lists. Drawn when it is
+    /// first asked for (`Response::Picture`).
+    ArtifactPicture {
+        artifact_id: ArtifactId,
+    },
+    RenameArtifact {
+        artifact_id: ArtifactId,
+        title: String,
+    },
+    /// An old version once more, as a new one.
+    MakeArtifactLatest {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// Another artifact, the person's own, made of a version of this one. It
+    /// is what the answer is about.
+    DuplicateArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// Gone from every list, and a little later for good. Until then
+    /// `RestoreArtifact` is the Undo. Answers `Response::Ok`.
+    DeleteArtifact {
+        artifact_id: ArtifactId,
+    },
+    RestoreArtifact {
+        artifact_id: ArtifactId,
+    },
+    /// Save a version to `to`, a path on the daemon's computer that the person
+    /// chose, with the format's ending. A folder is never written over what is
+    /// there.
+    SaveArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+        format: ArtifactFormat,
+        to: String,
+    },
+    /// What is at a point of an artifact's page (in its viewport), or which
+    /// words are between it and `to`. The page isn't told
+    /// (`Response::ArtifactSpot`).
+    ArtifactAt {
+        id: PageId,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<(f64, f64)>,
+    },
+    /// Where the comments on an artifact are in its page now
+    /// (`Response::ArtifactPins`).
+    ArtifactPins {
+        id: PageId,
+    },
+    /// The person comments on `anchor`, an [`ArtifactSpot`]'s.
+    AddArtifactComment {
+        artifact_id: ArtifactId,
+        version: u32,
+        anchor: serde_json::Value,
+        body: String,
+    },
+    /// Other words. A comment that was sent meanwhile stays, and these are a
+    /// new one.
+    EditArtifactComment {
+        artifact_id: ArtifactId,
+        comment_id: ArtifactCommentId,
+        body: String,
+    },
+    RemoveArtifactComments {
+        artifact_id: ArtifactId,
+        comment_ids: Vec<ArtifactCommentId>,
+    },
+    /// The Undo of that, for ten minutes.
+    RestoreArtifactComments {
+        artifact_id: ArtifactId,
+        comment_ids: Vec<ArtifactCommentId>,
+    },
+    /// Send these comments as one message from the person: to `to`, or else to
+    /// the chat that made the artifact, or if that is gone to the project's
+    /// coordinator. `Conflict` if that chat can't take a message now: nothing
+    /// is sent then.
+    SendArtifactComments {
+        artifact_id: ArtifactId,
+        comment_ids: Vec<ArtifactCommentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<ThreadId>,
     },
     /// What this agent can call, and what it is told of its part
     /// (`Response::Json`: `tools` and `instructions`, as MCP has them).
@@ -1254,6 +1390,11 @@ pub enum Topic {
     Door,
     /// The same, for the page about it: while somebody follows this, a device that is new may ask.
     DoorPage,
+    /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
+    /// may ask while no page is open. Nobody is reached because of this.
+    DoorAsks,
+    /// The agents that are being set up or signed in to ([`AgentSetup`]).
+    AgentSetup,
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1679,25 @@ pub enum Response {
         /// Newest first.
         versions: Vec<NoteVersion>,
     },
+    Artifacts {
+        artifacts: Vec<ArtifactInfo>,
+    },
+    Artifact {
+        artifact: ArtifactInfo,
+        /// Newest first. The oldest go when there are many, but never the
+        /// first.
+        versions: Vec<ArtifactVersion>,
+        /// In the order they were made.
+        comments: Vec<ArtifactComment>,
+    },
+    /// `None`: there is nothing to comment on there.
+    ArtifactSpot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<ArtifactSpot>,
+    },
+    ArtifactPins {
+        pins: Vec<ArtifactPin>,
+    },
     Voice {
         status: VoiceStatus,
     },
@@ -1661,6 +1821,8 @@ pub enum Snapshot {
     },
     /// Comes again whenever something changed.
     Door { status: DoorStatus },
+    /// Comes again whenever something changed.
+    AgentSetup { agents: Vec<AgentSetup> },
     /// A device as it is now, with its latest picture if it has one.
     Device {
         seq: u64,
@@ -1746,6 +1908,16 @@ pub enum Event {
     NotesChanged {
         project_id: ProjectId,
     },
+    /// An artifact of this project, or a comment on one, was made, changed or
+    /// deleted.
+    ArtifactsChanged {
+        project_id: ProjectId,
+        artifact_id: ArtifactId,
+        /// It is new, and its agent would like it open beside this chat: for
+        /// a window that shows the chat with nothing beside it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_in: Option<ThreadId>,
+    },
 }
 
 impl Event {
@@ -1757,7 +1929,8 @@ impl Event {
             | Event::ProjectRemoved { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
-            | Event::NotesChanged { .. } => None,
+            | Event::NotesChanged { .. }
+            | Event::ArtifactsChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
             Event::ItemUpserted { item } => Some(&item.thread_id),
@@ -1783,6 +1956,7 @@ impl Event {
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
+                | Event::ArtifactsChanged { .. }
         )
     }
 }
@@ -1810,6 +1984,77 @@ pub enum DeltaChannel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn money_is_said_shortly() {
+        for (amount, said) in [
+            (0., "$0.00"),
+            (0.008, "$0.008"),
+            (0.00123, "$0.0012"),
+            (0.06, "$0.06"),
+            (12.3, "$12.30"),
+            (999.999, "$1,000.00"),
+            (1_234_567.891, "$1,234,567.89"),
+            (-3., "$0.00"),
+            (f64::NAN, "$0.00"),
+        ] {
+            assert_eq!(super::dollars(amount), said);
+        }
+        assert!(super::dollars(f64::MAX).len() < 30);
+    }
+
+    #[test]
+    fn a_chat_used_what_its_last_turn_that_says_so_says() {
+        use super::{ChatCount, ChatUse, HarnessId, Tokens, Turn, TurnStatus, Usage};
+        let turn = |n: u32, usage: Option<Usage>| -> Turn {
+            let turn = serde_json::json!({ "id": n.to_string(), "thread_id": "t", "ordinal": n,
+                "status": "completed", "started_at_ms": 0, "ended_at_ms": null,
+                "usage": usage, "error": null });
+            serde_json::from_value(turn).unwrap()
+        };
+        let tokens = |total| Tokens {
+            total,
+            ..Tokens::default()
+        };
+        let said = |reply: u64, whole: Option<ChatCount>| {
+            Some(Usage {
+                reply: Some(tokens(reply)),
+                whole: whole.map(Box::new),
+                at_rates: true,
+                ..Usage::default()
+            })
+        };
+        let whole = |total: u64| ChatCount {
+            tokens: Some(tokens(total)),
+            cost_usd: Some(0.5),
+            ..ChatCount::default()
+        };
+        assert!(ChatUse::of(&[]).is_empty());
+        // One from before agents' own counts were kept says nothing.
+        assert!(ChatUse::of(&[turn(1, Some(Usage::default()))]).is_empty());
+        let mut turns = vec![turn(1, said(10, Some(whole(10)))), turn(2, None)];
+        let expected = ChatUse {
+            reply: Some(&tokens(10)),
+            whole: Some(&tokens(10)),
+            cost_usd: Some(0.5),
+            at_rates: true,
+        };
+        assert_eq!(ChatUse::of(&turns), expected);
+        // Its whole count is not the chat's any more: none is shown.
+        turns.push(turn(3, said(7, Some(ChatCount::default()))));
+        let used = ChatUse::of(&turns);
+        assert_eq!((used.reply, used.whole), (Some(&tokens(7)), None));
+        assert_eq!(used.cost_usd, None);
+        // Another agent goes on, and says nothing when it is done.
+        turns[2].harness = Some(HarnessId("one".into()));
+        let mut other = turn(4, None);
+        other.harness = Some(HarnessId("other".into()));
+        other.status = TurnStatus::Running;
+        turns.push(other);
+        assert_eq!(ChatUse::of(&turns).reply, Some(&tokens(7)));
+        turns[3].status = TurnStatus::Completed;
+        assert!(ChatUse::of(&turns).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1838,6 +2083,51 @@ mod tests {
             let json = serde_json::to_string(&msg).unwrap();
             let back: ClientMsg = serde_json::from_str(&json).unwrap();
             assert_eq!(msg, back, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_message_answers_a_question_that_takes_words() {
+        let request = |kind: &str, status: &str, questions: serde_json::Value| -> RuntimeRequest {
+            let request = serde_json::json!({
+                "id": "r", "thread_id": "t", "turn_id": null, "item_id": null, "kind": kind, "title": "Asks",
+                "detail": { "questions": questions }, "options": ["allow_once", "deny"], "status": status,
+                "decision": null, "opened_at_ms": 1_000,
+            });
+            serde_json::from_value(request).unwrap()
+        };
+        let [claude, codex] = [HarnessId::CLAUDE, HarnessId::CODEX].map(|id| HarnessId(id.into()));
+        let options = serde_json::json!([{ "label": "One" }]);
+        let which = serde_json::json!([
+            { "id": "a", "question": "Which?", "options": options, "allow_other": true },
+        ]);
+        let asks = request("question", "open", which.clone());
+        assert!(asks.takes_a_message(&claude));
+
+        let only_these =
+            serde_json::json!([{ "id": "a", "question": "Which?", "options": options }]);
+        let secret = serde_json::json!([
+            { "id": "a", "question": "Key?", "options": options, "allow_other": true, "secret": true },
+        ]);
+        for not in [
+            request("question", "resolved", which.clone()),
+            request("tool_approval", "open", which),
+            request("question", "open", only_these),
+            request("question", "open", secret),
+            request("question", "open", serde_json::json!([])),
+        ] {
+            assert!(!not.takes_a_message(&claude), "{not:?}");
+        }
+        // A field of a form, which may be a number for some tool's server.
+        let field =
+            serde_json::json!([{ "id": "a", "question": "How many?", "allow_other": true }]);
+        let field = request("question", "open", field);
+        assert!(!field.takes_a_message(&claude));
+        assert!(field.takes_a_message(&codex));
+
+        assert!(can_be_answer("Neither") && can_be_answer(" /usr/local is fine"));
+        for not in ["", "  ", "/compact", "/model opus a/b"] {
+            assert!(!can_be_answer(not), "{not}");
         }
     }
 

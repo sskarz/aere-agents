@@ -97,6 +97,12 @@ jobs:
       # the person didn't allow (ADR-0017 §11).
       - name: Test the browser's questions with a real Chrome
         run: cargo test -p loft-core --lib pages::holds -- --ignored --test-threads 4
+      # That an artifact reaches nothing but its own files, and is shown,
+      # commented on and saved.
+      - name: Show artifacts in a real Chrome
+        run: |
+          cargo test -p loft-core --lib pages::artifact -- --ignored --test-threads 4
+          cargo test -p loft-core --lib project_tests::artifacts -- --ignored
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1):
       # not on Ubuntu as it comes, whose lock is lifted after that.
       - name: Set up a browser where there is none

@@ -5,10 +5,12 @@
 
 use crate::store::AppStore;
 use gpui_kit::{
-    App, Bounds, DispatchPhase, Entity, HitboxBehavior, IntoElement, MouseDownEvent, Pixels, Point,
-    ScrollEvent, Styled as _, canvas,
+    App, Bounds, ClickEvent, DispatchPhase, Entity, HitboxBehavior, IntoElement, MouseDownEvent,
+    Pixels, Point, ScrollEvent, Styled as _, canvas,
 };
 use loft_protocol::RequestId;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -36,6 +38,9 @@ pub struct JustCame {
     /// The last key, wherever it went, and the last turn of the wheel.
     typed: Option<Instant>,
     scrolled: Option<Instant>,
+    /// When the keys went from a form to the message box by themselves, and whether an Enter was held back since.
+    moved: Option<Instant>,
+    has_seen_enter: bool,
 }
 
 fn within(then: Option<Instant>, time: Duration, now: Instant) -> bool {
@@ -56,7 +61,30 @@ impl JustCame {
 
     /// A key was pressed in the window.
     pub(crate) fn typed(&mut self, now: Instant) {
+        // After a pause the person knows where they type.
+        if !within(self.moved, TYPING, now) && !self.is_typing(now) {
+            (self.moved, self.has_seen_enter) = (None, false);
+        }
         self.typed = Some(now);
+    }
+
+    /// The keys go somewhere else now than where the person began to type.
+    pub(crate) fn keys_moved(&mut self, now: Instant) {
+        self.moved = Some(now);
+    }
+
+    /// Whether this Enter was meant for what had the keys before. The next one isn't, if there was time to see it.
+    pub(crate) fn is_enter_of_before(&mut self, now: Instant) -> bool {
+        let Some(moved) = self.moved else {
+            return false;
+        };
+        let has_paused = !within(Some(moved), TYPING, now) && !self.is_typing(now);
+        if has_paused || (self.has_seen_enter && !within(Some(moved), ALL, now)) {
+            (self.moved, self.has_seen_enter) = (None, false);
+            return false;
+        }
+        (self.moved, self.has_seen_enter) = (Some(now), true);
+        true
     }
 
     /// Somebody may be typing: what comes now doesn't take the keys from them.
@@ -81,22 +109,35 @@ impl JustCame {
     /// Whether a key comes too soon for this one. Then the next ones do too, as long as they keep coming.
     pub(crate) fn ignores_key(&mut self, id: &RequestId, now: Instant) -> bool {
         let ignores = self.is_too_soon(id, 1, now);
-        if ignores && let Some(card) = self.now.iter_mut().find(|card| card.id == *id) {
-            card.since = now;
+        if ignores {
+            for card in self.now.iter_mut().filter(|card| card.id == *id) {
+                card.since = now;
+            }
         }
         ignores
     }
 
-    /// Whether a key, or the `clicks`th press in a row, comes too soon for this one.
+    /// Whether a key, or the `clicks`th press in a row, comes too soon for this one. A request may be on the screen twice, in its chat and
+    /// on its coordinator's card: then the one that came last counts.
     fn is_too_soon(&self, id: &RequestId, clicks: usize, now: Instant) -> bool {
-        self.now
-            .iter()
-            .find(|card| card.id == *id)
-            .is_none_or(|card| {
-                let age = now.duration_since(card.since);
-                age < ALL || (clicks > 1 && age < DOUBLE)
-            })
+        let cards = self.now.iter().filter(|card| card.id == *id);
+        cards.map(|card| card.since).max().is_none_or(|since| {
+            let age = now.duration_since(since);
+            age < ALL || (clicks > 1 && age < DOUBLE)
+        })
     }
+}
+
+/// A button of the card was pressed with a key, which was meant for something else. (Presses of the pointer never get to one too soon.)
+pub(crate) fn ignores(
+    store: &Entity<AppStore>,
+    id: &RequestId,
+    pressed: &ClickEvent,
+    cx: &App,
+) -> bool {
+    let now = cx.background_executor().now();
+    let cards = &store.read(cx).requests_just_came;
+    matches!(pressed, ClickEvent::Keyboard(_)) && cards.borrow_mut().ignores_key(id, now)
 }
 
 /// Goes under all that a request's card shows, as large as the card.
@@ -105,7 +146,14 @@ pub(crate) fn guard(
     id: &RequestId,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let cards = store.read(cx).requests_just_came.clone();
+    guard_among(store.read(cx).requests_just_came.clone(), id)
+}
+
+/// The same, where the window has cards of its own.
+pub(crate) fn guard_among(
+    cards: Rc<RefCell<JustCame>>,
+    id: &RequestId,
+) -> impl IntoElement + use<> {
     let (drawn, id) = (cards.clone(), id.clone());
     let pressed = id.clone();
     canvas(
@@ -140,4 +188,67 @@ pub(crate) fn guard(
     .top_0()
     .left_0()
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{point, px, size};
+
+    fn at(y: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(y)), size(px(100.), px(50.)))
+    }
+
+    #[test]
+    fn a_request_on_the_screen_twice_waits_for_the_one_that_came_last() {
+        let id = RequestId("a".into());
+        let (away, on_the_second) = (point(px(500.), px(500.)), point(px(50.), px(220.)));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut cards = JustCame::default();
+        cards.drawn(&id, at(0.), away, time(0));
+        assert!(!cards.is_too_soon(&id, 1, time(5_000)));
+        // The other one comes under the pointer.
+        cards.next_frame();
+        cards.drawn(&id, at(0.), on_the_second, time(5_000));
+        cards.drawn(&id, at(200.), on_the_second, time(5_000));
+        assert!(cards.is_too_soon(&id, 1, time(5_600)));
+        // A key that comes too soon puts both off.
+        assert!(cards.ignores_key(&id, time(5_600)));
+        assert!(cards.is_too_soon(&id, 1, time(6_200)));
+        assert!(!cards.is_too_soon(&id, 1, time(6_400)));
+    }
+
+    #[test]
+    fn an_enter_that_was_meant_for_what_had_the_keys_is_held_back_once() {
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut keys = JustCame::default();
+        keys.typed(time(0));
+        assert!(!keys.is_enter_of_before(time(100)));
+        keys.keys_moved(time(200));
+        // They type on, however long, and send.
+        for ms in (300..4_000).step_by(300) {
+            keys.typed(time(ms));
+        }
+        assert!(keys.is_enter_of_before(time(4_100)));
+        assert!(
+            keys.is_enter_of_before(time(4_200)),
+            "too soon to have seen it"
+        );
+        assert!(!keys.is_enter_of_before(time(5_000)));
+        assert!(!keys.is_enter_of_before(time(5_100)));
+        // After a pause it is theirs.
+        keys.keys_moved(time(10_000));
+        keys.typed(time(12_000));
+        assert!(!keys.is_enter_of_before(time(12_100)));
+        keys.keys_moved(time(20_000));
+        assert!(!keys.is_enter_of_before(time(22_000)));
+    }
+
+    #[test]
+    fn a_request_that_isnt_on_the_screen_takes_nothing() {
+        let id = RequestId("a".into());
+        assert!(JustCame::default().is_too_soon(&id, 1, Instant::now()));
+    }
 }

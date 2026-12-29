@@ -19,14 +19,15 @@
 mod here;
 mod unpack;
 
+pub use aere_fetch::{Body, Source};
 pub use here::{Refusal, refused, why};
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write as _};
+use aere_fetch::{Fetch, delete_folder, gone};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, TryLockError};
-use std::time::Duration;
 
 /// Where Google says which version is the newest stable one.
 pub const NEWEST: &str =
@@ -41,9 +42,6 @@ const LARGEST: u64 = 1 << 30;
 /// Google names no older one any more. An answer that does is wrong, and an
 /// old Chrome has holes everybody knows. To be raised now and then.
 const OLDEST: Version = Version([158, 0, 0, 0]);
-/// How often a download that got further is taken up again.
-const TRIES: u32 = 8;
-const BROKE_OFF: &str = "the connection broke off";
 /// Whether there is something newer is looked up once a day.
 const LOOK_EVERY: u64 = 24 * 60 * 60;
 
@@ -122,24 +120,6 @@ impl Platform {
     }
 }
 
-/// The way to the network.
-pub trait Source: Send + Sync {
-    /// What `address` answers, if it is short.
-    fn text(&self, address: &str) -> Result<String, String>;
-    /// The file at `address`, from its byte number `from` on if the server
-    /// can do that, else from its start.
-    fn file(&self, address: &str, from: u64) -> Result<Body, String>;
-}
-
-/// A file on its way.
-pub struct Body {
-    /// Which byte of the file `bytes` begins with.
-    pub from: u64,
-    /// How long the whole file is.
-    pub size: u64,
-    pub bytes: Box<dyn Read + Send>,
-}
-
 /// The newest stable version.
 pub fn newest(source: &dyn Source) -> Result<Version, Error> {
     let said = source.text(NEWEST).map_err(Error::Unreachable)?;
@@ -182,6 +162,17 @@ impl From<io::Error> for Error {
         match err.kind() {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::NoRoom,
             _ => Self::Disk(err),
+        }
+    }
+}
+
+impl From<aere_fetch::Error> for Error {
+    fn from(err: aere_fetch::Error) -> Self {
+        match err {
+            aere_fetch::Error::Stopped => Self::Stopped,
+            aere_fetch::Error::Unreachable(why) => Self::Unreachable(why),
+            aere_fetch::Error::Damaged(why) => Self::Damaged(why),
+            aere_fetch::Error::Disk(err) => err.into(),
         }
     }
 }
@@ -347,16 +338,15 @@ impl Copies {
     }
 
     fn fetch(&self, version: Version, part: &Path, job: &Job) -> Result<(), Error> {
-        let address = self.platform.address(version);
-        let mut tries = 0;
-        loop {
-            let before = length(part);
-            match fetch_on(&address, part, job) {
-                // It got further, so it may get to the end.
-                Err(Error::Unreachable(_)) if tries < TRIES && length(part) > before => tries += 1,
-                done => return done,
-            }
+        Fetch {
+            source: job.source,
+            address: &self.platform.address(version),
+            largest: LARGEST,
+            stop: job.stop,
+            heard: &|done, size| (job.heard)(Step::Fetching { done, size }),
         }
+        .to(part)?;
+        Ok(())
     }
 
     fn put_in_place(&self, version: Version, part: &Path, job: &Job) -> Result<Copy, Error> {
@@ -462,82 +452,8 @@ impl Copies {
     }
 }
 
-/// Fetch what is missing of `part`.
-fn fetch_on(address: &str, part: &Path, job: &Job) -> Result<(), Error> {
-    let stopped = || job.stop.load(Ordering::Relaxed);
-    if stopped() {
-        return Err(Error::Stopped);
-    }
-    let have = length(part);
-    let mut body = job.source.file(address, have).map_err(Error::Unreachable)?;
-    if body.size == 0 || body.size > LARGEST {
-        return Err(Error::Damaged(format!("{} bytes long", body.size)));
-    }
-    if (body.from != have || have > body.size) && body.from != 0 {
-        return Err(Error::Damaged("it began in the wrong place".into()));
-    }
-    let mut file = if body.from == 0 {
-        // Emptied by opening it: Windows lets nobody shorten a file that is
-        // open for adding to only.
-        File::create(part)?
-    } else {
-        OpenOptions::new().append(true).open(part)?
-    };
-    let mut done = body.from;
-    let mut some = vec![0; 256 * 1024];
-    loop {
-        (job.heard)(Step::Fetching {
-            done,
-            size: body.size,
-        });
-        if stopped() {
-            return Err(Error::Stopped);
-        }
-        let read = match body.bytes.read(&mut some) {
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            // All of it came before.
-            Err(_) if done == body.size => break,
-            Err(_) => return Err(Error::Unreachable(BROKE_OFF.into())),
-        };
-        if read == 0 {
-            break;
-        }
-        done += read as u64;
-        if done > body.size {
-            return Err(Error::Damaged("it was too long".into()));
-        }
-        file.write_all(&some[..read])?;
-    }
-    if done < body.size {
-        return Err(Error::Unreachable(BROKE_OFF.into()));
-    }
-    Ok(())
-}
-
-fn length(file: &Path) -> u64 {
-    fs::metadata(file).map_or(0, |m| m.len())
-}
-
 /// Delete a version's folder, what makes it count first.
 fn delete(folder: &Path) -> io::Result<()> {
     gone(fs::remove_file(folder.join(READY)))?;
-    // Windows deletes no program that runs, and the last helpers of one that
-    // was tried end a moment after it.
-    let mut tries_left = if cfg!(windows) { 30 } else { 0 };
-    loop {
-        match gone(fs::remove_dir_all(folder)) {
-            Err(_) if tries_left > 0 => tries_left -= 1,
-            done => return done,
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// That it wasn't there is as good.
-fn gone(done: io::Result<()>) -> io::Result<()> {
-    match done {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
-    }
+    delete_folder(folder)
 }

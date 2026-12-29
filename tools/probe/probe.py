@@ -231,9 +231,6 @@ def main():
     project = os.path.join(SCRATCH, "project")
     os.makedirs(project)
     os.makedirs(HOME, exist_ok=True)
-    os.makedirs(os.path.join(HOME, "private"))
-    with open(os.path.join(HOME, "private", "config.toml"), "w") as file:
-        file.write('[usage]\nprice_catalog = ""\n')
     began = time.monotonic()
     engine = start()
     line = Line()

@@ -43,12 +43,14 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 **A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has the memory alone. With them an agent
 
 - lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart, when a card or the project's setup held it up, and when it would go on by itself after a limit. A name that no project has is answered with the names there are, 40 at most.
+- reads in its own chat what was said there before another agent went on with it, and in the chats of the same project that it was made from.
 - asks its coordinator something, if it is a thread, whatever the coordinator's mode is. The question says that an agent wrote it.
-- starts threads and puts them away, if it is the coordinator. Six that it started are open at once at most, those it opens again among them; the person's own don't count. After 24 without a word from the person it starts no more. It stops one at work only in a turn that the person's own message began.
+- starts threads and puts them away, if it is the coordinator. Six that it started are open at once at most, those it opens again among them; the person's own don't count. After 24 without a word from the person it starts no more. What it only proposes starts when the person presses Start on its card: such a thread is written to and held like the others, is one of the six, and gets no more than the coordinator had when it proposed it. It stops one at work only in a turn that the person's own message began.
 - has a thread work in the folder its coordinator works in, or in a copy of it. What two threads write in the same folder, each can read.
 - is named, by the engine, as the one who wrote, in the chat and at the top of what the other agent gets: nothing it writes arrives as the person's, also when an automation it saved sends it. Where the person's message is passed on, the engine takes it from the chat.
 - fills the person's composer with a button on a page it made, and sends nothing with it. In a chat outside projects the words of such a button are sent as the person's next message, once they click it.
 - reads and writes the project's notes, whatever its mode is: all its agents and the person share them. A chat outside projects does that with the notes of those chats, while the person has *Remember across chats* on, and with no project's. Each note says who saved it, known from the key. It is given to an agent as text that somebody else wrote. The last 20 versions of a note can be put back, also of a deleted one, and always the last one the person wrote. An agent never changes a rule of the person's. It makes one only out of one whole message sent in the person's name in these chats, and only once they say yes to those words on a card, in full access too.
+- makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in and of nowhere else, never Aere's own. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
 A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
@@ -84,6 +86,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `delete_thread` | |
 | `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
 | `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once |
+| `start_planned` | On a plan's card in that chat. Its threads get at most the coordinator's mode, which can be full access if it was given that here |
 | `set_thread_resolved` | |
 | `rename_project` | |
 | `remove_project` | Its files stay |
@@ -91,8 +94,18 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `list_models` | |
 | `list_commands` | |
 | `plan_limits` | |
+| `list_notes` | The door gives this and all below to a phone only. It doesn't show the index |
+| `read_note` | |
+| `save_note` | Signed as the person's. A rule stays one, and none is made from a device |
+| `delete_note` | It can be put back |
+| `restore_note` | |
+| `rename_artifact` | |
+| `make_artifact_latest` | As a new version |
+| `delete_artifact` | |
 
-Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting.
+Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, a phone also the notes and the lists of what agents made, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting but one: a phone turns off and on whether chats outside projects remember (`Core::set_chats_remember`).
+
+A phone also sees what agents made: in every project and in the chats outside projects, with the versions, and what a chat it looks at has a card of. That is read through `crates/loft-core/src/device_shelf.rs`, not with a request. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk.
 
 - One that nobody allowed gets the greeting and nothing more.
 - A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.
@@ -156,6 +169,23 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `save_note` | no | yes | As the person's |
 | `delete_note` | no | yes | It can be put back |
 | `restore_note` | no | yes | |
+| `list_artifacts` | no | yes | An agent has its artifact tools |
+| `read_artifact` | no | yes | |
+| `artifact_open` | no | yes | A page that reaches nothing but the library sites |
+| `artifact_picture` | no | yes | |
+| `rename_artifact` | no | yes | |
+| `make_artifact_latest` | no | yes | |
+| `duplicate_artifact` | no | yes | |
+| `delete_artifact` | no | yes | Only the person deletes one |
+| `restore_artifact` | no | yes | |
+| `save_artifact` | no | no | It writes to a path the person picked at the computer |
+| `artifact_at` | no | yes | |
+| `artifact_pins` | no | yes | |
+| `add_artifact_comment` | no | yes | |
+| `edit_artifact_comment` | no | yes | |
+| `remove_artifact_comments` | no | yes | |
+| `restore_artifact_comments` | no | yes | |
+| `send_artifact_comments` | no | yes | A message from the person |
 | `project_actions` | no | yes | |
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
 | `change_setting` | no | limits | How it looks and behaves, not what runs |
@@ -179,6 +209,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
 | `press_card` | no | yes | The person's answer on a card in the coordinator's chat |
+| `start_planned` | no | yes | The person's Start on a plan's card. Its threads get the coordinator's words and at most its mode |
 | `set_thread_resolved` | no | yes | |
 | `agent_tools` | yes | no | The project's tools its own chat has |
 | `agent_tool_call` | yes | no | A call of one of those: see *A project's own tools* |
@@ -223,6 +254,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `ask_once` | no | yes | |
 | `probe_harness` | yes | yes | An agent: without the person's account and where the program is |
 | `update_harness` | no | no | |
+| `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it |
 | `list_models` | yes | yes | |
 | `list_commands` | no | limits | In a project's or a thread's folder |
 | `list_automations` | yes | yes | An agent: its project's, and those it made |
@@ -275,12 +307,12 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_open` | no | browser | |
 | `page_open_file` | no | browser | |
 | `page_list` | no | browser | |
-| `page_navigate` | no | browser | |
-| `page_input` | no | browser | Elsewhere: a view's always |
+| `page_navigate` | no | browser | Elsewhere: an artifact's always |
+| `page_input` | no | browser | Elsewhere: a view's and an artifact's always |
 | `page_resize` | no | browser | The same |
 | `page_selection` | no | browser | The same |
-| `page_close` | no | browser | |
-| `page_zoom` | no | browser | |
+| `page_close` | no | browser | Elsewhere: an artifact's always |
+| `page_zoom` | no | browser | Elsewhere: an artifact's always |
 | `page_emulate` | no | browser | |
 | `page_clear_data` | no | browser | |
 | `page_capture` | no | browser | |
@@ -288,7 +320,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_unpin` | no | browser | |
 | `browser_app` | no | no | Which browser the pages run in; downloading one, and deleting it |
 | `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
-| `show_view` | own | no | |
+| `show_view` | no | no | |
 | `view_open` | no | yes | |
 | `view_theme` | no | yes | |
 | `view_state` | no | no | |

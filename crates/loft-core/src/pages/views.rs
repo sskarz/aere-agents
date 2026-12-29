@@ -22,7 +22,7 @@ use super::{Browser, Page, Pages, State, bad, internal, lock, metrics};
 use crate::BusMsg;
 use base64::Engine as _;
 use loft_protocol::{ErrorBody, ErrorCode, ItemId, PageAction, PageId, PageInfo, ThreadId};
-use loft_view::{BINDING, BRIDGE_JS, GUARD_JS, MAX_HEIGHT, MAX_STATE, MIN_HEIGHT, Theme, WORLD};
+use loft_view::{BINDING, BRIDGE_JS, MAX_HEIGHT, MAX_STATE, MIN_HEIGHT, Theme, WORLD};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -113,7 +113,7 @@ impl ViewPage {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max).collect();
     if out.len() < text.len() {
         out.push('…');
@@ -258,13 +258,23 @@ impl Browser {
     }
 
     /// A command to a view's page that gives up rather than wait forever.
-    async fn ask(&self, page: &Page, method: &str, params: Value) -> Result<Value, String> {
+    pub(super) async fn ask(
+        &self,
+        page: &Page,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         self.ask_on(&page.session, method, params).await
     }
 
     /// The same, over one of its sessions: the page's own, or that of a
     /// frame of it in a process of its own.
-    async fn ask_on(&self, session: &str, method: &str, params: Value) -> Result<Value, String> {
+    pub(super) async fn ask_on(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         match tokio::time::timeout(PATIENCE, self.cdp.send(method, params, Some(session))).await {
             Ok(result) => result,
             Err(_) => Err(format!("the page didn't answer `{method}`")),
@@ -374,31 +384,9 @@ impl Browser {
             session: session.clone(),
             input,
             shaping: tokio::sync::Mutex::new(()),
-            state: Mutex::new(State {
-                info: info.clone(),
-                frame: None,
-                seq: 0,
-                viewers: 0,
-                motion: 0,
-                last_cast: 0,
-                main_frame: None,
-                actor: None,
-                picturing: false,
-                changed_again: false,
-                last_shot: 0,
-                asked: (width, FIRST_HEIGHT, scale),
-                sent: 0,
-                used: Instant::now(),
-                page_scale: 1.0,
-                here: Vec::new(),
-                heard_last: true,
-                cast: super::Pictures::Sent,
-                pointer_at: None,
-                pointer_checking: false,
-                behind: false,
-                catching_up: false,
-            }),
+            state: Mutex::new(State::of(info.clone())),
             preview: false,
+            artifact: None,
             view: Some(ViewPage {
                 origin: loft_view::origin(req.item.as_str()),
                 thread: req.thread,
@@ -430,7 +418,7 @@ impl Browser {
         }
         let setup = async {
             // `Page.enable` too.
-            self.wall_in(&page.session).await?;
+            self.wall_in(&page.session, page.guard()).await?;
             self.ask(&page, "Runtime.enable", json!({})).await?;
             self.ask(&page, "Emulation.setDeviceMetricsOverride", metrics(&info))
                 .await?;
@@ -457,10 +445,12 @@ impl Browser {
         Ok(lock(&page.state).info.clone())
     }
 
-    /// What holds in every document of a view, put in place over `session`
+    /// What holds in every document of a view (`guard`: its script for that,
+    /// see [`Page::guard`]), put in place over `session`
     /// (the page's, or a frame's in a process of its own) before anything of
-    /// the page's runs there. Views only: tabs are sites' own pages.
-    async fn wall_in(&self, session: &str) -> Result<(), String> {
+    /// the page's runs there. Views and artifacts only: tabs are sites' own
+    /// pages.
+    pub(super) async fn wall_in(&self, session: &str, guard: &str) -> Result<(), String> {
         // No WebRTC, no windows (`loft_view::GUARD_JS`), in every document
         // and same-process frame from now on, and the one there already.
         // (Without `Page.enable` the script is taken and never run.)
@@ -468,7 +458,7 @@ impl Browser {
         self.ask_on(
             session,
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": GUARD_JS, "runImmediately": true }),
+            json!({ "source": guard, "runImmediately": true }),
         )
         .await?;
         // Every request stops at `on_view_request`.
@@ -493,14 +483,14 @@ impl Browser {
     /// A frame of a view's (or a worker) came over a session of its own,
     /// paused. Walled in like the page and then let go; one that can't be
     /// stays paused, and blank.
-    async fn on_view_frame(self: Arc<Self>, page: Arc<Page>, params: Value) {
+    pub(super) async fn on_view_frame(self: Arc<Self>, page: Arc<Page>, params: Value) {
         let Some(session) = params["sessionId"].as_str() else {
             return;
         };
         // What it says comes to `on_view_event` as the page's.
         lock(&self.sessions).insert(session.to_owned(), page.id.clone());
         let walled = if params["targetInfo"]["type"] == "iframe" {
-            match self.wall_in(session).await {
+            match self.wall_in(session, page.guard()).await {
                 Ok(()) => self
                     .ask_on(session, "Runtime.enable", json!({}))
                     .await

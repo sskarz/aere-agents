@@ -1,9 +1,10 @@
 //! Unpacking Chrome's zip file, so that nothing in it leaves its folder.
 
 use crate::Error;
+use aere_fetch::{copy, is_plain, new_file};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -128,75 +129,6 @@ fn inside(name: &[u8], within: &str) -> Result<PathBuf, Error> {
     Ok(name.split('/').collect())
 }
 
-/// A name that is one step down on every system: Windows also reads `\` and
-/// `:`, drops dots and spaces at the end, and has names that are devices.
-fn is_plain(part: &str) -> bool {
-    !part.is_empty()
-        && !part.ends_with(['.', ' '])
-        && !part.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
-        && !part.contains(char::is_control)
-        && !is_device(part)
-}
-
-/// `NUL`, `com1.txt` and the like.
-fn is_device(name: &str) -> bool {
-    let name = name.split('.').next().unwrap_or_default();
-    let name = name.trim_end().to_ascii_uppercase();
-    let numbered = |kind: &str| {
-        let number = name.strip_prefix(kind);
-        number.is_some_and(|n| {
-            let mut n = n.chars();
-            matches!(
-                (n.next(), n.next()),
-                (Some('0'..='9' | '¹' | '²' | '³'), None)
-            )
-        })
-    };
-    let named = ["CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$"];
-    named.contains(&name.as_str()) || numbered("COM") || numbered("LPT")
-}
-
-/// A file that wasn't there. The person's alone to change; run by whoever
-/// could run it in the zip file.
-fn new_file(path: &Path, mode: Option<u32>) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let runs = mode.is_some_and(|mode| mode & 0o111 != 0);
-        options.mode(if runs { 0o755 } else { 0o644 });
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    options.open(path)
-}
-
-/// All of `from`, whose checksum is looked at on the way.
-fn copy(
-    from: &mut impl Read,
-    to: &mut File,
-    room: &mut u64,
-    stop: &AtomicBool,
-) -> Result<(), Error> {
-    let mut some = vec![0; 256 * 1024];
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(Error::Stopped);
-        }
-        let read = match from.read(&mut some) {
-            Ok(0) => return Ok(()),
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(damaged(err)),
-        };
-        *room = room
-            .checked_sub(read as u64)
-            .ok_or_else(|| Error::Damaged("it unpacks to too much".into()))?;
-        to.write_all(&some[..read])?;
-    }
-}
-
 /// The Mac's Chrome has a few links from one of its folders to another. Each
 /// has to end in `within`, also by way of the others.
 fn make_links(folder: &Path, within: &str, links: Vec<(PathBuf, Vec<u8>)>) -> Result<(), Error> {
@@ -238,6 +170,7 @@ fn link(_: &str, _: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
     use zip::write::SimpleFileOptions;
 
     /// Unpack a zip file with two files, one folder below the first, and a
@@ -284,22 +217,6 @@ mod tests {
                 "{which}: {refused:?}"
             );
         }
-    }
-
-    /// Not only between two files: Chrome's largest takes a while.
-    #[test]
-    fn it_stops_in_the_middle_of_a_file() {
-        struct Endless<'a>(&'a AtomicBool);
-        impl Read for Endless<'_> {
-            fn read(&mut self, some: &mut [u8]) -> io::Result<usize> {
-                self.0.store(true, Ordering::Relaxed);
-                Ok(some.len())
-            }
-        }
-        let stop = AtomicBool::new(false);
-        let mut to = tempfile::tempfile().unwrap();
-        let done = copy(&mut Endless(&stop), &mut to, &mut (1 << 22), &stop);
-        assert!(matches!(done, Err(Error::Stopped)), "{done:?}");
     }
 
     /// The library is never asked about a file that says it has millions.

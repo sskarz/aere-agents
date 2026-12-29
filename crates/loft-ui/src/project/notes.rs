@@ -1,0 +1,487 @@
+// Changed for Aere Agents: new here.
+//! One of a project's notes, as the person reads and writes it: what it is called, when agents should read it, and what it says. It takes the
+//! place of the list in the Context tab. What isn't saved stays until it is, also when the list is back; what an agent saved meanwhile is never
+//! written over unseen.
+
+use crate::store::{AppStore, request_in};
+use crate::theme::Palette;
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+};
+use loft_protocol::{
+    ErrorBody, ErrorCode, NoteDraft, NoteInfo, NoteSeen, NoteVersion, ProjectId, Request, Response,
+};
+
+pub(crate) enum NoteEvent {
+    /// The list is back. What was written is saved, or there was nothing to save.
+    Left { is_saved: bool },
+    /// It has this file now, and stays open.
+    Named { file: String },
+}
+
+impl gpui_kit::EventEmitter<NoteEvent> for NoteForm {}
+
+/// What the engine has of it.
+struct There {
+    note: NoteInfo,
+    text: String,
+    body: String,
+    versions: Vec<NoteVersion>,
+}
+
+pub(crate) struct NoteForm {
+    store: Entity<AppStore>,
+    project: ProjectId,
+    /// Its file, unless it is a new one.
+    file: Option<String>,
+    there: Option<There>,
+    name: Entity<InputState>,
+    description: Entity<InputState>,
+    body: Entity<TextareaState>,
+    is_rule: bool,
+    /// What the fields said when they were filled.
+    filled: NoteDraft,
+    /// The fields get what the engine has, the next time it is drawn.
+    fills: bool,
+    /// It was opened before its words were there: they get the keys when they come, unless the person went on to something else.
+    keys: Option<Option<FocusHandle>>,
+    is_busy: bool,
+    problem: Option<SharedString>,
+    /// Somebody else saved it since the person opened it.
+    is_other: bool,
+    _subs: [Subscription; 3],
+}
+
+impl NoteForm {
+    pub fn new(
+        store: Entity<AppStore>,
+        project: ProjectId,
+        note: Option<NoteInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let description = cx.new(|cx| InputState::new(window, cx).placeholder("When to read it"));
+        let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("Note"));
+        let changed = |_: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        };
+        let subs = [
+            cx.subscribe(&name, move |this, _, event, cx| changed(this, event, cx)),
+            cx.subscribe(&description, move |this, _, event, cx| {
+                changed(this, event, cx)
+            }),
+            cx.subscribe(&body, move |this, _, event, cx| changed(this, event, cx)),
+        ];
+        let mut this = Self {
+            store,
+            project,
+            file: note.map(|note| note.file),
+            there: None,
+            name,
+            description,
+            body,
+            is_rule: false,
+            filled: NoteDraft::default(),
+            fills: false,
+            keys: None,
+            is_busy: false,
+            problem: None,
+            is_other: false,
+            _subs: subs,
+        };
+        this.read(cx);
+        this
+    }
+
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.file {
+            Some(_) if self.there.is_none() => self.keys = Some(window.focused(cx)),
+            Some(_) => self.body.update(cx, |body, cx| body.focus(window, cx)),
+            None => self.name.update(cx, |name, cx| name.focus(window, cx)),
+        }
+    }
+
+    fn draft(&self, cx: &App) -> NoteDraft {
+        NoteDraft {
+            name: self.name.read(cx).value().to_string(),
+            description: self.description.read(cx).value().to_string(),
+            is_rule: self.is_rule,
+            body: self.body.read(cx).value().to_string(),
+        }
+    }
+
+    pub fn is_changed(&self, cx: &App) -> bool {
+        self.draft(cx) != self.filled
+    }
+
+    /// The list came again, with this in it or not.
+    pub fn hears(&mut self, note: Option<NoteInfo>, cx: &mut Context<Self>) {
+        let is_newer = match (&note, &self.there) {
+            (Some(note), Some(there)) => *note != there.note,
+            // The engine was away when it was asked for.
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if is_newer && !self.is_busy {
+            self.read(cx);
+        }
+    }
+
+    /// What the engine has now goes into the fields.
+    fn shows(&mut self, there: There) {
+        self.there = Some(there);
+        self.fills = true;
+        self.is_other = false;
+    }
+
+    /// It was read again. What the person has before them doesn't change under their eyes, whether they wrote in it or not: they may be about
+    /// to make it their rule. They are told.
+    fn take(&mut self, there: There) {
+        let Some(old) = &self.there else {
+            self.shows(there);
+            return;
+        };
+        if old.text != there.text {
+            let who = there.note.by.as_deref().map(by);
+            let who = who.unwrap_or_else(|| "Somebody".into());
+            self.problem = Some(format!("{who} saved it meanwhile").into());
+            self.is_other = true;
+        } else {
+            self.there = Some(there);
+        }
+    }
+
+    fn read(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let project_id = self.project.clone();
+        self.ask(
+            Request::ReadNote { project_id, file },
+            cx,
+            |this, there, _| this.take(there),
+        );
+    }
+
+    fn ask(
+        &mut self,
+        request: Request,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, There, &mut Context<Self>) + 'static,
+    ) {
+        self.is_busy = true;
+        self.problem = None;
+        let store = self.store.clone();
+        request_in(&store, request, cx, |this, answer, cx| {
+            this.is_busy = false;
+            match answer {
+                Ok(Response::Note {
+                    note,
+                    text,
+                    body,
+                    versions,
+                }) => {
+                    let there = There {
+                        note,
+                        text,
+                        body,
+                        versions,
+                    };
+                    then(this, there, cx);
+                }
+                Ok(_) => {}
+                Err(err) => this.failed(err, cx),
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn failed(&mut self, err: ErrorBody, cx: &mut Context<Self>) {
+        self.problem = Some(err.message.into());
+        // It may be too long, or have a name that another one has. Or somebody else saved it, which its words tell.
+        let (Some(_), Some(file)) = (&self.there, &self.file) else {
+            return;
+        };
+        if err.code != ErrorCode::Conflict {
+            return;
+        }
+        let request = Request::ReadNote {
+            project_id: self.project.clone(),
+            file: file.clone(),
+        };
+        let store = self.store.clone();
+        request_in(&store, request, cx, |this, answer, cx| {
+            if let (Ok(Response::Note { text, .. }), Some(there)) = (answer, &this.there) {
+                this.is_other = !this.is_busy && text != there.text;
+                cx.notify();
+            }
+        });
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        let over = self.there.as_ref().map(|there| NoteSeen {
+            file: there.note.file.clone(),
+            text: there.text.clone(),
+        });
+        let sent = self.draft(cx);
+        let request = Request::SaveNote {
+            project_id: self.project.clone(),
+            draft: sent.clone(),
+            over,
+        };
+        self.is_other = false;
+        self.ask(request, cx, |this, there, cx| {
+            if this.draft(cx) == sent {
+                cx.emit(NoteEvent::Left { is_saved: true });
+                return;
+            }
+            // More was written meanwhile, which isn't saved yet.
+            let file = there.note.file.clone();
+            if this.file.as_ref() != Some(&file) {
+                cx.emit(NoteEvent::Named { file: file.clone() });
+            }
+            this.file = Some(file);
+            this.there = Some(there);
+            this.filled = sent;
+        });
+    }
+
+    /// The person saw that somebody else saved it. Theirs goes over that, or goes.
+    fn settle(&mut self, keeps_mine: bool, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let project_id = self.project.clone();
+        self.is_other = false;
+        let had = self.draft(cx);
+        self.ask(
+            Request::ReadNote { project_id, file },
+            cx,
+            move |this, there, cx| {
+                if keeps_mine {
+                    this.there = Some(there);
+                    this.save(cx);
+                } else if this.draft(cx) == had {
+                    this.shows(there);
+                } else {
+                    this.take(there);
+                }
+            },
+        );
+    }
+
+    fn put_back(&mut self, version: String, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let request = Request::RestoreNote {
+            project_id: self.project.clone(),
+            file,
+            version,
+        };
+        self.ask(request, cx, |this, there, cx| {
+            // (They may have written in it since.)
+            if this.is_changed(cx) {
+                this.take(there);
+            } else {
+                this.shows(there);
+            }
+        });
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        let is_saved = !self.is_changed(cx);
+        cx.emit(NoteEvent::Left { is_saved });
+    }
+
+    fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(there) = self.there.as_ref().filter(|_| self.fills) else {
+            return;
+        };
+        self.fills = false;
+        let (note, body) = (there.note.clone(), there.body.clone());
+        self.is_rule = note.is_rule;
+        let (name, description) = (note.name, note.description);
+        (self.name).update(cx, |field, cx| field.set_value(name, window, cx));
+        (self.description).update(cx, |field, cx| field.set_value(description, window, cx));
+        (self.body).update(cx, |field, cx| field.set_value(body, window, cx));
+        // As the fields have it: they may write a line's end their own way.
+        self.filled = self.draft(cx);
+        if let Some(had) = self.keys.take()
+            && window.focused(cx) == had
+        {
+            self.body.update(cx, |body, cx| body.focus(window, cx));
+        }
+    }
+
+    fn versions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let versions = self.there.as_ref()?.versions.clone();
+        if versions.is_empty() {
+            return None;
+        }
+        let form = cx.weak_entity();
+        let button = Button::new("note-versions")
+            .cursor_pointer()
+            .icon(IconName::Clock)
+            .ghost()
+            .small()
+            // One that is put back takes the place of what is there.
+            .disabled(self.is_busy || self.is_changed(cx))
+            .tooltip("Earlier versions");
+        Some(button.dropdown_menu(move |mut menu, _, _| {
+            for version in &versions {
+                let when = crate::settings::web::ago(version.at_ms);
+                let (form, id) = (form.clone(), version.id.clone());
+                let item = PopupMenuItem::new(format!("{} · {when}", by(&version.by)));
+                menu = menu.item(item.on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    _ = form.update(cx, |form, cx| form.put_back(id, cx));
+                }));
+            }
+            menu
+        }))
+    }
+}
+
+/// Who saved it, as the person reads it.
+fn by(who: &str) -> String {
+    match who {
+        "the person" => "You".into(),
+        who => crate::command_text::words_on_a_line(who, 80),
+    }
+}
+
+impl Render for NoteForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fill(window, cx);
+        let p = Palette::of(cx);
+        let is_changed = self.is_changed(cx);
+        // Nothing can be written before what it says is there.
+        let is_here = self.file.is_none() || self.there.is_some();
+        let saved = self.there.as_ref().map(|there| {
+            let who = there.note.by.as_deref().map(by);
+            let when = there.note.at_ms.map(crate::settings::web::ago);
+            let parts = [who, when].into_iter().flatten();
+            parts.collect::<Vec<_>>().join(" · ")
+        });
+        let named = |name: &'static str, button: Button| {
+            #[cfg(all(test, feature = "test-support"))]
+            let button = gpui_kit::InteractiveElement::debug_selector(button, move || name.into());
+            #[cfg(not(all(test, feature = "test-support")))]
+            let _ = name;
+            button.cursor_pointer().small()
+        };
+        let top = h_flex()
+            .h(px(44.))
+            .flex_none()
+            .gap(px(6.))
+            .items_center()
+            .child(
+                named("leave note", Button::new("leave-note"))
+                    .icon(IconName::ArrowLeft)
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(p.muted_foreground)
+                    .children(saved),
+            )
+            .children(self.versions(cx))
+            .child(
+                named("save note", Button::new("save-note"))
+                    .label("Save")
+                    .primary()
+                    .disabled(!is_changed || self.is_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+            );
+        let problem = self.problem.clone().map(|problem| {
+            v_flex()
+                .flex_none()
+                .gap_2()
+                .py_2()
+                .text_sm()
+                .child(div().text_color(p.danger).child(problem))
+                .when(self.is_other, |d| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .children(is_changed.then(|| {
+                                named("keep mine", Button::new("keep-mine"))
+                                    .label("Save Mine")
+                                    .on_click(cx.listener(|this, _, _, cx| this.settle(true, cx)))
+                            }))
+                            .child(
+                                named("take theirs", Button::new("take-theirs"))
+                                    .label("Show the New One")
+                                    .on_click(cx.listener(|this, _, _, cx| this.settle(false, cx))),
+                            ),
+                    )
+                })
+        });
+        let line = || div().flex_none().h(px(1.)).bg(p.border);
+        let rule = h_flex()
+            .h(px(48.))
+            .flex_none()
+            .justify_between()
+            .items_center()
+            .text_sm()
+            .child("My rule: agents can’t change it")
+            .child(
+                Switch::new("note-rule")
+                    .cursor_pointer()
+                    .small()
+                    .checked(self.is_rule)
+                    .on_click(cx.listener(|this, is_on: &bool, _, cx| {
+                        this.is_rule = *is_on;
+                        cx.notify();
+                    })),
+            );
+        let says = div().flex_1().min_h_0();
+        #[cfg(all(test, feature = "test-support"))]
+        let says = gpui_kit::InteractiveElement::debug_selector(says, || "what a note says".into());
+        v_flex()
+            .key_context(super::KEY_CONTEXT)
+            .size_full()
+            .px(px(14.))
+            .child(top)
+            .children(problem)
+            .when(is_here, |d| {
+                d.child(
+                    Input::new(&self.name)
+                        .appearance(false)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
+                .child(Input::new(&self.description).appearance(false).small())
+                .child(line().my(px(6.)))
+                .child(
+                    says.child(
+                        Textarea::new(&self.body)
+                            .appearance(false)
+                            .h(gpui_kit::relative(1.)),
+                    ),
+                )
+                .child(line())
+                .child(rule)
+            })
+    }
+}

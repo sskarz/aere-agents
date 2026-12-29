@@ -92,9 +92,16 @@ pub fn file_name(title: &str, extension: &str) -> String {
     format!("{}.{extension}", safe(base, 255 - 16 - extension.len()))
 }
 
-/// The same for a folder.
+/// The same for a folder. It has no ending: on a Mac one that is called "x.app" is opened like a file.
 pub fn folder_name(title: &str) -> String {
-    safe(title, 255 - 16)
+    let mut name = safe(title, 255 - 16);
+    while let Some((at, _)) = name
+        .match_indices('.')
+        .find(|(at, _)| name[at + 1..].starts_with(char::is_alphabetic))
+    {
+        name.replace_range(at..=at, "-");
+    }
+    name
 }
 
 /// A name without what separates folders or doesn't show, never hidden, and at most `bytes` long (which leaves room for " (99)").
@@ -335,7 +342,14 @@ mod tests {
         ] {
             assert!(file_name(&title, "html").len() <= 240 && folder_name(&title).len() <= 240);
         }
-        assert_eq!(folder_name("a: b"), "a- b");
+        for (title, name) in [
+            ("a: b", "a- b"),
+            ("Report 1.2", "Report 1.2"),
+            ("Report.app", "Report-app"),
+            ("a.b.Workflow", "a-b-Workflow"),
+        ] {
+            assert_eq!(folder_name(title), name);
+        }
     }
 
     #[test]

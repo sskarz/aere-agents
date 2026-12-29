@@ -1,0 +1,28 @@
+[package]
+name = "aere-programs"
+description = "An agent's own program for a computer without it: fetched when the person asks, checked, kept in Aere's folder, taken away again"
+version = "0.0.0"
+edition.workspace = true
+license = "GPL-3.0-only"
+repository = "https://github.com/sskarz/aere-agents"
+publish.workspace = true
+
+[dependencies]
+aere-fetch = { workspace = true }
+# npm says a file's hash in base64, in an answer that is JSON.
+base64 = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+# npm's packages are .tar.gz files.
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,1141 @@
+// Changed for Aere Agents: new here.
+//! What a project's agents made and know, in the whole window: its notes, its artifacts, and one of those beside the chat with the person's
+//! comments. A stand-in answers for the engine.
+
+use super::*;
+use loft_protocol::{
+    ArtifactCommentId, ArtifactId, ErrorBody, ErrorCode, NoteSeen, PageAction, PageId, PageInput,
+    Response,
+};
+use std::{cell::RefCell, rc::Rc};
+
+/// How the store knows the workspace it follows.
+const WORKSPACE: u64 = 9;
+const MADE: &str = "0c1d2e3f-0000-4000-8000-00000000000";
+
+/// What the engine keeps, as much of it as the window asks for.
+#[derive(Default)]
+struct Kept {
+    /// Files and what they say, the one saved last at the end.
+    notes: Vec<(String, String)>,
+    gone: Vec<(String, String)>,
+    /// Titles, versions.
+    artifacts: Vec<(String, u32)>,
+    comments: Vec<Remark>,
+    removed: Vec<Remark>,
+    /// The connection is gone.
+    is_away: bool,
+    /// The browser that pictures artifacts didn't start.
+    is_without_pictures: bool,
+    /// A comment is refused.
+    refuses: bool,
+    is_deleted: bool,
+    /// How often a note was saved.
+    saves: i64,
+    /// Who made the artifacts.
+    maker: Option<&'static str>,
+    /// Every request but the lists.
+    asked: Vec<Request>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Remark {
+    id: String,
+    body: String,
+    is_sent: bool,
+}
+
+fn remark(body: &str) -> Remark {
+    Remark {
+        id: body.into(),
+        body: body.into(),
+        is_sent: false,
+    }
+}
+
+fn read<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+fn made(n: usize) -> ArtifactId {
+    ArtifactId(format!("{MADE}{n}"))
+}
+
+impl Kept {
+    fn note(&self, file: &str) -> Option<Value> {
+        let at = self.notes.iter().position(|(f, _)| f == file)?;
+        let name = file.trim_end_matches(".md");
+        Some(
+            json!({"file": file, "name": name, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
+        )
+    }
+
+    fn overview(&self) -> Response {
+        let notes: Vec<_> = self.notes.iter().map(|(file, _)| self.note(file)).collect();
+        let gone: Vec<_> = (self.gone.iter())
+            .map(|(file, _)| json!({"file": file, "version": {"id": "v", "at_ms": 0, "by": "t1"}}))
+            .collect();
+        read(json!({"kind": "notes", "notes": {"notes": notes, "gone": gone}}))
+    }
+
+    fn one(&self, file: &str) -> Response {
+        let (_, text) = self.notes.iter().find(|(f, _)| f == file).unwrap();
+        read(json!({
+            "kind": "note", "note": self.note(file), "text": format!("head\n{text}"), "body": text, "versions": [],
+        }))
+    }
+
+    fn artifact(&self, n: usize) -> Value {
+        let (title, version) = &self.artifacts[n];
+        json!({
+            "id": made(n), "project_id": "p", "thread_id": self.maker.unwrap_or(HELPER), "handle": format!("a{n}"), "title": title,
+            "kind": "page", "by": "t1", "version": version, "created_at_ms": 0, "updated_at_ms": 0,
+        })
+    }
+
+    fn whole(&self, n: usize) -> Response {
+        let versions: Vec<_> = (1..=self.artifacts[n].1)
+            .rev()
+            .map(|v| json!({"version": v, "by": "t1", "bytes": 1, "at_ms": 0, "formats": ["html"]}))
+            .collect();
+        let comments: Vec<_> = (self.comments.iter())
+            .map(|Remark { id, body, is_sent }| {
+                json!({
+                    "id": id, "version": 1, "place": "On the heading", "short_place": "On it", "body": body, "at_ms": 0,
+                    "sent": is_sent.then(|| json!({"to": "t1", "at_ms": 0})),
+                })
+            })
+            .collect();
+        read(json!({
+            "kind": "artifact", "artifact": self.artifact(n), "versions": versions, "comments": comments,
+        }))
+    }
+
+    fn answers(&mut self, request: &Request) -> Result<Response, ErrorBody> {
+        if !matches!(
+            request,
+            Request::ListNotes { .. } | Request::ListArtifacts { .. }
+        ) {
+            self.asked.push(request.clone());
+        }
+        if self.is_away {
+            let away = "not connected to agentloftd";
+            return Err(ErrorBody::new(ErrorCode::Internal, away));
+        }
+        let one = |id: &ArtifactId| id.0[MADE.len()..].parse::<usize>().unwrap();
+        match request {
+            Request::ListNotes { .. } => Ok(self.overview()),
+            Request::ReadNote { file, .. } => Ok(self.one(file)),
+            Request::SaveNote { draft, over, .. } => {
+                let file = format!("{}.md", draft.name);
+                let old = self.notes.iter().find(|(f, _)| *f == file);
+                let seen = over.as_ref().map(|over| over.text.clone());
+                // (One that is gone is made anew.)
+                if old.is_some() && old.map(|(_, text)| format!("head\n{text}")) != seen {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "somebody else saved it",
+                    ));
+                }
+                self.saves += 1;
+                self.notes.retain(|(f, _)| *f != file);
+                self.notes.push((file.clone(), draft.body.clone()));
+                Ok(self.one(&file))
+            }
+            Request::DeleteNote { file, .. } => {
+                let at = self.notes.iter().position(|(f, _)| f == file).unwrap();
+                self.gone.push(self.notes.remove(at));
+                Ok(self.overview())
+            }
+            Request::RestoreNote { file, .. } => {
+                let at = self.gone.iter().position(|(f, _)| f == file).unwrap();
+                self.notes.push(self.gone.remove(at));
+                Ok(self.one(file))
+            }
+            Request::ListArtifacts { .. } => {
+                let all = if self.is_deleted {
+                    0
+                } else {
+                    self.artifacts.len()
+                };
+                let all: Vec<_> = (0..all).map(|n| self.artifact(n)).collect();
+                Ok(read(json!({"kind": "artifacts", "artifacts": all})))
+            }
+            Request::DeleteArtifact { .. } => {
+                self.is_deleted = true;
+                Ok(Response::Ok)
+            }
+            Request::RestoreArtifact { artifact_id } => {
+                self.is_deleted = false;
+                Ok(self.whole(one(artifact_id)))
+            }
+            Request::ReadArtifact { .. } if self.is_deleted => {
+                Err(ErrorBody::new(ErrorCode::NotFound, "it was deleted"))
+            }
+            Request::ReadArtifact { artifact_id } => Ok(self.whole(one(artifact_id))),
+            Request::ArtifactOpen {
+                version,
+                width,
+                height,
+                ..
+            } => Ok(read(json!({"kind": "page", "page": {
+                "id": format!("page{}", version.unwrap()), "thread_id": "", "url": "", "title": "", "loading": false,
+                "can_go_back": false, "can_go_forward": false, "width": width, "height": height, "scale": 1.0,
+            }}))),
+            Request::ArtifactAt { x, y, .. } => Ok(read(json!({"kind": "artifact_spot", "spot": {
+                "anchor": {"at": [x, y]}, "place": "On the heading",
+                "rects": [{"x": x - 20., "y": y - 10., "width": 40., "height": 20.}],
+            }}))),
+            // (Nobody waits for what is said to these.)
+            Request::PageInput { .. } | Request::PageResize { .. } => Ok(Response::Ok),
+            Request::ArtifactPicture { .. } if self.is_without_pictures => {
+                Err(ErrorBody::new(ErrorCode::Conflict, "not started"))
+            }
+            Request::ArtifactPicture { .. } => Err(ErrorBody::new(ErrorCode::Unsupported, "none")),
+            Request::ArtifactPins { .. } => {
+                let pin = |comment: &Remark| json!({"id": comment.id, "rect": {"x": 40., "y": 40., "width": 60., "height": 20.}});
+                let pins: Vec<_> = self.comments.iter().map(pin).collect();
+                Ok(read(json!({"kind": "artifact_pins", "pins": pins})))
+            }
+            Request::AddArtifactComment { .. } | Request::EditArtifactComment { .. }
+                if self.refuses =>
+            {
+                Err(ErrorBody::new(ErrorCode::Conflict, "there is no room"))
+            }
+            Request::AddArtifactComment {
+                artifact_id, body, ..
+            } => {
+                self.comments.push(remark(body));
+                Ok(self.whole(one(artifact_id)))
+            }
+            Request::EditArtifactComment {
+                artifact_id,
+                comment_id,
+                body,
+            } => {
+                let comment = self.comments.iter_mut().find(|c| c.id == comment_id.0);
+                comment.unwrap().body = body.clone();
+                Ok(self.whole(one(artifact_id)))
+            }
+            Request::RemoveArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                let is_meant = |c: &mut Remark| comment_ids.iter().any(|id| id.0 == c.id);
+                self.removed = self.comments.extract_if(.., is_meant).collect();
+                Ok(self.whole(one(artifact_id)))
+            }
+            Request::RestoreArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                let is_meant = |c: &mut Remark| comment_ids.iter().any(|id| id.0 == c.id);
+                let back = self.removed.extract_if(.., is_meant);
+                self.comments.extend(back);
+                Ok(self.whole(one(artifact_id)))
+            }
+            Request::SendArtifactComments {
+                artifact_id,
+                comment_ids,
+                ..
+            } => {
+                for comment in &mut self.comments {
+                    comment.is_sent |= comment_ids.iter().any(|id| id.0 == comment.id);
+                }
+                Ok(self.whole(one(artifact_id)))
+            }
+            other => {
+                let words = format!("nobody taught the stand-in {other:?}");
+                Err(ErrorBody::new(ErrorCode::Unsupported, words))
+            }
+        }
+    }
+}
+
+type Engine = Rc<RefCell<Kept>>;
+
+impl Shown<'_> {
+    /// A project with these, its page on the screen.
+    fn has_made(&mut self, kept: Kept) -> Engine {
+        let engine = Rc::new(RefCell::new(kept));
+        let answers = engine.clone();
+        self.store.update(self.cx, |store, _| {
+            store.ws_sub = Some(WORKSPACE);
+            store.stand_in = Some(Rc::new(move |request| {
+                answers.borrow_mut().answers(request)
+            }));
+        });
+        self.has_project(3, vec![helper(json!({}))]);
+        self.opens(COORDINATOR);
+        self.plays(1_000);
+        engine
+    }
+
+    fn hears_that(&mut self, event: loft_protocol::Event) {
+        self.store.update(self.cx, |store, cx| {
+            let seq = store.workspace.seq + 1;
+            let event = EventEnvelope {
+                seq,
+                at_ms: 0,
+                event,
+            };
+            let sub_id = WORKSPACE;
+            store.on_client_event(ClientEvent::Event { sub_id, event }, cx);
+        });
+        self.draws();
+    }
+
+    /// An agent of the project saved a note.
+    fn has_noted(&mut self) {
+        self.hears_that(loft_protocol::Event::NotesChanged {
+            project_id: loft_protocol::ProjectId("p".into()),
+        });
+    }
+
+    /// What is in the page's place at the version.
+    fn page(&self, version: u32) -> Entity<crate::panel::page::PageView> {
+        let page = PageId(format!("page{version}"));
+        let shown = |store: &AppStore, _: &gpui::App| store.page_shown(&page);
+        (self.store.read_with(self.cx, shown))
+            .unwrap_or_else(|| panic!("nobody looks at v{version}"))
+    }
+
+    /// An artifact of the project changed.
+    fn has_changed(&mut self, n: usize, open_in: Option<&str>) {
+        self.hears_that(loft_protocol::Event::ArtifactsChanged {
+            project_id: loft_protocol::ProjectId("p".into()),
+            artifact_id: made(n),
+            open_in: open_in.map(id),
+        });
+    }
+
+    /// As the button in the window's corner does.
+    fn toggles_panel(&mut self) {
+        self.view.update(self.cx, |view, cx| {
+            view.toggle_panel(cx);
+            cx.notify();
+        });
+        self.plays(1_000);
+    }
+
+    fn types(&mut self, words: &str) {
+        self.cx.simulate_input(words);
+        self.draws();
+    }
+
+    /// The page of that version shows something.
+    fn pictures(&mut self, version: u32) {
+        let view = self.page(version);
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        view.update(self.cx, |view, cx| {
+            view.on_frame(1, 1, jpeg.into_inner(), cx)
+        });
+        self.draws();
+    }
+
+    /// How many artifacts without a tab are kept for what was begun on them.
+    fn kept_unsaved(&mut self) -> usize {
+        let panel = self.view.read_with(self.cx, |view, _| view.panel.clone());
+        panel.read_with(self.cx, |panel, _| panel.kept_unsaved())
+    }
+
+    fn looks_at(&self, version: u32) -> bool {
+        let page = PageId(format!("page{version}"));
+        self.store
+            .read_with(self.cx, |store, _| store.page_shown(&page).is_some())
+    }
+}
+
+fn asked(engine: &Engine) -> Vec<Request> {
+    std::mem::take(&mut engine.borrow_mut().asked)
+}
+
+fn notes(names: &[&str]) -> Kept {
+    let note = |name: &&str| (format!("{name}.md"), format!("About {name}"));
+    Kept {
+        notes: names.iter().map(note).collect(),
+        ..Kept::default()
+    }
+}
+
+fn artifacts(titles: &[&str]) -> Kept {
+    Kept {
+        artifacts: titles.iter().map(|title| ((*title).into(), 1)).collect(),
+        ..Kept::default()
+    }
+}
+
+#[gpui::test]
+fn a_note_is_read_and_changed_in_its_place(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Older", "Newer"]));
+    app.clicks("tab Context");
+    let top = |app: &mut Shown, name| app.cx.debug_bounds(name).unwrap().top();
+    assert!(top(&mut app, "note Newer") < top(&mut app, "note Older"));
+
+    app.clicks("note Older");
+    assert!(!app.sees("note Newer"), "it has the list's place");
+    asked(&engine);
+    app.clicks("save note");
+    assert_eq!(asked(&engine), [], "nothing was changed");
+    app.types("More ");
+    app.clicks("save note");
+    let Some(Request::SaveNote { draft, over, .. }) = asked(&engine).pop() else {
+        panic!("it isn't saved");
+    };
+    assert_eq!(draft.body, "More About Older");
+    let seen = NoteSeen {
+        file: "Older.md".into(),
+        text: "head\nAbout Older".into(),
+    };
+    assert_eq!(over, Some(seen));
+    assert!(app.sees("note Newer"), "the list is back");
+}
+
+#[gpui::test]
+fn what_isnt_saved_stays_with_its_note(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One", "Two"]));
+    app.clicks("tab Context");
+    app.clicks("note One");
+    app.types("My ");
+    app.clicks("leave note");
+    // Also while its agents save others, and with another tab in front.
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    app.clicks("tab Threads");
+    app.clicks("tab Context");
+    app.clicks("note One");
+    app.clicks("save note");
+    assert_eq!(engine.borrow().notes.last().unwrap().1, "My About One");
+}
+
+#[gpui::test]
+fn a_note_somebody_else_saved_is_never_written_over_unseen(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    app.clicks("note One");
+    app.types("My ");
+    engine.borrow_mut().notes[0].1 = "The agent's".into();
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    app.clicks("save note");
+    assert_eq!(engine.borrow().notes[0].1, "The agent's");
+    app.clicks("keep mine");
+    assert_eq!(engine.borrow().notes[0].1, "My About One");
+    assert!(app.sees("note One"));
+}
+
+#[gpui::test]
+fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One", "Two"]));
+    app.clicks("tab Context");
+    app.hovers("note One");
+    app.clicks("delete note One");
+    assert_eq!(engine.borrow().notes.len(), 1);
+    assert!(!app.sees("note One"));
+    app.clicks("deleted notes");
+    app.clicks("put back");
+    assert_eq!(engine.borrow().notes.len(), 2);
+}
+
+#[gpui::test]
+fn only_the_cards_on_the_screen_are_built_and_pictured(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let titles: Vec<String> = (0..10).map(|n| format!("Page {n}")).collect();
+    let kept = artifacts(&titles.iter().map(String::as_str).collect::<Vec<_>>());
+    app.cx.simulate_resize(size(px(1200.), px(400.)));
+    let engine = app.has_made(kept);
+    app.clicks("tab Artifacts");
+    let pictured = |engine: &Engine| {
+        let asked = asked(engine);
+        let is_picture = |r: &&Request| matches!(r, Request::ArtifactPicture { .. });
+        asked.iter().filter(is_picture).count()
+    };
+    let first = pictured(&engine);
+    assert!((2..=6).contains(&first), "{first}");
+    assert!(app.sees("artifact Page 0") && !app.sees("artifact Page 9"));
+    app.draws();
+    assert_eq!(pictured(&engine), 0, "a picture is asked for once");
+    // A new version has a new picture.
+    engine.borrow_mut().artifacts[0].1 = 2;
+    app.has_changed(0, None);
+    assert_eq!(pictured(&engine), 1);
+}
+
+#[gpui::test]
+fn an_artifact_opens_beside_the_chat_and_follows_its_agent(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    assert!(app.sees("tab Prices"));
+    assert!(app.looks_at(1));
+    app.pictures(1);
+
+    engine.borrow_mut().artifacts[0].1 = 2;
+    app.has_changed(0, None);
+    assert!(
+        app.looks_at(1) && app.looks_at(2),
+        "the old one stands until the new one is there"
+    );
+    app.pictures(2);
+    assert!(!app.looks_at(1) && app.looks_at(2));
+    // The one before, in this view alone.
+    app.clicks("version press");
+    app.pictures(1);
+    assert!(app.looks_at(1) && !app.looks_at(2));
+    engine.borrow_mut().artifacts[0].1 = 3;
+    app.has_changed(0, None);
+    assert!(!app.looks_at(3), "the person picked one");
+}
+
+#[gpui::test]
+fn a_link_in_an_artifact_opens_only_after_the_person_read_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(artifacts(&["Prices"]));
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    let page = PageId("page1".into());
+    let view = (app.store)
+        .read_with(app.cx, |store, _| store.page_shown(&page))
+        .unwrap();
+    let press = |app: &mut Shown, target: &str| {
+        let target = target.to_owned();
+        view.update(app.cx, |view, cx| {
+            view.on_action(PageAction::Open { target }, cx)
+        });
+        app.draws();
+    };
+    press(&mut app, "file:///etc/passwd");
+    assert!(!app.sees("open link"));
+    press(&mut app, "https://a.example/x");
+    assert_eq!(app.cx.opened_url(), None);
+    // A press that was meant for the page does nothing.
+    app.clicks("open link");
+    assert_eq!(app.cx.opened_url(), None);
+    app.plays(1_000);
+    app.clicks("open link");
+    assert_eq!(app.cx.opened_url().as_deref(), Some("https://a.example/x"));
+    assert!(!app.sees("open link"));
+}
+
+#[gpui::test]
+fn a_comment_is_made_on_the_page_without_the_page_knowing(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    asked(&engine);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments, [remark("Bigger")]);
+    // (A press that was meant for what stood there before does nothing.)
+    app.clicks("send comments");
+    assert!(!engine.borrow().comments[0].is_sent);
+    app.plays(1_000);
+    app.clicks("send comments");
+    let asked = asked(&engine);
+    assert!(!asked.iter().any(is_heard), "{asked:?}");
+    let sent = asked.iter().find_map(|r| match r {
+        Request::SendArtifactComments {
+            comment_ids, to, ..
+        } => Some((comment_ids.clone(), to.clone())),
+        _ => None,
+    });
+    let bigger = ArtifactCommentId("Bigger".into());
+    assert_eq!(sent, Some((vec![bigger], Some(id(HELPER)))));
+    assert!(!app.sees("send comments"));
+}
+
+/// The page learned of a press or a key.
+fn is_heard(r: &Request) -> bool {
+    matches!(r, Request::PageInput { input, .. } if !matches!(input, PageInput::Wheel { .. }))
+}
+
+/// One artifact beside the chat, its page on the screen.
+fn opened<'a>(cx: &'a mut TestAppContext, comments: &[&str]) -> (Shown<'a>, Engine) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Prices"]);
+    kept.comments = comments.iter().map(|body| remark(body)).collect();
+    let engine = app.has_made(kept);
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    app.plays(1_000);
+    asked(&engine);
+    (app, engine)
+}
+
+#[gpui::test]
+fn the_page_gets_presses_and_keys_only_while_nobody_comments(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("artifact page");
+    app.cx.simulate_keystrokes("a");
+    let heard = asked(&engine);
+    let is_key = |r: &Request| {
+        matches!(
+            r,
+            Request::PageInput {
+                input: PageInput::Key { down: true, .. },
+                ..
+            }
+        )
+    };
+    let is_press = |r: &Request| {
+        let input = match r {
+            Request::PageInput { input, .. } => input,
+            _ => return false,
+        };
+        matches!(
+            input,
+            PageInput::Mouse {
+                action: loft_protocol::PageMouse::Down,
+                ..
+            }
+        )
+    };
+    assert!(
+        heard.iter().any(is_press) && heard.iter().any(is_key),
+        "{heard:?}"
+    );
+    app.clicks("comment");
+    asked(&engine);
+    // With and without a comment begun.
+    app.cx.simulate_keystrokes("b enter");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    app.clicks("comment layer");
+    app.cx.simulate_keystrokes("c");
+    let heard = asked(&engine);
+    assert!(!heard.iter().any(is_heard), "{heard:?}");
+    // And again when they are done.
+    app.clicks("comment");
+    app.clicks("artifact page");
+    assert!(asked(&engine).iter().any(is_press));
+}
+
+#[gpui::test]
+fn a_press_on_a_pin_isnt_one_on_the_page(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &["Bigger"]);
+    app.clicks("pin 1");
+    assert!(app.sees("keep comment"), "it can be changed");
+    let asked = asked(&engine);
+    assert!(!asked.iter().any(is_heard), "{asked:?}");
+}
+
+#[gpui::test]
+fn a_comment_that_is_being_changed_stays_when_another_is_pressed(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &["One", "Two"]);
+    app.clicks("comment 1");
+    app.types(" mine");
+    app.clicks("comment 2");
+    app.clicks("comment");
+    app.clicks("comment layer");
+    asked(&engine);
+    app.clicks("keep comment");
+    let said = |engine: &Engine| {
+        let comments = &engine.borrow().comments;
+        let said = comments.iter().map(|c| (c.id.clone(), c.body.clone()));
+        said.collect::<Vec<_>>()
+    };
+    let two = ("Two".to_owned(), "Two".to_owned());
+    assert_eq!(said(&engine), [("One".into(), "One mine".into()), two]);
+}
+
+#[gpui::test]
+fn comments_go_to_the_coordinator_when_who_made_it_is_away(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Prices"]);
+    kept.comments = vec![remark("Bigger")];
+    kept.maker = Some("gone");
+    let engine = app.has_made(kept);
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    app.plays(1_000);
+    app.clicks("send comments");
+    let to = asked(&engine).into_iter().find_map(|r| match r {
+        Request::SendArtifactComments { to, .. } => to,
+        _ => None,
+    });
+    assert_eq!(to, Some(id(COORDINATOR)));
+}
+
+#[gpui::test]
+fn a_page_that_ends_is_opened_again_but_not_for_ever(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    let is_open = |r: &Request| matches!(r, Request::ArtifactOpen { .. });
+    let mut ends_after = |ms: u64| {
+        app.waits(ms);
+        let page = app.page(1);
+        page.update(app.cx, |view, cx| view.on_closed("it ended".into(), cx));
+        app.draws();
+        app.draws();
+        let is_again = asked(&engine).iter().any(is_open);
+        if is_again {
+            app.pictures(1);
+        }
+        is_again
+    };
+    assert!((0..3).all(|_| ends_after(11_000)));
+    assert!(!ends_after(11_000));
+}
+
+#[gpui::test]
+fn a_page_that_ends_as_soon_as_it_is_there_isnt_opened_again(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    let page = app.page(1);
+    page.update(app.cx, |view, cx| view.on_closed("it ended".into(), cx));
+    app.draws();
+    app.draws();
+    let is_open = |r: &Request| matches!(r, Request::ArtifactOpen { .. });
+    assert!(!asked(&engine).iter().any(is_open));
+}
+
+#[gpui::test]
+fn one_artifact_beside_two_chats_is_the_same(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    for (chat, n) in [("one", 3), ("two", 4)] {
+        app.gets(chat, n);
+        app.opens(chat);
+        app.plays(1_000);
+        app.store.update(app.cx, |_, cx| {
+            cx.emit(StoreEvent::OpenArtifact {
+                artifact_id: made(0),
+            })
+        });
+        app.plays(1_000);
+        assert!(app.sees("tab Prices"), "{chat}");
+    }
+    let is_open = |r: &&Request| matches!(r, Request::ArtifactOpen { .. });
+    assert_eq!(asked(&engine).iter().filter(is_open).count(), 1);
+}
+
+#[gpui::test]
+fn a_comment_goes_to_the_version_it_was_made_on(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    engine.borrow_mut().artifacts[0].1 = 2;
+    app.has_changed(0, None);
+    app.pictures(2);
+    let made_on = |engine: &Engine| {
+        asked(engine).into_iter().find_map(|r| match r {
+            Request::AddArtifactComment { version, body, .. } => Some((version, body)),
+            _ => None,
+        })
+    };
+    app.clicks("keep comment");
+    assert_eq!(made_on(&engine), Some((1, "Bigger".into())));
+    // Words that go along to another place are about that one.
+    app.clicks("comment layer");
+    app.types("Blue");
+    engine.borrow_mut().artifacts[0].1 = 3;
+    app.has_changed(0, None);
+    app.pictures(3);
+    app.clicks("comment layer");
+    app.clicks("keep comment");
+    assert_eq!(made_on(&engine), Some((3, "Blue".into())));
+}
+
+#[gpui::test]
+fn what_the_engine_refuses_stays_to_be_saved_again(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    engine.borrow_mut().refuses = true;
+    app.clicks("keep comment");
+    engine.borrow_mut().refuses = false;
+    engine.borrow_mut().is_away = true;
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments, []);
+    engine.borrow_mut().is_away = false;
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments, [remark("Bigger")]);
+    assert!(!app.sees("keep comment"));
+}
+
+#[gpui::test]
+fn a_comment_longer_than_the_engine_keeps_isnt_cut(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types(&"x".repeat(2_001));
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments, []);
+    app.cx.simulate_keystrokes("backspace");
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments[0].body.len(), 2_000);
+}
+
+#[gpui::test]
+fn a_begun_comment_is_there_when_its_artifact_is_opened_again(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    app.hovers("tab Prices");
+    app.clicks("close tab Prices");
+    app.plays(1_000);
+    assert!(!app.sees("tab Prices") && !app.looks_at(1));
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    // It is saved while the tab goes: then nothing of it is kept.
+    built::is_on_its_way();
+    app.clicks("keep comment");
+    app.hovers("tab Prices");
+    app.clicks("close tab Prices");
+    assert_eq!(app.kept_unsaved(), 1);
+    built::arrives();
+    app.draws();
+    assert_eq!(engine.borrow().comments, [remark("Bigger")]);
+    assert_eq!(app.kept_unsaved(), 0);
+}
+
+#[gpui::test]
+fn what_is_typed_while_it_is_saved_stays(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("Bigger");
+    built::is_on_its_way();
+    app.clicks("keep comment");
+    app.clicks("comment text");
+    app.cx.simulate_keystrokes("end");
+    app.types(" and blue");
+    built::arrives();
+    app.draws();
+    app.clicks("keep comment");
+    let said = engine.borrow().comments.clone();
+    assert_eq!(said.len(), 1, "it is the same comment: {said:?}");
+    assert_eq!(said[0].body, "Bigger and blue");
+}
+
+#[gpui::test]
+fn a_place_on_a_version_that_is_gone_isnt_commented(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    app.hovers("comment layer");
+    built::is_on_its_way();
+    app.clicks("comment layer");
+    built::but_no_more();
+    engine.borrow_mut().artifacts[0].1 = 2;
+    app.has_changed(0, None);
+    app.pictures(2);
+    built::arrives();
+    app.draws();
+    assert!(!app.sees("keep comment"));
+}
+
+#[gpui::test]
+fn a_picture_that_didnt_come_is_asked_for_once_more(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    engine.borrow_mut().is_without_pictures = true;
+    app.clicks("tab Artifacts");
+    let count = |app: &mut Shown, ms| {
+        app.waits(ms);
+        app.draws();
+        let is_picture = |r: &&Request| matches!(r, Request::ArtifactPicture { .. });
+        asked(&engine).iter().filter(is_picture).count()
+    };
+    assert_eq!(count(&mut app, 1_000), 1);
+    assert_eq!(count(&mut app, 10_000), 1);
+    assert_eq!(count(&mut app, 60_000), 0);
+}
+
+#[gpui::test]
+fn a_new_note_that_was_left_is_in_the_list(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    app.clicks("new note");
+    app.types("Mine");
+    app.clicks("leave note");
+    app.clicks("note New note");
+    app.clicks("save note");
+    app.has_noted();
+    assert!(app.sees("note Mine") && !app.sees("note New note"));
+    assert_eq!(engine.borrow().notes.len(), 2);
+}
+
+#[gpui::test]
+fn a_note_that_couldnt_be_read_is_read_when_the_engine_is_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    engine.borrow_mut().is_away = true;
+    app.clicks("note One");
+    assert!(!app.sees("what a note says"));
+    engine.borrow_mut().is_away = false;
+    app.has_noted();
+    assert!(app.sees("what a note says"));
+}
+
+#[gpui::test]
+fn the_notes_keep_their_places_under_the_pointer(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["Older", "Newer"]));
+    app.clicks("tab Context");
+    let place = |app: &mut Shown| app.cx.debug_bounds("note Older").unwrap().top();
+    // (Also when a note was open there before.)
+    app.clicks("note Older");
+    app.clicks("leave note");
+    let before = place(&mut app);
+    app.hovers("note Older");
+    // An agent saves the other, and then this one.
+    engine.borrow_mut().notes.reverse();
+    engine.borrow_mut().saves += 1;
+    app.has_noted();
+    assert_eq!(place(&mut app), before);
+    app.leaves_the_list();
+    assert!(place(&mut app) < before);
+}
+
+#[gpui::test]
+fn a_key_pressed_in_an_artifact_or_a_note_answers_no_request(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Prices"]);
+    kept.notes = notes(&["One"]).notes;
+    app.has_made(kept);
+    app.asks(COORDINATOR, "r");
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    app.waits(5_000);
+    let is_silent = |app: &mut Shown| {
+        for keys in [
+            "secondary-enter",
+            "secondary-shift-enter",
+            "secondary-shift-backspace",
+        ] {
+            app.cx.simulate_keystrokes(keys);
+        }
+        assert_eq!(app.answered(COORDINATOR), 0);
+    };
+    app.clicks("artifact page");
+    is_silent(&mut app);
+    app.clicks("comment");
+    is_silent(&mut app);
+    app.clicks("comment layer");
+    app.types("Bigger");
+    is_silent(&mut app);
+    // (Its name has the keys at first.)
+    app.clicks("tab Context");
+    app.clicks("new note");
+    app.types("Mine");
+    is_silent(&mut app);
+    app.waits(5_000);
+    assert_eq!(app.allows(COORDINATOR, 1), 1);
+}
+
+#[gpui::test]
+fn what_was_removed_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &["Bigger", "Blue"]);
+    app.clicks("comment 1");
+    app.types(" please");
+    app.clicks("remove comment 1");
+    app.plays(1_000);
+    engine.borrow_mut().is_away = true;
+    app.clicks("undo comments");
+    assert_eq!(engine.borrow().comments, [remark("Blue")]);
+    engine.borrow_mut().is_away = false;
+    // Words begun meanwhile aren't given up for those.
+    app.clicks("comment");
+    app.clicks("comment layer");
+    app.types("New");
+    app.clicks("undo comments");
+    assert_eq!(engine.borrow().comments, [remark("Blue")]);
+    app.clicks("keep comment");
+    app.plays(1_000);
+    app.clicks("undo comments");
+    app.clicks("keep comment");
+    let mut said: Vec<_> = engine
+        .borrow()
+        .comments
+        .iter()
+        .map(|c| c.body.clone())
+        .collect();
+    said.sort();
+    assert_eq!(said, ["Bigger please", "Blue", "New"]);
+}
+
+#[gpui::test]
+fn a_deleted_artifact_can_be_had_back_once_the_engine_is_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    app.clicks("tab Artifacts");
+    let panel = app.view.read_with(app.cx, |view, _| view.panel.clone());
+    let list = panel.read_with(app.cx, |panel, _| panel.artifacts_list());
+    (list.unwrap()).update(app.cx, |list, cx| list.delete(made(0), cx));
+    app.draws();
+    assert!(engine.borrow().is_deleted);
+    engine.borrow_mut().is_away = true;
+    app.clicks("undo delete");
+    engine.borrow_mut().is_away = false;
+    app.clicks("undo delete");
+    assert!(!engine.borrow().is_deleted);
+    assert!(!app.sees("undo delete"));
+}
+
+#[gpui::test]
+fn two_pins_on_one_place_can_both_be_pressed(cx: &mut TestAppContext) {
+    // (The stand-in puts them all on one.)
+    let (mut app, engine) = opened(cx, &["Bigger", "Blue", "Round"]);
+    let at = |app: &mut Shown, pin| app.cx.debug_bounds(pin).unwrap();
+    let pins = ["pin 1", "pin 2", "pin 3"].map(|pin| at(&mut app, pin));
+    assert!(!pins[0].intersects(&pins[1]) && !pins[1].intersects(&pins[2]));
+    app.clicks("pin 1");
+    // What is typed goes on after what it says.
+    app.types(" still");
+    app.clicks("keep comment");
+    assert_eq!(engine.borrow().comments[0].body, "Bigger still");
+}
+
+#[gpui::test]
+fn comments_are_sent_once(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &["Bigger"]);
+    built::is_on_its_way();
+    app.clicks("send comments");
+    app.clicks("send comments");
+    built::arrives();
+    app.draws();
+    let is_sent = |r: &&Request| matches!(r, Request::SendArtifactComments { .. });
+    assert_eq!(asked(&engine).iter().filter(is_sent).count(), 1);
+}
+
+#[gpui::test]
+fn who_marks_words_may_let_go_outside_the_page(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &[]);
+    app.clicks("comment");
+    let from = app.hovers("comment layer");
+    let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+    app.cx.simulate_mouse_down(from, button, modifiers);
+    let out = gpui::point(px(5.), px(5.));
+    app.cx.simulate_mouse_move(out, button, modifiers);
+    app.cx.simulate_mouse_up(out, button, modifiers);
+    app.draws();
+    assert!(app.sees("keep comment"));
+    let is_marked = |r: &Request| matches!(r, Request::ArtifactAt { to: Some(_), .. });
+    assert!(asked(&engine).iter().any(is_marked));
+}
+
+#[gpui::test]
+fn an_agent_doesnt_open_again_what_the_person_closed(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(artifacts(&["Prices"]));
+    app.gets("plain", 3);
+    app.opens("plain");
+    app.plays(1_000);
+    app.has_changed(0, Some("plain"));
+    app.plays(1_000);
+    assert!(app.sees("tab Prices"));
+    app.toggles_panel();
+    assert!(!app.sees("tab Prices"));
+    app.has_changed(0, Some("plain"));
+    app.plays(1_000);
+    assert!(!app.sees("tab Prices"));
+}
+
+#[gpui::test]
+fn a_note_never_changes_under_the_persons_eyes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    app.clicks("note One");
+    let is_saved = |app: &mut Shown, words: &str| {
+        let mut engine = engine.borrow_mut();
+        engine.notes[0].1 = words.into();
+        engine.saves += 1;
+        drop(engine);
+        app.has_noted();
+    };
+    // They only read it, and are told, before they make something else their rule.
+    is_saved(&mut app, "Second");
+    assert!(app.sees("take theirs") && !app.sees("keep mine"));
+    app.clicks("take theirs");
+    assert!(!app.sees("take theirs"));
+    app.types("My ");
+    is_saved(&mut app, "Third");
+    assert!(app.sees("keep mine"), "they are told");
+    app.clicks("keep mine");
+    let said = engine.borrow().notes[0].1.clone();
+    assert!(said.contains("My ") && said.contains("Second"), "{said}");
+}
+
+#[gpui::test]
+fn removed_comments_come_back(cx: &mut TestAppContext) {
+    let (mut app, engine) = opened(cx, &["Bigger", "Blue"]);
+    app.clicks("comment 1");
+    app.types(" please");
+    app.clicks("remove comment 1");
+    assert_eq!(engine.borrow().comments, [remark("Blue")]);
+    assert!(!app.sees("comment 2") && !app.sees("keep comment"));
+    app.plays(1_000);
+    app.clicks("undo comments");
+    assert_eq!(engine.borrow().comments.len(), 2);
+    // What wasn't saved of it is there too.
+    app.clicks("keep comment");
+    let comments = engine.borrow().comments.clone();
+    let bigger = comments.iter().find(|c| c.id == "Bigger").unwrap();
+    assert_eq!(bigger.body, "Bigger please");
+}
+
+#[gpui::test]
+fn a_deleted_artifact_says_so_and_comes_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(artifacts(&["Prices"]));
+    app.clicks("tab Artifacts");
+    app.clicks("artifact Prices");
+    app.pictures(1);
+    engine.borrow_mut().is_deleted = true;
+    app.has_changed(0, None);
+    assert!(!app.looks_at(1));
+    app.clicks("put back");
+    assert!(!engine.borrow().is_deleted);
+    assert!(app.looks_at(1));
+}
+
+#[gpui::test]
+fn an_agent_opens_one_only_where_nothing_else_is(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(artifacts(&["Prices"]));
+    // The project's threads are beside its own chat.
+    app.has_changed(0, Some(COORDINATOR));
+    assert!(!app.sees("tab Prices"));
+    app.gets("plain", 3);
+    app.opens("plain");
+    app.plays(1_000);
+    app.has_changed(0, Some(COORDINATOR));
+    assert!(!app.sees("tab Prices"), "another chat shows");
+    app.has_changed(0, Some("plain"));
+    app.plays(1_000);
+    assert!(app.sees("tab Prices"));
+}
+
+#[gpui::test]
+fn a_card_in_the_chat_opens_what_was_made(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(artifacts(&["Prices"]));
+    let card = json!({"artifact": {"_0": {
+        "state": "saved", "artifact": made(0).0.to_uppercase(), "handle": "a0", "title": "Prices", "kind": "page",
+        "version": 1, "by": "t1", "note": "", "isFromThread": true,
+    }}});
+    app.gets_card(super::card(card));
+    app.draws();
+    app.clicks("artifact card");
+    assert!(app.looks_at(1));
+}

@@ -119,6 +119,19 @@ impl Anchor {
         }
     }
 
+    /// What [`crate::eyes_script`] needs to find it again. `None`: only its place on the screen is known.
+    pub fn for_page(&self) -> Option<Value> {
+        (!self.on_screen).then(|| {
+            json!({
+                "selector": self.selector,
+                "text": self.text,
+                "nth": self.nth,
+                "quoted": self.quoted,
+                "spot": self.spot,
+            })
+        })
+    }
+
     pub fn selector(&self) -> &str {
         &self.selector
     }
@@ -189,7 +202,8 @@ impl Anchor {
         }
     }
 
-    fn to_json(&self) -> String {
+    /// All of it, for whoever keeps it for a while.
+    pub fn to_value(&self) -> Value {
         let mut out = Map::new();
         out.insert("what".into(), self.what.into());
         out.insert("text".into(), self.text.clone().into());
@@ -204,19 +218,26 @@ impl Anchor {
         if let Some(spot) = self.spot {
             out.insert("spot".into(), spot.to_vec().into());
         }
-        Value::Object(out).to_string()
+        Value::Object(out)
+    }
+
+    fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    fn from_json(text: &str) -> Self {
+        Self::from_value(&serde_json::from_str(text).unwrap_or(Value::Null))
     }
 
     /// (Held to the same rules as when it came from the page.)
-    fn from_json(text: &str) -> Self {
-        let found = serde_json::from_str(text).unwrap_or(Value::Null);
+    pub fn from_value(found: &Value) -> Self {
         let on_screen = found
             .get("on_screen")
             .and_then(Value::as_bool)
             .unwrap_or_default();
         Self {
             on_screen,
-            ..Self::from_page(&found)
+            ..Self::from_page(found)
         }
     }
 }
@@ -458,17 +479,26 @@ fn insert(db: &Connection, comment: &Comment) -> Result<(), Problem> {
     Ok(())
 }
 
+/// `on_way` of a comment that isn't in its chat yet, and of one whose message is there and waits for an answer.
+const LEAVING: u8 = 1;
+const THERE: u8 = 2;
+
 const COME_BACK: &str = "SET state = 'unsent', sent_to = NULL, sent_chat = NULL, sent_number = NULL, sent_ms = NULL, on_way = 0";
 
 impl Artifacts {
-    /// What the last run left: comments that were on their way are unsent, and what was removed or answered goes.
+    /// What the last run left: comments that never got to their chat are unsent, and what was removed or answered goes. Those that did are
+    /// there for the person to see, and may still be given to its agent: they stay sent.
     pub(crate) fn settle_comments(&mut self) -> Result<(), Problem> {
         let tx = self.write()?;
         tx.execute(
             "DELETE FROM comments WHERE removed_ms IS NOT NULL OR state = 'done'",
             [],
         )?;
-        tx.execute(&format!("UPDATE comments {COME_BACK} WHERE on_way = 1"), [])?;
+        tx.execute(
+            &format!("UPDATE comments {COME_BACK} WHERE on_way = {LEAVING}"),
+            [],
+        )?;
+        tx.execute("UPDATE comments SET on_way = 0 WHERE on_way <> 0", [])?;
         Ok(tx.commit()?)
     }
 
@@ -579,11 +609,13 @@ impl Artifacts {
     }
 
     /// Brings removed comments back as they would be by now: one that was sent, and answered since, is done.
-    pub fn restore_comments(&mut self, ids: &[Uuid]) -> Result<(), Problem> {
+    pub fn restore_comments(&mut self, artifact: Uuid, ids: &[Uuid]) -> Result<(), Problem> {
         let tx = self.write()?;
         for id in ids {
-            tx.prepare_cached("UPDATE comments SET removed_ms = NULL WHERE id = ?1")?
-                .execute([id.to_string()])?;
+            tx.prepare_cached(
+                "UPDATE comments SET removed_ms = NULL WHERE id = ?1 AND artifact = ?2",
+            )?
+            .execute([id.to_string(), artifact.to_string()])?;
         }
         Ok(tx.commit()?)
     }
@@ -609,6 +641,16 @@ impl Artifacts {
         Ok(tx.commit()?)
     }
 
+    /// The message with `ids` is in the chat now, or in its line. It stays there, also when the engine ends.
+    pub fn got_there(&mut self, ids: &[Uuid]) -> Result<(), Problem> {
+        let tx = self.write()?;
+        for id in ids {
+            tx.prepare_cached("UPDATE comments SET on_way = ?2 WHERE id = ?1 AND on_way = ?3")?
+                .execute(params![id.to_string(), THERE, LEAVING])?;
+        }
+        Ok(tx.commit()?)
+    }
+
     /// What became of comments on their way: the agent has them, or (`arrived` false: its turn never started, or failed before any answer)
     /// they are unsent again. How many came back.
     pub fn settle_sent(&mut self, ids: &[Uuid], arrived: bool) -> Result<usize, Problem> {
@@ -617,7 +659,7 @@ impl Artifacts {
         for id in ids {
             let is_removed: Option<bool> = tx
                 .prepare_cached(
-                    "SELECT removed_ms IS NOT NULL FROM comments WHERE id = ?1 AND on_way = 1",
+                    "SELECT removed_ms IS NOT NULL FROM comments WHERE id = ?1 AND on_way <> 0",
                 )?
                 .query_row([id.to_string()], |row| row.get(0))
                 .optional()?;
@@ -704,6 +746,42 @@ mod tests {
 
     fn place(found: Value) -> String {
         Anchor::from_page(&found).place()
+    }
+
+    /// The app hands back what it was given, and the page finds it by that.
+    #[test]
+    fn an_anchor_goes_there_and_back() {
+        let found = json!({
+            "what": "picture", "text": "Say “no”", "selector": "img.hero", "nth": 2, "alike": true,
+            "rect": [1, 2, 3, 4], "spot": [0.25, 0.5], "extra": "x",
+        });
+        let anchor = Anchor::from_page(&found);
+        assert_eq!(Anchor::from_value(&anchor.to_value()), anchor);
+        assert_eq!(Anchor::from_json(&anchor.to_json()), anchor);
+        let page = anchor.for_page().unwrap();
+        assert_eq!(
+            page,
+            json!({
+                "selector": "img.hero", "text": anchor.text(), "nth": 2, "quoted": false,
+                "spot": [0.25, 0.5],
+            })
+        );
+        let selected = Anchor::from_page(&json!({"what": "text", "text": "Ten", "quoted": true}));
+        assert_eq!(selected.for_page().unwrap()["quoted"], true);
+        // Nothing there says where it is on the page.
+        let blind = Anchor::on_screen(0.5, 7.0);
+        assert_eq!(blind.for_page(), None);
+        assert_eq!(Anchor::from_value(&blind.to_value()), blind);
+        // Whatever comes, it is held to the rules.
+        for wrong in [
+            json!(null),
+            json!([1]),
+            json!({"on_screen": "yes", "nth": -1}),
+        ] {
+            let anchor = Anchor::from_value(&wrong);
+            assert!(!anchor.is_on_screen());
+            assert_eq!((anchor.selector(), anchor.nth()), ("", 0));
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
-| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Theirs is there until the engine has ours. |
+| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Chats that have a view of theirs still show it. |
 | `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn't set up is refused in words. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
@@ -55,9 +55,8 @@ These have nothing of ours beside them:
 
 ## In the engine
 
-`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory` and `read_chat`. `project_notes.rs` does the `memory` calls, and what the person asks of the notes.
+`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat` and the artifacts. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
 
-- **Not there yet:** the artifacts, `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.
 - A thread's first message is written down in the same stroke as the thread, a card in the chat in the same stroke as the number of the step that shows it. What is written down is done, and done once.
@@ -68,12 +67,22 @@ These have nothing of ours beside them:
 - The notes are in `<home>/private/notes`, one folder for each project and one for all chats outside projects (`threads.remember_chats`). A project's go with it. The background tidy isn't there yet.
 - A rule waits for the person's yes on a card in the chat of the agent that wants to make it. Its file is named after the person's words when they fit whole, and `note.md` otherwise, never by the agent. What the person pasted, or sent with a button on an agent's page, counts as their message: the card is where they see it.
 - A note can't be deleted for good yet: its earlier versions stay until the project goes.
+- The artifacts are in `<home>/private/artifacts.db`. One outlives the chat that made it and goes with its project, or 30 seconds after the person deleted it: until then they can take that back.
+- How much agents can make is in `aere_artifacts::limits`: for a place, for one chat outside projects and in a minute. Agents leave some of the room to the person. When an artifact has too many versions the oldest go, but never the first, the latest, the person's newest, or one with comments that weren't sent.
+- An artifact is shown by a Chrome that the daemon starts for artifacts alone, not the one with the agents' tabs. Each page has a context of its own there, which is gone when it closes. The daemon answers every address the page asks for. Out of the network it gets only the code libraries that `aere_artifacts::LIBRARIES` names. What goes wrong in it is told to the agent with its next `read_artifact`.
+- A page that hangs is closed and opened anew when somebody next asks for it. One that keeps leaving is closed.
+- Comments whose message never got to the chat, or that the person took back, are unsent comments again. Once it is in the chat it stays sent, also when the daemon ends: it may still be given to the agent. (Taken out of the line after that restart, it stays sent too.)
+- A click in an artifact never leaves it: a link is told to the app, which asks the person.
+- A plan is a card in the coordinator's chat. Start makes the thread, gives it its task and marks the step on the card in one stroke. A thread that then can't begin is taken away again, and its step can be pressed once more. Such a thread is held to the coordinator's mode, the lesser of now and when it wrote the plan, and is one of its six, but doesn't count for how many it starts without the person. Three plans at most wait for the person: until they press Start, or write. The desktop app doesn't draw the card yet: that is piece 16's.
+- `update_status` is `Thread::doing`. It takes one line every ten seconds, doesn't move the thread up in the list, and is gone with the next turn. The iPhone sees it while the thread works.
+- `earlier_chat` is offered when another agent had the chat before, or the chat was made from one of another agent's. It reads what this agent wasn't there for: in the chat itself, then in those it was made from, ten at most, all in the same project, and nothing from before the person's last `/clear`. The newest 2,000 messages are shown, 4 MB at most. It is read for one agent at a time, without what went into the steps and came out.
+- The skills are put into each agent's own folder for them before it starts, by the daemon of the installed app alone (`CoreOptions::skills_home`): never by a development build or one with a home of its own. Only a file with the same skill's name at its top is written over, and no link is followed out of the person's home folder. An agent whose skills aren't there is told so at the top of its part. That goes for Claude Code, Copilot and OpenCode too if the person moved their settings folder (`CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `XDG_CONFIG_HOME`).
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 
-## For whoever adds the rest
+## For whoever changes something
 
 - `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
 - A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.
-- On a Mac, install the skills' `text(true)`. The browser app writes the same files, and each would undo the other's.
+- On a Mac the browser app writes the same skill files. Change them in both apps at once, or each undoes the other's.
 - Why a note is refused is in `aere-notes`' words: pass them on as a `Refusal`. A save needs what the person typed in the project's chats only when `aere_notes::claims_rule` says so of its text. Pass each message whole, as an entry of its own, and leave out any with something pasted in it: what is left of one could mean the opposite.
 - `aere-projects` names `~/.aere/copies` as the place of threads' copies. Keep the folder there or change the skill in both apps.

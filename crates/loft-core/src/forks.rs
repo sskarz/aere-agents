@@ -223,6 +223,7 @@ impl Core {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -230,6 +231,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -417,6 +419,7 @@ impl Core {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -424,6 +427,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: self.role_in(&self.project(&parent.project_id)?, StartedBy::Person)?,
+            doing: None,
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),

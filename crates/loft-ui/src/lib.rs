@@ -4,6 +4,7 @@
 
 mod actions;
 mod agent_choice;
+mod agent_setup;
 mod app_icons;
 mod ask;
 pub mod assets;
@@ -24,6 +25,7 @@ mod details;
 mod embed;
 mod file_icons;
 mod file_links;
+mod first_start;
 mod folder_picker;
 pub mod host;
 mod host_ui;
@@ -43,6 +45,7 @@ mod picks_up;
 mod pictures;
 mod plan_limits;
 mod press;
+mod project;
 mod project_icon;
 mod prompt_library;
 mod pull_request;
@@ -58,6 +61,7 @@ pub mod theme;
 pub mod themes;
 mod thread_ref;
 mod title_bar;
+mod usage_card;
 mod video;
 mod view;
 /// Dictation's microphone.

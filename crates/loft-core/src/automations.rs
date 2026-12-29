@@ -360,6 +360,7 @@ impl Core {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,
@@ -374,6 +375,7 @@ impl Core {
                     StartedBy::Person
                 },
             )?,
+            doing: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),

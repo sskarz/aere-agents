@@ -22,13 +22,14 @@ use loft_protocol::Request;
 pub(crate) mod agents;
 mod appearance;
 mod browser;
-mod computers;
+pub(crate) mod machines;
 mod projects;
 mod shortcuts;
+mod ssh;
 mod threads;
 mod usage;
 mod voice;
-mod web;
+pub(crate) mod web;
 mod worktrees;
 
 struct SettingsWindow(AnyWindowHandle, gpui_kit::WeakEntity<SettingsView>);
@@ -53,6 +54,18 @@ pub fn dev_scroll_to_end() {
 
 /// Open the settings window (optionally at a section), or bring the open
 /// one to the front.
+/// Whether the window is open, at `section`.
+pub(crate) fn shows(section: Section, cx: &mut App) -> bool {
+    let window = cx.try_global::<SettingsWindow>();
+    let Some((handle, view)) = window.map(|w| (w.0, w.1.clone())) else {
+        return false;
+    };
+    let is_there = view
+        .upgrade()
+        .is_some_and(|view| view.read(cx).section == section);
+    is_there && handle.update(cx, |_, _, _| ()).is_ok()
+}
+
 pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
     // Settings are this computer's, even from a window on another one.
     let store = if store.read(cx).remote().is_some() {
@@ -368,6 +381,11 @@ pub const FINDABLE: &[Findable] = &[
         section: Section::Shortcuts,
     },
     Findable {
+        label: "Your machines",
+        keywords: "iphone phone mobile other computer mac pair connect share ssh remote server qr",
+        section: Section::Machines,
+    },
+    Findable {
         label: "Settings file",
         keywords: "about config.toml edit",
         section: Section::About,
@@ -402,8 +420,8 @@ pub enum Section {
     /// Agentloft in a browser (desktop only: a browser session may not
     /// manage its own access).
     Web,
-    /// Agentloft on other computers, over SSH (desktop only).
-    Computers,
+    /// The person's iPhone and their other computers (desktop only).
+    Machines,
     About,
 }
 
@@ -425,7 +443,7 @@ impl Section {
         Section::Shortcuts,
         Section::Usage,
         Section::Web,
-        Section::Computers,
+        Section::Machines,
         Section::About,
     ];
 
@@ -434,7 +452,7 @@ impl Section {
         Self::ALL
             .into_iter()
             .filter(|section| {
-                !(crate::host::IS_WEB && matches!(section, Section::Web | Section::Computers))
+                !(crate::host::IS_WEB && matches!(section, Section::Web | Section::Machines))
             })
             .collect()
     }
@@ -452,7 +470,7 @@ impl Section {
             Section::Shortcuts => "shortcuts",
             Section::Usage => "usage",
             Section::Web => "web",
-            Section::Computers => "computers",
+            Section::Machines => "machines",
             Section::About => "about",
         }
     }
@@ -469,7 +487,7 @@ impl Section {
             Section::Shortcuts => "Shortcuts",
             Section::Usage => "Usage",
             Section::Web => "Web access",
-            Section::Computers => "Other computers",
+            Section::Machines => "Your machines",
             Section::About => "About",
         }
     }
@@ -486,7 +504,7 @@ impl Section {
             Section::Shortcuts => IconName::Keyboard,
             Section::Usage => IconName::ChartPie,
             Section::Web => IconName::GlobeLock,
-            Section::Computers => IconName::Server,
+            Section::Machines => IconName::MonitorSmartphone,
             Section::About => IconName::Sparkles,
         }
     }
@@ -681,7 +699,7 @@ impl Field {
 pub struct SettingsView {
     focus: gpui_kit::FocusHandle,
     store: Entity<AppStore>,
-    section: Section,
+    pub(crate) section: Section,
     /// On narrow viewports (phones), whether the section menu is shown
     /// instead of the selected section's content.
     mobile_nav_open: bool,
@@ -695,7 +713,8 @@ pub struct SettingsView {
     projects: projects::ProjectsPage,
     shortcuts: shortcuts::ShortcutsPage,
     web: web::WebPage,
-    computers: computers::ComputersPage,
+    machines: Option<Entity<machines::MachinesView>>,
+    ssh: ssh::SshPage,
     browser: browser::BrowserPage,
     usage: usage::UsagePage,
     voice: voice::VoicePage,
@@ -783,7 +802,8 @@ impl SettingsView {
             projects: projects::ProjectsPage::default(),
             shortcuts: shortcuts::ShortcutsPage::default(),
             web: web::WebPage::default(),
-            computers: Default::default(),
+            machines: None,
+            ssh: Default::default(),
             browser: browser::BrowserPage::default(),
             usage: usage::UsagePage::default(),
             voice: voice::VoicePage::default(),
@@ -875,10 +895,6 @@ impl SettingsView {
                         // Another one may be named now.
                         this.browser.asked = false;
                     }
-                    // Costs are added up again with the prices now chosen.
-                    if this.section == Section::Usage {
-                        this.refresh_usage_report(cx);
-                    }
                     cx.notify();
                 });
             })
@@ -957,19 +973,19 @@ impl SettingsView {
         v_flex()
             .child(self.setting_row(
                 "New threads",
-                "Ask: pick per thread (local preselected). Worktree: every new thread gets its own git worktree.",
+                "",
                 mode,
                 p,
             ))
             .child(self.setting_row(
                 "Branch prefix",
-                "Worktree branches are named <prefix>/<slug>.",
+                "",
                 self.text_field(Field::BranchPrefix),
                 p,
             ))
             .child(self.setting_row(
                 "Location",
-                "Where worktrees are created.",
+                "",
                 self.path_link("wt-dir", dir, p, cx),
                 p,
             ))
@@ -1018,13 +1034,13 @@ impl SettingsView {
             )
             .child(self.setting_row(
                 "Settings file",
-                "Everything here is stored in config.toml; edit it directly if you prefer.",
+                "",
                 self.path_link("cfg", config_file, p, cx),
                 p,
             ))
             .child(self.setting_row(
                 "Data",
-                "Threads, events and logs.",
+                "",
                 self.path_link("home", paths.home.clone(), p, cx),
                 p,
             ))
@@ -1098,12 +1114,14 @@ impl SettingsView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(selectable(label.to_owned())),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child(selectable(hint.to_owned())),
-                    ),
+                    .when(!hint.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted_foreground)
+                                .child(selectable(hint.to_owned())),
+                        )
+                    }),
             )
             .child(div().flex_shrink_0().child(control))
             .into_any_element()
@@ -1165,6 +1183,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.section != Section::Machines {
+            // New ones may ask only while somebody looks at that page.
+            self.machines = None;
+        }
         match self.section {
             Section::Appearance => self.appearance(p, window, cx),
             Section::Agents => self.agents_page(p, window, cx),
@@ -1176,7 +1198,7 @@ impl SettingsView {
             Section::Shortcuts => self.shortcuts_page(p, cx),
             Section::Usage => self.usage_page(p, window, cx),
             Section::Web => self.web_page(p, cx),
-            Section::Computers => self.computers_page(p, window, cx),
+            Section::Machines => self.machines_page(p, window, cx),
             Section::About => self.about(p, cx),
         }
     }

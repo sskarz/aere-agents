@@ -378,6 +378,93 @@ fn a_command_is_said_in_plain_words() {
     }
 }
 
+/// Its first line, quotes, comment or wrapper once hid that a command deletes, and others only looked as if they did. (Aere Browser has the
+/// same rows: `AgentStepLineUnitTests`.)
+#[test]
+fn a_command_is_read_as_a_shell_reads_it() {
+    for (line, expected) in [
+        ("ls\nrm -rf build", "Listing files and deleting build"),
+        (
+            &format!("echo {}; rm -rf build", "a".repeat(300)),
+            "Printing a message and deleting build",
+        ),
+        (
+            "ls && \\\n  rm -rf build",
+            "Listing files and deleting build",
+        ),
+        ("cd x && \\\n  npm test", "Running the tests"),
+        ("ls\r\nrm a", "Listing files and deleting a"),
+        (
+            "cat > a.sh <<'EOF'\nrm x\nEOF\nrm c",
+            "Writing a.sh and deleting c",
+        ),
+        ("cat > a.sh <<'EOF'\nrm x\nEOF", "Writing a.sh"),
+        ("x=$((1<<3))\nrm a", "Deleting a"),
+        ("((a << 2)); rm a", "Deleting a"),
+        ("git log clean -5", "Reading the history"),
+        ("git checkout -b clean --track o/x", "Switching branches"),
+        ("git commit -m clean -a", "Saving a commit"),
+        ("git clean -n", "Running git clean"),
+        ("git clean -fd", "Deleting files"),
+        ("git rm --cached old.txt", "Running git rm"),
+        ("git -C repo rm old.txt", "Deleting old.txt"),
+        ("ls | xargs grep rm", "Listing files"),
+        ("ls | xargs -n 1 rm", "Listing files and deleting files"),
+        ("find . -name '-delete'", "Finding files"),
+        ("find . -name '*.o' -delete", "Deleting files"),
+        ("# don't keep it\nrm -rf build", "Deleting build"),
+        ("ls # and then; rm b", "Listing files"),
+        ("rm a.txt # the old one", "Deleting a.txt"),
+        ("sudo -u me rm a", "Deleting a"),
+        ("env -i rm a", "Deleting a"),
+        ("timeout 10 rm a", "Deleting a"),
+        ("if rm a; then ls; fi", "Deleting a"),
+        ("command -v rm", "Looking up a program"),
+        ("cd a && bash -c 'rm -rf b'", "Deleting b"),
+        ("bash -e -c 'rm b'", "Deleting b"),
+        ("sh -c \"rm a\" && ls", "Deleting a"),
+        ("echo \"$(rm a)\"", "Printing a message and deleting a"),
+        ("echo `rm a`", "Printing a message and deleting a"),
+        ("echo '$(rm a)'", "Printing a message"),
+        (
+            "find . -exec sh -c 'rm \"$1\"' _ {} \\;",
+            "Finding files and deleting files",
+        ),
+        ("tar -C x -xf a", "Unpacking files"),
+        ("tar czf x.tgz a", "Packing files"),
+        ("python tool.py -c conf.yaml", "Running tool.py"),
+        ("rm {a,b}.txt", "Deleting files"),
+        ("rm a?.txt", "Deleting files"),
+        ("open 'example.com/cb?token=abc123'", "Opening cb"),
+    ] {
+        assert_eq!(shell(line), expected, "{line}");
+    }
+}
+
+#[test]
+fn an_address_ends_where_it_ends() {
+    for (address, expected) in [
+        ("https://a.com/x?fields=a,b&key=SECRET", "a.com/x"),
+        ("https://a.com/x?r='a'&key=SECRET", "a.com/x"),
+        (
+            "https://web.archive.org/web/https://user:pw@site.com/a",
+            "web.archive.org/web/…",
+        ),
+        ("https://a.com/go%3Fkey%3Dabc1", "a.com/…"),
+        ("https://user:pa/ss@host/x", "a page"),
+        ("postgres://u:p,w@h/db", "h/db"),
+        (
+            "https://www.npmjs.com/package/@types/node",
+            "npmjs.com/package/@types/node",
+        ),
+        ("(https://a.com/x),", "(a.com/x),"),
+    ] {
+        let input = json!({ "description": format!("Fetch {address} now") });
+        let said = said(Kind::Command, "Bash", "", input);
+        assert_eq!(said, format!("Fetching {expected} now"));
+    }
+}
+
 #[test]
 fn an_agents_own_sentence_goes_on() {
     for (own, expected) in [
@@ -406,6 +493,11 @@ fn an_agents_own_sentence_goes_on() {
         ("List files", "Listing files and deleting build"),
         ("Tidy", "Tidy and deleting build"),
         ("Remove the old build", "Removing the old build"),
+        ("Clean the build folder", "Cleaning the build folder"),
+        (
+            "Check that the tree is clean",
+            "Checking that the tree is clean and deleting build",
+        ),
         (&long, "and deleting build"),
     ] {
         let input = json!({ "description": own, "command": "ls; rm -rf build" });

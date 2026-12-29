@@ -110,6 +110,8 @@ pub struct ThreadModel {
     /// The turns before those the snapshot carried: each one's message and
     /// the start of its reply. See [`Self::not_loaded`].
     pub outline: Vec<loft_protocol::TurnOutline>,
+    /// Items of earlier pages that changed before their page came.
+    pub early: std::collections::HashMap<loft_protocol::ItemId, Item>,
 }
 
 impl ThreadModel {
@@ -135,6 +137,7 @@ impl ThreadModel {
                     queue,
                     older,
                     outline,
+                    early: Default::default(),
                 })
             }
             _ => None,
@@ -178,7 +181,8 @@ impl ThreadModel {
             | Event::ThreadDeleted { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
-            | Event::NotesChanged { .. } => return false,
+            | Event::NotesChanged { .. }
+            | Event::ArtifactsChanged { .. } => return false,
         }
         true
     }
@@ -210,16 +214,37 @@ impl ThreadModel {
     }
 
     fn upsert_item(&mut self, item: Item) {
+        let first = self.first_ordinal();
         match self.items.iter_mut().find(|i| i.id == item.id) {
             Some(existing) => {
                 // Keep locally streamed text if the event snapshot is older.
                 *existing = item;
+            }
+            // It comes with its page. Here it would say that all after it is here too.
+            None if self.older
+                && item.parent_id.is_none()
+                && first.is_some_and(|at| item.ordinal < at) =>
+            {
+                self.early.insert(item.id.clone(), item);
             }
             None => {
                 let pos = self.items.partition_point(|i| i.ordinal <= item.ordinal);
                 self.items.insert(pos, item);
             }
         }
+    }
+
+    /// A page of earlier items, as they are by now: what changed while the
+    /// page was on its way is newer than what it brings.
+    pub fn brought_up_to_date(&mut self, mut page: Vec<Item>) -> Vec<Item> {
+        for item in &mut page {
+            if let Some(newer) = self.early.remove(&item.id)
+                && newer.updated_at_ms >= item.updated_at_ms
+            {
+                *item = newer;
+            }
+        }
+        page
     }
 
     /// Take in items fetched apart from the snapshot (earlier turns, a
@@ -356,6 +381,7 @@ mod tests {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -363,6 +389,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         };
         let item = Item {
             id: ItemId::new(),
@@ -411,6 +438,39 @@ mod tests {
         assert_eq!(m.items[1].id, id);
         assert!(matches!(&m.items[1].body, ItemBody::AssistantMessage { text } if text == "now"));
         assert_eq!(m.first_ordinal(), Some(3));
+    }
+
+    #[test]
+    fn an_item_of_a_page_that_isnt_here_waits_for_its_page() {
+        let (mut m, id) = model_with_item("hello");
+        let mut item = m.items[0].clone();
+        assert_eq!(item.id, id);
+        m.items[0].ordinal = 10;
+        m.older = true;
+        let mut hears = |m: &mut ThreadModel, name: &str, ordinal: u64| {
+            item.id = loft_protocol::ItemId(name.into());
+            item.ordinal = ordinal;
+            m.upsert_item(item.clone());
+        };
+        hears(&mut m, "above", 5);
+        hears(&mut m, "below", 11);
+        let ids = |m: &ThreadModel| m.items.iter().map(|i| i.ordinal).collect::<Vec<_>>();
+        assert_eq!(ids(&m), [10, 11]);
+        // The page was read before it changed, or after.
+        for (read_at, stays) in [(40, 50), (50, 50), (60, 60)] {
+            let mut item = m.items[0].clone();
+            (item.id, item.ordinal) = (loft_protocol::ItemId("card".into()), 7);
+            item.updated_at_ms = 50;
+            m.upsert_item(item.clone());
+            item.updated_at_ms = read_at;
+            let page = m.brought_up_to_date(vec![item]);
+            assert_eq!(page[0].updated_at_ms, stays);
+            assert_eq!(m.early.len(), 1);
+        }
+        // Nothing is missing any more.
+        m.older = false;
+        hears(&mut m, "above", 5);
+        assert_eq!(ids(&m), [5, 10, 11]);
     }
 
     #[test]

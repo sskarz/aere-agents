@@ -15,8 +15,8 @@ fn scratch_paths(dir: &std::path::Path) -> Paths {
     paths
 }
 
-struct Fixture {
-    core: Arc<Core>,
+pub(crate) struct Fixture {
+    pub(crate) core: Arc<Core>,
     _dir: tempfile::TempDir,
     db: PathBuf,
 }
@@ -478,6 +478,105 @@ async fn question_answers_reach_the_agent_and_stay_on_record() {
 }
 
 #[tokio::test]
+async fn a_message_answers_the_question_that_is_open() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    answers_with_a_message(&f, &thread.id).await;
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = f.core.handle(Request::CreateChat { harness }).await;
+    let Response::Thread { thread } = chat.unwrap() else {
+        panic!()
+    };
+    assert_eq!(thread.role, None);
+    answers_with_a_message(&f, &thread.id).await;
+}
+
+async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
+    let says = |text: &str, attachments| Request::Enqueue {
+        thread_id: id.clone(),
+        text: text.into(),
+        attachments,
+        typed: true,
+    };
+    let is_asked =
+        |t: &Thread, _: &[loft_protocol::Turn]| t.status == ThreadStatus::WaitingApproval;
+    f.core.handle(says("one question", vec![])).await.unwrap();
+    wait_for(&f.core, id, is_asked).await;
+    // A command isn't meant for it, nor what a button says for the person.
+    f.core.handle(says("/compact", vec![])).await.unwrap();
+    let mut button = says("Review the changes", vec![]);
+    if let Request::Enqueue { typed, .. } = &mut button {
+        *typed = false;
+    }
+    f.core.handle(button).await.unwrap();
+    let requests = thread_snapshot(&f.core, id).3;
+    assert_eq!(requests[0].status, RequestStatus::Open);
+
+    f.core.handle(says("Neither", vec![])).await.unwrap();
+    let (_, _, items, requests) = thread_snapshot(&f.core, id);
+    assert_eq!(requests[0].status, RequestStatus::Resolved);
+    let reply = requests[0].reply.as_ref().expect("an answer");
+    assert_eq!(reply.answers[0].answers, ["Neither"]);
+    let is_message =
+        |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Neither");
+    assert!(!items.iter().any(is_message), "said once");
+    wait_for(&f.core, id, |t, turns| {
+        turns.len() == 3 && turn_done(t, turns)
+    })
+    .await;
+    assert!(!thread_snapshot(&f.core, id).2.iter().any(is_message));
+}
+
+/// An answer is words: its files are a message beside it.
+#[tokio::test]
+async fn files_with_an_answer_are_not_lost() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = f.core.handle(Request::CreateChat { harness }).await;
+    let Response::Thread { thread: chat } = chat.unwrap() else {
+        panic!()
+    };
+    for id in [&thread.id, &chat.id] {
+        its_files_come_beside_it(&f, id).await;
+    }
+}
+
+async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
+    let says = |text: &str, attachments| Request::Enqueue {
+        thread_id: id.clone(),
+        text: text.into(),
+        attachments,
+        typed: true,
+    };
+    f.core.handle(says("one question", vec![])).await.unwrap();
+    wait_for(&f.core, id, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    let file = f._dir.path().join("notes.txt");
+    std::fs::write(&file, "one").unwrap();
+    let file = loft_protocol::Attachment {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        data: loft_protocol::Bytes(Vec::new()),
+        path: Some(file.to_string_lossy().into_owned()),
+    };
+    f.core.handle(says("Neither", vec![file])).await.unwrap();
+    let requests = thread_snapshot(&f.core, id).3;
+    let reply = requests[0].reply.as_ref().expect("an answer");
+    assert_eq!(reply.answers[0].answers, ["Neither"]);
+    let is_beside = |i: &Item| matches!(&i.body, ItemBody::UserMessage { attachments, .. } if attachments.len() == 1);
+    loop {
+        let (_, _, items, _) = thread_snapshot(&f.core, id);
+        if items.iter().any(is_beside) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn approving_a_plan_leaves_read_only_mode() {
     let f = fixture();
     let thread = new_thread(&f.core, f._dir.path()).await;
@@ -578,6 +677,163 @@ async fn failed_turn_records_error_item() {
             .iter()
             .any(|i| matches!(i.body, ItemBody::Error { .. }))
     );
+}
+
+/// What its agent left running goes on, so it isn't called failed before that
+/// is over. If the daemon ends first, it is one all the same.
+#[tokio::test]
+async fn a_failed_thread_whose_agent_goes_on_fails_later() {
+    for ends in ["by itself", "with its agent", "with the daemon"] {
+        let f = fixture();
+        let thread = new_thread(&f.core, f._dir.path()).await;
+        let mut events = f.core.subscribe();
+        let quick = ends == "by itself";
+        let send = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: format!("bgagents {} fail", if quick { "quick" } else { "" }),
+            attachments: vec![],
+        };
+        f.core.handle(send).await.unwrap();
+        wait_for(&f.core, &thread.id, turn_done).await;
+        match ends {
+            "by itself" => {}
+            "with its agent" => f.core.stop_thread_actor(&thread.id).await.unwrap(),
+            _ => {
+                wait_for(&f.core, &thread.id, |t, _| t.is_waiting()).await;
+                f.core.recover().unwrap();
+                let status = f.core.load_thread(&thread.id).unwrap().status;
+                assert_eq!(status, ThreadStatus::Error, "{ends}");
+            }
+        }
+        wait_for(&f.core, &thread.id, |t, _| t.status == ThreadStatus::Error).await;
+        while let Ok(event) = events.try_recv() {
+            if let BusMsg::Event(event) = event
+                && let Event::ThreadUpdated { thread } = &event.event
+            {
+                let is_failed = thread.status == ThreadStatus::Error;
+                assert!(!is_failed || thread.waiting_on.is_empty(), "{ends}");
+            }
+        }
+    }
+}
+
+/// The lists show a failed thread as one, from the end of that turn until the
+/// next begins, also after a restart.
+#[tokio::test]
+async fn a_thread_whose_turn_failed_says_so() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let mut events = f.core.subscribe();
+    let send = async |text: &str, turns: usize| {
+        let before = thread_snapshot(&f.core, &thread.id).0.status;
+        let text = text.into();
+        let send = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text,
+            attachments: vec![],
+        };
+        f.core.handle(send).await.unwrap();
+        wait_for(&f.core, &thread.id, |_, all| {
+            all.len() == turns && all.iter().all(|t| t.status.is_terminal())
+        })
+        .await;
+        before
+    };
+    let status = || f.core.load_thread(&thread.id).unwrap().status;
+    assert_eq!(send("please fail", 1).await, ThreadStatus::Idle);
+    assert_eq!(status(), ThreadStatus::Error);
+    f.core.stop_thread_actor(&thread.id).await.unwrap();
+    f.core.recover().unwrap();
+    assert_eq!(status(), ThreadStatus::Error);
+    // Nor does it forget that with the first thing it is asked.
+    let mode = Request::SetPermissionMode {
+        thread_id: thread.id.clone(),
+        mode: Some(PermissionMode::AskAll),
+        id: None,
+        agent: None,
+    };
+    f.core.handle(mode).await.unwrap();
+    f.core.stop_thread_actor(&thread.id).await.unwrap();
+    assert_eq!(status(), ThreadStatus::Error);
+    assert_eq!(send("and now", 2).await, ThreadStatus::Error);
+    assert_eq!(status(), ThreadStatus::Idle);
+    // Never idle first, which would be told as done.
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let BusMsg::Event(event) = event
+            && let Event::ThreadUpdated { thread } = &event.event
+            && seen.last() != Some(&thread.status)
+        {
+            seen.push(thread.status);
+        }
+    }
+    use ThreadStatus::{Error, Idle, Running};
+    let first = seen.iter().position(|status| *status == Running);
+    let seen = seen.split_off(first.unwrap());
+    assert_eq!(seen, [Running, Error, Running, Idle]);
+}
+
+/// What the person sees to in a failed thread doesn't undo that it failed, and
+/// one that is put away waits for nobody.
+#[tokio::test]
+async fn a_failed_thread_is_one_again_once_it_was_answered() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let fail = async || {
+        let fail = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "please fail".into(),
+            attachments: vec![],
+        };
+        f.core.handle(fail).await.unwrap();
+        let turns = thread_snapshot(&f.core, &thread.id).1.len();
+        wait_for(&f.core, &thread.id, |_, all| {
+            all.len() == turns && turn_done(&thread, all)
+        })
+        .await;
+    };
+    fail().await;
+    let is = async |status: ThreadStatus, waits: bool| {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == status && t.waits_for_person == waits
+        })
+        .await;
+    };
+    is(ThreadStatus::Error, true).await;
+    let handle = f.core.thread_handle(&thread.id).unwrap();
+    for reason in [Some("Sign in".to_owned()), None] {
+        let status = match reason {
+            Some(_) => ThreadStatus::WaitingApproval,
+            None => ThreadStatus::Error,
+        };
+        handle.send(ThreadCmd::Handover { reason }).unwrap();
+        is(status, true).await;
+    }
+    let ask = || {
+        let title = "delete the automation “x”".into();
+        f.core.ask_agent(&thread.id, title, "because".into())
+    };
+    let answer = answer_agent(&f.core, &thread.id, DecisionKind::Deny);
+    tokio::join!(ask(), answer).0.unwrap_err();
+    is(ThreadStatus::Error, true).await;
+    // One whose question goes with its agent, and one put away with a question.
+    let ends = async {
+        is(ThreadStatus::WaitingApproval, true).await;
+        f.core.stop_thread_actor(&thread.id).await.unwrap();
+    };
+    tokio::join!(ask(), ends).0.unwrap_err();
+    is(ThreadStatus::Error, true).await;
+    fail().await;
+    let put_away = async {
+        is(ThreadStatus::WaitingApproval, true).await;
+        let archive = Request::ArchiveThread {
+            thread_id: thread.id.clone(),
+            force: true,
+        };
+        f.core.handle(archive).await.unwrap();
+    };
+    tokio::join!(ask(), put_away).0.unwrap_err();
+    is(ThreadStatus::Archived, false).await;
 }
 
 #[tokio::test]
@@ -3092,6 +3348,7 @@ async fn enqueue(core: &Arc<Core>, id: &ThreadId, text: &str) {
         thread_id: id.clone(),
         text: text.into(),
         attachments: vec![],
+        typed: true,
     })
     .await
     .unwrap();
@@ -3321,6 +3578,14 @@ async fn a_limit_stop_shows_on_the_thread_and_carries_on_at_the_reset() {
     let resets = limit.resets_at_ms.unwrap();
     assert!((before + 3_600_000..=now_ms() + 3_600_000).contains(&resets));
     assert!(!limit.resume, "off unless asked for");
+
+    // Failed, for whoever has to see to it, unless it goes on by itself.
+    let is = async |status| wait_for(&f.core, &thread.id, |t, _| t.status == status).await;
+    is(ThreadStatus::Error).await;
+    resume(true).await.unwrap();
+    is(ThreadStatus::Idle).await;
+    resume(false).await.unwrap();
+    is(ThreadStatus::Error).await;
 
     // Before the reset nothing happens; after it (and a margin) it goes on.
     resume(true).await.unwrap();
@@ -4795,6 +5060,215 @@ async fn plan_limits_caches_until_refreshed() {
     assert_eq!(err.code, ErrorCode::Unsupported);
 }
 
+/// However many ask at once, or how often it fails: one of its programs runs.
+/// And none of an agent that is turned off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_started_once_for_its_limits() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::task::Poll;
+
+    #[derive(Clone)]
+    struct Held {
+        calls: Arc<AtomicU32>,
+        go: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Harness for Held {
+        fn id(&self) -> HarnessId {
+            HarnessId(HarnessId::CODEX.into())
+        }
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            Default::default()
+        }
+        fn open_session(
+            &self,
+            _cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            anyhow::bail!("unused")
+        }
+        fn plan_limits(
+            &self,
+            _env: &HashMap<String, String>,
+            _binary: Option<PathBuf>,
+        ) -> anyhow::Result<Option<serde_json::Value>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            drop(tokio::runtime::Handle::current().block_on(self.go.acquire())?);
+            anyhow::bail!("nobody answers")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = Held {
+        calls: Arc::default(),
+        go: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let core = |name: &str, options| {
+        let store = Store::open(&dir.path().join(name)).unwrap();
+        Core::new(store, vec![Arc::new(held.clone())], options)
+    };
+    let ask = Request::PlanLimits {
+        harness: HarnessId(HarnessId::CODEX.into()),
+        refresh: false,
+    };
+
+    let mut off = CoreOptions::default();
+    off.config.harness.codex.enabled = false;
+    let err = core("off", off).handle(ask.clone()).await.unwrap_err();
+    assert_eq!(err.message, "this agent is turned off");
+    assert_eq!(held.calls.load(Ordering::SeqCst), 0);
+
+    let core = core("on", CoreOptions::default());
+    let mut asked: Vec<_> = (0..3).map(|_| Box::pin(core.handle(ask.clone()))).collect();
+    // All of them wait, on the program or on each other, before it ends.
+    while held.calls.load(Ordering::SeqCst) == 0 {
+        for one in &mut asked {
+            let once = |cx: &mut std::task::Context<'_>| Poll::Ready(one.as_mut().poll(cx));
+            assert!(std::future::poll_fn(once).await.is_pending());
+        }
+        tokio::task::yield_now().await;
+    }
+    held.go.add_permits(1);
+    for one in asked {
+        let err = one.await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Harness);
+    }
+    assert_eq!(held.calls.load(Ordering::SeqCst), 1);
+
+    // Its turn lasts as long as the program, also when nobody waits for it.
+    held.go.forget_permits(1);
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let mut left = Box::pin(core.handle(ask));
+    while held.calls.load(Ordering::SeqCst) == 1 {
+        let once = |cx: &mut std::task::Context<'_>| Poll::Ready(left.as_mut().poll(cx));
+        assert!(std::future::poll_fn(once).await.is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(left);
+    let mut next = Box::pin(core.plan_use.start(&codex));
+    let once = |cx: &mut std::task::Context<'_>| Poll::Ready(next.as_mut().poll(cx));
+    assert!(std::future::poll_fn(once).await.is_pending());
+    held.go.add_permits(1);
+    next.await;
+}
+
+#[tokio::test]
+async fn nothing_is_kept_of_an_agent_that_doesn_t_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Store::open(&dir.path().join("db")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions::default(),
+    );
+    let ask = Request::PlanLimits {
+        harness: HarnessId("nobody".into()),
+        refresh: true,
+    };
+    let err = core.handle(ask).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(lock(&core.plan_limits).is_empty());
+}
+
+/// The fake agent, as several.
+struct Named(&'static str);
+
+impl Harness for Named {
+    fn id(&self) -> HarnessId {
+        HarnessId(self.0.into())
+    }
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        FakeHarness.capabilities()
+    }
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        FakeHarness.open_session(cfg)
+    }
+}
+
+#[tokio::test]
+async fn a_whole_chat_s_count_is_kept_only_of_a_chat_one_agent_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents = [HarnessId::FAKE, "other"].map(|id| Arc::new(Named(id)) as Arc<dyn Harness>);
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        agents.into(),
+        CoreOptions::default(),
+    );
+    // The first message's agent, what it says it used, and the whole count kept of that.
+    use serde_json::json;
+    let says = |reply: u64, whole: u64| {
+        let whole = json!({ "tokens": { "total": whole }, "cost_usd": 0.5 });
+        format!(
+            "used:{}",
+            json!({ "reply": { "total": reply }, "whole": whole })
+        )
+    };
+    let nothing = "hello".to_owned();
+    for (name, turns) in [
+        (
+            "one agent",
+            vec![
+                (HarnessId::FAKE, says(5, 5), Some(5)),
+                (HarnessId::FAKE, says(6, 11), Some(11)),
+            ],
+        ),
+        (
+            "a silent one first",
+            vec![
+                ("other", nothing.clone(), None),
+                (HarnessId::FAKE, says(5, 5), None),
+            ],
+        ),
+        (
+            "a silent one between",
+            vec![
+                (HarnessId::FAKE, says(5, 5), Some(5)),
+                ("other", nothing.clone(), None),
+                (HarnessId::FAKE, says(6, 11), None),
+                (HarnessId::FAKE, says(6, 17), None),
+            ],
+        ),
+    ] {
+        let thread = new_thread(&core, dir.path()).await.id;
+        for (nth, (agent, text, kept)) in turns.into_iter().enumerate() {
+            let harness = HarnessId(agent.into());
+            if thread_snapshot(&core, &thread).0.harness != harness {
+                let to = Request::SetThreadHarness {
+                    thread_id: thread.clone(),
+                    harness,
+                    model: None,
+                    effort: None,
+                };
+                core.handle(to).await.unwrap();
+            }
+            let send = Request::SendMessage {
+                thread_id: thread.clone(),
+                text,
+                attachments: vec![],
+            };
+            core.handle(send).await.unwrap();
+            wait_for(&core, &thread, |t, turns| {
+                turns.len() == nth + 1 && turn_done(t, turns)
+            })
+            .await;
+            let (now, turns, ..) = thread_snapshot(&core, &thread);
+            let used = loft_protocol::ChatUse::of(&turns);
+            assert_eq!(
+                used.whole.map(|tokens| tokens.total),
+                kept,
+                "{name}, turn {nth}"
+            );
+            assert_eq!(used.cost_usd, kept.map(|_| 0.5), "{name}, turn {nth}");
+            if kept.is_some() {
+                let usage = turns.last().unwrap().usage.as_ref().unwrap();
+                let of = &usage.whole.as_ref().unwrap().conversation;
+                assert!(of.is_some() && *of == now.native_session_id, "{of:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_models_caches_until_refreshed() {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -6113,141 +6587,6 @@ async fn verify_checks_and_hunk_patch() {
     assert_eq!(err.code, ErrorCode::BadRequest);
 }
 
-/// The stand-in agent's model at a dollar a token, as fetched at `at_ms`.
-fn fake_prices(at_ms: i64) -> loft_config::pricing::Catalog {
-    use loft_config::pricing::{Catalog, CatalogPrice, Price};
-    let price = Price {
-        input: 1e6,
-        output: 1e6,
-        cache_read: 1e6,
-        cache_write: 1e6,
-    };
-    let above = vec![];
-    Catalog {
-        fetched_at_ms: at_ms,
-        models: [("fake-model".to_owned(), CatalogPrice { price, above })].into(),
-    }
-}
-
-/// A core whose settings are in `dir`, and which fetches prices with `fetch`.
-fn core_with_prices(dir: &std::path::Path, fetch: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
-    Core::new(
-        Store::open(&dir.join("db.sqlite")).unwrap(),
-        vec![Arc::new(FakeHarness)],
-        CoreOptions {
-            paths: Some(scratch_paths(dir)),
-            fetch_prices: Some(Arc::new(move |url| {
-                assert_eq!(url, loft_config::UsageConfig::default().price_catalog);
-                fetch();
-                Ok(fake_prices(loft_store::now_ms()))
-            })),
-            ..Default::default()
-        },
-    )
-}
-
-/// One turn with something to price.
-async fn priced_turn(core: &Arc<Core>, dir: &std::path::Path) {
-    let thread_id = new_thread(core, dir).await.id;
-    core.handle(Request::SendMessage {
-        thread_id: thread_id.clone(),
-        text: "hello".into(),
-        attachments: vec![],
-    })
-    .await
-    .unwrap();
-    wait_for(core, &thread_id, turn_done).await;
-}
-
-/// The cost in a usage report; `None`: nothing in it has a price.
-async fn reported_cost(core: &Arc<Core>) -> Option<f64> {
-    let report = Request::UsageReport {
-        utc_offset_min: 0,
-        from_day: None,
-        to_day: None,
-    };
-    match core.handle(report).await.unwrap() {
-        Response::Json { value } => value["total"]["cost"].as_f64(),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Model prices come from the internet: only when a report is asked for that
-/// has something to price, once however many ask, never once turned off.
-#[tokio::test]
-async fn prices_are_fetched_only_to_be_shown() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let dir = tempfile::tempdir().unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    // The fetch goes on once `go_on` is dropped.
-    let (go_on, wait) = std::sync::mpsc::channel::<()>();
-    let wait = std::sync::Mutex::new(wait);
-    let core = core_with_prices(dir.path(), {
-        let asked = asked.clone();
-        move || {
-            asked.fetch_add(1, Ordering::SeqCst);
-            let _ = wait.lock().unwrap().recv();
-        }
-    });
-    let configure = async |text: &str| {
-        std::fs::write(dir.path().join("private/config.toml"), text).unwrap();
-        core.handle(Request::ReloadConfig).await.unwrap();
-    };
-
-    reported_cost(&core).await;
-    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing to price");
-
-    priced_turn(&core, dir.path()).await;
-    assert_eq!(asked.load(Ordering::SeqCst), 0, "nobody looked at them");
-
-    configure("[usage]\nprice_catalog = \" \"\n").await;
-    assert_eq!(reported_cost(&core).await, None);
-    assert_eq!(asked.load(Ordering::SeqCst), 0, "turned off");
-
-    // Two at once: one asks, both wait for it, and both use its prices.
-    configure("").await;
-    let release = async {
-        while asked.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        drop(go_on);
-    };
-    let (one, two, ()) = tokio::join!(reported_cost(&core), reported_cost(&core), release);
-    assert!(one.is_some_and(|cost| cost > 10.), "{one:?}");
-    assert_eq!(two, one);
-    assert_eq!(reported_cost(&core).await, one);
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-
-    // Turned off again: those fetched before aren't used either.
-    configure("[usage]\nprice_catalog = \"\"\n").await;
-    assert_eq!(reported_cost(&core).await, None);
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-}
-
-/// Prices kept from before are used as they are for a day.
-#[tokio::test]
-async fn prices_are_fetched_again_after_a_day() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    const HOUR: i64 = 60 * 60 * 1000;
-    // Too old, or from a clock that was ahead.
-    for old in [25, -25] {
-        let dir = tempfile::tempdir().unwrap();
-        let asked = Arc::new(AtomicUsize::new(0));
-        let core = core_with_prices(dir.path(), {
-            let asked = asked.clone();
-            move || {
-                asked.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-        priced_turn(&core, dir.path()).await;
-        for (hours, fetches) in [(23, 0), (old, 1)] {
-            core.set_price_catalog(fake_prices(loft_store::now_ms() - hours * HOUR));
-            assert!(reported_cost(&core).await.is_some());
-            assert_eq!(asked.load(Ordering::SeqCst), fetches, "{hours} hours old");
-        }
-    }
-}
-
 #[tokio::test]
 async fn workspace_snapshot_dedupes_commands_and_indexed_item_pages_match() {
     let f = fixture();
@@ -6567,6 +6906,16 @@ impl Harness for PlayedHarness {
         finder.found()
     }
 
+    /// Its program is a text, which says whether it does.
+    fn starts(
+        &self,
+        _env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let text = std::fs::read_to_string(binary)?;
+        anyhow::ensure!(!text.contains("broken"), "It says: {text}");
+        Ok(())
+    }
     fn open_session(
         &self,
         cfg: loft_harness::SessionConfig,
@@ -6645,6 +6994,17 @@ impl PlayedSession {
         for event in events {
             self.ends.emit(event);
         }
+    }
+
+    /// The thread leaves the agent alone: `why`.
+    async fn stays(&mut self, why: &str) {
+        self.stays_past(NOTHING_HAPPENS, why).await;
+    }
+
+    /// The same, well after `time`.
+    async fn stays_past(&mut self, time: Duration, why: &str) {
+        let told = tokio::time::timeout(3 * time / 2, self.command()).await;
+        assert!(told.is_err(), "it was told something, but {why}");
     }
 
     /// The thread ends the agent, having nothing for it to do.
@@ -6826,6 +7186,9 @@ const SOON: Duration = Duration::from_millis(1);
 /// more than `SOON`; a computer too slow for it hides a fault, it doesn't
 /// make one up.
 const NOTHING_HAPPENS: Duration = Duration::from_millis(50);
+/// Ended a while after there is nothing to do: a test on a slow computer does
+/// something about it before.
+const LATER: Duration = Duration::from_secs(2);
 
 #[tokio::test]
 async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_message() {
@@ -6854,6 +7217,177 @@ async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_messa
     assert_eq!(second.cfg.resume.as_deref(), Some("S"));
     assert_eq!(second.turn(vec![]).await.text, "second");
     second.is_ended().await;
+}
+
+/// A chat whose agent is a file that can be replaced.
+struct Versioned {
+    p: Played,
+    program: std::path::PathBuf,
+    _bin: tempfile::TempDir,
+}
+
+impl Versioned {
+    /// Its agent has said something, and has nothing to do since.
+    async fn new(rest: Duration) -> (Self, PlayedSession) {
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("codex");
+        std::fs::write(&program, "one").unwrap();
+        let mut p = Played::new(rest, |o| {
+            o.version_wait = SOON;
+            o.word_wait = LATER;
+            o.config.harness.codex.path = program.to_string_lossy().into_owned();
+        })
+        .await;
+        p.send("first").await;
+        let mut first = p.session().await;
+        first.ready("S");
+        first.turn(vec![]).await;
+        p.until(turn_done).await;
+        let _bin = bin;
+        (Self { p, program, _bin }, first)
+    }
+
+    /// Another one is put in its place, as an installer does.
+    fn replace(&self, text: &str) {
+        let next = self.program.with_extension("next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, &self.program).unwrap();
+    }
+
+    /// What the person is told of it.
+    async fn error(&self) -> Option<String> {
+        let codex = HarnessId(HarnessId::CODEX.into());
+        match self.p.core.probe_harness(&codex).await.unwrap() {
+            Response::HarnessStatus { status } => status.error,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Aere was asked to update it, and has.
+    async fn updated(&self) {
+        let codex = HarnessId(HarnessId::CODEX.into());
+        self.p.core.take_new_version(&codex).await;
+    }
+
+    /// The next message starts the new one, in the same conversation.
+    async fn comes_back(&mut self) {
+        self.p.send("next").await;
+        let mut next = self.p.session().await;
+        assert_eq!(next.cfg.resume.as_deref(), Some("S"));
+        assert_eq!(next.turn(vec![]).await.text, "next");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_with_nothing_to_do_takes_its_agents_new_version() {
+    let (mut v, mut first) = Versioned::new(NEVER).await;
+    v.updated().await;
+    first.stays("it is the same one").await;
+    v.replace("another");
+    v.updated().await;
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+#[tokio::test]
+async fn one_at_work_takes_the_new_version_once_it_is_done() {
+    use loft_harness::HarnessEvent;
+    let (mut v, mut first) = Versioned::new(NEVER).await;
+    first.says(vec![HarnessEvent::BackgroundTasks(vec![
+        "npm start".into(),
+    ])]);
+    v.p.until(|t, _| !t.waiting_on.is_empty()).await;
+    v.replace("another");
+    v.updated().await;
+    first.stays("a command runs").await;
+    first.says(vec![HarnessEvent::BackgroundTasks(vec![])]);
+    first.stays("it may have something to say about it").await;
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+/// The agent updated itself, or somebody did in a terminal: nobody says so.
+#[tokio::test]
+async fn a_new_version_nobody_told_of_is_seen_with_the_next_message() {
+    let (mut v, mut first) = Versioned::new(NEVER).await;
+    first.stays("it is the same one").await;
+    v.replace("another");
+    first.stays("nothing has happened in the chat").await;
+    // Nobody knows yet whether the new one starts.
+    v.p.send("second").await;
+    assert_eq!(first.turn(vec![]).await.text, "second");
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+/// Also when the agent would have been ended for having had nothing to do:
+/// the chat would come back as one that doesn't start.
+#[tokio::test]
+async fn a_version_that_does_not_start_takes_no_chat_along() {
+    let (mut v, mut first) = Versioned::new(LATER).await;
+    // (What is known of it is kept for a while.)
+    v.error().await;
+    v.replace("broken");
+    v.updated().await;
+    first.stays_past(LATER, "the new one is broken").await;
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let why = v.error().await.unwrap();
+    assert!(why.contains("broken"), "{why}");
+    v.p.send("second").await;
+    assert_eq!(first.turn(vec![]).await.text, "second");
+    first.stays_past(LATER, "it still is").await;
+    v.replace("another");
+    v.updated().await;
+    assert_eq!(v.p.core.why_it_fails(&codex), None);
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+/// A program that writes to itself is another one after each start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_version_that_changes_with_every_start_is_not_tried_for_ever() {
+    let (v, mut first) = Versioned::new(NEVER).await;
+    let next = v.program.with_extension("next");
+    loft_config::write_program(&next, "#!/bin/sh\necho '# started' >> \"$0\"\n").unwrap();
+    std::fs::rename(&next, &v.program).unwrap();
+    v.p.core
+        .look_for_versions(&HarnessId(HarnessId::CODEX.into()));
+    let starts = || {
+        let program = std::fs::read_to_string(&v.program).unwrap();
+        program.lines().filter(|line| *line == "# started").count()
+    };
+    let most = usize::from(crate::agent_versions::MOST_CHANGES);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while starts() < most {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it is tried again");
+    first
+        .stays_past(Duration::from_millis(500), "it isn't known to start")
+        .await;
+    assert_eq!(starts(), most);
+}
+
+/// Half of the new one may be there.
+#[tokio::test]
+async fn nothing_moves_while_an_agent_is_being_updated() {
+    let (mut v, mut first) = Versioned::new(LATER).await;
+    let codex = || HarnessId::CODEX.to_owned();
+    crate::lock(&v.p.core.updating).insert(codex());
+    v.replace("another");
+    first.stays_past(LATER, "it is being updated").await;
+    crate::lock(&v.p.core.updating).remove(&codex());
+    v.updated().await;
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
 }
 
 /// What it still has to do keeps it: each time the end comes only once that
@@ -8229,7 +8763,7 @@ impl Harness for HandedHarness {
 }
 
 /// A thread in a turn, and the agent's side of it.
-async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
+pub(crate) async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
     let (f, thread, ends, _) = handed_on().await;
     (f, thread, ends)
 }

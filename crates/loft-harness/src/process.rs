@@ -28,6 +28,16 @@ pub fn signal_group(pid: u32, signal: i32) -> bool {
     unsafe { libc::kill(-pid, signal) == 0 }
 }
 
+/// Ask the process `pid` alone to end, not what it started.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn ask_to_end(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) {
+        // SAFETY: kill(2) shares no memory with us.
+        unsafe { libc::kill(pid, SIGTERM) };
+    }
+}
+
 /// Windows has no process groups to signal: end the process and every
 /// process it started (`taskkill /T`); [`SIGKILL`] forces it (`/F`).
 #[cfg(windows)]

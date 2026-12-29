@@ -206,6 +206,12 @@ pub struct Thread {
     /// what came of them, and takes no message before. `Request::Interrupt` ends them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starts_again: bool,
+    /// Something in it waits for the person, whether its agent works or not:
+    /// a request, a message that is held, a browser tab they were handed, or
+    /// that its latest turn failed. The store sees to it, whatever is here,
+    /// so it goes by what the thread was last written with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_person: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +255,17 @@ pub struct Thread {
     /// Its part in its project. `None`: a chat outside projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<ThreadRole>,
+    /// What the agent of a project's thread last said it is at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<Doing>,
+}
+
+/// `Thread::doing`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Doing {
+    /// One line, in the agent's words.
+    pub text: String,
+    pub since_ms: i64,
 }
 
 /// A chat's part in its project.
@@ -274,6 +291,8 @@ pub enum ThreadRole {
 #[serde(rename_all = "snake_case")]
 pub enum StartedBy {
     Person,
+    /// The person, from the coordinator's plan (`Request::StartPlanned`).
+    Plan,
     Coordinator,
     /// An automation that an agent saved. (The person's own start theirs.)
     Automation,
@@ -314,6 +333,12 @@ impl Thread {
     pub fn is_waiting(&self) -> bool {
         (!self.waiting_on.is_empty() || self.starts_again)
             && matches!(self.status, ThreadStatus::Idle)
+    }
+
+    /// The person has to do something here before it goes on.
+    pub fn needs_person(&self) -> bool {
+        self.status == ThreadStatus::WaitingApproval
+            || (self.waits_for_person && self.status != ThreadStatus::Archived)
     }
 }
 
@@ -376,6 +401,7 @@ impl Thread {
             draft,
             waiting_on,
             starts_again,
+            waits_for_person,
             limit,
             low,
             ran_low,
@@ -387,6 +413,7 @@ impl Thread {
             handover,
             harness_sessions,
             role,
+            doing,
         } = self;
         Thread {
             id: id.clone(),
@@ -412,6 +439,7 @@ impl Thread {
             draft: draft.clone(),
             waiting_on: waiting_on.clone(),
             starts_again: *starts_again,
+            waits_for_person: *waits_for_person,
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
@@ -423,6 +451,7 @@ impl Thread {
             handover: handover.clone(),
             harness_sessions: harness_sessions.clone(),
             role: *role,
+            doing: doing.clone(),
         }
     }
 }
@@ -590,6 +619,10 @@ pub struct LeftAgent {
     pub limit: Option<LimitStop>,
     #[serde(default)]
     pub stage: LeftStage,
+    /// When the agent after it was picked last. 0: nobody waits for the
+    /// person to be done choosing, they have stopped it.
+    #[serde(default)]
+    pub picked_at_ms: i64,
 }
 
 /// How far the agent after it has come.
@@ -931,6 +964,20 @@ pub struct Turn {
     pub harness: Option<HarnessId>,
 }
 
+impl Turn {
+    /// Whether it says anything that [`ChatUse`] is made of.
+    pub fn says_use(&self) -> bool {
+        self.usage.as_ref().is_some_and(Usage::is_of_chat)
+    }
+
+    /// It is over, and an agent other than `earlier`'s did it: what that one
+    /// said the chat used isn't so any more.
+    pub fn is_by_another_than(&self, earlier: &Turn) -> bool {
+        let agents = self.harness.as_ref().zip(earlier.harness.as_ref());
+        self.status.is_terminal() && agents.is_some_and(|(now, was)| now != was)
+    }
+}
+
 /// Tokens in the agent's context, and the most it holds when it says.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextUse {
@@ -962,6 +1009,146 @@ pub struct Usage {
     pub cache_write_tokens: u64,
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<u64>,
+    /// The turn's tokens, only as the agent counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Tokens>,
+    /// The agent's own count of the whole chat, as the turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Box<ChatCount>>,
+    /// The costs are what the work would cost at API rates: the account is
+    /// on a plan that doesn't charge them, or may be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_rates: bool,
+}
+
+impl Usage {
+    /// Whether it is what [`ChatUse`] is made of.
+    pub fn is_of_chat(&self) -> bool {
+        self.reply.is_some() || self.whole.is_some()
+    }
+}
+
+/// What an agent counted for a whole chat.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatCount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// As [`Usage::at_rates`], for any part of the cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_rates: bool,
+    /// The agent's own id of the conversation this is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+}
+
+/// What tokens went to, as the agent counts them. A part it doesn't report
+/// is `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Tokens {
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_input: Option<u64>,
+    /// In place of `new_input` from an agent whose counts don't add up in a
+    /// known way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<u64>,
+    /// The most used first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelTokens>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelTokens {
+    pub name: String,
+    pub total: u64,
+}
+
+/// What an account used on one day, in all its chats.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DayTokens {
+    /// "2026-12-25".
+    pub date: String,
+    pub tokens: u64,
+}
+
+const MAX_DAYS: usize = 31;
+const MAX_DATE: usize = 10;
+
+impl DayTokens {
+    /// The last days in an agent's report about its plan, the oldest first.
+    /// Empty: it says nothing of them.
+    pub fn in_report(report: &serde_json::Value) -> Vec<Self> {
+        let days = report.get("days").cloned().unwrap_or_default();
+        let mut days: Vec<Self> = serde_json::from_value(days).unwrap_or_default();
+        // (It may come from another computer.)
+        days.retain(|day| day.date.len() <= MAX_DATE);
+        days.drain(..days.len().saturating_sub(MAX_DAYS));
+        days
+    }
+}
+
+/// What a chat used, as its agent says it. What it doesn't say is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChatUse<'a> {
+    pub reply: Option<&'a Tokens>,
+    pub whole: Option<&'a Tokens>,
+    pub cost_usd: Option<f64>,
+    /// As [`Usage::at_rates`].
+    pub at_rates: bool,
+}
+
+impl<'a> ChatUse<'a> {
+    /// Of the chat with these turns, the oldest first.
+    pub fn of(turns: &'a [Turn]) -> Self {
+        let last = turns.iter().rposition(Turn::says_use);
+        let last = last.map(|at| (&turns[at], &turns[at + 1..]));
+        let last = last.filter(|(last, later)| !later.iter().any(|t| t.is_by_another_than(last)));
+        let usage = last.and_then(|(turn, _)| turn.usage.as_ref());
+        usage.map_or_else(Self::default, Self::said)
+    }
+
+    /// As it was when a turn with this usage ended.
+    pub fn said(usage: &'a Usage) -> Self {
+        let whole = usage.whole.as_ref();
+        Self {
+            reply: usage.reply.as_ref(),
+            whole: whole.and_then(|w| w.tokens.as_ref()),
+            cost_usd: whole.and_then(|w| w.cost_usd),
+            at_rates: usage.at_rates || whole.is_some_and(|w| w.at_rates),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reply.is_none() && self.whole.is_none() && self.cost_usd.is_none()
+    }
+}
+
+/// "$1,234.56", "$0.008".
+pub fn dollars(amount: f64) -> String {
+    let digits = if amount > 0. && amount < 0.01 { 4 } else { 2 };
+    let scale = 10_u64.pow(digits);
+    // (A float too big for it, or below nothing, stays within bounds.)
+    let all = (amount * scale as f64).round() as u64;
+    let mut whole = (all / scale).to_string();
+    let count = whole.len();
+    for threes in 1..count.div_ceil(3) {
+        whole.insert(count - 3 * threes, ',');
+    }
+    let mut rest = format!("{:0width$}", all % scale, width = digits as usize);
+    while rest.len() > 2 && rest.ends_with('0') {
+        rest.pop();
+    }
+    format!("${whole}.{rest}")
 }
 
 /// An earlier turn a thread's snapshot left out, as its outline shows it.
@@ -1252,6 +1439,22 @@ impl RuntimeRequest {
             .unwrap_or_default()
     }
 
+    /// Whether a message the person writes to `harness` is the answer to this,
+    /// as typed under "something else" ([`can_be_answer`]).
+    pub fn takes_a_message(&self, harness: &HarnessId) -> bool {
+        let questions = self.questions();
+        // A field without choices may want a number, or be some tool server's
+        // (Codex refuses those forms itself).
+        let is_agents = harness.as_str() == HarnessId::CODEX || self.is_ask_person();
+        self.kind == RequestKind::Question
+            && self.status == RequestStatus::Open
+            && !questions.is_empty()
+            && questions.iter().all(|q| {
+                let takes_words = q.allow_other || q.options.is_empty();
+                takes_words && !q.secret && (is_agents || !q.options.is_empty())
+            })
+    }
+
     /// A plan request's plan, as Markdown (`detail.plan`).
     pub fn plan(&self) -> Option<&str> {
         self.detail.get("plan").and_then(|p| p.as_str())
@@ -1353,6 +1556,18 @@ pub struct SecretPrompt {
     /// they can verify the destination before submitting.
     #[serde(default)]
     pub resolved_path: String,
+}
+
+/// Whether `message` can be the answer to a question: something is said, and
+/// it is no command of the agent's ("/compact"; "/usr/local is fine" is none).
+/// One that names another chat gives the right to read it, as only a message
+/// does.
+pub fn can_be_answer(message: &str) -> bool {
+    let message = message.trim();
+    let is_command = message
+        .strip_prefix('/')
+        .is_some_and(|rest| !rest.split_whitespace().next().unwrap_or("").contains('/'));
+    !message.is_empty() && !is_command && crate::thread_ref::ids(message).next().is_none()
 }
 
 /// One question an agent asks (`RequestKind::Question`; the request's
