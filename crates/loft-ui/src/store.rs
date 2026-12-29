@@ -5812,6 +5812,10 @@ impl ThreadState {
         // A turn's changes came in: its card appears under it.
         if let Event::TurnUpdated { turn } = &env.event {
             self.remeasure_turn_footer(&turn.id, cx);
+            // (What runs beside its steps can have written files too.)
+            if turn.status.is_terminal() {
+                self.media.may_have_changed();
+            }
         }
         cx.notify();
     }

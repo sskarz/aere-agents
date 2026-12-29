@@ -138,6 +138,20 @@ fn pictures_are_looked_for_and_a_press_shows_those_that_wait(cx: &mut TestAppCon
     let mut now = vec![once(GONE), once(FILE)];
     now.sort();
     assert_eq!(sorted(&asked), now);
+    // So can what ran beside the steps, until the turn ends.
+    app.state("chat").update(app.cx, |state, cx| {
+        let model = state.model.as_ref().unwrap();
+        let mut turn = model.turns.last().unwrap().clone();
+        turn.status = loft_protocol::TurnStatus::Completed;
+        let event = json!({
+            "seq": model.seq + 1, "thread_id": "chat", "at_ms": 0, "event": { "type": "turn_updated", "turn": turn },
+        });
+        state.apply_event(&serde_json::from_value(event).unwrap(), cx);
+    });
+    app.draws();
+    // (The first one is out of sight by now.)
+    assert!(!app.sees("media picture /work/a.png"));
+    assert_eq!(sorted(&asked), [once(GONE)]);
     assert!(app.sees("media line https://b.example/page"));
 }
 
