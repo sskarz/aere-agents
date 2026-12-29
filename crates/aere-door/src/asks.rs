@@ -477,6 +477,9 @@ impl Waiting {
         }));
         let covers = said("covers").map(line);
         if self.request.options.contains(&DecisionKind::AllowSession) {
+            // The agent's own words for such a yes don't say that it is for the whole tool.
+            let whole = said("tool").and_then(aere_steps::many_actions);
+            why.extend(whole.map(|all| format!("A yes that lasts covers {all}")));
             why.extend(covers.map(|text| format!("A yes that lasts covers {text}")));
         } else if self.request.is_held() {
             why.extend(covers.map(|text| format!("A yes covers {text}")));
@@ -792,6 +795,39 @@ mod tests {
             why.expect("the rest")
                 .ends_with("\nA yes covers every use of Edit")
         );
+    }
+
+    /// One of the engine's own tools for many actions: the agent only says "Always allow", which is for all of them.
+    #[test]
+    fn a_lasting_yes_to_a_tool_with_many_actions_says_so() {
+        let why = |tool: &str, covers: Value, options: &[DecisionKind]| {
+            let input = json!({ "action": "tap", "args": { "x": 1 } });
+            let detail = json!({ "tool": tool, "input": input, "always": "", "covers": covers });
+            let mut request = request("r", RequestKind::ToolApproval, detail);
+            request.title = tool.trim_start_matches("mcp__").replace("__", " \u{B7} ");
+            request.options = options.to_vec();
+            Waiting::new(request).ask(None).tool.detail
+        };
+        let lasting = [DecisionKind::AllowOnce, DecisionKind::AllowSession];
+        for (tool, all) in [
+            ("browser_act", "everything it does in Aere's browser"),
+            ("device", "everything it does on devices"),
+            ("automation", "everything it does with automations"),
+            ("secret", "asking for secrets and deleting them"),
+        ] {
+            let tool = format!("mcp__agentloft__{tool}");
+            let line = format!("A yes that lasts covers {all}");
+            let said = why(&tool, Value::Null, &lasting);
+            assert_eq!(said.as_deref(), Some(line.as_str()));
+            // Beside what the agent calls it, not instead.
+            let said = why(&tool, json!("this"), &lasting).expect("both");
+            assert_eq!(said, format!("{line}\nA yes that lasts covers this"));
+            assert_eq!(why(&tool, Value::Null, &lasting[..1]), None);
+        }
+        // Somebody else's tool of that name, and one of ours that does one thing.
+        for tool in ["mcp__files__device", "mcp__agentloft__read_chat"] {
+            assert_eq!(why(tool, Value::Null, &lasting), None, "{tool}");
+        }
     }
 
     #[test]

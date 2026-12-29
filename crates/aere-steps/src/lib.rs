@@ -5,11 +5,13 @@
 //! No window code: whoever shows the line passes on the time and the steps that run.
 
 mod line;
+mod many;
 mod playful;
 mod shell;
 mod words;
 
 pub use line::{Line, Running, Shown};
+pub use many::{OURS, many_actions};
 pub use playful::Playful;
 pub use words::{Kind, Step, Words, server, words};
 
