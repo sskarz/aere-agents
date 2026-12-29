@@ -15,13 +15,13 @@ use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal, lock};
 use aere_kit::{Draft, Found, Keys, Kit, Refusal, Tool};
 use aere_servers::check::{self, Checked};
 use aere_servers::sign_in::{self, Account, Refused};
-use aere_servers::{Heard, Hooks, Launch, Problem, Renewal, Server, Wanted};
+use aere_servers::{Heard, Hooks, Launch, Problem, Renewal, Server, Stop, Wanted};
 use loft_protocol::{
     Event, ProjectId, ProjectTool, Response, ThreadId, ToolDraft, ToolFound, ToolSignIn,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
@@ -34,12 +34,19 @@ const GONE: &str = "This tool isn’t in the project any more.";
 type Heed = Box<dyn Fn(Heard) -> bool + Send + Sync>;
 type Renew = Box<dyn Fn() -> Renewal + Send + Sync>;
 type Done = Result<ToolFound, ErrorBody>;
+type End = Box<dyn Fn() + Send + Sync>;
 
 /// What is under way with tools.
 #[derive(Default)]
 pub(crate) struct Servers {
-    /// Checks that run. Set, one stops.
-    pub(crate) checks: Mutex<HashMap<(ProjectId, Uuid), Arc<AtomicBool>>>,
+    /// Checks that run.
+    pub(crate) checks: Mutex<HashMap<(ProjectId, Uuid), Arc<Stop>>>,
+    /// What ends the ones that agents have open: by the tool, and a number
+    /// of its own for each agent's.
+    pub(crate) open: Mutex<HashMap<Uuid, HashMap<u64, End>>>,
+    opened: AtomicU64,
+    /// For tests: instead of [`PUT_BACK`].
+    pub(crate) put_back: OnceLock<Duration>,
     /// The last draft that was tried, and what came of it: it is saved with
     /// that.
     tried: Mutex<Option<(ProjectId, Draft, Found)>>,
@@ -51,17 +58,74 @@ pub(crate) struct Servers {
 
 /// The last sign-in of a tool that was begun.
 struct SignIn {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     /// `None`: the person isn't done.
     done: watch::Receiver<Option<Done>>,
+    /// Whose page it is, once that is known.
+    at: Option<String>,
+    /// The person is signed in: now the tool is tried.
+    is_in: bool,
 }
 
-/// Sets `stop` when nobody waits for it any more.
-struct StopWith(Arc<AtomicBool>);
+/// One of a project's tools, open for one agent.
+pub struct OpenTool {
+    server: Server,
+    /// Where it stands among the open ones.
+    place: Option<(Weak<Core>, Uuid, u64)>,
+}
+
+impl std::ops::Deref for OpenTool {
+    type Target = Server;
+    fn deref(&self) -> &Server {
+        &self.server
+    }
+}
+
+impl Drop for OpenTool {
+    fn drop(&mut self) {
+        let Some((core, tool, number)) = self.place.take() else {
+            return;
+        };
+        if let Some(core) = core.upgrade() {
+            let mut open = lock(&core.servers.open);
+            if let Some(of_tool) = open.get_mut(&tool) {
+                of_tool.remove(&number);
+                if of_tool.is_empty() {
+                    open.remove(&tool);
+                }
+            }
+        }
+    }
+}
+
+/// Stops it when nobody waits for it any more.
+struct StopWith(Arc<Stop>);
 
 impl Drop for StopWith {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.stop();
+    }
+}
+
+/// A sign-in whose page isn't there yet: it goes with whoever asked for it.
+struct Begins {
+    core: Arc<Core>,
+    project: ProjectId,
+    id: Uuid,
+    /// `None`: its page is there, and it goes on by itself.
+    stop: Option<Arc<Stop>>,
+}
+
+impl Drop for Begins {
+    fn drop(&mut self) {
+        let Some(stop) = self.stop.take() else { return };
+        stop.stop();
+        let mut sign_ins = lock(&self.core.servers.sign_ins);
+        if (sign_ins.get(&self.id)).is_some_and(|one| Arc::ptr_eq(&one.stop, &stop)) {
+            sign_ins.remove(&self.id);
+        }
+        drop(sign_ins);
+        self.core.tools_changed(&self.project);
     }
 }
 
@@ -80,6 +144,17 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
 
 fn refused(why: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::Conflict, why)
+}
+
+fn stopped(why: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(ErrorCode::Stopped, why)
+}
+
+fn sign_in_refused(why: &Refused) -> ErrorBody {
+    match why {
+        Refused::Cancelled => stopped(why.to_string()),
+        _ => refused(why.to_string()),
+    }
 }
 
 fn id_of(id: &str) -> CoreResult<Uuid> {
@@ -144,10 +219,11 @@ impl Core {
     }
 
     pub(crate) fn shown_tool(&self, tool: Tool) -> ProjectTool {
-        let waits = |one: &SignIn| one.done.borrow().is_none();
-        let is_waiting = lock(&self.servers.sign_ins)
-            .get(&tool.id)
-            .is_some_and(waits);
+        let sign_ins = lock(&self.servers.sign_ins);
+        let waits = |one: &&SignIn| !one.is_in && one.done.borrow().is_none();
+        let waiting = sign_ins.get(&tool.id).filter(waits);
+        let (is_waiting, at) = (waiting.is_some(), waiting.and_then(|one| one.at.clone()));
+        drop(sign_ins);
         let sign_in = tool.sign_in.as_ref();
         ProjectTool {
             id: tool.id.to_string(),
@@ -157,6 +233,7 @@ impl Core {
                 is_wanted: sign_in.is_some_and(|sign_in| sign_in.is_wanted),
                 wants_more: sign_in.is_some_and(|sign_in| sign_in.said.more),
                 is_waiting,
+                at,
             },
             name: tool.name,
             target: tool.target,
@@ -195,7 +272,11 @@ impl Core {
 
     /// One of the project's tools, for the agent of `thread`. Never none: one
     /// that can't be had is a server without tools that says why. Blocking.
-    pub fn open_tool(self: &Arc<Self>, thread: &ThreadId, id: &str, heard: Heed) -> Server {
+    pub fn open_tool(self: &Arc<Self>, thread: &ThreadId, id: &str, heard: Heed) -> OpenTool {
+        let without = |server| OpenTool {
+            server,
+            place: None,
+        };
         let hooks = |heard| Hooks {
             heard,
             told: Box::new(|_| {}),
@@ -208,11 +289,11 @@ impl Core {
             Some((tool, place))
         });
         let Some((tool, (kit, project))) = tool else {
-            return Server::without("The tool", GONE, hooks(heard));
+            return without(Server::without("The tool", GONE, hooks(heard)));
         };
         if !tool.is_on {
             let why = format!("{} is turned off in this project.", tool.name);
-            return Server::without(&tool.name, &why, hooks(heard));
+            return without(Server::without(&tool.name, &why, hooks(heard)));
         }
         let env = self.tool_env();
         let keys = kit.keys_of(tool.id);
@@ -236,7 +317,7 @@ impl Core {
             Err(problem) => {
                 let why = format!("{} couldn’t start: {}", tool.name, problem.why);
                 self.tool_told(&kit, &project, thread, &tool, problem);
-                return Server::without(&tool.name, &why, hooks(heard));
+                return without(Server::without(&tool.name, &why, hooks(heard)));
             }
         };
         let said = {
@@ -253,7 +334,8 @@ impl Core {
         let is_mended = tool.starts_clear_problem.then(AtomicBool::default);
         let is_mended = Arc::new(is_mended);
         let failed = is_mended.clone();
-        let name = tool.name.clone();
+        let (name, id) = (tool.name.clone(), tool.id);
+        let again = kit.clone();
         let core = Arc::downgrade(self);
         let hears = move |what: Heard| {
             if let Some(is_told) = &*is_mended
@@ -276,7 +358,36 @@ impl Core {
             told: Box::new(told),
             renew,
         };
-        Server::open(&name, launch, &env, hooks)
+        let server = Server::open(&name, launch, &env, hooks);
+        let Some(end) = server.ender() else {
+            return without(server);
+        };
+        let number = self.servers.opened.fetch_add(1, Ordering::Relaxed);
+        let mut open = lock(&self.servers.open);
+        open.entry(id).or_default().insert(number, end);
+        drop(open);
+        // (Turned off or taken out while it was opened: nobody ends it.)
+        if !again.tool(id).is_ok_and(|tool| tool.is_on) {
+            self.close_tool(id);
+        }
+        OpenTool {
+            server,
+            place: Some((Arc::downgrade(self), id, number)),
+        }
+    }
+
+    /// Ends it for every agent that has it open.
+    pub(crate) fn close_tool(&self, id: Uuid) {
+        let Some(ends) = lock(&self.servers.open).remove(&id) else {
+            return;
+        };
+        // (Each gives a program a moment.)
+        for end in ends.into_values() {
+            let thread = std::thread::Builder::new().name("tool-end".into());
+            if let Err(err) = thread.spawn(end) {
+                tracing::warn!(%err, "end a tool");
+            }
+        }
     }
 
     /// What a tool says of itself while an agent has it.
@@ -314,7 +425,8 @@ impl Core {
                 format!("{name} couldn’t start: {why} This chat goes on without it.")
             }
         };
-        if let Ok(thread) = self.thread_handle(thread) {
+        // (One that isn't there isn't made for this: the daemon may be ending.)
+        if let Some(thread) = lock(&self.threads).get(thread) {
             let _ = thread.send(ThreadCmd::Warn { text: words });
         }
     }
@@ -347,7 +459,7 @@ impl Core {
             headers: with(&headers, &account),
         };
         let (core, kit) = (Arc::downgrade(self), kit.clone());
-        let (project, id) = (project.clone(), tool.id);
+        let (project, id, target) = (project.clone(), tool.id, tool.target.clone());
         let used = Mutex::new(account.header());
         let renew = move || {
             let Some(core) = core.upgrade() else {
@@ -355,6 +467,10 @@ impl Core {
             };
             let mut used = lock(&used);
             let now = kit.tool(id).map_err(|why| Refused::Failed(why.0));
+            // (It is somewhere else now, with a sign-in of its own that is none of this one's.)
+            if now.as_ref().is_ok_and(|tool| tool.target != target) {
+                return Renewal::Over;
+            }
             match now.and_then(|tool| core.account(&kit, &project, &tool, &url, Some(&used))) {
                 Ok(Some(account)) => {
                     *used = account.header();
@@ -451,7 +567,7 @@ impl Core {
 
     pub(crate) fn stop_sign_in(&self, id: Uuid) {
         if let Some(one) = lock(&self.servers.sign_ins).remove(&id) {
-            one.stop.store(true, Ordering::Relaxed);
+            one.stop.stop();
         }
     }
 
@@ -468,10 +584,25 @@ impl Core {
         id: &str,
     ) -> CoreResult<Response> {
         let (id, kit) = (id_of(id)?, self.kit_of(project)?);
-        self.stop_sign_in(id);
-        let stop = Arc::new(AtomicBool::new(false));
-        // Until the page is there, it goes with whoever asked for it.
-        let stops = StopWith(stop.clone());
+        let stop = Arc::new(Stop::default());
+        let (says, done) = watch::channel(None);
+        let one = SignIn {
+            stop: stop.clone(),
+            done,
+            at: None,
+            is_in: false,
+        };
+        // (The later counts.)
+        if let Some(before) = lock(&self.servers.sign_ins).insert(id, one) {
+            before.stop.stop();
+        }
+        let mut begins = Begins {
+            core: self.clone(),
+            project: project.clone(),
+            id,
+            stop: Some(stop.clone()),
+        };
+        self.tools_changed(project);
         let begin = {
             let (kit, stop) = (kit.clone(), stop.clone());
             move || {
@@ -494,25 +625,13 @@ impl Core {
             }
         };
         let begun = aside(begin).await?;
-        let (tool, waiting) = match begun {
-            Ok(begun) => begun,
-            Err(why) => {
-                self.tools_changed(project);
-                return Err(refused(why.to_string()));
-            }
-        };
+        let (tool, waiting) = begun.map_err(|why| sign_in_refused(&why))?;
         let page = waiting.page.to_string();
-        let (says, done) = watch::channel(None);
-        std::mem::forget(stops);
-        let one = SignIn {
-            stop: stop.clone(),
-            done,
-        };
-        // Another one may have come meanwhile: the later counts.
-        if let Some(before) = lock(&self.servers.sign_ins).insert(id, one) {
-            before.stop.store(true, Ordering::Relaxed);
+        match lock(&self.servers.sign_ins).get_mut(&id) {
+            Some(one) if Arc::ptr_eq(&one.stop, &stop) => one.at = Some(waiting.host()),
+            // Another one came meanwhile, or the person stopped it.
+            _ => return Err(sign_in_refused(&Refused::Cancelled)),
         }
-        self.tools_changed(project);
         let (core, project) = (Arc::downgrade(self), project.clone());
         let wait = move || {
             let made = waiting.finish(sign_in::PAGE_TIME, &stop);
@@ -524,6 +643,8 @@ impl Core {
         (std::thread::Builder::new().name("sign-in".into()))
             .spawn(wait)
             .map_err(internal)?;
+        begins.stop = None;
+        self.tools_changed(&begins.project);
         Ok(Response::ToolSignInPage { url: page })
     }
 
@@ -534,12 +655,12 @@ impl Core {
         project: &ProjectId,
         tool: &Tool,
         made: Result<Account, Refused>,
-        stop: &AtomicBool,
+        stop: &Arc<Stop>,
     ) -> Done {
-        let made = made.map_err(|why| refused(why.to_string()))?;
+        let made = made.map_err(|why| sign_in_refused(&why))?;
         let before = kit.sign_in_of(tool.id).ok().flatten();
-        let is_kept = match stop.load(Ordering::Relaxed) {
-            true => Err(refused(Refused::Cancelled.to_string())),
+        let is_kept = match stop.is_stopped() {
+            true => Err(sign_in_refused(&Refused::Cancelled)),
             false => match kit.keep_sign_in(tool, &made.to_text()) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(refused(
@@ -555,6 +676,11 @@ impl Core {
         if let Some(before) = before {
             self.end_sign_in(&before);
         }
+        if let Some(one) = lock(&self.servers.sign_ins).get_mut(&tool.id)
+            && Arc::ptr_eq(&one.stop, stop)
+        {
+            one.is_in = true;
+        }
         self.tools_changed(project);
         let now = kit.tool(tool.id).map_err(|why| refused(why.0))?;
         let checked = self.try_saved(kit, project, &now, stop);
@@ -566,7 +692,7 @@ impl Core {
         let done = lock(&self.servers.sign_ins)
             .get(&id)
             .map(|one| one.done.clone());
-        let cancelled = || refused(Refused::Cancelled.to_string());
+        let cancelled = || sign_in_refused(&Refused::Cancelled);
         let mut done = done.ok_or_else(cancelled)?;
         let done = done.wait_for(Option::is_some).await;
         let done = done.map_err(|_| cancelled())?.clone();
@@ -583,7 +709,7 @@ impl Core {
         project: &ProjectId,
         tool: &Tool,
         keys: &Keys,
-        stop: &AtomicBool,
+        stop: &Stop,
     ) -> Checked {
         let env = self.tool_env();
         let launch = match tool.launch(keys, path_in(&env)) {
@@ -601,13 +727,13 @@ impl Core {
         kit: &Kit,
         project: &ProjectId,
         tool: &Tool,
-        stop: &AtomicBool,
+        stop: &Stop,
     ) -> Checked {
         let checked = match kit.keys_of(tool.id) {
             Ok(keys) => self.try_tool(kit, project, tool, &keys, stop),
             Err(why) => Checked::problem(why.0),
         };
-        if !stop.load(Ordering::Relaxed) {
+        if !stop.is_stopped() {
             self.note(kit, project, tool, &found_in(&checked));
         }
         checked
@@ -618,25 +744,25 @@ impl Core {
         &self,
         project: &ProjectId,
         id: Uuid,
-        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+        work: impl FnOnce(&Stop) -> T + Send + 'static,
     ) -> CoreResult<T> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::default());
         let of = (project.clone(), id);
         if let Some(before) = lock(&self.servers.checks).insert(of.clone(), stop.clone()) {
-            before.store(true, Ordering::Relaxed);
+            before.stop();
         }
         let _stops = StopWith(stop.clone());
         let done = {
             let stop = stop.clone();
             aside(move || work(&stop)).await
         };
-        let is_stopped = stop.load(Ordering::Relaxed);
+        let is_stopped = stop.is_stopped();
         let mut checks = lock(&self.servers.checks);
         if (checks.get(&of)).is_some_and(|running| Arc::ptr_eq(running, &stop)) {
             checks.remove(&of);
         }
         match is_stopped {
-            true => Err(refused("The check was stopped.")),
+            true => Err(stopped("The check was stopped.")),
             false => done,
         }
     }
@@ -649,10 +775,10 @@ impl Core {
         let (kit, draft) = (self.kit_of(project)?, draft_of(draft)?);
         self.env_async().await;
         let (core, of, id) = (self.clone(), project.clone(), draft.id);
-        let work = move |stop: &AtomicBool| {
+        let work = move |stop: &Stop| {
             let (tool, keys) = kit.drafted(draft.clone())?;
             let checked = core.try_tool(&kit, &of, &tool, &keys, stop);
-            if !stop.load(Ordering::Relaxed) {
+            if !stop.is_stopped() {
                 *lock(&core.servers.tried) = Some((of, draft, found_in(&checked)));
             }
             Ok(checked)
@@ -671,7 +797,7 @@ impl Core {
         let (kit, id) = (self.kit_of(project)?, id_of(id)?);
         self.env_async().await;
         let (core, of) = (self.clone(), project.clone());
-        let work = move |stop: &AtomicBool| {
+        let work = move |stop: &Stop| {
             let tool = kit.tool(id)?;
             Ok(core.try_saved(&kit, &of, &tool, stop))
         };
@@ -684,7 +810,7 @@ impl Core {
     pub(crate) fn stop_tool_check(&self, project: &ProjectId, id: &str) -> CoreResult<Response> {
         let of = (project.clone(), id_of(id)?);
         if let Some(running) = lock(&self.servers.checks).get(&of) {
-            running.store(true, Ordering::Relaxed);
+            running.stop();
         }
         Ok(Response::Ok)
     }
@@ -694,7 +820,10 @@ impl Core {
     /// What came of trying just this draft, if that was the last one tried.
     fn tried(&self, project: &ProjectId, draft: &Draft) -> Option<Found> {
         let (of, tried, found) = lock(&self.servers.tried).take()?;
-        (of == *project && tried == *draft).then_some(found)
+        // (What it is called changes nothing.)
+        let is_same =
+            (&tried.id, &tried.target, &tried.keys) == (&draft.id, &draft.target, &draft.keys);
+        (of == *project && is_same).then_some(found)
     }
 
     /// Adds the tool or changes it.
@@ -717,12 +846,19 @@ impl Core {
     ) -> CoreResult<()> {
         let (kit, id) = (self.kit_of(project)?, id_of(id)?);
         self.stop_sign_in(id);
-        self.with_kit(project, move |kit| kit.remove_tool(id))
-            .await?;
+        let taken = self.with_kit(project, move |kit| kit.remove_tool(id));
+        let Some(taken) = taken.await? else {
+            return Ok(());
+        };
+        self.close_tool(id);
+        if let Some(gone) = &taken.gone {
+            self.end_sign_in(gone);
+        }
         let core = Arc::downgrade(self);
+        let time = *self.servers.put_back.get().unwrap_or(&PUT_BACK);
         tokio::spawn(async move {
-            tokio::time::sleep(PUT_BACK).await;
-            if let Some(kept) = kit.let_go(id)
+            tokio::time::sleep(time).await;
+            if let Some(kept) = kit.let_go(taken.time)
                 && let Some(core) = core.upgrade()
             {
                 core.end_sign_in(&kept);
@@ -737,6 +873,7 @@ impl Core {
         let drop = move |kit: &Kit| kit.drop_sign_in(id, None);
         if let Some(gone) = self.with_kit(project, drop).await? {
             self.end_sign_in(&gone);
+            self.close_tool(id);
         }
         Ok(())
     }
@@ -744,10 +881,13 @@ impl Core {
     /// The project goes, and its tools with it.
     pub(crate) fn forget_tools(&self, project: &ProjectId, kit: &Kit) {
         let tools = kit.tools().unwrap_or_default();
-        tools.iter().for_each(|tool| self.stop_sign_in(tool.id));
+        for tool in &tools {
+            self.stop_sign_in(tool.id);
+            self.close_tool(tool.id);
+        }
         for ((of, _), stop) in lock(&self.servers.checks).iter() {
             if of == project {
-                stop.store(true, Ordering::Relaxed);
+                stop.stop();
             }
         }
         (kit.all_sign_ins().iter()).for_each(|kept| self.end_sign_in(kept));

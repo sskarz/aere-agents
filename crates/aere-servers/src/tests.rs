@@ -4,11 +4,10 @@ use crate::events::Events;
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
 use url::Url;
 
 const LONG: Duration = Duration::from_secs(30);
@@ -81,7 +80,7 @@ fn a_tool_sends_nobody_to_a_home_that_isnt_its_own() {
 
 #[test]
 fn a_command_is_split_as_a_shell_would() {
-    let split = |line| words::split(line, Some(Path::new("/home/me")));
+    let split = |line| words::split(line, Some(std::path::Path::new("/home/me")));
     let words = |list: &[&str]| {
         Some(
             list.iter()
@@ -271,6 +270,8 @@ fn call(id: u32) -> Vec<u8> {
 #[cfg(unix)]
 mod programs {
     use super::*;
+    use std::path::Path;
+    use std::time::Instant;
 
     fn sh(script: &str) -> Launch {
         Launch::Program {
@@ -287,14 +288,7 @@ mod programs {
     }
 
     fn tried(script: &str, time: Duration) -> Checked {
-        check(
-            "Tool",
-            sh(script),
-            &env(),
-            None,
-            time,
-            &AtomicBool::new(false),
-        )
+        check("Tool", sh(script), &env(), None, time, &Stop::default())
     }
 
     const SAYS_HELLO: &str = r#"read a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}'; read b; read c; "#;
@@ -338,7 +332,7 @@ mod programs {
             path: None,
             folder: None,
         };
-        let gone = check("Tool", gone, &env(), None, LONG, &AtomicBool::new(false));
+        let gone = check("Tool", gone, &env(), None, LONG, &Stop::default());
         assert_eq!(
             gone.problem.as_deref(),
             Some("There is no program called no-such-tool on this computer.")
@@ -369,7 +363,7 @@ mod programs {
     fn a_check_that_is_stopped_ends_the_program_and_what_it_started() {
         let dir = tempfile::tempdir().unwrap();
         let mark = dir.path().join("started");
-        let stop = AtomicBool::new(false);
+        let stop = Stop::default();
         let script = format!(
             "sleep 600 & echo $! > '{0}.new'; mv '{0}.new' '{0}'; wait",
             mark.display()
@@ -387,7 +381,8 @@ mod programs {
                 )
             });
             until(|| mark.exists());
-            stop.store(true, Ordering::Relaxed);
+            assert!(runs(&mark));
+            stop.stop();
             assert_eq!(
                 task.join().unwrap().problem.as_deref(),
                 Some("It was stopped.")
@@ -404,11 +399,12 @@ mod programs {
         let server = Server::open("Tool", sh(script), &env(), hooks);
         server.say(HELLO);
         assert_eq!(heads.line()["id"], 0);
-        server.say(&call(7));
+        server.say(call(7));
         assert_eq!(heads.line()["id"], 7, "a line goes as it is");
         let last = heads.line();
         assert_eq!(last["env"], "yes secret-token /usr/bin:/bin");
-        assert_eq!(last["at"], std::env::home_dir().unwrap().to_str().unwrap());
+        let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(last["at"], home.to_str().unwrap());
         assert_eq!(heads.hears.recv_timeout(LONG), Ok(Heard::Over));
         assert!(heads.told().is_empty());
         server.end();
@@ -429,9 +425,9 @@ mod programs {
             let why = "Tool couldn’t start: It stopped right after it started: Error: bad •••";
             assert_eq!(hello["result"]["instructions"], why);
             server.say(READY);
-            server.say(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+            server.say(&br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#[..]);
             assert_eq!(heads.line()["result"]["tools"], serde_json::json!([]));
-            server.say(&call(2));
+            server.say(call(2));
             assert_eq!(heads.line()["error"]["message"], why);
             let told = heads.told();
             assert_eq!(told.len(), 1);
@@ -455,14 +451,47 @@ mod programs {
         let server = Server::open("Tool", sh(&script), &env(), hooks);
         until(|| mark.exists());
         std::thread::scope(|scope| {
-            let waits = scope.spawn(|| server.say(&vec![b'x'; 4 * 1024 * 1024]));
+            let (says, begins) = channel();
+            let server = &server;
+            let waits = scope.spawn(move || {
+                says.send(()).unwrap();
+                server.say(vec![b'x'; 4 * 1024 * 1024]);
+            });
+            begins.recv().unwrap();
             std::thread::sleep(Duration::from_millis(100));
-            assert!(!waits.is_finished());
+            assert!(!waits.is_finished() && runs(&mark));
             server.end();
             waits.join().unwrap();
         });
         until(|| !runs(&mark));
     }
+}
+
+/// What npm puts beside a program: a script that isn't one, for Windows.
+#[cfg(windows)]
+#[test]
+fn a_tool_may_be_a_batch_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = [
+        "@echo off",
+        "set /p a=",
+        r#"echo {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+        "set /p b=",
+        "set /p c=",
+        r#"echo {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"one"}]}}"#,
+        "set /p d=",
+    ];
+    std::fs::write(dir.path().join("some-tool.cmd"), script.join("\r\n")).unwrap();
+    let launch = Launch::Program {
+        command: "some-tool".into(),
+        args: vec![],
+        keys: BTreeMap::new(),
+        path: Some(dir.path().to_string_lossy().into_owned()),
+        folder: None,
+    };
+    let env = std::env::vars().collect();
+    let found = check("Tool", launch, &env, None, LONG, &Stop::default());
+    assert_eq!(found.tools, ["one"], "{found:?}");
 }
 
 // A web address.
@@ -577,7 +606,7 @@ fn tried(launch: Launch) -> Checked {
         &HashMap::new(),
         None,
         LONG,
-        &AtomicBool::new(false),
+        &Stop::default(),
     )
 }
 
@@ -610,7 +639,7 @@ fn the_session_the_version_and_the_key_go_with_every_request() {
         "on one line, though it came on two"
     );
     server.say(READY);
-    server.say(&call(5));
+    server.say(call(5));
     assert_eq!(heads.line()["result"]["went"], true);
     server.end();
     let said = |method: &str, session: &str, version: &str| {
@@ -646,16 +675,16 @@ fn a_stream_is_passed_on_until_its_answer() {
     let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
     server.say(HELLO);
     heads.line();
-    server.say(&call(4));
+    server.say(call(4));
     assert_eq!(heads.line()["method"], "notifications/progress");
     assert_eq!(heads.line()["id"], 4);
-    server.say(br#"{"jsonrpc":"2.0","id":"x","method":"ping"}"#);
+    server.say(&br#"{"jsonrpc":"2.0","id":"x","method":"ping"}"#[..]);
     assert_eq!(heads.line()["id"], "x");
 }
 
 #[test]
 fn requests_run_side_by_side() {
-    let both = Arc::new(std::sync::Barrier::new(2));
+    let both = Arc::new(Barrier::new(2));
     let there = site(move |asked, stream| {
         if asked.body.contains("tools/call") {
             both.wait();
@@ -666,8 +695,8 @@ fn requests_run_side_by_side() {
     let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
     server.say(HELLO);
     heads.line();
-    server.say(&call(1));
-    server.say(&call(2));
+    server.say(call(1));
+    server.say(call(2));
     let mut ids = [heads.line()["id"].as_i64(), heads.line()["id"].as_i64()];
     ids.sort_unstable();
     assert_eq!(ids, [Some(1), Some(2)]);
@@ -691,10 +720,10 @@ fn a_forgotten_session_is_opened_again_once() {
     let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
     server.say(HELLO);
     heads.line();
-    server.say(&call(1));
+    server.say(call(1));
     assert_eq!(heads.line()["result"]["went"], true);
     assert_eq!(*hellos.lock().unwrap(), 2, "and the agent didn’t see it");
-    server.say(&call(9));
+    server.say(call(9));
     let error = heads.line();
     let error = error["error"]["message"].as_str().unwrap();
     assert!(
@@ -775,13 +804,7 @@ fn an_address_that_has_no_server_says_so() {
         let found = tried(web(&there, &[("Authorization", "Bearer secret-token")]));
         assert_eq!(found, Checked::problem(expected));
     }
-    let nobody = {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-    };
-    let found = tried(web(&url(&format!("http://{nobody}/")), &[]));
+    let found = tried(web(&url("http://127.0.0.1:1/"), &[]));
     assert_eq!(found, Checked::problem("127.0.0.1 can’t be reached."));
     let found = tried(web(
         &site(|_, stream| write(stream, "200 OK", "", "")),
@@ -827,7 +850,7 @@ fn an_address_that_wants_a_sign_in_says_so() {
     server.say(HELLO);
     heads.line();
     for id in [1, 2] {
-        server.say(&call(id));
+        server.say(call(id));
         assert_eq!(
             heads.line()["error"]["message"],
             "127.0.0.1 wants you to sign in."
@@ -840,11 +863,12 @@ fn an_address_that_wants_a_sign_in_says_so() {
 
 #[test]
 fn a_sign_in_that_ran_out_is_renewed_once_for_all() {
-    let there = site(|asked, stream| {
+    let both = Barrier::new(2);
+    let there = site(move |asked, stream| {
         let is_old = asked.headers.get("authorization").map(String::as_str) != Some("Bearer new");
         if is_old && asked.body.contains("tools/call") {
             // (Both are refused before either comes again.)
-            std::thread::sleep(Duration::from_millis(200));
+            both.wait();
             return write(stream, "401 Unauthorized", "", "");
         }
         works(&asked, stream);
@@ -866,8 +890,8 @@ fn a_sign_in_that_ran_out_is_renewed_once_for_all() {
     );
     server.say(HELLO);
     heads.line();
-    server.say(&call(1));
-    server.say(&call(2));
+    server.say(call(1));
+    server.say(call(2));
     for _ in 0..2 {
         assert_eq!(heads.line()["result"]["went"], true);
     }
@@ -893,7 +917,7 @@ fn a_sign_in_that_cant_be_renewed_says_why() {
             &HashMap::new(),
             Some(renew),
             LONG,
-            &AtomicBool::new(false),
+            &Stop::default(),
         );
         assert_eq!(
             (found.problem.as_deref(), found.sign_in.is_some()),
@@ -906,10 +930,141 @@ fn a_sign_in_that_cant_be_renewed_says_why() {
 fn what_cant_be_read_is_answered_and_nothing_more() {
     let (hooks, heads) = hooks(None);
     let server = Server::without("Tool", "It is off.", hooks);
-    server.say(b"not json");
+    server.say(&b"not json"[..]);
     assert_eq!(heads.line()["error"]["code"], -32700);
     server.say(READY);
-    server.say(br#"{"id":1,"result":{}}"#);
-    server.say(br#"{"id":2,"method":"ping"}"#);
+    server.say(&br#"{"id":1,"result":{}}"#[..]);
+    server.say(&br#"{"id":2,"method":"ping"}"#[..]);
     assert_eq!(heads.line()["id"], 2);
+}
+
+#[test]
+fn what_looks_like_a_key_is_one() {
+    let program = |args: &[&str]| Launch::Program {
+        command: "x".into(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        keys: BTreeMap::new(),
+        path: None,
+        folder: None,
+    };
+    for (args, secret) in [
+        (&["--api-key", "hunter22"][..], "hunter22"),
+        (&["--token=hunter22"], "hunter22"),
+        (&["API_KEY=hunter22"], "hunter22"),
+        (&["--header", "Authorization: Bearer hunter22"], "hunter22"),
+        (&["https://me:hunter22@example.com/"], "hunter22"),
+        (&["--url=https://example.com/?k=hunter22"], "hunter22"),
+        (&["sk0live1abcdefghij2klmnop"], "sk0live1abcdefghij2klmnop"),
+        (
+            &[
+                "mcp-remote",
+                "https://example.com/s/a1b2c3d4e5f6a7b8c9d0/mcp",
+            ],
+            "a1b2c3d4e5f6a7b8c9d0",
+        ),
+    ] {
+        let said = words::sentence(&format!("no {secret} here"), &program(args).secrets());
+        assert_eq!(said, "no ••• here", "{args:?}");
+    }
+    let plain = [
+        "-y",
+        "@modelcontextprotocol/server-filesystem@2026.10.12",
+        "--path",
+        "/home/me/a-folder-with-a-long-name",
+        "--keep",
+        "documents",
+    ];
+    assert_eq!(program(&plain).secrets(), Vec::<String>::new());
+    let there = url("https://example.com/mcp?key=hunter22");
+    assert_eq!(web(&there, &[]).secrets()[0], "hunter22");
+}
+
+#[test]
+fn a_call_too_many_is_refused_and_holds_nothing_up() {
+    let (lets_go, waits) = channel::<()>();
+    let waits = Mutex::new(waits);
+    let there = site(move |asked, stream| {
+        if asked.body.contains("tools/call") {
+            // (All of them, once the sender is gone.)
+            let _ = waits.lock().unwrap().recv();
+        }
+        if asked.body.contains("notifications/cancelled") {
+            return write(stream, "200 OK", JSON, r#"{"method":"heard/it"}"#);
+        }
+        works(&asked, stream);
+    });
+    let (hooks, heads) = hooks(None);
+    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    server.say(HELLO);
+    heads.line();
+    for id in 1..=33 {
+        server.say(call(id));
+    }
+    let refused = heads.line();
+    assert_eq!(refused["id"], 33);
+    let why = "Too many calls run at once. Try again.";
+    assert_eq!(refused["error"]["message"], why);
+    server.say(&br#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#[..]);
+    assert_eq!(heads.line()["method"], "heard/it");
+    drop(lets_go);
+    let mut ids: Vec<_> = (1..=32)
+        .map(|_| heads.line()["id"].as_i64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=32).collect::<Vec<_>>());
+}
+
+#[test]
+fn one_that_is_ended_lets_go_of_whoever_waits() {
+    let (says, begun) = channel();
+    let says = Mutex::new(says);
+    let there = site(move |_, _| {
+        says.lock().unwrap().send(()).unwrap();
+        std::thread::sleep(LONG);
+    });
+    let (hooks, heads) = hooks(None);
+    let server = Server::open("Tool", web(&there, &[]), &HashMap::new(), hooks);
+    let ends = server.ender().unwrap();
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| server.say(HELLO));
+        begun.recv().unwrap();
+        ends();
+        let (done, is_done) = channel();
+        scope.spawn(move || {
+            waits.join().unwrap();
+            done.send(()).unwrap();
+        });
+        is_done.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    assert_eq!(heads.hears.recv_timeout(LONG), Ok(Heard::Over));
+    server.say(call(1));
+    drop(server);
+    let after = heads.hears.recv_timeout(Duration::from_millis(300));
+    assert!(after.is_err(), "nothing after it");
+}
+
+#[test]
+fn one_that_wants_more_allowed_says_so() {
+    const MORE: &str =
+        "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"mail.send\"\r\n";
+    let there = site(|asked, stream| {
+        if asked.body.contains("tools/call") {
+            write(stream, "403 Forbidden", MORE, "")
+        } else {
+            works(&asked, stream)
+        }
+    });
+    let (hooks, heads) = hooks(Some(Box::new(|| panic!("it isn’t old"))));
+    let launch = web(&there, &[("Authorization", "Bearer it")]);
+    let server = Server::open("Tool", launch, &HashMap::new(), hooks);
+    server.say(HELLO);
+    heads.line();
+    server.say(call(1));
+    let why = "127.0.0.1 needs you to sign in again and allow more.";
+    assert_eq!(heads.line()["error"]["message"], why);
+    let wanted = heads.told()[0].sign_in.clone().unwrap();
+    assert_eq!(
+        (wanted.scope.as_deref(), wanted.more),
+        (Some("mail.send"), true)
+    );
 }

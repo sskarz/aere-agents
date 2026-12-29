@@ -248,6 +248,9 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 
 - **Rows:** a project's tools (server, keys, sign-in, "Try"); the marketplace.
 - After the Context tab, by the same thread.
+- The tools are there: `crates/aere-servers` talks to one, `aere-kit` keeps them, `loft-core/src/project_servers.rs` gives them to the agents (`docs/who-may.md` says how), `loft-ui/src/project/tools.rs` shows them. The marketplace isn't yet.
+- Today's app keeps the keys in the Mac's keychain. Here they are in files that only the person's account can read (`private/kits`), on every system. Whether the installed app on a Mac uses the keychain is decided with piece 18, which signs it.
+- Differs from today's app: a tool that is turned off or taken out ends at once for the agents that have it, and a tool's own error page or key never shows in a chat.
 
 ### 33. Artifacts as reworked
 

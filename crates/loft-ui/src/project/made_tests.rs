@@ -23,6 +23,7 @@ const MADE: &str = "0c1d2e3f-0000-4000-8000-00000000000";
 /// What the engine keeps, as much of it as the window asks for.
 #[derive(Default)]
 struct Kept {
+    stops_checks: bool,
     /// Files and what they say, the one saved last at the end.
     notes: Vec<(String, String)>,
     gone: Vec<(String, String)>,
@@ -155,6 +156,9 @@ impl Kept {
             }
             Request::CheckToolDraft { draft, .. } if draft.name.is_empty() => {
                 Err(ErrorBody::new(ErrorCode::Conflict, "Give it a name."))
+            }
+            Request::CheckProjectTool { .. } if self.stops_checks => {
+                Err(ErrorBody::new(ErrorCode::Stopped, "The check was stopped."))
             }
             Request::CheckToolDraft { .. }
             | Request::CheckProjectTool { .. }

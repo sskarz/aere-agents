@@ -30,6 +30,7 @@ mod project_files;
 mod project_models;
 mod project_notes;
 mod project_servers;
+pub use project_servers::OpenTool;
 mod project_tools;
 mod projects;
 mod prompts;

@@ -55,16 +55,27 @@ pub(crate) fn shell_words(line: &str, is_windows: bool) -> Vec<String> {
     words
 }
 
+/// Whether a character shows nothing, or turns around what others show.
+pub fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// What can be seen of `text`: a space for a line's end and the like, nothing for the rest.
+pub(crate) fn seen(text: &str) -> impl Iterator<Item = char> {
+    let spaced = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    spaced.filter(|c| !is_unseen(*c))
+}
+
 /// Letters of a sentence for the person.
 const LONGEST: usize = 200;
 
 /// `text` on one line, short, with nothing in it that can't be seen, and without any of `secrets`: some tools repeat the key they were given.
 pub fn sentence(text: &str, secrets: &[String]) -> String {
     let text = without_secrets(text, secrets);
-    let seen = text.chars().map(|c| if c.is_control() { ' ' } else { c });
-    let seen: String = seen
-        .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
-        .collect();
+    let seen: String = seen(&text).collect();
     let mut line = seen.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = line.char_indices().nth(LONGEST) {
         line.truncate(end);

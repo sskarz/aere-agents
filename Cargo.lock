@@ -304,6 +304,7 @@ name = "aere-servers"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "loft-config",
  "loft-harness",
  "serde",

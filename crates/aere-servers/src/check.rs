@@ -1,12 +1,11 @@
 //! Trying a tool: long enough to list what it can do, as an agent would.
 
 use crate::without::Peek;
-use crate::{Heard, Hooks, Launch, Problem, Renewal, Server, Wanted, words};
+use crate::{Heard, Hooks, Launch, Problem, Renewal, Server, Stop, Wanted, words};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 /// A first `npx` or `uvx` start downloads the tool.
@@ -14,6 +13,10 @@ pub const TIME: Duration = Duration::from_secs(90);
 /// Of its list.
 const MAX_PAGES: i32 = 20;
 const MAX_TOOLS: usize = 1000;
+/// Of what waits, either way: a tool that says more waits itself, and one that asks more is none.
+const MAX_WAITING: usize = 32;
+/// Of the number a tool gives a question.
+const MAX_ID: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checked {
@@ -35,18 +38,19 @@ impl Checked {
 }
 
 struct Asking<'a> {
-    server: Server,
     hears: Receiver<Said>,
     secrets: Vec<String>,
     time: Duration,
     end: Instant,
-    stop: &'a AtomicBool,
+    stop: &'a Stop,
 }
 
 enum Said {
     Line(Vec<u8>),
     Told(Problem),
     Over,
+    /// Somebody stopped it.
+    Look,
 }
 
 type Renew = Box<dyn Fn() -> Renewal + Send + Sync>;
@@ -58,14 +62,16 @@ pub fn check(
     env: &HashMap<String, String>,
     renew: Option<Renew>,
     time: Duration,
-    stop: &AtomicBool,
+    stop: &Stop,
 ) -> Checked {
     if let Some(problem) = launch.problem() {
         return Checked::problem(problem);
     }
     let secrets = launch.secrets();
-    let (says, hears) = channel();
-    let tells = says.clone();
+    let (says, hears) = sync_channel(MAX_WAITING);
+    let (tells, looks) = (says.clone(), says.clone());
+    // (With no room for it there is something to be heard, and then it is seen too.)
+    stop.wakes(move || drop(looks.try_send(Said::Look)));
     let hooks = Hooks {
         heard: Box::new(move |heard| {
             let said = match heard {
@@ -79,8 +85,8 @@ pub fn check(
         }),
         renew,
     };
+    let server = &Server::open(name, launch, env, hooks);
     let asking = Asking {
-        server: Server::open(name, launch, env, hooks),
         hears,
         secrets,
         time,
@@ -89,18 +95,16 @@ pub fn check(
     };
     // What waits in `say` comes back when the tool ends, so that is done from here, whatever that one is at.
     let checked = std::thread::scope(|scope| {
-        let (sends, lines) = channel::<Vec<u8>>();
-        let server = &asking.server;
+        let (sends, lines) = sync_channel::<Vec<u8>>(MAX_WAITING);
         scope.spawn(move || {
             for line in lines {
-                server.say(&line);
+                server.say(line);
             }
         });
-        let checked = asking.ask(&|line| {
-            let _ = sends.send(line);
-        });
-        drop(sends);
-        asking.server.end();
+        let checked = asking.ask(&|line| sends.try_send(line).is_ok());
+        // (Nobody hears it any more: what it still says waits for nothing.)
+        drop((sends, asking));
+        server.end();
         checked
     });
     match checked {
@@ -127,7 +131,7 @@ struct Tool {
 }
 
 impl Asking<'_> {
-    fn ask(&self, say: &dyn Fn(Vec<u8>)) -> Result<Vec<String>, Checked> {
+    fn ask(&self, say: &dyn Fn(Vec<u8>) -> bool) -> Result<Vec<String>, Checked> {
         let hello = json!({
             "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": { "name": "Aere", "version": "1" },
@@ -154,7 +158,7 @@ impl Asking<'_> {
     /// The result, as it came.
     fn request(
         &self,
-        say: &dyn Fn(Vec<u8>),
+        say: &dyn Fn(Vec<u8>) -> bool,
         id: i32,
         method: &str,
         params: Value,
@@ -172,6 +176,7 @@ impl Asking<'_> {
                         ..Checked::default()
                     });
                 }
+                Said::Look => continue,
                 Said::Over => {
                     return Err(Checked::problem(
                         "It stopped before it said what it can do.",
@@ -189,7 +194,10 @@ impl Asking<'_> {
                     let error = json!({ "code": -32601, "message": "Not available while Aere checks the tool." });
                     json!({ "jsonrpc": "2.0", "id": asked, "error": error })
                 };
-                say(answer.to_string().into_bytes());
+                let is_short = asked.to_string().len() <= MAX_ID;
+                if !is_short || !say(answer.to_string().into_bytes()) {
+                    return Err(Checked::problem("It asks more than Aere can answer."));
+                }
                 continue;
             }
             if !peek.answers(&id) {
@@ -223,7 +231,7 @@ impl Asking<'_> {
 
     fn next(&self) -> Result<Said, Checked> {
         loop {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.is_stopped() {
                 return Err(Checked::problem("It was stopped."));
             }
             let left = self.end.saturating_duration_since(Instant::now());
@@ -234,10 +242,7 @@ impl Asking<'_> {
                     "It didn’t answer within {seconds} second{s}."
                 )));
             }
-            match self
-                .hears
-                .recv_timeout(left.min(Duration::from_millis(100)))
-            {
+            match self.hears.recv_timeout(left) {
                 Ok(said) => return Ok(said),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(Said::Over),

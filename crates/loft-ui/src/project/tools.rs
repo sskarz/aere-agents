@@ -18,8 +18,8 @@ use gpui_kit::{
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    ContextChange, ErrorBody, ProjectId, ProjectTool, Request, Response, SecretString, ToolDraft,
-    ToolFound, ToolKey,
+    ContextChange, ErrorBody, ErrorCode, ProjectId, ProjectTool, Request, Response, SecretString,
+    ToolDraft, ToolFound, ToolKey,
 };
 use std::rc::Rc;
 
@@ -100,7 +100,11 @@ impl Look {
         let sign_in = SignIn::of(tool);
         let line = match (sign_in, &tool.problem, tool.tool_count) {
             _ if !tool.is_on => "Off · chats don’t load it".into(),
-            (SignIn::Waiting, ..) => "Waiting for you to sign in…".into(),
+            // (Whose page it is isn't the tool's word: that is the browser's address.)
+            (SignIn::Waiting, ..) => match &tool.sign_in.at {
+                Some(at) => format!("Waiting for you to sign in at {}…", called(at)),
+                None => "Opening its page…".into(),
+            },
             (SignIn::WantsMore, ..) if tool.sign_in.wants_more => {
                 "Sign in again to allow what it needs".into()
             }
@@ -202,8 +206,32 @@ fn says(message: String, cx: &mut Context<AppStore>) {
     });
 }
 
-/// What trying it came to, for the person who asked.
-fn tell(name: &str, answer: Result<Response, ErrorBody>, after: Option<&str>) -> (String, bool) {
+/// A check of a tool whose own line isn't on the screen.
+pub(crate) fn says_checking(store: &Entity<AppStore>, name: &str, cx: &mut App) {
+    let message = format!("Checking {}…", called(name));
+    store.update(cx, |_, cx| says(message, cx));
+}
+
+/// Says what trying it came to, to the person who asked. `after`: what else was done.
+fn tell(
+    store: &mut AppStore,
+    name: &str,
+    answer: Result<Response, ErrorBody>,
+    after: Option<&str>,
+    cx: &mut Context<AppStore>,
+) {
+    // (The person did that, or a newer one says it.)
+    if matches!(&answer, Err(err) if err.code == ErrorCode::Stopped) {
+        return;
+    }
+    let (message, is_bad) = came_to(name, answer, after);
+    match is_bad {
+        true => store.fail(message, cx),
+        false => says(message, cx),
+    }
+}
+
+fn came_to(name: &str, answer: Result<Response, ErrorBody>, after: Option<&str>) -> (String, bool) {
     let done = |words: String| match after {
         Some(after) => (format!("{after} {name}. {words}"), false),
         None => (format!("{name} works: {words}"), false),
@@ -234,11 +262,7 @@ pub(crate) fn check(
     };
     store.update(cx, |store, cx| {
         store.request_result(request, cx, move |store, answer, cx| {
-            let (message, error) = tell(&name, answer, None);
-            match error {
-                true => store.fail(message, cx),
-                false => says(message, cx),
-            }
+            tell(store, &name, answer, None, cx);
             cx.defer(then);
         });
     });
@@ -263,8 +287,7 @@ pub(crate) fn sign_in(
             let url = match answer {
                 Ok(Response::ToolSignInPage { url }) => url,
                 answer => {
-                    let (message, _) = tell(&name, answer, None);
-                    store.fail(message, cx);
+                    tell(store, &name, answer, None, cx);
                     return;
                 }
             };
@@ -277,11 +300,7 @@ pub(crate) fn sign_in(
                 tool_id,
             };
             store.request_result(finish, cx, move |store, answer, cx| {
-                let (message, error) = tell(&name, answer, Some("Signed in to"));
-                match error {
-                    true => store.fail(message, cx),
-                    false => says(message, cx),
-                }
+                tell(store, &name, answer, Some("Signed in to"), cx);
             });
         });
     });
@@ -364,7 +383,10 @@ impl ToolCard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let words = |hint: &'static str, words: Option<&String>, window: &mut Window, cx: &mut Context<Self>| {
+        let words = |hint: &'static str,
+                     words: Option<&String>,
+                     window: &mut Window,
+                     cx: &mut Context<Self>| {
             let words = words.cloned().unwrap_or_default();
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -373,7 +395,12 @@ impl ToolCard {
             })
         };
         let name = words("Name, like Discord", tool.map(|t| &t.name), window, cx);
-        let target = words("Command or web address", tool.map(|t| &t.target), window, cx);
+        let target = words(
+            "Command or web address",
+            tool.map(|t| &t.target),
+            window,
+            cx,
+        );
         let subs = [
             cx.subscribe(&name, Self::typed),
             cx.subscribe(&target, Self::typed),
@@ -486,6 +513,7 @@ impl ToolCard {
                     this.found(found)
                 }
                 Ok(_) => Status::Idle,
+                Err(err) if err.code == ErrorCode::Stopped => Status::Idle,
                 // (Something in the card is wrong, or the engine is away.)
                 Err(err) => Status::Problem(on_a_line(&err.message)),
             };
@@ -555,7 +583,9 @@ impl ToolCard {
                 project_id: self.project.clone(),
                 tool_id: self.id.clone(),
             };
-            (self.store).update(cx, |store, cx| store.request_result(request, cx, |_, _, _| {}));
+            (self.store).update(cx, |store, cx| {
+                store.request_result(request, cx, |_, _, _| {})
+            });
         }
     }
 }
@@ -604,9 +634,8 @@ impl Render for ToolCard {
             let _ = name;
             button.cursor_pointer()
         };
-        let quiet = |words: &'static str| {
-            (div().text_sm().text_color(p.muted_foreground)).child(words)
-        };
+        let quiet =
+            |words: &'static str| (div().text_sm().text_color(p.muted_foreground)).child(words);
         let is_elsewhere = self.store.read(cx).is_elsewhere();
         let keys: Vec<_> = (self.keys.iter())
             .map(|line| {
@@ -660,7 +689,11 @@ impl Render for ToolCard {
             }));
         let names: Option<SharedString> = match &self.status {
             Status::Works(tools) if !tools.is_empty() => {
-                let names: Vec<_> = tools.iter().take(MAX_NAMES).map(|name| called(name)).collect();
+                let names: Vec<_> = tools
+                    .iter()
+                    .take(MAX_NAMES)
+                    .map(|name| called(name))
+                    .collect();
                 Some(names.join(", ").into())
             }
             _ => None,
@@ -671,11 +704,15 @@ impl Render for ToolCard {
                 let words = "Checking… The first time can take a minute, while it downloads.";
                 (Some(words.to_owned()), false)
             }
-            Status::Works(found) => {
-                (Some(format!("It works: {} found.", tools(found.len()))), false)
-            }
+            Status::Works(found) => (
+                Some(format!("It works: {} found.", tools(found.len()))),
+                false,
+            ),
             Status::SignIn(why) if is_elsewhere => (Some(why.clone()), false),
-            Status::SignIn(why) => (Some(format!("{why} Its page opens in your browser.")), false),
+            Status::SignIn(why) => (
+                Some(format!("{why} Its page opens in your browser.")),
+                false,
+            ),
             Status::Failed(why) | Status::Problem(why) => (Some(why.clone()), true),
         };
         let said = said.map(|said| {
@@ -710,7 +747,9 @@ impl Render for ToolCard {
             .child(Input::new(&self.target).disabled(is_busy))
             .child(quiet("Like npx -y some-mcp-server"))
             .children(keys)
-            .when(self.keys.len() < MAX_KEYS, |d| d.child(h_flex().child(add_key)))
+            .when(self.keys.len() < MAX_KEYS, |d| {
+                d.child(h_flex().child(add_key))
+            })
             .when(has_keys, |d| d.child(quiet(kept)))
             .children(said)
             .child(
@@ -800,21 +839,25 @@ mod tests {
             is_wanted: true,
             ..ToolSignIn::default()
         };
-        says(wanted, "Sign in to use it", true);
+        says(wanted.clone(), "Sign in to use it", true);
         let again = ToolSignIn {
             is_done: true,
             ..wanted
         };
-        says(again, "Sign in again to use it", true);
+        says(again.clone(), "Sign in again to use it", true);
         let more = ToolSignIn {
             wants_more: true,
             ..again
         };
-        says(more, "Sign in again to allow what it needs", true);
+        says(more.clone(), "Sign in again to allow what it needs", true);
         let waits = ToolSignIn {
             is_waiting: true,
             ..more
         };
-        says(waits, "Waiting for you to sign in…", false);
+        says(waits.clone(), "Opening its page…", false);
+        let at = Some("accounts.example.com".into());
+        let open = ToolSignIn { at, ..waits };
+        let line = "Waiting for you to sign in at accounts.example.com…";
+        says(open, line, false);
     }
 }

@@ -1332,7 +1332,7 @@ pub struct ProjectTool {
 }
 
 /// How it stands with the person's sign-in to a tool at a web address.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ToolSignIn {
     pub is_done: bool,
@@ -1340,8 +1340,10 @@ pub struct ToolSignIn {
     pub is_wanted: bool,
     /// The person is signed in, and it needs them to allow more.
     pub wants_more: bool,
-    /// Its page is open.
+    /// Its page is open, or about to be.
     pub is_waiting: bool,
+    /// Whose page it is: "accounts.example.com".
+    pub at: Option<String>,
 }
 
 /// A tool as the person types it.

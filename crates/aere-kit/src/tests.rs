@@ -1121,14 +1121,24 @@ mod tools {
         let kit = kit(&dir);
         let (first, second) = (add(&kit, discord()), add(&kit, draft("Second", "x", &[])));
         kit.keep_sign_in(&first, "their sign-in").unwrap();
-        assert_eq!(kit.let_go(first.id), None, "it is still there");
-        kit.remove_tool(first.id).unwrap();
+        let out = |id| kit.remove_tool(id).unwrap().unwrap();
+        let before = out(first.id);
+        kit.put_tool_back(first.id).unwrap();
+        assert_eq!(kit.let_go(before.time), None, "it was put back");
+        let now = out(first.id);
         assert_eq!(kit.all_sign_ins(), ["their sign-in"]);
-        assert_eq!(kit.let_go(second.id), None, "another one was removed");
-        assert_eq!(kit.let_go(first.id).as_deref(), Some("their sign-in"));
-        assert_eq!(kit.let_go(first.id), None);
+        assert_eq!(kit.let_go(before.time), None, "another time");
+        assert_eq!(kit.let_go(now.time).as_deref(), Some("their sign-in"));
+        assert_eq!(kit.let_go(now.time), None);
         assert!(kit.put_tool_back(first.id).is_err());
         assert!(kit.all_sign_ins().is_empty());
+        assert_eq!(kit.remove_tool(first.id), Ok(None), "it is gone");
+
+        // The one taken out after it takes its place.
+        kit.keep_sign_in(&second, "another").unwrap();
+        assert_eq!(out(second.id).gone, None);
+        let third = add(&kit, draft("Third", "x", &[]));
+        assert_eq!(out(third.id).gone.as_deref(), Some("another"));
     }
 
     #[test]
@@ -1150,7 +1160,7 @@ mod tools {
                 kit.save_tool(keep, None).map(|_| ()),
                 kit.save_tool(draft("New", "x", &[("K", Some("v"))]), None)
                     .map(|_| ()),
-                kit.remove_tool(tool.id),
+                kit.remove_tool(tool.id).map(|_| ()),
             ] {
                 let why = refused.unwrap_err().0;
                 assert!(

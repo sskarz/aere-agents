@@ -3,6 +3,7 @@
 
 use super::given_tests::{given, skill};
 use super::*;
+use crate::store::StoreEvent;
 use loft_protocol::{ContextChange, ProjectTool, SecretString, ToolDraft, ToolSignIn};
 
 fn tool(name: &str) -> ProjectTool {
@@ -147,7 +148,10 @@ fn a_tool_is_tried_and_added_with_one_press(cx: &mut TestAppContext) {
     let [draft] = &saved[..] else {
         panic!("{saved:?}");
     };
-    assert_eq!((&*draft.name, &*draft.target), ("Discord", "npx some-server"));
+    assert_eq!(
+        (&*draft.name, &*draft.target),
+        ("Discord", "npx some-server")
+    );
     assert_eq!(draft.keys[0].name, "TOKEN");
     assert_eq!(draft.keys[0].value, Some(SecretString::new("abc")));
     app.is_given();
@@ -215,7 +219,10 @@ fn a_saved_key_stays_unless_it_is_typed_again(cx: &mut TestAppContext) {
     app.draws();
     let (_, saved) = drafts(&engine);
     assert_eq!(saved[0].id, "discord");
-    assert_eq!((&*saved[0].keys[0].name, &saved[0].keys[0].value), ("TOKEN", &None));
+    assert_eq!(
+        (&*saved[0].keys[0].name, &saved[0].keys[0].value),
+        ("TOKEN", &None)
+    );
 }
 
 #[gpui::test]
@@ -251,7 +258,31 @@ fn a_sign_in_opens_its_page_and_is_waited_for(cx: &mut TestAppContext) {
     app.is_given();
     app.clicks("sign in Discord");
     let asked = super::asked(&engine);
-    assert!(matches!(asked[..], [Request::StopToolSignIn { .. }]), "{asked:?}");
+    assert!(
+        matches!(asked[..], [Request::StopToolSignIn { .. }]),
+        "{asked:?}"
+    );
+}
+
+#[gpui::test]
+fn a_check_that_was_stopped_is_no_error(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(with_tools(vec![tool("Discord")]));
+    app.clicks("tab Context");
+    let said = Rc::new(RefCell::new(Vec::new()));
+    let hears = said.clone();
+    let _heard = app.cx.update(|_, cx| {
+        cx.subscribe(&app.store, move |_, event, _| {
+            if let StoreEvent::Notify { message, .. } = event {
+                hears.borrow_mut().push(message.clone());
+            }
+        })
+    });
+    engine.borrow_mut().stops_checks = true;
+    app.clicks_right("tool Discord");
+    app.cx.simulate_keystrokes("down down enter");
+    app.draws();
+    assert_eq!(*said.borrow(), ["Checking Discord…"]);
 }
 
 #[gpui::test]

@@ -1843,6 +1843,8 @@ pub enum ErrorCode {
     Forbidden,
     /// There is no browser for the pages: `Request::BrowserApp` sets one up.
     NoBrowser,
+    /// It was stopped, by the person or by a newer one: nobody has to be told.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

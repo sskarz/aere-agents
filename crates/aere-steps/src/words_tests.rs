@@ -130,6 +130,14 @@ fn a_step_of_every_kind_and_agent() {
             none(),
             "Using my_maps_3f9a: find place",
         ),
+        // (Nor is it one of the engine's own.)
+        (
+            Kind::Mcp,
+            "mcp__agentloft_3f9a__find_place",
+            "mcp__agentloft_3f9a__find_place",
+            none(),
+            "Using agentloft_3f9a: find place",
+        ),
         // Codex.
         (
             Kind::Change,

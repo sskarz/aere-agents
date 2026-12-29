@@ -132,7 +132,7 @@ What the agents part of today's Mac app (Aere Browser, `aere-browser` at `0a6831
 | Notes: list, form, earlier versions, delete and put back (`project-memory.md`) | **Has it** (`ui/project/notes.rs`) | – | no |
 | Notes tidied in the background, Tidy Now, earlier sets, Forget Everything, Show in Finder | **Missing** | medium | no |
 | Instructions and skills of a project | **In work** (Context tab) | large | yes |
-| A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **Missing**: planned after the Context tab (part 4) | large | yes |
+| A project's own tools: server, keys, sign-in, "Try" (`project-tools.md`, `project-sign-in.md`) | **There**: in the Context tab and the project's settings; tried on Linux (piece 32) | – | no |
 | Marketplace: plugin tiles, icons, updates (`project-marketplace.md`) | **Missing**: same | large | yes |
 | Project's settings card: General, Memory, Tools and skills, Folders, Allowed (`Projects/ProjectSettingsCard.swift`) | **Differs**: one page in Settings: name, icon, agent and model, workspace, remove (`ui/settings/projects.rs`) | medium | yes |
 | Models: coordinator and threads apart, "Automatic" (`project-models.md`) | **In work** as one setting for threads; "Automatic" wasn't found | medium | yes |

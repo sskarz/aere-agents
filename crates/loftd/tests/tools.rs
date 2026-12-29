@@ -22,15 +22,15 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 /// Long enough for a busy machine; only a hung test waits for it.
 const HUNG: Duration = Duration::from_secs(30);
 const KEY: &str = "very-secret";
-/// Says which key it has, and in its folder's `over` that it is over.
+/// Says which key it has, and in its folder's `runs` which process it is.
 const SERVER: &str = r#"#!/bin/sh
+echo $$ > "$1.new" && mv "$1.new" "$1"
 while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}' ;;
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s"}]}}\n' "$TOKEN" ;;
   esac
 done
-echo yes > "$1"
 "#;
 
 struct Env {
@@ -38,6 +38,8 @@ struct Env {
     paths: Paths,
     agents: Agents,
     daemon: Daemon,
+    app: Client,
+    tool: (ProjectId, String),
     thread: ThreadId,
 }
 
@@ -75,16 +77,17 @@ impl Env {
         };
         let server = dir.path().join("server");
         loft_config::write_program(&server, SERVER).unwrap();
-        let over = dir.path().join("over");
+        let runs = dir.path().join("runs");
         let draft = ToolDraft {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Discord".into(),
-            target: format!("'{}' '{}'", server.display(), over.display()),
+            target: format!("'{}' '{}'", server.display(), runs.display()),
             keys: vec![ToolKey {
                 name: "TOKEN".into(),
                 value: Some(SecretString::new(KEY)),
             }],
         };
+        let tool = (project.id.clone(), draft.id.clone());
         let save = Request::ChangeProjectContext {
             project_id: project.id.clone(),
             change: ContextChange::SaveTool { draft },
@@ -103,6 +106,8 @@ impl Env {
             paths,
             agents,
             daemon,
+            app,
+            tool,
             thread: thread.id,
         }
     }
@@ -116,8 +121,24 @@ impl Env {
         (tool.expect("the tool"), key.expose().to_owned())
     }
 
-    fn over(&self) -> PathBuf {
-        self.dir.path().join("over")
+    fn runs(&self) -> PathBuf {
+        self.dir.path().join("runs")
+    }
+
+    /// Until what the engine started for it is gone.
+    async fn is_over(&self) {
+        let pid = std::fs::read_to_string(self.runs()).unwrap();
+        let is_there = async || {
+            let mut kill = tokio::process::Command::new("kill");
+            let asks = kill.args(["-0", pid.trim()]).stderr(Stdio::null());
+            asks.status().await.unwrap().success()
+        };
+        let over = async {
+            while is_there().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(HUNG, over).await.expect("it runs on");
     }
 }
 
@@ -177,13 +198,26 @@ async fn an_agent_uses_a_tool_whose_key_it_never_has() {
     let tools = running.asks(2, "tools/list").await;
     assert_eq!(tools["result"]["tools"][0]["name"], KEY);
     running.ends().await;
-    // What the engine started for it goes too.
-    let over = async {
-        while !env.over().exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    env.is_over().await;
+    env.daemon.shutdown().await;
+}
+
+/// The person turns it off while an agent has it.
+#[tokio::test]
+async fn a_tool_that_is_turned_off_ends_for_its_agent() {
+    let env = Env::start().await;
+    let (tool, key) = env.given().await;
+    let mut running = Running::start(&tool, &key);
+    running.asks(1, "initialize").await;
+    let (project_id, id) = env.tool.clone();
+    let off = Request::ChangeProjectContext {
+        project_id,
+        change: ContextChange::TurnTool { id, is_on: false },
     };
-    tokio::time::timeout(HUNG, over).await.expect("it runs on");
+    env.app.request(off).await.unwrap();
+    let end = tokio::time::timeout(HUNG, running.program.wait()).await;
+    assert!(end.expect("it goes on").unwrap().success());
+    env.is_over().await;
     env.daemon.shutdown().await;
 }
 
@@ -201,8 +235,8 @@ async fn a_tool_that_cant_be_had_answers_without_tools() {
         running.ends().await;
     };
     has_none("not a key").await;
-    let over = env.over();
+    let runs = env.runs();
     env.daemon.shutdown().await;
     has_none(&key).await;
-    assert!(!over.exists(), "it was started");
+    assert!(!runs.exists(), "it was started");
 }

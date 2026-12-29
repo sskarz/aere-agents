@@ -705,8 +705,15 @@ fn redirect_page(url: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let dir = loft_config::private_temp_dir("agentloft-open").ok()?;
-    let path = dir.join("link.html");
-    let _ = std::fs::remove_file(&path);
+    // (Two links may be opened at once: each has its own. Those of an app that ended before it deleted them go now.)
+    for old in std::fs::read_dir(&dir).ok()?.flatten() {
+        let changed = old.metadata().and_then(|about| about.modified()).ok();
+        let age = changed.and_then(|changed| changed.elapsed().ok());
+        if age.is_some_and(|age| age > Duration::from_secs(60)) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let path = dir.join(format!("{}.html", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -754,6 +761,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            let other = redirect_page("http://127.0.0.1:4780/#token=other").unwrap();
+            assert!(std::fs::read_to_string(&file).unwrap().contains("s3cret"));
+            std::fs::remove_file(file).unwrap();
+            std::fs::remove_file(other).unwrap();
         }
     }
 

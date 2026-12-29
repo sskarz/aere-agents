@@ -43,12 +43,37 @@ impl fmt::Debug for Launch {
 }
 
 impl Launch {
-    /// What mustn't show in anything the tool says.
+    /// What mustn't show in anything the tool says: its keys, and what looks like one among its arguments and in its address.
     pub fn secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
         match self {
-            Self::Program { keys, .. } => keys.values().cloned().collect(),
-            Self::Web { headers, .. } => headers.values().cloned().collect(),
+            Self::Program { args, keys, .. } => {
+                secrets.extend(keys.values().cloned());
+                let mut is_after_flag = false;
+                for arg in args {
+                    // ("API_KEY=…", "Authorization: Bearer …")
+                    let named = ['=', ':'].iter().find_map(|between| {
+                        let (name, value) = arg.split_once(*between)?;
+                        names_key(name).then_some(value)
+                    });
+                    let value = arg.split_once('=').filter(|_| arg.starts_with('-'));
+                    let value = value.map_or(arg.as_str(), |(_, value)| value);
+                    if let Some(key) = named {
+                        secrets.push(key.trim().to_owned());
+                    } else if is_random(value) || (is_after_flag && !arg.starts_with('-')) {
+                        secrets.push(value.to_owned());
+                    } else if let Ok(url) = Url::parse(value) {
+                        of_address(&url, &mut secrets);
+                    }
+                    is_after_flag = arg.starts_with('-') && !arg.contains('=') && names_key(arg);
+                }
+            }
+            Self::Web { url, headers } => {
+                secrets.extend(headers.values().cloned());
+                of_address(url, &mut secrets);
+            }
         }
+        secrets
     }
 
     /// Why this can't start on this computer, if that is known before trying.
@@ -60,6 +85,46 @@ impl Launch {
             _ => None,
         }
     }
+}
+
+/// Whether a flag or a variable of this name holds a key.
+fn names_key(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let words = [
+        "key",
+        "token",
+        "secret",
+        "passw",
+        "auth",
+        "credential",
+        "pat",
+    ];
+    let mut parts = name.split(|c: char| !c.is_ascii_alphanumeric());
+    let is_name = name.len() <= 64 && !name.contains(char::is_whitespace);
+    is_name
+        && (parts.any(|part| {
+            words
+                .iter()
+                .any(|w| part == *w || (w.len() > 3 && part.contains(w)))
+        }) || name.ends_with("key"))
+}
+
+/// A long word that nobody would type.
+fn is_random(word: &str) -> bool {
+    let is_one = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '=' | '.');
+    let digits = word.chars().filter(char::is_ascii_digit).count();
+    word.len() >= 20 && word.chars().all(is_one) && digits >= 3 && !word.contains("..")
+}
+
+pub(crate) fn of_address(url: &Url, secrets: &mut Vec<String>) {
+    secrets.extend(url.password().map(str::to_owned));
+    let query = url.query().unwrap_or_default().split('&');
+    for part in query.filter_map(|part| part.split_once('=')) {
+        secrets.push(part.1.to_owned());
+    }
+    secrets.extend(url.query_pairs().map(|(_, value)| value.into_owned()));
+    let folders = url.path_segments().into_iter().flatten();
+    secrets.extend(folders.filter(|name| is_random(name)).map(str::to_owned));
 }
 
 pub(crate) fn missing(command: &str) -> String {

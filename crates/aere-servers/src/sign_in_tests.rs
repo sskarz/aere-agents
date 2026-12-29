@@ -1,3 +1,4 @@
+use crate::Stop;
 use crate::sign_in::{Account, PAGE_TIME, Refused, Waiting, begin, end, renewed};
 use crate::tests::{Asked, JSON, site, write};
 use crate::web::Wanted;
@@ -8,7 +9,6 @@ use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
@@ -65,7 +65,7 @@ fn usual() -> (Url, Told) {
 }
 
 fn began(there: &Url) -> Result<Waiting, Refused> {
-    begin(there, &Wanted::default(), None, &AtomicBool::new(false))
+    begin(there, &Wanted::default(), None, &Stop::default())
 }
 
 fn items(url: &Url) -> HashMap<String, String> {
@@ -96,7 +96,7 @@ fn finished(
 ) -> Result<Account, Refused> {
     let page = waiting.page.clone();
     let person = std::thread::spawn(move || person(page));
-    let done = waiting.finish(Duration::from_secs(20), &AtomicBool::new(false));
+    let done = waiting.finish(Duration::from_secs(20), &Stop::default());
     person.join().unwrap();
     done
 }
@@ -191,8 +191,9 @@ fn only_the_one_right_answer_ends_the_wait() {
     let account = finished(began(&there).unwrap(), move |page| {
         let state = items(&page)["state"].clone();
         let port = Url::parse(&items(&page)["redirect_uri"]).unwrap().port();
-        // Somebody who says nothing.
-        let _silent = TcpStream::connect(("127.0.0.1", port.unwrap())).unwrap();
+        // Many who say nothing.
+        let silent = || TcpStream::connect(("127.0.0.1", port.unwrap())).unwrap();
+        let _silent: Vec<_> = (0..40).map(|_| silent()).collect();
         let wrong = comes_back(
             &page,
             &[("code", "x"), ("state", "other"), ("iss", &issuer)],
@@ -240,16 +241,16 @@ fn a_person_who_says_no_or_stops_or_is_gone_ends_it() {
     assert_eq!(refused, Err(Refused::Cancelled));
 
     let waiting = began(&there).unwrap();
-    let stopped = AtomicBool::new(false);
+    let stopped = Stop::default();
     let refused = std::thread::scope(|scope| {
         let waits = scope.spawn(|| waiting.finish(PAGE_TIME, &stopped));
-        stopped.store(true, Ordering::Relaxed);
+        stopped.stop();
         waits.join().unwrap()
     });
     assert_eq!(refused, Err(Refused::Cancelled));
 
     let waiting = began(&there).unwrap();
-    let refused = waiting.finish(Duration::ZERO, &AtomicBool::new(false));
+    let refused = waiting.finish(Duration::ZERO, &Stop::default());
     assert_eq!(refused, Err(Refused::TimedOut));
 }
 
@@ -366,4 +367,13 @@ fn a_sign_in_that_is_over_and_a_service_that_is_down_are_told_apart() {
         matches!(elsewhere, Err(Refused::Failed(_))),
         "{elsewhere:?}"
     );
+}
+
+#[test]
+fn a_description_that_is_too_long_isnt_read() {
+    let (there, _) = service(
+        |_, document| document["padding"] = json!("x".repeat(3 * 1024 * 1024)),
+        |_| None,
+    );
+    assert!(matches!(began(&there), Err(Refused::Failed(_))));
 }

@@ -23,6 +23,8 @@ pub struct Start<'a> {
     pub keys: BTreeMap<String, String>,
     pub path: Option<&'a str>,
     pub folder: Option<PathBuf>,
+    /// What mustn't show in what it says.
+    pub secrets: Vec<String>,
 }
 
 pub struct Program(Arc<Running>);
@@ -41,6 +43,8 @@ struct State {
     /// The agent's `initialize`, until it is answered.
     hello: Option<(Value, Vec<u8>)>,
     is_open: bool,
+    /// We ended it: nothing is wrong with it.
+    is_ended: bool,
     /// It stopped before it answered: from then on the agent has a server without tools, that says this.
     failed: Option<String>,
 }
@@ -81,8 +85,8 @@ impl Program {
             .stderr(Stdio::piped());
         // Never a folder of the project's: a program that looks around where it starts (`npx` reads the folder's package.json and .npmrc)
         // must not pick up what the project's files or its agents put there.
-        let there = start.folder.filter(|folder| folder.is_dir());
-        if let Some(folder) = there.or_else(std::env::home_dir) {
+        let there = [start.folder, std::env::home_dir()].into_iter().flatten();
+        if let Some(folder) = there.into_iter().find(|folder| folder.is_dir()) {
             command.current_dir(folder);
         }
         #[cfg(windows)]
@@ -110,7 +114,7 @@ impl Program {
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let running = Arc::new(Running {
             name: name.to_owned(),
-            secrets: start.keys.into_values().collect(),
+            secrets: start.secrets,
             hooks,
             stdin: Mutex::new(stdin),
             child: Mutex::new(Some(child)),
@@ -128,7 +132,7 @@ impl Program {
                 }
                 // (Before its last words are waited for: what it started may hold them open.)
                 running.stop();
-                let last = last.recv_timeout(Duration::from_millis(500));
+                let last = last.recv_timeout(Duration::from_secs(2));
                 running.is_over(&last.unwrap_or_default());
             }
         };
@@ -174,18 +178,16 @@ impl Program {
     }
 
     pub fn end(&self) {
-        // (Held by a `say` that waits: that one comes back once the program is gone.)
-        if let Ok(mut stdin) = self.0.stdin.try_lock() {
-            stdin.take();
+        self.0.end();
+    }
+
+    pub fn ender(&self) -> impl Fn() + Send + Sync + 'static {
+        let running = Arc::downgrade(&self.0);
+        move || {
+            if let Some(running) = running.upgrade() {
+                running.end();
+            }
         }
-        let Some(mut child) = lock(&self.0.child).take() else {
-            return;
-        };
-        if !ends_within(&mut child, GRACE) {
-            signal_group(child.id(), SIGTERM);
-            ends_within(&mut child, GRACE);
-        }
-        // Dropped, what is left of it ends.
     }
 }
 
@@ -212,6 +214,22 @@ fn end_of(mut from: impl Read) -> String {
 }
 
 impl Running {
+    fn end(&self) {
+        lock(&self.state).is_ended = true;
+        // (Held by a `say` that waits: that one comes back once the program is gone.)
+        if let Ok(mut stdin) = self.stdin.try_lock() {
+            stdin.take();
+        }
+        let Some(mut child) = lock(&self.child).take() else {
+            return;
+        };
+        if !ends_within(&mut child, GRACE) {
+            signal_group(child.id(), SIGTERM);
+            ends_within(&mut child, GRACE);
+        }
+        // Dropped, what is left of it ends.
+    }
+
     fn pass_on(&self, stdout: impl Read) {
         let mut stdout = BufReader::new(stdout);
         let mut line = Vec::new();
@@ -266,7 +284,7 @@ impl Running {
         };
         let hello = {
             let mut state = lock(&self.state);
-            if state.is_open {
+            if state.is_open || state.is_ended {
                 drop(state);
                 (self.hooks.heard)(Heard::Over);
                 return;
@@ -290,6 +308,7 @@ impl Running {
 
 impl Drop for Program {
     fn drop(&mut self) {
+        lock(&self.0.state).is_ended = true;
         self.0.stop();
     }
 }

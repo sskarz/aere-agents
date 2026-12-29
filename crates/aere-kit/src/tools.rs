@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
@@ -340,7 +341,17 @@ struct Kept {
 #[derive(Default)]
 pub(crate) struct Taken(Mutex<HashMap<std::path::PathBuf, Last>>);
 
+/// A tool that was taken out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TakenOut {
+    /// For [`Kit::let_go`]: this one time.
+    pub time: u64,
+    /// The sign-in of the one taken out before it, which can't be put back any more, for whoever tells its service.
+    pub gone: Option<String>,
+}
+
 struct Last {
+    time: u64,
     at: usize,
     tool: Tool,
     keys: Option<Keys>,
@@ -506,12 +517,12 @@ impl Kit {
         })
     }
 
-    /// Takes it out, with its keys. The last one can be put back until Aere ends.
-    pub fn remove_tool(&self, id: Uuid) -> Result<(), Refusal> {
+    /// Takes it out, with its keys. The last one can be put back until Aere ends. `None`: it was gone already.
+    pub fn remove_tool(&self, id: Uuid) -> Result<Option<TakenOut>, Refusal> {
         let _alone = self.alone();
         let mut tools = self.read_tools()?;
         let Some(at) = tools.tools.iter().position(|tool| tool.id == id) else {
-            return Ok(());
+            return Ok(None);
         };
         let tool = tools.tools.remove(at);
         let mut kept = self.read_kept()?;
@@ -520,15 +531,19 @@ impl Kit {
         if keys.is_some() || sign_in.is_some() {
             self.save_kept(&kept)?;
         }
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        let time = TIMES.fetch_add(1, Ordering::Relaxed);
         let last = Last {
+            time,
             at,
             tool,
             keys,
             sign_in,
         };
         let mut taken = self.taken.0.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.insert(self.folder.clone(), last);
-        Ok(())
+        let before = taken.insert(self.folder.clone(), last);
+        let gone = before.and_then(|before| before.sign_in);
+        Ok(Some(TakenOut { time, gone }))
     }
 
     pub fn put_tool_back(&self, id: Uuid) -> Result<(), Refusal> {
@@ -558,10 +573,11 @@ impl Kit {
         Ok(())
     }
 
-    /// The tool can't be put back any more: its keys are forgotten for good. Gives back its sign-in, for whoever tells its service.
-    pub fn let_go(&self, id: Uuid) -> Option<String> {
+    /// What was taken out at that time can't be put back any more: its keys are forgotten for good. Gives back its sign-in, for whoever
+    /// tells its service.
+    pub fn let_go(&self, time: u64) -> Option<String> {
         let mut taken = self.taken.0.lock().unwrap_or_else(PoisonError::into_inner);
-        (taken.get(&self.folder)).filter(|last| last.tool.id == id)?;
+        (taken.get(&self.folder)).filter(|last| last.time == time)?;
         taken.remove(&self.folder)?.sign_in
     }
 

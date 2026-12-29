@@ -83,6 +83,6 @@ pub fn origin(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
-pub(crate) fn host(url: &Url) -> &str {
+pub fn host(url: &Url) -> &str {
     url.host_str().unwrap_or("It")
 }

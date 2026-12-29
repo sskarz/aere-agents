@@ -231,12 +231,22 @@ fn web(step: &Step, input: impl Fn(&[&str]) -> Option<String>, named: Option<Str
     }
 }
 
-/// What a server is called. A project's own have a mark at the end that is for agents alone (`aere-kit`): "discord_3f9a" is "Discord".
+/// What a server is called. A project's own have a mark at the end that is for agents alone (`aere-kit`): "discord_3f9a" is "Discord". (One that would
+/// be called as we are keeps its mark.)
 pub fn server(name: &str) -> String {
-    let is_mark = |mark: &str| mark.len() == 4 && mark.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    let is_ours = |name: &str| (name.bytes()).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-'));
+    let is_mark = |mark: &str| {
+        mark.len() == 4 && mark.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let is_ours =
+        |name: &str| (name.bytes()).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-'));
     match name.split_once('_') {
-        Some((ours, mark)) if !ours.is_empty() && is_ours(ours) && is_mark(mark) => {
+        Some((ours, mark))
+            if !ours.is_empty()
+                && is_ours(ours)
+                && is_mark(mark)
+                && !ours.starts_with("aere")
+                && !ours.starts_with("agentloft") =>
+        {
             let words = ours.replace('-', " ");
             words[..1].to_uppercase() + &words[1..]
         }

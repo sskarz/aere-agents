@@ -149,7 +149,13 @@ impl Given {
     }
 
     /// What can be done with a tool, but for what changes the project.
-    pub fn act(&mut self, act: Act, tool: &ProjectTool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn act(
+        &mut self,
+        act: Act,
+        tool: &ProjectTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (store, project) = (&self.store, &self.project);
         match act {
             Act::Edit => tools::open_card(store, project, Some(tool), window, cx),

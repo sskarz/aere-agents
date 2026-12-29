@@ -34,7 +34,10 @@ pub mod words;
 pub use launch::Launch;
 pub use web::{Renewal, Wanted};
 
+use bytes::Bytes;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// A longer message ends the tool: nobody means to send an agent more.
 pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
@@ -59,6 +62,36 @@ pub enum Heard {
     Over,
 }
 
+/// Stops what takes a while, from any thread.
+#[derive(Default)]
+pub struct Stop {
+    is_stopped: AtomicBool,
+    wakes: Mutex<Vec<Box<dyn Fn() + Send>>>,
+}
+
+impl Stop {
+    pub fn stop(&self) {
+        let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.is_stopped.store(true, Ordering::Relaxed);
+        wakes.drain(..).for_each(|wake| wake());
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.is_stopped.load(Ordering::Relaxed)
+    }
+
+    /// `wake` is called once it is stopped: whoever waits looks then. It may not wait itself.
+    pub fn wakes(&self, wake: impl Fn() + Send + 'static) {
+        let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_stopped() {
+            drop(wakes);
+            wake();
+        } else {
+            wakes.push(Box::new(wake));
+        }
+    }
+}
+
 /// How a [`Server`] reaches whoever opened it. All of it may be called from any thread.
 pub struct Hooks {
     /// Never twice at once. It may wait: then the tool does too. `false`: nobody listens any more.
@@ -78,6 +111,7 @@ pub enum Server {
 impl Server {
     /// `name`: what the person calls it. `env`: what a program starts in, the tool's keys and `PATH` aside.
     pub fn open(name: &str, launch: Launch, env: &HashMap<String, String>, hooks: Hooks) -> Self {
+        let secrets = launch.secrets();
         match launch {
             Launch::Program {
                 command,
@@ -92,6 +126,7 @@ impl Server {
                     keys,
                     path: path.as_deref(),
                     folder,
+                    secrets,
                 };
                 program::Program::start(name, start, env, hooks)
                     .map_or_else(Self::Without, Self::Program)
@@ -106,11 +141,21 @@ impl Server {
     }
 
     /// One line of the agent's. Comes back once the next may be said, which can take a while.
-    pub fn say(&self, line: &[u8]) {
+    pub fn say(&self, line: impl Into<Bytes>) {
+        let line = line.into();
         match self {
-            Self::Program(program) => program.say(line),
+            Self::Program(program) => program.say(&line),
             Self::Web(web) => web.say(line),
-            Self::Without(without) => without.say(line),
+            Self::Without(without) => without.say(&line),
+        }
+    }
+
+    /// Ends it from elsewhere, for as long as it is there: the person took the tool away.
+    pub fn ender(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        match self {
+            Self::Program(program) => Some(Box::new(program.ender())),
+            Self::Web(web) => Some(Box::new(web.ender())),
+            Self::Without(_) => None,
         }
     }
 

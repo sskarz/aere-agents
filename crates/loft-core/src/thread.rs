@@ -38,6 +38,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
+/// Of what the person is told that a chat goes on without.
+const MAX_WARNED: usize = 20;
 /// Of the threads that one notice names.
 const NAMED_THREADS: usize = 10;
 /// What an agent is sent to go on with a turn that was cut off.
@@ -936,7 +938,8 @@ impl ThreadActor {
     fn on_command(&mut self, cmd: ThreadCmd) {
         match cmd {
             ThreadCmd::Warn { text } => {
-                if self.warned.insert(text.clone()) {
+                // (So many that nobody reads them: an agent that starts its tools again and again.)
+                if self.warned.len() < MAX_WARNED && self.warned.insert(text.clone()) {
                     let level = NoticeLevel::Warning;
                     self.on_harness_event(HarnessEvent::Notice { level, text });
                 }

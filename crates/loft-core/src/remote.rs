@@ -960,6 +960,10 @@ impl Core {
                 .handle(Request::GetSettings)
                 .await
                 .map(redact_settings_response),
+            Request::ProjectContext { project_id } if !policy.allow_terminal => self
+                .handle(Request::ProjectContext { project_id })
+                .await
+                .map(redact_tools),
             Request::UiFiles { known } => Ok(Response::UiFiles {
                 files: self.ui_files(known.as_deref(), true)?.map(Box::new),
             }),
@@ -1013,6 +1017,25 @@ impl Core {
             Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
     }
+}
+
+/// What a tool runs, and where it is, may have a key in it: a session that
+/// can't change one sees the program or the site alone.
+fn redact_tools(mut response: Response) -> Response {
+    use aere_servers::{address, words};
+    if let Response::ProjectContext { context } = &mut response {
+        for tool in &mut context.tools {
+            let target = match tool.is_web {
+                true => address::web(&tool.target).map(|url| address::host(&url).to_owned()),
+                false => words::split(&tool.target, None).and_then(|words| {
+                    let name = words[0].rsplit(['/', '\\']).next();
+                    name.map(str::to_owned)
+                }),
+            };
+            tool.target = target.unwrap_or_default();
+        }
+    }
+    response
 }
 
 /// Settings as a remote session sees them: agents' environment variables

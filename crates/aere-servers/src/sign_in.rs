@@ -15,18 +15,18 @@
 //! A service that takes no introductions can't be signed in to: it lets in only apps it knows, and Aere never passes itself off as one.
 
 use crate::web::{Wanted, agent};
-use crate::{address, words};
+use crate::{Stop, address, words};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::{Request, StatusCode, header};
 use url::Url;
@@ -41,6 +41,10 @@ const MAX_REDIRECTS: usize = 5;
 /// Of what waits at our own address.
 const MAX_CALLS: usize = 32;
 const CALL_TIME: Duration = Duration::from_secs(10);
+/// For one answer of a service.
+const ANSWER_TIME: Duration = Duration::from_secs(30);
+/// The same while an agent waits for its tools.
+const RENEW_TIME: Duration = Duration::from_secs(10);
 /// Of the names of what to ask for, together.
 const MAX_SCOPE: usize = 4000;
 
@@ -216,7 +220,7 @@ pub fn begin(
     address: &Url,
     wanted: &Wanted,
     keep: Option<&str>,
-    stop: &AtomicBool,
+    stop: &Stop,
 ) -> Result<Waiting, Refused> {
     let mut service = service_for(address, wanted, stop)?;
     service.scope = both(service.scope.as_deref(), keep);
@@ -226,7 +230,7 @@ pub fn begin(
     let port = listener.local_addr().map_err(no_room)?.port();
     let back = format!("http://127.0.0.1:{port}{BACK}");
     let client = register(&service, &back)?;
-    if stop.load(Ordering::Relaxed) {
+    if stop.is_stopped() {
         return Err(Refused::Cancelled);
     }
     let (verifier, state) = (random(), random());
@@ -244,8 +248,13 @@ pub fn begin(
 }
 
 impl Waiting {
+    /// Whose page it is: "accounts.example.com".
+    pub fn host(&self) -> String {
+        self.service.host()
+    }
+
     /// Until the person is done on the page. `stop`: set from another thread, it is over.
-    pub fn finish(self, time: Duration, stop: &AtomicBool) -> Result<Account, Refused> {
+    pub fn finish(self, time: Duration, stop: &Stop) -> Result<Account, Refused> {
         let code = self.wait(time, stop)?;
         let fields = [
             ("grant_type", "authorization_code"),
@@ -255,7 +264,8 @@ impl Waiting {
             ("resource", &self.service.resource),
         ];
         let host = self.service.host();
-        let token = ask(&self.service.token, &fields, &self.client, &host)?;
+        let to = &self.service.token;
+        let token = ask(to, &fields, &self.client, &host, ANSWER_TIME)?;
         let mut account = Account {
             address: self.address.into(),
             resource: self.service.resource,
@@ -272,44 +282,58 @@ impl Waiting {
     }
 
     /// The code of the one answer that counts. Anything else that knocks doesn't end the wait.
-    fn wait(&self, time: Duration, stop: &AtomicBool) -> Result<String, Refused> {
+    fn wait(&self, time: Duration, stop: &Stop) -> Result<String, Refused> {
         let failed =
             |_| Refused::Failed("Aere couldn’t wait for the sign-in page’s answer.".into());
-        self.listener.set_nonblocking(true).map_err(failed)?;
-        let end = Instant::now() + time;
         let (says, hears) = mpsc::channel();
-        let open = std::sync::Arc::new(AtomicUsize::new(0));
-        loop {
-            // (Each caller has a thread for its few seconds: one that says nothing holds nobody up.)
-            while let Ok((stream, _)) = self.listener.accept() {
-                if open.load(Ordering::Relaxed) >= MAX_CALLS {
-                    continue;
-                }
-                open.fetch_add(1, Ordering::Relaxed);
-                let counts = Counts {
-                    state: self.state.clone(),
-                    issuer: self.service.issuer.clone(),
-                    says_issuer: self.service.says_issuer,
-                };
-                let (says, open) = (says.clone(), open.clone());
-                let hear = move || {
-                    if let Some(said) = answer_call(stream, &counts) {
-                        let _ = says.send(said);
+        let stopped = says.clone();
+        stop.wakes(move || drop(stopped.send(Err(Refused::Cancelled))));
+        let listener = self.listener.try_clone().map_err(failed)?;
+        let at = listener.local_addr().map_err(failed)?;
+        let counts = Arc::new(Counts {
+            state: self.state.clone(),
+            issuer: self.service.issuer.clone(),
+            says_issuer: self.service.says_issuer,
+        });
+        let is_over = Arc::new(AtomicBool::new(false));
+        let accepts = {
+            let is_over = is_over.clone();
+            move || {
+                let mut open = VecDeque::<TcpStream>::new();
+                for stream in listener.incoming() {
+                    if is_over.load(Ordering::Relaxed) {
+                        return;
                     }
-                    open.fetch_sub(1, Ordering::Relaxed);
-                };
-                let _ = std::thread::Builder::new()
-                    .name("signed-in".into())
-                    .spawn(hear);
+                    // (Each caller has a thread for its few seconds: one that says nothing holds nobody up. The one that is there longest
+                    // makes room.)
+                    let Ok(stream) = stream else { continue };
+                    if open.len() == MAX_CALLS
+                        && let Some(oldest) = open.pop_front()
+                    {
+                        let _ = oldest.shutdown(std::net::Shutdown::Both);
+                    }
+                    open.extend(stream.try_clone());
+                    let (says, counts) = (says.clone(), counts.clone());
+                    let hear = move || {
+                        if let Some(said) = answer_call(stream, &counts) {
+                            let _ = says.send(said);
+                        }
+                    };
+                    let _ = named("signed-in").spawn(hear);
+                }
             }
-            match hears.recv_timeout(Duration::from_millis(100)) {
-                Ok(said) => return said,
-                Err(_) if stop.load(Ordering::Relaxed) => return Err(Refused::Cancelled),
-                Err(_) if Instant::now() >= end => return Err(Refused::TimedOut),
-                Err(_) => {}
-            }
-        }
+        };
+        named("sign-in-page").spawn(accepts).map_err(failed)?;
+        let said = hears.recv_timeout(time);
+        is_over.store(true, Ordering::Relaxed);
+        // (It waits for the next caller: that is us.)
+        let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1));
+        said.unwrap_or(Err(Refused::TimedOut))
     }
+}
+
+fn named(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new().name(name.into())
 }
 
 /// What makes an answer this sign-in's.
@@ -419,8 +443,7 @@ impl Counts {
 
 /// A service's own words, for a sentence of ours.
 fn short(text: &str, longest: usize) -> String {
-    let text = text.chars().map(|c| if c.is_control() { ' ' } else { c });
-    text.take(longest).collect()
+    words::seen(text).take(longest).collect()
 }
 
 /// Both lists of what to ask for, each once.
@@ -474,7 +497,8 @@ pub fn renewed(account: &Account) -> Result<Account, Refused> {
         ("refresh_token", refresh),
         ("resource", &account.resource),
     ];
-    let token = ask(&account.token_endpoint, &fields, &account.client, &host)?;
+    let (to, client) = (&account.token_endpoint, &account.client);
+    let token = ask(to, &fields, client, &host, RENEW_TIME)?;
     let mut account = account.clone();
     account.take(token);
     Ok(account)
@@ -490,7 +514,7 @@ pub fn end(account: &Account) {
         None => (&account.access_token, "access_token"),
     };
     let fields = [("token", token.as_str()), ("token_type_hint", kind)];
-    let _ = post_form(url, &fields, &account.client);
+    let _ = post_form(url, &fields, &account.client, ANSWER_TIME);
 }
 
 struct Token {
@@ -499,8 +523,14 @@ struct Token {
     lasts: Option<Duration>,
 }
 
-fn ask(url: &Url, fields: &[(&str, &str)], as_: &Client, host: &str) -> Result<Token, Refused> {
-    let (status, answer) = post_form(url, fields, as_)?;
+fn ask(
+    url: &Url,
+    fields: &[(&str, &str)],
+    as_: &Client,
+    host: &str,
+    time: Duration,
+) -> Result<Token, Refused> {
+    let (status, answer) = post_form(url, fields, as_, time)?;
     if !status.is_success() {
         let said = error_in(&answer, status);
         let is_over = ["invalid_grant", "invalid_client", "unauthorized_client"];
@@ -537,6 +567,7 @@ fn post_form(
     url: &Url,
     fields: &[(&str, &str)],
     client: &Client,
+    time: Duration,
 ) -> Result<(StatusCode, Vec<u8>), Refused> {
     let mut form = form_urlencoded::Serializer::new(String::new());
     form.extend_pairs(fields);
@@ -557,7 +588,7 @@ fn post_form(
         }
     }
     let form = form.finish().into_bytes();
-    post(url, "application/x-www-form-urlencoded", form, proof)
+    post(url, "application/x-www-form-urlencoded", form, proof, time)
 }
 
 /// Follows nothing: a service that is told a secret never sends one on, and whoever it named would get it.
@@ -566,6 +597,7 @@ fn post(
     kind: &str,
     body: Vec<u8>,
     proof: Option<String>,
+    time: Duration,
 ) -> Result<(StatusCode, Vec<u8>), Refused> {
     let mut request = Request::post(url.as_str())
         .header(header::CONTENT_TYPE, kind)
@@ -576,9 +608,7 @@ fn post(
     let request = request.body(body).map_err(|_| unreached())?;
     let agent = agent(url);
     let request = agent.configure_request(request);
-    let request = request
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build();
+    let request = request.timeout_global(Some(time)).build();
     let mut answer = agent.run(request).map_err(|_| unreached())?;
     Ok((answer.status(), body_of(&mut answer)?))
 }
@@ -588,13 +618,16 @@ fn unreached() -> Refused {
 }
 
 fn body_of(answer: &mut ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, Refused> {
-    let body = answer.body_mut().with_config().limit(MAX_ANSWER);
-    body.read_to_vec().map_err(|err| match err {
-        ureq::Error::BodyExceedsLimit(_) => {
-            Refused::Failed("The sign-in service sent too much data.".into())
-        }
-        _ => unreached(),
-    })
+    let mut body = Vec::new();
+    // (ureq's own limit counts what is still packed.)
+    let read = answer.body_mut().as_reader().take(MAX_ANSWER + 1);
+    { read }.read_to_end(&mut body).map_err(|_| unreached())?;
+    if body.len() as u64 > MAX_ANSWER {
+        return Err(Refused::Failed(
+            "The sign-in service sent too much data.".into(),
+        ));
+    }
+    Ok(body)
 }
 
 /// What a failed answer calls it. Never what was asked.
@@ -624,9 +657,7 @@ fn described(url: &Url, server: &Url) -> Described {
         };
         let agent = agent(&url);
         let request = agent.configure_request(request);
-        let request = request
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build();
+        let request = request.timeout_global(Some(ANSWER_TIME)).build();
         let Ok(mut answer) = agent.run(request) else {
             return Described::Down;
         };
@@ -654,7 +685,7 @@ fn described(url: &Url, server: &Url) -> Described {
     Described::Not
 }
 
-fn service_for(server: &Url, wanted: &Wanted, stop: &AtomicBool) -> Result<Service, Refused> {
+fn service_for(server: &Url, wanted: &Wanted, stop: &Stop) -> Result<Service, Refused> {
     let host = address::host(server).to_owned();
     if !address::may_reach(server) {
         return Err(Refused::NoPage(host));
@@ -671,7 +702,7 @@ fn service_for(server: &Url, wanted: &Wanted, stop: &AtomicBool) -> Result<Servi
     // Something on the way couldn't be reached: then nothing is said about whether there is a page.
     let mut is_down = false;
     let mut read = |url: &Url| {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_stopped() {
             return Err(Refused::Cancelled);
         }
         Ok(match described(url, server) {
@@ -835,7 +866,7 @@ fn register(service: &Service, back: &str) -> Result<Client, Refused> {
         about["scope"] = json!(scope);
     }
     let about = about.to_string().into_bytes();
-    let (status, answer) = post(url, "application/json", about, None)?;
+    let (status, answer) = post(url, "application/json", about, None, ANSWER_TIME)?;
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Err(Refused::OnlyKnownApps(host));
     }

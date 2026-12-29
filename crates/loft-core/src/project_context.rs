@@ -458,6 +458,10 @@ impl Core {
             }
             _ => {}
         }
+        let is_turned_off = match &change {
+            ContextChange::TurnTool { id, is_on: false } => Some(id.clone()),
+            _ => None,
+        };
         let tool = |id: &str| Uuid::parse_str(id).map_err(|err| Refusal(err.to_string()));
         let done = self.with_kit(project, move |kit| match change {
             ContextChange::Instructions { text, over } => kit.save_instructions(&text, &over),
@@ -482,7 +486,11 @@ impl Core {
             | ContextChange::RemoveTool { .. }
             | ContextChange::SignOutOfTool { .. } => Ok(()),
         });
-        done.await
+        done.await?;
+        if let Some(id) = is_turned_off.and_then(|id| Uuid::parse_str(&id).ok()) {
+            self.close_tool(id);
+        }
+        Ok(())
     }
 
     /// The project is being removed, and its chats are gone already.

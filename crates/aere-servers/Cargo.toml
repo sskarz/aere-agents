@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+# A message keeps its place among the agent's until it is sent (loftd's inbox).
+bytes = { workspace = true }
 loft-config = { workspace = true }
 loft-harness = { workspace = true }
 serde = { workspace = true }

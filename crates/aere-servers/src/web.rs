@@ -13,12 +13,13 @@
 
 use crate::events::Events;
 use crate::without::{self, Peek};
-use crate::{Heard, Hooks, MAX_MESSAGE, Problem, address, words};
+use crate::{Heard, Hooks, MAX_MESSAGE, Problem, address, launch, words};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use ureq::http::{self, HeaderName, HeaderValue, Response, header};
@@ -27,13 +28,16 @@ use url::Url;
 /// How long a server may be silent in the middle of a request: tools can take minutes.
 const REQUEST: Duration = Duration::from_secs(600);
 const SHORT: Duration = Duration::from_secs(60);
-/// Under the 30 s an agent gets to open a session: some wait for their servers in it.
-const HELLO: Duration = Duration::from_secs(20);
+/// For all of `initialize`: with a sign-in that is renewed first, under the 30 s an agent gets to open a session.
+const HELLO: Duration = Duration::from_secs(18);
 /// What follows a notification waits for it this long, and no longer.
 const IN_ORDER: Duration = Duration::from_secs(10);
 /// What isn't an answer is read this far, to say what it was.
 const MAX_ERROR: u64 = 1024 * 1024;
-const MAX_RUNNING: usize = 16;
+/// Of requests side by side. One more is refused: waiting, it would hold up what cancels another.
+const MAX_RUNNING: usize = 32;
+/// Of notifications: more than one only when the server doesn't end its answer to one.
+const MAX_TOLD: usize = 8;
 const MAX_HOPS: usize = 3;
 const SESSION: HeaderName = HeaderName::from_static("mcp-session-id");
 const VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
@@ -120,9 +124,8 @@ struct Shared {
     agent: ureq::Agent,
     hooks: Hooks,
     state: Mutex<State>,
-    running: Mutex<usize>,
-    /// Fewer run, or it is over.
-    fewer: Condvar,
+    /// Requests, and notifications.
+    running: Mutex<[usize; 2]>,
     /// One session is opened again at a time, and one sign-in renewed.
     reopening: Mutex<()>,
     renewing: Mutex<()>,
@@ -137,7 +140,9 @@ struct State {
     not_renewed: Option<(u32, Instant, Renewal)>,
     session: Option<String>,
     version: Option<String>,
-    hello: Option<Vec<u8>>,
+    hello: Option<Bytes>,
+    /// Lets [`Web::say`] go on, which waits for this one.
+    waits: Option<mpsc::Sender<()>>,
     /// Why `initialize` didn't work.
     failure: Option<String>,
     /// The person was told of it: a sign-in it wants, one that allows more.
@@ -226,18 +231,17 @@ impl Web {
                 headers,
                 ..State::default()
             }),
-            running: Mutex::new(0),
-            fewer: Condvar::new(),
+            running: Mutex::default(),
             reopening: Mutex::new(()),
             renewing: Mutex::new(()),
         }))
     }
 
-    pub fn say(&self, line: &[u8]) {
+    pub fn say(&self, line: Bytes) {
         let shared = &self.0;
         let name = address::host(&shared.url);
-        let Some(peek) = Peek::at(line) else {
-            return shared.hear_if(without::answer(line, name, ""));
+        let Some(peek) = Peek::at(&line) else {
+            return shared.hear_if(without::answer(&line, name, ""));
         };
         let id = peek.id().filter(|_| peek.method.is_some());
         let kind = match (peek.method.as_deref(), &id) {
@@ -248,26 +252,34 @@ impl Web {
         {
             let mut state = lock(&shared.state);
             if kind == Kind::Hello {
-                state.hello = Some(line.to_owned());
+                // (A copy: a message has its place among the agent's until it is dropped.)
+                state.hello = Some(Bytes::copy_from_slice(&line));
                 (state.session, state.version, state.failure) = (None, None, None);
             } else if let Some(why) = &state.failure {
-                let answer = without::answer(line, name, why);
+                let answer = without::answer(&line, name, why);
                 drop(state);
                 return shared.hear_if(answer);
             }
         }
-        if !shared.begin() {
-            return;
+        match shared.begin(kind) {
+            Some(true) => {}
+            Some(false) => {
+                if let Some(id) = &id {
+                    shared.hear(without::error(id, "Too many calls run at once. Try again."));
+                }
+                return;
+            }
+            None => return,
         }
         let (done, is_done) = mpsc::channel::<()>();
-        let (shared, line) = (shared.clone(), line.to_owned());
+        lock(&shared.state).waits = (kind != Kind::Request).then(|| done.clone());
         let work = {
             let shared = shared.clone();
             let id = id.clone();
             move || {
                 shared.serve(kind, &line, id.as_ref());
-                shared.finish_one();
-                drop(done);
+                shared.finish_one(kind);
+                let _ = done.send(());
             }
         };
         if thread::Builder::new()
@@ -275,7 +287,7 @@ impl Web {
             .spawn(work)
             .is_err()
         {
-            shared.finish_one();
+            shared.finish_one(kind);
             if let Some(id) = &id {
                 shared.hear(without::error(id, "This computer is too busy."));
             }
@@ -289,30 +301,58 @@ impl Web {
         }
     }
 
-    /// Tells the server that the session is over, which ends what it still sends.
     pub fn end(&self) {
-        let session = {
-            let mut state = lock(&self.0.state);
-            state.is_over = true;
-            state.session.take()
-        };
-        self.0.fewer.notify_all();
-        if let Some(session) = session {
-            let request = http::Request::delete(self.0.url.as_str()).body(&[][..]);
-            if let Ok(mut request) = request
-                && self.0.head(&mut request, Some(&session)).is_some()
-            {
-                let request = self.0.agent.configure_request(request);
-                let request = request.timeout_global(Some(Duration::from_secs(2)));
-                let _ = self.0.agent.run(request.build());
+        self.0.end();
+    }
+
+    pub fn ender(&self) -> impl Fn() + Send + Sync + 'static {
+        let shared = Arc::downgrade(&self.0);
+        move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.end();
             }
         }
     }
 }
 
 impl Shared {
+    /// Tells the server that the session is over, which ends what it still sends. (A call that it leaves in silence has its thread until
+    /// [`REQUEST`] is over.)
+    fn end(&self) {
+        let session = {
+            let mut state = lock(&self.state);
+            if std::mem::replace(&mut state.is_over, true) {
+                return;
+            }
+            if let Some(waits) = state.waits.take() {
+                let _ = waits.send(());
+            }
+            state.session.take()
+        };
+        (self.hooks.heard)(Heard::Over);
+        if let Some(session) = session {
+            let request = http::Request::delete(self.url.as_str()).body(&[][..]);
+            if let Ok(mut request) = request
+                && self.head(&mut request, Some(&session)).is_some()
+            {
+                let request = self.agent.configure_request(request);
+                let request = request.timeout_global(Some(Duration::from_secs(2)));
+                let _ = self.agent.run(request.build());
+            }
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        lock(&self.state).is_over
+    }
+
     fn hear(&self, line: Vec<u8>) {
-        (self.hooks.heard)(Heard::Line(line));
+        if self.is_over() {
+            return;
+        }
+        if !(self.hooks.heard)(Heard::Line(line)) {
+            lock(&self.state).is_over = true;
+        }
     }
 
     fn hear_if(&self, line: Option<Vec<u8>>) {
@@ -321,24 +361,23 @@ impl Shared {
         }
     }
 
-    /// Waits until another may run. `false`: the agent is gone.
-    fn begin(&self) -> bool {
-        let mut running = lock(&self.running);
-        while *running >= MAX_RUNNING && !lock(&self.state).is_over {
-            // (Now and then, as `end` may have told it just before.)
-            let waited = self.fewer.wait_timeout(running, Duration::from_secs(1));
-            running = waited.unwrap_or_else(PoisonError::into_inner).0;
+    /// Whether another may run. `None`: the agent is gone.
+    fn begin(&self, kind: Kind) -> Option<bool> {
+        if self.is_over() {
+            return None;
         }
-        if lock(&self.state).is_over {
-            return false;
-        }
-        *running += 1;
-        true
+        let (at, most) = match kind {
+            Kind::Told => (1, MAX_TOLD),
+            _ => (0, MAX_RUNNING),
+        };
+        let running = &mut lock(&self.running)[at];
+        let may = *running < most;
+        *running += usize::from(may);
+        Some(may)
     }
 
-    fn finish_one(&self) {
-        *lock(&self.running) -= 1;
-        self.fewer.notify_one();
+    fn finish_one(&self, kind: Kind) {
+        lock(&self.running)[usize::from(kind == Kind::Told)] -= 1;
     }
 
     /// One message of the agent's, from its POST to its answer.
@@ -348,14 +387,23 @@ impl Shared {
         let came = loop {
             let begun = Instant::now();
             let came = self.post(kind, line, id);
-            if lock(&self.state).is_over {
+            if self.is_over() {
                 return;
             }
             if came.status == 404 && may_reopen && came.session.is_some() {
                 may_reopen = false;
                 let _alone = lock(&self.reopening);
                 if lock(&self.state).session == came.session {
-                    self.reopen();
+                    let begun = Instant::now();
+                    let refused = self.reopen();
+                    // (Its sign-in may have run out while the server was away.)
+                    if let Some(refused) = refused.filter(|refused| refused.status == 401)
+                        && may_renew
+                        && self.newer_headers(&refused, begun) == Ok(true)
+                    {
+                        may_renew = false;
+                        self.reopen();
+                    }
                 }
                 continue;
             }
@@ -480,7 +528,9 @@ impl Shared {
             Kind::Told => SHORT,
         };
         let request = self.agent.configure_request(request);
+        let all = matches!(kind, Kind::Hello | Kind::Again).then_some(HELLO);
         let request = request
+            .timeout_global(all)
             .timeout_send_body(Some(SHORT))
             .timeout_recv_response(Some(silence))
             .timeout_per_read(Some(silence));
@@ -520,7 +570,7 @@ impl Shared {
         let mut body = body;
         let (mut events, mut chunk) = (Events::default(), vec![0; 16 * 1024]);
         // (What comes after the answer belongs to no request.)
-        while !came.is_answered && came.refusal.is_none() {
+        while !came.is_answered && came.refusal.is_none() && !self.is_over() {
             match body.read(&mut chunk) {
                 Ok(0) => return,
                 Ok(read) => match events.add(&chunk[..read]) {
@@ -579,19 +629,24 @@ impl Shared {
         }
     }
 
-    /// The same `initialize` again, and what follows it.
-    fn reopen(&self) {
-        let hello = {
+    /// The same `initialize` again, and what follows it. What came when it didn't work: then the old session stays, for the next request to
+    /// find out about.
+    fn reopen(&self) -> Option<Came> {
+        let (hello, session, version) = {
             let mut state = lock(&self.state);
-            (state.session, state.version) = (None, None);
-            state.hello.clone()
+            let hello = state.hello.clone()?;
+            (hello, state.session.take(), state.version.take())
         };
-        let Some(hello) = hello else { return };
         let id = Peek::at(&hello).and_then(|peek| peek.id());
-        if self.post(Kind::Again, &hello, id.as_ref()).is_answered {
+        let came = self.post(Kind::Again, &hello, id.as_ref());
+        if came.is_answered {
             let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
             self.post(Kind::Told, ready, None);
+            return None;
         }
+        let mut state = lock(&self.state);
+        (state.session, state.version) = (session, version);
+        Some(came)
     }
 
     /// One after the other: of several requests that were refused together, the first gets the next sign-in for all. `Err`: it can't be had just
@@ -643,7 +698,9 @@ impl Shared {
         }
         let host = address::host(&self.url);
         let wanted = later.is_none().then(|| self.sign_in(&came)).flatten();
-        let secrets: Vec<String> = lock(&self.state).headers.values().cloned().collect();
+        let mut secrets: Vec<String> = lock(&self.state).headers.values().cloned().collect();
+        let has_key = !secrets.is_empty();
+        launch::of_address(&self.url, &mut secrets);
         // An error page that is itself the answer to the request.
         let own = Peek::at(&came.page).filter(|peek| peek.answers(id) && peek.error.is_some());
         if wanted.is_none()
@@ -677,7 +734,7 @@ impl Shared {
                 own
             }
         } else {
-            why(&came, host, !secrets.is_empty())
+            why(&came, host, has_key)
         };
         let problem = Problem {
             why: why.clone(),

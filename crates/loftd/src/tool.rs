@@ -17,7 +17,7 @@ use aere_servers::{Heard, Hooks, MAX_MESSAGE, Server};
 use anyhow::{Context as _, Result, bail};
 use loft_client::local::ClientStream;
 use loft_config::Paths;
-use loft_core::{AgentPass, Core};
+use loft_core::{AgentPass, Core, OpenTool};
 use loft_protocol::{ClientMsg, MAX_AGENT_FRAME_LEN, ServerMsg};
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -32,7 +32,7 @@ const LEAVE_TIME: Duration = Duration::from_secs(5);
 const OVER: &[u8] = b"";
 
 /// Ends the tool when the connection does, however that comes.
-struct Ends(Arc<OnceLock<Server>>);
+struct Ends(Arc<OnceLock<OpenTool>>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
@@ -73,7 +73,7 @@ pub(crate) async fn serve(
         let heed = Box::new(move |what| hears.blocking_send(what).is_ok());
         let server = server.get_or_init(|| core.open_tool(&thread, &id, heed));
         while let Some(line) = to_say.blocking_recv() {
-            server.say(&line);
+            server.say(line);
         }
         server.end();
     };
@@ -176,7 +176,7 @@ async fn alone(stdin: &mut (impl AsyncBufRead + Unpin)) -> Result<()> {
     let server = Server::without("The tool", why, hooks);
     let mut stdout = tokio::io::stdout();
     while let Some(line) = next_line(stdin).await? {
-        server.say(&line);
+        server.say(line);
         while let Ok(Heard::Line(line)) = said.try_recv() {
             print(&mut stdout, line).await?;
         }

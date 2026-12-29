@@ -4,7 +4,8 @@
 
 use super::given::{ALL, Place};
 use super::*;
-use aere_servers::{Heard, Server};
+use crate::OpenTool;
+use aere_servers::Heard;
 use loft_protocol::{
     ContextChange, ErrorCode, ProjectContext, ProjectTool, SecretString, ToolDraft, ToolFound,
     ToolKey,
@@ -116,12 +117,12 @@ impl Place {
     }
 }
 
-struct Open(Server, mpsc::Receiver<Heard>);
+struct Open(OpenTool, mpsc::Receiver<Heard>);
 
 impl Open {
     fn asks(&self, method: &str, id: u32) -> Value {
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} });
-        self.0.say(line.to_string().as_bytes());
+        self.0.say(line.to_string());
         match self.1.recv_timeout(HUNG).unwrap() {
             Heard::Line(line) => serde_json::from_slice(&line).unwrap(),
             Heard::Over => panic!("it is over"),
@@ -216,6 +217,8 @@ async fn a_tool_that_cant_start_stops_no_chat_and_is_told_once() {
         .into_owned();
     let tool = place.saves(&draft("Later", &missing)).await;
     let thread = place.thread().await;
+    // (An agent that opens a tool has a chat that runs.)
+    let _chat = place.core.thread_handle(&thread).unwrap();
     for _ in 0..2 {
         let open = place.opens(&thread, &tool.id).await;
         assert_eq!(open.asks("tools/list", 2)["result"]["tools"], json!([]));
@@ -236,6 +239,32 @@ async fn a_tool_that_cant_start_stops_no_chat_and_is_told_once() {
         now.problem.is_none()
     })
     .await;
+    assert_eq!(place.told(&thread).len(), 1);
+}
+
+#[tokio::test]
+async fn a_tool_that_goes_ends_for_the_agents_that_have_it() {
+    let place = place().await;
+    let tool = place.has_discord().await;
+    let thread = place.thread().await;
+    let id = || tool.id.clone();
+    let changes = [
+        ContextChange::TurnTool {
+            id: id(),
+            is_on: false,
+        },
+        ContextChange::RemoveTool { id: id() },
+    ];
+    for change in changes {
+        let is_on = true;
+        let on = ContextChange::TurnTool { id: id(), is_on };
+        place.gives(on).await;
+        let open = place.opens(&thread, &tool.id).await;
+        open.asks("initialize", 1);
+        place.gives(change).await;
+        assert_eq!(open.1.recv_timeout(HUNG), Ok(Heard::Over));
+        assert!(crate::lock(&place.core.servers.open).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -248,6 +277,13 @@ async fn a_draft_is_tried_before_it_is_saved_and_saved_with_what_was_found() {
     assert!(place.context().await.tools.is_empty(), "not saved yet");
     assert_eq!(place.saves(&good).await.tool_count, Some(2));
     // Another draft than the one that was tried.
+    place.checks(&good).await.unwrap();
+    let named = ToolDraft {
+        name: "Better".into(),
+        ..good.clone()
+    };
+    let named = place.saves(&named).await;
+    assert_eq!(named.tool_count, Some(2), "it is called something else");
     place.checks(&good).await.unwrap();
     let changed = draft("Changed", &place.server());
     assert_eq!(place.saves(&changed).await.tool_count, None);
@@ -282,7 +318,7 @@ async fn a_check_ends_when_the_person_stops_it() {
         place.core.handle(stop).await.unwrap();
     };
     let (checked, ()) = tokio::join!(place.checks(&silent), stop);
-    assert_eq!(checked.unwrap_err().message, "The check was stopped.");
+    assert_eq!(checked.unwrap_err().code, ErrorCode::Stopped);
     assert!(crate::lock(&place.core.servers.checks).is_empty());
 }
 
@@ -408,7 +444,8 @@ impl Place {
 
     async fn signs_in(&self, tool: &str) -> ToolFound {
         let page = self.page_of(tool).await.unwrap();
-        assert!(tool_in(&self.context().await, tool).sign_in.is_waiting);
+        let sign_in = tool_in(&self.context().await, tool).sign_in;
+        assert!(sign_in.is_waiting && sign_in.at.as_deref() == Some("127.0.0.1"));
         // The person says yes there.
         let asks: HashMap<_, _> = page.query_pairs().into_owned().collect();
         let mut back = url::Url::parse(&asks["redirect_uri"]).unwrap();
@@ -478,39 +515,159 @@ async fn a_sign_in_that_isnt_finished_changes_nothing() {
         place.core.handle(stop).await.unwrap();
     };
     let (finished, ()) = tokio::join!(place.finishes(&tool.id), stop);
-    let why = finished.unwrap_err().message;
-    assert_eq!(why, "The sign-in was cancelled.");
+    assert_eq!(finished.unwrap_err().code, ErrorCode::Stopped);
     let now = tool_in(&place.context().await, &tool.id);
     assert_eq!(now.sign_in, Default::default());
 
     // One that has no page says what to do instead.
     let nowhere = place.saves(&draft("Files", &place.server())).await;
     assert!(place.page_of(&nowhere.id).await.is_err());
+    let now = tool_in(&place.context().await, &nowhere.id);
+    assert!(!now.sign_in.is_waiting);
+}
+
+fn asked_for(seen: &Seen, path: &str) -> Vec<String> {
+    let seen = seen.lock().unwrap();
+    let there = seen.iter().filter(|(asked, ..)| asked == path);
+    there.map(|(_, _, body)| body.clone()).collect()
+}
+
+/// A service gives each key for the next sign-in out once.
+#[tokio::test]
+async fn two_chats_renew_a_sign_in_once() {
+    let place = place().await;
+    let (there, seen) = site();
+    let tool = place.saves(&draft("Web", &there)).await;
+    place.signs_in(&tool.id).await;
+    let thread = place.thread().await;
+    let first = place.opens(&thread, &tool.id).await;
+    let second = place.opens(&thread, &tool.id).await;
+    std::thread::scope(|scope| {
+        for open in [first, second] {
+            scope.spawn(move || {
+                open.asks("initialize", 1);
+                assert_eq!(open.asks("seen", 3)["id"], 3);
+            });
+        }
+    });
+    let renewals = asked_for(&seen, "/token");
+    let renewals = renewals
+        .iter()
+        .filter(|body| body.contains("refresh_token"));
+    assert_eq!(renewals.count(), 1);
+}
+
+#[tokio::test]
+async fn a_service_is_told_when_its_tool_or_the_project_is_gone() {
+    let place = place().await;
+    let (there, seen) = site();
+    let tool = place.saves(&draft("Web", &there)).await;
+    place.signs_in(&tool.id).await;
+    let id = || tool.id.clone();
+    place.gives(ContextChange::RemoveTool { id: id() }).await;
+    place.gives(ContextChange::RestoreTool { id: id() }).await;
+    let open = place.opens(&place.thread().await, &tool.id).await;
+    open.asks("initialize", 1);
+    assert!(asked_for(&seen, "/revoke").is_empty(), "it was put back");
+    let short = Duration::from_millis(1);
+    place.core.servers.put_back.set(short).unwrap();
+    place.gives(ContextChange::RemoveTool { id: id() }).await;
+    until(async || asked_for(&seen, "/revoke").len() == 1).await;
+
+    let again = place.saves(&draft("Again", &there)).await;
+    place.signs_in(&again.id).await;
+    let project_id = place.project.clone();
+    let remove = Request::RemoveProject { project_id };
+    place.core.handle(remove).await.unwrap();
+    until(async || asked_for(&seen, "/revoke").len() == 2).await;
+}
+
+/// The person changed where it is while an agent had it: the new one's
+/// sign-in stays, and doesn't go to the old one.
+#[tokio::test]
+async fn a_tool_that_moved_keeps_its_new_sign_in() {
+    let place = place().await;
+    let ((old, seen), (new, _)) = (site(), site());
+    let web = draft("Web", &old);
+    place.saves(&web).await;
+    place.signs_in(&web.id).await;
+    let open = place.opens(&place.thread().await, &web.id).await;
+    open.asks("initialize", 1);
+    let moved = ToolDraft {
+        target: new,
+        ..web.clone()
+    };
+    place.saves(&moved).await;
+    place.signs_in(&web.id).await;
+    let no = open.asks("seen", 3);
+    assert!(no["error"].is_object(), "{no}");
+    assert!(
+        !asked_for(&seen, "/token")
+            .iter()
+            .any(|body| body.contains("refresh_token"))
+    );
+    let now = tool_in(&place.context().await, &web.id);
+    assert!(now.sign_in.is_done);
 }
 
 #[tokio::test]
 async fn an_agent_or_a_browser_without_terminals_adds_no_tool() {
     let place = place().await;
-    let draft = draft("Mine", &place.server());
-    let project_id = place.project.clone();
-    let requests = [
+    let draft = draft("Mine", &format!("{} --key {KEY}", place.server()));
+    let (project_id, tool_id) = (place.project.clone(), draft.id.clone());
+    let change = ContextChange::SaveTool {
+        draft: draft.clone(),
+    };
+    let mut requests = vec![
         Request::ChangeProjectContext {
             project_id: project_id.clone(),
-            change: ContextChange::SaveTool {
-                draft: draft.clone(),
-            },
+            change,
         },
-        Request::CheckToolDraft { project_id, draft },
+        Request::CheckToolDraft {
+            project_id: project_id.clone(),
+            draft: draft.clone(),
+        },
+        Request::CheckProjectTool {
+            project_id: project_id.clone(),
+            tool_id: tool_id.clone(),
+        },
+        Request::StartToolSignIn {
+            project_id: project_id.clone(),
+            tool_id: tool_id.clone(),
+        },
+        Request::FinishToolSignIn {
+            project_id: project_id.clone(),
+            tool_id: tool_id.clone(),
+        },
     ];
+    let policy = crate::RemotePolicy::default();
+    for request in &requests {
+        let no = place.core.handle_remote(request.clone(), &policy).await;
+        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden, "{request:?}");
+    }
+    requests.push(Request::StopToolCheck {
+        project_id: project_id.clone(),
+        tool_id: tool_id.clone(),
+    });
+    requests.push(Request::StopToolSignIn {
+        project_id: project_id.clone(),
+        tool_id,
+    });
     let thread = place.thread().await;
     let key = place.core.agent_keys.issue(&thread);
     let agent = place.core.agent_with_key(key.expose()).unwrap();
     for request in requests {
         let no = place.core.handle_agent(request.clone(), &agent).await;
-        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden);
-        let policy = crate::RemotePolicy::default();
-        let no = place.core.handle_remote(request, &policy).await;
-        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden);
+        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden, "{request:?}");
     }
     assert!(place.context().await.tools.is_empty());
+
+    // What it runs may have a key in it.
+    place.saves(&draft).await;
+    let look = Request::ProjectContext { project_id };
+    let shown = place.core.handle_remote(look, &policy).await.unwrap();
+    let Response::ProjectContext { context } = shown else {
+        panic!("{shown:?}")
+    };
+    assert_eq!(context.tools[0].target, "server");
 }

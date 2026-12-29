@@ -577,12 +577,7 @@ impl ContextView {
                     .items_center()
                     .text_sm()
                     .text_color(p.muted_foreground)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("Removed {name}")),
-                    )
+                    .child(div().min_w_0().truncate().child(format!("Removed {name}")))
                     .child(
                         undo.cursor_pointer()
                             .label("Undo")
@@ -808,6 +803,10 @@ impl ContextView {
                 return;
             }
             act => {
+                let is_new = !self.given.read(cx).checking.contains(&tool.id);
+                if act == Act::Check && is_new {
+                    tools::says_checking(&self.store, &tool.name, cx);
+                }
                 (self.given).update(cx, |given, cx| given.act(act, tool, window, cx));
                 return;
             }
@@ -885,7 +884,9 @@ impl ContextView {
                 // The engine may be away for a moment.
                 if !is_back {
                     cx.defer(move |cx| {
-                        _ = view.update(cx, |this, cx| this.is_out(gone.name, gone.back, gone.at, cx));
+                        _ = view.update(cx, |this, cx| {
+                            this.is_out(gone.name, gone.back, gone.at, cx)
+                        });
                     });
                 }
             });

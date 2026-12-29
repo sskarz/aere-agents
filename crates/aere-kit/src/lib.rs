@@ -24,7 +24,7 @@ mod tools;
 
 pub use copies::{Copies, Copy, Held, Layout, Made};
 pub use skills::{Removed, Skill};
-pub use tools::{Draft, Found, Keys, SignIn, Tool};
+pub use tools::{Draft, Found, Keys, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -67,12 +67,7 @@ pub(crate) fn no<T>(why: impl Into<String>) -> Result<T, Refusal> {
 }
 
 /// What can't be seen, or turns the text around it.
-pub(crate) fn is_unseen(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-}
+pub(crate) use aere_servers::words::is_unseen;
 
 /// A name out of somebody's files, in a sentence: a "?" for what can't be seen, and no longer than a line.
 pub(crate) fn shown(name: &str) -> String {
