@@ -3425,6 +3425,7 @@ impl WorkspaceView {
         };
         crate::media::offered(&self.store, thread_id, text, cx);
         let composer = self.composer_for(&thread, window, cx);
+        let has_keys = self.may_have_keys(thread_id, window, cx);
         composer.update(cx, |c, cx| {
             let current = c.value().to_string();
             let text = if current.trim().is_empty() {
@@ -3435,7 +3436,9 @@ impl WorkspaceView {
             let end = text.len();
             c.set_value(text, window, cx);
             c.set_selected_range(end..end, cx);
-            c.focus(window, cx);
+            if has_keys {
+                c.focus(window, cx);
+            }
         });
     }
 

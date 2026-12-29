@@ -720,7 +720,9 @@ impl ModelPicker {
                 s.set_permission_mode(id, level, mode, agent, cx)
             }),
             Does::Effort(effort) => {
-                self.keep("default_effort", effort.clone(), &snap, cx);
+                if snap.place == Place::Chat {
+                    self.keep("default_effort", effort.clone(), &snap, cx);
+                }
                 self.store
                     .update(cx, |s, cx| s.set_effort(id, effort, agent, cx));
             }

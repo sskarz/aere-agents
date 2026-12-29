@@ -679,7 +679,7 @@ pub(crate) fn opens(address: &str, chat: Option<&ThreadId>, window: &Window, cx:
     if let Some((store, chat)) = store.zip(chat) {
         let thread = thread_of(store.read(cx), chat, number).map(|thread| thread.id.clone());
         if let Some(thread) = thread {
-            store.update(cx, |store, cx| store.select_thread(thread, cx));
+            store.update(cx, |store, cx| store.open_beside(thread, cx));
         }
     }
     true

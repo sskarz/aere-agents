@@ -234,7 +234,9 @@ impl WorkspaceView {
         let is_there = store.project_shown().is_some()
             && !(store.automations_open || store.inbox_open || store.board_open);
         let is_seen = store.selected.as_ref().is_some_and(|id| store.is_seen(id));
-        if !is_there || !is_seen || window.last_input_was_touch() {
+        // (What lies over the page keeps them.)
+        let is_under = window.has_active_dialog(cx);
+        if !is_there || !is_seen || is_under || window.last_input_was_touch() {
             return false;
         }
         self.focus_chat(window, cx);
