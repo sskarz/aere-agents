@@ -370,7 +370,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 46. The rest of a project's Context tab: `crates/loft-ui/src/project`, `crates/aere-kit`, `loft-core/src/project_context.rs`, `crates/loft-harness*`
 
-What today's app has on its main (read at `4f525c0`) and this one lacks, after 16 and 32. By the same thread, on top of the join of 31 and 32.
+**Done**, except agents' own skills and plugins (38) and where keys are kept (18). What today's app has on its main (read at `4f525c0`) and this one lacks, after 16 and 32. By the same thread, on top of the join of 31 and 32.
 
 - **Spec:** `docs/features/project-tools.md` ("The agents' own tools"), `project-memory.md`; `Agents/Projects/Kit/ProjectSharedTools`, `ProjectSharedToolViews`, `ProjectToolViews`, `Memory/ProjectMemoryViews`, `MemoryNoteEditing`, `ProjectMarketCard`, `ProjectPluginCard`, `ProjectContextView` (`ProjectFolderRowView`); `ProjectSharedToolsUnitTests`, `AgentPaneE2ETests+ProjectInstructions`.
 - **A note's menu,** on right-click and with the keys: Open, Put Back an Earlier Version (the newest ten, each with who saved it and when it was replaced), Show in Finder or its folder, Rename…, Delete Note. A rename keeps what an agent changed meanwhile, and the index's line follows (`aere-notes` does that already). Show only on the computer that has the file.
@@ -399,6 +399,11 @@ What this app has first and today's Mac app should have too, so that the two sta
 
 - **Undo says what else goes** (piece 29): when the agent of a deleted chat deletes its own copy of it once Undo is over, the line says so: "Deleted “x”. Codex deletes its own copy too." Only when that is really so.
 - **A question that only sounds like ours** (piece 24; the iPhone app too): the engine marks its own request for a secret with `isStored` (`aere-wire/src/question.rs`). Only then may the first line look like a place where the secret goes; an agent's own hidden question says that it goes to the agent.
+- **No key on a command line** (piece 46). While a tool moves from a project back to its agent, the Mac runs the agent's `mcp add` with the key among its arguments, which other accounts on the computer can read. The Rust app gives it to Claude Code on its standard input, to Codex through its app server, and writes it into OpenCode's and Antigravity's own file. So a web address with a key can go back to Codex too.
+- **A move that is cut off** (piece 46). When the tool or its project is deleted while it moves, the Rust app gives it back to every agent it came from, also when one of them refuses, and keeps it in the project when one did.
+- **A tool that a permission rule or a hook names stays** (piece 46). In a project its tools are called otherwise, so a rule like `mcp__github__delete` or a hook for `mcp__github__.*` in Claude Code's, or `github_*` in OpenCode's settings would count for nothing. The Rust app says so in the place of Move Here.
+- **What goes with a deleted project** (piece 46). A tool that moved here is nowhere else any more. The Rust app's question before deleting a project says "2 tools that moved here from your agents"; the Mac's doesn't.
+- **A tool Claude Code can't leave out** (piece 46). One with a space or a dot in its name, or any when Claude Code is started with a settings file of the person's. The Rust app says "can't be turned off for one project". The Mac offers the switch for every name (whether it then works there was not tried).
 
 ## To try when the two are compared
 
