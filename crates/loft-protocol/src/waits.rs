@@ -13,9 +13,10 @@ const NAME: usize = 60;
 /// So much of a question.
 const QUESTION: usize = 110;
 /// The key in a request's `detail` that says what our own card is about,
-/// where that has a name here: [`OPENS_SITE`].
+/// where that has a name here: [`OPENS_SITE`], [`SENDS_FORM`].
 pub const DOES: &str = "does";
 pub const OPENS_SITE: &str = "open_site";
+pub const SENDS_FORM: &str = "send_form";
 
 /// Title and line of a notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,13 @@ impl Waits {
                 match quoted(chat, NAME) {
                     Some(name) => format!("Read it in {name}."),
                     None => "Open it to read it.".to_owned(),
+                },
+            ),
+            RequestKind::Secret => (
+                "needs a secret from you",
+                match quoted(chat, NAME) {
+                    Some(name) => format!("Open {name} to enter it."),
+                    None => "Open the chat to enter it.".to_owned(),
                 },
             ),
             _ if request.is_held() => (
@@ -95,22 +103,26 @@ fn is_quote(c: char) -> bool {
 
 /// What a step does, in Aere's words.
 fn what(request: &RuntimeRequest) -> &'static str {
-    if request.kind == RequestKind::Secret {
-        return "ask you for a secret";
-    }
     let detail = &request.detail;
-    if detail[DOES] == OPENS_SITE {
-        return "open a website";
+    match detail[DOES].as_str() {
+        Some(OPENS_SITE) => return "open a website",
+        Some(SENDS_FORM) => return "send a form to a website",
+        _ => {}
     }
     let tool = detail["tool"].as_str().unwrap_or_default();
     // Another program's "command" can be anything.
     let is_ours = !tool.starts_with("mcp__");
-    let has_command = detail["input"].get("command").is_some_and(|c| !c.is_null());
-    let removes = detail["input"]["removes"].as_array();
+    let input = &detail["input"];
+    let has = |key: &str| is_ours && !input[key].is_null();
+    let removes = input["removes"].as_array().filter(|_| is_ours);
     let removes = removes.is_some_and(|all| all.iter().any(|path| path != ""));
     match tool {
+        _ if has("command") => "run a command",
+        // Codex asks for these as it does for a command.
+        "Network" => "open a connection",
+        "Shell" if has("networkApprovalContext") => "open a connection",
+        "Shell" if has("additionalPermissions") => "do something",
         "Bash" | "BashOutput" | "Shell" | "KillShell" | "KillBash" => "run a command",
-        _ if is_ours && has_command => "run a command",
         "Delete" => "delete something",
         "Move" => "move something",
         // Codex calls every change an edit, and says what is gone after it.
@@ -153,7 +165,7 @@ mod tests {
 
     #[test]
     fn it_says_who_and_roughly_what_for() {
-        use RequestKind::{FileChangeApproval as Change, Secret, ToolApproval as Step};
+        use RequestKind::{FileChangeApproval as Change, ToolApproval as Step};
         let run = json!({ "tool": "Shell", "input": { "command": "rm -rf secrets" } });
         for (kind, detail, does) in [
             (Step, run.clone(), "run a command"),
@@ -189,11 +201,37 @@ mod tests {
             (Step, json!({ DOES: OPENS_SITE }), "open a website"),
             (
                 Step,
+                json!({ DOES: SENDS_FORM }),
+                "send a form to a website",
+            ),
+            // Codex, without a command and with one.
+            (
+                Step,
+                json!({ "tool": "Shell", "input": { "networkApprovalContext": { "host": "a.example" } } }),
+                "open a connection",
+            ),
+            (
+                Step,
+                json!({ "tool": "Shell", "input": { "additionalPermissions": { "network": {} } } }),
+                "do something",
+            ),
+            (
+                Step,
+                json!({ "tool": "Shell", "input": { "command": "ls", "networkApprovalContext": {} } }),
+                "run a command",
+            ),
+            (Step, json!({ "tool": "Network" }), "open a connection"),
+            (
+                Step,
                 json!({ "tool": "mcp__db__run", "input": { "command": "drop" } }),
                 "do something",
             ),
+            (
+                Step,
+                json!({ "tool": "mcp__db__tidy", "input": { "removes": ["a"] } }),
+                "do something",
+            ),
             (Step, Value::Null, "do something"),
-            (Secret, json!({ "secret": {} }), "ask you for a secret"),
         ] {
             let (title, line) = waits(kind, detail.clone(), "New grid");
             assert_eq!(title, "Codex needs your approval", "{detail}");
@@ -210,8 +248,8 @@ mod tests {
     }
 
     #[test]
-    fn a_question_and_a_plan_say_what_they_are() {
-        use RequestKind::{Plan, Question};
+    fn a_question_a_plan_and_a_secret_say_what_they_are() {
+        use RequestKind::{Plan, Question, Secret};
         let asks = json!({ "questions": [{ "id": "q", "question": "Red\u{202e} or\nblue?", "options": [] }] });
         let (title, line) = waits(Question, asks, "New grid");
         assert_eq!(title, "Codex has a question");
@@ -224,6 +262,12 @@ mod tests {
         assert_eq!(title, "Codex has a plan for you");
         assert_eq!(line, "Read it in “New grid”.");
         assert_eq!(waits(Plan, plan, "").1, "Open it to read it.");
+
+        let secret = json!({ "secret": { "title": "rm -rf secrets" } });
+        let (title, line) = waits(Secret, secret.clone(), "New grid");
+        assert_eq!(title, "Codex needs a secret from you");
+        assert_eq!(line, "Open “New grid” to enter it.");
+        assert_eq!(waits(Secret, secret, "").1, "Open the chat to enter it.");
 
         let page = Waits::hands_over("Codex", "New grid");
         assert_eq!(page.title, "Codex needs you");

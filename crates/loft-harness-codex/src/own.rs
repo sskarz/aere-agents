@@ -4,7 +4,7 @@
 //! it is, changes only what it was asked about, and no key is on a command
 //! line. Checked with 0.180.0.
 
-use crate::{Call, with_app_server};
+use crate::{Call, Limit, with_app_server};
 use anyhow::{Context as _, Result, bail, ensure};
 use loft_harness::own::{OwnServer, Words};
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ fn settings(call: &mut Call) -> Result<(Value, Value)> {
 }
 
 pub fn servers(binary: &Path, env: &HashMap<String, String>) -> Result<Vec<OwnServer>> {
-    with_app_server(binary, env, WAIT, |call| {
+    with_app_server(binary, env, Limit::All(WAIT), |call| {
         let (settings, _) = settings(call)?;
         Ok(WORDS.servers(&settings["mcp_servers"]))
     })
@@ -59,7 +59,7 @@ pub fn change(
         !name.is_empty() && !name.contains(odd),
         "Codex can’t have a server of that name."
     );
-    with_app_server(binary, env, WAIT, |call| {
+    with_app_server(binary, env, Limit::All(WAIT), |call| {
         let (settings, version) = settings(call)?;
         let there = settings["mcp_servers"].get(name);
         let is_it = || {

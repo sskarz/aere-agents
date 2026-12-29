@@ -2900,19 +2900,7 @@ impl Translator {
                     [one] => input["file_path"] = json!(one),
                     all => input["files"] = json!(all),
                 }
-                // What is gone from its place after it: a yes to edits is none to that.
-                // (And so is what doesn't say which file it is about.)
-                let is_gone = |c: &&Value| {
-                    let kinds = [str_at(c, "/kind/type"), str_at(c, "/kind")];
-                    kinds.iter().any(|kind| kind == "delete")
-                        || !moved_to(c).is_empty()
-                        || str_at(c, "/path").is_empty()
-                };
-                let removes: Vec<String> = changes
-                    .iter()
-                    .filter(is_gone)
-                    .map(|c| str_at(c, "/path"))
-                    .collect();
+                let removes = removed_by(&changes);
                 if !removes.is_empty() {
                     input["removes"] = json!(removes);
                 }
@@ -3079,6 +3067,19 @@ pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
 }
 
 /// Where a file change moves its file; nothing if it doesn't.
+/// What is gone from its place after `changes`: a yes to edits is none to
+/// that. (And so is what doesn't say which file it is about.)
+pub(crate) fn removed_by(changes: &[Value]) -> Vec<String> {
+    let is_gone = |c: &&Value| {
+        let kinds = [str_at(c, "/kind/type"), str_at(c, "/kind")];
+        kinds.iter().any(|kind| kind == "delete")
+            || !moved_to(c).is_empty()
+            || str_at(c, "/path").is_empty()
+    };
+    let gone = changes.iter().filter(is_gone);
+    gone.map(|c| str_at(c, "/path")).collect()
+}
+
 fn moved_to(change: &Value) -> String {
     let names = ["/kind/move_path", "/kind/movePath"];
     let places = names.iter().map(|name| str_at(change, name));
