@@ -1,8 +1,9 @@
 //! Rules that no recorded line shows.
 
 use aere_wire::{
-    AlertKey, Ask, AskOption, Chat, ChatChange, ChatState, DeviceKind, Entry, Id, Mark, Presses,
-    Projects, Request, Stream, Thread, Tool, phone_may_answer, phone_may_press, read,
+    AlertKey, Ask, AskOption, Chat, ChatChange, ChatState, DeviceKind, Entry, Id, KeyChange, Mark,
+    OwnKey, Presses, Projects, Request, Stream, Thread, Tool, phone_may_answer, phone_may_press,
+    read,
 };
 
 fn chat(entries: i64) -> Chat {
@@ -238,10 +239,11 @@ fn a_phone_hears_only_of_chats_that_changed() {
 }
 
 #[test]
-fn a_phone_allows_nothing_that_lasts() {
-    assert!(phone_may_answer("allow_once") && phone_may_answer("reject_always"));
-    assert!(!phone_may_answer("allow_always") && !phone_may_answer("allow_for_a_year"));
-    assert!(phone_may_answer("reject_once"));
+fn a_phone_makes_no_rule_for_a_project() {
+    for kind in ["allow_once", "allow_always", "reject_once", "reject_always"] {
+        assert!(phone_may_answer(kind), "{kind}");
+    }
+    assert!(!phone_may_answer("allow_for_a_year") && !phone_may_answer(""));
     for action in [
         "allowOnce",
         "deny",
@@ -278,6 +280,24 @@ fn a_key_is_never_printed() {
     let key: AlertKey = serde_json::from_str(r#"{"secret":"c2VjcmV0"}"#).unwrap();
     assert_eq!(key.secret.0, b"secret");
     assert_eq!(format!("{key:?}"), "AlertKey { secret: 6 bytes }");
+
+    let put = KeyChange::Put {
+        agent: "opencode".into(),
+        service: "local".into(),
+        key: Some(OwnKey::new("secret")),
+        address: Some("http://sam:secret@box".into()),
+        is_sure: None,
+    };
+    let id = "p1".to_owned();
+    let asked = format!(
+        "{put:?} {:?}",
+        Request::ChangeKey {
+            id,
+            change: put.clone()
+        }
+    );
+    assert_eq!(asked, "put(opencode, local, hidden) changeKey p1");
+    assert_eq!(format!("{:?}", OwnKey::new("secret")), "hidden");
 }
 
 #[test]

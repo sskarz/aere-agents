@@ -418,6 +418,7 @@ fn request(act: MachineAct) -> Option<Request> {
             },
             text,
             files: None,
+            next: None,
         },
         MachineAct::Stop { chat } => Request::Stop {
             id,

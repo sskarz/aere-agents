@@ -1255,9 +1255,10 @@ fn a_known_device_says_what_it_is_called_now() {
         let known = &gate.devices()[0];
         assert_eq!((&*known.name, known.is_direct), ("MacBook", is_direct));
     }
-    // A Mac that says it is a phone may do as little as one.
+    // It was allowed as a Mac: saying it is a phone now gets it nothing that only a phone may.
     let phone = visit_as(&mut gate, &mac, DeviceKind::Phone, Way::Ssh, at(1));
-    assert_eq!(phone.unwrap().1, welcome(&mac, DeviceKind::Phone));
+    assert_eq!(phone.unwrap().1, welcome(&mac, DeviceKind::Mac));
+    assert_eq!(gate.devices()[0].kind, DeviceKind::Mac);
     // Later wins, and for this one alone.
     gate.last_heard(someone().id(), at(99).unix);
     gate.last_heard(mac.id(), at(0).unix);

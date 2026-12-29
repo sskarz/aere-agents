@@ -59,6 +59,17 @@ pub struct Projects {
     pub keeps_notes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub switches_agents: Option<bool>,
+    /// The same for a project's chats, with their next message ([`crate::NextAgent`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switches_project_agents: Option<bool>,
+    /// A phone makes folders in those it is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub makes_folders: Option<bool>,
+    /// Choices that are `only_there` are taken from a phone too, once it warned the person (`is_sure`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_free_modes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_settings: Option<bool>,
 }
 
 impl Projects {
@@ -131,9 +142,15 @@ pub struct Project {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<Thread>,
     pub threads: Vec<Thread>,
+    /// The agent the person picked for its threads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_agent: Option<String>,
     /// The model a new thread starts with, for each agent the project has a say in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_models: Option<BTreeMap<String, String>>,
+    /// The same for its coordinator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinator_models: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_muted: Option<bool>,
 }
@@ -209,7 +226,7 @@ pub struct OptionChoice {
     /// The heading it stands under.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Picked only at that machine: a mode in which the agent never asks, or may not.
+    /// A mode in which the agent never asks, or may not: picked at that machine, or once the person was warned ([`crate::ChatSetup`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_there: Option<bool>,
     /// A model: what pays for it, where that machine knows.
@@ -240,6 +257,9 @@ pub struct PickOption {
     /// The choice it is on.
     pub value: String,
     pub choices: Vec<OptionChoice>,
+    /// (Of a new chat's mode) What chats begun at that machine start in, where that one is `only_there` and so isn't `value`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usual: Option<String>,
 }
 
 impl PickOption {

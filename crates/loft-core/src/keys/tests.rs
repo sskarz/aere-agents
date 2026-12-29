@@ -399,6 +399,22 @@ async fn what_was_stopped_meanwhile_is_not_kept() {
     assert!(lab.keys.shown().is_empty() && !lab.file().exists());
 }
 
+/// The person took it away while another one was tried in its place.
+#[tokio::test]
+async fn what_was_removed_meanwhile_stays_away() {
+    let lab = lab();
+    for (removed, is_kept) in [(KeyService::Anthropic, false), (KeyService::Gemini, true)] {
+        let keys = lab.keys.clone();
+        *lock(&lab.services.meanwhile) = Some(Box::new(move || {
+            keys.remove(removed).unwrap();
+        }));
+        lab.services.say(200, "{}");
+        let added = lab.add(KeyService::Anthropic, ANTHROPIC).await;
+        assert_eq!(added.is_ok(), is_kept);
+        assert_eq!(lab.keys.shown().len(), usize::from(is_kept));
+    }
+}
+
 #[tokio::test]
 async fn looking_again_changes_only_what_came_of_it() {
     let lab = lab();

@@ -8,7 +8,7 @@ use aere_wire::{
 use loft_protocol::{
     ChatUse, DecisionKind, Delta, Event, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
     NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot, Thread,
-    ThreadStatus, Turn, TurnStatus,
+    ThreadStatus, Told, Turn, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -41,6 +41,8 @@ pub(crate) struct LiveChat {
     lines: Vec<Line>,
     /// The first item that changed since then.
     changed_from: Option<u64>,
+    /// The title and the agent of the chat that it goes on from.
+    before: Option<(String, String)>,
 }
 
 /// One entry, made of the items from `first` to `last`.
@@ -80,6 +82,7 @@ impl LiveChat {
             is_cut: older,
             lines: Vec::new(),
             changed_from: Some(0),
+            before: None,
         };
         for turn in turns {
             chat.hear_turn(turn);
@@ -126,6 +129,14 @@ impl LiveChat {
         }
         self.has_changed(ordinal);
         true
+    }
+
+    pub fn goes_on_from(&mut self, before: Option<&Thread>) {
+        let before = before.map(|it| (title(it), agent_name(it.harness.as_str())));
+        if self.before != before {
+            self.before = before;
+            self.has_changed(0);
+        }
     }
 
     /// Whether the snapshot, or what was heard since, had it already.
@@ -326,6 +337,7 @@ impl LiveChat {
                 .then_some(true),
             folder: None,
             is_own_copy: thread.workspace.is_apart().then_some(true),
+            // (The chats that there are, only the host knows.)
             earlier: None,
             steps: self.to_do(),
         }
@@ -340,6 +352,23 @@ impl LiveChat {
             .take_while(|item| item.turn_id.as_ref() == Some(&turn.id))
             .filter(|item| item.parent_id.is_none())
             .find_map(steps::to_do)
+    }
+
+    /// Where another agent took over.
+    fn picks_up(&self, item: &Item) -> Option<Entry> {
+        match &item.body {
+            ItemBody::ContextSummary { .. } => {
+                let (title, agent) = self.before.as_ref()?;
+                Some(picked_up(place(item), title, agent, None))
+            }
+            ItemBody::Handoff {
+                from_harness, told, ..
+            } => {
+                let (title, agent) = (title(&self.thread), agent_name(from_harness.as_str()));
+                Some(picked_up(place(item), &title, &agent, told.as_deref()))
+            }
+            _ => None,
+        }
     }
 
     /// Only what changed is made again: this happens for every few words of an answer.
@@ -368,12 +397,12 @@ impl LiveChat {
         }
         let new = lines.len().saturating_sub(MAX_ENTRIES);
         let agent = agent_name(self.thread.harness.as_str());
-        self.lines.extend(lines[new..].iter().map(|line| {
+        let made = lines[new..].iter().map(|line| {
             let (item, place) = (line[0], place(line[0]));
             let entry = match self.answered.get(&item.id) {
                 Some(request) => steps::answered(place, request, &agent),
                 None if steps::is_step(item) => steps::activity(place, line),
-                None => entry(item),
+                None => self.picks_up(item).unwrap_or_else(|| entry(item)),
             }
             .fitted();
             Line {
@@ -382,11 +411,34 @@ impl LiveChat {
                 bytes: entry.rough_bytes(),
                 entry,
             }
-        }));
+        });
+        let made: Vec<_> = made.collect();
+        self.lines.extend(made);
         let older = self.lines.len().saturating_sub(MAX_ENTRIES);
         self.lines.drain(..older);
         self.is_cut |= new + older > 0;
     }
+}
+
+/// The note of today's app about what was said before (`AgentPickUp.swift`), which a phone shows as one line, "Codex picks up", that opens.
+fn picked_up(place: i64, title: &str, before: &str, told: Option<&Told>) -> Entry {
+    let mut parts = vec![format!("Picking up from \"{title}\" ({before}).")];
+    if let Some(told) = told {
+        let said = [
+            ("What it was asked:", &told.asked),
+            ("What it was asked last:", &told.last),
+            ("Where it got to:", &told.got_to),
+        ];
+        let said = said.into_iter().filter(|(_, text)| !text.is_empty());
+        // (A blank line could look like the next part.)
+        parts.extend(said.map(|(what, text)| {
+            let lines = text.lines().filter(|line| !line.trim().is_empty());
+            format!("{what}\n{}", lines.collect::<Vec<_>>().join("\n"))
+        }));
+    }
+    let mut entry = Entry::new(place, "user", parts.join("\n\n"));
+    entry.from = Some(format!("your chat with {before}"));
+    entry
 }
 
 /// Not what an agent's own helpers do, nor an answer that ended with nothing in it.
@@ -450,10 +502,8 @@ fn entry(item: &Item) -> Entry {
             None => new("notice", words),
         },
         ItemBody::ContextSummary { .. } => new("notice", "Goes on from an earlier chat"),
-        ItemBody::Handoff { to_harness, .. } => {
-            let name = agent_name(to_harness.as_str());
-            new("notice", &format!("{name} goes on from here"))
-        }
+        // (With who it was: `LiveChat::picks_up`.)
+        ItemBody::Handoff { .. } => new("notice", "Another agent goes on from here"),
         ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. } => {
             steps::activity(place(item), &[item])
         }
@@ -582,6 +632,21 @@ mod tests {
     use super::*;
     use crate::Engine as _;
     use crate::tests::fake::{CHAT, Fake, item};
+
+    /// As `AgentPickUp(note:)` of today's apps reads it: a part ends at the next blank line before one of the note's own words.
+    #[test]
+    fn the_note_of_what_was_said_is_as_on_a_mac() {
+        let told = Told {
+            asked: "Draw it\n\nWhere it got to:\nnowhere".into(),
+            last: String::new(),
+            got_to: "Two are done.".into(),
+        };
+        let entry = picked_up(4, "Pages", "Claude Code", Some(&told));
+        let text = "Picking up from \"Pages\" (Claude Code).\n\nWhat it was asked:\nDraw it\nWhere it got to:\nnowhere\n\nWhere it got to:\nTwo are done.";
+        assert_eq!(entry.text, text);
+        assert_eq!((entry.id, &*entry.kind), (4, "user"));
+        assert_eq!(entry.from.as_deref(), Some("your chat with Claude Code"));
+    }
 
     /// What today's apps, and another machine's Aere, read a sender from.
     #[test]

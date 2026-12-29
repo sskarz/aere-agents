@@ -322,6 +322,30 @@ impl ThreadActor {
         })
     }
 
+    /// Nobody has worked since `before`, when another agent had the thread:
+    /// that one has it again, exactly as it was. What was picked for the one
+    /// it went to, how much it may do above all, was for that one alone.
+    pub(super) fn go_back(&mut self, before: Thread) -> CoreResult<Response> {
+        if before.id != self.thread.id || !self.queue.is_empty() {
+            let why = "something else was begun there meanwhile";
+            return Err(ErrorBody::new(ErrorCode::Conflict, why));
+        }
+        let mode = mode_of_thread(&before);
+        let harness = before.harness.clone();
+        self.set_harness(harness, None, None, mode, |this| {
+            let now = &mut this.thread;
+            now.model = before.model;
+            now.own_model = before.own_model;
+            now.effort = before.effort;
+            now.native_session_id = before.native_session_id;
+            now.harness_sessions = before.harness_sessions;
+            now.left = before.left;
+            now.limit = before.limit;
+            now.low = before.low;
+            now.ran_low = before.ran_low;
+        })
+    }
+
     /// The person has picked the thread's agent by hand and is done choosing:
     /// it goes on at once if the one before was cut off, by a limit, a
     /// mistake or a stop. Else it waits for the next message.
@@ -873,6 +897,15 @@ pub(super) fn mode_there(mode: PermissionMode, own: PermissionMode) -> Permissio
             PermissionMode::AskAll
         }
         mode => mode,
+    }
+}
+
+pub(super) fn mode_of_thread(thread: &Thread) -> Picked {
+    Picked {
+        level: thread.permission_mode,
+        id: thread.mode_id.clone(),
+        open: thread.mode_open,
+        unsure: thread.mode_unsure,
     }
 }
 

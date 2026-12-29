@@ -159,6 +159,8 @@ fn what_acts_is_a_press() {
         "usage",
         "notes",
         "note",
+        "settings",
+        "changeKey",
         "port",
         "offersBrowser",
         "browseWaits",

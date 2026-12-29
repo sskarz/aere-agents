@@ -381,8 +381,10 @@ impl Core {
         Ok(items)
     }
 
+    /// `id`: the fork's.
     pub(crate) async fn fork_thread(
         self: &Arc<Self>,
+        id: ThreadId,
         parent_id: &ThreadId,
         harness: Option<HarnessId>,
         share_workspace: bool,
@@ -478,7 +480,6 @@ impl Core {
             ))
         };
 
-        let id = ThreadId::new();
         let (cwd, workspace) = if share_workspace {
             (parent.cwd.clone(), parent.workspace.clone())
         } else {
