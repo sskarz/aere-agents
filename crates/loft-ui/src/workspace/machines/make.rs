@@ -190,13 +190,15 @@ impl Looker {
     }
 }
 
+type Opens = Box<dyn Fn(&mut Window, &mut App)>;
+
 /// A folder's row. A press picks it; `opens`: there may be more in it to look at.
 fn folder_row(
     id: SharedString,
     folder: &MachineFolder,
     note: String,
     is_chosen: bool,
-    opens: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+    opens: Option<Opens>,
     p: &Palette,
 ) -> gpui_kit::Stateful<Div> {
     let row = h_flex()

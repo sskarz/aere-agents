@@ -128,7 +128,14 @@ impl Room {
     /// Another chat, outside projects.
     async fn chat(mut self) -> Self {
         let harness = HarnessId(HarnessId::FAKE.into());
-        let new = self.core.handle(Request::CreateChat { harness }).await;
+        let new = self
+            .core
+            .handle(Request::CreateChat {
+                harness,
+                folder: None,
+                own_copy: false,
+            })
+            .await;
         let Ok(Response::Thread { thread }) = new else {
             panic!("{new:?}")
         };

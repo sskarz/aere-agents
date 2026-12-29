@@ -97,6 +97,7 @@ pub(crate) fn stamp(stamp: Stamp, size: f32, p: &Palette) -> AnyElement {
 }
 
 /// A picture, cut to a stamp's card.
+#[expect(clippy::arc_with_non_send_sync, reason = "GPUI takes it so")]
 pub(crate) fn picture(source: ImageSource, size: f32, p: &Palette) -> AnyElement {
     let cut = ImageSource::Custom(Arc::new(move |window, cx| {
         let whole = match &source {

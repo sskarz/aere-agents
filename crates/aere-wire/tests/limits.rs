@@ -807,7 +807,7 @@ fn a_model_says_what_pays_for_it() {
 /// One that measures otherwise may send more than would fit here. What it says after that counts from its own first entry.
 #[test]
 fn a_chat_that_came_with_more_goes_on() {
-    let entry = |id: i64| Entry::new(id, "agent", &"x".repeat(50_000));
+    let entry = |id: i64| Entry::new(id, "agent", "x".repeat(50_000));
     let mut there = Chat {
         id: Id::new(),
         project: Id::new(),
