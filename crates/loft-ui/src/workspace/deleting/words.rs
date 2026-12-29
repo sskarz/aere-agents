@@ -293,11 +293,10 @@ fn title_of_sheet(name: &str) -> String {
 
 pub fn sheet(name: &str, takes: &Takes) -> Sheet {
     let mut deletes = vec!["The coordinator chat".to_owned()];
-    match takes.threads {
-        0 => {}
-        1 => deletes.push("1 thread and its chat".into()),
-        n => deletes.push(format!("{n} threads and their chats")),
-    }
+    deletes.push(match takes.threads {
+        1 => "1 thread and its chat".into(),
+        n => format!("{n} threads and their chats"),
+    });
     if takes.artifacts > 0 {
         let artifacts = some(takes.artifacts, "artifact", "artifacts");
         deletes.push(format!("{artifacts} ({})", size(takes.artifact_bytes)));
@@ -317,10 +316,10 @@ pub fn sheet(name: &str, takes: &Takes) -> Sheet {
         1 => "Its reports and the 1 thing threads may do without asking".into(),
         n => format!("Its reports and the {n} things threads may do without asking"),
     });
-    let mut keeps = vec!["Your folders and everything in them".to_owned()];
-    if takes.has_branches {
-        keeps.push("Branches the threads made (aere/…) in your repos".into());
-    }
+    let mut keeps = vec![
+        "Your folders and everything in them".to_owned(),
+        "Branches the threads made (aere/…) in your repos".into(),
+    ];
     let own = names(&takes.keepers).into_iter();
     keeps.extend(own.map(|agent| format!("{agent}’s own copies of its chats")));
     let copies = (!takes.loses.copies.is_empty()).then(|| {
@@ -391,11 +390,7 @@ mod tests {
 
     fn going(called: Called, takes: Takes) -> Going {
         let thread_id = ThreadId::new();
-        Going {
-            what: Doomed::Thread { thread_id },
-            called,
-            takes,
-        }
+        Going::of(Doomed::Thread { thread_id }, called, takes)
     }
 
     fn chat(title: &str) -> Called {
@@ -512,7 +507,6 @@ mod tests {
             notes: 1,
             automations: 2,
             allowed: 3,
-            has_branches: true,
             keepers: vec![HarnessId("codex".into())],
             kept_in: "~/.aere/kept".into(),
             loses: Loses {

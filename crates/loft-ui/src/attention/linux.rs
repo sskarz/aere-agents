@@ -7,6 +7,7 @@ use gpui_kit::{App, Task};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use zbus::proxy::OwnerChangedStream;
 use zbus::{Connection, connection::Builder, zvariant::Value};
 
 /// So long the desktop has for an answer.
@@ -114,6 +115,10 @@ async fn grant<C: Future<Output = zbus::Result<Connection>>>(
                     Some(signal) => Heard::Close(signal),
                     None => Heard::End,
                 },
+                owner = line.owners.next() => match owner {
+                    Some(_) => Heard::Another,
+                    None => Heard::End,
+                },
             },
         };
         let wish = match heard {
@@ -131,6 +136,12 @@ async fn grant<C: Future<Output = zbus::Result<Connection>>>(
             Heard::Close(signal) => {
                 if let (Some(line), Ok(args)) = (&mut line, signal.args()) {
                     line.ids.retain(|_, id| *id != args.id);
+                }
+                continue;
+            }
+            Heard::Another => {
+                if let Some(line) = &mut line {
+                    line.ids.clear();
                 }
                 continue;
             }
@@ -161,6 +172,8 @@ enum Heard {
     Wish(Option<Wish>),
     Press(ActionInvoked),
     Close(NotificationClosed),
+    /// The desktop's part for them ended or began anew. It numbers from the start, and what the old one showed is gone.
+    Another,
     /// Nothing more comes on this line.
     End,
 }
@@ -170,6 +183,7 @@ struct Line {
     desktop: NotificationsProxy<'static>,
     presses: ActionInvokedStream,
     closes: NotificationClosedStream,
+    owners: OwnerChangedStream<'static>,
     /// What the desktop calls each notification that is there.
     ids: HashMap<String, u32>,
     /// It reads what stands under the title as marked up text.
@@ -183,6 +197,7 @@ impl Line {
         Ok(Self {
             presses: desktop.receive_action_invoked().await?,
             closes: desktop.receive_notification_closed().await?,
+            owners: desktop.inner().receive_owner_changed().await?,
             is_marked_up: can.iter().any(|can| can == "body-markup"),
             ids: HashMap::new(),
             desktop,
@@ -300,10 +315,17 @@ mod tests {
         }
     }
 
-    // (Its other name wants `async-io` itself, for this test only.)
-    #[allow(deprecated)]
     #[tokio::test]
     async fn one_is_shown_changed_pressed_and_taken_back() {
+        let all = shown_changed_pressed_and_taken_back();
+        tokio::time::timeout(Duration::from_secs(60), all)
+            .await
+            .expect("it hangs");
+    }
+
+    // (Its other name wants `async-io` itself, for this test only.)
+    #[allow(deprecated)]
+    async fn shown_changed_pressed_and_taken_back() {
         let (asked, mut asks) = mpsc::unbounded_channel();
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let desktop = async {
@@ -350,6 +372,24 @@ mod tests {
         assert_eq!(asks.recv().await.unwrap(), "show 3: Two, anew");
         _ = wishes.send(Wish::Withdraw("a".into()));
         assert_eq!(asks.recv().await.unwrap(), "close 1");
+        // The desktop's part for them ends, and what it calls 3 later is none of ours. (The bus says so, which there isn't here.)
+        let bus = "org.freedesktop.DBus";
+        let ended = ("org.freedesktop.Notifications", ":1.1", "");
+        let ended = zbus::Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged")
+            .and_then(|signal| signal.sender(bus))
+            .and_then(|signal| signal.build(&ended));
+        desktop.send(&ended.unwrap()).await.unwrap();
+        // (It hears of that in its own time.)
+        loop {
+            _ = wishes.send(show("b", "Two", "again"));
+            match &*asks.recv().await.unwrap() {
+                "show 3: Two, again" => tokio::task::yield_now().await,
+                said => break assert_eq!(said, "show 4: Two, again"),
+            }
+        }
+        Fake::action_invoked(&at, 3, PRESSED).await.unwrap();
+        Fake::action_invoked(&at, 4, PRESSED).await.unwrap();
+        assert_eq!(presses.recv().await.unwrap(), "b");
         drop(wishes);
         work.await.unwrap();
         assert!(presses.recv().await.is_none());

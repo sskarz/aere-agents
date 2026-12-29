@@ -1166,6 +1166,7 @@ read -r l
         assert!(done[0].is_ok() && done[1].is_ok());
         let why = done[2].as_ref().unwrap_err().to_string();
         assert!(why.contains("it is locked"), "{why}");
+        assert_eq!(sent.lines().count(), ids.len());
         for (line, id) in sent.lines().zip(&ids) {
             let line: serde_json::Value = serde_json::from_str(line).unwrap();
             assert_eq!(line["method"], "thread/delete");

@@ -2,11 +2,12 @@
 //! Deleting at once, with Undo for a while: what this window deleted, how it comes back, and what is shown in its place.
 
 use super::{AppStore, StoreEvent};
+use crate::command_text::words_on_a_line;
 use crate::workspace::deleting::words::{self, Called, Line};
 use gpui_kit::Context;
 use loft_protocol::{
     Deletion, DeletionId, Doomed, ErrorBody, ErrorCode, Event, EventEnvelope, ProjectId, Request,
-    Response, Takes, Thread, ThreadId, Topic,
+    Response, Takes, Thread, ThreadId, ThreadStatus, Topic,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -16,11 +17,15 @@ use web_time::Instant;
 
 /// So many deletions of this window are known, for what is said of them once Undo is over.
 const KNOWN: usize = 100;
+/// So much is said of what couldn't be deleted.
+const SAID: usize = 800;
 
 /// What is to go, what it is called, and what goes with it.
 #[derive(Debug, Clone)]
 pub struct Going {
     pub what: Doomed,
+    /// The chat that goes, if it is one.
+    chat: Option<ThreadId>,
     pub called: Called,
     pub takes: Takes,
 }
@@ -29,16 +34,41 @@ impl Going {
     /// Whether the person is asked first: only when there is something Undo doesn't bring back.
     fn asks(&self) -> bool {
         let loses = &self.takes.loses;
-        let is_project = matches!(self.what, Doomed::Project { .. });
-        loses.asks() || is_project && !loses.copies.is_empty()
+        match &self.called {
+            Called::Project { .. } => loses.asks() || !loses.copies.is_empty(),
+            // (It begins anew from its own words anyway.)
+            Called::Chat { .. } => loses.working + loses.background > 0,
+            _ => loses.asks(),
+        }
     }
+
+    #[cfg(test)]
+    pub(crate) fn of(what: Doomed, called: Called, takes: Takes) -> Self {
+        Self {
+            what,
+            chat: None,
+            called,
+            takes,
+        }
+    }
+}
+
+/// Whether the person will be asked before `thread` is deleted, as far as that can be said without looking into its folder.
+pub fn asks_before(thread: &Thread) -> bool {
+    let is_at_work = matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    );
+    let has_none = thread.native_session_id.is_none() && thread.harness_sessions.is_empty();
+    is_at_work || thread.is_waiting() || thread.role.is_some() && thread.is_started() && has_none
 }
 
 /// What this window deleted and can still bring back.
 #[derive(Debug, Clone)]
 pub struct Gone {
-    ids: Vec<DeletionId>,
-    what: Vec<Doomed>,
+    id: DeletionId,
+    /// Those that aren't gone for good yet.
+    what: Vec<(DeletionId, Goes)>,
     pub line: Line,
     pub until: Instant,
     /// Threads' copies that are kept: where they are as long as Undo is there.
@@ -50,18 +80,21 @@ pub struct Gone {
 impl Gone {
     /// Whose line it is, for as long as it is there.
     pub fn id(&self) -> &DeletionId {
-        &self.ids[0]
+        &self.id
     }
 
     fn has(&self, thread: &Thread) -> bool {
-        self.what.iter().any(|what| match what {
-            Doomed::Thread { thread_id } => thread_id == &thread.id,
-            Doomed::Coordinator { project_id } => {
-                thread.is_coordinator() && project_id == &thread.project_id
-            }
-            Doomed::Project { project_id } => project_id == &thread.project_id,
+        self.what.iter().any(|(_, goes)| match goes {
+            Goes::Chat(id) => id == &thread.id,
+            Goes::Project(id) => id == &thread.project_id,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Goes {
+    Chat(ThreadId),
+    Project(ProjectId),
 }
 
 /// What a window shows, and which of that goes.
@@ -78,9 +111,15 @@ pub(super) struct Deleting {
     /// The last one at the end.
     gone: Vec<Gone>,
     known: Vec<DeletionId>,
-    /// What was shown, once all of it that comes back is there.
-    returns: Option<Shown>,
+    /// What was shown before each that comes back, until all of that is there.
+    returns: Vec<(DeletionId, Shown)>,
+    /// New coordinator chats that went because the ones before come back: what was typed in them goes there too.
+    left_typed: Vec<(ProjectId, ThreadId)>,
+    /// What waits for the first list of chats.
+    waits: Vec<Then>,
 }
+
+type Then = Box<dyn FnOnce(&mut AppStore, &mut Context<AppStore>)>;
 
 type Answer = Result<Response, ErrorBody>;
 
@@ -92,11 +131,37 @@ impl AppStore {
 
     /// Deletes at once. The person is asked first (`StoreEvent::AskDelete`) where Undo wouldn't bring everything back.
     pub fn delete(&mut self, what: Vec<Doomed>, cx: &mut Context<Self>) {
+        self.once_listed(cx, |store, cx| store.delete_listed(what, cx));
+    }
+
+    /// In a window that has just come nothing is known yet.
+    pub(crate) fn once_listed(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        // (There is always one: that of the chats outside projects.)
+        if self.workspace.projects.is_empty() {
+            self.deleting.waits.push(Box::new(then));
+        } else {
+            then(self, cx);
+        }
+    }
+
+    /// The list of chats is there, for the first time or after a while without it.
+    pub(super) fn is_listed(&mut self, cx: &mut Context<Self>) {
+        for then in std::mem::take(&mut self.deleting.waits) {
+            then(self, cx);
+        }
+    }
+
+    fn delete_listed(&mut self, what: Vec<Doomed>, cx: &mut Context<Self>) {
         let going: Vec<_> = (what.into_iter())
             .filter_map(|what| {
                 let called = self.called(&what)?;
                 let takes = Takes::default();
                 Some(Going {
+                    chat: self.chat_of(&what),
                     what,
                     called,
                     takes,
@@ -128,9 +193,17 @@ impl AppStore {
     }
 
     /// The person knows what goes with it, if there is anything to know.
-    pub fn delete_told(&mut self, going: Vec<Going>, keep_copies: bool, cx: &mut Context<Self>) {
+    pub fn delete_told(
+        &mut self,
+        mut going: Vec<Going>,
+        keep_copies: bool,
+        cx: &mut Context<Self>,
+    ) {
         if going.is_empty() {
             return;
+        }
+        for one in &mut going {
+            one.chat = self.chat_of(&one.what);
         }
         let was = self.shows_of(&going);
         let delete = |one: &Going| Request::Delete {
@@ -180,23 +253,34 @@ impl AppStore {
         let called: Vec<_> = gone.iter().map(|(one, _)| one.called.clone()).collect();
         let copies = gone.iter().flat_map(|(one, _)| &one.takes.loses.copies);
         let copies = copies.filter(is_kept).map(|copy| copy.path.clone().into());
+        let goes = |(one, deletion): &(Going, Deletion)| {
+            let goes = match (&one.what, &one.chat) {
+                (Doomed::Project { project_id }, _) => Goes::Project(project_id.clone()),
+                (_, Some(id)) => Goes::Chat(id.clone()),
+                (_, None) => return None,
+            };
+            Some((deletion.id.clone(), goes))
+        };
+        let what: Vec<_> = gone.iter().filter_map(goes).collect();
+        let Some((id, _)) = what.first() else {
+            return;
+        };
         let entry = Gone {
+            id: id.clone(),
             line: words::line(&called, copies_kept, &keepers),
             until: cx.background_executor().now() + Duration::from_millis(undo_ms),
             copies: copies.collect(),
             was,
-            ids: gone
-                .iter()
-                .map(|(_, deletion)| deletion.id.clone())
-                .collect(),
-            what: gone.iter().map(|(one, _)| one.what.clone()).collect(),
+            what,
         };
         let deleting = &mut self.deleting;
-        deleting.known.extend(entry.ids.iter().cloned());
+        (deleting.known).extend(entry.what.iter().map(|(id, _)| id.clone()));
         let over = deleting.known.len().saturating_sub(KNOWN);
         deleting.known.drain(..over);
         // The new chat is what was asked for.
-        if let [Doomed::Coordinator { project_id }] = &entry.what[..] {
+        if let [(one, _)] = &gone[..]
+            && let Doomed::Coordinator { project_id } = &one.what
+        {
             let project_id = project_id.clone();
             self.open_new_coordinator(project_id, None, cx);
         }
@@ -211,9 +295,10 @@ impl AppStore {
         };
         let gone = self.deleting.gone.remove(at);
         cx.notify();
-        self.deleting.returns = gone.was;
-        let undo = gone.ids.into_iter().map(|id| Request::UndoDelete { id });
-        self.ask_all(undo.collect(), cx, |store, answers, cx| {
+        let was = gone.was.map(|was| (gone.id.clone(), was));
+        self.deleting.returns.extend(was);
+        let undo = (gone.what.into_iter()).map(|(id, _)| Request::UndoDelete { id });
+        self.ask_all(undo.collect(), cx, move |store, answers, cx| {
             let mut problem = None;
             for answer in answers {
                 match answer {
@@ -225,7 +310,7 @@ impl AppStore {
                 }
             }
             if let Some(problem) = problem {
-                store.deleting.returns = None;
+                store.deleting.returns.retain(|(id, _)| *id != gone.id);
                 store.notify_result(problem, cx);
             }
             store.show_what_returned(cx);
@@ -244,6 +329,14 @@ impl AppStore {
     /// Whether this window deleted that.
     fn knows_deletion(&self, id: &DeletionId) -> bool {
         self.deleting.known.contains(id)
+    }
+
+    fn chat_of(&self, what: &Doomed) -> Option<ThreadId> {
+        match what {
+            Doomed::Thread { thread_id } => Some(thread_id.clone()),
+            Doomed::Coordinator { project_id } => Some(self.coordinator(project_id)?.id.clone()),
+            Doomed::Project { .. } => None,
+        }
     }
 
     fn called(&self, what: &Doomed) -> Option<Called> {
@@ -343,8 +436,14 @@ impl AppStore {
                 let is_final = matches!(event.event, Event::ThreadDeleted { .. });
                 crate::attention::withdraw(thread_id.as_str(), cx);
                 let page = (self.workspace.thread(thread_id))
-                    .filter(|t| t.is_coordinator() && self.pane_at(thread_id).is_some())
+                    .filter(|t| t.is_coordinator())
                     .map(|t| t.project_id.clone());
+                if is_final && let Some(project_id) = page.clone() {
+                    let left = &mut self.deleting.left_typed;
+                    left.retain(|(project, _)| *project != project_id);
+                    left.push((project_id, thread_id.clone()));
+                }
+                let page = page.filter(|_| self.pane_at(thread_id).is_some());
                 // A project's page stays: another chat is on it.
                 if let Some(project_id) = page {
                     self.open_new_coordinator(project_id, Some((thread_id.clone(), is_final)), cx);
@@ -360,6 +459,9 @@ impl AppStore {
                 let of_it = threads.filter(|t| &t.project_id == project_id);
                 let threads: Vec<_> = of_it.map(|t| t.id.clone()).collect();
                 self.leave(&threads, cx);
+                self.deleting.left_typed.retain(|(p, _)| p != project_id);
+                // (Of those the engine tells it says nothing more.)
+                crate::attention::withdraw_all_of(project_id, cx);
                 for thread in &threads {
                     crate::attention::withdraw(thread.as_str(), cx);
                     if is_final {
@@ -378,7 +480,24 @@ impl AppStore {
     /// Something is on the list again, or there is something to say.
     pub(super) fn hear_of_deletions(&mut self, event: &Event, cx: &mut Context<Self>) {
         match event {
+            // Gone for good already: somebody wrote in the new chat, say.
+            Event::ThreadDeleted { thread_id } => {
+                self.is_past_undo(&Goes::Chat(thread_id.clone()), cx);
+            }
+            Event::ProjectRemoved { project_id } => {
+                self.is_past_undo(&Goes::Project(project_id.clone()), cx);
+            }
             Event::ThreadBack { thread } => {
+                let left = &mut self.deleting.left_typed;
+                let at = (left.iter()).position(|(project, _)| *project == thread.project_id);
+                if let Some((_, from)) = at
+                    .filter(|_| thread.is_coordinator())
+                    .map(|at| left.remove(at))
+                {
+                    self.ensure_thread(&thread.id, cx);
+                    let to = thread.id.clone();
+                    cx.emit(StoreEvent::TypedMeanwhile { from, to });
+                }
                 // (Undo was pressed somewhere else.)
                 self.deleting.gone.retain(|gone| !gone.has(thread));
                 self.watch_again(&thread.id);
@@ -401,7 +520,7 @@ impl AppStore {
                 };
                 if is_ours {
                     cx.emit(StoreEvent::Notify {
-                        message: text.clone(),
+                        message: words_on_a_line(text, SAID),
                         error: *is_problem,
                     });
                 }
@@ -434,10 +553,29 @@ impl AppStore {
     /// The window shows again what it did before the deletion that is taken back, as soon as all of it is there.
     fn show_what_returned(&mut self, cx: &mut Context<Self>) {
         let is_there = |id: &ThreadId| self.workspace.thread(id).is_some();
-        let returns = &mut self.deleting.returns;
-        let Some(was) = returns.take_if(|was| was.going.iter().all(is_there)) else {
-            return;
-        };
+        let returns = std::mem::take(&mut self.deleting.returns);
+        let (here, wait): (Vec<_>, _) =
+            (returns.into_iter()).partition(|(_, was)| was.going.iter().all(is_there));
+        self.deleting.returns = wait;
+        for (_, was) in here {
+            self.show_again(was, cx);
+        }
+    }
+
+    fn is_past_undo(&mut self, goes: &Goes, cx: &mut Context<Self>) {
+        let mut is_changed = false;
+        self.deleting.gone.retain_mut(|gone| {
+            let before = gone.what.len();
+            gone.what.retain(|(_, one)| one != goes);
+            is_changed |= gone.what.len() != before;
+            !gone.what.is_empty()
+        });
+        if is_changed {
+            cx.notify();
+        }
+    }
+
+    fn show_again(&mut self, was: Shown, cx: &mut Context<Self>) {
         let had: Vec<_> = was.layout.iter().flatten().cloned().collect();
         // Nothing else was opened beside it meanwhile: the panes are what they were.
         if had.len() > 1 && self.panes().iter().all(|id| had.contains(id)) {
@@ -486,7 +624,7 @@ impl AppStore {
     }
 
     /// The project's page, with the coordinator chat it has now. With `instead` it takes the place of that one, wherever this window shows it
-    /// (`true`: that one is gone for good, and what was typed in it comes along).
+    /// (`true`: that one is gone for good).
     fn open_new_coordinator(
         &mut self,
         project_id: ProjectId,
@@ -520,11 +658,7 @@ impl AppStore {
                         store.ensure_thread(&new, cx);
                         store.layout[column][row] = new.clone();
                         if had_focus {
-                            store.select_thread(new.clone(), cx);
-                        }
-                        if is_final {
-                            let from = old.clone();
-                            cx.emit(StoreEvent::TypedMeanwhile { from, to: new });
+                            store.select_thread(new, cx);
                         }
                     }
                     None => store.leave(std::slice::from_ref(&old), cx),

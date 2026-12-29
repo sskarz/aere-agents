@@ -15,15 +15,19 @@ impl Lead {
         self.core().handle(delete).await.unwrap()
     }
 
+    /// As a window does it: it asks again if something began meanwhile.
     async fn doom(&self, what: Doomed) -> Deletion {
-        let look = Request::LookAtDelete { what: what.clone() };
-        let Response::Takes { takes } = self.core().handle(look).await.unwrap() else {
-            panic!("nothing said")
+        let mut told = Loses::default();
+        let tries = async {
+            loop {
+                match self.try_to_delete(what.clone(), told).await {
+                    Response::Deletion { deletion } => break deletion,
+                    Response::Takes { takes } => told = takes.loses,
+                    other => panic!("{other:?}"),
+                }
+            }
         };
-        match self.try_to_delete(what, takes.loses).await {
-            Response::Deletion { deletion } => deletion,
-            other => panic!("{other:?}"),
-        }
+        tokio::time::timeout(HUNG, tries).await.expect("it goes")
     }
 
     fn its_chat(&self) -> Doomed {
@@ -79,6 +83,12 @@ async fn a_new_coordinator_chat_and_back() {
     lead.person_writes("Begin.").await;
     let thread = lead.thread("Look.").await.id;
     lead.rests(&thread).await;
+    // (A while later: that its thread ended.)
+    until("it heard of its thread", || {
+        let told = lead.told(&lead.chat);
+        told.iter().any(|(text, _)| text.contains("t1"))
+    })
+    .await;
     lead.rests(&lead.chat).await;
     let was = lead.told(&lead.chat);
 
@@ -127,6 +137,8 @@ async fn a_question_that_waits_stands_in_the_new_chat() {
     let lead = Lead::new(obey).await;
     lead.person_writes("Begin.").await;
     lead.rests(&lead.chat).await;
+    let other = lead.thread("Look.").await.id;
+    lead.rests(&other).await;
     let before = lead.thread("do: run ls").await.id;
     until("its card is there", || {
         lead.cards_in(&lead.chat) > 1 && lead.cards().iter().any(|w| w.contains("ls"))
@@ -134,16 +146,21 @@ async fn a_question_that_waits_stands_in_the_new_chat() {
     .await;
     let first = lead.doom(lead.its_chat()).await;
     let new = lead.coordinator();
-    // One that comes meanwhile waits.
-    lead.log(|log| log.holds = false);
-    let asks = |id: &ThreadId| {
+    let asks_for = |id: &ThreadId, what: &str| {
         let items = lead.core().with_store(|s| s.items(id)).unwrap();
-        let is_it = |i: &loft_protocol::Item| matches!(&i.body, ItemBody::Card { words, .. } if words.contains("ls"));
+        let is_it = |i: &loft_protocol::Item| matches!(&i.body, ItemBody::Card { words, .. } if words.contains(what));
         items.iter().filter(|i| is_it(i)).count()
     };
+    let asks = |id: &ThreadId| asks_for(id, "ls");
     assert_eq!(asks(&new), 0);
+    // One that comes meanwhile waits too.
+    lead.person(&other, "do: run pwd").await;
+    lead.asked(&other).await;
+    until("it waits", || lead.core().holds_a_step(&lead.project)).await;
+    assert_eq!(asks_for(&new, "pwd"), 0);
     lead.undo(&first).await.unwrap();
     assert_eq!(asks(&lead.chat), 1);
+    until("it is in the old one", || asks_for(&lead.chat, "pwd") == 1).await;
 
     lead.doom(lead.its_chat()).await;
     let new = lead.coordinator();
@@ -169,8 +186,7 @@ async fn news_waits_for_the_chat_that_stays() {
         let told = lead.told(chat);
         told.iter().any(|(text, _)| text.contains(what))
     };
-    // (It would be there by now.)
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until("it waits", || lead.core().holds_a_step(&lead.project)).await;
     assert!(!knows(&lead.coordinator(), "The roof is on."));
     lead.undo(&deletion).await.unwrap();
     until("the old one hears it", || {
@@ -258,4 +274,83 @@ async fn a_deleted_project_comes_back_and_works() {
     let went = lead.message(&thread, "And you.").await;
     assert!(!went.is_error, "{}", went.text);
     until("so does its thread", || lead.heard("And you.")).await;
+}
+
+/// Whoever writes in the new chat while the old one comes back is told so,
+/// and nothing goes with the new one.
+#[tokio::test]
+async fn nobody_writes_in_a_chat_that_goes_as_the_old_one_comes_back() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let deletion = lead.doom(lead.its_chat()).await;
+    let new = lead.coordinator();
+    let hold = lead.core().projects.opening.lock().await;
+    let undo = Request::UndoDelete {
+        id: deletion.id.clone(),
+    };
+    let core = lead.core().clone();
+    let undone = tokio::spawn(async move { core.handle(undo).await });
+    until("it comes back", || lead.core().is_coming_back()).await;
+    let send = Request::SendMessage {
+        thread_id: new.clone(),
+        text: "Anew.".into(),
+        attachments: vec![],
+    };
+    let late = lead.core().handle(send).await.unwrap_err();
+    assert_eq!(late.code, ErrorCode::NotFound);
+    drop(hold);
+    undone.await.unwrap().unwrap();
+    assert_eq!(lead.coordinator(), lead.chat);
+    assert!(!lead.is_there(&new));
+}
+
+/// The one that was deleted is as it was, and the new one, which nobody
+/// wrote in, isn't left beside it.
+#[tokio::test]
+async fn a_daemon_that_is_killed_has_the_old_chat_again() {
+    let lead = Lead::new(obey).await;
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let old = lead.chat.clone();
+    lead.doom(lead.its_chat()).await;
+    let new = lead.coordinator();
+    let lead = lead.again().await;
+    assert_eq!((&lead.chat, lead.coordinator()), (&old, old.clone()));
+    assert!(!lead.is_there(&new));
+    lead.person_writes("Go on.").await;
+    until("it goes on", || lead.heard("Go on.")).await;
+    assert!(!lead.thread("Look.").await.id.as_str().is_empty());
+}
+
+#[tokio::test]
+async fn a_daemon_that_stops_leaves_the_new_chat() {
+    let mut machine = Machine::new(obey, obey);
+    let home = loft_config::Paths::new(machine.path("home"));
+    home.ensure_dirs().unwrap();
+    machine.paths = Some(home);
+    let lead = Lead::on(machine).await;
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await;
+    lead.rests(&thread.id).await;
+    let old = lead.chat.clone();
+    lead.doom(lead.its_chat()).await;
+    let new = lead.coordinator();
+    lead.core().shutdown().await;
+    let lead = lead.again().await;
+    // Also before the old one is gone for good.
+    assert_eq!((&lead.chat, lead.coordinator()), (&new, new.clone()));
+    assert!(!lead.is_there(&old));
+    lead.core().spawn_deletions().await.unwrap();
+    let stored = lead.core().with_store(|s| s.thread_even_aside(&old));
+    assert!(stored.unwrap().is_none());
+    assert_eq!(lead.coordinator(), new);
+    lead.person(&thread.id, "do: report The roof is on.").await;
+    lead.person(&new, "How is it?").await;
+    until("the new one hears it", || {
+        let told = lead.told(&new);
+        told.iter()
+            .any(|(text, _)| text.contains("The roof is on."))
+    })
+    .await;
 }

@@ -1064,6 +1064,59 @@ async fn a_chat_that_was_deleted_is_gone_for_those_who_watch_it() {
     assert!(events.contains(&Event::Gone { chat }));
 }
 
+/// With its project too, and the person of the computer can take it back.
+#[tokio::test]
+async fn a_chat_that_comes_back_is_there_for_those_who_watch_it() {
+    for is_project in [false, true] {
+        let mut room = Room::new();
+        let conn = room.phone().await;
+        room.ask(conn, &watch()).await;
+        room.events(conn);
+        let thread_id = ThreadId(CHAT.into());
+        let (thread, project) = {
+            let state = room.engine.state();
+            let mut threads = state.threads.iter();
+            let thread = threads.find(|one| one.id == thread_id).cloned();
+            let thread = thread.expect("the chat");
+            let mut projects = state.projects.iter();
+            let project = projects.find(|one| one.id == thread.project_id).cloned();
+            (thread, project.expect("its project"))
+        };
+        room.engine.happen(if is_project {
+            EngineEvent::ProjectAside {
+                project_id: project.id.clone(),
+            }
+        } else {
+            EngineEvent::ThreadAside { thread_id }
+        });
+        room.settle().await;
+        room.wait(SECOND).await;
+        let chat: Id = serde_json::from_value(json!(CHAT)).expect("an id");
+        let events = room.events(conn);
+        assert!(events.contains(&Event::Gone { chat }));
+        let rows = |events: &[Event]| {
+            let last = events.iter().rev().find_map(|event| match event {
+                Event::Projects { projects } => Some(projects),
+                _ => None,
+            });
+            let last = last.expect("the list");
+            let threads = last.projects.iter().map(|one| one.threads.len());
+            threads.sum::<usize>()
+        };
+        assert_eq!(rows(&events), 0);
+
+        if is_project {
+            room.engine.happen(EngineEvent::ProjectBack { project });
+        }
+        room.engine.happen(EngineEvent::ThreadBack { thread });
+        room.settle().await;
+        room.wait(SECOND).await;
+        assert_eq!(rows(&room.events(conn)), 1);
+        let events = room.ask(conn, &watch()).await;
+        assert!(!events.contains(&Event::Gone { chat }), "{events:?}");
+    }
+}
+
 #[tokio::test]
 async fn events_are_numbered_from_one_without_a_gap() {
     let mut room = Room::new();

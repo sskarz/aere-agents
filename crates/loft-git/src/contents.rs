@@ -4,16 +4,20 @@
 //! worktree goes. A check that failed or read too much means "can't tell",
 //! and then nothing is removed.
 
-use super::{git, run, worktree};
-use anyhow::{Context as _, Result, ensure};
+use super::{git, run};
+use anyhow::{Context as _, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// This much of a list of files is read (tens of thousands of changed files).
 const MAX_LIST: usize = 8 << 20;
 /// A repository with more files than fit in this isn't looked through (about
 /// 300,000).
 const MAX_INDEX: usize = 32 << 20;
+/// git gets this long for one worktree. It waits for ever for a file that
+/// somebody made a pipe (`mkfifo .gitignore`).
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Two are equal only if nothing in the worktree changed between them, the
 /// contents of each uncommitted file included (`mark`).
@@ -47,10 +51,10 @@ impl Contents {
     /// Why it stays whatever the person says about its files, to go after
     /// "it". `None`: nothing but files is in it.
     pub fn kept_because(&self) -> Option<&'static str> {
-        if !self.is_listed {
-            Some("can't be read by git")
-        } else if self.is_own_repo {
+        if self.is_own_repo {
             Some("has a git project of its own in it")
+        } else if !self.is_listed {
+            Some("can't be read by git")
         } else if self.is_off_branch {
             Some("isn't on a branch, or a merge or rebase in it isn't finished")
         } else if self.is_only_files() {
@@ -65,29 +69,39 @@ impl Contents {
         &self.mark
     }
 
-    /// Looks into the worktree at `dir`. Slow in a large one: not for a
-    /// thread that something waits on.
-    pub fn of(dir: &Path) -> Self {
+    /// Looks into the worktree `dir` of the repository `repo`. Slow in a
+    /// large one: not for a thread that something waits on.
+    pub fn of(repo: &Path, dir: &Path) -> Self {
+        Self::within(PATIENCE, repo, dir)
+    }
+
+    fn within(patience: Duration, repo: &Path, dir: &Path) -> Self {
+        let until = Instant::now() + patience;
         let mut found = Self::default();
-        // Without a `.git` of its own git answers for whatever repository is
-        // around it (a home folder can be one).
-        let Ok(own) = std::fs::symlink_metadata(dir.join(".git")) else {
+        // git does what the settings of the repository say that `.git` leads
+        // to, programs to start among them, and whoever worked in here can
+        // have changed where that is. So git is only asked in what is the
+        // project's.
+        let Some(own) = own_folder(repo, dir, until) else {
+            let git = std::fs::symlink_metadata(dir.join(".git"));
+            found.is_own_repo = git.is_ok_and(|it| it.is_dir());
             return found;
         };
-        found.is_own_repo = own.is_dir();
         found.is_known = true;
-        found.look_at_files(dir);
-        found.look_inside(dir);
-        found.look_at_commits(dir);
+        found.look_at_files(dir, until);
+        found.look_inside(dir, until);
+        found.look_at_commits(dir, &own, until);
         found
     }
 
-    fn look_at_files(&mut self, dir: &Path) {
+    fn look_at_files(&mut self, dir: &Path, until: Instant) {
         let mut status = git(dir);
         // (A new folder is one line in the normal listing.)
         status.args(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
-        status.arg("--ignore-submodules=none");
-        match read(&mut status, MAX_LIST) {
+        // (Only which commit a repository inside is at: to see its files git
+        // would do what the settings in there say. Below, it stays anyway.)
+        status.arg("--ignore-submodules=dirty");
+        match read(&mut status, MAX_LIST, until) {
             Ok((text, has_more)) => {
                 self.is_listed = true;
                 self.has_more = has_more;
@@ -114,7 +128,7 @@ impl Contents {
         let mut ignored = git(dir);
         ignored.args(["ls-files", "-z", "--others", "--ignored"]);
         ignored.args(["--exclude-standard", "--directory", "--no-empty-directory"]);
-        match read(&mut ignored, MAX_LIST) {
+        match read(&mut ignored, MAX_LIST, until) {
             Ok((text, _)) => self.says(&text),
             Err(_) => self.is_known = false,
         }
@@ -123,8 +137,12 @@ impl Contents {
     /// A repository inside that was committed is a pointer to one of its
     /// commits: git calls the worktree clean, and the commits themselves are
     /// only in there.
-    fn look_inside(&mut self, dir: &Path) {
-        let index = read(git(dir).args(["ls-files", "--stage", "-z"]), MAX_INDEX);
+    fn look_inside(&mut self, dir: &Path, until: Instant) {
+        let index = read(
+            git(dir).args(["ls-files", "--stage", "-z"]),
+            MAX_INDEX,
+            until,
+        );
         let Ok((text, false)) = index else {
             self.is_known = false;
             return;
@@ -146,25 +164,15 @@ impl Contents {
         }
     }
 
-    fn look_at_commits(&mut self, dir: &Path) {
-        let branch = worktree::current_branch(dir);
-        let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
-        let head = run(git(dir).args(head)).ok();
+    /// `own`: the worktree's folder in the repository's.
+    fn look_at_commits(&mut self, dir: &Path, own: &Path, until: Instant) {
+        let said = |args: &[&str]| said(git(dir).args(args), until);
+        let branch = said(&["symbolic-ref", "-q", "HEAD"]);
+        let branch = branch.filter(|name| name.starts_with("refs/heads/"));
+        let head = said(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
         self.says(branch.as_deref().unwrap_or_default().as_bytes());
         self.says(head.as_deref().unwrap_or_default().as_bytes());
-        let folder = |which: &str| -> Option<PathBuf> {
-            let asked = ["rev-parse", "--path-format=absolute", which];
-            let said = run(git(dir).args(asked)).ok()?;
-            let folder = PathBuf::from(said.trim_end_matches(['\r', '\n']));
-            folder.is_absolute().then_some(folder)
-        };
-        let (Some(_), Some(own), Some(shared)) =
-            (head, folder("--git-dir"), folder("--git-common-dir"))
-        else {
-            self.is_off_branch = branch.is_none();
-            self.is_known = false;
-            return;
-        };
+        self.is_known &= head.is_some();
         let unfinished = [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -173,12 +181,10 @@ impl Contents {
             "rebase-apply",
         ];
         self.is_off_branch = branch.is_none() || unfinished.iter().any(|it| own.join(it).exists());
-        // The repository's folder is inside: it goes with the worktree,
-        // whatever the worktree's `.git` looks like.
-        let real = |path: &Path| std::fs::canonicalize(path).ok();
-        match (real(&shared), real(dir)) {
-            (Some(shared), Some(dir)) => self.is_own_repo |= shared.starts_with(dir),
-            _ => self.is_known = false,
+        // The repository's folder is inside: it goes with the worktree.
+        match std::fs::canonicalize(dir) {
+            Ok(dir) => self.is_own_repo |= own.starts_with(dir),
+            Err(_) => self.is_known = false,
         }
         // Commits made in a submodule of a worktree are only in the
         // worktree's own git folder.
@@ -240,8 +246,9 @@ fn stamp(file: &Path) -> String {
     format!("{kind:?}:{}:{:?}", is.len(), is.modified().ok())
 }
 
-/// What git printed, up to `most` bytes, and whether there was more.
-fn read(cmd: &mut Command, most: usize) -> Result<(Vec<u8>, bool)> {
+/// What git printed, up to `most` bytes, and whether there was more. After
+/// `until` it is ended.
+fn read(cmd: &mut Command, most: usize, until: Instant) -> Result<(Vec<u8>, bool)> {
     use std::io::Read as _;
     use std::process::Stdio;
     let mut child = cmd
@@ -250,14 +257,24 @@ fn read(cmd: &mut Command, most: usize) -> Result<(Vec<u8>, bool)> {
         .spawn()
         .context("run git")?;
     let out = child.stdout.take().context("git's output")?;
-    let mut text = Vec::new();
-    let read = out.take(most as u64 + 1).read_to_end(&mut text);
-    let has_more = text.len() > most;
-    if has_more || read.is_err() {
+    let (tell, heard) = std::sync::mpsc::sync_channel(1);
+    // (Ends with what git prints.)
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let read = out.take(most as u64 + 1).read_to_end(&mut text);
+        let _ = tell.send(read.map(|_| text));
+    });
+    let left = until.saturating_duration_since(Instant::now());
+    let text = heard.recv_timeout(left);
+    let has_more = matches!(&text, Ok(Ok(text)) if text.len() > most);
+    if has_more || !matches!(text, Ok(Ok(_))) {
         let _ = child.kill();
     }
     let status = child.wait()?;
-    read?;
+    let Ok(text) = text else {
+        bail!("git took too long");
+    };
+    let mut text = text?;
     if has_more {
         text.truncate(most);
         // Not half a path.
@@ -269,30 +286,71 @@ fn read(cmd: &mut Command, most: usize) -> Result<(Vec<u8>, bool)> {
     Ok((text, has_more))
 }
 
+/// The one line git printed, if it is one.
+fn said(cmd: &mut Command, until: Instant) -> Option<String> {
+    let (text, has_more) = read(cmd, MAX_LINE, until).ok()?;
+    let text = String::from_utf8(text).ok()?;
+    let line = text.trim_end_matches(['\r', '\n']);
+    (!has_more && !line.is_empty()).then(|| line.to_owned())
+}
+
+const MAX_LINE: usize = 16 << 10;
+
+/// The path in a small file of git's, after `word`.
+fn path_in(file: &Path, word: &str) -> Option<PathBuf> {
+    let is = std::fs::symlink_metadata(file).ok()?;
+    if !is.is_file() || is.len() > MAX_LINE as u64 {
+        return None;
+    }
+    let text = std::fs::read(file).ok()?;
+    let line = text.strip_prefix(word.as_bytes())?;
+    let end = line.iter().rposition(|b| !matches!(b, b'\r' | b'\n'))?;
+    // (A relative one starts from the file's folder.)
+    let path = file.parent()?.join(native(&line[..=end]));
+    std::fs::canonicalize(path).ok()
+}
+
+/// The folder in the repository `repo` of its worktree `dir`. `None`: `dir`
+/// is no worktree of it but the main one, or says it is something else than
+/// what the repository says. Whoever works in a worktree can write into its
+/// `.git` that it is another one, and git would believe it.
+fn own_folder(repo: &Path, dir: &Path, until: Instant) -> Option<PathBuf> {
+    let git_file = dir.join(".git");
+    let own = path_in(&git_file, "gitdir: ")?;
+    let shared = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let shared = PathBuf::from(said(git(repo).args(shared), until)?);
+    let all = std::fs::canonicalize(shared.join("worktrees")).ok()?;
+    let is_its = own.parent() == Some(&all)
+        && path_in(&own.join("gitdir"), "")? == std::fs::canonicalize(git_file).ok()?;
+    is_its.then_some(own)
+}
+
 /// Move the worktree at `from` of the repository `repo` to `to`, which isn't
 /// there yet, and tell git where it is now.
 pub fn move_worktree(repo: &Path, from: &Path, to: &Path) -> Result<()> {
     ensure!(is_worktree_of(repo, from), "not a worktree of the project");
     ensure!(to.symlink_metadata().is_err(), "something is there");
-    std::fs::rename(from, to)?;
-    if let Err(err) = run(git(repo).args(["worktree", "repair"]).arg(to)) {
+    // For a moment it is nowhere, and a `prune` would forget it then.
+    let holds = run(git(repo).args(["worktree", "lock"]).arg(from)).is_ok();
+    let moved = std::fs::rename(from, to);
+    if moved.is_ok()
+        && let Err(err) = run(git(repo).args(["worktree", "repair"]).arg(to))
+    {
         // The files are what counts, and they are there.
         tracing::warn!(%err, "git wasn't told where a kept worktree is");
     }
-    Ok(())
+    if holds {
+        let place = if moved.is_ok() { to } else { from };
+        if let Err(err) = run(git(repo).args(["worktree", "unlock"]).arg(place)) {
+            tracing::warn!(%err, "a kept worktree is still locked");
+        }
+    }
+    Ok(moved?)
 }
 
-/// Whether `repo` itself says that `dir` is one of its worktrees, and not its
-/// main one.
+/// Whether `dir` is one of the worktrees of `repo`, and not its main one.
 pub fn is_worktree_of(repo: &Path, dir: &Path) -> bool {
-    let Ok(dir) = std::fs::canonicalize(dir) else {
-        return false;
-    };
-    worktree::list(repo).is_ok_and(|all| {
-        all.iter()
-            .skip(1)
-            .any(|one| std::fs::canonicalize(&one.path).is_ok_and(|path| path == dir))
-    })
+    own_folder(repo, dir, Instant::now() + PATIENCE).is_some()
 }
 
 #[cfg(test)]
@@ -318,6 +376,10 @@ mod tests {
         (dir, repo, copy)
     }
 
+    fn soon() -> Instant {
+        Instant::now() + PATIENCE
+    }
+
     fn commit(dir: &Path, message: &str) {
         run(git(dir).args(["add", "."])).unwrap();
         run(git(dir).args(["commit", "-qm", message])).unwrap();
@@ -325,58 +387,58 @@ mod tests {
 
     #[test]
     fn a_clean_worktree_holds_nothing_of_its_own() {
-        let (_dir, _, copy) = copy();
-        let found = Contents::of(&copy);
+        let (_dir, repo, copy) = copy();
+        let found = Contents::of(&repo, &copy);
         assert_eq!(found.kept_because(), None);
         assert_eq!((found.files, found.is_only_files()), (0, true));
-        assert_eq!(found, Contents::of(&copy));
+        assert_eq!(found, Contents::of(&repo, &copy));
     }
 
     #[test]
     fn every_file_that_isnt_committed_counts_whatever_its_name() {
-        let (_dir, _, copy) = copy();
+        let (_dir, repo, copy) = copy();
         fs::write(copy.join("a.txt"), "two\n").unwrap();
         fs::create_dir_all(copy.join("new folder/deep")).unwrap();
         fs::write(copy.join("new folder/x y.txt"), "x").unwrap();
         fs::write(copy.join("new folder/deep/z.txt"), "z").unwrap();
         // One that git ignores is no change.
         fs::write(copy.join("out.log"), "x").unwrap();
-        let found = Contents::of(&copy);
+        let found = Contents::of(&repo, &copy);
         assert_eq!((found.files, found.is_only_files()), (3, true));
         // A renamed one is one.
         commit(&copy, "all");
         run(git(&copy).args(["mv", "a.txt", "b c.txt"])).unwrap();
-        assert_eq!(Contents::of(&copy).files, 1);
+        assert_eq!(Contents::of(&repo, &copy).files, 1);
     }
 
     #[test]
     fn a_change_after_it_was_looked_at_is_seen() {
-        let (_dir, _, copy) = copy();
+        let (_dir, repo, copy) = copy();
         fs::write(copy.join("a.txt"), "two\n").unwrap();
-        let before = Contents::of(&copy);
+        let before = Contents::of(&repo, &copy);
         // Of another size: a clock that counts in whole seconds would miss it.
         fs::write(copy.join("a.txt"), "three\n").unwrap();
-        let after = Contents::of(&copy);
+        let after = Contents::of(&repo, &copy);
         assert_eq!(before.files, after.files);
         assert_ne!(before, after);
         fs::write(copy.join("one.log"), "").unwrap();
-        assert_ne!(after, Contents::of(&copy), "an ignored one too");
+        assert_ne!(after, Contents::of(&repo, &copy), "an ignored one too");
         commit(&copy, "a commit");
-        let committed = Contents::of(&copy);
+        let committed = Contents::of(&repo, &copy);
         fs::write(copy.join("a.txt"), "four\n").unwrap();
         commit(&copy, "another");
-        assert_eq!(Contents::of(&copy).files, 0);
-        assert_ne!(committed, Contents::of(&copy));
+        assert_eq!(Contents::of(&repo, &copy).files, 0);
+        assert_ne!(committed, Contents::of(&repo, &copy));
     }
 
     #[test]
     fn what_isnt_only_files_says_why_it_stays() {
-        let (dir, _, copy) = copy();
+        let (dir, repo, copy) = copy();
         run(git(&copy).args(["checkout", "-q", "--detach"])).unwrap();
-        let why = Contents::of(&copy).kept_because();
+        let why = Contents::of(&repo, &copy).kept_because();
         assert!(why.unwrap().starts_with("isn't on a branch"));
         run(git(&copy).args(["checkout", "-q", "work"])).unwrap();
-        assert_eq!(Contents::of(&copy).kept_because(), None);
+        assert_eq!(Contents::of(&repo, &copy).kept_because(), None);
 
         let inner = copy.join("inner");
         fs::create_dir(&inner).unwrap();
@@ -384,17 +446,17 @@ mod tests {
         fs::write(inner.join("x"), "x").unwrap();
         commit(&inner, "inside");
         let why = Some("has a git project of its own in it");
-        assert_eq!(Contents::of(&copy).kept_because(), why);
+        assert_eq!(Contents::of(&repo, &copy).kept_because(), why);
         // Committed, git calls it clean.
         commit(&copy, "with the inner one");
-        let found = Contents::of(&copy);
+        let found = Contents::of(&repo, &copy);
         assert_eq!((found.files, found.kept_because()), (0, why));
 
         // Not a worktree at all, inside of a repository or not.
         let plain = dir.path().join("repo/sub");
         fs::create_dir(&plain).unwrap();
         for place in [plain.as_path(), &dir.path().join("nowhere")] {
-            let found = Contents::of(place);
+            let found = Contents::of(&repo, place);
             assert_eq!(found.kept_because(), Some("can't be read by git"));
             assert!(!found.is_only_files());
         }
@@ -407,9 +469,9 @@ mod tests {
             fs::write(place.join("a.txt"), text).unwrap();
             commit(place, "one side");
         }
-        let main = worktree::current_branch(&repo).unwrap();
+        let main = crate::worktree::current_branch(&repo).unwrap();
         run(git(&copy).args(["merge", "-q", &main])).unwrap_err();
-        let found = Contents::of(&copy);
+        let found = Contents::of(&repo, &copy);
         assert_eq!((found.files, found.is_off_branch), (1, true));
     }
 
@@ -421,7 +483,7 @@ mod tests {
         }
         let mut status = git(&copy);
         status.args(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
-        let (text, has_more) = read(&mut status, 50).unwrap();
+        let (text, has_more) = read(&mut status, 50, soon()).unwrap();
         assert!(has_more);
         let paths = changed(&text);
         assert!(!paths.is_empty());
@@ -435,9 +497,9 @@ mod tests {
         let kept = dir.path().join("kept copy");
         move_worktree(&repo, &copy, &kept).unwrap();
         assert!(!copy.exists());
-        worktree::prune(&repo).unwrap();
+        crate::worktree::prune(&repo).unwrap();
         assert!(is_worktree_of(&repo, &kept));
-        let found = Contents::of(&kept);
+        let found = Contents::of(&repo, &kept);
         assert_eq!((found.files, found.is_only_files()), (1, true));
 
         // Nothing is moved over something, nor what isn't the project's.
@@ -445,5 +507,72 @@ mod tests {
         assert!(move_worktree(&repo, &kept, &copy).is_err());
         assert!(move_worktree(&repo, &copy, &dir.path().join("x")).is_err());
         assert!(!is_worktree_of(&repo, &repo));
+    }
+    /// Whoever works in a worktree can write into its `.git` what they like.
+    #[test]
+    fn a_worktree_that_says_it_is_another_is_not_asked_anything() {
+        let (dir, repo, copy) = copy();
+        let other = dir.path().join("other");
+        run(git(&repo)
+            .args(["worktree", "add", "-q", "-b", "more"])
+            .arg(&other))
+        .unwrap();
+        let its = fs::read_to_string(copy.join(".git")).unwrap();
+        let as_other = fs::read_to_string(other.join(".git")).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        crate::test_repo(&elsewhere);
+        let elsewhere = format!("gitdir: {}\n", elsewhere.join(".git").display());
+        for planted in [as_other, elsewhere, "gitdir: \n".to_owned(), String::new()] {
+            fs::write(copy.join(".git"), planted).unwrap();
+            assert!(!is_worktree_of(&repo, &copy));
+            let found = Contents::of(&repo, &copy);
+            assert!(!found.is_listed && !found.is_known);
+            assert!(move_worktree(&repo, &copy, &dir.path().join("kept")).is_err());
+        }
+        // A repository of its own: its settings are whoever's made it.
+        fs::remove_file(copy.join(".git")).unwrap();
+        crate::test_repo(&copy);
+        let found = Contents::of(&repo, &copy);
+        assert!(found.is_own_repo && !found.is_listed);
+
+        fs::remove_dir_all(copy.join(".git")).unwrap();
+        fs::write(copy.join(".git"), its).unwrap();
+        assert!(is_worktree_of(&repo, &copy) && is_worktree_of(&repo, &other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_inside_starts_no_program() {
+        let (dir, repo, copy) = copy();
+        let inner = copy.join("inner");
+        fs::create_dir(&inner).unwrap();
+        crate::test_repo(&inner);
+        fs::write(inner.join(".gitattributes"), "x filter=its\n").unwrap();
+        fs::write(inner.join("x"), "one\n").unwrap();
+        commit(&inner, "inside");
+        commit(&copy, "with the inner one");
+        let proof = dir.path().join("proof");
+        let clean = format!("touch '{}'; cat", proof.display());
+        run(git(&inner).args(["config", "filter.its.clean", &clean])).unwrap();
+        // As long as before: git has to read it to know.
+        fs::write(inner.join("x"), "two\n").unwrap();
+        let found = Contents::of(&repo, &copy);
+        assert_eq!((found.is_own_repo, proof.exists()), (true, false));
+        // (It would have.)
+        run(git(&inner).args(["add", "x"])).unwrap();
+        assert!(proof.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_isnt_waited_for_forever() {
+        let (_dir, repo, copy) = copy();
+        fs::create_dir(copy.join("new")).unwrap();
+        let pipe = copy.join("new/.gitignore");
+        let pipe = Command::new("mkfifo").arg(pipe).status();
+        assert!(pipe.unwrap().success());
+        let found = Contents::within(Duration::from_secs(1), &repo, &copy);
+        assert_eq!(found.kept_because(), Some("can't be read by git"));
     }
 }

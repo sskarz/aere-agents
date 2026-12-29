@@ -7,17 +7,17 @@ pub(crate) mod words;
 use super::{CloseInnermost, WorkspaceView};
 use crate::ink;
 use crate::press::ClaimsPress as _;
-use crate::store::deleting::{Going, Gone};
+use crate::store::deleting::{Going, Gone, asks_before};
 use crate::store::{AppStore, StoreEvent};
 use crate::theme::Palette;
 use aere_ink::Corners;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{DeletionId, Doomed, ThreadId};
 use std::cell::RefCell;
@@ -142,6 +142,7 @@ impl Ask {
                     what: Doomed::Project { project_id },
                     called: Called::Project { name },
                     takes,
+                    ..
                 },
             ] => Some((words::sheet(name, takes), project_id)),
             _ => None,
@@ -164,6 +165,8 @@ pub(crate) struct DeletingView {
     ask: Option<Ask>,
     /// The newest at the end.
     toasts: Vec<Toast>,
+    /// Those that had a line, and can still be brought back.
+    had: Vec<DeletionId>,
     /// Until a number on one of them changes. Without them nothing runs.
     ticks: Option<Task<()>>,
     _subs: [Subscription; 2],
@@ -190,6 +193,7 @@ impl DeletingView {
             place,
             ask: None,
             toasts: Vec::new(),
+            had: Vec::new(),
             ticks: None,
             _subs,
         }
@@ -526,10 +530,14 @@ impl DeletingView {
                 has_changed = true;
             }
         }
+        self.had
+            .retain(|id| gone.iter().any(|gone| gone.id() == id));
         for gone in gone {
-            if self.toasts.iter().any(|toast| toast.gone.id() == gone.id()) {
+            // (Its line may have made room for newer ones.)
+            if self.had.contains(gone.id()) {
                 continue;
             }
+            self.had.push(gone.id().clone());
             has_changed = true;
             let staying = || self.toasts.iter().filter(|toast| toast.leaves.is_none());
             let row = (0..).find(|row| staying().all(|toast| toast.row != *row));
@@ -818,7 +826,7 @@ impl Render for DeletingView {
 }
 
 impl WorkspaceView {
-    /// The chat `from` went and `to` is there again: what was typed meanwhile goes on in it.
+    /// The chat `from` went and `to` is there again: what was put into its message box meanwhile goes on in that one.
     pub(super) fn take_typed(
         &mut self,
         from: &ThreadId,
@@ -826,13 +834,28 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        fn join<T>(map: &mut super::HashMap<ThreadId, Vec<T>>, from: &ThreadId, to: &ThreadId) {
+            if let Some(more) = map.remove(from) {
+                map.entry(to.clone()).or_default().extend(more);
+            }
+        }
+        join(&mut self.pasted, from, to);
+        join(&mut self.page_notes, from, to);
+        join(&mut self.doc_notes, from, to);
+        join(&mut self.diff_notes, from, to);
+        if let Some(images) = self.attachments.remove(from) {
+            self.add_images(to, images, cx);
+        }
         self.typed.remove(from);
         self.draft_saves.remove(from);
         self.observed.remove(from);
         let old = self.composers.remove(from);
+        let had_keys =
+            (old.as_ref()).is_some_and(|old| old.read(cx).focus_handle(cx).is_focused(window));
+        let has_keys = had_keys && self.store.read(cx).selected.as_ref() == Some(to);
         let typed = old.map(|old| old.read(cx).value().to_string());
         let typed = typed.filter(|typed| !typed.trim().is_empty());
-        self.goes_on_in_composer(to, typed, true, window, cx);
+        self.goes_on_in_composer(to, typed, has_keys, window, cx);
     }
 }
 
@@ -842,10 +865,45 @@ impl WorkspaceView {
         self.deleting.read(cx).asks()
     }
 
+    pub(crate) fn types(
+        &mut self,
+        id: &ThreadId,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = Some(text.to_owned());
+        self.goes_on_in_composer(id, typed, false, window, cx);
+    }
+
+    pub(crate) fn typed_in(&self, id: &ThreadId, cx: &App) -> String {
+        let composer = self.composers.get(id);
+        composer.map_or_else(String::new, |c| c.read(cx).value().to_string())
+    }
+
+    pub(crate) fn picks(&mut self, ids: Vec<ThreadId>) {
+        self.multi = ids;
+    }
+
+    pub(crate) fn picked(&self) -> usize {
+        self.multi.len()
+    }
+
     pub(crate) fn says_deleted(&self, cx: &App) -> Vec<String> {
         let now = cx.background_executor().now();
         self.deleting.read(cx).says(now)
     }
+}
+
+/// "Delete Chat", with "…" where the person will be asked.
+pub(super) fn title(thread: &loft_protocol::Thread) -> String {
+    let what = if thread.role.is_some() {
+        "Thread"
+    } else {
+        "Chat"
+    };
+    let more = if asks_before(thread) { "…" } else { "" };
+    format!("Delete {what}{more}")
 }
 
 /// Asks to delete these chats and threads.

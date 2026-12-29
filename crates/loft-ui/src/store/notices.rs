@@ -56,6 +56,47 @@ impl AppStore {
         }
     }
 
+    /// The list of chats is there again: what happened meanwhile was said to nobody. `before`: how they stood.
+    pub(super) fn catch_up(&mut self, before: HashMap<ThreadId, Before>, cx: &mut Context<Self>) {
+        for (key, id) in attention::chats_told_by(cx.entity_id(), cx) {
+            let still = self.workspace.thread(&id);
+            if !still.is_some_and(|thread| thread.needs_person() || thread.is_unread) {
+                attention::withdraw(&key, cx);
+            }
+        }
+        // (At the first look at an engine nothing is new.)
+        if before.is_empty() {
+            return;
+        }
+        let threads = self.workspace.threads.iter();
+        let needs = threads.filter(|t| t.number().is_none() && t.needs_person());
+        let is_new = |t: &&Thread| {
+            let before = before.get(&t.id).copied().flatten();
+            !before.is_some_and(|(.., needed)| needed)
+        };
+        let new: Vec<ThreadId> = needs.filter(is_new).map(|t| t.id.clone()).collect();
+        for id in new {
+            self.tell_what_it_asks(&id, cx);
+        }
+    }
+
+    pub(super) fn all_stood(&self) -> HashMap<ThreadId, Before> {
+        let threads = self.workspace.threads.iter();
+        threads
+            .map(|thread| (thread.id.clone(), self.stood(&thread.id)))
+            .collect()
+    }
+
+    /// The person pressed a notification of this.
+    pub(crate) fn opens(&mut self, opens: Opens, cx: &mut Context<Self>) {
+        self.once_listed(cx, |store, cx| match opens {
+            // (It may be gone by now.)
+            Opens::Thread(id) if store.workspace.thread(&id).is_none() => {}
+            Opens::Thread(id) => store.select_thread(id, cx),
+            Opens::Project(id) => store.open_project(id, cx),
+        });
+    }
+
     /// Told at once if it is known here what it asks, else as soon as it is.
     fn tell_what_it_asks(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
         if !crate::windows::speaks(cx.entity_id(), self.remote(), cx)
@@ -114,12 +155,16 @@ impl AppStore {
             body,
             opens: Opens::Thread(id.clone()),
         };
-        attention::tell(notice, cx.weak_entity(), cx);
+        self.post(notice, cx);
+    }
+
+    fn post(&self, notice: Notice, cx: &mut Context<Self>) {
+        let remote = self.remote().map(str::to_owned);
+        attention::tell(notice, cx.weak_entity(), remote, cx);
     }
 
     /// The engine has something to say of a project, or has no more.
     pub(super) fn hear_of_notices(&mut self, event: &Event, cx: &mut Context<Self>) {
-        let key_of = |project: &str, key: &str| format!("{project}/{key}");
         match event {
             Event::NoticeShown {
                 project_id,
@@ -133,15 +178,15 @@ impl AppStore {
                     None => Opens::Project(project_id.clone()),
                 };
                 let notice = Notice {
-                    key: key_of(project_id.as_str(), key),
+                    key: attention::key_in(project_id, key),
                     title: title.clone(),
                     body: body.clone(),
                     opens,
                 };
-                attention::tell(notice, cx.weak_entity(), cx);
+                self.post(notice, cx);
             }
             Event::NoticeGone { project_id, key } => {
-                attention::withdraw(&key_of(project_id.as_str(), key), cx);
+                attention::withdraw(&attention::key_in(project_id, key), cx);
             }
             _ => {}
         }

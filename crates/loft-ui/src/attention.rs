@@ -42,6 +42,8 @@ pub struct Notice {
 struct Shown {
     opens: Opens,
     store: WeakEntity<AppStore>,
+    /// The SSH host whose chat it is.
+    remote: Option<String>,
 }
 
 /// The notifications of this app that are still there.
@@ -120,7 +122,7 @@ fn start(post: Box<dyn Post>, cx: &mut App) {
 }
 
 /// Tell the person, unless the app is in front of them.
-pub fn tell(notice: Notice, store: WeakEntity<AppStore>, cx: &mut App) {
+pub fn tell(notice: Notice, store: WeakEntity<AppStore>, remote: Option<String>, cx: &mut App) {
     if crate::windows::is_in_front(cx) || !cx.has_global::<Notices>() {
         return;
     }
@@ -135,8 +137,42 @@ pub fn tell(notice: Notice, store: WeakEntity<AppStore>, cx: &mut App) {
     platform::bounce();
     cx.update_global::<Notices, _>(|notices, cx| {
         notices.post.show(&key, &title, &body, cx);
-        notices.shown.insert(key, Shown { opens, store });
+        let shown = Shown {
+            opens,
+            store,
+            remote,
+        };
+        notices.shown.insert(key, shown);
     });
+}
+
+/// What the engine calls `key` in a project, among all that are shown.
+pub fn key_in(project: &ProjectId, key: &str) -> String {
+    format!("{project}/{key}")
+}
+
+/// All that its engine said of this project.
+pub fn withdraw_all_of(project: &ProjectId, cx: &mut App) {
+    let start = key_in(project, "");
+    let keys = |notices: &Notices| {
+        let its = notices.shown.keys().filter(|key| key.starts_with(&start));
+        its.cloned().collect::<Vec<_>>()
+    };
+    let keys = cx.try_global::<Notices>().map(keys).unwrap_or_default();
+    for key in keys {
+        withdraw(&key, cx);
+    }
+}
+
+/// The chats of which `store` told, each with the key of that.
+pub fn chats_told_by(store: gpui_kit::EntityId, cx: &App) -> Vec<(String, ThreadId)> {
+    let shown = cx.try_global::<Notices>().map(|notices| &notices.shown);
+    let its = (shown.into_iter().flatten()).filter(|(_, one)| one.store.entity_id() == store);
+    its.filter_map(|(key, one)| match &one.opens {
+        Opens::Thread(id) => Some((key.clone(), id.clone())),
+        Opens::Project(_) => None,
+    })
+    .collect()
 }
 
 /// It is answered, seen or gone.
@@ -150,23 +186,23 @@ pub fn withdraw(key: &str, cx: &mut App) {
     });
 }
 
-/// The person pressed one: its chat, in the window that told of it.
+/// The person pressed one: its chat, in the window that told of it, or another that shows the same engine.
 fn press(key: &str, cx: &mut App) {
     let pressed = (cx.try_global::<Notices>())
         .and_then(|notices| notices.shown.get(key))
-        .map(|shown| (shown.opens.clone(), shown.store.clone()));
-    let Some((opens, store)) = pressed else {
+        .map(|shown| {
+            (
+                shown.opens.clone(),
+                shown.store.clone(),
+                shown.remote.clone(),
+            )
+        });
+    let Some((opens, store, remote)) = pressed else {
         return;
     };
     withdraw(key, cx);
-    crate::windows::bring_to_front(&store, cx);
-    if let Some(store) = store.upgrade() {
-        store.update(cx, |store, cx| match opens {
-            // (It may be gone by now.)
-            Opens::Thread(id) if store.workspace.thread(&id).is_none() => {}
-            Opens::Thread(id) => store.select_thread(id, cx),
-            Opens::Project(id) => store.open_project(id, cx),
-        });
+    if let Some(store) = crate::windows::bring_to_front(&store, remote, cx) {
+        store.update(cx, |store, cx| store.opens(opens, cx));
     }
 }
 
@@ -227,12 +263,22 @@ pub(crate) mod testing {
     /// What there is to see: the key, the title and what stands under it.
     pub(crate) type Seen = Rc<RefCell<Vec<(String, String, String)>>>;
 
+    thread_local! {
+        static SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many were shown in this test, those in the place of another too.
+    pub(crate) fn shown() -> usize {
+        SHOWN.get()
+    }
+
     #[derive(Default)]
     pub(super) struct Paper(Seen);
 
     impl Post for Paper {
         fn show(&mut self, key: &str, title: &str, body: &str, cx: &App) {
             self.withdraw(key, cx);
+            SHOWN.set(SHOWN.get() + 1);
             let notice = (key.to_owned(), title.to_owned(), body.to_owned());
             self.0.borrow_mut().push(notice);
         }

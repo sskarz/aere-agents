@@ -155,7 +155,7 @@ impl Core {
         id: &ThreadId,
         text: &str,
     ) -> CoreResult<()> {
-        self.takes_its_place(id);
+        self.takes_its_place(id)?;
         // Most messages go to a thread with nothing to set up: they never
         // wait on another thread's worktree being made or cleaned up.
         if !needs_workspace(&self.load_thread(id)?.workspace) {
@@ -620,7 +620,7 @@ impl Core {
             && is_free
         {
             let (repo, dir) = (PathBuf::from(&project.root_path), PathBuf::from(path));
-            copies.settle(id, repo, dir).await;
+            copies.settle(repo, dir).await;
         }
         // Its worktree is gone: its branch goes too if its work is in the
         // base (and nobody else is on it).

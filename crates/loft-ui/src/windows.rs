@@ -120,22 +120,34 @@ pub(crate) fn speaks(store: gpui_kit::EntityId, remote: Option<&str>, cx: &App) 
     true
 }
 
-/// The window `store` is in, or one on this computer when that is gone.
-pub(crate) fn bring_to_front(store: &gpui_kit::WeakEntity<AppStore>, cx: &mut App) {
+/// The window `store` is in, or when that is gone another on the same engine (`remote`: that of an SSH host), a new one if there is none.
+/// What it shows.
+pub(crate) fn bring_to_front(
+    store: &gpui_kit::WeakEntity<AppStore>,
+    remote: Option<String>,
+    cx: &mut App,
+) -> Option<gpui_kit::Entity<AppStore>> {
     cx.activate(true);
-    let windows = cx.try_global::<AppEnv>().map(|env| &env.open);
-    let is_local = |open: &gpui_kit::WeakEntity<AppStore>| {
-        (open.upgrade()).is_some_and(|open| open.read(cx).remote().is_none())
+    let find = |cx: &App| {
+        let open = cx.try_global::<AppEnv>().map(|env| &env.open);
+        let open = || open.into_iter().flatten();
+        let its = |same: &gpui_kit::Entity<AppStore>| same.read(cx).remote() == remote.as_deref();
+        let there = |(window, open): &(AnyWindowHandle, gpui_kit::WeakEntity<AppStore>)| {
+            Some((*window, open.upgrade()?))
+        };
+        (open().filter_map(there).find(|(_, open)| *open == *store))
+            .or_else(|| open().filter_map(there).find(|(_, open)| its(open)))
     };
-    let window = (windows.into_iter().flatten())
-        .find(|(_, open)| open.entity_id() == store.entity_id())
-        .or_else(|| windows?.iter().find(|(_, open)| is_local(open)))
-        .map(|(window, _)| *window);
-    let shown = window
-        .is_some_and(|window| (window.update(cx, |_, window, _| window.activate_window())).is_ok());
-    if !shown {
-        open(None, Placement::Window, cx);
+    if let Some((window, shows)) = find(cx)
+        && (window.update(cx, |_, window, _| window.activate_window())).is_ok()
+    {
+        return Some(shows);
     }
+    match remote.clone() {
+        Some(host) => open_remote(host, cx),
+        None => open(None, Placement::Window, cx),
+    }?;
+    find(cx).map(|(_, shows)| shows)
 }
 
 /// Deletes from a window that isn't the workspace: the question and the line with Undo are in that one, so it comes to the front.
@@ -145,17 +157,14 @@ pub(crate) fn delete_in_front(
     cx: &mut App,
 ) {
     // (In a browser tab, settings lie over the workspace.)
-    if !crate::settings::covers_the_window(cx) {
-        bring_to_front(&store.downgrade(), cx);
-    }
-    let has_window = (cx.try_global::<AppEnv>())
-        .is_some_and(|env| env.open.iter().any(|(_, open)| *open == store.downgrade()));
-    let store = match has_window {
-        true => Some(store.clone()),
-        false => local_store(cx),
+    let shows = if crate::settings::covers_the_window(cx) {
+        local_store(cx)
+    } else {
+        let remote = store.read(cx).remote().map(str::to_owned);
+        bring_to_front(&store.downgrade(), remote, cx)
     };
-    if let Some(store) = store {
-        store.update(cx, |store, cx| store.delete(what, cx));
+    if let Some(shows) = shows {
+        shows.update(cx, |store, cx| store.delete(what, cx));
     }
 }
 

@@ -292,6 +292,15 @@ pub(crate) fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
 }
 
+/// The chat of the coordinator of `project` that is there. (One that was
+/// deleted, and can still come back, isn't.)
+fn its_chat(chats: &HashMap<ThreadId, Known>, project: &ProjectId) -> Option<ThreadId> {
+    let mut its = chats
+        .iter()
+        .filter(|(_, known)| known.is_coordinator && !known.is_aside && known.project == *project);
+    its.next().map(|(id, _)| id.clone())
+}
+
 fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
     let turns = store.turns(coordinator)?;
     let last = turns.last().and_then(Rest::after);
@@ -911,7 +920,7 @@ impl State {
             if known.is_aside {
                 home.rests = HomeRests::No;
             } else if known.is_coordinator {
-                home.coordinator = None;
+                home.coordinator = its_chat(&self.chats, &known.project);
             } else {
                 home.inbox
                     .hear(now, aere_inbox::Event::Deleted { thread: known.id });
@@ -936,7 +945,8 @@ impl State {
             return home.inbox.hear(now, hidden);
         }
         known.is_aside = true;
-        home.coordinator = None;
+        let project = known.project.clone();
+        home.coordinator = its_chat(&self.chats, &project);
         home.latest = None;
         home.rests = HomeRests::ForChat;
         // What it asked goes with it.
@@ -1615,7 +1625,8 @@ impl State {
             known.turn = turn.map(|turn| turn.id.clone());
             if known.is_coordinator {
                 known.rests = rest_of(store, &thread.id)?;
-                home.coordinator = Some(thread.id.clone());
+                // (The newest comes first.)
+                home.coordinator.get_or_insert_with(|| thread.id.clone());
                 if !known.is_free() {
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorBusy);
                 }
@@ -1658,6 +1669,13 @@ impl Core {
         if events.is_empty() && step.is_none() {
             return Ok(vec![]);
         }
+        // What waited until it was certain which chat stays may go now.
+        let is_settled = events.iter().any(|event| {
+            matches!(
+                event,
+                Event::ThreadBack { .. } | Event::ProjectBack { .. } | Event::ThreadDeleted { .. }
+            )
+        });
         let mut state = self.projects.state();
         let mut undo = state.before(&events);
         state.hear(&events, &mut undo);
@@ -1700,7 +1718,7 @@ impl Core {
         }
         drop(store);
         drop(state);
-        if is_news {
+        if is_news || is_settled {
             self.projects.wake.notify_one();
         }
         Ok(envs)
@@ -2265,6 +2283,14 @@ impl Core {
     pub(crate) async fn hold_steps(&self, project: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
         let doing = self.projects.state().homes[project].doing.clone();
         doing.lock_owned().await
+    }
+
+    /// Whether something waits until it is certain which chat stays.
+    #[cfg(test)]
+    pub(crate) fn holds_a_step(&self, project: &ProjectId) -> bool {
+        let state = self.projects.state();
+        let step = state.homes[project].inbox.next();
+        step.is_some_and(|step| state.homes[project].is_held(step))
     }
 
     /// Whether a question of chat `id` waits for words.

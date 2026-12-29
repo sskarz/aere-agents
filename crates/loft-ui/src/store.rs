@@ -2147,9 +2147,12 @@ impl AppStore {
                         });
                     }
                 } else if Some(sub_id) == self.ws_sub {
+                    let before = self.all_stood();
                     self.workspace.apply_snapshot(snapshot);
                     self.note_where_things_are();
                     self.on_workspace_snapshot(cx);
+                    self.catch_up(before, cx);
+                    self.is_listed(cx);
                     self.note_all_unread(cx);
                     self.refresh_badge();
                     // Reopen the most recently active thread on launch.

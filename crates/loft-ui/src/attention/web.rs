@@ -11,10 +11,12 @@ use web_sys::{Notification, NotificationOptions, NotificationPermission};
 /// How the tab is called without a count.
 const NAME: &str = "Agentloft";
 
+/// With what a press on it runs, which must live as long.
+type Shown = (Notification, Closure<dyn FnMut()>);
+
 pub(super) struct Browser {
     pressed: UnboundedSender<String>,
-    /// With what a press on it runs, which must live as long.
-    shown: HashMap<String, (Notification, Closure<dyn FnMut()>)>,
+    shown: HashMap<String, Shown>,
 }
 
 impl Browser {

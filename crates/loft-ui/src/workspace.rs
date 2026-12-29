@@ -8,6 +8,7 @@ use crate::items::render_row;
 use crate::panel::{Tab, WorkbenchPanel};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
+use crate::store::deleting::asks_before;
 use crate::store::{AppStore, ConnState, StoreEvent, ThreadState};
 use crate::theme::{self, Palette};
 use crate::title_bar::MovesWindow as _;
@@ -470,7 +471,10 @@ impl WorkspaceView {
             cx.observe(&store, |_, _, cx| cx.notify()),
             // The window title is the native tab label; hidden tabs don't
             // render, so keep it current from store changes.
-            cx.observe_in(&store, window, |this, _, window, cx| {
+            cx.observe_in(&store, window, |this, store, window, cx| {
+                // (What is deleted isn't picked any more.)
+                let there = &store.read(cx).workspace;
+                this.multi.retain(|id| there.thread(id).is_some());
                 this.sync_sides(cx);
                 this.update_window_title(window, cx);
                 this.look_for_handoff(window, cx);
@@ -7918,6 +7922,7 @@ pub(crate) fn thread_menu_items(
     let is_projects = thread.number().is_some();
     let is_coordinator = thread.is_coordinator();
     let is_done = thread.is_resolved() || thread.status == ThreadStatus::Archived;
+    let delete = deleting::title(thread);
     // Its work is all in the base: the worktree can go.
     let landed = thread.landed;
     // Cleaned up, its branch deleted: it can come back.
@@ -8025,7 +8030,7 @@ pub(crate) fn thread_menu_items(
                     }),
             )
             .item(
-                PopupMenuItem::new("Delete…")
+                PopupMenuItem::new(delete.clone())
                     .icon(IconName::Trash)
                     .on_click(move |_, _, cx| deleting::delete_threads(&s2, vec![t2.clone()], cx)),
             )
@@ -8096,6 +8101,14 @@ fn bulk_menu_items(
         let (s2, i2, c2) = (store.clone(), ids.clone(), clear.clone());
         let c3 = clear.clone();
         let (s4, i4) = (store.clone(), ids.clone());
+        let picked = ids
+            .iter()
+            .filter_map(|id| store.read(cx).workspace.thread(id));
+        let more = if picked.clone().any(asks_before) {
+            "…"
+        } else {
+            ""
+        };
         // Pin them all, unless all are pinned already.
         let pin = {
             let pinned = &store.read(cx).pinned_threads;
@@ -8142,11 +8155,11 @@ fn bulk_menu_items(
         )
         .separator()
         .item(
-            PopupMenuItem::new(format!("Delete ({n})…"))
+            PopupMenuItem::new(format!("Delete ({n}){more}"))
                 .icon(IconName::Trash)
                 .on_click(move |_, _, cx| {
+                    // (They stay picked until they are gone: the person may say no.)
                     deleting::delete_threads(&s4, i4.clone(), cx);
-                    clear(cx);
                 }),
         )
     }

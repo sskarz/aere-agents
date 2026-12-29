@@ -42,9 +42,6 @@ pub struct Takes {
     /// Things its agents may do without asking.
     #[serde(default)]
     pub allowed: u32,
-    /// Threads that made a branch of the project's folder.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub has_branches: bool,
     /// The agents that keep their own copy of a chat, whatever Aere does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keepers: Vec<HarnessId>,

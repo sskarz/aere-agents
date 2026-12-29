@@ -689,6 +689,9 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
         {
             return;
         }
+        if topic == Topic::Workspace {
+            core.window_listens();
+        }
         loop {
             match bus.recv().await {
                 Ok(BusMsg::Event(env)) => {

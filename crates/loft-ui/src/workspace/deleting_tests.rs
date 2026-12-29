@@ -195,6 +195,34 @@ impl Shown<'_> {
         self.cx.run_until_parked();
     }
 
+    /// The engine's list of them all, as after a line that broke.
+    fn lists(&mut self, projects: Vec<loft_protocol::Project>, threads: Vec<Thread>) {
+        self.store.update(self.cx, |store, cx| {
+            let sub_id = WORKSPACE;
+            let snapshot = Snapshot::Workspace {
+                seq: store.workspace.seq + 1,
+                projects,
+                threads,
+                automations: Vec::new(),
+            };
+            store.on_client_event(ClientEvent::Snapshot { sub_id, snapshot }, cx);
+        });
+        self.draws();
+    }
+
+    fn typed(&self, name: &str) -> String {
+        self.cx
+            .read(|cx| self.view.read(cx).typed_in(&id(name), cx))
+    }
+
+    fn writes_in(&mut self, name: &str, text: &str) {
+        let view = self.view.clone();
+        self.cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.types(&id(name), text, window, cx));
+        });
+        self.draws();
+    }
+
     fn catches_up(&mut self, engine: &Rc<RefCell<Engine>>) {
         self.cx.run_until_parked();
         loop {
@@ -222,9 +250,35 @@ impl Shown<'_> {
         self.cx.read(|cx| self.view.read(cx).says_deleted(cx))
     }
 
+    /// The person goes to another app. What they are told of there.
+    fn is_left(&mut self) -> attention::testing::Seen {
+        let seen = self.cx.update(|_, cx| attention::testing::on_paper(cx));
+        let store = self.store.downgrade();
+        self.cx
+            .update(|window, cx| crate::windows::testing::is_open(window, store, cx));
+        self.cx.deactivate_window();
+        self.cx.run_until_parked();
+        seen
+    }
+
     fn open_now(&self) -> String {
         self.selected().map(|id| id.to_string()).unwrap_or_default()
     }
+}
+
+fn told(seen: &attention::testing::Seen) -> Vec<String> {
+    let seen = seen.borrow();
+    let told = seen.iter();
+    told.map(|(_, title, body)| format!("{title}: {body}"))
+        .collect()
+}
+
+/// A plain chat that waits for the person.
+fn waits(name: &str, reason: &str) -> Thread {
+    let mut thread = plain(name, 1);
+    thread.handover = Some(reason.into());
+    thread.status = ThreadStatus::WaitingApproval;
+    thread
 }
 
 #[gpui::test]
@@ -264,6 +318,79 @@ fn the_time_for_undo_ends(cx: &mut TestAppContext) {
     engine.borrow_mut().is_late = true;
     app.answers_with("undo delete", &engine);
     assert!(app.lines().is_empty() && !app.sees("chat a"));
+    let said = app.cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.notifications(cx).len()
+    });
+    assert_eq!(said, 1);
+}
+
+/// It is gone for good before its time: somebody wrote in the chat that took its place, or deleted its project from a phone.
+#[gpui::test]
+fn what_is_gone_for_good_has_no_undo(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 5), plain("c", 9)]);
+    app.deletes_chats(&["a", "b"], &engine);
+    app.hears_event(Event::ThreadDeleted { thread_id: id("a") });
+    app.draws();
+    assert_eq!(app.lines().len(), 1);
+    app.hears_event(Event::ThreadDeleted { thread_id: id("b") });
+    app.draws();
+    assert!(app.lines().is_empty());
+}
+
+/// Two lines, and Undo in both before the first is back.
+#[gpui::test]
+fn two_come_back_at_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 5), plain("c", 9)]);
+    app.opens("b");
+    app.deletes_chats(&["b"], &engine);
+    app.opens("a");
+    app.deletes_chats(&["a"], &engine);
+    app.store.update(app.cx, |store, cx| {
+        for gone in store.gone().to_vec().into_iter().rev() {
+            store.undo_delete(gone.id(), cx);
+        }
+    });
+    app.catches_up(&engine);
+    assert!(app.sees("chat a") && app.sees("chat b") && app.lines().is_empty());
+    // Each was open when it went: the last to come back is.
+    assert!(["a", "b"].contains(&&*app.open_now()));
+}
+
+/// The window has just come, and knows no chats yet.
+#[gpui::test]
+fn what_is_asked_too_early_waits(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 9)]);
+    let known = app
+        .store
+        .update(app.cx, |store, _| std::mem::take(&mut store.workspace));
+    app.deletes_chats(&["b"], &engine);
+    assert!(app.lines().is_empty());
+    app.lists(known.projects, known.threads);
+    app.catches_up(&engine);
+    assert_eq!(app.lines(), ["Deleted “b” [Undo · 8]"]);
+}
+
+#[gpui::test]
+fn a_no_leaves_them_picked(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 5), plain("c", 9)]);
+    engine.borrow_mut().takes.insert("b".into(), busy());
+    let picked = |app: &Shown| app.cx.read(|cx| app.view.read(cx).picked());
+    app.view
+        .update(app.cx, |view, _| view.picks(vec![id("a"), id("b")]));
+    app.deletes_chats(&["a", "b"], &engine);
+    app.cx.simulate_keystrokes("escape");
+    app.draws();
+    assert!(app.asked().is_none());
+    assert_eq!(picked(&app), 2);
+    app.deletes_chats(&["a", "b"], &engine);
+    app.plays(701);
+    app.answers_with("delete yes", &engine);
+    assert_eq!(picked(&app), 0);
 }
 
 #[gpui::test]
@@ -348,6 +475,10 @@ fn the_lines_stand_on_each_other_and_the_oldest_makes_room(cx: &mut TestAppConte
     // (The newest takes the first place that is free when it comes.)
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(!lines.iter().any(|line| line.contains("“a”")), "{lines:?}");
+    // Nor does it come back as something new.
+    app.store.update(app.cx, |_, cx| cx.notify());
+    app.draws();
+    assert_eq!(app.lines(), lines);
 }
 
 /// Over the message box, not on it.
@@ -425,23 +556,38 @@ fn a_new_coordinator_chat_takes_the_old_ones_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_was_typed_in_the_new_chat_goes_on_in_the_old_one(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![coordinator(), helper(json!({})), plain("a", 1)]);
+    let project_id = ProjectId::from("p".to_owned());
+    let new = || Doomed::Coordinator {
+        project_id: project_id.clone(),
+    };
+    // On its page, and with something else open.
+    for (made, leaves) in [("coordinator 1", false), ("coordinator 2", true)] {
+        app.opens(COORDINATOR);
+        app.deletes(vec![new()], &engine);
+        app.writes_in(made, "And water them.");
+        assert_eq!(app.typed(made), "And water them.");
+        if leaves {
+            app.opens("a");
+        }
+        app.answers_with("undo delete", &engine);
+        app.opens(COORDINATOR);
+        let typed = app.typed(COORDINATOR);
+        let count = typed.matches("And water them.").count();
+        assert_eq!(count, if leaves { 2 } else { 1 }, "{typed}");
+    }
+}
+
+#[gpui::test]
 fn who_isnt_there_is_told_once_and_no_longer_than_needed(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let mut asks = plain("a", 1);
     app.has(vec![asks.clone(), plain("b", 9)]);
     app.opens("b");
-    let seen = app.cx.update(|_, cx| attention::testing::on_paper(cx));
-    let store = app.store.downgrade();
-    app.cx
-        .update(|window, cx| crate::windows::testing::is_open(window, store, cx));
-    app.cx.deactivate_window();
-    app.cx.run_until_parked();
-    let told = || -> Vec<String> {
-        let seen = seen.borrow();
-        seen.iter()
-            .map(|(_, title, body)| format!("{title}: {body}"))
-            .collect()
-    };
+    let seen = app.is_left();
+    let told = || told(&seen);
 
     asks.handover = Some("Sign in, please.".into());
     asks.status = ThreadStatus::Running;
@@ -452,6 +598,7 @@ fn who_isnt_there_is_told_once_and_no_longer_than_needed(cx: &mut TestAppContext
     let thread = asks.clone();
     app.hears_event(Event::ThreadUpdated { thread });
     assert_eq!(told(), ["“a” needs you: Sign in, please."]);
+    assert_eq!(attention::testing::shown(), 1);
     // Answered elsewhere.
     asks.status = ThreadStatus::Running;
     let thread = asks.clone();
@@ -482,4 +629,89 @@ fn who_isnt_there_is_told_once_and_no_longer_than_needed(cx: &mut TestAppContext
     app.cx.run_until_parked();
     assert_eq!(app.open_now(), "a");
     assert!(told().is_empty());
+}
+
+/// The line to the engine broke, and what happened meanwhile was said to nobody.
+#[gpui::test]
+fn what_was_missed_is_told_and_what_is_over_taken_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has(vec![plain("a", 1), plain("b", 5), plain("c", 9)]);
+    app.opens("c");
+    let seen = app.is_left();
+    app.hears_event(Event::ThreadUpdated {
+        thread: waits("a", "Sign in."),
+    });
+    assert_eq!(told(&seen), ["“a” needs you: Sign in."]);
+    let projects = app
+        .store
+        .read_with(app.cx, |s, _| s.workspace.projects.clone());
+    let now = vec![
+        plain("a", 1),
+        waits("b", "Pay."),
+        waits("new", "Look."),
+        plain("c", 9),
+    ];
+    app.lists(projects.clone(), now.clone());
+    let mut said = told(&seen);
+    said.sort();
+    assert_eq!(said, ["“b” needs you: Pay.", "“new” needs you: Look."]);
+    // The same list again says nothing again.
+    let before = attention::testing::shown();
+    app.lists(projects.clone(), now);
+    assert_eq!(attention::testing::shown(), before);
+    app.lists(projects, vec![plain("c", 9)]);
+    assert!(told(&seen).is_empty());
+}
+
+#[gpui::test]
+fn nothing_is_told_of_a_project_that_goes(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has(vec![coordinator(), helper(json!({})), plain("a", 1)]);
+    app.opens("a");
+    let seen = app.is_left();
+    for project in ["p", "p2"] {
+        app.hears_event(Event::NoticeShown {
+            project_id: ProjectId::from(project.to_owned()),
+            thread_id: None,
+            key: "k".into(),
+            title: project.into(),
+            body: "t1 is done.".into(),
+        });
+    }
+    assert_eq!(told(&seen).len(), 2);
+    let project_id = ProjectId::from("p".to_owned());
+    app.hears_event(Event::ProjectAside { project_id });
+    assert_eq!(told(&seen), ["p2: t1 is done."]);
+}
+
+#[gpui::test]
+fn who_is_there_is_told_nothing(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has(vec![plain("a", 1), plain("b", 9)]);
+    app.opens("b");
+    let seen = app.is_left();
+    let there = |app: &mut Shown| {
+        app.cx.update(|window, _| window.activate_window());
+        app.cx.run_until_parked();
+    };
+    there(&mut app);
+    app.hears_event(Event::ThreadUpdated {
+        thread: waits("a", "Sign in."),
+    });
+    assert!(told(&seen).is_empty());
+    // Answered; and the next time they aren't there, but come back and look.
+    app.hears_event(Event::ThreadUpdated {
+        thread: plain("a", 1),
+    });
+    app.cx.deactivate_window();
+    app.cx.run_until_parked();
+    let mut works = plain("b", 9);
+    works.status = ThreadStatus::Running;
+    app.hears_event(Event::ThreadUpdated { thread: works });
+    app.hears_event(Event::ThreadUpdated {
+        thread: plain("b", 9),
+    });
+    assert_eq!(told(&seen), ["“b” is done: "]);
+    there(&mut app);
+    assert!(told(&seen).is_empty());
 }
