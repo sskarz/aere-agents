@@ -79,6 +79,23 @@ fn own_copies(keepers: &[HarnessId]) -> Option<String> {
     }
 }
 
+/// "Codex deletes its own copy too."
+fn deletes_too(agents: &[String], is_one: bool, copies_kept: u32) -> Option<String> {
+    // (Beside "1 copy kept", which is one of the project, it isn't called that.)
+    let (one, more) = match copies_kept {
+        0 => ("copy", "copies"),
+        _ => ("chat", "chats"),
+    };
+    match agents {
+        [] => None,
+        [agent] => {
+            let what = if is_one { one } else { more };
+            Some(format!("{agent} deletes its own {what} too."))
+        }
+        _ => Some(format!("{} delete their own {more} too.", all_of(agents))),
+    }
+}
+
 /// What Undo couldn't bring back of one chat.
 fn loss(called: &Called, loses: &Loses) -> Option<String> {
     let agent = called.agent();
@@ -216,9 +233,15 @@ impl Line {
     }
 }
 
-/// "Deleted “Fix export”. Codex keeps its own copy."
-pub fn line(called: &[Called], copies_kept: u32, keepers: &[HarnessId]) -> Line {
-    let kept = own_copies(keepers);
+/// "Deleted “Fix export”. Codex keeps its own copy.", or that it goes too.
+pub fn line(
+    called: &[Called],
+    copies_kept: u32,
+    keepers: &[HarnessId],
+    deleters: &[HarnessId],
+) -> Line {
+    let is_one = !matches!(called, [Called::Project { .. }] | [_, _, ..]);
+    let kept = own_copies(keepers).or_else(|| deletes_too(&names(deleters), is_one, copies_kept));
     let mut line = match called {
         [Called::Chat { title, .. }] => {
             let title = title.trim();
@@ -490,9 +513,12 @@ mod tests {
     fn the_line_says_what_went_and_what_stays() {
         let codex = [HarnessId("codex".into())];
         let whole =
-            |called: &[Called], copies, keepers: &[_]| line(called, copies, keepers).whole();
+            |called: &[Called], copies, keepers: &[_]| line(called, copies, keepers, &[]).whole();
         assert_eq!(whole(&[chat("Fix export")], 0, &[]), "Deleted “Fix export”");
-        assert_eq!(line(&[chat("Fix export")], 0, &[]).struck, "Fix export");
+        assert_eq!(
+            line(&[chat("Fix export")], 0, &[], &[]).struck,
+            "Fix export"
+        );
         assert_eq!(
             whole(&[chat("Fix export")], 0, &codex),
             "Deleted “Fix export”. Codex keeps its own copy."
@@ -506,6 +532,41 @@ mod tests {
         assert_eq!(whole(&[chat("a"), chat("b")], 0, &[]), "Deleted 2 chats");
         let long = whole(&[chat(&"word ".repeat(40))], 0, &[]);
         assert!(long.chars().count() < 65, "{long}");
+    }
+
+    #[test]
+    fn the_line_says_that_the_agents_own_goes_too() {
+        let [codex, opencode] = ["codex", "opencode"].map(|id| HarnessId(id.into()));
+        let one = [codex.clone()];
+        let whole =
+            |called: &[Called], copies, deleters: &[_]| line(called, copies, &[], deleters).whole();
+        assert_eq!(
+            whole(&[chat("Fix export")], 0, &one),
+            "Deleted “Fix export”. Codex deletes its own copy too."
+        );
+        assert_eq!(
+            whole(&[chat("Fix export")], 0, &[opencode, codex.clone()]),
+            "Deleted “Fix export”. Codex and OpenCode delete their own copies too."
+        );
+        assert_eq!(
+            whole(&[chat("a"), chat("b")], 0, &one),
+            "Deleted 2 chats. Codex deletes its own copies too."
+        );
+        let garden = Called::Project {
+            name: "Garden".into(),
+        };
+        assert_eq!(
+            whole(&[garden], 0, &one),
+            "Deleted Garden. Codex deletes its own copies too."
+        );
+        // The project's copy is another one.
+        assert_eq!(
+            whole(&[thread()], 1, &one),
+            "Deleted t3 · 1 copy kept. Codex deletes its own chat too."
+        );
+        // What stays is what counts.
+        let both = line(&[chat("a")], 0, &one, &one).whole();
+        assert_eq!(both, "Deleted “a”. Codex keeps its own copy.");
     }
 
     #[test]

@@ -155,7 +155,7 @@ impl Shown<'_> {
     }
 
     /// What the window's toasts say from now on.
-    fn tells(&mut self) -> Rc<std::cell::RefCell<Vec<String>>> {
+    pub(crate) fn tells(&mut self) -> Rc<std::cell::RefCell<Vec<String>>> {
         let told = Rc::<std::cell::RefCell<Vec<String>>>::default();
         let (store, kept) = (self.store.clone(), told.clone());
         self.cx.update(|_, cx| {

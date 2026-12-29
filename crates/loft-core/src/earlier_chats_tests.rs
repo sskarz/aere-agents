@@ -120,6 +120,10 @@ impl Harness for Keeper {
         !self.deletes
     }
 
+    fn deletes_chats(&self) -> bool {
+        self.deletes
+    }
+
     fn delete_chats(
         &self,
         _: &HashMap<String, String>,

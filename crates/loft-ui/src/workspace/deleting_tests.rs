@@ -22,6 +22,8 @@ struct Engine {
     project: Option<loft_protocol::Project>,
     /// What there is to lose of each, `"p"` for the project.
     takes: HashMap<String, Takes>,
+    /// Whose own copies of each go too.
+    deleters: HashMap<String, Vec<loft_protocol::HarnessId>>,
     aside: Vec<(DeletionId, Doomed, Vec<Thread>)>,
     news: Vec<Event>,
     /// The time for Undo is over there.
@@ -125,6 +127,11 @@ impl Engine {
                 undo_ms: 8_000,
                 copies_kept: takes.loses.copies.len() as u32,
                 keepers: takes.keepers,
+                deleters: self
+                    .deleters
+                    .get(&Self::of(what))
+                    .cloned()
+                    .unwrap_or_default(),
             },
         }
     }
@@ -307,6 +314,32 @@ fn a_chat_goes_at_once_and_undo_brings_it_back(cx: &mut TestAppContext) {
     assert!(app.sees("chat b") && app.lines().is_empty());
     app.plays(1_000);
     assert!(!app.sees("undo toast"));
+}
+
+#[gpui::test]
+fn the_line_says_when_the_agents_own_copy_goes_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(["a", "b", "c", "d"].map(|name| plain(name, 1)).to_vec());
+    let codex = loft_protocol::HarnessId(loft_protocol::HarnessId::CODEX.into());
+    for name in ["a", "b", "c"] {
+        let whose = vec![codex.clone()];
+        engine.borrow_mut().deleters.insert(name.into(), whose);
+    }
+    app.deletes_chats(&["a"], &engine);
+    assert_eq!(
+        app.lines(),
+        ["Deleted “a”. Codex deletes its own copy too. [Undo · 8]"]
+    );
+    app.answers_with("undo delete", &engine);
+    app.deletes_chats(&["a", "b"], &engine);
+    assert_eq!(
+        app.lines(),
+        ["Deleted 2 chats. Codex deletes its own copies too. [Undo · 8]"]
+    );
+    app.answers_with("undo delete", &engine);
+    // Nobody knows of the last one's: nothing is said.
+    app.deletes_chats(&["c", "d"], &engine);
+    assert_eq!(app.lines(), ["Deleted 2 chats [Undo · 8]"]);
 }
 
 #[gpui::test]
