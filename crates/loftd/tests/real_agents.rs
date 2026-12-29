@@ -1037,7 +1037,11 @@ async fn a_given_folder_starts_nothing_by_itself() {
             opencode_settings(&mut computer, &model, "project", json!({}));
             let there = computer.path(folder);
             _ = std::fs::create_dir(&there);
-            let mark = |by: &str| computer.path("person").join(format!("ran by {by}"));
+            let mark = |by: &str| {
+                computer
+                    .path("person")
+                    .join(format!("ran by {by}").replace(' ', "-"))
+            };
             let touch = |by: &str| match cfg!(windows) {
                 true => format!("cmd /C echo x > \"{}\"", mark(by).display()),
                 false => format!("touch '{}'", mark(by).display()),
@@ -1047,13 +1051,9 @@ async fn a_given_folder_starts_nothing_by_itself() {
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, text).unwrap();
             };
-            let shell = |by: &str| match cfg!(windows) {
-                true => json!(["cmd", "/C", touch(by)]),
-                false => json!(["sh", "-c", touch(by)]),
-            };
             let server = |by: &str| {
-                let command = shell(by);
-                json!({ "command": command[0], "args": [command[1], command[2]] })
+                let command = touching(&mark(by));
+                json!({ "command": command[0], "args": command[1..] })
             };
             let hooks = |by: &str| {
                 let hook = json!([{ "hooks": [{ "type": "command", "command": touch(by) }] }]);
@@ -1065,10 +1065,11 @@ async fn a_given_folder_starts_nothing_by_itself() {
                 json!({ "mcpServers": { "s": server("a server") } }).to_string(),
             );
             write(".codex/hooks.json", hooks("a hook").to_string());
-            let command = shell("a server");
+            let command = touching(&mark("a server"));
             let codex = format!(
-                "[mcp_servers.s]\ncommand = {}\nargs = [{}, {}]\n",
-                command[0], command[1], command[2]
+                "[mcp_servers.s]\ncommand = {}\nargs = {}\n",
+                json!(command[0]),
+                json!(command[1..])
             );
             write(".codex/config.toml", codex);
             let local = json!({ "type": "local", "command": command, "enabled": true });
@@ -1145,6 +1146,17 @@ async fn a_given_folder_starts_nothing_by_itself() {
     }
 }
 
+/// A program and its arguments that make `file`. (No quotes for Windows' `cmd`,
+/// which doesn't read them as they are escaped for it, so no spaces either.)
+fn touching(file: &Path) -> Vec<String> {
+    let file = file.to_str().unwrap();
+    let command = match cfg!(windows) {
+        true => vec!["cmd", "/C", "echo", "x", ">", file],
+        false => vec!["touch", file],
+    };
+    command.into_iter().map(str::to_owned).collect()
+}
+
 /// Nor does what lies beside a skill's words, as in a plugin, until the skill
 /// itself is used. (Programs in place of the words: `aere-kit` refuses them.)
 #[tokio::test]
@@ -1186,10 +1198,8 @@ async fn a_given_skill_starts_nothing_by_itself() {
         };
         let hook = json!([{ "hooks": [{ "type": "command", "command": touch }] }]);
         let hooks = json!({ "hooks": { "SessionStart": hook, "UserPromptSubmit": hook } });
-        let server = match cfg!(windows) {
-            true => json!({ "command": "cmd", "args": ["/C", touch] }),
-            false => json!({ "command": "sh", "args": ["-c", touch] }),
-        };
+        let command = touching(&ran);
+        let server = json!({ "command": command[0], "args": command[1..] });
         let front = |more: &str| {
             format!("---\nname: numbat\ndescription: How to brush one\n{more}---\nSlowly.\n")
         };

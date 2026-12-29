@@ -1662,7 +1662,12 @@ impl Host {
         let job = async move {
             let offers = jobs::offers(&*engine, kind.clone()).await;
             let harness = kind.clone();
-            let commands = match engine.ask(Request::ListCommands { harness, cwd }).await {
+            let ask = Request::ListCommands {
+                harness,
+                cwd,
+                thread_id: None,
+            };
+            let commands = match engine.ask(ask).await {
                 Ok(Response::Commands { commands }) => commands,
                 _ => Vec::new(),
             };

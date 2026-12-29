@@ -44,7 +44,7 @@ impl AllowedCommands {
 
 /// (No id has a line in it, and a folder's name that has one can't pass for
 /// two: each stands with its length.)
-fn works_on(project: &ProjectId, folders: &[&str]) -> String {
+pub(crate) fn works_on(project: &ProjectId, folders: &[&str]) -> String {
     let folders = folders.iter().map(|f| format!("\n{} {f}", f.len()));
     project.as_str().to_owned() + &folders.collect::<String>()
 }

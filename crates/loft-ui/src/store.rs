@@ -1123,8 +1123,10 @@ pub struct AppStore {
     next_in_new_pane: bool,
     pub(crate) selection_revision: u64,
     /// Commands an agent offers in a folder, asked without a session
-    /// (Codex's skills), by (harness, folder); `None` while asking.
-    pub commands: HashMap<(String, String), Option<Vec<loft_protocol::SlashCommandInfo>>>,
+    /// (Codex's skills), by (harness, folder, project): what one project may
+    /// start in a folder, another one may not. `None` while asking.
+    pub commands:
+        HashMap<(String, String, ProjectId), Option<Vec<loft_protocol::SlashCommandInfo>>>,
     /// Harness for new threads (the last one the user picked).
     pub default_harness: HarnessId,
     /// The Automations page is showing in this window's main area (until
@@ -2662,16 +2664,23 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Ask (once) which commands `harness` offers in `cwd`.
-    pub fn ensure_commands(&mut self, harness: &str, cwd: &str, cx: &mut Context<Self>) {
-        let key = (harness.to_owned(), cwd.to_owned());
+    /// By what [`Self::commands`] has those for `thread`.
+    pub fn commands_key(thread: &Thread) -> (String, String, ProjectId) {
+        let harness = thread.harness.as_str().to_owned();
+        (harness, thread.cwd.clone(), thread.project_id.clone())
+    }
+
+    /// Ask (once) which commands its agent offers `thread`.
+    pub fn ensure_commands(&mut self, thread: &Thread, cx: &mut Context<Self>) {
+        let key = Self::commands_key(thread);
         if self.commands.contains_key(&key) || self.client.is_none() {
             return;
         }
         self.commands.insert(key.clone(), None);
         let body = Request::ListCommands {
-            harness: HarnessId(harness.to_owned()),
-            cwd: cwd.to_owned(),
+            harness: thread.harness.clone(),
+            cwd: thread.cwd.clone(),
+            thread_id: Some(thread.id.clone()),
         };
         // Background discovery: don't flash an error toast if an agent isn't
         // installed or signed in yet.

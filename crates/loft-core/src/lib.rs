@@ -236,7 +236,7 @@ fn write_executable(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 /// Slash commands per (harness, folder), with when they were asked.
 type CommandCache =
-    HashMap<(String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
+    HashMap<(String, String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
 
 pub struct CoreOptions {
     /// Initial environment; callers inside `Core` must read [`Core::env`] or
@@ -1520,18 +1520,19 @@ impl Core {
         Ok((modes::Picked::by_id(&mode), thread.harness))
     }
 
-    /// Slash commands a live session reported for `(harness, cwd)`.
+    /// Slash commands a live session of `thread` reported.
     pub(crate) fn set_commands(
         &self,
-        harness: &HarnessId,
-        cwd: &str,
+        thread: &Thread,
         commands: Vec<loft_protocol::SlashCommandInfo>,
     ) {
         if !commands.is_empty() {
-            lock(&self.commands).insert(
-                (harness.as_str().to_owned(), cwd.to_owned()),
-                (std::time::Instant::now(), commands),
+            let key = (
+                thread.harness.as_str().to_owned(),
+                thread.cwd.clone(),
+                self.works_on(thread),
             );
+            lock(&self.commands).insert(key, (std::time::Instant::now(), commands));
         }
     }
 
@@ -1722,15 +1723,27 @@ impl Core {
         Ok(models)
     }
 
-    /// The commands `harness` offers in `cwd` (asked without a session;
-    /// kept for a few minutes, as skills can change on disk).
+    /// The commands `harness` offers in `cwd` to `thread`, if it works there
+    /// (asked without a session; kept for a few minutes, as skills can change
+    /// on disk).
     async fn list_commands(
         self: &Arc<Self>,
         harness: &HarnessId,
         cwd: String,
+        thread: Option<ThreadId>,
     ) -> CoreResult<Response> {
         const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let key = (harness.as_str().to_owned(), cwd.clone());
+        let thread = match thread {
+            Some(id) => self.with_store(|s| s.thread(&id))?,
+            None => None,
+        };
+        let thread = thread.filter(|thread| thread.cwd == cwd);
+        let works_on = thread.map(|thread| self.works_on(&thread));
+        let key = (
+            harness.as_str().to_owned(),
+            cwd.clone(),
+            works_on.clone().unwrap_or_default(),
+        );
         if let Some((at, commands)) = lock(&self.commands).get(&key)
             && at.elapsed() < FRESH_FOR
         {
@@ -1750,7 +1763,8 @@ impl Core {
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
         let core = self.clone();
-        let list = move || match core.project_files_unasked(&*h, cwd.as_ref()) {
+        let list = move || match core.project_files_unasked(&*h, cwd.as_ref(), works_on.as_deref())
+        {
             Some(files) => h.list_commands(&env, binary, &cwd, files),
             None => Ok(Vec::new()),
         };
@@ -2428,8 +2442,9 @@ impl Core {
                 harness,
                 id,
                 hidden,
+                at_agent,
             } => {
-                self.hide_earlier_chat(&harness, id, hidden)?;
+                self.hide_earlier_chat(harness, id, hidden, at_agent)?;
                 Ok(Response::Ok)
             }
             // (Together, and boxed: each arm here takes room on the stack of
@@ -3236,7 +3251,11 @@ impl Core {
             }
             Request::ReloadConfig => self.reload_config(),
             Request::ListModels { harness, refresh } => self.list_models(&harness, refresh).await,
-            Request::ListCommands { harness, cwd } => self.list_commands(&harness, cwd).await,
+            Request::ListCommands {
+                harness,
+                cwd,
+                thread_id,
+            } => self.list_commands(&harness, cwd, thread_id).await,
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,
             Request::SetUpAgent { harness, action } => self.set_up_agent(&harness, action).await,

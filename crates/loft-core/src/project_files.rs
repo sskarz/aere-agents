@@ -13,7 +13,7 @@ use crate::{Core, agent_env, harness_config, lock};
 use loft_harness::{Brought, Harness, ProjectFiles};
 use loft_protocol::{
     DecisionKind, HarnessId, PermissionMode, RequestId, RequestKind, RequestStatus, RuntimeRequest,
-    ThreadId, ThreadStatus, ThreadWorkspace, TurnId,
+    Thread, ThreadId, ThreadStatus, ThreadWorkspace, TurnId,
 };
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
@@ -144,7 +144,7 @@ impl Core {
             tracing::warn!(err = %err.message, "couldn't keep the approval of a project's files");
         }
         // The agent's commands there may be more now.
-        lock(&self.commands).retain(|(agent, _), _| agent != harness.as_str());
+        lock(&self.commands).retain(|(agent, _, _), _| agent != harness.as_str());
     }
 
     /// What the project's files bring for an agent that starts in `cwd`, or
@@ -196,17 +196,18 @@ impl Core {
 
     /// What a program that only asks the agent something in `cwd` is to do
     /// with the project's files. Nobody is asked for that: what isn't
-    /// allowed is left out. `None` when the agent can't do that. Blocking.
+    /// allowed is left out. `None` when the agent can't do that. Only what
+    /// was allowed under `works_on` ([`Core::works_on`]) counts, not what
+    /// another project in the same folder may do. Blocking.
     pub(crate) fn project_files_unasked(
         &self,
         harness: &dyn Harness,
         cwd: &Path,
+        works_on: Option<&str>,
     ) -> Option<ProjectFiles> {
-        let (project, threads) = self
-            .with_store(|s| Ok((s.project_by_path(&cwd.to_string_lossy())?, s.threads()?)))
-            .unwrap_or_default();
-        let mut here = threads;
+        let mut here = self.with_store(|s| s.threads()).unwrap_or_default();
         here.retain(|t| Path::new(&t.cwd) == cwd);
+        // (What is in the folder doesn't depend on who asks.)
         let bench = here
             .iter()
             .map(|t| &t.workspace)
@@ -216,17 +217,18 @@ impl Core {
         if brought.is_empty() {
             return Some(ProjectFiles::BringNothing);
         }
-        let id = harness.id();
-        // An agent with full access works here: it could run all of it.
-        let full = here.iter().any(|t| {
-            t.status != ThreadStatus::Archived
-                && t.harness == id
-                && t.permission_mode == Some(PermissionMode::FullAccess)
-        });
-        let mut works_on: Vec<String> = here.iter().map(|t| self.works_on(t)).collect();
-        works_on.extend(project.as_ref().map(Self::works_on_root));
-        if full || (works_on.iter()).any(|on| self.files_approved(on, &id, &brought)) {
-            return Some(ProjectFiles::Allowed);
+        if let Some(works_on) = works_on {
+            let id = harness.id();
+            // An agent with full access works here: it could run all of it.
+            let full = |t: &Thread| {
+                t.status != ThreadStatus::Archived
+                    && t.harness == id
+                    && t.permission_mode == Some(PermissionMode::FullAccess)
+                    && self.works_on(t) == works_on
+            };
+            if here.iter().any(full) || self.files_approved(works_on, &id, &brought) {
+                return Some(ProjectFiles::Allowed);
+            }
         }
         Self::leaves_out(harness, &brought, workspace).then_some(ProjectFiles::LeftOut)
     }
@@ -538,10 +540,24 @@ mod tests {
             self.core.handle(effort).await.unwrap();
         }
 
+        /// As the latest thread there asks for them.
         async fn commands_of(&self, harness: HarnessId, cwd: &Path) -> String {
+            let threads = self.core.with_store(|s| s.threads()).unwrap();
+            let there = threads.into_iter().filter(|t| Path::new(&t.cwd) == cwd);
+            let thread = there.max_by_key(|t| t.created_at_ms).map(|t| t.id);
+            self.commands_for(harness, cwd, thread).await
+        }
+
+        async fn commands_for(
+            &self,
+            harness: HarnessId,
+            cwd: &Path,
+            thread_id: Option<ThreadId>,
+        ) -> String {
             let request = Request::ListCommands {
                 harness,
                 cwd: cwd.to_string_lossy().into_owned(),
+                thread_id,
             };
             match self.core.handle(request).await.unwrap() {
                 Response::Commands { commands } => commands.into_iter().map(|c| c.name).collect(),
@@ -601,6 +617,40 @@ mod tests {
         assert_eq!(three.detail["project_files"][0][1], "serve three");
         assert_eq!(bench.ended(&sixth).await, (stopped, 2));
         assert!(bench.started().is_empty());
+    }
+
+    /// Two projects may have the same folder, and a chat outside them too.
+    #[tokio::test]
+    async fn a_yes_in_one_project_is_none_in_another_with_the_same_folder() {
+        let bench = Bench::new(false);
+        let folder = bench.project("project", "serve");
+        let first = bench.start(&folder).await;
+        bench.answer(&first, DecisionKind::AllowOnce).await;
+        bench.ended(&first).await;
+        let chat = Request::CreateChat {
+            harness: bench.agent.id(),
+            folder: Some(folder.to_string_lossy().into_owned()),
+            own_copy: false,
+        };
+        let Response::Thread { thread: chat } = bench.core.handle(chat).await.unwrap() else {
+            panic!("no chat");
+        };
+        assert_eq!(chat.cwd, first.cwd);
+        let commands = |thread: Option<&Thread>| {
+            bench.commands_for(bench.agent.id(), &folder, thread.map(|t| t.id.clone()))
+        };
+        for mode in [PermissionMode::AskAll, PermissionMode::FullAccess] {
+            bench.mode(&first, mode).await;
+            lock(&bench.core.commands).clear();
+            assert_eq!(commands(Some(&first)).await, "Allowed");
+            // (Asked right after: what is kept of the one isn't the other's.)
+            assert_eq!(commands(Some(&chat)).await, "LeftOut", "{mode:?}");
+            assert_eq!(commands(None).await, "LeftOut", "{mode:?}");
+        }
+        // A thread says nothing about a folder it doesn't work in.
+        let other = bench.project("other", "serve");
+        let elsewhere = bench.commands_for(bench.agent.id(), &other, Some(first.id.clone()));
+        assert_eq!(elsewhere.await, "LeftOut");
     }
 
     #[tokio::test]
@@ -860,6 +910,8 @@ mod tests {
         assert_eq!(bench.started(), [ProjectFiles::Allowed]);
         // The worktree is the project's.
         assert_eq!(bench.commands(Path::new(&now.cwd)).await, "Allowed");
+        let right_there = new_thread(&bench.core, &project).await;
+        assert_eq!(Path::new(&right_there.cwd), project);
         assert_eq!(bench.commands(&project).await, "Allowed");
     }
 

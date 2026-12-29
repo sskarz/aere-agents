@@ -77,7 +77,11 @@ impl Engine {
                 let next = (page + 1 < self.pages.len()).then(|| (page + 1).to_string());
                 let chats = self.pages.get(page).cloned().unwrap_or_default();
                 return Ok(Response::EarlierChats {
-                    page: EarlierPage { chats, next },
+                    page: EarlierPage {
+                        chats,
+                        next,
+                        ..Default::default()
+                    },
                 });
             }
             Request::OpenEarlierChat { .. } => {
@@ -343,6 +347,20 @@ fn a_deleted_one_can_be_brought_back(cx: &mut TestAppContext) {
         app.clicks("earlier chats");
         assert!(app.sees("One"));
     }
+}
+
+#[test]
+fn only_an_agent_that_cant_delete_one_is_said_to_keep_it() {
+    let said = |title, keeps| crate::earlier_chats::said_of(title, "Codex", keeps);
+    assert_eq!(said("One", false), "Deleted “One”");
+    assert_eq!(
+        said("One", true),
+        "Deleted “One”. Codex keeps its own copy."
+    );
+    assert_eq!(
+        said("", true),
+        "Deleted the chat. Codex keeps its own copy."
+    );
 }
 
 #[gpui::test]
