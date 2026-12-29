@@ -911,6 +911,10 @@ impl WorkspaceView {
                     self.store.update(cx, |s, cx| s.open_project(id, cx));
                 }
             }
+            // `projectsettings:<name>|<page>`: that project's settings.
+            Some(("projectsettings", words)) => {
+                crate::settings::project_card::show_named(self.store.clone(), words, window, cx);
+            }
             // `sidekey:<id>:down|up`: a lone modifier pressed or let go
             // (`right_option`…), through AppKit like the keyboard's.
             Some(("sidekey", rest)) => {

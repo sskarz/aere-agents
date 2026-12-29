@@ -352,6 +352,7 @@ impl Core {
             | Request::CreateProject { .. }
             | Request::CloneProject { .. }
             | Request::RenameProject { .. }
+            | Request::MuteProject { .. }
             | Request::RemoveProject { .. }
             | Request::SetProjectIcon { .. }
             | Request::SetProjectDefaults { .. } => return Err(not_an_agents("Managing projects")),
@@ -364,7 +365,8 @@ impl Core {
             | Request::ReadNote { .. }
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
-            | Request::RestoreNote { .. } => return Err(not_an_agents("Handling notes for the person")),
+            | Request::RestoreNote { .. }
+            | Request::ForgetNotes { .. } => return Err(not_an_agents("Handling notes for the person")),
             Request::ListArtifacts { .. }
             | Request::ReadArtifact { .. }
             | Request::ArtifactOpen { .. }

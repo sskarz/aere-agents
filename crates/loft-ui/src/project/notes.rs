@@ -125,6 +125,17 @@ impl NoteForm {
         self.draft(cx) != self.filled
     }
 
+    /// The words in it.
+    pub fn written(&self, cx: &App) -> String {
+        let draft = self.draft(cx);
+        [draft.name, draft.description, draft.body].join("\n")
+    }
+
+    pub fn say(&mut self, words: &'static str, cx: &mut Context<Self>) {
+        self.problem = Some(words.into());
+        cx.notify();
+    }
+
     /// The list came again, with this in it or not.
     pub fn hears(&mut self, note: Option<NoteInfo>, cx: &mut Context<Self>) {
         let is_newer = match (&note, &self.there) {

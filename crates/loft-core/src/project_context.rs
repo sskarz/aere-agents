@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+// (The app counts what the person writes.)
+const _: () = assert!(aere_kit::MAX_INSTRUCTIONS == loft_protocol::MAX_INSTRUCTIONS);
+
 /// Where it all is.
 pub(crate) struct Places {
     kits: Kits,

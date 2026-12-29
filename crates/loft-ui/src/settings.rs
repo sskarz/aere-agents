@@ -25,6 +25,8 @@ pub(crate) mod agents;
 mod appearance;
 mod browser;
 pub(crate) mod machines;
+pub(crate) mod project_card;
+mod project_memory;
 mod project_models;
 mod projects;
 mod shortcuts;
@@ -206,10 +208,9 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// Open the settings window on one project's page.
+/// One project's settings, over the window that is in front.
 pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, cx: &mut App) {
-    open(store, Some(Section::Projects), cx);
-    in_open(cx, |v| v.open_project(project));
+    project_card::open(store, project, project_card::Page::General, cx);
 }
 
 /// What is asked of the settings that were just told to open. In a browser
@@ -224,25 +225,6 @@ fn in_open(cx: &mut App, asks: impl FnOnce(&mut SettingsView) + 'static) {
             });
         }
     });
-}
-
-/// As a browser opens a project's page for the first time.
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) fn open_project_over(
-    store: Entity<AppStore>,
-    project: loft_protocol::ProjectId,
-    cx: &mut App,
-) {
-    open_in_window(store, Some(Section::Projects), cx);
-    in_open(cx, |v| v.open_project(project));
-}
-
-/// The settings show this project's page.
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) fn is_on(project: &loft_protocol::ProjectId, cx: &App) -> bool {
-    let view = cx.try_global::<SettingsWindow>();
-    let view = view.and_then(|there| there.1.upgrade());
-    view.is_some_and(|view| view.read(cx).projects.is_open(project))
 }
 
 /// Open the settings window on one agent's page.
@@ -734,7 +716,6 @@ pub struct SettingsView {
     error: Option<String>,
     studio: appearance::Studio,
     agents: agents::AgentsPage,
-    projects: projects::ProjectsPage,
     shortcuts: shortcuts::ShortcutsPage,
     web: web::WebPage,
     machines: Option<Entity<machines::MachinesView>>,
@@ -823,7 +804,6 @@ impl SettingsView {
             error,
             studio,
             agents: agents::AgentsPage::new(),
-            projects: projects::ProjectsPage::default(),
             shortcuts: shortcuts::ShortcutsPage::default(),
             web: web::WebPage::default(),
             machines: None,

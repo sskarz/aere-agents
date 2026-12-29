@@ -131,15 +131,19 @@ impl Shown<'_> {
         self.cx.debug_bounds(what).is_some()
     }
 
+    #[track_caller]
     fn hovers(&mut self, what: &'static str) -> gpui::Point<gpui::Pixels> {
-        let bounds = self.cx.debug_bounds(what);
-        let at = bounds.unwrap_or_else(|| panic!("no {what}")).center();
+        let Some(bounds) = self.cx.debug_bounds(what) else {
+            panic!("no {what}");
+        };
+        let at = bounds.center();
         self.cx
             .simulate_mouse_move(at, None, gpui::Modifiers::default());
         self.draws();
         at
     }
 
+    #[track_caller]
     pub(crate) fn clicks(&mut self, what: &'static str) {
         let at = self.hovers(what);
         let bounds = self.cx.debug_bounds(what).map(|bounds| bounds.center());

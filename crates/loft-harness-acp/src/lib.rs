@@ -9,8 +9,8 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
-mod pay;
 mod given;
+mod pay;
 mod project_files;
 mod subagents;
 pub mod translate;

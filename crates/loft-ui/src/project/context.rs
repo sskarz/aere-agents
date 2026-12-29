@@ -4,10 +4,11 @@
 //!
 //! What a note is called and says is mostly an agent's words: shown as text, on its line.
 
-use super::given::{Given, GivenView, folder_name, last_part, letter, pick_folder};
+use super::given::{Given, folder_name, last_part, letter, pick_folder};
 use super::notes::{NoteEvent, NoteForm};
 use super::{Asking, went_away};
 use crate::press::ClaimsPress as _;
+use crate::settings::project_card::{self, Page};
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -219,9 +220,6 @@ pub(crate) struct ContextView {
     was_connected: bool,
     problem: Option<SharedString>,
     given: Entity<Given>,
-    /// Where they are changed, when the settings are another computer's.
-    edits: Option<Entity<GivenView>>,
-    is_editing: bool,
     /// The folder that was taken out last and its place in the list, while it can be had back.
     removed: Option<(String, usize, Task<()>)>,
     filter: Filter,
@@ -275,8 +273,6 @@ impl ContextView {
             asking: Asking::default(),
             problem: None,
             given,
-            edits: None,
-            is_editing: false,
             removed: None,
             filter: Filter::default(),
             search: None,
@@ -741,18 +737,8 @@ impl ContextView {
     }
 
     /// To where the instructions and skills are changed.
-    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The settings are this computer's, and know no project of another one.
-        if self.store.read(cx).remote().is_none() {
-            crate::settings::open_project(self.store.clone(), self.project.clone(), cx);
-            return;
-        }
-        if self.edits.is_none() {
-            let (store, project) = (self.store.clone(), self.project.clone());
-            self.edits = Some(cx.new(|cx| GivenView::new(store, project, window, cx)));
-        }
-        self.is_editing = true;
-        cx.notify();
+    fn edit(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        project_card::show(self.store.clone(), self.project.clone(), page, window, cx);
     }
 
     fn take_out(&mut self, path: String, cx: &mut Context<Self>) {
@@ -868,7 +854,9 @@ impl ContextView {
                                     ),
                             ),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.edit(Page::General, window, cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -915,7 +903,7 @@ impl ContextView {
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             })
-            .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.edit(Page::Tools, window, cx)))
             .into_any_element()
     }
 
@@ -1094,25 +1082,6 @@ impl Render for ContextView {
         let place = div().size_full().bg(p.background);
         if let Some(form) = (self.open.as_ref()).and_then(|file| self.forms.get(file)) {
             return place.child(form.0.clone());
-        }
-        if let Some(edits) = self.edits.clone().filter(|_| self.is_editing) {
-            let back = Button::new("leave-given");
-            #[cfg(all(test, feature = "test-support"))]
-            let back = back.debug_selector(|| "leave given".into());
-            let back = back.cursor_pointer().ghost().small();
-            let back = back.icon(IconName::ArrowLeft);
-            let back = back.on_click(cx.listener(|this, _, _, cx| {
-                this.is_editing = false;
-                cx.notify();
-            }));
-            let top = h_flex().h(px(44.)).flex_none().items_center().child(back);
-            let edits = div()
-                .id("given")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(edits);
-            return place.child(v_flex().size_full().px(px(14.)).child(top).child(edits));
         }
         if let Some(problem) = &self.problem {
             let problem = div().text_sm().text_color(p.danger).child(problem.clone());

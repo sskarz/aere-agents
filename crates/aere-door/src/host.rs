@@ -2548,8 +2548,17 @@ impl Host {
                 self.list_at.get_or_insert(now.steady);
                 Begun::Done(None)
             }
-            ProjectChange::Mute { .. }
-            | ProjectChange::Archive { .. }
+            ProjectChange::Mute { project, muted } => {
+                let Some(project) = known(project) else {
+                    return Begun::no(NOT_OPEN);
+                };
+                let request = Request::MuteProject {
+                    project_id: project.id.clone(),
+                    is_muted: muted,
+                };
+                Begun::job(jobs::ask(engine, request))
+            }
+            ProjectChange::Archive { .. }
             | ProjectChange::Instruct { .. }
             | ProjectChange::Model { .. } => Begun::no(CANT),
         }

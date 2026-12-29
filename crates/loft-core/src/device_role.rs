@@ -229,6 +229,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::StartPlanned { .. }
         | Request::SetThreadResolved { .. }
         | Request::RenameProject { .. }
+        | Request::MuteProject { .. }
         | Request::RemoveProject { .. }
         | Request::ProbeHarness { .. }
         | Request::ListModels { .. }

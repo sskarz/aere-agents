@@ -89,6 +89,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `start_planned` | On a plan's card in that chat. Its threads get at most the coordinator's mode, which can be full access if it was given that here |
 | `set_thread_resolved` | |
 | `rename_project` | |
+| `mute_project` | |
 | `remove_project` | Its files stay |
 | `probe_harness` | |
 | `list_models` | |
@@ -162,6 +163,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `create_project` | no | limits | The same |
 | `clone_project` | no | limits | The same |
 | `rename_project` | no | yes | |
+| `mute_project` | no | yes | |
 | `remove_project` | no | yes | |
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
@@ -173,6 +175,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `save_note` | no | yes | As the person's |
 | `delete_note` | no | yes | It can be put back |
 | `restore_note` | no | yes | |
+| `forget_notes` | no | yes | For good, with their earlier versions |
 | `list_artifacts` | no | yes | An agent has its artifact tools |
 | `read_artifact` | no | yes | |
 | `artifact_open` | no | yes | A page that reaches nothing but the library sites |

@@ -19,6 +19,9 @@ pub struct Project {
     /// An image chosen as its icon (else its favicon, else initials).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The person wants no notifications of its threads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_muted: bool,
 }
 
 /// A project's own defaults for new threads.
@@ -1217,6 +1220,9 @@ pub struct NotesOverview {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gone: Vec<GoneNote>,
 }
+
+/// So many characters a project's instructions may have.
+pub const MAX_INSTRUCTIONS: usize = 4_000;
 
 /// What the person gave a project for its agents, beside its folder.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -2323,6 +2323,21 @@ impl Core {
                 }])?;
                 Ok(Response::Project { project })
             }
+            Request::MuteProject {
+                project_id,
+                is_muted,
+            } => {
+                let mut project = self
+                    .with_store(|s| s.project(&project_id))?
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+                if project.is_muted != is_muted {
+                    project.is_muted = is_muted;
+                    self.commit(vec![Event::ProjectUpdated {
+                        project: project.clone(),
+                    }])?;
+                }
+                Ok(Response::Project { project })
+            }
             Request::RemoveProject { project_id } => self.remove_project(&project_id).await,
             Request::GetSettings => self.get_settings(),
             Request::UsageReport {
@@ -2457,6 +2472,7 @@ impl Core {
                 file,
                 version,
             } => self.restore_note(&project_id, file, version).await,
+            Request::ForgetNotes { project_id } => self.forget_all_notes(&project_id).await,
             Request::ListArtifacts { project_id } => self.list_artifacts(&project_id).await,
             Request::ReadArtifact { artifact_id } => self.read_artifact(&artifact_id).await,
             Request::RenameArtifact { artifact_id, title } => {
@@ -3393,6 +3409,7 @@ impl Core {
             created_at_ms: now_ms(),
             defaults: Default::default(),
             icon: None,
+            is_muted: false,
         };
         self.commit(vec![Event::ProjectAdded {
             project: project.clone(),

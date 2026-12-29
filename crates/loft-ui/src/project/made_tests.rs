@@ -9,6 +9,8 @@ use loft_protocol::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+#[path = "card_tests.rs"]
+mod card_tests;
 #[path = "given_tests.rs"]
 mod given_tests;
 #[path = "models_tests.rs"]
@@ -174,6 +176,11 @@ impl Kept {
                 let at = self.gone.iter().position(|(f, _)| f == file).unwrap();
                 self.notes.push(self.gone.remove(at));
                 Ok(self.one(file))
+            }
+            Request::ForgetNotes { .. } => {
+                self.notes.clear();
+                self.gone.clear();
+                Ok(self.overview())
             }
             Request::ListArtifacts { .. } => {
                 let all = if self.is_deleted {

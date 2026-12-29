@@ -219,7 +219,7 @@ impl Work {
                 coordinator,
                 threads,
                 thread_models: None,
-                is_muted: None,
+                is_muted: project.is_muted.then_some(true),
             }
         });
         let projects = projects.collect();

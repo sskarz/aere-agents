@@ -246,6 +246,8 @@ The app has to look and work as the agents part of today's Mac app does, one to 
 - **Its files:** `ui/settings/agents.rs`, `ui/settings/projects.rs`, `ui/agent_setup.rs`, `loft-core/src/agent_setup.rs`, `loft-core/src/sign_in.rs`, `crates/aere-programs`, new `loft-core/src/keys.rs`.
 - **Reviews:** security: a key is kept like the secrets that exist, and is in no log, argument or answer.
 
+**In:** Settings ▸ Agents as one page (`settings/agents.rs`), with the person's own keys (`loft-core/src/keys.rs`, each tried where it belongs before it is kept), signing in to Antigravity and OpenCode, and "New chats start in". A project's settings are a card over the window (`settings/project_card.rs`): General, Memory (`project_memory.rs`, over `project/notebook.rs`), Tools and skills, Folders, Allowed. It is the same card over a window on another computer. New in the engine for it: muting a project (`MuteProject`), and forgetting all it remembers (`ForgetNotes`). **Not in:** what other pieces bring to the card once they are joined: stamps, more than one folder and Archive (22), what is always allowed (28), Undo for a deleted project (30), a project's own tools (32).
+
 ### 32. A project's own tools
 
 - **Rows:** a project's tools (server, keys, sign-in, "Try"); the marketplace.

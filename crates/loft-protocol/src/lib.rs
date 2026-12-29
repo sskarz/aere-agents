@@ -150,6 +150,12 @@ pub enum Request {
         project_id: ProjectId,
         name: String,
     },
+    /// Whether the person hears of its threads outside the app
+    /// (`Response::Project`).
+    MuteProject {
+        project_id: ProjectId,
+        is_muted: bool,
+    },
     /// Settings for agents: current values, settable keys, themes
     /// (`Response::Json`).
     GetSettings,
@@ -1224,6 +1230,11 @@ pub enum Request {
         project_id: ProjectId,
         file: String,
         version: String,
+    },
+    /// All notes of a project and their earlier versions, for good
+    /// (`Response::Notes`).
+    ForgetNotes {
+        project_id: ProjectId,
     },
     /// What the person gave a project for its agents
     /// (`Response::ProjectContext`).

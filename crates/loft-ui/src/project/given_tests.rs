@@ -2,7 +2,8 @@
 //! What the person gives a project: in the Context tab, and where it is changed.
 
 use super::*;
-use crate::project::given::GivenView;
+use crate::settings::project_card::{self, Page};
+use gpui_kit::component::WindowExt as _;
 use loft_protocol::{ContextChange, Event, ProjectId};
 
 fn skill(name: &str) -> ProjectSkill {
@@ -98,19 +99,20 @@ impl Shown<'_> {
         });
     }
 
-    /// The window shows the part of the project's settings that is about it.
-    fn changes_what_is_given(&mut self) {
-        // (What was there goes first, as a window that is closed does.)
-        self.settings(crate::settings::Section::Appearance);
+    /// The project's settings, at this page. Those that were open are gone, with nobody asked.
+    pub(super) fn sets_up(&mut self, page: Page) {
+        self.closes_everything();
         let store = self.store.clone();
         self.cx.update(|window, cx| {
             let project = ProjectId("p".into());
-            let view = cx.new(|cx| GivenView::new(store, project, window, cx));
-            window.replace_root(cx, |window, cx| {
-                gpui_kit::component::Root::new(view, window, cx)
-            });
+            project_card::show(store, project, page, window, cx);
         });
-        self.draws();
+        self.plays(1_000);
+    }
+
+    fn closes_everything(&mut self) {
+        self.cx.update(|window, cx| window.close_all_dialogs(cx));
+        self.plays(1_000);
     }
 
     fn top_of(&mut self, name: &'static str) -> gpui::Pixels {
@@ -248,8 +250,11 @@ fn a_folder_can_be_had_back_for_a_while_only(cx: &mut TestAppContext) {
 fn what_couldnt_be_had_back_can_be_tried_for_as_long_again(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &["/w/House"], &["Letters"]));
-    app.changes_what_is_given();
-    for name in ["remove House", "remove Letters"] {
+    for (page, name) in [
+        (Page::Folders, "remove House"),
+        (Page::Tools, "remove Letters"),
+    ] {
+        app.sets_up(page);
         app.clicks(name);
         app.waits(6_000);
         engine.borrow_mut().is_away = true;
@@ -278,7 +283,7 @@ fn a_problem_hides_nothing_else(cx: &mut TestAppContext) {
     engine.borrow_mut().context.problem = Some("The list is damaged".into());
     app.is_given();
     assert!(app.sees("what is wrong with it") && app.sees("skill Letters"));
-    app.changes_what_is_given();
+    app.sets_up(Page::Tools);
     assert!(app.sees("what is wrong with it") && app.sees("turn Letters"));
 }
 
@@ -287,7 +292,7 @@ fn a_problem_hides_nothing_else(cx: &mut TestAppContext) {
 fn a_problem_that_is_over_goes(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     for is_without in [true, false] {
         engine.borrow_mut().is_without_context = is_without;
         app.is_given();
@@ -311,7 +316,7 @@ fn many_skills_build_only_the_lines_that_are_seen(cx: &mut TestAppContext) {
 fn instructions_are_saved_over_what_was_shown(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("Be brief", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     assert!(!app.sees("save instructions"));
     app.clicks("instructions text");
     app.types("!");
@@ -332,7 +337,7 @@ fn instructions_are_saved_over_what_was_shown(cx: &mut TestAppContext) {
 fn what_somebody_else_wrote_is_never_written_over_unseen(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     let other = |app: &mut Shown, words: &str| {
         engine.borrow_mut().context.instructions = words.into();
         app.is_given();
@@ -358,7 +363,7 @@ fn what_somebody_else_wrote_is_never_written_over_unseen(cx: &mut TestAppContext
 fn words_changed_back_are_nobodys_against_anybodys(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("x");
     engine.borrow_mut().context.instructions = "Two".into();
@@ -378,7 +383,7 @@ fn words_changed_back_are_nobodys_against_anybodys(cx: &mut TestAppContext) {
 fn what_is_written_while_it_is_saved_is_saved_next(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("One");
     built::is_on_its_way();
@@ -400,7 +405,7 @@ fn what_is_written_while_it_is_saved_is_saved_next(cx: &mut TestAppContext) {
 fn a_late_answer_brings_nothing_old_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("Old", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("!");
     built::is_on_its_way();
@@ -426,7 +431,7 @@ fn a_late_answer_brings_nothing_old_back(cx: &mut TestAppContext) {
 fn what_came_right_after_a_save_is_shown(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("Mine");
     built::is_on_its_way();
@@ -448,7 +453,7 @@ fn what_came_right_after_a_save_is_shown(cx: &mut TestAppContext) {
 fn what_couldnt_be_saved_stays_in_the_field(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("Mine");
     for is_away in [false, true] {
@@ -467,7 +472,7 @@ fn what_couldnt_be_saved_stays_in_the_field(cx: &mut TestAppContext) {
 fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("", &["/w/House"], &["Letters", "Maths"]));
-    app.changes_what_is_given();
+    app.sets_up(Page::Tools);
     app.clicks("turn Letters");
     assert!(!engine.borrow().context.skills[0].is_on);
     app.clicks("remove Letters");
@@ -483,79 +488,34 @@ fn a_skill_is_turned_off_and_removed_and_had_back(cx: &mut TestAppContext) {
             .any(|s| s.name == name)
     };
     assert!(has("Letters") && app.sees("remove Letters") && !app.sees("undo removal"));
+    app.clicks("page Folders");
+    app.plays(1_000);
     app.clicks("remove House");
     assert!(engine.borrow().context.folders.is_empty());
     app.clicks("undo removal");
     assert_eq!(engine.borrow().context.folders.len(), 1);
 }
 
-/// The settings are this computer's, and know nothing of that project.
+/// The card goes by the window's own engine: another computer's project is set up as one from here is.
 #[gpui::test]
-fn a_window_on_another_computer_changes_them_in_the_tab(cx: &mut TestAppContext) {
+fn a_window_on_another_computer_sets_its_projects_up(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &["Letters"]));
     app.store
         .update(app.cx, |store, _| store.remote = Some("box".into()));
     app.clicks("tab Context");
     app.clicks("instructions");
-    app.clicks("instructions text");
-    app.types("Mine");
-    // What was written is there when the person comes back to it.
-    app.clicks("leave given");
-    app.clicks("skill Letters");
-    app.clicks("save instructions");
-    assert!(engine.borrow().context.instructions.contains("Mine"));
-    app.clicks("leave given");
-    assert!(app.sees("instructions") && !app.sees("instructions text"));
-}
-
-#[gpui::test]
-fn the_settings_keep_what_isnt_saved(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    let engine = app.has_made(given("One", &[], &[]));
-    app.store.update(app.cx, |store, _| {
-        let mut other = store.workspace.projects[0].clone();
-        other.id = ProjectId("q".into());
-        store.workspace.projects.push(other);
-    });
-    let settings = app.settings(crate::settings::Section::Projects);
-    let opens = |app: &mut Shown, project: &str| {
-        settings.update(app.cx, |settings, cx| {
-            settings.open_project(ProjectId(project.into()));
-            cx.notify();
-        });
-        app.plays(1_000);
-    };
-    opens(&mut app, "p");
-    app.clicks("instructions text");
-    app.types("Mine");
-    opens(&mut app, "q");
-    assert!(app.sees("instructions text") && !app.sees("save instructions"));
-    opens(&mut app, "p");
-    app.clicks("save instructions");
-    assert!(engine.borrow().context.instructions.contains("Mine"));
-}
-
-/// In a browser the settings are only made when they are opened.
-#[gpui::test]
-fn the_first_time_the_settings_open_on_the_project_too(cx: &mut TestAppContext) {
-    let mut app = Shown::new(cx);
-    app.has_made(given("One", &[], &[]));
-    let store = app.store.clone();
-    app.cx.update(|window, cx| {
-        window.activate_window();
-        crate::settings::open_project_over(store, ProjectId("p".into()), cx);
-    });
     app.plays(1_000);
-    let overlay = app
-        .cx
-        .update(|_, cx| crate::settings::overlay(cx).is_some());
-    assert!(
-        overlay
-            && app
-                .cx
-                .update(|_, cx| crate::settings::is_on(&ProjectId("p".into()), cx))
-    );
+    app.clicks("instructions text");
+    app.types("Mine");
+    app.clicks("save instructions");
+    assert!(engine.borrow().context.instructions.contains("Mine"));
+    app.closes_everything();
+    // A skill leads to the skills.
+    app.clicks("skill Letters");
+    app.plays(1_000);
+    app.clicks("turn Letters");
+    assert!(!engine.borrow().context.skills[0].is_on);
 }
 
 /// The window with the settings was closed, say.
@@ -563,19 +523,19 @@ fn the_first_time_the_settings_open_on_the_project_too(cx: &mut TestAppContext) 
 fn what_isnt_saved_waits_and_goes_over_nothing_unseen(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(given("One", &[], &[]));
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     app.clicks("instructions text");
     app.types("Mine");
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     assert!(app.sees("save instructions"));
     // Somebody else saves others while none is open.
-    app.settings(crate::settings::Section::Appearance);
+    app.closes_everything();
     engine.borrow_mut().context.instructions = "Two".into();
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     assert!(app.sees("keep my instructions") && !app.sees("save instructions"));
     app.clicks("take their instructions");
     // Saved or given up, nothing waits any more.
-    app.changes_what_is_given();
+    app.sets_up(Page::General);
     assert!(!app.sees("save instructions") && !app.sees("keep my instructions"));
 }
 

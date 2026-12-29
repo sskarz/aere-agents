@@ -8,6 +8,7 @@ pub(crate) mod cards;
 mod comments;
 pub(crate) mod context;
 pub(crate) mod given;
+pub(crate) mod notebook;
 mod notes;
 mod plan;
 pub(crate) mod threads;
