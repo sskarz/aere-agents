@@ -2043,6 +2043,14 @@ impl Core {
                 project: project.clone(),
                 number: step.number,
             };
+            let words = match &step.what {
+                Do::Answer {
+                    chat,
+                    request,
+                    reply: Reply::Words(words),
+                } => Some((*chat, *request, words.clone())),
+                _ => None,
+            };
             if let Err(err) = self.do_step(&done, step.what).await {
                 // Something is wrong here: that may pass.
                 if err.code == ErrorCode::Internal && self.is_done_later(&done) {
@@ -2056,8 +2064,45 @@ impl Core {
                     self.is_done_later(&done);
                     return;
                 }
+                if let Some((chat, request, words)) = words {
+                    self.say_instead(project, chat, request, words).await;
+                }
             }
         }
+    }
+
+    /// The question was gone before the person's `words` got there: they are a
+    /// message like any other.
+    pub(crate) async fn say_instead(
+        self: &Arc<Self>,
+        project: &ProjectId,
+        chat: Chat,
+        request: Id,
+        words: String,
+    ) {
+        let thread = match chat {
+            Chat::Coordinator => self.coordinator_of(project),
+            Chat::Thread(id) => Some(ThreadId(plain(id))),
+        };
+        let Some(thread) = thread else { return };
+        let asked = self.with_store(|s| s.requests(&thread)).unwrap_or_default();
+        let request = RequestId(plain(request));
+        // It has them already where only the step's number wasn't written.
+        let is_lost = asked.iter().find(|it| it.id == request).is_some_and(|it| {
+            let mut answers = it.reply.iter().flat_map(|reply| &reply.answers);
+            !answers.any(|given| given.answers.contains(&words))
+        });
+        if !is_lost {
+            return;
+        }
+        let message = Outgoing::typed(words, Vec::new());
+        // Not here: what it does may take a step of its own.
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = core.send_in(&thread, message, crate::Way::Queue).await {
+                tracing::warn!(%thread, err = %err.message, "the person's words had no place to go");
+            }
+        });
     }
 
     fn is_done_later(&self, step: &StepDone) -> bool {

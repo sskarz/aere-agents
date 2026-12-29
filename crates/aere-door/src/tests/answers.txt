@@ -2,7 +2,7 @@ watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
 watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
 unwatch: // Mac: RemoteHostConnection.swift, take .unwatch
 seen: // Mac: RemoteHostConnection.swift, take .seen
-send: p1 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Hi / \"you\"","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}],"answers":"ask-1"} // Mac: RemoteHostActions.swift, send
+send: p1 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Hi / \"you\"","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}]} // Mac: RemoteHostActions.swift, send
 send: p1 done | {"op":"open_coordinator","project_id":"ab12cd34-0000-4000-8000-000000000002","harness":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000003","text":"Hi"} // Mac: RemoteHostActions.swift, writeToCoordinator
 stop: p2 done | {"op":"interrupt","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostActions.swift, perform .stop
 answer: p3: That question was already answered, or the agent moved on. // Mac: RemoteHostActions.swift, perform .answer

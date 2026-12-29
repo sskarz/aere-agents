@@ -218,7 +218,8 @@ pub(crate) fn has_a_threads_question(model: &ThreadModel) -> bool {
             return false;
         };
         Asks::read(card).is_some_and(|asks| {
-            asks.answer.is_none() && asks.thread != model.thread.id && asks.form().is_some()
+            let is_question = matches!(asks.wants, Wants::Question(_));
+            is_question && asks.answer.is_none() && asks.thread != model.thread.id
         })
     })
 }

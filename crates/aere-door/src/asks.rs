@@ -1,6 +1,7 @@
 //! What agents ask the person, and what a device answers.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use aere_secure::Now;
 use aere_wire::{
@@ -15,6 +16,8 @@ use serde_json::Value;
 use crate::text::{counted, one_line, visible};
 
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
+/// It takes so long to read a question.
+pub(crate) const READ_TIME: Duration = Duration::from_secs(2);
 const MAX_TITLE: usize = 1_000;
 const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
 /// How the engine ends a text it shows only the start of.
@@ -191,9 +194,9 @@ impl Waiting {
 
     /// Nobody can have read it on a device yet: a message sent just before it came was about something else.
     fn just_came(&self, now: Now) -> bool {
-        const READ_MS: i64 = 2_000;
-        let now_ms = now.unix.saturating_mul(1_000);
-        now_ms.saturating_sub(self.request.opened_at_ms) < READ_MS
+        let shown = now.unix.saturating_mul(1_000);
+        let shown = shown.saturating_sub(self.request.opened_at_ms);
+        u64::try_from(shown).map_or(true, |shown| Duration::from_millis(shown) < READ_TIME)
     }
 
     pub fn item(&self) -> Option<&ItemId> {

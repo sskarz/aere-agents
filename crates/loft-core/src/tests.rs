@@ -567,6 +567,8 @@ async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
     let answer = says(id, "Neither", Some(&asked));
     f.core.handle(answer).await.unwrap();
     until_answered(f, id, &asked, "Neither").await;
+    let queue = f.core.with_store(|s| s.queue(id)).unwrap();
+    assert!(queue.iter().all(|waits| waits.text != "Neither"));
     let is_message =
         |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Neither");
     wait_for(&f.core, id, |t, turns| {
@@ -582,9 +584,7 @@ async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
 }
 
 async fn until_answered(f: &Fixture, id: &ThreadId, asked: &RequestId, words: &str) {
-    while is_open(f, id, asked) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for(&f.core, id, |_, _| !is_open(f, id, asked)).await;
     let requests = thread_snapshot(&f.core, id).3;
     let asked = requests.iter().find(|r| r.id == *asked).unwrap();
     let reply = asked.reply.as_ref().expect("an answer");
@@ -592,9 +592,10 @@ async fn until_answered(f: &Fixture, id: &ThreadId, asked: &RequestId, words: &s
 }
 
 async fn until_item(f: &Fixture, id: &ThreadId, is_it: impl Fn(&Item) -> bool) {
-    while !thread_snapshot(&f.core, id).2.iter().any(&is_it) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for(&f.core, id, |_, _| {
+        thread_snapshot(&f.core, id).2.iter().any(&is_it)
+    })
+    .await;
 }
 
 async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
@@ -616,6 +617,32 @@ async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
     until_answered(f, id, &asked, "Neither").await;
     let is_beside = |i: &Item| matches!(&i.body, ItemBody::UserMessage { attachments, .. } if attachments.len() == 1);
     until_item(f, id, is_beside).await;
+}
+
+/// The question goes in the moment between.
+#[tokio::test]
+async fn an_answer_that_comes_too_late_is_a_message_in_a_project_too() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let (id, project) = (&thread.id, &thread.project_id);
+    let chat = aere_inbox::Chat::Thread(crate::projects::wire(id.as_str()).unwrap());
+    f.core.handle(says(id, "one question", None)).await.unwrap();
+    let asked = is_asked(&f, id).await;
+    let request = crate::projects::wire(asked.as_str()).unwrap();
+    f.core
+        .handle(says(id, "Neither", Some(&asked)))
+        .await
+        .unwrap();
+    until_answered(&f, id, &asked, "Neither").await;
+    wait_for(&f.core, id, turn_done).await;
+    for words in ["Neither", "Both"] {
+        let words = words.to_owned();
+        f.core.say_instead(project, chat, request, words).await;
+    }
+    let is_message = |words: &'static str| move |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == words);
+    until_item(&f, id, is_message("Both")).await;
+    let items = thread_snapshot(&f.core, id).2;
+    assert!(!items.iter().any(is_message("Neither")), "it was told that");
 }
 
 /// It has a place for each: a message is one more thing for later. So it is

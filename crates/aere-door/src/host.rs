@@ -25,7 +25,7 @@ use loft_protocol::{
 
 use crate::agents::{self, Agent};
 use crate::artifacts::{self, Served};
-use crate::asks::{Answer, Answered, NOT_WAITING, Waiting};
+use crate::asks::{Answer, Answered, NOT_WAITING, READ_TIME, Waiting};
 use crate::chat::{LiveChat, engine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
@@ -253,6 +253,9 @@ struct Press {
     id: String,
     asked: Asked,
     is_phone: bool,
+    /// When it came, if what is asked could have been read on its connection by then. A message that is sent again as soon as a lost
+    /// connection is back was written to something else.
+    read: Option<Now>,
 }
 
 struct Live {
@@ -1729,10 +1732,13 @@ impl Host {
                 let problem = Some(why.to_owned());
                 return self.say(conn, Event::Done { id, problem });
             }
+            let since = self.conns.get(&conn).map(|one| one.since);
+            let has_read = since.is_some_and(|since| now.steady.duration_since(since) >= READ_TIME);
             let press = Press {
                 id,
                 asked,
                 is_phone,
+                read: has_read.then_some(now),
             };
             return self.press(conn, device, press, now);
         }
@@ -1974,7 +1980,7 @@ impl Host {
             };
             // The person may have taken it away while this waited.
             let begun = if self.gate.is_still_allowed(device) {
-                self.begin(device, press.asked, press.is_phone, now)
+                self.begin(device, press.asked, press.is_phone, press.read, now)
             } else {
                 Begun::no(NOT_ALLOWED)
             };
@@ -2031,7 +2037,14 @@ impl Host {
         }
     }
 
-    fn begin(&mut self, device: &str, asked: Asked, is_phone: bool, now: Now) -> Begun {
+    fn begin(
+        &mut self,
+        device: &str,
+        asked: Asked,
+        is_phone: bool,
+        read: Option<Now>,
+        now: Now,
+    ) -> Begun {
         let engine = self.engine.clone();
         let message = |text: String, files: Option<Vec<Id>>| Message {
             text,
@@ -2063,7 +2076,7 @@ impl Host {
                     return Begun::no(NO_AGENT);
                 };
                 let message = message(text, files);
-                let answers = match chat.and_then(|chat| self.answered(chat, &message, now)) {
+                let answers = match chat.and_then(|chat| self.answered(chat, &message, read)) {
                     Some(Answered::Form(form)) => {
                         return self.fill_in(form, message, is_phone, now);
                     }
@@ -2083,7 +2096,7 @@ impl Host {
             } => match thread(chat) {
                 Some(thread) if self.work.project_of(thread) == project => {
                     let (thread, message) = (thread.clone(), message(text, files));
-                    let answers = match self.answered(&thread, &message, now) {
+                    let answers = match self.answered(&thread, &message, read) {
                         Some(Answered::Form(form)) => {
                             return self.fill_in(form, message, is_phone, now);
                         }
@@ -2320,7 +2333,9 @@ impl Host {
     }
 
     /// What a message to a chat is the answer to: all that is asked there. A project's own chat shows its threads' questions too.
-    fn answered(&self, chat: &Thread, message: &Message, now: Now) -> Option<Answered> {
+    /// `read`: when it came, if the person could have read that.
+    fn answered(&self, chat: &Thread, message: &Message, read: Option<Now>) -> Option<Answered> {
+        let read = read?;
         if !loft_protocol::can_be_answer(&message.text) {
             return None;
         }
@@ -2337,7 +2352,7 @@ impl Host {
         let [only] = asks.of(&chat.id) else {
             return None;
         };
-        let answered = only.for_a_message(&chat.harness, now)?;
+        let answered = only.for_a_message(&chat.harness, read)?;
         // Files have no place in a form.
         let is_message = matches!(answered, Answered::Form { .. }) && !message.files.is_empty();
         (!is_message && !is_asked_elsewhere()).then_some(answered)

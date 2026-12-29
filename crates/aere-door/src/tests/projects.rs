@@ -198,6 +198,7 @@ async fn a_message_to_the_coordinator_answers_only_its_own_question() {
     (own.id.0, own.thread_id.0) = ("own".into(), COORDINATOR.into());
     room.engine.state().requests = vec![own, others.clone()];
     let conn = room.phone().await;
+    room.wait(2 * SECOND).await;
     let says = async |room: &mut Room, id: &str| {
         room.engine.told();
         let send = json!({ "id": id, "project": PROJECT, "text": "Neither" });
