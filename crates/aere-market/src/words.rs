@@ -1,0 +1,236 @@
+//! What Aere says about a plugin, from what is really in its files: what it brings, what each agent has of it, what it runs, and where its
+//! keys go.
+
+use aere_kit::{Contents, When};
+use std::collections::BTreeSet;
+
+fn count(number: usize, one: &str) -> String {
+    match number {
+        1 => format!("1 {one}"),
+        many => format!("{many} {one}s"),
+    }
+}
+
+/// "a, b, and c"
+fn list(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, other] => format!("{one} and {other}"),
+        [all @ .., last] => format!("{}, and {last}", all.join(", ")),
+    }
+}
+
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
+}
+
+fn once(parts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for part in parts {
+        if !all.contains(&part) {
+            all.push(part);
+        }
+    }
+    all
+}
+
+/// What only Claude Code has a use for.
+fn extras(contents: &Contents) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !contents.commands.is_empty() {
+        parts.push(count(contents.commands.len(), "command"));
+    }
+    if !contents.agents.is_empty() {
+        parts.push(count(contents.agents.len(), "helper agent"));
+    }
+    if contents.has_language_servers() {
+        parts.push("code checking".into());
+    }
+    parts
+}
+
+/// "Tools, 4 skills, and 6 commands"
+pub fn brings(contents: &Contents) -> String {
+    let mut parts = Vec::new();
+    if !contents.servers.is_empty() {
+        parts.push("tools".into());
+    }
+    if !contents.skills.is_empty() {
+        parts.push(count(contents.skills.len(), "skill"));
+    }
+    parts.extend(extras(contents));
+    if parts.is_empty() && !contents.hooks.is_empty() {
+        parts.push(count(contents.hooks.len(), "script"));
+    }
+    capital(&list(&parts))
+}
+
+/// Each agent, and what it has of the plugin in a project.
+pub fn agents(contents: &Contents) -> [(&'static str, String); 4] {
+    let mut shared = Vec::new();
+    if !contents.servers.is_empty() {
+        shared.push("tools".to_owned());
+    }
+    if !contents.skills.is_empty() {
+        shared.push("skills".into());
+    }
+    let others = match shared.is_empty() {
+        true => "Nothing: it is made for Claude Code".to_owned(),
+        false => capital(&list(&shared)),
+    };
+    let has_more = !extras(contents).is_empty() || !contents.hooks.is_empty();
+    let claude = if has_more {
+        "Everything".into()
+    } else {
+        others.clone()
+    };
+    [
+        ("Claude Code", claude),
+        ("Codex", others.clone()),
+        ("Antigravity", others.clone()),
+        ("OpenCode", others),
+    ]
+}
+
+const GIVEN: &str = "the address you give it";
+
+/// Where its tools are: "Connects to mcp.notion.com, runs npx on this computer".
+pub fn places(contents: &Contents) -> String {
+    let recipes = || contents.servers.iter().map(|server| &server.recipe);
+    let hosts = recipes().filter(|recipe| recipe.is_web());
+    let hosts = once(hosts.map(|recipe| recipe.host().unwrap_or_else(|| GIVEN.into())));
+    let programs = recipes().filter(|recipe| !recipe.is_web());
+    let programs = once(programs.map(|recipe| {
+        let program = recipe.command.as_deref().unwrap_or_default();
+        match program.contains(['/', '\\', '$']) {
+            true => "a program of its own".into(),
+            false => program.to_owned(),
+        }
+    }));
+    let mut parts = Vec::new();
+    if !hosts.is_empty() {
+        parts.push(format!("connects to {}", list(&hosts)));
+    }
+    if !programs.is_empty() {
+        parts.push(format!("runs {} on this computer", list(&programs)));
+    }
+    capital(&parts.join(", "))
+}
+
+/// When its scripts run by themselves: "In Claude Code chats of this project, when a chat starts." `None`: it has none.
+pub fn scripts(contents: &Contents) -> Option<String> {
+    if contents.hooks.is_empty() {
+        return None;
+    }
+    let times = contents.hooks.iter().map(|hook| match &hook.when {
+        When::Along | When::Module => "all the time a chat is open",
+        When::LanguageServer => "when the agent works on code",
+        When::InUse => "while one of its skills or helper agents is used",
+        When::Programs => "when the agent runs a command by one of its names",
+        When::Event(event) => match event.as_str() {
+            "SessionStart" => "when a chat starts",
+            "SessionEnd" => "when a chat ends",
+            "UserPromptSubmit" => "when you send a message",
+            "PreToolUse" => "before the agent does something",
+            "PostToolUse" => "after the agent does something",
+            "Stop" => "when the agent finishes",
+            "SubagentStop" => "when a helper agent finishes",
+            "PreCompact" => "before a long chat is shortened",
+            "Notification" => "when the agent needs you",
+            _ => "at other times",
+        },
+    });
+    let times = once(times.map(str::to_owned));
+    Some(format!(
+        "In Claude Code chats of this project, {}.",
+        list(&times)
+    ))
+}
+
+/// All of it, one each: "SessionStart: node start.js".
+pub fn runs(contents: &Contents) -> Vec<String> {
+    let runs = contents.hooks.iter().map(|hook| {
+        let when = match &hook.when {
+            When::Along => "Beside every chat",
+            When::Module => "Inside Claude Code",
+            When::LanguageServer => "Code checking",
+            When::InUse => "Scripts of its own, in",
+            When::Programs => "A command called",
+            When::Event(event) => event,
+        };
+        format!("{when}: {}", hook.command)
+    });
+    runs.collect()
+}
+
+/// Something the person has to give a plugin, as it is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub name: String,
+    /// Its maker's word for it, or its name.
+    pub title: String,
+    /// Its maker's words about it, then what Aere knows: "Create one in Settings. Only api.example.com gets it."
+    pub help: String,
+    /// It is where its server is, and nothing else: not a key.
+    pub is_address: bool,
+    /// Everything that would be given it can do without.
+    pub is_optional: bool,
+}
+
+pub fn asked(contents: &Contents) -> Vec<Asked> {
+    let of = |name: String| {
+        let users = || {
+            let all = contents.servers.iter().map(|server| &server.recipe);
+            all.filter(|recipe| recipe.uses(&name) > 0)
+        };
+        let is_place = |recipe: &aere_servers::Recipe| {
+            recipe.address_name().as_ref() == Some(&name) && recipe.uses(&name) == 1
+        };
+        let is_address = users().next().is_some() && users().all(is_place);
+        let is_optional = users().all(|recipe| recipe.optional.contains(&name));
+        let wish = contents.asks.get(&name);
+        let mut help: Vec<String> = Vec::new();
+        help.extend(wish.map(|wish| wish.help.clone()));
+        help.push(match is_address {
+            true => "Its tools are there.".into(),
+            false => used(contents, &name),
+        });
+        if is_optional {
+            help.push("You can leave it empty.".into());
+        }
+        help.retain(|part| !part.is_empty());
+        let title = wish.map(|wish| wish.title.clone());
+        let title = title.filter(|title| !title.is_empty());
+        Asked {
+            title: title.unwrap_or_else(|| name.clone()),
+            help: help.join(" "),
+            name,
+            is_address,
+            is_optional,
+        }
+    };
+    contents.key_names().into_iter().map(of).collect()
+}
+
+/// Where the key called `name` goes: "Only api.githubcopilot.com gets it."
+fn used(contents: &Contents, name: &str) -> String {
+    let all = contents.servers.iter().map(|server| &server.recipe);
+    let users = all.filter(|recipe| recipe.key_names().iter().any(|own| own == name));
+    let users: BTreeSet<String> = users
+        .map(|recipe| match recipe.is_web() {
+            true => recipe.host().unwrap_or_else(|| GIVEN.into()),
+            false => {
+                let program = recipe.command.as_deref().unwrap_or("its program");
+                let end = program.rsplit(['/', '\\']).next();
+                end.unwrap_or(program).to_owned()
+            }
+        })
+        .collect();
+    match users.is_empty() {
+        true => String::new(),
+        false => format!("Only {} gets it.", list(&Vec::from_iter(users))),
+    }
+}

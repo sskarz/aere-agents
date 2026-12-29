@@ -30,7 +30,7 @@ mod tools;
 
 pub use contents::{Contents, Hook, MANIFESTS, PluginServer, PluginSkill, When, Wish, line};
 pub use copies::{Copies, Copy, Held, Layout, Made, Place};
-pub use files::{File, Files, parts};
+pub use files::{File, Files, parts, too_big};
 pub use plugins::{
     CODEX_REPO, Changed, Fetched, MAX_PLUGINS, Market, Offer, Plugin, PluginOut, Source,
 };

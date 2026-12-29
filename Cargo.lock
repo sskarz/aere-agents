@@ -232,6 +232,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-market"
+version = "0.0.0"
+dependencies = [
+ "aere-kit",
+ "aere-servers",
+ "flate2",
+ "loft-config",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tracing",
+ "unicode-normalization",
+ "url",
+ "workspace-hack",
+ "zip",
+]
+
+[[package]]
 name = "aere-notes"
 version = "0.0.0"
 dependencies = [

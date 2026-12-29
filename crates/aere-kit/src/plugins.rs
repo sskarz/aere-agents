@@ -491,7 +491,8 @@ impl Kit {
         let (tools, kept) = (self.read_tools()?.tools, self.read_kept()?.keys);
         let mut names = new.key_names();
         names.retain(|name| {
-            let mut asks = (new.servers.iter()).filter(|server| server.recipe.key_names().contains(name));
+            let mut asks =
+                (new.servers.iter()).filter(|server| server.recipe.key_names().contains(name));
             asks.all(|server| {
                 let is_it = |tool: &&Tool| {
                     let part = tool.plugin.as_ref().filter(|part| part.id == id);
@@ -502,7 +503,11 @@ impl Kit {
                 };
                 let value = kept.get(&tool.id).and_then(|keys| keys.get(name));
                 let is_there = value.is_some_and(|value| !value.is_empty());
-                is_there && is_same_recipient(&tool.plugin.as_ref().expect("its own").recipe, &server.recipe)
+                is_there
+                    && is_same_recipient(
+                        &tool.plugin.as_ref().expect("its own").recipe,
+                        &server.recipe,
+                    )
             })
         });
         Ok(names)
@@ -674,7 +679,9 @@ impl Kit {
 /// Whether a key that was given to one is for the other too. A plugin's next version may be somebody else's: what was given to one web
 /// address never goes to another, nor to a program instead.
 fn is_same_recipient(old: &Recipe, new: &Recipe) -> bool {
-    old.is_web() == new.is_web() && old.host() == new.host() && old.address_name() == new.address_name()
+    old.is_web() == new.is_web()
+        && old.host() == new.host()
+        && old.address_name() == new.address_name()
 }
 
 fn is_same_side(old: &Tool, new: &Tool) -> bool {
