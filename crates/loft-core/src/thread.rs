@@ -725,6 +725,57 @@ fn question(what: &str) -> String {
     first.chain(chars).chain(['?']).collect()
 }
 
+impl Core {
+    /// Keep the pictures a tool answered with (an image file it read, a
+    /// screenshot) with the thread's attachments, so the chat can show what
+    /// the agent saw; they go when the thread does.
+    pub(crate) fn store_images(
+        &self,
+        thread: &loft_protocol::ThreadId,
+        images: Vec<loft_harness::ToolImage>,
+    ) -> Vec<AttachmentRef> {
+        use base64::Engine as _;
+        const MAX_COUNT: usize = 10;
+        const MAX_BYTES: usize = 20 * 1024 * 1024;
+        if images.is_empty() {
+            return Vec::new();
+        }
+        let dir = self.opts().attachments_dir.join(thread.as_str());
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(%thread, %err, "can't keep a tool's pictures");
+            return Vec::new();
+        }
+        let mut stored = Vec::new();
+        for image in images.into_iter().take(MAX_COUNT) {
+            // Base64 is 4 characters per 3 bytes: too big is known undecoded.
+            if image.data.len() / 4 * 3 > MAX_BYTES {
+                continue;
+            }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data.trim())
+            else {
+                continue;
+            };
+            let ext = match image.mime.as_str() {
+                "image/jpeg" => "jpg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                _ => "png",
+            };
+            let path = dir.join(format!("tool-{}.{ext}", uuid::Uuid::now_v7()));
+            if let Err(err) = std::fs::write(&path, bytes) {
+                tracing::warn!(%thread, %err, "can't keep a tool's picture");
+                continue;
+            }
+            stored.push(AttachmentRef {
+                name: format!("image.{ext}"),
+                mime: image.mime,
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        stored
+    }
+}
+
 impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
@@ -3526,9 +3577,9 @@ impl ThreadActor {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !is_elsewhere {
-                    let project = &self.thread.project_id;
+                    let (project, cwd) = (&self.thread.project_id, Path::new(&self.thread.cwd));
                     self.core
-                        .approve_all(project, &self.thread.harness, &brings);
+                        .approve_all(project, cwd, &self.thread.harness, &brings);
                 }
                 self.files_answered.add(&self.thread.harness, &brings, true);
                 // Once more: the files may have changed while it was asked.
@@ -4225,7 +4276,8 @@ impl ThreadActor {
         };
         let answer = |brought: &[Brought]| {
             let (project, here) = (&self.thread.project_id, &self.files_answered);
-            self.core.files_answer(project, id, here, brought)
+            let cwd = Path::new(&self.thread.cwd);
+            self.core.files_answer(project, cwd, id, here, brought)
         };
         if gives.brings.iter().any(|list| answer(list) == Some(true)) {
             // Agreed to since it was looked up.
@@ -4275,8 +4327,8 @@ impl ThreadActor {
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         let (fork_from, fork_at, forks_mode) = self.native_fork_source();
-        let left_mode =
-            self.thread.permission_mode.is_none() && (forks_mode || self.left_mode(&self.thread));
+        let is_picked = self.thread.permission_mode.is_some() && !self.thread.mode_open;
+        let left_mode = !is_picked && (forks_mode || self.left_mode(&self.thread));
         if forks_mode {
             // This session may end before the agent is told. Saved with the
             // conversation's id.
@@ -4507,53 +4559,8 @@ impl ThreadActor {
 
     // -- harness events -----------------------------------------------------
 
-    /// Keep the pictures a tool answered with (an image file it read, a
-    /// screenshot) with the thread's attachments, so the chat can show what
-    /// the agent saw; they go when the thread does.
     fn store_tool_images(&self, images: Vec<loft_harness::ToolImage>) -> Vec<AttachmentRef> {
-        use base64::Engine as _;
-        const MAX_COUNT: usize = 10;
-        const MAX_BYTES: usize = 20 * 1024 * 1024;
-        if images.is_empty() {
-            return Vec::new();
-        }
-        let dir = self
-            .core
-            .opts()
-            .attachments_dir
-            .join(self.thread.id.as_str());
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(thread = %self.thread.id, %err, "can't keep a tool's pictures");
-            return Vec::new();
-        }
-        let mut stored = Vec::new();
-        for image in images.into_iter().take(MAX_COUNT) {
-            // Base64 is 4 characters per 3 bytes: too big is known undecoded.
-            if image.data.len() / 4 * 3 > MAX_BYTES {
-                continue;
-            }
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data.trim())
-            else {
-                continue;
-            };
-            let ext = match image.mime.as_str() {
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                _ => "png",
-            };
-            let path = dir.join(format!("tool-{}.{ext}", uuid::Uuid::now_v7()));
-            if let Err(err) = std::fs::write(&path, bytes) {
-                tracing::warn!(thread = %self.thread.id, %err, "can't keep a tool's picture");
-                continue;
-            }
-            stored.push(AttachmentRef {
-                name: format!("image.{ext}"),
-                mime: image.mime,
-                path: path.to_string_lossy().into_owned(),
-            });
-        }
-        stored
+        self.core.store_images(&self.thread.id, images)
     }
 
     fn on_harness_event(&mut self, event: HarnessEvent) {

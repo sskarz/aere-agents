@@ -143,6 +143,9 @@ impl Core {
         {
             return Err(bad("path resolves outside the project"));
         }
+        if self.is_the_engines_own(&full) {
+            return Err(bad("the app's own files aren't shown"));
+        }
         Ok((base, full))
     }
 
@@ -308,9 +311,10 @@ impl Core {
                 ));
             }
         }
+        let key = self.checks_key(&project, Some(&cwd));
         let ask: Vec<_> = checks
             .iter()
-            .filter(|c| !self.command_allowed(&project.id, &c.command))
+            .filter(|c| !self.is_allowed(&key, &c.command))
             .map(|c| VerifyCheckSpec {
                 name: c.name.clone(),
                 command: c.command.clone(),

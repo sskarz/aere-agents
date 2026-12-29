@@ -297,6 +297,7 @@ pub struct WorkspaceView {
     header: header::Header,
     new_chat: new_chat::NewChat,
     pub(crate) usage_card: Entity<crate::usage_card::UsageCard>,
+    pub(crate) earlier_chats: Entity<crate::earlier_chats::EarlierChats>,
     /// Pending debounced draft saves, per thread.
     draft_saves: HashMap<ThreadId, gpui_kit::Task<()>>,
     /// The forms for open questions and plans (kept while open, so what
@@ -517,6 +518,12 @@ impl WorkspaceView {
         // The app's keys work from the start, before anything is clicked.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let earlier_chats = {
+            let store = store.clone();
+            cx.new(|cx| crate::earlier_chats::EarlierChats::new(store, window, cx))
+        };
+        // (Whether it is open, and has a menu open, is said to the popover.)
+        cx.observe(&earlier_chats, |_, _, cx| cx.notify()).detach();
         Self {
             focus,
             store,
@@ -571,6 +578,7 @@ impl WorkspaceView {
             header: Default::default(),
             new_chat: Default::default(),
             usage_card,
+            earlier_chats,
             branch_picker: None,
             branch_picker_open: false,
             draft_saves: HashMap::new(),
@@ -1837,6 +1845,7 @@ impl WorkspaceView {
                     .detach();
                 }
                 "dock" => self.toggle_terminal(window, cx),
+                "history" => self.open_earlier_chats(window, cx),
                 "browser" => self
                     .panel
                     .update(cx, |p, cx| p.show(Tab::Browser, window, cx)),
@@ -2798,6 +2807,12 @@ impl WorkspaceView {
             .find(|t| &t.id == thread_id)
             .map(|t| t.harness.as_str().to_owned())
             .unwrap_or_default();
+        let own: Vec<String> = (self.store.read(cx).workspace.thread(thread_id))
+            .map(|t| {
+                let named = t.command_info.iter().map(|command| command.name.clone());
+                named.chain(t.slash_commands.iter().cloned()).collect()
+            })
+            .unwrap_or_default();
         let report = {
             use loft_protocol::{AgentInfoKind, HarnessId};
             match (harness.as_str(), typed.as_str()) {
@@ -2864,6 +2879,10 @@ impl WorkspaceView {
                 }
                 "/new" => {
                     self.new_thread(None, None, cx);
+                    true
+                }
+                other if crate::earlier_chats::is_resume_command(&harness, other, &own) => {
+                    self.resume_command(thread_id, window, cx);
                     true
                 }
                 "/fork" => {
@@ -3782,7 +3801,12 @@ impl WorkspaceView {
                         }
                         _ => Vec::new(),
                     });
-                for cmd in loft_protocol::app_builtin_commands() {
+                let resume = thread
+                    .and_then(|t| crate::earlier_chats::resume_command_info(t.harness.as_str()));
+                for cmd in loft_protocol::app_builtin_commands()
+                    .into_iter()
+                    .chain(resume)
+                {
                     if !commands.iter().any(|c| c.name == cmd.name) {
                         commands.push(cmd);
                     }

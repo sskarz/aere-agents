@@ -20,6 +20,8 @@ mod context;
 mod device_role;
 mod device_shelf;
 pub mod devices;
+mod earlier_chats;
+mod first_words;
 mod forks;
 mod handoff;
 mod item_pages;
@@ -419,6 +421,9 @@ pub struct Core {
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     allowed_here: Mutex<allowed_here::AllowedHere>,
+    earlier_chats: Mutex<earlier_chats::EarlierChats>,
+    /// Held while a chat of an agent's becomes a thread.
+    opening_chats: Mutex<()>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
@@ -672,6 +677,8 @@ impl Core {
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             allowed_here: Default::default(),
+            earlier_chats: Default::default(),
+            opening_chats: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
@@ -2330,6 +2337,22 @@ impl Core {
             Request::Ping => Ok(Response::Pong),
             Request::AddProject { path, name } => self.add_project(path, name),
             Request::CreateChat { harness } => self.create_chat(harness),
+            Request::EarlierChats { harness, after } => {
+                let page = self.earlier_chats(harness, after).await?;
+                Ok(Response::EarlierChats { page })
+            }
+            Request::OpenEarlierChat { harness, id } => self.open_earlier_chat(harness, id).await,
+            Request::RenameEarlierChat { harness, id, title } => {
+                self.rename_earlier_chat(harness, id, &title).await
+            }
+            Request::HideEarlierChat {
+                harness,
+                id,
+                hidden,
+            } => {
+                self.hide_earlier_chat(&harness, id, hidden)?;
+                Ok(Response::Ok)
+            }
             Request::CreateProject {
                 parent,
                 name,
@@ -3095,7 +3118,10 @@ impl Core {
             }
             Request::DeleteThread { thread_id } => {
                 self.check_no_coordinator(&thread_id)?;
-                self.delete_thread(&thread_id).await
+                let thread = self.load_thread(&thread_id)?;
+                let deleted = self.delete_thread(&thread_id).await?;
+                self.hide_sessions(&thread);
+                Ok(deleted)
             }
             Request::CleanUpWorktree { thread_id } => {
                 self.clean_up_worktree(&thread_id, true).await
@@ -3119,12 +3145,7 @@ impl Core {
                     .await
             }
             Request::RenameThread { thread_id, title } => {
-                let title = agent_limits::one_line(&title, NAME);
-                if title.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
-                }
-                self.thread_call(&thread_id, |reply| ThreadCmd::Rename { title, reply })
-                    .await
+                self.rename_thread(&thread_id, &title).await
             }
             Request::MarkSeen { thread_ids } => self.mark_seen(&thread_ids),
             Request::UnarchiveThread { thread_id } => self.unarchive_thread(&thread_id).await,
@@ -3391,8 +3412,9 @@ impl Core {
             Request::AllowCommands {
                 project_id,
                 commands,
+                thread_id,
             } => {
-                self.allow_commands(&project_id, commands)?;
+                self.allow_commands(&project_id, commands, thread_id.as_ref())?;
                 Ok(Response::Ok)
             }
             Request::ListAllowed { project_id } => {
@@ -3418,6 +3440,19 @@ impl Core {
                 Ok(Response::Ok)
             }
         }
+    }
+
+    pub(crate) async fn rename_thread(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        title: &str,
+    ) -> CoreResult<Response> {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
+        }
+        self.thread_call(id, |reply| ThreadCmd::Rename { title, reply })
+            .await
     }
 
     fn add_project(&self, path: String, name: Option<String>) -> CoreResult<Response> {
@@ -3460,9 +3495,14 @@ impl Core {
             defaults: Default::default(),
             icon: None,
         };
-        self.commit(vec![Event::ProjectAdded {
+        let added = self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
-        }])?;
+        }]);
+        if let Err(err) = added {
+            // Asked for twice at once: the other one was first.
+            let there = self.with_store(|s| s.project_by_path(&project.root_path))?;
+            return there.map(|project| (project, false)).ok_or(err);
+        }
         Ok((project, true))
     }
 
@@ -3487,6 +3527,7 @@ impl Core {
         let threads = self.with_store(|s| s.threads())?;
         for t in threads.iter().filter(|t| &t.project_id == id) {
             self.delete_thread(&t.id).await?;
+            self.hide_sessions(t);
         }
         self.forget_notes(&project).await?;
         self.forget_allowed_here(id)?;

@@ -275,7 +275,9 @@ impl Core {
             closed: self.closed_home(),
         };
         let is_fine = |brought: &[Brought]| {
-            let said = || self.files_answer(project, &harness.id(), answers, brought);
+            // (A yes counts in all of a project, wherever the agent works.)
+            let cwd = Path::new("");
+            let said = || self.files_answer(project, cwd, &harness.id(), answers, brought);
             brought.is_empty() || said() == Some(true)
         };
         gives(&places.kits.of(id), &places.copies, &to, &is_fine)

@@ -607,8 +607,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         let id = thread.id.clone();
         let usage = self.usage_pill(thread, p, window, cx);
-        // The clock with the earlier chats comes between the ring and the way to the side:
-        // `self.earlier_chats_button(&thread.id, window, cx)` of piece 29.
+        let earlier = self.earlier_chats_button(thread, p, cx);
         let has_side = self.can_go_aside(cx) && !narrow;
         let is_aside = self.is_aside();
         let is_project = thread.is_coordinator();
@@ -617,6 +616,7 @@ impl WorkspaceView {
             .gap(px(4.))
             .items_center()
             .children(usage)
+            .children(earlier)
             .when(has_side, |d| {
                 let (icon, says) = match is_aside {
                     true => (IconName::Maximize2, "Open as a tab"),

@@ -6665,7 +6665,11 @@ fn core_in(home: &std::path::Path) -> Arc<Core> {
 }
 
 /// The commands `RunVerify` wants allowed; empty when it ran.
-async fn verify_asks(core: &Arc<Core>, thread: &Thread, check: Option<&str>) -> Vec<String> {
+pub(crate) async fn verify_asks(
+    core: &Arc<Core>,
+    thread: &Thread,
+    check: Option<&str>,
+) -> Vec<String> {
     let answer = core
         .handle(Request::RunVerify {
             thread_id: thread.id.clone(),
@@ -6690,6 +6694,7 @@ async fn allow(core: &Arc<Core>, project: &ProjectId, commands: &[&str]) {
     core.handle(Request::AllowCommands {
         project_id: project.clone(),
         commands: commands.iter().map(|&c| c.to_owned()).collect(),
+        thread_id: None,
     })
     .await
     .unwrap();
@@ -6788,6 +6793,7 @@ async fn an_action_says_whether_the_person_allowed_its_command() {
     let nowhere = Request::AllowCommands {
         project_id: ProjectId::new(),
         commands: vec!["npm test".into()],
+        thread_id: None,
     };
     let err = core.handle(nowhere).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
@@ -6836,6 +6842,7 @@ async fn verify_checks_and_hunk_patch() {
         .handle(Request::AllowCommands {
             project_id: thread.project_id.clone(),
             commands: checks.into_iter().map(|c| c.command).collect(),
+            thread_id: None,
         })
         .await
         .unwrap();

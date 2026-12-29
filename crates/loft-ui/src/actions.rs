@@ -396,6 +396,8 @@ impl WorkspaceView {
         let allowed = client.request(Request::AllowCommands {
             project_id,
             commands: vec![action.command.clone()],
+            // (An action is the project's, not the chat's.)
+            thread_id: None,
         });
         cx.spawn_in(window, async move |this, cx| {
             let allowed = allowed.await;

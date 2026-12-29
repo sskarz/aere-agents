@@ -8,6 +8,7 @@
 mod asked;
 pub mod brought;
 pub mod counts;
+pub mod earlier;
 pub mod events;
 pub mod fake;
 pub mod given;
@@ -47,7 +48,7 @@ pub struct SessionConfig {
     pub modes: Vec<loft_protocol::ModeInfo>,
     /// The mode the conversation to resume began in by itself, if known.
     pub own_mode: Option<String>,
-    /// No mode is picked, but the conversation to resume or fork ran in one:
+    /// No mode is picked (or `mode_open`), but the conversation to resume or fork ran in one:
     /// an agent that keeps the last mode is to go back to its own.
     pub left_mode: bool,
     /// Resume this native session.
@@ -569,6 +570,42 @@ pub trait Harness: Send + Sync + 'static {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<Option<Vec<loft_protocol::AgentAccount>>> {
         Ok(None)
+    }
+
+    /// The chats the agent keeps itself, also those of its terminal: some of
+    /// them, those after `after` (an earlier page's `next`). Blocking (may
+    /// start the CLI briefly; nothing of the agent's is changed).
+    /// [`earlier::ListsNone`]: it has no way to say.
+    fn earlier_chats(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _after: Option<&str>,
+    ) -> anyhow::Result<loft_protocol::EarlierPage> {
+        Err(earlier::ListsNone.into())
+    }
+    /// What was said in one of them, which ran in `cwd`. Blocking, as above.
+    /// `files`: what the agent does with that folder's own files, if it has
+    /// to start there. [`earlier::Gone`]: it doesn't have it any more.
+    fn earlier_chat(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+        _id: &str,
+        _cwd: &Path,
+        _files: ProjectFiles,
+    ) -> anyhow::Result<earlier::Past> {
+        Err(earlier::ListsNone.into())
+    }
+    /// Whether an earlier chat goes on in the folder it is given, where its
+    /// own is gone. OpenCode stays in the old one, whatever it is told.
+    fn goes_on_elsewhere(&self) -> bool {
+        false
+    }
+    /// Whether [`Harness::earlier_chat`] starts the agent in the chat's own
+    /// folder, where that folder's files could have it do something.
+    fn reads_earlier_chats_in_their_folder(&self) -> bool {
+        false
     }
 }
 

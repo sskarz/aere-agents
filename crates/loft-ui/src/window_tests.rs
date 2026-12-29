@@ -1026,6 +1026,8 @@ mod asking;
 #[path = "usage_tests.rs"]
 mod usage;
 
+#[path = "earlier_chats_tests.rs"]
+mod earlier_chats;
 #[path = "header_tests.rs"]
 mod header;
 #[path = "pay_tests.rs"]

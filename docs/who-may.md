@@ -218,6 +218,10 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
 | `create_chat` | no | yes | |
+| `earlier_chats` | no | no | An agent's own chats, also from its terminal: they are from anywhere on this computer |
+| `open_earlier_chat` | no | no | Only one that was listed, in the folder the agent says it ran in |
+| `rename_earlier_chat` | no | no | |
+| `hide_earlier_chat` | no | no | The agent keeps it |
 | `create_thread` | no | yes | |
 | `open_coordinator` | no | yes | The one chat that plans a project's work |
 | `press_card` | no | yes | The person's answer on a card in the coordinator's chat. Elsewhere: "Always allow in this project" only where a terminal is allowed |
@@ -286,7 +290,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits |
+| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits. Elsewhere: not the folder of a chat that ran in the person's home itself, here and in the next two |
 | `read_file` | no | yes | |
 | `write_file` | no | yes | |
 | `read_path` | no | yes | Elsewhere: work folders, and files an agent named |
@@ -310,7 +314,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
-| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions. In a chat outside projects only for its folder |
 | `list_allowed` | no | yes | What the project's threads may do without asking: see *Always allow in this project* |
 | `take_back_allowed` | no | yes | |
 | `put_back_allowed` | no | terminal | The person's Undo of that |

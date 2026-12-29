@@ -638,6 +638,18 @@ impl Core {
             })
             .await;
         }
+        // A chat outside projects may have worked in a repository.
+        let (dir, prefix) = (
+            PathBuf::from(&thread.cwd),
+            format!("{}/{}", loft_git::REF_PREFIX, id.as_str()),
+        );
+        let _ = blocking(move || {
+            if loft_git::repo_root(&dir).is_some() {
+                loft_git::delete_refs(&dir, &prefix)?;
+            }
+            Ok(())
+        })
+        .await;
         // Its uploaded images, what its tabs' tools saved, and a chat's own
         // folder.
         let attachments = self.opts().attachments_dir.join(id.as_str());
