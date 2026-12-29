@@ -1590,14 +1590,26 @@ impl Inbox {
             // The first of those that are alike.
             let least = notes.iter().enumerate().min_by_key(place);
             let least = least.map_or(0, |(at, _)| at);
-            if let Some(gone) = self
-                .kept
-                .notes
-                .remove(least)
-                .filter(|gone| gone.artifact.is_none())
-            {
+            let gone = self.kept.notes.remove(least);
+            if let Some(gone) = gone.filter(|gone| gone.artifact.is_none()) {
                 self.kept.left_out.insert(gone.thread);
+                self.waits_since(&gone);
             }
+        }
+    }
+
+    /// The others waited as long as the one that was left out: else notes could put off the message for as long as they come.
+    fn waits_since(&mut self, gone: &Note) {
+        if self.is_hidden(gone.thread) {
+            return;
+        }
+        let Kept { notes, threads, .. } = &mut *self.kept;
+        let is_hidden = |note: &Note| threads.get(&note.thread).is_some_and(|it| it.is_hidden);
+        let others = notes.iter_mut();
+        let others = others.filter(|note| note.artifact.is_none() && !is_hidden(note));
+        // One about the same thread, if there is one.
+        if let Some(next) = others.min_by_key(|note| note.thread != gone.thread) {
+            next.at = next.at.min(gone.at);
         }
     }
 

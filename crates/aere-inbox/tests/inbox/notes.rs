@@ -261,6 +261,24 @@ fn notes_wait_for_other_threads_at_work_but_not_for_long() {
 }
 
 #[test]
+fn reports_that_keep_coming_do_not_put_the_message_off() {
+    let mut desk = Desk::with_threads(6);
+    let mut seconds = 0;
+    'reports: loop {
+        for number in 1..=5 {
+            desk.report(number, "one more");
+            desk.after(5);
+            seconds += 5;
+            if !desk.told.is_empty() {
+                break 'reports;
+            }
+            assert!(seconds < 600, "nothing is told");
+        }
+    }
+    assert!((120..=125).contains(&seconds), "{seconds}");
+}
+
+#[test]
 fn a_thread_that_waits_for_its_turn_is_at_work() {
     let mut desk = Desk::with_threads(1);
     desk.start(2);

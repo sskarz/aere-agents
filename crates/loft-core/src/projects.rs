@@ -288,6 +288,19 @@ pub(crate) fn was_held(turn: &Turn) -> bool {
     turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
 }
 
+/// Whether something in `line` is the person's: what they typed, and what they
+/// answered before they stopped the last of `turns`.
+fn has_persons(turns: &[Turn], line: &[QueuedMessage]) -> bool {
+    let last = turns.last();
+    let stopped = last.filter(|turn| Rest::after(turn) == Some(Rest::Stopped));
+    let end = stopped.and_then(|turn| turn.ended_at_ms);
+    line.iter().any(|m| match m.from {
+        None => true,
+        Some(MessageFrom::Answer) => end >= Some(m.queued_at_ms),
+        Some(_) => false,
+    })
+}
+
 fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
     let turns = store.turns(coordinator)?;
     let last = turns.last().and_then(Rest::after);
@@ -1720,6 +1733,19 @@ impl Core {
             || self.is_stopped_coordinator(&thread.id))
     }
 
+    /// Whether something of the person's is in `line`, the thread's queue: then
+    /// all of it waits for them, no turn being one that completed.
+    pub(crate) fn has_persons(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
+        let turns = self.with_store(|s| s.turns(id))?;
+        Ok(has_persons(&turns, line))
+    }
+
+    /// When the thread's last turn ended.
+    pub(crate) fn last_end(&self, id: &ThreadId) -> CoreResult<Option<i64>> {
+        let last = self.with_store(|s| Ok(s.turns(id)?.pop()))?;
+        Ok(last.and_then(|turn| turn.ended_at_ms))
+    }
+
     /// The person stopped chat `id` while nothing ran in it: what is in line
     /// waits for them, as after a turn that they stop.
     pub(crate) fn line_stopped(&self, id: &ThreadId) {
@@ -2490,18 +2516,8 @@ impl Core {
                 let turns = s.turns(&id)?;
                 wait = cut_off_wait(&turns);
                 last = turns.last().map(|turn| turn.id.clone());
-                let last = turns.last();
-                let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
-                // They answered it, and stopped it after that.
-                let is_stopped = |m: &QueuedMessage| {
-                    let stopped = turns
-                        .last()
-                        .filter(|t| Rest::after(t) == Some(Rest::Stopped));
-                    m.from == Some(MessageFrom::Answer)
-                        && stopped.is_some_and(|t| t.ended_at_ms >= Some(m.queued_at_ms))
-                };
-                let is_persons = first.is_some_and(|m| m.from.is_none() || is_stopped(&m));
-                Ok(match last {
+                let is_persons = has_persons(&turns, &s.queue(&id)?);
+                Ok(match turns.last() {
                     None => false,
                     Some(turn) if turn.status == TurnStatus::Completed => false,
                     // After a turn that failed or was stopped, what the

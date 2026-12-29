@@ -997,14 +997,10 @@ impl ThreadActor {
             ThreadCmd::Kick { reply } => {
                 self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
-                let res = if is_busy {
+                // Put away while this was on its way: that is no failure of
+                // its agent's, what is in line waits for the person.
+                let res = if is_busy || projects::is_put_away(&self.thread) {
                     Ok(Response::Ok)
-                } else if projects::is_put_away(&self.thread) {
-                    // While this was on its way.
-                    Err(ErrorBody::new(
-                        ErrorCode::Conflict,
-                        "the thread was put away",
-                    ))
                 } else {
                     self.send_first_queued()
                 };
@@ -1590,7 +1586,8 @@ impl ThreadActor {
         }
         // What agents wrote waited for a turn that ended badly: this one
         // starts it again. (What the person wrote waits for the person.)
-        if self.turn.is_none() && !rests && self.queue.iter().all(|m| m.from.is_some()) {
+        let line = &self.queue;
+        if self.turn.is_none() && !rests && !core.has_persons(&self.thread.id, line)? {
             self.send_next_queued();
             return waits(!self.is_clear());
         }
@@ -1615,7 +1612,11 @@ impl ThreadActor {
         } else {
             message
         };
-        let message = self.queued(message);
+        let mut message = self.queued(message);
+        if waits && let Some(end) = self.core.last_end(&self.thread.id)? {
+            // Like what they said before they stopped it.
+            message.queued_at_ms = message.queued_at_ms.min(end);
+        }
         self.queue.push(message);
         let line = vec![self.queue_now()];
         if let Err(err) = self.core.commit_step(line, Some(step)) {
