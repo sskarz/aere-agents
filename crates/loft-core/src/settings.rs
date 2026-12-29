@@ -52,6 +52,15 @@ enum Kind {
     TextMap,
 }
 
+const MODES: &[&str] = &[
+    "harness-default",
+    "read-only",
+    "ask-all",
+    "accept-edits",
+    "auto",
+    "full-access",
+];
+
 struct Key {
     key: &'static str,
     kind: Kind,
@@ -220,6 +229,11 @@ const KEYS: &[Key] = &[
         about: "The agents of chats outside projects share one memory of what you want remembered (default on)",
     },
     Key {
+        key: "threads.start_in",
+        kind: Kind::OneOf(MODES),
+        about: "Permissions for new threads of every agent (default auto)",
+    },
+    Key {
         key: "threads.suggest_next",
         kind: Kind::Bool,
         about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it); the agent is asked once per turn (default off)",
@@ -285,6 +299,11 @@ const KEYS: &[Key] = &[
         about: "Names and terms the speech model should spell right",
     },
     Key {
+        key: "projects.answer_others",
+        kind: Kind::Bool,
+        about: "A project's coordinator may answer another project's without asking you first (default off)",
+    },
+    Key {
         key: "projects.new_dir",
         kind: Kind::Text,
         about: "Where new projects go; null = ~/.agentloft/projects",
@@ -315,15 +334,8 @@ const AGENT_KEYS: &[Key] = &[
     },
     Key {
         key: "default_permission_mode",
-        kind: Kind::OneOf(&[
-            "harness-default",
-            "read-only",
-            "ask-all",
-            "accept-edits",
-            "auto",
-            "full-access",
-        ]),
-        about: "Permissions for new threads",
+        kind: Kind::OneOf(MODES),
+        about: "Permissions for new threads of this agent; null = threads.start_in",
     },
     Key {
         key: "idle_timeout_minutes",

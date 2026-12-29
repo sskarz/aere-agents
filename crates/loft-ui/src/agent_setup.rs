@@ -1,6 +1,6 @@
 // Changed for Aere Agents: new here.
 //! Setting up an agent and signing in to it, as the first start (`first_start.rs`) and Settings ▸ Agents show it. The engine does the work and
-//! says how far it is (`Topic::AgentSetup`); nothing here asks for it.
+//! says how far it is (`Topic::AgentSetup`); nothing here asks for it. What only Settings shows of an agent is in `settings/agent_row.rs`.
 
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -14,10 +14,12 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{
-    AgentAction, AgentSetup, AgentStep, HarnessId, HarnessStatus, Request, SecretString, Topic,
+    AgentAccount, AgentAction, AgentSetup, AgentStep, HarnessId, HarnessStatus, Request, Response,
+    SecretString, ServiceKeys, SignInWay, Topic,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use web_time::Instant;
 
 /// What comes in under a row opens in this time.
 const OPENS: Duration = Duration::from_millis(180);
@@ -31,6 +33,32 @@ pub struct Setups {
     pub(crate) sub: Option<u64>,
     /// Set up from this window: signing in comes right after it.
     goes_on: HashSet<HarnessId>,
+    /// Their sign-in just ended, and nobody gave it up here.
+    came_back: HashSet<HarnessId>,
+    accounts: HashMap<HarnessId, Accounts>,
+    /// The person's own keys, as the engine said them last.
+    pub(crate) keys: Option<ServiceKeys>,
+    /// Said under the agents in Settings, about what was done last.
+    pub(crate) said: Option<String>,
+}
+
+/// Who is signed in to an agent, as it said last itself.
+#[derive(Default)]
+pub(crate) struct Accounts {
+    /// `None`: it hasn't said.
+    pub(crate) list: Option<Vec<AgentAccount>>,
+    /// It gave no answer when it was asked last.
+    pub(crate) is_unsure: bool,
+    is_being_asked: bool,
+    asked: Option<Instant>,
+}
+
+/// An agent is asked about its accounts no more often than this, unless the person wants it.
+const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// The agents that say themselves who is signed in to them.
+pub(crate) fn says_accounts(agent: &HarnessId) -> bool {
+    matches!(agent.as_str(), HarnessId::CODEX | HarnessId::OPENCODE)
 }
 
 /// Whether somebody could talk to the agent now.
@@ -53,7 +81,7 @@ fn site(page: &str) -> &str {
 }
 
 /// How much of the bar is full.
-fn share(step: &AgentStep) -> f32 {
+pub(crate) fn share(step: &AgentStep) -> f32 {
     match step {
         AgentStep::Downloading { done, total } if *total > 0 => {
             0.9 * (*done as f64 / *total as f64).min(1.) as f32
@@ -87,6 +115,10 @@ impl AppStore {
             let now = self.agent_step(&harness);
             // It is there now, or signed in to, or neither.
             if step.is_busy() && !now.is_some_and(AgentStep::is_busy) {
+                if now.is_none() && matches!(step, AgentStep::SigningIn { .. }) {
+                    self.agent_setups.came_back.insert(harness.clone());
+                }
+                self.ask_accounts(&harness, true, cx);
                 // (Who is signed in decides which models there are.)
                 self.models.remove(&harness);
                 self.probe_harness(harness, cx);
@@ -112,6 +144,7 @@ impl AppStore {
             AgentAction::Code { .. } => {}
             _ => drop(self.agent_setups.goes_on.remove(agent)),
         }
+        self.agent_setups.said = None;
         let (harness, agent) = (agent.clone(), agent.clone());
         let look = action == AgentAction::Remove;
         let body = Request::SetUpAgent { harness, action };
@@ -128,7 +161,7 @@ impl AppStore {
         });
     }
 
-    fn sign_in_to(&mut self, agent: &HarnessId, cx: &mut Context<Self>) {
+    pub(crate) fn sign_in_to(&mut self, agent: &HarnessId, cx: &mut Context<Self>) {
         let from_elsewhere = self.is_elsewhere();
         self.agent_action(agent, AgentAction::SignIn { from_elsewhere }, cx);
     }
@@ -139,6 +172,7 @@ impl AppStore {
             return;
         }
         let goes_on = self.agent_setups.goes_on.remove(agent);
+        let came_back = self.agent_setups.came_back.remove(agent);
         let status = self.harness_status.get(agent);
         let signs_in = goes_on
             && status.is_some_and(|status| {
@@ -147,18 +181,87 @@ impl AppStore {
             });
         if signs_in {
             self.sign_in_to(agent, cx);
+        } else if came_back
+            && let Some(status) = status
+            && status.auth.as_ref().is_some_and(|auth| auth.signed_in)
+        {
+            let name = agent_name(agent);
+            let said = format!("You\u{2019}re signed in to {name}. Start a new chat with it.");
+            self.agent_setups.said = Some(said);
         }
     }
+
+    pub(crate) fn accounts(&self, agent: &HarnessId) -> Option<&Accounts> {
+        self.agent_setups.accounts.get(agent)
+    }
+
+    /// Has `agent` say who is signed in to it, if it can. `now`: also if it was asked a moment ago.
+    pub(crate) fn ask_accounts(&mut self, agent: &HarnessId, now: bool, cx: &mut Context<Self>) {
+        let is_there = is_there(self.harness_status.get(agent));
+        if crate::host::IS_WEB || !says_accounts(agent) || !is_there {
+            return;
+        }
+        let known = self.agent_setups.accounts.entry(agent.clone()).or_default();
+        let is_fresh = known
+            .asked
+            .is_some_and(|at| at.elapsed() < ASKED_AGAIN_AFTER);
+        if (is_fresh && !now) || (known.is_being_asked && !now) {
+            return;
+        }
+        let asked = Instant::now();
+        (known.asked, known.is_being_asked) = (Some(asked), true);
+        let harness = agent.clone();
+        let agent = agent.clone();
+        self.request_result(
+            Request::AgentAccounts { harness },
+            cx,
+            move |store, result, cx| {
+                let known = store.agent_setups.accounts.entry(agent).or_default();
+                if known.asked != Some(asked) {
+                    // (It was asked again since: that answer counts.)
+                    return;
+                }
+                known.is_being_asked = false;
+                // (Without an answer, what it said before stands.)
+                known.is_unsure = match result {
+                    Ok(Response::AgentAccounts { accounts }) => {
+                        known.list = Some(accounts);
+                        false
+                    }
+                    _ => true,
+                };
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+}
+
+fn is_there(status: Option<&HarnessStatus>) -> bool {
+    status.is_some_and(|status| status.installed)
+}
+
+/// The agent's own name for itself.
+pub(crate) fn agent_name(agent: &HarnessId) -> &'static str {
+    let mut all = crate::settings::agents().iter();
+    let known = all.find(|(id, _)| *id == agent.as_str());
+    known.map_or_else(|| crate::workspace::harness_name(agent), |(_, name)| name)
 }
 
 /// An agent: how it stands with it, and the one thing to do about that.
 pub(crate) struct AgentCard {
-    store: Entity<AppStore>,
-    agent: HarnessId,
-    /// In Settings it stands under the agent's name, and says whose account it is.
+    pub(crate) store: Entity<AppStore>,
+    pub(crate) agent: HarnessId,
+    /// In Settings it is a row with a menu, and with the agent's accounts under it.
     in_settings: bool,
     /// The page was opened from here, and may give the person a code to bring back.
     opened: bool,
+    /// A way to sign in was picked here: its page opens here too.
+    picked: bool,
+    /// In Settings: what the person is asked before it is done.
+    pub(crate) asks: Option<crate::settings::agent_row::Asks>,
+    /// The account that was last signed out of from here.
+    pub(crate) leaves: Option<String>,
     code: Option<(Entity<InputState>, Subscription)>,
     _store: Subscription,
 }
@@ -171,11 +274,17 @@ impl AgentCard {
         cx: &mut Context<Self>,
     ) -> Self {
         AgentCard {
-            _store: cx.observe(store, |_, _, cx| cx.notify()),
+            _store: cx.observe(store, |this, _, cx| {
+                this.opens_page(cx);
+                cx.notify()
+            }),
             store: store.clone(),
             agent,
             in_settings,
             opened: false,
+            picked: false,
+            asks: None,
+            leaves: None,
             code: None,
         }
     }
@@ -184,23 +293,40 @@ impl AgentCard {
         &self.agent
     }
 
-    fn id(&self, what: &str) -> SharedString {
+    /// Once a way to sign in was picked and its page is known. (The agents that are signed in to by their own program have that open it.)
+    fn opens_page(&mut self, cx: &mut Context<Self>) {
+        if !self.picked {
+            return;
+        }
+        let page = match self.store.read(cx).agent_step(&self.agent) {
+            Some(AgentStep::Choosing { .. } | AgentStep::SigningIn { page: None, .. }) => return,
+            Some(AgentStep::SigningIn { page, .. }) => page.clone(),
+            _ => None,
+        };
+        self.picked = false;
+        if let Some(page) = page {
+            crate::file_links::open_outside(&page, cx);
+            self.opened = true;
+        }
+    }
+
+    pub(crate) fn id(&self, what: &str) -> SharedString {
         format!("{what}-{}", self.agent.as_str()).into()
     }
 
-    fn does(
+    pub(crate) fn does(
         &self,
         what: impl Fn(&mut AppStore, &HarnessId, &mut Context<AppStore>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
         cx.listener(move |this, _, _, cx| {
-            this.opened = false;
+            (this.opened, this.picked, this.asks) = (false, false, None);
             let agent = this.agent.clone();
             this.store.update(cx, |store, cx| what(store, &agent, cx));
         })
     }
 
-    fn button(&self, what: &str, label: impl Into<SharedString>) -> Button {
+    pub(crate) fn button(&self, what: &str, label: impl Into<SharedString>) -> Button {
         let id = self.id(what);
         Button::new(id.clone())
             .small()
@@ -209,7 +335,7 @@ impl AgentCard {
             .debug_selector(move || id.into())
     }
 
-    fn cancel(&self, cx: &mut Context<Self>) -> Button {
+    pub(crate) fn cancel(&self, cx: &mut Context<Self>) -> Button {
         let does = self.does(|s, a, cx| s.agent_action(a, AgentAction::Cancel, cx), cx);
         self.button("agent-cancel", "Cancel").ghost().on_click(does)
     }
@@ -238,6 +364,8 @@ impl AgentCard {
             _ => label,
         };
         match (step, status) {
+            (Some(AgentStep::Choosing { .. }), _) => self.cancel(cx).into_any_element(),
+            (Some(AgentStep::SigningOut), _) => spinner().into_any_element(),
             (Some(AgentStep::SigningIn { .. }), _) => h_flex()
                 .gap_2()
                 .items_center()
@@ -270,7 +398,7 @@ impl AgentCard {
                         .text_color(p.foreground)
                         .into_any_element()
                 };
-                if ready && !self.in_settings {
+                if ready {
                     return tick();
                 }
                 let sign_in = auth.and_then(|auth| {
@@ -287,16 +415,11 @@ impl AgentCard {
                         },
                         cx,
                     );
-                    let label = if auth.signed_in {
-                        "Sign in again"
-                    } else {
-                        again("Sign in", true)
-                    };
+                    let label = again("Sign in", true);
                     Some(self.button("agent-sign-in", label).outline().on_click(does))
                 });
                 match sign_in {
                     Some(button) => button.into_any_element(),
-                    None if ready => tick(),
                     None => quiet("Not signed in"),
                 }
             }
@@ -304,7 +427,7 @@ impl AgentCard {
     }
 
     /// Under the row, while there is something to say or to do.
-    fn below(
+    pub(crate) fn below(
         &mut self,
         step: Option<&AgentStep>,
         p: &Palette,
@@ -331,6 +454,7 @@ impl AgentCard {
                 code,
                 takes_code,
             } => (page.clone()?, code.clone(), *takes_code),
+            AgentStep::Choosing { ways } => return Some(("ways", self.ways(ways, p, cx))),
             _ => return None,
         };
         // The agent opened its page itself, unless the person sits elsewhere or has to take a code there.
@@ -350,9 +474,14 @@ impl AgentCard {
                 cx.notify();
             }));
         let field = (takes_code && (self.opened || !is_open)).then(|| self.code_field(window, cx));
+        let hint = (self.agent.as_str() == HarnessId::ANTIGRAVITY).then(|| {
+            let hint = "Google may ask you to make sure you downloaded Antigravity from Google. That\u{2019}s Google\u{2019}s usual check for Antigravity: press Sign in.";
+            div().text_xs().text_color(p.muted_foreground).child(hint)
+        });
         let lines =
             v_flex()
                 .gap_2()
+                .children(hint)
                 .child(
                     h_flex()
                         .gap_2()
@@ -373,6 +502,41 @@ impl AgentCard {
                         ))
                 }));
         Some(("page", lines.into_any_element()))
+    }
+
+    /// The ways to sign in to pick from.
+    fn ways(&self, ways: &[SignInWay], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let all = ways.iter().enumerate().map(|(ix, way)| {
+            let id = way.id.clone();
+            let picks = cx.listener(move |this, _, _, cx| {
+                let way = id.clone();
+                this.picked = true;
+                this.store.clone().update(cx, |store, cx| {
+                    store.agent_action(&this.agent, AgentAction::Pick { way }, cx)
+                });
+            });
+            let done = way.is_done.then(|| {
+                let words = div().text_xs().text_color(p.muted_foreground);
+                words.child("Signed in")
+            });
+            let button = self.button(&format!("agent-way-{ix}"), way.label.clone());
+            let button = match way.is_first {
+                true => button.primary(),
+                false => button.outline(),
+            };
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(button.on_click(picks))
+                .children(done)
+        });
+        let intro = "OpenCode works with local models and your own keys already. Sign in to add an account you pay for.";
+        let intro = div().text_xs().text_color(p.muted_foreground).child(intro);
+        v_flex()
+            .gap_2()
+            .child(intro)
+            .children(all)
+            .into_any_element()
     }
 
     /// What the person types on the page.
@@ -430,27 +594,10 @@ impl AgentCard {
             store.agent_action(&agent, AgentAction::Code { code }, cx)
         });
     }
-
-    /// In Settings: the row's words.
-    fn words(status: Option<&HarnessStatus>, step: Option<&AgentStep>) -> (String, Option<String>) {
-        let words = match (step, status) {
-            (Some(AgentStep::Downloading { .. }), _) => "Downloading",
-            (Some(AgentStep::Unpacking | AgentStep::Starting), _) => "Setting up",
-            (Some(AgentStep::SigningIn { .. }), _) => "Signing in",
-            (_, None) => "",
-            (_, Some(status)) if !status.installed => "Not installed",
-            (_, Some(status)) => match &status.auth {
-                Some(auth) if auth.signed_in => return ("Signed in".into(), auth.account.clone()),
-                Some(_) => "Not signed in",
-                None => "Installed",
-            },
-        };
-        (words.into(), None)
-    }
 }
 
 /// `share` of it is full.
-fn bar(share: f32, p: &Palette) -> impl IntoElement + use<> {
+pub(crate) fn bar(share: f32, p: &Palette) -> impl IntoElement + use<> {
     let full = div().h_full().rounded_full().bg(p.accent);
     div()
         .w(px(110.))
@@ -484,31 +631,11 @@ impl Render for AgentCard {
             // The next one has a page and a code of its own.
             (self.opened, self.code) = (false, None);
         }
+        if self.in_settings {
+            return self.row_in_settings(status.as_ref(), step.as_ref(), &p, window, cx);
+        }
         let control = self.control(status.as_ref(), step.as_ref(), &p, cx);
         let below = self.below(step.as_ref(), &p, window, cx);
-        let name = match self.in_settings {
-            false => div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(crate::workspace::harness_name(&self.agent))
-                .into_any_element(),
-            true => {
-                let (words, account) = Self::words(status.as_ref(), step.as_ref());
-                v_flex()
-                    .text_sm()
-                    .child(words)
-                    .children(account.map(|account| {
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child(crate::settings::selectable(account))
-                    }))
-                    .into_any_element()
-            }
-        };
-        let logo =
-            (!self.in_settings).then(|| crate::brand::agent_logo(self.agent.as_str(), px(20.), &p));
-        let indent = if self.in_settings { 0. } else { 32. };
         v_flex()
             .w_full()
             .child(
@@ -516,14 +643,21 @@ impl Render for AgentCard {
                     .min_h(px(44.))
                     .gap_3()
                     .items_center()
-                    .children(logo)
-                    .child(div().flex_1().min_w_0().child(name))
+                    .child(crate::brand::agent_logo(self.agent.as_str(), px(20.), &p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(crate::workspace::harness_name(&self.agent)),
+                    )
                     .child(div().flex_none().child(control)),
             )
             .children(below.map(|(what, below)| {
-                let below = div().pl(px(indent)).pb_3().child(below);
+                let below = div().pl(px(32.)).pb_3().child(below);
                 opens(self.id(what), below.into_any_element())
             }))
+            .into_any_element()
     }
 }
 

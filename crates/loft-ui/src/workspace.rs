@@ -8119,7 +8119,10 @@ const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
 
 [harness.claude]
 # path = "auto"
-# default_permission_mode = "auto"
+# enabled = true
+
+[threads]
+# start_in = "auto"         # what new chats may do at first
 "##;
 
 /// What a turn-map tick's card says: the first line of the message at

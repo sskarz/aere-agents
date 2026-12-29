@@ -2,6 +2,7 @@
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
+mod asker;
 pub mod attach;
 pub mod bridge;
 mod conn;
@@ -43,8 +44,8 @@ pub struct DaemonOptions {
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
     /// Ask npm and Homebrew for the agents' latest releases, when an app
-    /// shows them, and Google for a browser when the person sets one up (off
-    /// in tests). Also puts Aere's skills into the agents' folders, if this is
+    /// shows them, Google for a browser when the person sets one up, and a
+    /// service about a key of theirs (off in tests). Also puts Aere's skills into the agents' folders, if this is
     /// the installed app.
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
@@ -71,7 +72,7 @@ pub fn browser_parts() -> loft_core::BrowserParts {
 /// The way to agents that aren't installed.
 pub fn agent_parts() -> loft_core::AgentParts {
     loft_core::AgentParts {
-        source: Some(Arc::new(downloads::Downloads::of_npm())),
+        source: Some(Arc::new(downloads::Programs::new())),
         ..Default::default()
     }
 }
@@ -185,6 +186,9 @@ impl Daemon {
                 } else {
                     Default::default()
                 },
+                web: opts
+                    .check_agent_updates
+                    .then(|| Arc::new(asker::Asker::new()) as Arc<dyn loft_core::Web>),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },

@@ -5,6 +5,7 @@
 //! length-delimited JSON (`u32` big-endian length prefix) carrying [`ClientMsg`]
 //! and [`ServerMsg`].
 
+pub mod accounts;
 pub mod artifacts;
 pub mod automation;
 pub mod devices;
@@ -18,6 +19,7 @@ pub mod thread_ref;
 pub mod voice;
 pub mod workbench;
 
+pub use accounts::*;
 pub use artifacts::*;
 pub use automation::*;
 pub use devices::*;
@@ -517,6 +519,19 @@ pub enum Request {
     SetUpAgent {
         harness: HarnessId,
         action: AgentAction,
+    },
+    /// The accounts `harness` is signed in to, asked of its own program.
+    /// Answers `Response::AgentAccounts`.
+    AgentAccounts {
+        harness: HarnessId,
+    },
+    /// The person's own keys, without the keys. Answers
+    /// `Response::ServiceKeys`.
+    ServiceKeys,
+    /// Keep one, look whether it works, or delete it. Answers
+    /// `Response::KeysChanged`.
+    ChangeKeys {
+        change: KeyChange,
     },
     /// Files under a root matching `query` fuzzily (composer `@` mentions).
     FindFiles {
@@ -1703,6 +1718,15 @@ pub enum Response {
     },
     HarnessStatus {
         status: HarnessStatus,
+    },
+    AgentAccounts {
+        accounts: Vec<AgentAccount>,
+    },
+    ServiceKeys {
+        keys: ServiceKeys,
+    },
+    KeysChanged {
+        answer: KeyAnswer,
     },
     Paths {
         paths: Vec<String>,

@@ -1737,7 +1737,8 @@ impl AppStore {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
             }
-            let mode = usual_mode(&h.default_permission_mode);
+            let mode = h.default_permission_mode.as_ref();
+            let mode = usual_mode(mode.unwrap_or(&config.threads.start_in));
             self.usual_modes.insert(id.to_owned(), mode);
             if !h.hidden_models.is_empty() {
                 self.hidden_models

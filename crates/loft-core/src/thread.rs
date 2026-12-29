@@ -80,11 +80,6 @@ impl Outgoing {
     pub(crate) fn beside_an_answer(files: Vec<AttachmentRef>) -> Self {
         Self::typed("This goes with my answer.".into(), files)
     }
-
-    /// As its agent gets it: who wrote it, if that wasn't the person.
-    fn prompt(&self) -> String {
-        projects::delivered(self.from.as_ref(), &self.text)
-    }
 }
 
 impl From<QueuedMessage> for Outgoing {
@@ -509,6 +504,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_harness: None,
         session_pid: None,
         restart_session: false,
+        rests_soon: false,
         waits_for: None,
         reset_waits: false,
         line_waits: false,
@@ -615,6 +611,8 @@ struct ThreadActor {
     /// A setting the running session can't take live changed: restart it
     /// (resuming the conversation) once it's idle.
     restart_session: bool,
+    /// The process ends once it has nothing left to do: it was started with a key, an account or a program that is gone.
+    rests_soon: bool,
     /// The same, once this is over. It gets no message before.
     waits_for: Option<starts_again::WaitsFor>,
     /// The limit was reset meanwhile: it goes on after.
@@ -763,8 +761,10 @@ impl ThreadActor {
                         return;
                     }
                     Some(ThreadCmd::Rest { agent, done }) => {
-                        if self.can_rest() && self.session_harness.as_ref() == Some(&agent) {
-                            self.stop_session().await;
+                        // (One at work does once it has nothing left to do.)
+                        if self.session_harness.as_ref() == Some(&agent) {
+                            self.rests_soon = true;
+                            self.rest_if_free().await;
                         }
                         let _ = done.send(());
                     }
@@ -868,6 +868,7 @@ impl ThreadActor {
                     }
                 }
             }
+            self.rest_if_free().await;
             self.restart_session |= self.is_free_to_start_again();
             if self.turn.is_none() && self.pending_start.is_none() {
                 if std::mem::take(&mut self.restart_session) {
@@ -906,6 +907,12 @@ impl ThreadActor {
             } else if self.rest_at.is_none() {
                 self.rest_at = self.rest_after().map(|d| tokio::time::Instant::now() + d);
             }
+        }
+    }
+
+    async fn rest_if_free(&mut self) {
+        if self.rests_soon && self.can_rest() {
+            self.stop_session().await;
         }
     }
 
@@ -2738,7 +2745,8 @@ impl ThreadActor {
 
     /// Begin a turn with `message`.
     fn send(&mut self, message: Outgoing, with: With) -> CoreResult<Response> {
-        let text = message.prompt();
+        // Who wrote it, if that wasn't the person.
+        let text = self.core.delivered(message.from.as_ref(), &message.text);
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
         let carries_on = self.carries_on && message.text == CARRY_ON;
@@ -3113,7 +3121,10 @@ impl ThreadActor {
                 "this agent can't take a message mid-turn; it will be sent when the turn ends",
             ));
         }
-        let (text, attachments) = (message.prompt(), message.attachments.clone());
+        let (text, attachments) = (
+            self.core.delivered(message.from.as_ref(), &message.text),
+            message.attachments.clone(),
+        );
         let is_yes = message.from == Some(MessageFrom::Allowed);
         let dropped = if message.from.is_none() {
             self.drop_held(Some(now_ms()))?
@@ -4278,7 +4289,11 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| self.core.seat(&self.thread).note_for_codex(false))
+            .then(|| {
+                self.core
+                    .seat(&self.thread)
+                    .note_for_codex(self.core.config().projects.answer_others)
+            })
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
@@ -4286,6 +4301,14 @@ impl ThreadActor {
             let env = crate::agent_env(&base_env, &hcfg);
             self.core.give_skills(&self.thread, &env);
         }
+        let mut env = crate::session_env(
+            &base_env,
+            &hcfg,
+            opts.mcp_bridge.as_ref(),
+            &self.thread.id,
+            key.as_ref(),
+        );
+        self.core.add_keys(&self.thread.harness, &mut env);
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -4305,13 +4328,7 @@ impl ThreadActor {
             new_session_id: new_session_id.clone(),
             fork_from,
             fork_at,
-            env: std::sync::Arc::new(crate::session_env(
-                &base_env,
-                &hcfg,
-                opts.mcp_bridge.as_ref(),
-                &self.thread.id,
-                key.as_ref(),
-            )),
+            env: std::sync::Arc::new(env),
             binary: (hcfg.path != "auto").then(|| hcfg.path.clone().into()),
             extra_args: hcfg.extra_args.clone(),
             mcp_servers: opts
@@ -4424,6 +4441,7 @@ impl ThreadActor {
     }
 
     async fn stop_session(&mut self) {
+        self.rests_soon = false;
         self.say_what_ends("The agent had to start again for its mode.");
         self.flush_dirty();
         let harness = self.session_harness.take();

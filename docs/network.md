@@ -19,6 +19,7 @@ Without a press of a button, once there is a reason:
 | The suggested next message (off unless turned on) | The agent's maker, through the agent's own program | After a turn | `[threads] suggest_next = false` |
 | A plan's limits, and of a ChatGPT account what it used by day | The agent's maker, through the agent's own program | Settings ▸ Usage is opened, or what a chat with Codex used; an iPhone is connected, once in 4 minutes at most. After a turn, that chat's agent; and the other agents too once it is nearly used up, to see who could go on. An agent is never asked with a message to its model | Settings ▸ Agents: turn the agent off |
 | A chat, to the agent that goes on with it (off unless turned on) | That agent's maker, through the agent's own program | The agent before is nearly used up, or a limit stopped it | Settings ▸ Threads ▸ When an agent runs low: Ask me |
+| Whether a server for models that the person added answers | The address they gave, a key of its own only over an encrypted line or on this computer | Settings ▸ Agents is opened, unless it has a key | Remove it there |
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
 | Whether the browser Aere Agents set up has a newer version, and that version | Google: `googlechromelabs.github.io`, then `storage.googleapis.com` | Only where the person had one set up: a page opens in it, once a day at most, or an hour later if Google can't be reached | Settings ▸ Browser ▸ Keep it updated, or `[browser] keep_updated = false` |
@@ -31,7 +32,7 @@ Without a press of a button, once there is a reason:
 
 ## When asked
 
-A message to an agent; an agent's update and sign-in; an agent's own program, where it isn't installed and the person presses Set up (`registry.npmjs.org` says which version and has the file); cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that an artifact, or a view drawn by an agent, loads from one of the code sites in `aere-artifacts` and `loft-view`, while the app shows it or its small picture.
+A message to an agent; an agent's update and sign-in; an agent's own program, where it isn't installed and the person presses Set up (`registry.npmjs.org` says which version and has the file; Antigravity's version is written in Aere, and `storage.googleapis.com` has its file); a key of the person's own, to the service it is for and no other, to see whether it works (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`); the key that OpenRouter makes when the person connects it in their browser (`openrouter.ai`); cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that an artifact, or a view drawn by an agent, loads from one of the code sites in `aere-artifacts` and `loft-view`, while the app shows it or its small picture.
 
 ## Pictures in answers
 
@@ -54,6 +55,10 @@ Of a video or a sound nothing is loaded before it is played. Pictures are kept w
 The engine can serve the app's window as a web page (`[web] enabled = true`, off by default, `127.0.0.1` unless told otherwise). A browser gets in with a pairing link and nothing else. No other website can show it in a frame. Whoever wants to reach it from elsewhere sets that up themselves: `network = true` (Settings ▸ Web access) for the same local network, `bind`, or a proxy of their own named in `allowed_hosts`.
 
 Settings of agentloft's website and tunnel (`website`, `tunnel`, `cloudflared_cli`, `cloudflare_cert`) in an older `config.toml` do nothing here.
+
+## While OpenRouter is connected
+
+OpenRouter's page sends the person's browser back to an address on this computer. For that the engine listens on `127.0.0.1`, on a port and under a path of 244 random bits made for that one time, from the press of Connect until the answer has come, the person cancels or five minutes are over. Whoever doesn't know the path is told nothing, and what comes there is worth nothing without the word the engine keeps to itself (PKCE).
 
 ## The door for the person's other machines
 

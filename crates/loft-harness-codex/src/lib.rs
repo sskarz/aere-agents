@@ -111,6 +111,22 @@ impl Harness for CodexHarness {
         probe_plan_limits(&binary, env).map(Some)
     }
 
+    fn accounts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> Result<Option<Vec<loft_protocol::AgentAccount>>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
+                .context("`codex` not found on PATH")?,
+        };
+        let calls = [("account/read", serde_json::json!({}))];
+        let mut answers = app_server_calls(&binary, env, &calls)?.into_iter();
+        let answer = answers.next().context("no answer")??;
+        Ok(Some(vec![account(&answer)]))
+    }
+
     fn project_files(
         &self,
         cwd: &std::path::Path,
@@ -353,6 +369,26 @@ fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     line.push(b'\n');
     stdin.send(line)
+}
+
+/// Who is signed in to Codex, from its `account/read`.
+fn account(answer: &serde_json::Value) -> loft_protocol::AgentAccount {
+    use loft_protocol::AccountState;
+    let account = &answer["account"];
+    let state = match account["type"].as_str() {
+        Some("chatgpt") => AccountState::SignedIn,
+        Some("apiKey") => AccountState::Key,
+        None if account.is_null() => AccountState::SignedOut,
+        _ => AccountState::Other,
+    };
+    let email = account["email"].as_str().unwrap_or_default();
+    let label = loft_harness::modes::line(email, 120);
+    loft_protocol::AgentAccount {
+        id: "chatgpt".into(),
+        name: "ChatGPT plan".into(),
+        label: (state == AccountState::SignedIn && !email.is_empty()).then_some(label),
+        state,
+    }
 }
 
 /// Ask a short-lived `codex app-server` for its models and its modes.
@@ -1163,6 +1199,38 @@ done
             let said = said.await.unwrap().map(|v| v["rateLimits"].clone());
             assert_eq!(said, expected.map_err(str::to_owned));
             let _ = session.commands.send(SessionCommand::Shutdown);
+        }
+    }
+
+    #[test]
+    fn it_says_who_is_signed_in() {
+        use loft_protocol::AccountState;
+        use serde_json::json;
+        for (answer, label, state) in [
+            (json!({"account": null}), None, AccountState::SignedOut),
+            (
+                json!({"account": {"type": "chatgpt", "email": "ada@example.com"}}),
+                Some("ada@example.com"),
+                AccountState::SignedIn,
+            ),
+            (
+                json!({"account": {"type": "chatgpt", "email": null}}),
+                None,
+                AccountState::SignedIn,
+            ),
+            (
+                json!({"account": {"type": "apiKey"}}),
+                None,
+                AccountState::Key,
+            ),
+            (
+                json!({"account": {"type": "new"}}),
+                None,
+                AccountState::Other,
+            ),
+        ] {
+            let account = account(&answer);
+            assert_eq!((account.label.as_deref(), account.state), (label, state));
         }
     }
 

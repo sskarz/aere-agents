@@ -378,7 +378,14 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
     }
 }
 
-/// A message as its agent gets it.
+impl Core {
+    /// A message as its agent gets it now.
+    pub(crate) fn delivered(&self, from: Option<&MessageFrom>, text: &str) -> String {
+        sender(from).deliver(text, self.config().projects.answer_others)
+    }
+}
+
+/// The same, for whoever reads later what was said: nothing is allowed then.
 pub(crate) fn delivered(from: Option<&MessageFrom>, text: &str) -> String {
     sender(from).deliver(text, false)
 }

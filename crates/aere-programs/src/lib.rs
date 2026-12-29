@@ -1,16 +1,18 @@
 //! An agent's own program, for a computer that doesn't have it.
 //!
 //! Claude Code, Codex, OpenCode and Copilot are each on npm as one finished
-//! program for every kind of computer. [`Copies`] fetches that one into a
-//! folder of Aere's. It needs no Node and no npm, no administrator, and it
-//! changes nothing outside its folder. No script out of a package is run.
+//! program for every kind of computer, and Google has Antigravity as one.
+//! [`Copies`] fetches that one into a folder of Aere's. It needs no Node and
+//! no npm, no administrator, and it changes nothing outside its folder. No
+//! script out of a package is run.
 //!
 //! - **Nothing starts by itself here.** Whoever uses this crate says when,
 //!   and hands in the way to the network ([`Source`]).
 //! - **What vouches for the file** is an encrypted connection to npm's own
-//!   registry, and the hash that npm says the file has. The addresses are
-//!   made here, of a version that is three numbers and nothing else
-//!   ([`Version`]); nothing a server answers becomes an address or a path.
+//!   registry, and the hash that npm says the file has; for Antigravity, a
+//!   hash that stands in this crate. The addresses are made here, of a
+//!   version that is three numbers and nothing else ([`Version`]); nothing a
+//!   server answers becomes an address or a path.
 //! - **Half of one never counts.** A copy is in use only once a mark stands
 //!   beside it, which is written last: after it arrived whole, was unpacked,
 //!   and started once.
@@ -23,7 +25,8 @@ pub use known::{Computer, Program};
 
 use aere_fetch::{Fetch, delete_folder, gone};
 use base64::Engine as _;
-use sha2::{Digest as _, Sha512};
+use known::Kind;
+use sha2::{Sha256, Sha512};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -209,7 +212,7 @@ impl Copies {
         .map_err(Error::from)
         .and_then(|()| {
             (job.heard)(Step::Unpacking);
-            check(&part, &sum, job)?;
+            check(&part, &sum, self.program.whose(), job)?;
             let done = self.put_in_place(version, &part, job);
             if done.is_err() {
                 let _ = self.delete(version);
@@ -235,8 +238,15 @@ impl Copies {
     fn put_in_place(&self, version: Version, part: &Path, job: &Job) -> Result<Copy, Error> {
         let folder = self.folder(version);
         fs::create_dir(&folder)?;
-        unpack::unpack(File::open(part)?, &folder, &unpack::LIMITS, job.stop)?;
         let program = folder.join(self.program.inside());
+        let file = File::open(part)?;
+        match self.program.kind() {
+            Kind::Package => unpack::unpack(file, &folder, &unpack::LIMITS, job.stop)?,
+            Kind::One { name } => {
+                unpack::one(file, name, &program, unpack::LIMITS.bytes, job.stop)?
+            }
+            Kind::Bare => unpack::bare(file, &program, unpack::LIMITS.bytes, job.stop)?,
+        }
         if !program.is_file() {
             return Err(Error::Damaged("the program isn't in it".into()));
         }
@@ -302,22 +312,40 @@ fn stopped(job: &Job) -> Result<(), Error> {
     }
 }
 
-/// Whether `file` is the one npm has.
-fn check(file: &Path, sum: &[u8; 64], job: &Job) -> Result<(), Error> {
+/// The hash a file has to have.
+pub(crate) enum Sum {
+    /// Its SHA-512, as npm says it.
+    Said([u8; 64]),
+    /// Its SHA-256 in hexadecimal, as it stands in this crate.
+    Known(&'static str),
+}
+
+/// Whether `file` is the one that was meant.
+fn check(file: &Path, sum: &Sum, whose: &str, job: &Job) -> Result<(), Error> {
+    let is_it = match sum {
+        Sum::Said(sum) => hash::<Sha512>(file, job)?[..] == sum[..],
+        Sum::Known(sum) => {
+            let is = hash::<Sha256>(file, job)?;
+            is.iter().map(|b| format!("{b:02x}")).collect::<String>() == **sum
+        }
+    };
+    match is_it {
+        true => Ok(()),
+        false => Err(Error::Damaged(format!("it isn't the file {whose} has"))),
+    }
+}
+
+fn hash<H: sha2::Digest>(file: &Path, job: &Job) -> Result<Vec<u8>, Error> {
     let mut file = File::open(file)?;
-    let mut is = Sha512::new();
+    let mut is = H::new();
     let mut some = vec![0; 256 * 1024];
     loop {
         stopped(job)?;
         match file.read(&mut some)? {
-            0 => break,
+            0 => return Ok(is.finalize().to_vec()),
             read => is.update(&some[..read]),
         }
     }
-    if is.finalize()[..] != sum[..] {
-        return Err(Error::Damaged("it isn't the file npm has".into()));
-    }
-    Ok(())
 }
 
 /// The bytes of npm's `sha512-…`.
@@ -325,4 +353,38 @@ fn sum_of(integrity: &str) -> Option<[u8; 64]> {
     let sum = integrity.strip_prefix("sha512-")?;
     let engine = base64::engine::general_purpose::STANDARD;
     engine.decode(sum).ok()?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nowhere;
+
+    impl Source for Nowhere {
+        fn text(&self, _: &str) -> Result<String, String> {
+            Err("nobody is asked".into())
+        }
+
+        fn file(&self, _: &str, _: u64) -> Result<Body, String> {
+            Err("nobody is asked".into())
+        }
+    }
+
+    #[test]
+    fn a_file_is_the_one_whose_hash_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agy");
+        let job = Job {
+            source: &Nowhere,
+            stop: &AtomicBool::new(false),
+            heard: &|_| {},
+            start: &|_| Ok(()),
+        };
+        let sum = Sum::Known("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        for (says, is_it) in [("abc", true), ("abd", false)] {
+            fs::write(&file, says).unwrap();
+            assert_eq!(check(&file, &sum, "Google", &job).is_ok(), is_it);
+        }
+    }
 }

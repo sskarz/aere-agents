@@ -415,6 +415,13 @@ pub enum AgentAction {
     },
     /// The code that the page gave the person.
     Code { code: crate::SecretString },
+    /// The way the person picked of [`AgentStep::Choosing`].
+    Pick { way: String },
+    /// Forget the account (`AgentAccount::id`), or the one there is.
+    SignOut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
     /// Stop what goes on, or take note of what failed.
     Cancel,
 }
@@ -452,6 +459,11 @@ pub enum AgentStep {
         #[serde(default)]
         takes_code: bool,
     },
+    /// The person picks how to sign in ([`AgentAction::Pick`]).
+    Choosing {
+        ways: Vec<crate::SignInWay>,
+    },
+    SigningOut,
     Failed {
         reason: String,
         /// Signing in failed, not setting it up.

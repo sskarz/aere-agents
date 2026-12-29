@@ -891,7 +891,10 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
-            Request::SetUpAgent { .. } => Err(forbidden("Setting up an agent")),
+            Request::SetUpAgent { .. } | Request::AgentAccounts { .. } => {
+                Err(forbidden("Setting up an agent"))
+            }
+            Request::ServiceKeys | Request::ChangeKeys { .. } => Err(forbidden("Handling keys")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }

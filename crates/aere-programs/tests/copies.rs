@@ -20,10 +20,6 @@ const LINUX: Computer = Computer {
 };
 const SAID: &str = "package/claude";
 
-fn claude() -> Program {
-    Program::of("claude", LINUX).unwrap()
-}
-
 fn version(text: &str) -> Version {
     Version::parse(text).unwrap()
 }
@@ -173,9 +169,14 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
+        Self::of("claude")
+    }
+
+    fn of(agent: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let program = Program::of(agent, LINUX).unwrap();
         Self {
-            copies: Copies::new(dir.path().join("claude"), claude()),
+            copies: Copies::new(dir.path().join("claude"), program),
             dir,
             stop: AtomicBool::new(false),
             stops_at: None,
@@ -301,14 +302,14 @@ fn every_computer_gets_its_own_program() {
     assert_eq!(
         at("opencode", "windows", "x86_64", false, true),
         is(
-            "opencode-windows-x64-baseline/-/opencode-windows-x64-baseline-1.2.3.tgz",
+            "@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-1.2.3.tgz",
             "package/bin/opencode.exe"
         )
     );
     assert_eq!(
         at("opencode", "linux", "x86_64", true, true),
         is(
-            "opencode-linux-x64-baseline-musl/-/opencode-linux-x64-baseline-musl-1.2.3.tgz",
+            "@opencode/cli-linux-x64-baseline-musl/-/cli-linux-x64-baseline-musl-1.2.3.tgz",
             "package/bin/opencode"
         )
     );
@@ -321,7 +322,7 @@ fn every_computer_gets_its_own_program() {
     );
     let codex = Program::of("codex", LINUX).unwrap();
     assert_eq!(
-        codex.about(version("1.2.3")),
+        codex.about(version("1.2.3")).unwrap(),
         "https://registry.npmjs.org/@openai/codex/1.2.3-linux-x64"
     );
     assert_eq!(Program::of("kiro", LINUX), None);
@@ -612,4 +613,58 @@ fn taken_away_nothing_is_left() {
     lab.copies.remove().unwrap();
     assert_eq!(lab.copies.current(), None);
     assert!(!lab.dir.path().join("claude").exists());
+}
+
+/// Google's, whose hash is known before anybody asks.
+#[test]
+fn antigravity_comes_from_google_and_is_only_what_it_was_when_it_was_looked_at() {
+    let at = |system, processor, is_musl| {
+        let computer = Computer {
+            system,
+            processor,
+            is_musl,
+            is_old: false,
+        };
+        let program = Program::of("antigravity", computer)?;
+        let address = program.address(version("1.5.32"));
+        let inside = program.inside().to_str().unwrap().to_owned();
+        assert_eq!(
+            (program.versions(), program.about(version("1.5.32"))),
+            (None, None)
+        );
+        Some((address, inside))
+    };
+    let google = "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
+    let is = |file: &str, inside: &str| {
+        Some((
+            format!("{google}1.5.32-6473668667244544/{file}"),
+            inside.into(),
+        ))
+    };
+    let mac = is("darwin-arm/cli_mac_arm64.tar.gz", "agy");
+    assert_eq!(at("macos", "aarch64", false), mac);
+    let windows = is("windows-x64/cli_windows_x64.exe", "agy.exe");
+    assert_eq!(at("windows", "x86_64", false), windows);
+    let linux = is("linux-x64/cli_linux_x64.tar.gz", "agy");
+    assert_eq!(at("linux", "x86_64", false), linux);
+    assert_eq!(at("linux", "x86_64", true), None, "it needs glibc");
+
+    let lab = Lab::of("antigravity");
+    let google = Shared::with(package(&[file("antigravity", b"another")]));
+    let refused = lab.set_up(&google).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "It arrived damaged: it isn't the file Google has."
+    );
+    assert!(lab.started.borrow().is_empty());
+    assert_eq!(lab.copies.current(), None);
+    assert!(lab.names().is_empty(), "nothing of it stays");
+    let google = google.0.lock().unwrap();
+    let asked: Vec<_> = google
+        .asked
+        .borrow()
+        .iter()
+        .map(|(a, _)| a.clone())
+        .collect();
+    assert_eq!(asked, [linux.unwrap().0], "npm has nothing to do with it");
 }

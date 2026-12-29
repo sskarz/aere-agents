@@ -19,6 +19,8 @@ use gpui_kit::{
 use loft_config::{Config, SettingValue};
 use loft_protocol::Request;
 
+mod agent_keys;
+pub(crate) mod agent_row;
 pub(crate) mod agents;
 mod appearance;
 mod browser;
@@ -244,7 +246,7 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     let Some(agent) = agents::AGENTS.iter().find(|(id, _)| *id == harness) else {
         return;
     };
-    in_open(cx, |v| v.agents.selected = agent.0);
+    in_open(cx, |v| v.agents.open = Some(agent.0));
 }
 
 /// The agents the settings window has a page for: (harness id, name).
@@ -1203,6 +1205,10 @@ impl SettingsView {
         if self.section != Section::Machines {
             // New ones may ask only while somebody looks at that page.
             self.machines = None;
+        }
+        if self.section != Section::Agents {
+            // What was typed there, a key maybe, goes with it.
+            self.leaves_agents();
         }
         match self.section {
             Section::Appearance => self.appearance(p, window, cx),

@@ -101,13 +101,14 @@ fn known_packages(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude" => &["@anthropic-ai/claude-code"],
         "codex" => &["@openai/codex"],
-        "opencode" => &["opencode-ai", "@opencode/cli"],
+        "opencode" => &["@opencode/cli", "opencode-ai"],
         "copilot" => &["@github/copilot"],
         _ => &[],
     }
 }
 
-/// The same for a program that Aere downloaded, which comes from npm too.
+/// The same for a program that Aere downloaded: the first of them. `None`: it
+/// isn't from npm, and brings itself up to date.
 pub(crate) fn own(harness: &str) -> Option<Install> {
     let package = known_packages(harness).first()?;
     Some(Install {
