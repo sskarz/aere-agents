@@ -2689,7 +2689,7 @@ impl Core {
                         let role = s.thread(&id)?.and_then(|thread| thread.role);
                         let after = role.map(|role| after_cut_off(s, &role, turn));
                         let goes_on = after.transpose()? == Some(AfterCutOff::Again);
-                        is_persons && !is_coordinator && !goes_on
+                        is_stopped || is_persons && !is_coordinator && !goes_on
                     }
                     Some(_) => is_persons || is_stopped,
                 })
@@ -2739,7 +2739,8 @@ impl Core {
 
     /// The person stopped it, and nobody wrote to it since.
     pub(crate) fn is_stopped(&self, id: &ThreadId) -> bool {
-        self.stopped_at(id).is_ok_and(|at| at.is_some())
+        // (Not known: then nothing goes on by itself either.)
+        self.stopped_at(id).map_or(true, |at| at.is_some())
     }
 
     /// A little later, for what is tried again soon.

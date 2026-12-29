@@ -747,6 +747,10 @@ impl ThreadActor {
         let level = label(thread_level(mode.level));
         self.set_harness(to.clone(), None, None, mode, |this| {
             this.has_left(&before, was);
+            // Nobody chooses: opened again, the thread doesn't take it for that.
+            if let Some(left) = &mut this.thread.left {
+                left.picked_at_ms = 0;
+            }
         })?;
         self.look.in_a_row += u8::from(by_itself);
         self.restart_session = true;

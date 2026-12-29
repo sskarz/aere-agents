@@ -3417,6 +3417,27 @@ async fn nothing_goes_on_at_the_reset_after_a_stop() {
     d.until(|t, _| t.limit.is_some()).await;
     assert!(!d.thread().limit.unwrap().resume);
     assert!(d.core.is_stopped(&d.thread));
+    d.core.resume_due(reset() + 60_000);
+    d.is_through().await;
+    d.turns(3).await;
+}
+
+/// Nor at the reset that was to come when it was stopped.
+#[tokio::test]
+async fn a_stop_before_it_starts_again_stops_the_reset_too() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.starts_again_after("background and a limit").await;
+    assert!(d.thread().limit.unwrap().resume);
+    d.stop().await;
+    d.heard("claude: ended").await;
+    assert!(!d.thread().limit.unwrap().resume);
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    d.turns(1).await;
 }
 
 /// Stopped while its agent was about to start again: that is a stop too.
@@ -3433,6 +3454,28 @@ async fn a_stop_before_it_starts_again_is_written_down() {
     d.turns(2).await;
     assert_eq!(d.thread().stopped_at_ms, None);
     assert!(!d.core.is_stopped(&d.thread));
+}
+
+/// Nor when it was just being looked up who else could go on.
+#[tokio::test]
+async fn a_stop_while_another_agent_is_looked_for_stops_the_reset_too() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |c| c.threads.resume_at_reset = true).await;
+    let shut = d.door.clone().acquire_owned().await.unwrap();
+    d.send("limit").await;
+    d.until(|_, _| d.core.plan_use.is_changing(&d.thread)).await;
+    assert!(d.thread().limit.unwrap().resume);
+    d.stop().await;
+    drop(shut);
+    d.until(|_, _| !d.core.is_busy()).await;
+    let now = d.thread();
+    assert_eq!(
+        (now.harness.as_str(), now.limit.unwrap().resume),
+        (CLAUDE, false)
+    );
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.turns(1).await;
 }
 
 /// What the next agent isn't to be sent without the person holds up nothing

@@ -246,14 +246,16 @@ fn notes_wait_until_there_is_a_chat() {
 fn notes_wait_for_other_threads_at_work_but_not_for_long() {
     let mut desk = Desk::with_threads(2);
     desk.report(1, "one");
-    desk.after(119);
+    desk.after(19);
     assert!(desk.told.is_empty());
     desk.after(1);
-    assert_eq!(desk.told.len(), 1, "two minutes are enough");
+    assert_eq!(desk.told.len(), 1, "twenty seconds are enough");
 
     let mut desk = Desk::with_threads(2);
     desk.report(1, "one");
-    desk.after(60);
+    desk.end(1, TurnEnd::Finished);
+    desk.after(10);
+    assert!(desk.told.is_empty());
     desk.say(2, "two");
     desk.end(2, TurnEnd::Finished);
     assert_eq!(desk.told.len(), 1, "nobody else is at work any more");
@@ -275,7 +277,8 @@ fn reports_that_keep_coming_do_not_put_the_message_off() {
             assert!(seconds < 600, "nothing is told");
         }
     }
-    assert!((120..=125).contains(&seconds), "{seconds}");
+    // The last of them first said something after 20 s.
+    assert!((40..=45).contains(&seconds), "{seconds}");
 }
 
 #[test]
@@ -284,7 +287,8 @@ fn a_thread_that_waits_for_its_turn_is_at_work() {
     desk.start(2);
     desk.hear(Event::TurnQueued { thread: id(2) });
     desk.report(1, "one");
-    desk.after(60);
+    desk.end(1, TurnEnd::Finished);
+    desk.after(10);
     assert!(desk.told.is_empty());
     desk.hear(Event::TurnUnqueued { thread: id(2) });
     assert_eq!(desk.told.len(), 1);
@@ -409,7 +413,7 @@ fn a_message_taken_back_does_not_end_a_turn() {
     desk.hear(Event::TurnQueued { thread: id(2) });
     desk.hear(Event::TurnUnqueued { thread: id(2) });
     desk.report(1, "one");
-    desk.after(20);
+    desk.after(19);
     assert!(desk.told.is_empty(), "t2 is still at work");
 }
 
@@ -680,7 +684,7 @@ fn an_artifact_does_not_hurry_its_thread() {
         card: artifact(1, "saved", 1),
     });
     desk.report(1, "one");
-    desk.after(119);
+    desk.after(19);
     assert!(desk.told.is_empty(), "t2 is still at work");
 }
 
@@ -840,8 +844,8 @@ fn nothing_rings_while_nothing_waits() {
     let mut desk = Desk::with_threads(3);
     assert_eq!(desk.inbox.wakes_at(), None);
     desk.report(1, "one");
-    assert!(desk.inbox.wakes_at() > Some(desk.now + Duration::from_secs(60)));
-    desk.after(120);
+    assert!(desk.inbox.wakes_at() > Some(desk.now + Duration::from_secs(10)));
+    desk.after(20);
     assert_eq!(desk.inbox.wakes_at(), None);
 }
 

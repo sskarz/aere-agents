@@ -2049,7 +2049,9 @@ impl ThreadActor {
     /// As after a turn that is stopped, nothing goes on alone, nor does
     /// another agent. Whether one was about to.
     fn nothing_goes_on(&mut self) -> CoreResult<bool> {
+        let agent = self.thread.harness.clone();
         let was_changing = self.stop_changing();
+        let was_given_back = self.thread.harness != agent;
         let was_choosing = self.is_choosing();
         if was_choosing && let Some(left) = &mut self.thread.left {
             let at = std::mem::take(&mut left.picked_at_ms);
@@ -2077,10 +2079,16 @@ impl ThreadActor {
             if was_waiting {
                 self.thread.limit = None;
             }
+            // Nor does it go on at a reset that is still to come. (An agent
+            // that has the chat back waits for its own, as before.)
+            let was_armed = !was_given_back && self.thread.limit.is_some_and(|limit| limit.resume);
+            if was_armed && let Some(limit) = &mut self.thread.limit {
+                limit.resume = false;
+            }
             self.thread.stopped_at_ms = Some(now_ms());
             match self.save_quietly() {
                 Ok(_) => {}
-                Err(err) if was_waiting => {
+                Err(err) if was_waiting || was_armed => {
                     // It isn't stopped until that is written down.
                     (self.thread.limit, self.thread.stopped_at_ms) = before;
                     return Err(err);
@@ -2093,6 +2101,9 @@ impl ThreadActor {
             if was_waiting {
                 (self.reset_waits, self.reset_again) = (false, None);
                 self.core.limit_changed(&self.thread.id, None);
+            }
+            if was_armed {
+                self.core.limit_changed(&self.thread.id, self.thread.limit);
             }
             self.core.line_stopped(&self.thread.id);
         }

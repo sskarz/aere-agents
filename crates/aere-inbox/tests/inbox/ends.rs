@@ -250,7 +250,7 @@ fn other_notes_wait_for_work_in_the_background() {
     let mut desk = in_background(false);
     desk.start(2);
     desk.report(2, "two");
-    desk.after(119);
+    desk.after(19);
     assert!(desk.told.is_empty());
     desk.after(1);
     assert_eq!(desk.told.len(), 1);
@@ -496,7 +496,7 @@ fn a_declined_plan_is_neither_urgent_nor_news() {
     let mut desk = Desk::with_threads(2);
     desk.hear(Event::Left);
     desk.end(1, TurnEnd::PlanDeclined);
-    desk.after(119);
+    desk.after(19);
     assert!(desk.told.is_empty());
     desk.after(1);
     let told = "showed its plan and the person declined it; it waits for the person";
