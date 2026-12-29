@@ -85,7 +85,8 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
             // Something it left running has it begin a turn by itself.
             "later" => {
                 let me = me.clone();
-                let how = match with {
+                let with = with.to_owned();
+                let how = match with.as_str() {
                     "fail" => TurnStatus::Failed,
                     _ => TurnStatus::Completed,
                 };
@@ -101,12 +102,17 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     .await;
                     let start = json!({ "agent": HAND, "title": "More", "task": "More", "pass_on": "none" });
                     let started = me.call("start_thread", start).await;
-                    me.ends(how);
+                    if with != "on" {
+                        me.ends(how);
+                    }
                     crate::lock(&me.log).heard.push(started.text);
                 });
                 std::future::pending::<()>().await;
             }
             "limit" => {
+                while crate::lock(&me.log).holds {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
                 me.events
                     .send(HarnessEvent::LimitReached(loft_harness::LimitHit {
                         resets_at_ms: Some(loft_store::now_ms() + 3_600_000),
@@ -1780,6 +1786,26 @@ async fn an_answer_waits_for_a_program_that_doesnt_start() {
     .await;
 }
 
+impl Lead {
+    async fn stops(&self, thread: &ThreadId) {
+        let stop = Request::Interrupt {
+            thread_id: thread.clone(),
+        };
+        self.core().handle(stop).await.unwrap();
+        until("it is stopped", || self.is_free(thread)).await;
+    }
+
+    /// Its agent asks the person, and they answer.
+    async fn answers(&self, thread: &ThreadId, text: &str) {
+        let (_key, agent) = crate::tests::agent_of(self.core(), thread);
+        let ask = json!({ "question": "Oak or pine?" });
+        let asked = call(self.core(), &agent, "ask_person", ask).await;
+        assert!(!asked.is_error, "{}", asked.text);
+        let words = CardPress::Words { text: text.into() };
+        assert!(self.press(thread, words).await);
+    }
+}
+
 /// The person's words for the first of two questions, which closes as `gone`
 /// says before they get there.
 async fn too_late(lead: &Lead, gone: impl Fn(ThreadId, RequestId) -> Request) -> ThreadId {
@@ -1878,6 +1904,109 @@ async fn an_agent_does_not_send_what_the_person_said_before_they_stopped_it() {
     let lead = lead.again().await;
     tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
     assert_eq!(lead.waiting(&thread).len(), 3);
+    assert_eq!(lead.turns(&thread).len(), 1);
+}
+
+/// What the agent left running wakes it after the person stopped it: that
+/// isn't their word either, however that turn ends.
+#[tokio::test]
+async fn a_turn_the_agent_begins_by_itself_does_not_bring_on_what_was_stopped() {
+    for (task, words) in [
+        ("do: later", "typed"),
+        ("do: later", "answered"),
+        ("do: later fail", "answered"),
+    ] {
+        let lead = Lead::with(rest, obey).await;
+        lead.log(|log| log.holds = true);
+        lead.person_writes("Begin.").await;
+        let thread = lead.thread(task).await.id;
+        until("it works", || lead.log(|log| log.heard.len() > 1)).await;
+        if words == "typed" {
+            let enqueue = Request::Enqueue {
+                thread_id: thread.clone(),
+                text: "Oak".into(),
+                attachments: vec![],
+                answers: None,
+            };
+            lead.core().handle(enqueue).await.unwrap();
+        } else {
+            lead.answers(&thread, "Oak").await;
+        }
+        until("it waits", || lead.waiting(&thread).len() == 1).await;
+        lead.stops(&thread).await;
+        lead.log(|log| log.holds = false);
+        let own_ended = || lead.turns(&thread).len() == 2 && lead.is_free(&thread);
+        until("its own turn ended", own_ended).await;
+        let more = json!({ "thread": "t1", "text": "More." });
+        let told = lead.call("message_thread", more).await;
+        assert!(!told.is_error, "{}", told.text);
+        let lead = lead.again().await;
+        tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+        let waiting = lead.waiting(&thread);
+        assert_eq!(waiting.len(), 2, "{task}, {words}: {waiting:?}");
+        assert_eq!(lead.turns(&thread).len(), 2, "{task}, {words}");
+        // They go on: then it all does.
+        let send = Request::SendMessage {
+            thread_id: thread.clone(),
+            text: "Go on.".into(),
+            attachments: vec![],
+        };
+        lead.core().handle(send).await.unwrap();
+        until("all went", || lead.waiting(&thread).is_empty()).await;
+        until("it is done", || lead.is_free(&thread)).await;
+        assert_eq!(lead.turns(&thread).len(), 5, "{task}, {words}");
+    }
+}
+
+/// Nor does the engine's end in the middle of such a turn.
+#[tokio::test]
+async fn a_cut_off_turn_of_its_own_does_not_bring_on_what_was_stopped() {
+    let lead = Lead::with(rest, obey).await;
+    lead.log(|log| log.holds = true);
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("do: later on").await.id;
+    until("it works", || lead.log(|log| log.heard.len() > 1)).await;
+    let more = json!({ "thread": "t1", "text": "More." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    until("it waits", || lead.waiting(&thread).len() == 1).await;
+    lead.stops(&thread).await;
+    lead.log(|log| log.holds = false);
+    until("its own turn runs", || lead.turns(&thread).len() == 2).await;
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 1);
+    assert_eq!(lead.turns(&thread).len(), 2);
+}
+
+/// Stopped while no turn ran, but it was about to go on.
+#[tokio::test]
+async fn what_is_stopped_between_turns_waits_too() {
+    let lead = Lead::with(rest, obey).await;
+    lead.log(|log| log.holds = true);
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("do: limit").await.id;
+    until("it works", || lead.log(|log| log.heard.len() > 1)).await;
+    lead.answers(&thread, "Oak").await;
+    until("it waits", || lead.waiting(&thread).len() == 1).await;
+    lead.log(|log| log.holds = false);
+    until("it stopped", || {
+        let is = lead.core().load_thread(&thread).unwrap();
+        is.limit.is_some() && lead.is_free(&thread)
+    })
+    .await;
+    // As `nothing_goes_on` writes it down.
+    lead.core().stop_thread_actor(&thread).await.unwrap();
+    let mut is = lead.core().load_thread(&thread).unwrap();
+    is.stopped_at_ms = Some(loft_store::now_ms());
+    let stopped = Event::ThreadUpdated { thread: is };
+    lead.core().commit(vec![stopped]).unwrap();
+    let more = json!({ "thread": "t1", "text": "More." });
+    let told = lead.call("message_thread", more).await;
+    assert!(!told.is_error, "{}", told.text);
+    let lead = lead.again().await;
+    tokio::time::sleep(Duration::from_secs(150) / SPEED).await;
+    assert_eq!(lead.waiting(&thread).len(), 2);
     assert_eq!(lead.turns(&thread).len(), 1);
 }
 
