@@ -1,13 +1,14 @@
 //! One chat as the engine has it, and as a device sees it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use aere_wire::{
     Card, CardKind, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool,
 };
 use loft_protocol::{
-    ChatUse, Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
-    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
+    ChatUse, DecisionKind, Delta, Event, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
+    NoticeLevel, QueuedMessage, RequestKind, RequestStatus, RuntimeRequest, Snapshot, Thread,
+    ThreadStatus, Turn, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -32,6 +33,8 @@ pub(crate) struct LiveChat {
     /// Of the last turn whose agent said what it used.
     used: Option<Turn>,
     items: BTreeMap<u64, Item>,
+    /// The questions that the person answered, by the step that asked them.
+    answered: HashMap<ItemId, RuntimeRequest>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
     /// The newest entries as they were sent last.
@@ -72,6 +75,7 @@ impl LiveChat {
             seq,
             turn: None,
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
+            answered: HashMap::new(),
             queue,
             is_cut: older,
             lines: Vec::new(),
@@ -79,6 +83,9 @@ impl LiveChat {
         };
         for turn in turns {
             chat.hear_turn(turn);
+        }
+        for request in &requests {
+            chat.hear_answer(request);
         }
         chat.trim();
         Some((chat, requests))
@@ -92,6 +99,33 @@ impl LiveChat {
             self.used = None;
         }
         self.turn = Some(turn);
+    }
+
+    /// Whether it changed something. Not a question that nobody answered before its turn was over.
+    fn hear_answer(&mut self, request: &RuntimeRequest) -> bool {
+        let is_answered = request.kind == RequestKind::Question
+            && !request.is_ask_person()
+            && request.status == RequestStatus::Resolved
+            && (request.decision).is_some_and(|how| how != DecisionKind::DenyAndStop);
+        let Some(id) = &request.item_id else {
+            return false;
+        };
+        // (An answer that its agent never got is taken back.)
+        if !is_answered && self.answered.remove(id).is_none() {
+            return false;
+        }
+        let steps = self.items.values().rev();
+        let step = steps
+            .filter(|item| steps::is_step(item))
+            .find(|item| item.id == *id);
+        let Some(ordinal) = step.map(|item| item.ordinal) else {
+            return false;
+        };
+        if is_answered {
+            self.answered.insert(id.clone(), request.clone());
+        }
+        self.has_changed(ordinal);
+        true
     }
 
     /// Whether the snapshot, or what was heard since, had it already.
@@ -128,6 +162,7 @@ impl LiveChat {
                 self.trim();
             }
             Event::QueueUpdated { queue, .. } => self.queue.clone_from(queue),
+            Event::RequestUpdated { request } => return self.hear_answer(request),
             _ => return false,
         }
         true
@@ -170,7 +205,9 @@ impl LiveChat {
             return;
         }
         while self.items.len() > KEPT_ITEMS {
-            self.items.pop_first();
+            if let Some((_, item)) = self.items.pop_first() {
+                self.answered.remove(&item.id);
+            }
         }
         self.is_cut = true;
         let first = self.items.first_key_value().map(|(ordinal, _)| *ordinal);
@@ -313,9 +350,10 @@ impl LiveChat {
         let same = self.lines.partition_point(|line| line.last < from);
         // A row of steps before it may go on with this one.
         let mut next = self.items.range(from..).map(|(_, item)| item);
-        let is_step = next.find(|item| is_seen(item)).is_some_and(steps::is_step);
+        let is_step = |item: &Item| steps::is_step(item) && !self.answered.contains_key(&item.id);
+        let goes_on = next.find(|item| is_seen(item)).is_some_and(is_step);
         self.lines
-            .truncate(same.saturating_sub(usize::from(is_step)));
+            .truncate(same.saturating_sub(usize::from(goes_on)));
         let from = self.lines.last().map_or(0, |line| line.last + 1);
         // Each is one item, or steps one after the other.
         let mut lines: Vec<Vec<&Item>> = Vec::new();
@@ -323,18 +361,19 @@ impl LiveChat {
             if !is_seen(item) {
                 continue;
             }
-            let is_step = steps::is_step(item);
             match lines.last_mut() {
-                Some(line) if is_step && steps::is_step(line[0]) => line.push(item),
+                Some(line) if is_step(item) && is_step(line[0]) => line.push(item),
                 _ => lines.push(vec![item]),
             }
         }
         let new = lines.len().saturating_sub(MAX_ENTRIES);
         let agent = agent_name(self.thread.harness.as_str());
         self.lines.extend(lines[new..].iter().map(|line| {
-            let entry = match line[0] {
-                step if steps::is_step(step) => steps::activity(place(step), line),
-                item => steps::answered(place(item), item, &agent).unwrap_or_else(|| entry(item)),
+            let (item, place) = (line[0], place(line[0]));
+            let entry = match self.answered.get(&item.id) {
+                Some(request) => steps::answered(place, request, &agent),
+                None if steps::is_step(item) => steps::activity(place, line),
+                None => entry(item),
             }
             .fitted();
             Line {

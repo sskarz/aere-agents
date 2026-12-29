@@ -5,10 +5,32 @@
 use super::*;
 use loft_protocol::{Folding, Item};
 
+/// Ten minutes in six seconds: no thread here works that long, however busy the computer is.
+const SLOWER: u32 = SPEED / 10;
+
+/// Its third turn ends with `last`.
+fn ends_with<'a>(me: &'a Working, last: &'static str) -> Doing<'a> {
+    Box::pin(async move {
+        let nth = me.mind(|m| {
+            m.tries += 1;
+            m.tries
+        });
+        if nth == 3 { last } else { "Done." }.to_owned()
+    })
+}
+
+fn breaks(me: &Working, _: String) -> Doing<'_> {
+    ends_with(me, FAILS)
+}
+
+fn is_silent(me: &Working, _: String) -> Doing<'_> {
+    ends_with(me, "")
+}
+
 /// Looks at its list when it is told of a thread, and waits before it answers as long as it is told to.
 fn looks(me: &Working, message: String) -> Doing<'_> {
     Box::pin(async move {
-        if message.contains("Thread update") {
+        if message.contains("Oak is best.") {
             me.call("list_threads", json!({})).await;
             while crate::lock(&me.log).holds {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -19,6 +41,59 @@ fn looks(me: &Working, message: String) -> Doing<'_> {
 }
 
 impl Lead {
+    async fn slower(lead: Script) -> Self {
+        let mut machine = Machine::new(lead, obey);
+        machine.speed = SLOWER;
+        let lead = Self::on(machine).await;
+        lead.person_writes("Begin.").await;
+        lead.rests(&lead.chat).await;
+        lead
+    }
+
+    /// One of its threads is done, another works. The coordinator said what it makes of that, and it is folded.
+    async fn with_a_folded_answer() -> (Self, ThreadId) {
+        Self::folded_by(obey).await
+    }
+
+    /// The turn that would have told that all of them are done failed.
+    async fn that_failed_to_tell() -> Self {
+        let (lead, _) = Self::folded_by(breaks).await;
+        lead.log(|log| log.holds = false);
+        let is_failed = || lead.newest_turn().status == TurnStatus::Failed;
+        until("it fails", is_failed).await;
+        assert_eq!(lead.marks(), [true, false]);
+        lead
+    }
+
+    fn newest_turn(&self) -> loft_protocol::Turn {
+        self.turns(&self.chat).pop().unwrap()
+    }
+
+    async fn folded_by(lead: Script) -> (Self, ThreadId) {
+        let lead = Self::slower(lead).await;
+        lead.log(|log| log.holds = true);
+        let waits = lead.thread("do: wait").await.id;
+        lead.thread("do: report Oak is best.").await;
+        lead.told_of("Oak is best.").await;
+        assert_eq!(
+            (lead.marks(), lead.folded_and_shown()),
+            (vec![true], (1, 1))
+        );
+        (lead, waits)
+    }
+
+    /// Without a word from the thread.
+    async fn archives(&self, thread_id: ThreadId) {
+        let force = true;
+        let archive = Request::ArchiveThread { thread_id, force };
+        self.core().handle(archive).await.unwrap();
+    }
+
+    /// Long enough for news to get to the coordinator.
+    async fn a_minute(&self) {
+        tokio::time::sleep(Duration::from_secs(60) / SLOWER).await;
+    }
+
     fn items(&self) -> Vec<Item> {
         self.core().with_store(|s| s.items(&self.chat)).unwrap()
     }
@@ -36,7 +111,7 @@ impl Lead {
     }
 
     /// How many of the coordinator's answers are folded, and how many show.
-    fn answers(&self) -> (usize, usize) {
+    fn folded_and_shown(&self) -> (usize, usize) {
         let mut folding = Folding::default();
         let items = self.items();
         let answers = items.iter().filter_map(|item| {
@@ -59,29 +134,20 @@ impl Lead {
 /// What the coordinator writes while another thread works is folded, and what it writes when all are done isn't.
 #[tokio::test]
 async fn only_the_answer_to_the_last_of_them_shows() {
-    let lead = Lead::new(obey).await;
-    lead.person_writes("Begin.").await;
-    lead.rests(&lead.chat).await;
-    lead.log(|log| log.holds = true);
-    lead.thread("do: wait").await;
-    lead.thread("do: report Oak is best.").await;
-    lead.told_of("Oak is best.").await;
-    assert_eq!((lead.marks(), lead.answers()), (vec![true], (1, 1)));
-
+    let (lead, _) = Lead::with_a_folded_answer().await;
     let lead = lead.again().await;
     assert_eq!(lead.marks(), [true], "it is kept");
     lead.log(|log| log.holds = false);
     until("it is told of the other", || lead.marks().len() == 2).await;
     lead.rests(&lead.chat).await;
-    assert_eq!((lead.marks(), lead.answers()), (vec![true, false], (1, 2)));
+    let shows = (lead.marks(), lead.folded_and_shown());
+    assert_eq!(shows, (vec![true, false], (1, 2)));
 }
 
 /// It was at work on news that is folded when the engine ended: what it goes on with is folded too.
 #[tokio::test]
 async fn a_folded_answer_that_was_cut_off_stays_folded() {
-    let lead = Lead::with(looks, obey).await;
-    lead.person_writes("Begin.").await;
-    lead.rests(&lead.chat).await;
+    let lead = Lead::slower(looks).await;
     lead.log(|log| log.holds = true);
     lead.thread("do: wait").await;
     lead.thread("do: report Oak is best.").await;
@@ -97,26 +163,70 @@ async fn a_folded_answer_that_was_cut_off_stays_folded() {
 /// The last thread goes with nothing to say: what the coordinator wrote last stands in the chat, and it isn't asked again.
 #[tokio::test]
 async fn nothing_more_to_say_unfolds_what_was_said_last() {
-    let lead = Lead::new(obey).await;
-    lead.person_writes("Begin.").await;
-    lead.rests(&lead.chat).await;
-    lead.log(|log| log.holds = true);
-    let waits = lead.thread("do: wait").await.id;
-    lead.thread("do: report Oak is best.").await;
-    lead.told_of("Oak is best.").await;
-    assert_eq!(lead.answers(), (1, 1));
+    let (lead, waits) = Lead::with_a_folded_answer().await;
     let turns = lead.turns(&lead.chat).len();
-    let archive = Request::ArchiveThread {
-        thread_id: waits,
-        force: true,
-    };
-    lead.core().handle(archive).await.unwrap();
+    lead.archives(waits).await;
     until("it shows", || lead.marks() == [false]).await;
-    assert_eq!(lead.answers(), (0, 2));
+    assert_eq!(lead.folded_and_shown(), (0, 2));
     let lead = lead.again().await;
-    tokio::time::sleep(Duration::from_secs(60) / SPEED).await;
-    assert_eq!(lead.answers(), (0, 2));
+    lead.a_minute().await;
+    assert_eq!(lead.folded_and_shown(), (0, 2));
     assert_eq!(lead.turns(&lead.chat).len(), turns);
+}
+
+/// It said nothing to the news after that. That is no reason to fold what it says next.
+#[tokio::test]
+async fn what_unfolds_leaves_nothing_folded_after_it() {
+    let (lead, waits) = Lead::folded_by(is_silent).await;
+    lead.thread("do: report Pine is cheaper.").await;
+    lead.told_of("Pine is cheaper.").await;
+    assert_eq!(lead.marks(), [true, true]);
+    lead.archives(waits).await;
+    until("it shows", || lead.marks() == [false, false]).await;
+    assert!(!Folding::after(&lead.items()));
+}
+
+/// What it says when the person has it try again is what it would have said: it isn't told a second time.
+#[tokio::test]
+async fn a_turn_that_is_tried_again_says_it_once() {
+    let lead = Lead::that_failed_to_tell().await;
+    let retry = Request::RetryTurn {
+        thread_id: lead.chat.clone(),
+        turn_id: lead.newest_turn().id,
+    };
+    lead.core().handle(retry).await.unwrap();
+    lead.rests(&lead.chat).await;
+    assert_eq!(lead.newest_turn().status, TurnStatus::Completed);
+    lead.a_minute().await;
+    assert_eq!(lead.marks(), [true, false, false]);
+}
+
+/// The chat that comes back is owed what it was, and the empty one that stood there meanwhile takes nothing of it along.
+#[tokio::test]
+async fn a_chat_that_was_deleted_and_came_back_still_shows_it() {
+    let (lead, waits) = Lead::with_a_folded_answer().await;
+    let deletion = lead.doom(lead.its_chat()).await;
+    lead.undo(&deletion).await.unwrap();
+    assert_eq!(lead.coordinator(), lead.chat);
+    lead.archives(waits).await;
+    until("it shows", || lead.marks() == [false]).await;
+}
+
+/// A new chat owes nobody what the one before was asked.
+#[tokio::test]
+async fn a_new_chat_isnt_asked_for_what_the_old_one_owed() {
+    let lead = Lead::that_failed_to_tell().await;
+    lead.doom(lead.its_chat()).await;
+    lead.gone().await;
+    let new = lead.coordinator();
+    assert_ne!(new, lead.chat);
+    lead.a_minute().await;
+    assert_eq!(lead.turns(&new).len(), 0);
+    // It is told of the next as any chat is.
+    let thread = newest_thread(lead.core(), &lead.project).id;
+    lead.person(&thread, "do: report Pine is cheaper.").await;
+    let hears = || updates(lead.core(), &new).contains("Pine is cheaper.");
+    until("it is told", hears).await;
 }
 
 /// A thread that can't go on isn't done, whatever else its report says. The person sees it at once, and is called when they are away.

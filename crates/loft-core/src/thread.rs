@@ -2164,29 +2164,17 @@ impl ThreadActor {
 
     fn unfold(&mut self, step: StepDone) -> CoreResult<Response> {
         let items = self.core.with_store(|s| s.items(&self.thread.id))?;
-        let newest = loft_protocol::newest_folded(&items).cloned();
-        let mut events = Vec::new();
-        if let Some(item) = newest.and_then(|id| items.into_iter().find(|item| item.id == id))
-            && let ItemBody::UserMessage {
-                text, attachments, ..
-            } = item.body
-        {
-            let from = Some(MessageFrom::Updates {
-                folds_answer: false,
-            });
-            events.push(Event::ItemUpserted {
-                item: Item {
-                    body: ItemBody::UserMessage {
-                        text,
-                        attachments,
-                        from,
-                    },
-                    updated_at_ms: now_ms(),
-                    ..item
-                },
-            });
-        }
-        self.core.commit_step(events, Some(step))?;
+        let marked = loft_protocol::to_unfold(&items);
+        let unmarked = marked.into_iter().filter_map(|id| {
+            let mut item = items.iter().find(|item| item.id == *id)?.clone();
+            if let ItemBody::UserMessage { from, .. } = &mut item.body {
+                let folds_answer = false;
+                *from = Some(MessageFrom::Updates { folds_answer });
+            }
+            item.updated_at_ms = now_ms();
+            Some(Event::ItemUpserted { item })
+        });
+        self.core.commit_step(unmarked.collect(), Some(step))?;
         Ok(Response::Ok)
     }
 

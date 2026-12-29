@@ -2,6 +2,7 @@
 //! What the person answered to an agent's questions stays in the chat: "You answered Codex", then each question's topic with its answer.
 //! A press folds it to its first line.
 
+use super::answer_in_output;
 use super::run::split_recommended;
 use super::sheet::{Paint, points, without_marks};
 use crate::command_text::words_on_a_line;
@@ -14,9 +15,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
-use loft_protocol::{
-    DecisionKind, Item, ItemBody, Question, RequestStatus, RuntimeRequest, answer_in_output,
-};
+use loft_protocol::{DecisionKind, Item, ItemBody, Question, RequestStatus, RuntimeRequest};
 
 /// Longer topics stand above their answers.
 const SHORT_TOPIC: usize = 40;

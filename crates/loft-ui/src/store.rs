@@ -117,6 +117,9 @@ pub(crate) fn folded_words(
     let mut folding = loft_protocol::Folding::default();
     folding.takes(news);
     // (This is asked with every frame: only what came after it is looked at.)
+    if !folding.is_on() {
+        return None;
+    }
     let from = items.iter().rposition(|item| item.id == news.id)? + 1;
     let mut under = Vec::new();
     for (ix, item) in items.iter().enumerate().skip(from) {
@@ -5416,7 +5419,11 @@ impl ThreadState {
             })
         };
         // One that is folded shows with its news.
-        row(ix).or_else(|| row(folded_into(&model.items)[ix]?))
+        row(ix).or_else(|| {
+            let news = model.items[..=ix].iter().rposition(is_said)?;
+            folded_into(&model.items[news..=ix])[ix - news]?;
+            row(news)
+        })
     }
 
     fn rebuild_rows(&mut self) -> Vec<Row> {
@@ -5460,7 +5467,15 @@ impl ThreadState {
                 .as_ref()
                 .and_then(|id| model.turns.iter().position(|t| &t.id == id));
             let Some(turn_ix) = turn_ix else {
-                push_runs(&mut rows, items, run);
+                // (What another machine tells of a turn that is over.)
+                let shown = |i: &usize| {
+                    let is_error = matches!(items[*i].body, ItemBody::Error { .. });
+                    !is_folded(*i)
+                        || is_error
+                        || !shown_when_folded(items, &[*i], |_| false).is_empty()
+                };
+                let run: Vec<usize> = run.iter().copied().filter(shown).collect();
+                push_runs(&mut rows, items, &run);
                 continue;
             };
             let turn = &model.turns[turn_ix];

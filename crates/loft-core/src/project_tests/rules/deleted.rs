@@ -16,7 +16,7 @@ impl Lead {
     }
 
     /// As a window does it: it asks again if something began meanwhile.
-    async fn doom(&self, what: Doomed) -> Deletion {
+    pub(super) async fn doom(&self, what: Doomed) -> Deletion {
         let mut told = Loses::default();
         let tries = async {
             loop {
@@ -30,13 +30,13 @@ impl Lead {
         tokio::time::timeout(HUNG, tries).await.expect("it goes")
     }
 
-    fn its_chat(&self) -> Doomed {
+    pub(super) fn its_chat(&self) -> Doomed {
         Doomed::Coordinator {
             project_id: self.project.clone(),
         }
     }
 
-    async fn undo(&self, deletion: &Deletion) -> Result<(), ErrorCode> {
+    pub(super) async fn undo(&self, deletion: &Deletion) -> Result<(), ErrorCode> {
         let undo = Request::UndoDelete {
             id: deletion.id.clone(),
         };
@@ -45,7 +45,7 @@ impl Lead {
     }
 
     /// The one that is in the list.
-    fn coordinator(&self) -> ThreadId {
+    pub(super) fn coordinator(&self) -> ThreadId {
         self.core().coordinator_of(&self.project).expect("one")
     }
 
@@ -61,7 +61,7 @@ impl Lead {
         cards.count()
     }
 
-    async fn gone(&self) {
+    pub(super) async fn gone(&self) {
         let done = self.core().finish_deletions(&self.project, None);
         tokio::time::timeout(HUNG, done).await.expect("it ends");
     }

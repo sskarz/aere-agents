@@ -257,13 +257,11 @@ impl Run {
                 let words = chat.iter().rposition(|line| *line == Line::Words);
                 let words = words.expect("something was written");
                 let note = chat[..words].iter().rposition(|line| *line != Line::Words);
+                let note = note.expect("a message");
                 let folded = Line::Note { folds: true };
-                assert_eq!(
-                    chat[note.expect("a message")],
-                    folded,
-                    "it was seen already"
-                );
-                chat[note.expect("a message")] = Line::Note { folds: false };
+                assert_eq!(chat[note], folded, "it was seen already");
+                let later = chat[note..].iter_mut().filter(|line| **line == folded);
+                later.for_each(|line| *line = Line::Note { folds: false });
                 self.unfolded += 1;
             }
             Do::Answer { request, .. } => {

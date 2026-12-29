@@ -27,7 +27,7 @@ use aere_tools::answer::Sender;
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
 use loft_protocol::{
     ALLOW_HERE, Allowed, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope,
-    Folding, HarnessId, ItemBody, ItemId, ItemStatus, MessageFrom, NOT_HERE, NoticeLevel,
+    Folding, HarnessId, Item, ItemBody, ItemId, ItemStatus, MessageFrom, NOT_HERE, NoticeLevel,
     ProjectId, Question, QuestionAnswer, QueuedMessage, RequestId, RequestKind, RequestReply,
     RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadId, ThreadRole, ThreadStatus,
     Turn, TurnId, TurnStatus, Writer,
@@ -301,6 +301,13 @@ fn its_chat(chats: &HashMap<ThreadId, Known>, project: &ProjectId) -> Option<Thr
         .iter()
         .filter(|(_, known)| known.is_coordinator && !known.is_aside && known.project == *project);
     its.next().map(|(id, _)| id.clone())
+}
+
+/// Whether the agent itself, and none of its helpers, finished a message.
+fn is_said(item: &Item) -> bool {
+    matches!(item.body, ItemBody::AssistantMessage { .. })
+        && item.status != ItemStatus::InProgress
+        && item.parent_id.is_none()
 }
 
 /// When the person stopped the thread, if they and no agent wrote to it since.
@@ -907,13 +914,17 @@ impl State {
     }
 
     /// What has to be put back if `events` can't be written down. The words
-    /// and steps of an agent at work come all the time, and need nothing.
+    /// and steps of an agent at work come all the time, and need nothing, but
+    /// for what a coordinator said.
     fn before(&self, events: &[Event]) -> Undo {
         let mut undo = Undo::default();
         for event in events {
             let (thread, project) = match event {
                 Event::ItemUpserted { item }
-                    if !matches!(item.body, ItemBody::UserMessage { .. }) =>
+                    if !matches!(item.body, ItemBody::UserMessage { .. })
+                        && !(is_said(item)
+                            && (self.chats.get(&item.thread_id))
+                                .is_some_and(|known| known.is_coordinator)) =>
                 {
                     continue;
                 }
@@ -1087,12 +1098,21 @@ impl State {
         };
         self.on_screen.remove(id);
         self.talk.forget(known.id);
+        let chats = self.chats.values();
+        // The other of the two while one can still be had back: the empty one
+        // that took its place goes when it is.
+        let has_other = known.is_coordinator
+            && !known.is_aside
+            && (chats.clone()).any(|one| one.is_coordinator && one.project == known.project);
         if let Some(home) = self.homes.get_mut(&known.project) {
             if known.is_aside {
                 home.rests = HomeRests::No;
+                home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
             } else if known.is_coordinator {
                 home.coordinator = its_chat(&self.chats, &known.project);
-                home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
+                if !has_other {
+                    home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
+                }
             } else {
                 home.inbox
                     .hear(now, aere_inbox::Event::Deleted { thread: known.id });
@@ -1250,16 +1270,18 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
                     Some(MessageFrom::OtherProject { .. }) => {
                         home.inbox.hear(now, aere_inbox::Event::OtherProjectWrote);
                     }
-                    // Part of what was asked before.
-                    Some(MessageFrom::Updates { .. }) => {}
+                    // Part of what was asked before. It may be the one that
+                    // its turn failed with.
+                    Some(MessageFrom::Updates { .. }) => {
+                        home.inbox.hear(now, aere_inbox::Event::CoordinatorGoesOn);
+                    }
                     Some(_) => {
                         home.inbox.hear(now, aere_inbox::Event::MessageCame);
                     }
                 }
             }
             if let ItemBody::AssistantMessage { text } = &item.body
-                && item.status != ItemStatus::InProgress
-                && item.parent_id.is_none()
+                && is_said(item)
                 && item.turn_id.is_some()
                 && item.turn_id == known.turn
             {

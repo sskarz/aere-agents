@@ -970,8 +970,27 @@ fn format_ttl(seconds: u64) -> String {
     }
 }
 
+/// The answer to `question` in Claude's `AskUserQuestion` result text
+/// (`"question"="answer"`).
+fn answer_in_output(output: &str, question: &str) -> Option<String> {
+    let key = format!("\"{question}\"=\"");
+    let at = output.find(&key)? + key.len();
+    let rest = &output[at..];
+    Some(rest[..rest.find('"')?].to_owned())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn answers_are_read_from_claude_results() {
+        let out = r#"User has answered your questions: "Which DB?"="SQLite", "Extras?"="Tests, Docs". You can now continue."#;
+        assert_eq!(
+            super::answer_in_output(out, "Extras?").as_deref(),
+            Some("Tests, Docs")
+        );
+        assert_eq!(super::answer_in_output(out, "Nope?"), None);
+    }
+
     #[test]
     fn format_ttl_reads_clearly() {
         assert_eq!(super::format_ttl(30), "30 sec");

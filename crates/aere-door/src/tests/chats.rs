@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use aere_wire::{Chat, Event, Stream};
 use loft_protocol::{
-    Delta, DeltaChannel, Event as EngineEvent, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
-    NoticeLevel, QueuedMessage, Request, RequestKind, RequestReply, ThreadId, ToolKind, TurnStatus,
+    DecisionKind, Delta, DeltaChannel, Event as EngineEvent, Item, ItemBody, ItemId, ItemStatus,
+    MessageFrom, NoticeLevel, QuestionAnswer, QueuedMessage, Request, RequestKind, RequestReply,
+    RequestStatus, RuntimeRequest, ThreadId, ToolKind, TurnStatus,
 };
 use serde_json::json;
 
@@ -13,6 +14,7 @@ use super::devices::{asked, send, watch};
 use super::fake::{CHAT, PROJECT, item, request, thread, turn};
 use super::room::Room;
 
+const REQUEST: &str = "a3b0c1d2-1111-4222-8333-444455556666";
 const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn tool(id: &str, ordinal: u64, kind: ToolKind, input: serde_json::Value) -> Item {
@@ -645,12 +647,7 @@ async fn news_whose_answer_is_folded_says_so_until_it_isnt() {
         entries.map(|entry| entry.folds_answer).collect()
     };
     let mut hears = async |room: &mut Room| {
-        room.wait(Duration::from_secs(1)).await;
-        for event in room.events(conn) {
-            if let Event::Changed { change } = event {
-                assert!(chat.apply(&change), "it fits");
-            }
-        }
+        follow(room, conn, &mut chat).await;
         marks(&chat)
     };
     assert_eq!(hears(&mut room).await, [Some(true), None]);
@@ -660,106 +657,133 @@ async fn news_whose_answer_is_folded_says_so_until_it_isnt() {
     assert_eq!(marks(&seen(&mut room, conn).await), [None, None]);
 }
 
-/// A phone ends the fold at the card that says what the person answered.
-#[tokio::test]
-async fn an_answered_question_is_a_card() {
-    let asks = |status, output: Option<&str>, is_error| {
-        let mut asks = tool("asks", 2, ToolKind::Other, json!({}));
-        let questions = json!({"questions": [
-            {"question": "Which DB?", "header": "DB", "options": []},
-            {"question": "Any extras?", "options": []},
-        ]});
-        if let ItemBody::ToolCall {
-            tool,
-            input,
-            output: said,
-            is_error: failed,
-            ..
-        } = &mut asks.body
-        {
-            (*tool, *input) = ("AskUserQuestion".into(), questions);
-            (*said, *failed) = (output.map(Into::into), is_error);
+/// What a phone that has the chat open makes of what it is sent.
+async fn follow(room: &mut Room, conn: u64, chat: &mut Chat) {
+    room.settle().await;
+    room.wait(SECOND).await;
+    for event in room.events(conn) {
+        match event {
+            Event::Changed { change } => assert!(chat.apply(&change), "it fits"),
+            Event::Chat { chat: whole } => *chat = *whole,
+            _ => {}
         }
-        asks.status = status;
-        asks
-    };
-    let read = |id, ordinal| tool(id, ordinal, ToolKind::Read, json!({}));
-    let shown = async |asks: Item| {
-        let mut room = Room::new();
-        let conn = room.phone().await;
-        for item in [read("i1", 1), asks, read("i3", 3)] {
-            room.engine.happen(EngineEvent::ItemUpserted { item });
-        }
-        room.settle().await;
-        let chat = seen(&mut room, conn).await;
-        let entries = chat.entries.iter();
-        entries
-            .map(|entry| match aere_wire::Card::read(entry) {
-                Some(card) => {
-                    assert_eq!(entry.text, card.words());
-                    assert!(
-                        matches!(card.kind, aere_wire::CardKind::Answered { ref agent, .. } if agent == "Claude Code")
-                    );
-                    entry.text.clone()
-                }
-                None => entry.kind.clone(),
-            })
-            .collect::<Vec<_>>()
-    };
-    let one = r#"User has answered your questions: "Which DB?"="SQLite". You can now continue."#;
-    let done = ItemStatus::Completed;
-    for (asks, words) in [
-        (
-            asks(done, Some(one), false),
-            "DB: SQLite\nAny extras?: Skipped",
-        ),
-        (
-            asks(ItemStatus::Failed, Some(one), true),
-            "DB: Skipped\nAny extras?: Skipped",
-        ),
-        // Another agent's result.
-        (
-            asks(done, Some("SQLite"), false),
-            "DB: Answered (not shown)\nAny extras?: Answered (not shown)",
-        ),
-    ] {
-        assert_eq!(shown(asks).await, ["activity", words, "activity"]);
-    }
-    // It waits, or its turn was stopped: a step like the others.
-    for status in [ItemStatus::InProgress, ItemStatus::Interrupted] {
-        assert_eq!(shown(asks(status, None, false)).await, ["activity"]);
     }
 }
 
-/// The step that asked becomes the card, in a chat that a phone has open.
-#[tokio::test]
-async fn a_question_becomes_its_card_when_it_is_answered() {
-    let mut room = Room::new();
-    let conn = room.phone().await;
-    let mut chat = seen(&mut room, conn).await;
-    let questions = json!({"questions": [{"question": "Which DB?"}]});
-    let mut asks = tool("asks", 2, ToolKind::Other, questions);
-    if let ItemBody::ToolCall { tool, .. } = &mut asks.body {
+/// The step that asks, and what is asked with it.
+fn asks(detail: serde_json::Value) -> (Item, RuntimeRequest) {
+    let mut step = tool("asks", 2, ToolKind::Other, json!({}));
+    if let ItemBody::ToolCall { tool, .. } = &mut step.body {
         *tool = "AskUserQuestion".into();
     }
-    asks.status = ItemStatus::InProgress;
-    for item in [
-        tool("i1", 1, ToolKind::Read, json!({})),
-        asks.clone(),
-        tool("i3", 3, ToolKind::Read, json!({})),
-    ] {
-        room.engine.happen(EngineEvent::ItemUpserted { item });
-    }
-    room.wait(SECOND).await;
-    asks.status = ItemStatus::Completed;
-    room.engine.happen(EngineEvent::ItemUpserted { item: asks });
-    room.wait(SECOND).await;
-    for event in room.events(conn) {
-        if let Event::Changed { change } = event {
-            assert!(chat.apply(&change), "it fits");
+    step.status = ItemStatus::InProgress;
+    let mut asked = request(REQUEST, RequestKind::Question, detail);
+    asked.item_id = Some(step.id.clone());
+    (step, asked)
+}
+
+fn two_questions() -> serde_json::Value {
+    json!({"questions": [
+        {"id": "db", "question": "Which DB?", "header": "DB", "options": []},
+        {"id": "more", "question": "Any extras?", "options": []},
+        {"id": "key", "question": "The key?", "header": "Key", "options": [], "secret": true},
+    ]})
+}
+
+fn resolved(asked: &RuntimeRequest, how: DecisionKind, answers: &[(&str, &[&str])]) -> EngineEvent {
+    let answers = answers.iter().map(|(id, words)| QuestionAnswer {
+        id: (*id).into(),
+        answers: words.iter().map(|word| (*word).into()).collect(),
+    });
+    let reply = RequestReply {
+        answers: answers.collect(),
+        message: None,
+    };
+    let request = RuntimeRequest {
+        status: RequestStatus::Resolved,
+        decision: Some(how),
+        reply: Some(reply),
+        ..asked.clone()
+    };
+    EngineEvent::RequestUpdated { request }
+}
+
+/// What each entry is, and a card's words.
+fn entries(chat: &Chat) -> Vec<String> {
+    let words = |entry: &aere_wire::Entry| match aere_wire::Card::read(entry) {
+        Some(card) => {
+            assert_eq!(entry.text, card.words());
+            let agent = "Claude Code";
+            assert!(
+                matches!(card.kind, aere_wire::CardKind::Answered { agent: ref of, .. } if of == agent)
+            );
+            entry.text.clone()
         }
+        None => entry.kind.clone(),
+    };
+    chat.entries.iter().map(words).collect()
+}
+
+/// The step that asked becomes a card with what the person answered, in a chat that a phone has open too. A phone ends the fold there.
+#[tokio::test]
+async fn an_answered_question_is_a_card() {
+    use DecisionKind::*;
+    type Answers = &'static [(&'static str, &'static [&'static str])];
+    let one: Answers = &[("db", &["SQLite", "Postgres"]), ("key", &["hunter2"])];
+    for (how, answers, words) in [
+        (
+            AllowOnce,
+            one,
+            "DB: SQLite \u{B7} Postgres\nAny extras?: Skipped\nKey: Answered (not shown)",
+        ),
+        (Deny, &[], "DB: Skipped\nAny extras?: Skipped\nKey: Skipped"),
+    ] {
+        let mut room = Room::new();
+        let conn = room.phone().await;
+        let mut chat = seen(&mut room, conn).await;
+        let read = |id, ordinal| tool(id, ordinal, ToolKind::FileRead, json!({}));
+        let (step, asked) = asks(two_questions());
+        for item in [read("i1", 1), step, read("i3", 3)] {
+            room.engine.happen(EngineEvent::ItemUpserted { item });
+        }
+        follow(&mut room, conn, &mut chat).await;
+        assert_eq!(entries(&chat), ["activity"]);
+        room.engine.happen(resolved(&asked, how, answers));
+        follow(&mut room, conn, &mut chat).await;
+        assert_eq!(entries(&chat), ["activity", words, "activity"]);
+        assert_eq!(seen(&mut room, conn).await.entries, chat.entries);
+        // Its agent was gone before it got that.
+        let request = RuntimeRequest {
+            status: RequestStatus::Resolved,
+            ..asked
+        };
+        let taken_back = EngineEvent::RequestUpdated { request };
+        room.engine.happen(taken_back);
+        follow(&mut room, conn, &mut chat).await;
+        assert_eq!(entries(&chat), ["activity"]);
+        assert_eq!(seen(&mut room, conn).await.entries, chat.entries);
     }
-    let kinds: Vec<_> = chat.entries.iter().map(|entry| &*entry.kind).collect();
-    assert_eq!(kinds, ["activity", "card", "activity"]);
-    assert_eq!(seen(&mut room, conn).await.entries, chat.entries);
+}
+
+/// Nobody answered: the agent only says so, or its turn was over first.
+#[tokio::test]
+async fn a_question_that_nobody_answered_is_a_step() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let (mut step, asked) = asks(two_questions());
+    step.status = ItemStatus::Completed;
+    if let ItemBody::ToolCall { input, output, .. } = &mut step.body {
+        *input = two_questions();
+        *output = Some(r#""Which DB?"="SQLite""#.into());
+    }
+    room.engine.happen(EngineEvent::ItemUpserted { item: step });
+    let request = RuntimeRequest {
+        status: RequestStatus::Expired,
+        ..asked.clone()
+    };
+    room.engine.happen(EngineEvent::RequestUpdated { request });
+    let stopped = resolved(&asked, DecisionKind::DenyAndStop, &[]);
+    room.engine.happen(stopped);
+    room.settle().await;
+    assert_eq!(entries(&seen(&mut room, conn).await), ["activity"]);
 }

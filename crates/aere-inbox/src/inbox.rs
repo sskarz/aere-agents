@@ -92,6 +92,8 @@ pub enum Event {
     OtherProjectWrote,
     /// Another message came to the coordinator that isn't a note from here: what the person answered, an automation's.
     MessageCame,
+    /// It has a note from here again, or goes on with one: its turn was cut off, or failed and is tried once more.
+    CoordinatorGoesOn,
     /// The coordinator finished a message.
     CoordinatorSaid(String),
 
@@ -415,6 +417,9 @@ struct Kept {
     /// Its turn does that, and nothing is owed once it ended.
     #[serde(default)]
     is_told_now: bool,
+    /// The turn that would have done that failed.
+    #[serde(default)]
+    was_told_badly: bool,
     /// What the coordinator writes now is folded.
     #[serde(default)]
     folds: bool,
@@ -424,6 +429,9 @@ struct Kept {
     /// Threads with a notification that they failed or are stuck.
     #[serde(default)]
     problems: BTreeSet<Id>,
+    /// Threads that called the person for that since they left: none does twice, whatever it says in between.
+    #[serde(default)]
+    called: BTreeSet<Id>,
     /// For when there is a chat.
     cards: VecDeque<Shown>,
     asks: Vec<Ask>,
@@ -776,6 +784,7 @@ impl Inbox {
         self.coordinator.said = None;
         self.kept.folds = telling.folds;
         self.kept.is_told_now = telling.is_all;
+        self.kept.was_told_badly = false;
         if !telling.is_all {
             self.kept.owed.get_or_insert(Owed { since: now });
         }
@@ -785,26 +794,7 @@ impl Inbox {
     pub fn refused(&mut self, now: Duration, number: u64) {
         if let Some(step) = self.take_step(number) {
             self.is_unsaved = true;
-            if matches!(step.what, Do::Tell { .. })
-                && let Some(Telling {
-                    notes, left_out, ..
-                }) = self.kept.telling.take()
-            {
-                for note in notes.into_iter().rev() {
-                    if self.kept.threads.contains_key(&note.thread) {
-                        self.kept.notes.push_front(note);
-                    }
-                }
-                let kept = &mut *self.kept;
-                let left_out = left_out.into_iter();
-                let left_out = left_out.filter(|id| kept.threads.contains_key(id));
-                kept.left_out.extend(left_out);
-                match self.counted.take() {
-                    Some(Counted { told, round }) => (self.kept.told, self.round) = (told, round),
-                    // The person wrote meanwhile, or Aere restarted.
-                    None => self.kept.told = self.kept.told.saturating_sub(1),
-                }
-                self.fit_notes();
+            if matches!(step.what, Do::Tell { .. }) && self.untell() {
                 // Nobody said why. It may take long: a person who is away hears that there is news.
                 if self.coordinator.stands != Stands::Busy {
                     self.coordinator.stands = Stands::Rests;
@@ -813,6 +803,29 @@ impl Inbox {
             }
         }
         self.pass(now);
+    }
+
+    /// The message that was among the steps doesn't go: its notes wait again. Whether there was one.
+    fn untell(&mut self) -> bool {
+        let Some(telling) = self.kept.telling.take() else {
+            return false;
+        };
+        let kept = &mut *self.kept;
+        for note in telling.notes.into_iter().rev() {
+            if kept.threads.contains_key(&note.thread) {
+                kept.notes.push_front(note);
+            }
+        }
+        let left_out = telling.left_out.into_iter();
+        let left_out = left_out.filter(|id| kept.threads.contains_key(id));
+        kept.left_out.extend(left_out);
+        match self.counted.take() {
+            Some(Counted { told, round }) => (self.kept.told, self.round) = (told, round),
+            // The person wrote meanwhile, or Aere restarted.
+            None => self.kept.told = self.kept.told.saturating_sub(1),
+        }
+        self.fit_notes();
+        true
     }
 
     fn take_step(&mut self, number: u64) -> Option<Step> {
@@ -888,6 +901,13 @@ impl Inbox {
                 self.is_by_itself = false;
             }
             Event::MessageCame => self.answers_in_the_open(),
+            Event::CoordinatorGoesOn => {
+                if std::mem::take(&mut self.kept.was_told_badly) {
+                    self.is_unsaved = true;
+                    self.kept.is_told_now = true;
+                    self.coordinator.is_ours = true;
+                }
+            }
             Event::CoordinatorSaid(words) => self.coordinator_said(&words),
             Event::CoordinatorRead(reports) => {
                 let is_news = |note: &Note| note.report.is_none_or(|one| !reports.contains(&one));
@@ -902,20 +922,20 @@ impl Inbox {
             }
             Event::CoordinatorRests { is_stopped } => {
                 self.coordinator.stands = Stands::Rests;
-                // From a turn that failed they didn't hear it: it is owed until one tells them.
-                if std::mem::take(&mut self.kept.is_told_now) {
+                if is_stopped {
+                    // They saw what it wrote. Without a word of it, they see what it wrote before.
+                    if self.is_told() && self.coordinator.said.is_none() {
+                        self.unfold();
+                    }
+                } else if std::mem::take(&mut self.kept.is_told_now) {
+                    // They didn't hear it: it is owed until a turn tells them.
                     self.is_unsaved = true;
-                    self.kept.owed.take_if(|_| is_stopped);
+                    self.kept.was_told_badly = true;
                 }
                 self.last_artifact = None;
                 self.digest(None);
             }
-            Event::CoordinatorDeleted => {
-                self.answers_in_the_open();
-                self.kept.owed = None;
-                self.kept.folded = None;
-                self.kept.is_told_now = false;
-            }
+            Event::CoordinatorDeleted => self.coordinator_deleted(),
             Event::CoordinatorFree => {
                 self.coordinator.stands = Stands::Free;
                 self.drop_asks(
@@ -1069,7 +1089,10 @@ impl Inbox {
         self.is_unsaved = true;
         self.start_counting();
         match chat {
-            Chat::Thread(thread) => self.forwards.wrote_to(thread),
+            Chat::Thread(thread) => {
+                self.forwards.wrote_to(thread);
+                self.kept.called.remove(&thread);
+            }
             Chat::Coordinator => {
                 self.forwards.wrote_to_coordinator();
                 // What the person wrote goes first.
@@ -1214,6 +1237,7 @@ impl Inbox {
         if std::mem::take(&mut self.kept.has_digest) {
             self.step(Do::Unnotify(DIGEST.into()));
         }
+        self.kept.called.clear();
         for thread in std::mem::take(&mut self.kept.problems) {
             self.step(Do::Unnotify(problem(thread)));
         }
@@ -1339,7 +1363,7 @@ impl Inbox {
             ask.is_notified = true;
             self.step(Do::Notify {
                 key: notification(&ask),
-                title: single_line(&format!("{} needs you", ask.title), 60),
+                title: with_name(&ask.title, "needs you"),
                 body: ask.wants.in_a_line(),
             });
         }
@@ -1484,6 +1508,9 @@ impl Inbox {
             // The same words, and now it is done with it.
             self.is_unsaved |= is_done;
             thread.is_done |= is_done;
+            if is_done {
+                self.no_problem(id);
+            }
             return Reported::Repeat;
         }
         let times = &mut thread.reported_at;
@@ -1532,6 +1559,9 @@ impl Inbox {
             self.call_for(id, what, &text);
         } else {
             self.news(id, News::Reported);
+        }
+        if is_done {
+            self.no_problem(id);
         }
         self.pass(now);
         Reported::Taken
@@ -1730,7 +1760,11 @@ impl Inbox {
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;
         };
-        if !std::mem::take(&mut thread.has_failed) {
+        let has_failed = std::mem::take(&mut thread.has_failed);
+        // (Also of one that was stuck.)
+        self.no_problem(id);
+        self.is_unsaved |= self.kept.called.remove(&id);
+        if !has_failed {
             return;
         }
         self.is_unsaved = true;
@@ -1745,7 +1779,6 @@ impl Inbox {
         {
             away.forget(at);
         }
-        self.no_problem(id);
     }
 
     fn deleted(&mut self, id: Id) {
@@ -1756,6 +1789,7 @@ impl Inbox {
         self.kept.left_out.remove(&id);
         self.forwards.forget(id);
         self.no_problem(id);
+        self.kept.called.remove(&id);
         let asks: Vec<Ask> = self
             .kept
             .asks
@@ -2088,6 +2122,7 @@ impl Inbox {
     /// `None`: it wrote nothing, or something was said in the open since. Then that would stand too far up to be seen.
     fn unfold(&mut self) -> Option<String> {
         let words = self.kept.folded.take()?;
+        self.kept.folds = false;
         self.step(Do::Unfold);
         Some(words)
     }
@@ -2095,8 +2130,30 @@ impl Inbox {
     /// Something else than a note from here came to the coordinator.
     fn answers_in_the_open(&mut self) {
         self.is_unsaved |= std::mem::take(&mut self.kept.folds);
+        self.is_unsaved |= std::mem::take(&mut self.kept.was_told_badly);
         self.coordinator.is_ours = false;
         self.coordinator.said = None;
+    }
+
+    /// What was owed and folded went with the chat. A message for it that waits goes to the new one, which wrote nothing before.
+    fn coordinator_deleted(&mut self) {
+        self.answers_in_the_open();
+        self.is_unsaved = true;
+        self.kept.owed = None;
+        self.kept.folded = None;
+        self.kept.is_told_now = false;
+        let steps = &mut self.kept.steps;
+        steps.retain(|step| !matches!(step.what, Do::Unfold | Do::Tell { .. }));
+        if self.untell() && self.coordinator.stands == Stands::Called {
+            self.coordinator.stands = Stands::Free;
+        }
+    }
+
+    /// Whether the turn that is over was the one to tell the person what is owed. Then nothing is any more.
+    fn is_told(&mut self) -> bool {
+        let is_told = std::mem::take(&mut self.kept.is_told_now) && self.kept.owed.take().is_some();
+        self.is_unsaved |= is_told;
+        is_told
     }
 
     fn coordinator_said(&mut self, words: &str) {
@@ -2118,7 +2175,7 @@ impl Inbox {
     /// Its turn ended well.
     fn coordinator_ended(&mut self) {
         let mut told = self.coordinator.said.take();
-        if std::mem::take(&mut self.kept.is_told_now) && self.kept.owed.take().is_some() {
+        if self.is_told() {
             // It wrote nothing now.
             told = told.or_else(|| self.unfold());
         }
@@ -2224,16 +2281,16 @@ impl Inbox {
         }
     }
 
-    /// A thread failed or is stuck: a person who is away hears that at once.
+    /// A thread failed or is stuck: a person who is away hears that at once, and once for each thread.
     fn call_for(&mut self, id: Id, what: &str, why: &str) {
-        if self.away.is_none() || self.kept.is_muted {
+        if self.away.is_none() || self.kept.is_muted || !self.kept.called.insert(id) {
             return;
         }
-        let label = self.kept.threads[&id].about.label();
         self.kept.problems.insert(id);
+        let label = self.kept.threads[&id].about.label();
         self.step(Do::Notify {
             key: problem(id),
-            title: single_line(&format!("{label} {what}"), 60),
+            title: with_name(&label, what),
             body: single_line(why, 100),
         });
     }
@@ -2312,6 +2369,12 @@ impl Inbox {
         }
         keep_newest(&mut self.kept.cards, MAX_CARDS);
     }
+}
+
+/// The title of a notification: of a long name the end goes, not what is said of it.
+fn with_name(name: &str, what: &str) -> String {
+    let room = 59_usize.saturating_sub(what.chars().count());
+    format!("{} {what}", single_line(name, room))
 }
 
 /// The key of the notification that a thread failed or is stuck.

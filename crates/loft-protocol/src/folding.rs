@@ -10,15 +10,6 @@ use crate::{Item, ItemBody, ItemId, ItemStatus, MessageFrom};
 /// the name that every harness gives it.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
 
-/// The answer to `question` in the result text of Claude's [`QUESTION_TOOL`]
-/// (`"question"="answer"`).
-pub fn answer_in_output(output: &str, question: &str) -> Option<String> {
-    let key = format!("\"{question}\"=\"");
-    let at = output.find(&key)? + key.len();
-    let rest = &output[at..];
-    Some(rest[..rest.find('"')?].to_owned())
-}
-
 /// Goes through a chat's items in their order, and says which are folded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Folding {
@@ -42,6 +33,10 @@ impl Folding {
             {
                 self.is_on = false;
             }
+            // The same, as another machine tells it.
+            ItemBody::Card { card, .. } if !card["kind"]["answered"].is_null() => {
+                self.is_on = false;
+            }
             ItemBody::AssistantMessage { .. } => return self.is_on,
             _ => {}
         }
@@ -63,19 +58,24 @@ impl Folding {
     }
 }
 
-/// The newest message whose folded answer says something: without its mark,
-/// that stands in the chat.
-pub fn newest_folded<'a>(items: impl IntoIterator<Item = &'a Item>) -> Option<&'a ItemId> {
-    let (mut folding, mut news, mut found) = (Folding::default(), None, None);
+/// The messages that lose their mark for the newest folded words to stand in
+/// the chat: the one they answer, and the marked ones after it, which nobody
+/// said anything to. What comes next would be folded under those.
+pub fn to_unfold<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a ItemId> {
+    let (mut folding, mut news, mut found) = (Folding::default(), None, Vec::new());
     for item in items {
-        if matches!(item.body, ItemBody::UserMessage { .. }) {
-            news = Some(&item.id);
-        }
         let is_folded = folding.takes(item);
-        if is_folded
-            && matches!(&item.body, ItemBody::AssistantMessage { text } if !text.trim().is_empty())
-        {
-            found = news;
+        match &item.body {
+            ItemBody::UserMessage { .. } => {
+                news = Some(&item.id);
+                if folding.is_on() && !found.is_empty() {
+                    found.push(&item.id);
+                }
+            }
+            ItemBody::AssistantMessage { text } if is_folded && !text.trim().is_empty() => {
+                found = news.into_iter().collect();
+            }
+            _ => {}
         }
     }
     found
@@ -85,16 +85,6 @@ pub fn newest_folded<'a>(items: impl IntoIterator<Item = &'a Item>) -> Option<&'
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-
-    #[test]
-    fn answers_are_read_from_claude_results() {
-        let out = r#"User has answered your questions: "Which DB?"="SQLite", "Extras?"="Tests, Docs". You can now continue."#;
-        assert_eq!(
-            answer_in_output(out, "Extras?").as_deref(),
-            Some("Tests, Docs")
-        );
-        assert_eq!(answer_in_output(out, "Nope?"), None);
-    }
 
     fn items(bodies: &[Value]) -> Vec<Item> {
         let item = |(at, body): (usize, &Value)| {
@@ -164,11 +154,22 @@ mod tests {
         assert_eq!(folded(&chat("completed")), [1]);
         assert_eq!(folded(&chat("failed")), [1]);
         assert_eq!(folded(&chat("in_progress")), [1, 3]);
+        // Another machine tells of it with a card. No other card says that.
+        let there = |kind: &str| {
+            let card = json!({"kind": "card", "card": {"id": "", "kind": {kind: {}}}, "words": ""});
+            folded(&[news(true), says("a"), card, says("b")])
+        };
+        assert_eq!(there("answered"), [1]);
+        assert_eq!(there("question"), [1, 3]);
     }
 
     #[test]
     fn the_newest_that_says_something_unfolds() {
-        let found = |bodies: &[Value]| newest_folded(&items(bodies)).map(|id| id.0.clone());
+        let found = |bodies: &[Value]| {
+            let items = items(bodies);
+            let ids = to_unfold(&items).into_iter().map(|id| id.0.clone());
+            ids.collect::<Vec<_>>()
+        };
         let chat = [
             news(true),
             says("a"),
@@ -179,9 +180,10 @@ mod tests {
             news(false),
             says("c"),
         ];
-        assert_eq!(found(&chat).as_deref(), Some("2"));
-        assert_eq!(found(&chat[..2]).as_deref(), Some("0"));
-        assert_eq!(found(&chat[4..]), None);
+        // Nothing was said to the third.
+        assert_eq!(found(&chat), ["2", "4"]);
+        assert_eq!(found(&chat[..2]), ["0"]);
+        assert_eq!(found(&chat[4..]), [""; 0]);
     }
 
     /// Chats from before, and an app from before, know no mark.

@@ -3,64 +3,48 @@
 use aere_wire::{
     Activity, AnsweredTopic, Card, CardKind, Entry, FileChange, MAX_TOOLS, Step, Tool,
 };
-use loft_protocol::{Item, ItemBody, ItemStatus, QUESTION_TOOL, ToolKind, answer_in_output};
+use loft_protocol::{Item, ItemBody, ItemStatus, Question, RuntimeRequest, ToolKind};
 use serde_json::Value;
 
 use crate::text::{counted, one_line};
 
+/// More than any agent asks at once, and picks of one question.
+const MAX_QUESTIONS: usize = 20;
+const MAX_WORDS: usize = 20;
+
 pub(crate) fn is_step(item: &Item) -> bool {
-    match &item.body {
-        ItemBody::ToolCall { .. } => questions(item).is_none(),
-        ItemBody::Reasoning { .. } => true,
-        _ => false,
-    }
+    matches!(
+        item.body,
+        ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. }
+    )
 }
 
-/// What the agent asked the person in the middle of its turn, once that is over.
-fn questions(item: &Item) -> Option<impl Iterator<Item = &Value>> {
-    let ItemBody::ToolCall { tool, input, .. } = &item.body else {
-        return None;
-    };
-    let is_over = matches!(item.status, ItemStatus::Completed | ItemStatus::Failed);
-    let asked = input["questions"].as_array().filter(|asked| {
-        let is_question = |one: &Value| one["question"].is_string();
-        tool == QUESTION_TOOL && is_over && !asked.is_empty() && asked.iter().all(is_question)
-    });
-    asked.map(|asked| asked.iter())
-}
-
-/// "You answered Claude Code", with each answer: a device shows what the agent says after it even where the chat folds what came
-/// before. `None`: something else.
-pub(crate) fn answered(place: i64, item: &Item, agent: &str) -> Option<Entry> {
-    let ItemBody::ToolCall {
-        output, is_error, ..
-    } = &item.body
-    else {
-        return None;
-    };
-    let output = output.as_deref().filter(|_| !is_error).unwrap_or_default();
-    let given = |one: &Value| answer_in_output(output, one["question"].as_str()?);
-    // (An agent whose result reads otherwise: that it was answered is known, not how.)
-    let is_read = questions(item)?.any(|one| given(one).is_some());
-    let answers = questions(item)?.map(|one| {
-        let header = one["header"].as_str().unwrap_or_default().trim();
-        let topic = match header {
-            "" => one["question"].as_str().unwrap_or_default(),
+/// What the person answered to the questions of the agent's that are step `place`: "You answered Claude Code", with each answer. A
+/// device shows what the agent says to that even where the chat folds what came before. Only the request knows what they answered:
+/// the step has what the agent says of it.
+pub(crate) fn answered(place: i64, request: &RuntimeRequest, agent: &str) -> Entry {
+    let reply = request.reply.as_ref();
+    let answer = |question: &Question| {
+        let topic = match question.header.trim() {
+            "" => &question.question,
             header => header,
         };
-        let words = given(one);
+        let given = reply.and_then(|reply| reply.answers.iter().find(|one| one.id == question.id));
+        let words = given.filter(|_| !question.secret).map(|one| &one.answers);
+        let words = words.into_iter().flatten().take(MAX_WORDS);
         AnsweredTopic {
             topic: one_line(topic, 1_200),
-            is_skipped: *is_error || (is_read && words.is_none()),
-            words: words.iter().map(|words| one_line(words, 400)).collect(),
+            words: words.map(|word| one_line(word, 400)).collect(),
+            is_skipped: given.is_none(),
         }
-    });
+    };
+    let questions = request.questions();
     let kind = CardKind::Answered {
         agent: agent.to_owned(),
-        answers: answers.collect(),
+        answers: questions.iter().take(MAX_QUESTIONS).map(answer).collect(),
     };
-    let id = crate::chat::wire_id(item.id.as_str());
-    Some(Card { id, kind }.entry(place))
+    let id = crate::chat::wire_id(request.id.as_str());
+    Card { id, kind }.entry(place)
 }
 
 /// `None`: not a step with a tool.

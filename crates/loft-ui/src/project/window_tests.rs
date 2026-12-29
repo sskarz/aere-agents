@@ -771,6 +771,50 @@ fn what_the_person_needs_shows_in_a_folded_answer(cx: &mut TestAppContext) {
     assert_eq!(shown[3..], after);
 }
 
+/// Another machine tells of turns only while they run. What the person answered there is a card.
+#[gpui::test]
+fn an_answer_is_folded_in_another_machines_chat_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    app.ends(COORDINATOR);
+    let of_no_turn = |mut item: Item| {
+        item.turn_id = None;
+        item
+    };
+    app.gets_card(of_no_turn(news(10, "", true)));
+    app.gets_card(of_no_turn(tool("Bash", 11, "")));
+    app.gets_card(of_no_turn(says(12, "", "t1 is done.")));
+    assert_eq!(after_the_news(&mut app), ["news-10"]);
+    app.clicks("caught up words");
+    let open = after_the_news(&mut app);
+    assert_eq!((open.len(), &*open[2]), (3, "says-12"), "{open:?}");
+    app.clicks("caught up words");
+
+    let topic = json!({"topic": "DB", "words": ["SQLite"], "isSkipped": false});
+    let mut answered = card(json!({"answered": {"agent": "Codex", "answers": [topic]}}));
+    answered.ordinal = 13;
+    app.gets_card(answered);
+    app.gets_card(of_no_turn(says(14, "", "SQLite it is.")));
+    assert_eq!(after_the_news(&mut app), ["news-10", "card", "says-14"]);
+}
+
+/// Its turn was stopped, or failed and went on: nothing but the line stands there.
+#[gpui::test]
+fn a_folded_turn_that_failed_shows_why(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    let turn = begins(&mut app);
+    app.gets_card(news(10, &turn, true));
+    app.gets_card(tool("Bash", 11, &turn));
+    app.ends(COORDINATOR);
+    assert_eq!(after_the_news(&mut app), ["news-10"]);
+    let wrong = json!({"kind": "error", "text": "No more."});
+    app.gets_card(step("wrong", 12, &turn, wrong));
+    assert_eq!(after_the_news(&mut app), ["news-10", "wrong"]);
+}
+
 /// Search, or a link to a message, leads to the line that it is behind.
 #[gpui::test]
 fn a_folded_answer_is_found_at_its_line(cx: &mut TestAppContext) {

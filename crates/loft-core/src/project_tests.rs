@@ -415,6 +415,8 @@ struct Machine {
     paths: Option<loft_config::Paths>,
     /// Where the agents read skills, for tests that have some.
     skills_home: Option<PathBuf>,
+    /// How much faster than the clock the inbox goes.
+    speed: u32,
 }
 
 impl Machine {
@@ -431,6 +433,7 @@ impl Machine {
             undo: HUNG,
             paths: None,
             skills_home: None,
+            speed: SPEED,
         }
     }
 
@@ -492,7 +495,7 @@ impl Machine {
             skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
-            inbox_speed: SPEED,
+            inbox_speed: self.speed,
             ..Default::default()
         };
         let core = Core::new(store, harnesses, options);

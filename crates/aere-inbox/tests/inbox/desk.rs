@@ -85,6 +85,8 @@ pub struct Desk {
     pub resolved: Vec<Id>,
     /// Title and body, by key.
     pub notices: BTreeMap<String, (String, String)>,
+    /// The key of each, as often as the person was called.
+    pub called: Vec<String>,
     /// What is on the disk.
     pub saved: Vec<u8>,
     pub done: u64,
@@ -104,6 +106,7 @@ impl Desk {
             answers: Vec::new(),
             resolved: Vec::new(),
             notices: BTreeMap::new(),
+            called: Vec::new(),
             saved: Vec::new(),
             done: 0,
         };
@@ -155,9 +158,9 @@ impl Desk {
                     self.wrote.push(Vec::new());
                 }
                 Do::Unfold => {
-                    let mut notes = self.folds.iter_mut().zip(&self.wrote).rev();
-                    let note = notes.find(|(folds, wrote)| **folds && !wrote.is_empty());
-                    *note.expect("something is folded").0 = false;
+                    let mut notes = self.folds.iter().zip(&self.wrote);
+                    let words = notes.rposition(|(folds, wrote)| *folds && !wrote.is_empty());
+                    self.folds[words.expect("something is folded")..].fill(false);
                 }
                 Do::Say { id, text } => {
                     self.said.insert(id, text);
@@ -169,6 +172,7 @@ impl Desk {
                 } => self.answers.push((chat, name_of(request), reply)),
                 Do::Resolve(thread) => self.resolved.push(thread),
                 Do::Notify { key, title, body } => {
+                    self.called.push(key.clone());
                     self.notices.insert(key, (title, body));
                 }
                 Do::Unnotify(key) => {
@@ -307,8 +311,12 @@ impl Desk {
     }
 
     pub fn ask_leave(&mut self, number: u32, request: &str, kind: &str) {
+        self.ask_leave_in(Chat::Thread(id(number)), request, kind);
+    }
+
+    pub fn ask_leave_in(&mut self, chat: Chat, request: &str, kind: &str) {
         self.hear(Event::Asked {
-            chat: Chat::Thread(id(number)),
+            chat,
             request: named(request),
             wants: Wants::Permission {
                 tool: "Run rm -r build".into(),
