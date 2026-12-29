@@ -6,7 +6,9 @@ use super::*;
 use loft_harness::brought::Finder;
 use loft_harness::given::{SkillsIn, Words};
 use loft_harness::{Brought, ProjectFiles, SessionConfig, SessionHandle, Takes};
-use loft_protocol::{ContextChange, DecisionKind, ErrorCode, Event, ProjectContext, RequestStatus};
+use loft_protocol::{
+    ContextChange, DecisionKind, ErrorCode, Event, PickedFolder, ProjectContext, RequestStatus,
+};
 use tokio::sync::mpsc;
 
 /// An agent that takes this much, and says how it was started. It runs what
@@ -26,9 +28,13 @@ impl Harness for Taker {
         self.0
     }
 
+    /// What lies there, and right above it.
     fn project_files(&self, cwd: &Path, _: &HashMap<String, String>) -> Vec<Brought> {
         let mut finder = Finder::new(cwd);
         finder.each(cwd, &["hook"], Finder::whole);
+        if let Some(above) = cwd.parent() {
+            finder.whole(&above.join("above.hook"));
+        }
         finder.found()
     }
 
@@ -694,4 +700,122 @@ async fn artifacts_come_from_a_given_folder_too() {
     let path = folder.to_string_lossy().into_owned();
     change(ContextChange::RemoveFolder { path }).await.unwrap();
     assert!(makes(lead.mate()).await.is_error);
+}
+
+async fn put_folders(place: &Place, folders: &[(&str, bool)]) {
+    let folders = folders.iter().map(|(name, own_copy)| PickedFolder {
+        path: place.path(name),
+        own_copy: Some(*own_copy),
+    });
+    let edit = Request::EditProject {
+        project_id: place.project.clone(),
+        name: None,
+        folders: Some(folders.collect()),
+        icon: None,
+    };
+    place.core.handle(edit).await.unwrap();
+}
+
+/// A project's own folders beside the one an agent starts in, as today: the
+/// ones it works right in, never one that it has a copy of.
+#[tokio::test]
+async fn the_projects_further_folders_are_given() {
+    let mut place = Place::new(ALL).await;
+    let app = place.dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("a.txt"), "a").unwrap();
+    let git = |args: &[&str]| crate::tests::git(&app, args);
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    std::fs::write(place.dir.path().join("more/a.hook"), "one").unwrap();
+    put_folders(&place, &[("work", false), ("app", true), ("more", false)]).await;
+    let folders = |place: &Place, all: &[&str]| -> Vec<PathBuf> {
+        all.iter().map(|name| place.path(name).into()).collect()
+    };
+
+    // A thread is asked once about the files of a folder that is linked.
+    let thread = place.thread().await;
+    place.send(&thread).await;
+    let asked = place.answers(&thread, DecisionKind::AllowOnce).await;
+    assert_eq!(asked, ["more/a.hook"]);
+    let (cfg, _thread) = place.started().await;
+    assert_eq!(cfg.given.folders, folders(&place, &["work", "more"]));
+
+    // The coordinator starts in the first.
+    let lead = coordinator(&place.core, &place.project).await;
+    place.send(&lead.id).await;
+    let hook = PathBuf::from(place.path("more")).join("a.hook");
+    let asked = place.answers(&lead.id, DecisionKind::Deny).await;
+    assert_eq!(asked, [hook.to_string_lossy()]);
+    let (cfg, _lead) = place.started().await;
+    assert_eq!(cfg.cwd, PathBuf::from(place.path("work")));
+    assert_eq!(cfg.given.folders, folders(&place, &["app"]));
+}
+
+/// Folders that a project was given beside its own become its own.
+#[tokio::test]
+async fn given_folders_become_the_projects_own_once() {
+    let place = Place::new(ALL).await;
+    let own = || place.core.project(&place.project).unwrap().folders;
+    let paths = || -> Vec<String> { own().into_iter().map(|f| f.path).collect() };
+    place.gives_all().await;
+    let first = own();
+    place.core.recover().unwrap();
+    assert_eq!(own()[0], first[0]);
+    assert_eq!(paths(), [place.path("work"), place.path("more")]);
+    assert!(!own()[1].own_copy);
+    let get = Request::ProjectContext {
+        project_id: place.project.clone(),
+    };
+    let Response::ProjectContext { context } = place.core.handle(get).await.unwrap() else {
+        panic!("no context")
+    };
+    assert!(context.folders.is_empty());
+    assert_eq!(context.instructions, "Be brief");
+    // One the person takes out stays out.
+    put_folders(&place, &[("work", false)]).await;
+    place.core.recover().unwrap();
+    assert_eq!(paths(), [place.path("work")]);
+}
+
+/// What an agent finds above a folder that is linked into where it starts is asked about too.
+#[tokio::test]
+async fn what_lies_above_a_linked_folder_is_asked_about() {
+    let mut place = Place::new(ALL).await;
+    let inner = place.dir.path().join("big/inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(place.dir.path().join("big/above.hook"), "one").unwrap();
+    put_folders(&place, &[("work", false), ("big/inner", false)]).await;
+    let thread = place.thread().await;
+    place.send(&thread).await;
+    let asked = place.answers(&thread, DecisionKind::AllowOnce).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].ends_with("above.hook"), "{asked:?}");
+    let (cfg, _thread) = place.started().await;
+    assert_eq!(cfg.given.folders.len(), 2);
+}
+
+/// A thread that had begun works with them as before, but in no folder that others have copies of.
+#[tokio::test]
+async fn a_thread_that_had_begun_keeps_the_given_folders() {
+    let mut place = Place::new(ALL).await;
+    let path = place.path("more");
+    place.gives(ContextChange::AddFolder { path }).await;
+    let thread = place.thread().await;
+    place.send(&thread).await;
+    let (cfg, ends) = place.started().await;
+    let more = vec![PathBuf::from(place.path("more"))];
+    assert_eq!(cfg.given.folders, more);
+    drop(ends);
+    place.core.stop_thread_actor(&thread).await.unwrap();
+
+    place.core.recover().unwrap();
+    assert_eq!(place.core.project(&place.project).unwrap().folders.len(), 2);
+    place.send(&thread).await;
+    let (cfg, _ends) = place.started().await;
+    assert_eq!(cfg.cwd, PathBuf::from(place.path("work")));
+    assert_eq!(cfg.given.folders, more);
 }

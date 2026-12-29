@@ -184,14 +184,14 @@ fn a_yes_covers_files_of_the_project_alone() {
     }
     let work = top.join("home/work");
     let home = Some(top.join("home"));
-    let of = |folder: &Path| roots(&[folder.to_str().unwrap()], home.clone());
+    let of = |folder: &Path| roots(&[folder.to_owned()], home.clone());
     // Not the home folder, nor one that it is in.
     assert_eq!(of(&work), std::slice::from_ref(&work));
     for not in [top.join("home"), top.clone(), top.join("home/work/..")] {
         assert!(of(&not).is_empty(), "{}", not.display());
     }
-    assert!(roots(&["", ".", "work"], home.clone()).is_empty());
-    assert!(roots(&[work.to_str().unwrap()], None).is_empty());
+    assert!(roots(&["", ".", "work"].map(PathBuf::from), home.clone()).is_empty());
+    assert!(roots(std::slice::from_ref(&work), None).is_empty());
 
     let is_covered = |path: &str, is_change| {
         let path = resolved(&work.join(path));

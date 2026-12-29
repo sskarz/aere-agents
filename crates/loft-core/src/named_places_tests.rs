@@ -161,13 +161,11 @@ async fn a_folder_that_git_cant_read_is_never_worked_in_instead_of_a_copy() {
     let bench = home.thread(&both).await;
     assert!(home.send(&bench.id, "hello").await.is_err());
     let worktrees = home.dir.path().join("home/worktrees/p");
-    // What was set aside is being deleted meanwhile.
-    let aside = |name: &str| name.starts_with('.') && name.contains(".removing-");
-    let left: Vec<_> = std::fs::read_dir(worktrees)
-        .map(|entries| entries.flatten().map(|it| it.file_name()).collect())
-        .unwrap_or_default();
-    let stays = left.iter().find(|name| !aside(&name.to_string_lossy()));
-    assert_eq!(stays, None, "nothing half made stays");
+    // (What was taken away has a hidden name until all of it is deleted, which takes its time.)
+    let is_left = |entry: &std::fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
+    let left =
+        std::fs::read_dir(worktrees).map_or(0, |entries| entries.flatten().filter(is_left).count());
+    assert_eq!(left, 0, "nothing half made stays");
 
     // It can again: the same thread goes on.
     std::fs::remove_file(&dot_git).unwrap();
@@ -738,4 +736,32 @@ async fn a_coordinator_isnt_led_elsewhere_nor_is_a_fork() {
     let bare = home.project("Bare", &[]).await;
     let lead = crate::project_tests::coordinator(&home.core, &bare.id).await;
     assert!(home.core.check_place(&lead).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_asked_for_at_once_gets_one_project() {
+    let home = Home::new();
+    let folder = home.folder("shed");
+    let ask = |_| {
+        let (core, path) = (home.core.clone(), folder.clone());
+        tokio::spawn(async move {
+            let add = Request::AddProject { path, name: None };
+            let chat = Request::CreateChat {
+                harness: fake(),
+                folder: None,
+                own_copy: false,
+            };
+            core.handle(chat).await.unwrap();
+            project_in(core.handle(add).await.unwrap()).id
+        })
+    };
+    let mut ids = Vec::new();
+    for asked in (0..12).map(ask).collect::<Vec<_>>() {
+        ids.push(asked.await.unwrap());
+    }
+    ids.dedup();
+    assert_eq!(ids.len(), 1);
+    // That one, and the one all chats are in.
+    let all = home.core.with_store(|s| s.projects()).unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
 }

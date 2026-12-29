@@ -489,3 +489,33 @@ async fn it_outlives_the_engine_and_not_the_project() {
     // Nothing is allowed in a project that is gone.
     assert!(core.handle(put(Allowed::Read, 0)).await.is_err());
 }
+
+/// A yes covers every folder of the project that the thread works right in,
+/// and none beside them.
+#[tokio::test]
+async fn a_yes_covers_the_projects_further_folders() {
+    let mut room = Room::new().await;
+    let machine = &room.lead.machine;
+    let (work, more) = (machine.path("work"), machine.path("more"));
+    std::fs::create_dir_all(&more).unwrap();
+    let edit = |file: &Path| json!({ "tool": "Edit", "kind": "file_change", "input": { "path": file.join("a.txt") } });
+    let (in_more, beside) = (edit(&more), edit(&machine.path("other")));
+    assert_eq!(room.offers(&in_more).await, None, "it isn't the project's");
+    let folder = |at: &Path| loft_protocol::PickedFolder {
+        path: at.to_string_lossy().into_owned(),
+        own_copy: Some(false),
+    };
+    let set = Request::EditProject {
+        project_id: room.lead.project.clone(),
+        name: None,
+        folders: Some(vec![folder(&work), folder(&more)]),
+        icon: None,
+    };
+    room.core().handle(set).await.unwrap();
+    let started = room.lead.start("Look again").await;
+    assert!(!started.is_error, "{}", started.text);
+    room.hand = newest_thread(room.core(), &room.lead.project).id;
+    room.rests().await;
+    assert_eq!(room.offers(&in_more).await, Some(Allowed::Edit));
+    assert_eq!(room.offers(&beside).await, None);
+}

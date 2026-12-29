@@ -13,20 +13,21 @@ type MenuCx<'a> = Context<'a, PopupMenu>;
 
 /// What a chat outside projects made, when it is on this computer and there is any.
 fn files_of(thread: &loft_protocol::Thread, store: &AppStore) -> Option<PathBuf> {
-    let folder = Path::new(&thread.cwd);
+    let folder = PathBuf::from(&thread.cwd);
     let is_its_own = folder.file_name().is_some_and(|n| n == thread.id.as_str());
     if store.is_elsewhere() || !is_its_own {
         return None;
     }
-    if !is_a_folder(folder) {
-        return None;
-    }
+    // A disk that takes its time doesn't hold the menu: it comes without that.
+    let (says, hears) = std::sync::mpsc::channel();
+    std::thread::spawn(move || says.send(has_files(&folder).then_some(folder)));
+    hears.recv_timeout(SOON).ok().flatten()
+}
+
+fn has_files(folder: &Path) -> bool {
     let is_seen = |entry: std::fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
-    let files = std::fs::read_dir(folder).ok()?.flatten();
-    files
-        .take(LOOKED_AT)
-        .any(is_seen)
-        .then(|| folder.to_owned())
+    is_a_folder(folder)
+        && std::fs::read_dir(folder).is_ok_and(|files| files.flatten().take(LOOKED_AT).any(is_seen))
 }
 
 /// A folder itself, not something an agent put in its place that leads elsewhere.
@@ -36,6 +37,8 @@ fn is_a_folder(path: &Path) -> bool {
 
 /// So many things in a folder are looked at before the menu comes.
 const LOOKED_AT: usize = 1_000;
+/// And waited for so long.
+const SOON: std::time::Duration = std::time::Duration::from_millis(100);
 
 const SHOW_FILES: &str = if cfg!(target_os = "macos") {
     "Show Files in Finder"
@@ -77,9 +80,15 @@ pub(super) fn chat_menu(
         if let Some(folder) = files {
             let show = PopupMenuItem::new(SHOW_FILES);
             menu = menu.item(show.on_click(move |_, _, cx| {
-                if is_a_folder(&folder) {
-                    cx.open_with_system(&folder);
-                }
+                let at = folder.clone();
+                let look = cx.background_spawn(async move { is_a_folder(&at) });
+                let folder = folder.clone();
+                cx.spawn(async move |cx| {
+                    if look.await {
+                        cx.update(|cx| cx.open_with_system(&folder));
+                    }
+                })
+                .detach();
             }));
         }
         if !is_closed {

@@ -2306,3 +2306,22 @@ async fn the_person_puts_a_stopped_thread_away() {
     assert_eq!(lead.told(&thread.id).len(), 1);
     assert!(lead.core().load_thread(&thread.id).unwrap().is_resolved());
 }
+
+/// That isn't a line that is full, which would have the agent try again.
+#[tokio::test]
+async fn a_message_in_a_project_that_was_put_away_says_nobody_can_be_woken() {
+    let lead = Lead::new(rest).await;
+    let started = lead.start("Look").await;
+    assert!(!started.is_error, "{}", started.text);
+    let hand = lead.threads().remove(0).id;
+    until("the thread rests", || is_free(lead.core(), &hand)).await;
+    let put_away = Request::ArchiveProject {
+        project_id: lead.project.clone(),
+        archived: true,
+    };
+    lead.core().handle(put_away).await.unwrap();
+    let message = json!({ "thread": "t1", "text": "Hello" });
+    let sent = lead.call("message_thread", message).await;
+    assert!(sent.is_error);
+    assert!(!sent.text.contains("messages waiting"), "{}", sent.text);
+}

@@ -374,6 +374,9 @@ pub struct Core {
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
+    /// Held while a folder's project is looked for and made, or two that ask
+    /// at once would get two.
+    finding_projects: Mutex<()>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -672,6 +675,7 @@ impl Core {
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
             starting_threads: Mutex::default(),
+            finding_projects: Mutex::default(),
             deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
@@ -1911,6 +1915,7 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
+        self.take_kits_folders()?;
         Ok(recovered_turns)
     }
 
@@ -3614,9 +3619,9 @@ impl Core {
             return;
         };
         let path = path.to_string_lossy();
-        let there = self.with_store(|s| {
-            let there = s.project_by_path_even_aside(&path)?;
-            Ok(there.filter(|it| s.project(&it.id).is_ok_and(|seen| seen.is_none())))
+        let there = self.with_store(|s| match s.project_by_path(&path)? {
+            Some(_) => Ok(None),
+            None => s.project_by_path_even_aside(&path),
         });
         if let Ok(Some(project)) = there {
             self.finish_deletions(&project.id, None).await;
@@ -3642,6 +3647,8 @@ impl Core {
                 .into_owned(),
             false => self.picked(&path)?,
         };
+        let is_git = !is_chats && named_projects::is_git(&root_path);
+        let _alone = lock(&self.finding_projects);
         // One that is put away stays so: the folder gets a new one.
         let there = self.with_store(|s| s.projects())?;
         let mut there = there
@@ -3650,7 +3657,6 @@ impl Core {
         if let Some(project) = there.next() {
             return Ok((project, false));
         }
-        let is_git = !is_chats && named_projects::is_git(&root_path);
         let folder = loft_protocol::WorkFolder {
             path: root_path.clone(),
             own_copy: is_git && (own_copy || self.config().worktrees.mode == "worktree"),
@@ -3671,14 +3677,9 @@ impl Core {
             is_muted: false,
             id,
         };
-        let added = self.commit(vec![Event::ProjectAdded {
+        self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
-        }]);
-        if let Err(err) = added {
-            // Asked for twice at once: the other one was first.
-            let there = self.with_store(|s| s.project_by_path(&project.root_path))?;
-            return there.map(|project| (project, false)).ok_or(err);
-        }
+        }])?;
         Ok((project, true))
     }
 

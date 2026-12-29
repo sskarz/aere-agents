@@ -3213,6 +3213,7 @@ impl AppStore {
             .workspace
             .threads
             .iter()
+            .filter(|t| !self.begins_once_placed(&t.id))
             .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
         // What was begun elsewhere gets a fresh one: this may be set up
@@ -3266,6 +3267,7 @@ impl AppStore {
             .workspace
             .threads
             .iter()
+            .filter(|t| !self.begins_once_placed(&t.id))
             .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
         // What was begun elsewhere gets a fresh one: this may be set up
@@ -4229,6 +4231,9 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
+        let Some(message) = self.once_placed(&thread_id, message) else {
+            return;
+        };
         let body = Request::Enqueue {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
@@ -4308,6 +4313,9 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
+        let Some(message) = self.once_placed(&thread_id, message) else {
+            return;
+        };
         let body = Request::SendMessage {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
