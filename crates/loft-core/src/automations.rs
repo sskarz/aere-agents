@@ -362,6 +362,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,

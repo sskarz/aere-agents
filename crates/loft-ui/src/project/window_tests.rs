@@ -7,12 +7,12 @@ mod made_tests;
 use super::*;
 use loft_protocol::{CardPress, EventEnvelope, Item, Request, RequestId, Thread};
 
-const COORDINATOR: &str = "coordinator";
-const HELPER: &str = "0b6c7e52-3a1f-4c49-9e0c-6e8a5d2f1b34";
+pub(super) const COORDINATOR: &str = "coordinator";
+pub(super) const HELPER: &str = "0b6c7e52-3a1f-4c49-9e0c-6e8a5d2f1b34";
 const REQUEST: &str = "a3b0c1d2-1111-4222-8333-444455556666";
 
 /// A thread of the project, with what it has besides.
-fn member(id: &str, title: &str, more: Value) -> Thread {
+pub(super) fn member(id: &str, title: &str, more: Value) -> Thread {
     let mut thread = json!({
         "id": id, "project_id": "p", "title": title, "harness": "fake", "model": null, "interaction_mode": "ask",
         "cwd": "/", "status": "idle", "created_at_ms": 0, "updated_at_ms": 0, "started_at_ms": 1,
@@ -76,7 +76,7 @@ fn report(words: &str) -> Item {
 
 impl Shown<'_> {
     /// The project, its coordinator's chat with so many rows, and its threads.
-    fn has_project(&mut self, rows: usize, threads: Vec<Thread>) {
+    pub(super) fn has_project(&mut self, rows: usize, threads: Vec<Thread>) {
         let mut said = chat(COORDINATOR, rows);
         let Snapshot::Thread { thread, .. } = &mut said else {
             unreachable!()
@@ -117,7 +117,7 @@ impl Shown<'_> {
     }
 
     /// Something of a thread changed.
-    fn hears_of(&mut self, name: &str, change: impl FnOnce(&mut Thread)) {
+    pub(super) fn hears_of(&mut self, name: &str, change: impl FnOnce(&mut Thread)) {
         self.store.update(self.cx, |store, cx| {
             let mut threads = store.workspace.threads.iter_mut();
             change(threads.find(|t| t.id == id(name)).unwrap());
@@ -131,7 +131,7 @@ impl Shown<'_> {
         self.cx.debug_bounds(what).is_some()
     }
 
-    fn hovers(&mut self, what: &'static str) -> gpui::Point<gpui::Pixels> {
+    pub(super) fn hovers(&mut self, what: &'static str) -> gpui::Point<gpui::Pixels> {
         let bounds = self.cx.debug_bounds(what);
         let at = bounds.unwrap_or_else(|| panic!("no {what}")).center();
         self.cx
@@ -154,7 +154,7 @@ impl Shown<'_> {
         self.draws();
     }
 
-    fn selected(&self) -> Option<ThreadId> {
+    pub(super) fn selected(&self) -> Option<ThreadId> {
         self.store
             .read_with(self.cx, |store, _| store.selected.clone())
     }
@@ -183,7 +183,7 @@ impl Shown<'_> {
     }
 }
 
-fn helper(more: Value) -> Thread {
+pub(super) fn helper(more: Value) -> Thread {
     member(HELPER, "Fix it", more)
 }
 
@@ -232,14 +232,18 @@ fn a_project_without_a_chat_asks_the_engine_for_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_thread_that_needs_the_person_stands_in_the_sidebar_too(cx: &mut TestAppContext) {
+fn a_project_says_in_the_sidebar_how_much_of_it_needs_the_person(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_project(3, vec![helper(json!({"status": "running"}))]);
-    assert!(!app.sees("chat Fix it"));
+    assert!(!app.sees("1 in Garden"));
     app.hears_of(HELPER, |t| t.status = ThreadStatus::WaitingApproval);
-    assert!(app.sees("chat Fix it"));
-    app.clicks("chat Fix it");
-    assert_eq!(app.selected(), Some(id(HELPER)));
+    assert!(app.sees("1 in Garden"));
+    // Its threads are on its page, not among the chats.
+    assert!(!app.sees("chat Fix it"));
+    app.hears_of(COORDINATOR, |t| t.waits_for_person = true);
+    assert!(app.sees("2 in Garden"));
+    app.hears_of(HELPER, |t| t.status = ThreadStatus::Idle);
+    assert!(app.sees("1 in Garden"));
 }
 
 #[gpui::test]
@@ -792,11 +796,11 @@ fn a_thread_with_something_that_waits_stands_where_it_is_seen(cx: &mut TestAppCo
     app.has_project(3, vec![helper(json!({}))]);
     app.opens(COORDINATOR);
     app.plays(1_000);
-    assert!(!app.sees("chat Fix it"));
+    assert!(!app.sees("1 in Garden"));
     app.hears_of(HELPER, |t| t.waits_for_person = true);
     app.draws();
     assert!(app.sees("status Waits for you"));
-    assert!(app.sees("chat Fix it"), "in the sidebar too");
+    assert!(app.sees("1 in Garden"), "in the sidebar too");
 }
 
 /// The engine's word on what waits in the coordinator's chat.

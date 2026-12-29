@@ -80,18 +80,8 @@ impl Row {
     }
 }
 
-/// Open the picker. Called from the workspace's own handlers, so it reads
+/// Open the picker, taking what is typed in the chat `from` along to the new one. Called from the workspace's own handlers, so it reads
 /// the store, not the view.
-pub fn open(
-    view: Entity<WorkspaceView>,
-    store: &Entity<crate::store::AppStore>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    open_at(Step::Projects, None, view, store, window, cx)
-}
-
-/// The same, taking what is typed in the chat `from` along to the new one.
 pub fn open_moving(
     from: loft_protocol::ThreadId,
     view: Entity<WorkspaceView>,

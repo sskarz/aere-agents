@@ -1,12 +1,28 @@
 // Changed for Aere Agents.
-//! The window's left side: what needs you, projects, chats.
+//! The window's left side: a new chat, projects, every chat outside them. What stands where is worked out in `side_lists.rs`, the rows are
+//! drawn in `side_rows.rs`, their menus are in `side_menus.rs`.
 
+use super::side_lists::{Finds, Lists, Look, OfProject, Row, in_sight, needs_the_person};
+use super::side_rows::{self, SideRow, side_row, words};
 use super::*;
-use std::collections::HashSet;
 
-/// Every row is as tall as this, and its logo or badge starts this far in.
-const ROW_HEIGHT: f32 = 34.;
-const ROW_PAD: f32 = 9.;
+/// Left and right of the rows.
+const MARGIN: f32 = 11.;
+/// How far a row is moved in under another.
+const STEP: f32 = 14.;
+/// So much above and below what is in sight is built too.
+const SPARE: f32 = 500.;
+/// The threads a search shows under their project. The others are on its page.
+const FOUND: usize = 30;
+
+/// What every row is drawn with.
+struct With<'a> {
+    store: &'a AppStore,
+    /// What the chats outside projects are filed under.
+    plain: Vec<ProjectId>,
+    p: &'a Palette,
+    window: &'a Window,
+}
 
 impl WorkspaceView {
     /// Open the search field and type in it.
@@ -25,108 +41,75 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// A run of rows. With `older`, what nobody touched for 12 hours waits
-    /// behind a line at its end.
-    fn render_rows(
-        &mut self,
-        rows: Vec<Nested<'_>>,
-        older: bool,
-        indent: usize,
-        drawn: &mut Vec<ThreadId>,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
-        let (recent, old) = if older {
-            split_older(rows, &self.store.read(cx).unread, now_ms())
-        } else {
-            (rows, Vec::new())
-        };
-        let mut list = v_flex();
-        for row in &recent {
-            list = list.child(self.sidebar_row(row, indent, drawn, p, cx));
-        }
-        if old.is_empty() {
-            return list;
-        }
-        let open = self.show_older;
-        if open {
-            for row in &old {
-                list = list.child(self.sidebar_row(row, indent, drawn, p, cx));
+    /// Whoever waits for you, else a new chat.
+    pub(super) fn ask_agent(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            let plain = s.chats_projects();
+            let threads = s.workspace.threads.iter();
+            let needs =
+                |t: &&loft_protocol::Thread| needs_the_person(t, plain.contains(&t.project_id));
+            let waiting = threads.filter(needs);
+            // The one that waits longest.
+            let first = waiting
+                .min_by_key(|t| t.updated_at_ms)
+                .map(|t| t.id.clone());
+            match first {
+                Some(id) => s.select_thread(id, cx),
+                None => s.new_chat(None, cx),
             }
-        }
-        let count = old.iter().filter(|r| r.depth == 0).count();
-        list.child(quiet_row(
-            "older-chats",
-            if open {
-                "Fewer".into()
-            } else {
-                format!("{count} more")
-            },
-            14. * indent as f32,
-            p,
-            cx.listener(|this, _, _, cx| {
-                this.show_older = !this.show_older;
-                cx.notify();
-            }),
-        ))
+        });
+        self.uncover(cx);
     }
 
-    fn sidebar_row(
-        &self,
-        row: &Nested<'_>,
-        indent: usize,
-        drawn: &mut Vec<ThreadId>,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let thread = row.thread;
-        let id = &thread.id;
-        drawn.push(id.clone());
-        let (open, unread) = {
-            let store = self.store.read(cx);
-            (
-                store.selected.as_ref() == Some(id),
-                store.unread.contains(id),
-            )
+    fn lists<'a>(&self, store: &'a AppStore, plain: &[ProjectId]) -> Lists<'a> {
+        let searching = !self.query.is_empty();
+        let finds_name = |name: &str| name.to_lowercase().contains(&self.query);
+        // A project's own chat is its row, unless a message in there matched.
+        let finds_thread = |t: &loft_protocol::Thread, project: &str| {
+            let is_row = t.is_coordinator() && !self.search_hits.contains_key(&t.id);
+            !is_row && self.search_matches(t, project)
         };
-        let multi = &self.multi;
-        let phone = self.sidebar_width != SIDEBAR_WIDTH;
-        let renaming = self.renaming.as_ref().is_some_and(|(r, _, _)| r == id);
-        let row_view = thread_row(
-            &self.store,
-            thread,
-            row.depth + indent,
-            row.under,
-            open,
-            multi.contains(id),
-            unread,
-            self.row_menu.as_ref() == Some(id),
-            self.renaming
-                .as_ref()
-                .filter(|(r, _, _)| r == id)
-                .map(|(_, input, _)| input.clone()),
-            // A message matched (not just the title): show where.
-            self.search_hits
-                .get(id)
-                .filter(|_| !thread.title.to_lowercase().contains(&self.query)),
-            (multi.len() > 1 && multi.contains(id)).then(|| multi.clone()),
-            p,
-            cx,
-        );
-        if !phone || renaming {
-            return row_view;
+        let unfolded = Default::default();
+        Look {
+            projects: &store.workspace.projects,
+            threads: &store.workspace.threads,
+            plain,
+            pinned_projects: &store.pinned_projects,
+            pinned_threads: &store.pinned_threads,
+            folded: match searching {
+                true => &unfolded,
+                false => &store.folded_threads,
+            },
+            selected: store.selected.as_ref(),
+            is_listed: &|t| self.lists_thread(t),
+            finds: searching.then_some(Finds {
+                name: &finds_name,
+                thread: &finds_thread,
+            }),
         }
-        // On a phone the sidebar covers the conversation: a tap on a row
-        // (the thread shown already, too) goes to it. Its buttons stop
-        // the click before it gets here.
-        div()
-            .id(SharedString::from(format!("phone-row-{}", id.as_str())))
-            .child(row_view)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar_open = false;
-                cx.notify();
-            }))
-            .into_any_element()
+        .lists()
+    }
+
+    /// The chats' rows from top to bottom.
+    pub(super) fn side_order(&self, cx: &App) -> Vec<ThreadId> {
+        let store = self.store.read(cx);
+        let plain = store.chats_projects();
+        self.lists(store, &plain).order().cloned().collect()
+    }
+
+    /// The message a search found in it, when its name says nothing of that.
+    fn hit(&self, thread: &loft_protocol::Thread) -> Option<&loft_protocol::SearchHit> {
+        let hit = self.search_hits.get(&thread.id)?;
+        (!thread.title.to_lowercase().contains(&self.query)).then_some(hit)
+    }
+
+    /// How high a chat's row is, with what is left under it.
+    fn chat_height(&self, thread: &loft_protocol::Thread, window: &Window) -> f32 {
+        let lines = match self.hit(thread) {
+            Some(_) => 2. * 1.4 * f32::from(window.rem_size()) + 10.,
+            None => side_rows::ROW,
+        };
+        lines.max(side_rows::ROW).ceil() + side_rows::GAP
     }
 
     pub(super) fn render_sidebar(
@@ -136,160 +119,116 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (mut projects, mut threads, unread, selected) = {
-            let store = self.store.read(cx);
-            (
-                store.workspace.projects.clone(),
-                // Without each agent's commands: nothing here reads them,
-                // and with them this copy, made for every frame, was half
-                // a megabyte for a couple of dozen threads.
-                store
-                    .workspace
-                    .threads
-                    .iter()
-                    .map(|thread| loft_protocol::Thread {
-                        title: store.title_of(thread),
-                        ..thread.without_commands()
-                    })
-                    .collect::<Vec<_>>(),
-                store.unread.clone(),
-                store.selected.clone(),
-            )
-        };
+        let entity = self.store.clone();
         // Rows picked together (gone threads drop out).
-        self.multi.retain(|id| threads.iter().any(|t| &t.id == id));
-        // Drafts (new threads not sent yet) go first; everything else stays
-        // most recent first. A draft keeps its creation time so typing
-        // doesn't re-sort, which would otherwise sink it under any thread
-        // that did something since.
-        threads.sort_by_key(|t| t.is_started() || t.parent.is_some());
+        self.multi
+            .retain(|id| entity.read(cx).workspace.thread(id).is_some());
+        let store = entity.read(cx);
+        let with = With {
+            store,
+            plain: store.chats_projects(),
+            p,
+            window,
+        };
+        let lists = self.lists(store, &with.plain);
+        if let Some(id) = self.reveals.take() {
+            self.reveal(&id, &lists, window);
+        }
         let searching = !self.query.is_empty();
-        projects.retain(|p| !self.store.read(cx).is_chats(p));
-        // Pinned projects first, in pin order; then the rest as they were.
-        let pins = self.store.read(cx).pinned_projects.clone();
-        projects.sort_by_key(|p| pins.iter().position(|x| *x == p.id).unwrap_or(usize::MAX));
-        let folded_threads = if searching {
-            Default::default()
-        } else {
-            self.store.read(cx).folded_threads.clone()
-        };
-        let (archived, live): (Vec<_>, Vec<_>) = threads
-            .iter()
-            .filter(|t| {
-                let name = projects
-                    .iter()
-                    .find(|p| p.id == t.project_id)
-                    .map_or("", |p| p.name.as_str());
-                self.search_matches(t, name)
-            })
-            .partition(|t| t.status == ThreadStatus::Archived);
-        let mut live = live;
-        live.retain(|t| self.lists_thread(t));
 
-        let mut drawn: Vec<ThreadId> = Vec::new();
-        let mut list = v_flex().px(px(11.)).pb_4().gap(px(17.));
-        let section = |heading: gpui_kit::Div, rows: gpui_kit::Div| {
-            v_flex()
-                .gap(px(4.))
-                .child(heading.h(px(26.)).pl(px(ROW_PAD)).items_center())
+        let mut list = v_flex().px(px(MARGIN)).pt(px(2.)).pb_4();
+        if !searching {
+            let plus = ink::mark(&aere_ink::PLUS, p.foreground);
+            let new = side_row(
+                SideRow {
+                    hint: Some("A new chat outside projects".into()),
+                    ..SideRow::new("new-chat", plus, "New chat")
+                },
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |s, cx| s.new_chat(None, cx));
+                this.uncover(cx);
+            }));
+            #[cfg(all(test, feature = "test-support"))]
+            let new = new.debug_selector(|| "new chat".into());
+            list = list.child(new).child(space(12.));
+        }
+
+        if !lists.pinned.is_empty() {
+            let rows = side_rows::rows();
+            let rows =
+                rows.children((lists.pinned.iter()).map(|row| self.chat_row(row, 0., &with, cx)));
+            list = list
+                .child(side_rows::heading("Pinned", p))
                 .child(rows)
-        };
-        let heading = |text: &'static str| h_flex().child(ink::title(17.).child(text));
+                .child(space(12.));
+        }
 
-        // Whoever waits for an answer comes first, and stands nowhere else.
-        let (waiting, rest): (Vec<_>, Vec<_>) = live.into_iter().partition(|t| t.needs_person());
-        if !waiting.is_empty() {
-            let rows = nest_forks(waiting, &Default::default());
-            let rows = rows
-                .into_iter()
-                .map(|r| Nested {
-                    depth: 0,
-                    under: None,
-                    ..r
+        if !searching || !lists.projects.is_empty() {
+            let add = div()
+                .id("add-project")
+                .flex_none()
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|d| d.bg(p.hover))
+                .child(ink::mark(&aere_ink::PLUS, p.foreground))
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new("New project").build(window, cx)
                 })
-                .collect();
-            let rows = self.render_rows(rows, false, 0, &mut drawn, p, cx);
-            list = list.child(section(heading("Needs you").text_color(p.red), rows));
-        }
-
-        let (pinned, rest) = self.split_pinned(rest, cx);
-        if !pinned.is_empty() {
-            let rows = nest_forks(pinned, &folded_threads);
-            let rows = self.render_rows(rows, false, 0, &mut drawn, p, cx);
-            list = list.child(section(heading("Pinned"), rows));
-        }
-
-        // The project of the open chat, unless that stands further up already.
-        let selected = selected.filter(|id| !drawn.contains(id));
-        let selected =
-            selected.and_then(|id| Some(&threads.iter().find(|t| t.id == id)?.project_id));
-        let (mut rows, mut projects_shown) = (v_flex(), false);
-        let ids: HashSet<&ProjectId> = projects.iter().map(|p| &p.id).collect();
-        for project in &projects {
-            let of_it = |t: &&loft_protocol::Thread| t.project_id == project.id;
-            // Its threads stand on its page, and here only for a search.
-            // Its own chat is the row itself, unless a message in there matched.
-            let has_hit = |t: &loft_protocol::Thread| {
-                !t.is_coordinator() || self.search_hits.contains_key(&t.id)
-            };
-            let found: Vec<_> = (rest.iter().chain(&archived).copied())
-                .filter(|t| searching && of_it(t) && has_hit(t))
-                .collect();
-            let is_found = project.name.to_lowercase().contains(&self.query);
-            if searching && found.is_empty() && !is_found {
-                continue;
-            }
-            projects_shown = true;
-            let threads: Vec<_> = threads.iter().filter(of_it).collect();
-            rows = rows.child(project_row(
-                &self.store,
-                project,
-                &threads,
-                selected == Some(&project.id),
-                &unread,
-                window.last_input_was_touch(),
-                p,
-                cx,
-            ));
-            let found = nest_forks(found, &folded_threads);
-            rows = rows.child(self.render_rows(found, false, 1, &mut drawn, p, cx));
-        }
-        if !searching || projects_shown {
-            let add = icon_button(
-                "add-project",
-                IconName::Plus,
-                p,
+                .claims_press()
                 // New, local folder, git URL or GitHub.
-                cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     crate::new_in::open_sources(cx.entity(), &this.store, window, cx)
-                }),
-            );
-            let heading = heading("Projects").justify_between().pr(px(3.)).child(add);
-            list = list.child(section(heading, rows));
+                }));
+            let heading = side_rows::heading("Projects", p)
+                .justify_between()
+                .child(add);
+            let mut rows = side_rows::rows();
+            if lists.projects.is_empty() {
+                rows = rows.child(side_rows::nothing("No projects yet.", p));
+            }
+            for of in &lists.projects {
+                rows = rows.child(self.project_row(of, p, cx));
+                let found = of.found.iter().take(FOUND);
+                rows = rows.children(found.map(|row| self.chat_row(row, STEP, &with, cx)));
+                if let Some(more) = of.found.len().checked_sub(FOUND).filter(|n| *n > 0) {
+                    let id = of.project.id.clone();
+                    let open =
+                        cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
+                            this.store
+                                .update(cx, |s, cx| s.open_project(id.clone(), cx));
+                            this.uncover(cx);
+                        });
+                    let title = format!("{more} more on its page");
+                    let id = format!("more-of-{}", of.project.id);
+                    rows = rows
+                        .child(side_rows::more_row(id, title, false, 0, STEP, p).on_click(open));
+                }
+                // (A breath under the open one.)
+                rows = rows.when(of.is_open && !searching, |d| {
+                    d.child(space(4. - side_rows::GAP))
+                });
+            }
+            list = list.child(heading).child(rows).child(space(12.));
         }
 
-        let own: Vec<_> = rest
-            .iter()
-            .copied()
-            .filter(|t| !ids.contains(&t.project_id))
-            .collect();
-        let archived: Vec<_> = (archived.into_iter())
-            .filter(|t| !ids.contains(&t.project_id))
-            .collect();
-        if !own.is_empty() || !archived.is_empty() {
-            let any_old = !searching && {
-                let rows = nest_forks(own.clone(), &folded_threads);
-                !split_older(rows, &unread, now_ms()).1.is_empty()
+        if !searching || !lists.chats.is_empty() {
+            list = list.child(side_rows::heading("Chats", p));
+            list = match lists.chats.is_empty() {
+                true => list.child(side_rows::nothing(
+                    "Chats outside projects show up here.",
+                    p,
+                )),
+                false => list.child(self.chats(&lists.chats, &with, cx)),
             };
-            let rows = nest_forks(own, &folded_threads);
-            let mut rows = self.render_rows(rows, !searching, 0, &mut drawn, p, cx);
-            // Past the oldest: what was put away.
-            if !archived.is_empty() && (!any_old || self.show_older) {
-                rows = rows.children(self.archived_rows(&archived, p, cx));
-            }
-            list = list.child(section(heading("Chats"), rows));
+        } else if lists.projects.is_empty() && lists.pinned.is_empty() {
+            list = list.child(side_rows::nothing("Nothing found.", p));
         }
-        self.visible_rows = drawn;
 
         v_flex()
             .w(px(self.sidebar_width))
@@ -304,92 +243,356 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.side_scroll)
                     .child(list.flex_shrink_0()),
             )
             .child(self.sidebar_foot(p, cx))
             .into_any_element()
     }
 
-    /// Pinned threads in pin order, each with what is under it, and the rest.
-    fn split_pinned<'a>(
-        &self,
-        threads: Vec<&'a loft_protocol::Thread>,
-        cx: &gpui_kit::App,
-    ) -> (
-        Vec<&'a loft_protocol::Thread>,
-        Vec<&'a loft_protocol::Thread>,
-    ) {
-        let mut pinned: Vec<&loft_protocol::Thread> = (self.store.read(cx).pinned_threads.iter())
-            .filter_map(|id| threads.iter().copied().find(|t| &t.id == id))
-            .collect();
-        let mut at = 0;
-        while at < pinned.len() {
-            let parent = &pinned[at].id;
-            let children: Vec<_> = threads
-                .iter()
-                .copied()
-                .filter(|t| {
-                    (t.parent.as_ref()).is_some_and(|p| !p.detached && &p.thread_id == parent)
-                        && !pinned.iter().any(|x| x.id == t.id)
-                })
-                .collect();
-            pinned.extend(children);
-            at += 1;
-        }
-        let ids: HashSet<&ThreadId> = pinned.iter().map(|t| &t.id).collect();
-        let rest = threads
-            .into_iter()
-            .filter(|t| !ids.contains(&t.id))
-            .collect();
-        (pinned, rest)
+    /// The chats' rows: however many there are, only those in sight are built.
+    fn chats(&self, rows: &[Row], with: &With, cx: &Context<Self>) -> gpui_kit::Div {
+        let window = with.window;
+        let sight = self.sight(window);
+        let from = sight.start - self.chats_at.get().unwrap_or_default();
+        let sizes = rows.iter().map(|row| self.chat_height(row.thread, window));
+        let (built, before, after) = in_sight(sizes, from..from + sight.end - sight.start, SPARE);
+        #[cfg(all(test, feature = "test-support"))]
+        built
+            .clone()
+            .for_each(|_| crate::items::built::one(&ThreadId::from("sidebar".to_owned()), "row"));
+        let (scroll, at) = (self.side_scroll.clone(), self.chats_at.clone());
+        let view = cx.entity().downgrade();
+        let place = gpui_kit::canvas(
+            move |bounds, _, cx| {
+                let top = f32::from(bounds.top() - scroll.bounds().top() - scroll.offset().y);
+                // Moved further than the spare rows reach: others are in sight now.
+                if at
+                    .replace(Some(top))
+                    .is_none_or(|was| (was - top).abs() > SPARE / 2.)
+                {
+                    cx.defer(move |cx| _ = view.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let rows = &rows[built];
+        v_flex()
+            .relative()
+            .child(place.absolute().top_0().left_0().size_0())
+            .child(space(before))
+            .children(rows.iter().map(|row| {
+                div()
+                    .flex_none()
+                    .h(px(self.chat_height(row.thread, window)))
+                    .child(self.chat_row(row, 0., with, cx))
+            }))
+            .child(space(after))
     }
 
-    /// Archived threads: hidden unless asked for; each can be restored.
-    fn archived_rows(
-        &self,
-        archived: &[&loft_protocol::Thread],
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut rows = vec![quiet_row(
-            "archived-toggle",
-            format!("Archived ({})", archived.len()),
-            0.,
-            p,
-            cx.listener(|this, _, _, cx| {
-                this.show_archived = !this.show_archived;
-                cx.notify();
-            }),
-        )];
-        if !self.show_archived {
-            return rows;
+    /// What part of the list is in sight.
+    fn sight(&self, window: &Window) -> std::ops::Range<f32> {
+        let mut height = f32::from(self.side_scroll.bounds().size.height);
+        if height <= 0. {
+            height = f32::from(window.viewport_size().height);
         }
-        rows.extend(archived.iter().map(|t| {
-            let id = t.id.clone();
-            h_flex()
-                .gap_2()
-                .items_center()
-                .h(px(ROW_HEIGHT))
-                .px(px(ROW_PAD))
-                .text_color(p.muted_foreground)
-                .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("unarchive-{}", t.id)))
-                        .px_1p5()
-                        .rounded(px(5.))
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                        .child("Restore")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = id.clone();
-                            this.store.update(cx, |s, cx| s.unarchive_thread(id, cx));
-                        })),
+        let top = -f32::from(self.side_scroll.offset().y);
+        top..top + height
+    }
+
+    /// Scrolls to a chat's row, unless it is in sight.
+    fn reveal(&self, id: &ThreadId, lists: &Lists, window: &Window) {
+        let (Some(at), Some(top)) = (
+            lists.chats.iter().position(|row| &row.thread.id == id),
+            self.chats_at.get(),
+        ) else {
+            return;
+        };
+        let above = lists.chats[..at].iter();
+        let above: f32 = above.map(|row| self.chat_height(row.thread, window)).sum();
+        let (top, sight) = (top + above, self.sight(window));
+        if top < sight.start || top + side_rows::ROW > sight.end {
+            let middle = (sight.end - sight.start) / 2.;
+            let to = gpui_kit::point(px(0.), px(-(top - middle).max(0.)));
+            self.side_scroll.set_offset(to);
+        }
+    }
+
+    /// On a phone the sidebar covers what was picked in it.
+    fn uncover(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_width != SIDEBAR_WIDTH {
+            self.sidebar_open = false;
+            cx.notify();
+        }
+    }
+
+    /// The field its name is changed in, while it is.
+    fn rename_field(&self, named: Named, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let (_, input, _) = self.renaming.as_ref().filter(|(it, _, _)| *it == named)?;
+        let field = div()
+            .id("rename-field")
+            .w_full()
+            .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.finish_rename(false, cx);
+                }
+            }))
+            // Clicks in the field stay in the field; a click anywhere else
+            // saves.
+            .claims_press()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.finish_rename(true, cx)))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .px(px(1.))
+            .ml(px(-6.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(p.accent.opacity(0.8))
+            .bg(p.background)
+            .child(Input::new(input).appearance(false).small().text_sm());
+        #[cfg(all(test, feature = "test-support"))]
+        let field = field.debug_selector(|| "rename".into());
+        Some(field.into_any_element())
+    }
+
+    /// A project: a click opens its page, a second one renames it.
+    fn project_row(&self, of: &OfProject, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let project = of.project;
+        let menu =
+            || side_menus::project_menu(project, of.is_open, &self.store, cx.entity().downgrade());
+        let options = of.is_open.then(|| {
+            options_button(
+                "project",
+                project.id.as_str(),
+                "Rename, folders, coordinator, archive",
+                menu(),
+                p,
+            )
+        });
+        let row = side_row(
+            SideRow {
+                needs: of.needs,
+                is_open: of.is_open,
+                button: options,
+                instead: self.rename_field(Named::Project(project.id.clone()), p, cx),
+                ..SideRow::new(
+                    format!("project-head-{}", project.id),
+                    crate::project_icon::badge(project, 22., p),
+                    project.name.clone(),
                 )
+            },
+            p,
+        );
+        #[cfg(all(test, feature = "test-support"))]
+        let row = {
+            let (name, needs) = (project.name.clone(), of.needs);
+            let badge = (needs > 0).then(|| {
+                div()
+                    .absolute()
+                    .size_0()
+                    .debug_selector(move || format!("{needs} in {name}"))
+            });
+            let name = project.name.clone();
+            row.children(badge)
+                .debug_selector(move || format!("project {name}"))
+        };
+        let id = project.id.clone();
+        row.on_click(
+            cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
+                this.multi.clear();
+                if e.click_count() == 2 {
+                    this.start_project_rename(id.clone(), window, cx);
+                    return;
+                }
+                // ⌘-click (Ctrl elsewhere): beside the current one.
+                let beside = e.modifiers().secondary(cx);
+                this.store.update(cx, |s, cx| {
+                    if beside {
+                        s.expect_new_pane();
+                    }
+                    s.open_project(id.clone(), cx);
+                });
+                this.uncover(cx);
+            }),
+        )
+        .context_menu(menu())
+        .into_any_element()
+    }
+
+    fn chat_row(&self, row: &Row, inset: f32, with: &With, cx: &Context<Self>) -> AnyElement {
+        let With {
+            store, p, window, ..
+        } = *with;
+        let thread = row.thread;
+        let id = &thread.id;
+        let is_closed = thread.status == ThreadStatus::Archived;
+        let is_draft = !thread.is_started() && thread.parent.is_none();
+        let title = chat_title(thread, store);
+        let is_open = store.selected.as_ref() == Some(id);
+        let hit = self.hit(thread);
+        let editing = self.rename_field(Named::Chat(id.clone()), p, cx);
+        let is_editing = editing.is_some();
+        let found = hit.map(|hit| {
+            v_flex()
+                .gap(px(2.))
+                .child(div().truncate().child(title.clone()))
+                .child(search_snippet(hit, p))
                 .into_any_element()
-        }));
-        rows
+        });
+        let view = cx.entity().downgrade();
+        let is_plain = with.plain.contains(&thread.project_id);
+        let needs = needs_the_person(thread, is_plain);
+        // A right-click's menu; without one (on a phone) the open row has a button for it.
+        let button = (is_open && window.last_input_was_touch() && is_plain).then(|| {
+            options_button(
+                "chat",
+                id.as_str(),
+                "Rename, close, delete",
+                side_menus::chat_menu(thread, &self.store, view.clone()),
+                p,
+            )
+        });
+        let side = side_row(
+            SideRow {
+                instead: editing.or(found),
+                detail: Some(match is_draft {
+                    true => "Draft".into(),
+                    false => side_rows::ago(thread.last_used_ms(), now_ms()).into(),
+                }),
+                needs: usize::from(needs),
+                button,
+                is_open,
+                is_faded: is_closed,
+                inset: inset + STEP * row.depth.min(4) as f32,
+                ..SideRow::new(
+                    format!("thread-{id}"),
+                    mark_of(thread, store, 16., p),
+                    title,
+                )
+            },
+            p,
+        );
+        #[cfg(all(test, feature = "test-support"))]
+        let side = {
+            let title = thread.title.clone();
+            let badge = needs.then(|| title.clone());
+            let badge = badge.map(|title| {
+                div()
+                    .absolute()
+                    .size_0()
+                    .debug_selector(move || format!("{title} waits"))
+            });
+            side.children(badge)
+                .debug_selector(move || format!("chat {title}"))
+        };
+        let bulk = self.multi.len() > 1 && self.multi.contains(id);
+        let side = side
+            .when(self.multi.contains(id), |d| d.bg(p.selected))
+            .children(row.under.map(|under| self.fold(id, under, p)))
+            .on_click({
+                let (id, reveal) = (id.clone(), hit.map(|h| h.item_id.clone()));
+                cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    let id = id.clone();
+                    // Shift-click: every thread from the last one clicked to here.
+                    if event.modifiers().shift {
+                        this.select_range(id, cx);
+                        return;
+                    }
+                    this.multi.clear();
+                    this.anchor = Some(id.clone());
+                    // A closed one that a search found goes on.
+                    if is_closed {
+                        this.store
+                            .update(cx, |s, cx| s.unarchive_thread(id.clone(), cx));
+                        this.uncover(cx);
+                        return;
+                    }
+                    // Double-click: rename in place.
+                    if event.click_count() == 2 {
+                        this.start_rename(id, window, cx);
+                        return;
+                    }
+                    // ⌘-click (Ctrl elsewhere): beside the current one, in a
+                    // pane of its own.
+                    if event.modifiers().secondary(cx) {
+                        this.store.update(cx, |s, cx| s.open_pane(id.clone(), cx));
+                    } else {
+                        this.store
+                            .update(cx, |s, cx| s.select_thread(id.clone(), cx));
+                    }
+                    // From a search: show the message that matched.
+                    if let Some(item) = reveal.clone() {
+                        let thread = this.store.update(cx, |s, cx| s.ensure_thread(&id, cx));
+                        thread.update(cx, |t, cx| t.reveal(item, cx));
+                    }
+                    this.uncover(cx);
+                })
+            })
+            .when(!is_editing && !is_closed, |d| {
+                d.on_drag(
+                    DraggedThread {
+                        id: id.clone(),
+                        title: thread.title.clone(),
+                    },
+                    |d, _, _, cx| cx.new(|_| d.clone()),
+                )
+            });
+        if bulk {
+            // Part of a multi-selection: one menu for all of them.
+            return side
+                .context_menu(bulk_menu_items(self.multi.clone(), &self.store, view))
+                .into_any_element();
+        }
+        if is_plain {
+            return side
+                .context_menu(side_menus::chat_menu(thread, &self.store, view))
+                .into_any_element();
+        }
+        let rename = move |id, window: &mut Window, cx: &mut App| {
+            _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
+        };
+        side.context_menu(thread_menu_items(thread, &self.store, rename))
+            .into_any_element()
+    }
+
+    /// In the margin of a chat that others came from: folds them away, and says how many are.
+    fn fold(&self, id: &ThreadId, under: side_lists::Under, p: &Palette) -> AnyElement {
+        let (store, of) = (self.store.clone(), id.clone());
+        let icon = match under.folded {
+            true => IconName::ChevronRight,
+            false => IconName::ChevronDown,
+        };
+        let text = match under.folded {
+            true => format!("Show {} from it", under.count),
+            false => "Hide those from it".to_owned(),
+        };
+        div()
+            .id(SharedString::from(format!("fold-{id}")))
+            .absolute()
+            .left(px(-9.))
+            .top_0()
+            .bottom_0()
+            .w(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(p.faint_foreground)
+            .hover(|d| d.text_color(p.foreground))
+            .child(Icon::new(icon).xsmall())
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+            })
+            .claims_press()
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let of = of.clone();
+                store.update(cx, |s, cx| s.set_thread_folded(of, !under.folded, cx));
+            })
+            .into_any_element()
     }
 
     /// The top strip: traffic lights or the app's name, and two buttons.
@@ -398,7 +601,7 @@ impl WorkspaceView {
         phone: bool,
         p: &Palette,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         h_flex()
             .id("sidebar-titlebar")
@@ -442,19 +645,10 @@ impl WorkspaceView {
                     }
                 }),
             ))
-            .child(icon_button(
-                "new-thread",
-                IconName::SquarePen,
-                p,
-                // Where it goes: a project, or none.
-                cx.listener(|this, _, window, cx| {
-                    crate::new_in::open(cx.entity(), &this.store, window, cx)
-                }),
-            ))
             .into_any_element()
     }
 
-    fn search_field(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn search_field(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         div()
             .id("sidebar-search-field")
             .flex_none()
@@ -480,7 +674,7 @@ impl WorkspaceView {
 
     /// Settings and scheduled work, and where this window is connected to
     /// when that isn't simply here.
-    fn sidebar_foot(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar_foot(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let host = store.remote();
         let (color, status) = match (&store.conn, host) {
@@ -502,6 +696,7 @@ impl WorkspaceView {
             .px(px(12.))
             .gap(px(4.))
             .items_center()
+            .child(self.cue_button.clone())
             .child(
                 div()
                     .relative()
@@ -553,153 +748,59 @@ impl WorkspaceView {
     }
 }
 
-/// A project's row: click it for its page. It says how its threads stand; those that need the person are in the list above.
-#[allow(clippy::too_many_arguments)]
-fn project_row(
-    store: &Entity<AppStore>,
-    project: &loft_protocol::Project,
-    threads: &[&loft_protocol::Thread],
-    open: bool,
-    unread: &HashSet<ThreadId>,
-    touch: bool,
-    p: &Palette,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let id = project.id.clone();
-    let group = SharedString::from(format!("project-{}", project.id));
-    let any = |is: fn(&loft_protocol::Thread) -> bool| threads.iter().any(|t| is(t));
-    let mark = if any(at_work) {
-        Some(working(p))
-    } else if any(|t| t.status == ThreadStatus::Error && !t.is_resolved()) {
-        Some(failed(p))
-    } else {
-        // (What is done tells nobody anything any more.)
-        let is_over =
-            |t: &loft_protocol::Thread| t.is_resolved() || t.status == ThreadStatus::Archived;
-        let mut open = threads.iter().filter(|t| !is_over(t));
-        open.any(|t| unread.contains(&t.id)).then(|| fresh(p))
-    };
-    let show = {
-        let id = id.clone();
-        cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
-            let id = id.clone();
-            let beside = e.modifiers().secondary(cx);
-            this.multi.clear();
-            this.store.update(cx, |s, cx| {
-                if beside {
-                    s.expect_new_pane();
-                }
-                s.open_project(id, cx);
-            });
-            // On a phone the sidebar covers what was picked.
-            if this.sidebar_width != SIDEBAR_WIDTH {
-                this.sidebar_open = false;
-            }
-            cx.notify();
-        })
-    };
-    let menu = {
-        let store = store.clone();
-        let (this_id, this_name) = (id.clone(), project.name.clone());
-        move |menu: gpui_kit::component::menu::PopupMenu,
-              _: &mut Window,
-              cx: &mut Context<gpui_kit::component::menu::PopupMenu>| {
-            use gpui_kit::component::menu::PopupMenuItem;
-            let pinned = store.read(cx).pinned_projects.contains(&this_id);
-            let (s3, i3) = (store.clone(), this_id.clone());
-            let (s4, i4) = (store.clone(), this_id.clone());
-            let (s5, i5, n5) = (store.clone(), this_id.clone(), this_name.clone());
-            menu.item(
-                PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
-                    .icon(if pinned {
-                        IconName::PinOff
-                    } else {
-                        IconName::Pin
-                    })
-                    .on_click(move |_, _, cx| {
-                        let id = i3.clone();
-                        s3.update(cx, |s, cx| s.toggle_pinned(id, cx));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("Project Settings…")
-                    .icon(IconName::Settings)
-                    .on_click(move |_, _, cx| {
-                        crate::settings::open_project(s4.clone(), i4.clone(), cx)
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("Remove Project…")
-                    .icon(IconName::Trash)
-                    .on_click(move |_, window, cx| {
-                        confirm_remove_project(s5.clone(), i5.clone(), n5.clone(), window, cx)
-                    }),
-            )
-        }
-    };
-    let row = h_flex().id(SharedString::from(format!("project-head-{}", project.id)));
-    #[cfg(all(test, feature = "test-support"))]
-    let row = {
-        let name = project.name.clone();
-        row.debug_selector(move || format!("project {name}"))
-    };
-    row.group(group.clone())
-        .gap(px(10.))
-        .items_center()
-        .pl(px(ROW_PAD))
-        .pr_1p5()
-        .h(px(ROW_HEIGHT))
-        .rounded(px(aere_ink::Corners::Row.radius()))
-        .cursor_pointer()
-        .text_base()
-        .when(open, |d| {
-            d.font_weight(FontWeight::SEMIBOLD)
-                .child(ink::outline(aere_ink::Corners::Row, p.foreground))
-        })
-        .when(!open, |d| d.hover(|d| d.bg(p.hover)))
-        .child(crate::project_icon::badge(project, 21., p))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(project.name.clone()),
-        )
-        .children(mark.map(|mark| {
-            div()
-                .flex_none()
-                .group_hover(group.clone(), |d| d.invisible())
-                .child(mark)
-        }))
-        .child(
-            div()
-                .id(SharedString::from(format!("new-wrap-{}", project.id)))
-                .absolute()
-                .right_1p5()
-                .when(!touch, |d| {
-                    d.invisible().group_hover(group, |d| d.visible())
-                })
-                .claims_press()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(icon_button(
-                    format!("new-{}", project.id),
-                    IconName::Plus,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.new_thread(Some(id.clone()), None, cx)
-                    }),
-                )),
-        )
-        .relative()
-        .on_click(show)
-        .context_menu(menu)
-        .into_any_element()
+/// Nothing, so high.
+fn space(height: f32) -> gpui_kit::Div {
+    div().flex_none().h(px(height))
 }
 
-/// An agent is busy with it: its turn runs, or work it left running does.
-fn at_work(thread: &loft_protocol::Thread) -> bool {
-    thread.status == ThreadStatus::Running || thread.is_waiting()
+/// What it goes by: one that isn't sent yet by what is typed so far.
+fn chat_title(thread: &loft_protocol::Thread, store: &AppStore) -> String {
+    match thread.draft_text() {
+        Some(draft) if !thread.is_started() && thread.title == "New thread" => {
+            draft.lines().next().unwrap_or(draft).trim().to_owned()
+        }
+        _ => store.title_of(thread),
+    }
+}
+
+/// ···, with the menu a right-click has.
+fn options_button(
+    of: &str,
+    id: &str,
+    hint: &'static str,
+    menu: impl Fn(
+        gpui_kit::component::menu::PopupMenu,
+        &mut Window,
+        &mut Context<gpui_kit::component::menu::PopupMenu>,
+    ) -> gpui_kit::component::menu::PopupMenu
+    + 'static,
+    p: &Palette,
+) -> AnyElement {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::menu::DropdownMenu as _;
+    let button = Button::new(SharedString::from(format!("options-{of}-{id}")))
+        .cursor_pointer()
+        .ghost()
+        .xsmall()
+        .w(px(26.))
+        .h(px(22.))
+        .child(
+            div()
+                .text_size(words(14.))
+                .font_weight(FontWeight::BLACK)
+                .text_color(p.foreground)
+                .child("···"),
+        )
+        .tooltip(hint)
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, menu);
+    let button = div()
+        .id(SharedString::from(format!("options-of-{of}-{id}")))
+        .claims_press()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(button);
+    #[cfg(all(test, feature = "test-support"))]
+    let button = button.debug_selector(|| "options".into());
+    button.into_any_element()
 }
 
 /// Still, unlike the one in the open chat: a list full of busy threads
@@ -722,352 +823,6 @@ pub(crate) fn fresh(p: &Palette) -> AnyElement {
         .size(px(8.))
         .rounded_full()
         .bg(p.info)
-        .into_any_element()
-}
-
-/// A quiet line that shows or hides rows.
-fn quiet_row(
-    id: impl Into<SharedString>,
-    text: String,
-    indent: f32,
-    p: &Palette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    h_flex()
-        .id(ElementId::Name(id.into()))
-        .h(px(ROW_HEIGHT))
-        .pl(px(ROW_PAD + indent))
-        .items_center()
-        .rounded(px(aere_ink::Corners::Row.radius()))
-        .cursor_pointer()
-        .text_sm()
-        .text_color(p.muted_foreground)
-        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-        .child(text)
-        .on_click(on_click)
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn thread_row(
-    store: &Entity<AppStore>,
-    thread: &loft_protocol::Thread,
-    depth: usize,
-    under: Option<Under>,
-    open: bool,
-    picked: bool,
-    unread: bool,
-    menu_open: bool,
-    renaming: Option<Entity<InputState>>,
-    hit: Option<&loft_protocol::SearchHit>,
-    bulk: Option<Vec<ThreadId>>,
-    p: &Palette,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let id = thread.id.clone();
-    let editing = renaming.is_some();
-    let view = cx.weak_entity();
-    let rename = move |id, window: &mut Window, cx: &mut App| {
-        _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
-    };
-    let trailing = match thread.status {
-        ThreadStatus::Error => Some(failed(p)),
-        _ if thread.needs_person() => Some(ink::needs_you(p)),
-        _ if at_work(thread) => Some(working(p)),
-        // Finished while you were elsewhere.
-        _ if unread => Some(fresh(p)),
-        _ if !thread.is_started() && thread.parent.is_none() => Some(
-            div()
-                .text_sm()
-                .text_color(p.faint_foreground)
-                .child("Draft")
-                .into_any_element(),
-        ),
-        _ => None,
-    };
-    let trailing = trailing.or_else(|| {
-        // A run of an automation: nobody typed it.
-        thread.automation_id.is_some().then(|| {
-            Icon::new(IconName::Clock)
-                .small()
-                .text_color(p.faint_foreground)
-                .into_any_element()
-        })
-    });
-    // An unsent draft names a new thread until it has a real title.
-    let title = match thread.draft_text() {
-        Some(draft) if !thread.is_started() && thread.title == "New thread" => {
-            draft.lines().next().unwrap_or(draft).trim().to_owned()
-        }
-        _ => thread.title.clone(),
-    };
-    let indent = ROW_PAD + 14. * depth.min(4) as f32;
-    // Threads under this one fold with a chevron in the margin (on hover,
-    // or always while folded).
-    let fold = under.map(|u| {
-        let (store, id) = (store.clone(), thread.id.clone());
-        div()
-            .id(SharedString::from(format!("fold-{}", thread.id)))
-            .absolute()
-            .left(px(indent - 12.))
-            .top_0()
-            .bottom_0()
-            .w(px(12.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_color(p.faint_foreground)
-            .hover(|d| d.text_color(p.foreground))
-            .when(!u.folded, |d| {
-                d.invisible().group_hover("thread-row", |d| d.visible())
-            })
-            .child(
-                Icon::new(if u.folded {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall(),
-            )
-            .claims_press()
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                let id = id.clone();
-                store.update(cx, |s, cx| s.set_thread_folded(id, !u.folded, cx));
-            })
-    });
-    // Folded: how many are tucked away, and whether any is at work.
-    let tucked = under.filter(|u| u.folded).map(|u| {
-        h_flex()
-            .flex_none()
-            .gap_1()
-            .items_center()
-            .px_1p5()
-            .rounded(px(5.))
-            .bg(p.muted)
-            .text_xs()
-            .text_color(p.muted_foreground)
-            .when(u.busy, |d| d.child(working(p)))
-            .child(format!("+{}", u.count))
-    });
-    let row = h_flex().id(SharedString::from(format!("thread-{}", thread.id)));
-    #[cfg(all(test, feature = "test-support"))]
-    let row = {
-        let title = thread.title.clone();
-        row.debug_selector(move || format!("chat {title}"))
-    };
-    row.relative()
-        .gap(px(10.))
-        .items_center()
-        .group("thread-row")
-        .children(fold)
-        .pl(px(indent))
-        .pr_1p5()
-        .min_h(px(ROW_HEIGHT))
-        .when(hit.is_some(), |d| d.py(px(6.)))
-        .rounded(px(aere_ink::Corners::Row.radius()))
-        .cursor_pointer()
-        .text_base()
-        .when(open || unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-        .when(open, |d| {
-            d.child(ink::outline(aere_ink::Corners::Row, p.foreground))
-        })
-        .when(picked, |d| d.bg(p.selected))
-        .when(!open && !picked, |d| d.hover(|d| d.bg(p.hover)))
-        .child(
-            div()
-                .flex_none()
-                .child(mark_of(thread, store.read(cx), 17., p)),
-        )
-        .child(match (renaming, hit) {
-            // Renaming: the title is a field; Esc puts it back.
-            (Some(input), _) => div()
-                .id("rename-field")
-                .flex_1()
-                .min_w_0()
-                .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.finish_rename(false, cx);
-                    }
-                }))
-                // Clicks in the field stay in the field; a click anywhere
-                // else saves.
-                .claims_press()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.finish_rename(true, cx)))
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .px(px(1.))
-                .ml(px(-6.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(p.accent.opacity(0.8))
-                .bg(p.background)
-                .child(Input::new(&input).appearance(false).small().text_sm())
-                .into_any_element(),
-            (None, None) => div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(title)
-                .into_any_element(),
-            // With the message that matched a search.
-            (None, Some(hit)) => v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(div().truncate().child(title))
-                .child(search_snippet(hit, p))
-                .into_any_element(),
-        })
-        .children(tucked)
-        // Under the pointer, the mark makes way for Archive and
-        // a ··· menu (the title gives up room for both).
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .when(menu_open, |d| d.min_w(px(46.)))
-                .group_hover("thread-row", |d| d.min_w(px(46.)))
-                .h(px(20.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .when(menu_open, |d| d.invisible())
-                        .when(!menu_open, |d| {
-                            d.group_hover("thread-row", |d| d.invisible())
-                        })
-                        .children(trailing),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("row-menu-wrap-{}", thread.id)))
-                        .absolute()
-                        .right_0()
-                        .h_full()
-                        .pl(px(6.))
-                        // Over the end of a long title.
-                        .bg(p.sidebar)
-                        .when(!menu_open, |d| {
-                            d.invisible().group_hover("thread-row", |d| d.visible())
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .claims_press()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        // (A project keeps its own chat.)
-                        .when(!thread.is_coordinator(), |d| {
-                            use gpui_kit::component::button::{Button, ButtonVariants as _};
-                            let (store, id) = (store.clone(), thread.id.clone());
-                            let (icon, words) = match thread.number() {
-                                Some(_) => (IconName::Check, "Resolve"),
-                                None => (IconName::Archive, "Archive"),
-                            };
-                            d.child(
-                                Button::new(SharedString::from(format!(
-                                    "row-archive-{}",
-                                    thread.id
-                                )))
-                                .cursor_pointer()
-                                .icon(icon)
-                                .ghost()
-                                .xsmall()
-                                .tooltip(words)
-                                .claims_press()
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let id = id.clone();
-                                    store.update(cx, |s, cx| s.set_done(id, true, cx));
-                                }),
-                            )
-                        })
-                        .child({
-                            use gpui_kit::component::button::{Button, ButtonVariants as _};
-                            use gpui_kit::component::menu::DropdownMenu as _;
-                            let row = thread.id.clone();
-                            let view = cx.entity().downgrade();
-                            Button::new(SharedString::from(format!("row-menu-{}", thread.id)))
-                                .cursor_pointer()
-                                .icon(IconName::Ellipsis)
-                                .ghost()
-                                .xsmall()
-                                .dropdown_menu_with_anchor(
-                                    gpui_kit::Anchor::TopRight,
-                                    thread_menu_items(thread, store, rename.clone()),
-                                )
-                                .on_open_change(move |open, _, cx| {
-                                    let row = row.clone();
-                                    let open = *open;
-                                    _ = view.update(cx, |this, cx| {
-                                        if open {
-                                            this.row_menu = Some(row);
-                                        } else if this.row_menu.as_ref() == Some(&row) {
-                                            this.row_menu = None;
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                        }),
-                ),
-        )
-        .on_click({
-            let reveal = hit.map(|h| h.item_id.clone());
-            cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
-                let id = id.clone();
-                // Shift-click: every thread from the last one clicked to here.
-                if event.modifiers().shift {
-                    this.select_range(id, cx);
-                    return;
-                }
-                this.multi.clear();
-                this.anchor = Some(id.clone());
-                // Double-click: rename in place.
-                if event.click_count() == 2 {
-                    this.start_rename(id, window, cx);
-                    return;
-                }
-                // ⌘-click (Ctrl elsewhere): beside the current one, in a
-                // pane of its own.
-                if event.modifiers().secondary(cx) {
-                    this.store.update(cx, |s, cx| s.open_pane(id.clone(), cx));
-                } else {
-                    this.store
-                        .update(cx, |s, cx| s.select_thread(id.clone(), cx));
-                }
-                // From a search: show the message that matched.
-                if let Some(item) = reveal.clone() {
-                    let thread = this.store.update(cx, |s, cx| s.ensure_thread(&id, cx));
-                    thread.update(cx, |t, cx| t.reveal(item, cx));
-                }
-            })
-        })
-        .when(!editing, |d| {
-            d.on_drag(
-                DraggedThread {
-                    id: thread.id.clone(),
-                    title: thread.title.clone(),
-                },
-                |d, _, _, cx| cx.new(|_| d.clone()),
-            )
-        })
-        .map(|d| match bulk {
-            // Part of a multi-selection: one menu for all of them.
-            Some(ids) => d
-                .context_menu(bulk_menu_items(ids, store, cx.entity().downgrade()))
-                .into_any_element(),
-            None => d
-                .context_menu(thread_menu_items(thread, store, rename.clone()))
-                .into_any_element(),
-        })
         .into_any_element()
 }
 

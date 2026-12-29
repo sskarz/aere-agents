@@ -493,6 +493,8 @@ pub(crate) mod tests {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,

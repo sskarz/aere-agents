@@ -101,6 +101,63 @@ struct Bindings;
 
 impl Global for Bindings {}
 
+/// Keys the shell needs, kept from bindings further up (Root moving focus
+/// on tab, a list's enter, ...).
+const OURS: &[&str] = &[
+    "tab",
+    "shift-tab",
+    "escape",
+    "enter",
+    "shift-enter",
+    "alt-enter",
+    "ctrl-enter",
+    "space",
+    "backspace",
+    "delete",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "ctrl-space",
+    "ctrl-a",
+    "ctrl-b",
+    "ctrl-c",
+    "ctrl-d",
+    "ctrl-e",
+    "ctrl-f",
+    "ctrl-g",
+    "ctrl-h",
+    "ctrl-i",
+    "ctrl-j",
+    "ctrl-k",
+    "ctrl-l",
+    "ctrl-m",
+    "ctrl-n",
+    "ctrl-o",
+    "ctrl-p",
+    "ctrl-q",
+    "ctrl-r",
+    "ctrl-s",
+    "ctrl-t",
+    "ctrl-u",
+    "ctrl-v",
+    "ctrl-w",
+    "ctrl-x",
+    "ctrl-y",
+    "ctrl-z",
+    // Esc, as vim's users type it.
+    "ctrl-[",
+];
+
+/// Whether these keys ("ctrl-c") are the shell's, whatever the app does with them.
+pub fn keeps(keys: &str) -> bool {
+    OURS.contains(&keys)
+}
+
 /// Register the terminal's default key bindings. Idempotent.
 pub fn init(cx: &mut App) {
     if cx.has_global::<Bindings>() {
@@ -131,55 +188,6 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("ctrl-shift-a", SelectAll, ctx),
         ]);
     }
-    // Keys the shell needs, kept from bindings further up (Root moving focus
-    // on tab, a list's enter, ...).
-    const OURS: &[&str] = &[
-        "tab",
-        "shift-tab",
-        "escape",
-        "enter",
-        "shift-enter",
-        "alt-enter",
-        "ctrl-enter",
-        "space",
-        "backspace",
-        "delete",
-        "up",
-        "down",
-        "left",
-        "right",
-        "home",
-        "end",
-        "pageup",
-        "pagedown",
-        "ctrl-space",
-        "ctrl-a",
-        "ctrl-b",
-        "ctrl-c",
-        "ctrl-d",
-        "ctrl-e",
-        "ctrl-f",
-        "ctrl-g",
-        "ctrl-h",
-        "ctrl-i",
-        "ctrl-j",
-        "ctrl-k",
-        "ctrl-l",
-        "ctrl-m",
-        "ctrl-n",
-        "ctrl-o",
-        "ctrl-p",
-        "ctrl-q",
-        "ctrl-r",
-        "ctrl-s",
-        "ctrl-t",
-        "ctrl-u",
-        "ctrl-v",
-        "ctrl-w",
-        "ctrl-x",
-        "ctrl-y",
-        "ctrl-z",
-    ];
     bindings.extend(OURS.iter().map(|keys| KeyBinding::new(keys, NoAction, ctx)));
     cx.bind_keys(bindings);
 }

@@ -1,0 +1,229 @@
+// Changed for Aere Agents: new here.
+//! The menus of the rows on the window's left side: a chat's and a project's. The words and their order are those of the Mac app; what only
+//! this app has is under "More".
+
+use super::*;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::{Entity, WeakEntity};
+use std::path::{Path, PathBuf};
+
+type MenuCx<'a> = Context<'a, PopupMenu>;
+
+/// What a chat outside projects made, when it is on this computer and there is any.
+fn files_of(thread: &loft_protocol::Thread, store: &AppStore) -> Option<PathBuf> {
+    let folder = Path::new(&thread.cwd);
+    let is_its_own = folder.file_name().is_some_and(|n| n == thread.id.as_str());
+    if store.is_elsewhere() || !is_its_own {
+        return None;
+    }
+    if !is_a_folder(folder) {
+        return None;
+    }
+    let is_seen = |entry: std::fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
+    let files = std::fs::read_dir(folder).ok()?.flatten();
+    files
+        .take(LOOKED_AT)
+        .any(is_seen)
+        .then(|| folder.to_owned())
+}
+
+/// A folder itself, not something an agent put in its place that leads elsewhere.
+fn is_a_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|it| it.is_dir())
+}
+
+/// So many things in a folder are looked at before the menu comes.
+const LOOKED_AT: usize = 1_000;
+
+const SHOW_FILES: &str = if cfg!(target_os = "macos") {
+    "Show Files in Finder"
+} else {
+    "Show Files"
+};
+
+/// A chat outside projects.
+pub(super) fn chat_menu(
+    thread: &loft_protocol::Thread,
+    store: &Entity<AppStore>,
+    view: WeakEntity<WorkspaceView>,
+) -> impl Fn(PopupMenu, &mut Window, &mut MenuCx) -> PopupMenu + 'static {
+    let (store, id) = (store.clone(), thread.id.clone());
+    move |menu, window, cx| {
+        let now = store.read(cx);
+        let Some(thread) = now.workspace.thread(&id) else {
+            return menu;
+        };
+        let is_closed = thread.status == ThreadStatus::Archived;
+        let (harness, title) = (thread.harness.clone(), thread.title.clone());
+        // (It looks at the disk: only now that the menu is asked for.)
+        let files = files_of(thread, now);
+        let to = |act: fn(&mut AppStore, ThreadId, &mut Context<AppStore>)| {
+            let (store, id) = (store.clone(), id.clone());
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                store.update(cx, |s, cx| act(s, id.clone(), cx))
+            }
+        };
+        let open = if is_closed {
+            AppStore::unarchive_thread
+        } else {
+            AppStore::select_thread
+        };
+        let mut menu = menu
+            .item(PopupMenuItem::new("Open Chat").on_click(to(open)))
+            .separator();
+        if let Some(folder) = files {
+            let show = PopupMenuItem::new(SHOW_FILES);
+            menu = menu.item(show.on_click(move |_, _, cx| {
+                if is_a_folder(&folder) {
+                    cx.open_with_system(&folder);
+                }
+            }));
+        }
+        if !is_closed {
+            let (view, id) = (view.clone(), id.clone());
+            let rename = PopupMenuItem::new("Rename Chat…").on_click(move |_, window, cx| {
+                let (view, id) = (view.clone(), id.clone());
+                // After the menu closes, so the field keeps the focus.
+                window.defer(cx, move |window, cx| {
+                    _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
+                });
+            });
+            menu = menu.item(rename);
+        }
+        let more = {
+            let (store, id) = (store.clone(), id.clone());
+            move |menu, window: &mut Window, cx: &mut MenuCx| {
+                let menu = pin_pane_and_id(menu, &store, &id, cx);
+                fork_submenu(menu.separator(), &store, &id, &harness, window, cx)
+            }
+        };
+        if !is_closed {
+            menu = menu.submenu("More", window, cx, more).separator();
+            let close = to(|s, id, cx| s.close_chat(id, false, cx));
+            menu = menu.item(PopupMenuItem::new("Close Chat").on_click(close));
+        }
+        let (store, id) = (store.clone(), id.clone());
+        menu.item(
+            PopupMenuItem::new("Delete Chat…").on_click(move |_, window, cx| {
+                confirm_delete(store.clone(), id.clone(), title.clone(), window, cx)
+            }),
+        )
+    }
+}
+
+/// Up to the top of the list, beside the open chat, and its id to point an agent at it.
+pub(super) fn pin_pane_and_id(
+    menu: PopupMenu,
+    store: &Entity<AppStore>,
+    id: &ThreadId,
+    cx: &App,
+) -> PopupMenu {
+    let pinned = store.read(cx).pinned_threads.contains(id);
+    let (s, t) = (store.clone(), id.clone());
+    let pin = PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
+        .icon(if pinned {
+            IconName::PinOff
+        } else {
+            IconName::Pin
+        })
+        .on_click(move |_, _, cx| {
+            s.update(cx, |s, cx| {
+                s.set_threads_pinned(std::slice::from_ref(&t), !pinned, cx)
+            });
+        });
+    let (s, t) = (store.clone(), id.clone());
+    let pane = PopupMenuItem::new("Open in New Pane")
+        .icon(IconName::Columns2)
+        .on_click(move |_, _, cx| s.update(cx, |s, cx| s.open_pane(t.clone(), cx)));
+    let raw = id.0.clone();
+    let copy = PopupMenuItem::new("Copy Thread ID")
+        .icon(IconName::Hash)
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(raw.clone()));
+            use gpui_kit::component::WindowExt as _;
+            use gpui_kit::component::notification::{Notification, NotificationType};
+            window.push_notification(
+                Notification::new()
+                    .message("Thread ID copied")
+                    .with_type(NotificationType::Success),
+                cx,
+            );
+        });
+    menu.item(pin).item(pane).item(copy)
+}
+
+/// A project: its ··· button's, and a right-click's.
+pub(super) fn project_menu(
+    project: &loft_protocol::Project,
+    is_open: bool,
+    store: &Entity<AppStore>,
+    view: WeakEntity<WorkspaceView>,
+) -> impl Fn(PopupMenu, &mut Window, &mut MenuCx) -> PopupMenu + 'static {
+    let (store, id, name) = (store.clone(), project.id.clone(), project.name.clone());
+    move |menu, window, cx| {
+        let open = {
+            let (store, id) = (store.clone(), id.clone());
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                store.update(cx, |s, cx| s.open_project(id.clone(), cx))
+            }
+        };
+        let settings = {
+            let (store, id) = (store.clone(), id.clone());
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                crate::settings::open_project(store.clone(), id.clone(), cx)
+            }
+        };
+        let rename = {
+            let (view, id) = (view.clone(), id.clone());
+            move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                let (view, id) = (view.clone(), id.clone());
+                window.defer(cx, move |window, cx| {
+                    _ = view.update(cx, |view, cx| view.start_project_rename(id, window, cx));
+                });
+            }
+        };
+        let more = {
+            let (store, id, view) = (store.clone(), id.clone(), view.clone());
+            move |menu: PopupMenu, _: &mut Window, cx: &mut MenuCx| {
+                let pinned = store.read(cx).pinned_projects.contains(&id);
+                let (s, i) = (store.clone(), id.clone());
+                let pin = PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
+                    .icon(if pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    })
+                    .on_click(move |_, _, cx| {
+                        s.update(cx, |s, cx| s.toggle_pinned(i.clone(), cx));
+                    });
+                let (view, i) = (view.clone(), id.clone());
+                let thread = PopupMenuItem::new("New Thread")
+                    .icon(IconName::Plus)
+                    .on_click(move |_, _, cx| {
+                        _ = view.update(cx, |view, cx| view.new_thread(Some(i.clone()), None, cx));
+                    });
+                menu.item(pin).item(thread)
+            }
+        };
+        let mut menu = menu
+            .item(PopupMenuItem::new("Open Project").on_click(open))
+            .separator()
+            .item(PopupMenuItem::new("Project Settings…").on_click(settings))
+            .item(PopupMenuItem::new("Rename…").on_click(rename))
+            .submenu("More", window, cx, more)
+            .separator();
+        if is_open {
+            let view = view.clone();
+            let close = PopupMenuItem::new("Close Project").on_click(move |_, _, cx| {
+                _ = view.update(cx, |view, cx| view.leave_project(cx));
+            });
+            menu = menu.item(close);
+        }
+        let (store, id, name) = (store.clone(), id.clone(), name.clone());
+        menu.item(
+            PopupMenuItem::new("Delete Project…").on_click(move |_, window, cx| {
+                confirm_remove_project(store.clone(), id.clone(), name.clone(), window, cx)
+            }),
+        )
+    }
+}

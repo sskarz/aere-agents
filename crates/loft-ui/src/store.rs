@@ -20,6 +20,9 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use web_time::Instant;
 
+mod closing;
+mod unread;
+
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// A message on its way out of the composer: what was typed, and the
@@ -1076,6 +1079,10 @@ pub struct AppStore {
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
     set_aside: HashSet<ThreadId>,
+    /// The chats that were opened in this window (`store/closing.rs`).
+    opened: Vec<ThreadId>,
+    /// The chats' folder as it really is, once it is known.
+    chats_really: std::cell::OnceCell<std::path::PathBuf>,
     runtime: crate::host::Runtime,
     paths: Paths,
     /// The SSH host whose Agentloft this window shows; `None` for this
@@ -1143,8 +1150,11 @@ pub struct AppStore {
     pub unsent: HashMap<ThreadId, Vec<Outgoing>>,
     /// A fork is being prepared (worktree and inherited context).
     forking: bool,
-    /// Threads that finished a turn while not selected (sidebar dot).
+    /// Threads with something in them that nobody has seen, but those on this
+    /// window's screen (`store/unread.rs`).
     pub unread: std::collections::HashSet<ThreadId>,
+    /// What this window closed, to open it again.
+    closed: closing::Closed,
     /// Inbox items explicitly marked read: thread id -> attention stamp at the
     /// time it was marked read. If the thread updates later, it reappears.
     pub inbox_read: HashMap<ThreadId, i64>,
@@ -1324,6 +1334,8 @@ impl AppStore {
             agent_setups: Default::default(),
             machines: Default::default(),
             set_aside: set_aside.into_iter().collect(),
+            opened: Vec::new(),
+            chats_really: Default::default(),
             automations_open: false,
             requests_on_screen: Default::default(),
             request_tops_seen: Default::default(),
@@ -1334,6 +1346,7 @@ impl AppStore {
             unsent: HashMap::new(),
             forking: false,
             unread: Default::default(),
+            closed: Default::default(),
             inbox_read,
             models: HashMap::new(),
             modes: HashMap::new(),
@@ -2230,6 +2243,7 @@ impl AppStore {
                     self.workspace.apply_snapshot(snapshot);
                     self.note_where_things_are();
                     self.on_workspace_snapshot(cx);
+                    self.note_all_unread(cx);
                     self.refresh_badge();
                     // Reopen the most recently active thread on launch.
                     if self.selected.is_none()
@@ -2300,6 +2314,11 @@ impl AppStore {
                             }),
                         _ => false,
                     };
+                    // What comes in its place is known only as long as it is there.
+                    let next = match &event.event {
+                        Event::ThreadDeleted { thread_id } => self.after(thread_id),
+                        _ => None,
+                    };
                     if self.workspace.apply_event(&event) {
                         if matches!(
                             event.event,
@@ -2308,6 +2327,7 @@ impl AppStore {
                             self.note_where_things_are();
                         }
                         if let Event::ThreadUpdated { thread } = &event.event {
+                            self.note_unread(thread, cx);
                             self.on_status_change(&thread.id, before, thread.status, cx);
                             self.refresh_parent(&thread.id, cx);
                             // A first session may have told the daemon which
@@ -2328,7 +2348,7 @@ impl AppStore {
                         }
                         // Deleted (here or from another window or agent).
                         if let Event::ThreadDeleted { thread_id } = &event.event {
-                            self.forget_thread(thread_id, cx);
+                            self.forget_thread(thread_id, next, cx);
                         }
                         cx.notify();
                     }
@@ -2442,7 +2462,7 @@ impl AppStore {
         }
     }
 
-    /// Unread dots, the Dock badge and bounce for thread status changes.
+    /// The Dock badge and bounce for thread status changes.
     fn on_status_change(
         &mut self,
         id: &ThreadId,
@@ -2455,9 +2475,6 @@ impl AppStore {
         let finished = has_finished(before, (after, has_limit));
         let before = before.map(|(status, _)| status);
         let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
-        if finished && self.selected.as_ref() != Some(id) {
-            self.unread.insert(id.clone());
-        }
         if finished || needs_you {
             let thread = self.workspace.threads.iter().find(|t| &t.id == id);
             let title = thread.map(|t| self.title_of(t)).unwrap_or_default();
@@ -2599,7 +2616,12 @@ impl AppStore {
             .cloned()
             .collect();
         for id in gone {
-            self.forget_thread(&id, cx);
+            // (With none left, whoever called shows the one used last.)
+            if self.selected.as_ref() == Some(&id) {
+                self.take_pane(&id);
+                self.selected = self.panes().first().cloned();
+            }
+            self.forget_thread(&id, None, cx);
         }
         self.ws_ready = true;
         let Some(client) = &self.client else {
@@ -2629,7 +2651,8 @@ impl AppStore {
         self.inbox_open = false;
         self.board_open = false;
         self.ensure_thread(&id, cx);
-        self.unread.remove(&id);
+        self.note_opened(&id);
+        self.see(vec![id.clone()], cx);
         // Into a pane: its own if open, else a new one when asked (beside
         // the focused one while columns fit, else under it), else the
         // focused pane's place.
@@ -2728,7 +2751,7 @@ impl AppStore {
     }
 
     pub fn mark_inbox_read(&mut self, id: ThreadId, stamp: i64, cx: &mut Context<Self>) {
-        self.unread.remove(&id);
+        self.see(vec![id.clone()], cx);
         self.inbox_read.insert(id, stamp);
         self.save_sidebar();
         cx.notify();
@@ -2742,7 +2765,7 @@ impl AppStore {
     }
 
     pub fn mark_all_inbox_read(&mut self, items: Vec<(ThreadId, i64)>, cx: &mut Context<Self>) {
-        self.unread.clear();
+        self.see(self.unread.iter().cloned().collect(), cx);
         for (id, stamp) in items {
             self.inbox_read.insert(id, stamp);
         }
@@ -3183,26 +3206,29 @@ impl AppStore {
     /// The built-in "Chats" project (threads without a project): its root
     /// is Agentloft's chats folder.
     pub fn is_chats(&self, project: &loft_protocol::Project) -> bool {
+        let root = std::path::Path::new(&project.root_path);
+        self.chats_dirs().iter().any(|dir| root == dir)
+    }
+
+    /// Its folder, as it is called and as it really is.
+    fn chats_dirs(&self) -> [std::path::PathBuf; 2] {
         let dir = self.daemon_paths().chats_dir();
-        let canonical = if self.remote.is_some() {
-            dir.clone()
-        } else {
-            loft_config::canonicalize(&dir).unwrap_or(dir.clone())
-        };
-        std::path::Path::new(&project.root_path) == dir
-            || std::path::Path::new(&project.root_path) == canonical
+        if self.remote.is_some() {
+            return [dir.clone(), dir];
+        }
+        // (This is asked for with every frame: the disk is looked at once, when the folder is there.)
+        let known = self.chats_really.get().cloned();
+        let really = known.or_else(|| {
+            let really = loft_config::canonicalize(&dir).ok()?;
+            Some(self.chats_really.get_or_init(|| really).clone())
+        });
+        [dir.clone(), really.unwrap_or(dir)]
     }
 
     /// A chat: a thread without a project (an unsent one is reused).
     /// What is typed in the chat `from` goes along.
     pub fn new_chat(&mut self, from: Option<ThreadId>, cx: &mut Context<Self>) {
-        let chats: Vec<ProjectId> = self
-            .workspace
-            .projects
-            .iter()
-            .filter(|p| self.is_chats(p))
-            .map(|p| p.id.clone())
-            .collect();
+        let chats = self.chats_projects();
         let from = from.filter(|from| self.is_unstarted(from));
         self.hear_of_set_aside();
         let blank = self
@@ -3398,7 +3424,7 @@ impl AppStore {
             return;
         }
         if resolved && thread.is_some_and(|t| t.number().is_none()) {
-            self.archive_thread(thread_id, false, cx);
+            self.close_chat(thread_id, false, cx);
             return;
         }
         let request = Request::SetThreadResolved {
@@ -3842,16 +3868,6 @@ impl AppStore {
         });
     }
 
-    pub fn unarchive_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        let body = Request::UnarchiveThread {
-            thread_id: thread_id.clone(),
-        };
-        self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => store.select_thread(thread_id, cx),
-            Err(err) => store.notify_result(Err(err), cx),
-        });
-    }
-
     /// Restore the thread's files to before `turn_id`.
     /// Ask what a failed turn asked again, as a new turn.
     pub fn retry_turn(
@@ -3911,26 +3927,6 @@ impl AppStore {
         );
     }
 
-    pub fn archive_thread(&mut self, thread_id: ThreadId, force: bool, cx: &mut Context<Self>) {
-        let body = Request::ArchiveThread {
-            thread_id: thread_id.clone(),
-            force,
-        };
-        self.request_result(body, cx, move |store, result, cx| match result {
-            Ok(_) => {
-                store.on_archived(&thread_id, cx);
-                store.notify_result(Ok("Thread archived".into()), cx);
-            }
-            Err(err) if err.code == loft_protocol::ErrorCode::Conflict && !force => {
-                cx.emit(StoreEvent::ConfirmArchive {
-                    thread_id,
-                    reason: err.message,
-                });
-            }
-            Err(err) => store.notify_result(Err(err), cx),
-        });
-    }
-
     /// Delete a thread for good (after the user confirmed).
     pub fn delete_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         let body = Request::DeleteThread {
@@ -3938,7 +3934,9 @@ impl AppStore {
         };
         self.request_result(body, cx, move |store, result, cx| match result {
             Ok(_) => {
-                store.forget_thread(&thread_id, cx);
+                // (Unless the word that it is gone came first.)
+                let next = store.after(&thread_id);
+                store.forget_thread(&thread_id, next, cx);
                 store.notify_result(Ok("Thread deleted".into()), cx);
             }
             Err(err) => store.notify_result(Err(err), cx),
@@ -3947,8 +3945,14 @@ impl AppStore {
 
     /// A thread is gone for good: close its pane and drop what we held for
     /// it, so nothing asks the daemon about it again.
-    fn forget_thread(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        self.on_archived(thread_id, cx);
+    fn forget_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        next: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_instead(thread_id, next, cx);
+        self.opened.retain(|id| id != thread_id);
         self.threads.remove(thread_id);
         self.unread.remove(thread_id);
         self.unsent.remove(thread_id);
@@ -3963,37 +3967,6 @@ impl AppStore {
             if let Some(client) = &self.client {
                 client.unsubscribe(sub);
             }
-        }
-        cx.notify();
-    }
-
-    /// Move the selection off an archived (or deleted) thread, and close
-    /// its pane.
-    fn on_archived(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        if self.selected.as_ref() != Some(thread_id) {
-            // Shown beside the focused thread: just that pane goes.
-            if self.take_pane(thread_id).is_some() {
-                cx.notify();
-            }
-            return;
-        }
-        let next = self
-            .workspace
-            .threads
-            .iter()
-            .find(|t| &t.id != thread_id && t.status != loft_protocol::ThreadStatus::Archived)
-            .map(|t| t.id.clone());
-        // Its pane goes too (or shows the next thread if it was the last).
-        if self.panes().len() > 1 {
-            self.take_pane(thread_id);
-            self.selected = self.panes().first().cloned();
-            cx.notify();
-            return;
-        }
-        self.take_pane(thread_id);
-        self.selected = None;
-        if let Some(id) = next {
-            self.select_thread(id, cx);
         }
         cx.notify();
     }

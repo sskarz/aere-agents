@@ -138,6 +138,9 @@ pub enum BusMsg {
     },
 }
 
+/// The longest name of a project or title of a chat, in characters.
+const NAME: usize = 200;
+
 /// How wide a view is laid out when it is loaded with nobody looking yet
 /// (to see whether its script runs).
 const UNWATCHED_VIEW_WIDTH: u32 = 760;
@@ -675,6 +678,22 @@ impl Core {
     /// Append events, update projections and broadcast — atomically ordered.
     pub(crate) fn commit(&self, events: Vec<Event>) -> CoreResult<Vec<EventEnvelope>> {
         self.commit_step(events, None)
+    }
+
+    /// The person looked at these threads.
+    fn mark_seen(&self, threads: &[ThreadId]) -> CoreResult<Response> {
+        /// More than a window ever shows.
+        const MOST: usize = 1_000;
+        if threads.len() > MOST {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "too many threads"));
+        }
+        self.with_store(|store| {
+            // Sent before anybody else writes, so that all is told in order.
+            for envelope in store.mark_seen(threads)? {
+                let _ = self.bus.send(BusMsg::Event(Arc::new(envelope)));
+            }
+            Ok(Response::Ok)
+        })
     }
 
     pub(crate) fn publish_delta(&self, delta: Delta) {
@@ -2262,7 +2281,7 @@ impl Core {
                 Ok(Response::Text { text: login })
             }
             Request::RenameProject { project_id, name } => {
-                let name = name.trim().to_owned();
+                let name = agent_limits::one_line(&name, NAME);
                 if name.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty name"));
                 }
@@ -3053,13 +3072,14 @@ impl Core {
                     .await
             }
             Request::RenameThread { thread_id, title } => {
-                let title = title.trim().to_owned();
+                let title = agent_limits::one_line(&title, NAME);
                 if title.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty title"));
                 }
                 self.thread_call(&thread_id, |reply| ThreadCmd::Rename { title, reply })
                     .await
             }
+            Request::MarkSeen { thread_ids } => self.mark_seen(&thread_ids),
             Request::UnarchiveThread { thread_id } => self.unarchive_thread(&thread_id).await,
             Request::ArchiveThread { thread_id, force } => {
                 self.check_no_coordinator(&thread_id)?;
@@ -3660,6 +3680,8 @@ impl Core {
             left: None,
             starts_again: false,
             waits_for_person: false,
+            used_at_ms: None,
+            is_unread: false,
             automation_id: None,
             pull_request: None,
             landed: false,
