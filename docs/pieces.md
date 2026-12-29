@@ -359,6 +359,12 @@ What is added to today's app is added here too. Built already: the coordinator h
 - After 10 minutes with some still at work one note, not while the person is away. A failure, or a thread that is stuck, is told at once. Away and all done: one notification.
 - **Done when** the cases of `testThePersonHearsOnceWhenTheWorkIsDone`, `testAStuckThreadIsToldAtOnce`, `testAwayModeCatchesUpOnceAndQuestionsStillNotify`, `ProjectNoteLineUnitTests` and `PhoneChatRowsTests` have their like here.
 
+## What today's Mac app still needs
+
+What this app has first and today's Mac app should have too, so that the two stay the same. Whoever brings it there takes the line out.
+
+- **Undo says what else goes** (piece 29): when the agent of a deleted chat deletes its own copy of it once Undo is over, the line says so: "Deleted “x”. Codex deletes its own copy too." Only when that is really so.
+
 ## Later
 
 - Bringing chats and projects of today's Mac and Linux Aere over.
