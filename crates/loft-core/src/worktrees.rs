@@ -248,7 +248,7 @@ impl Core {
                 format!(" at {path}")
             };
             let note = format!(
-                "[Agentloft: this thread's worktree (branch `{old_branch}`) was removed once its work was in {start}. You are in a new worktree{moved} on branch `{branch}`, made from {start} as it is now. Files may differ from what you saw earlier; re-read them before relying on earlier edits.]"
+                "[Agentloft: this thread's worktree (branch `{old_branch}`) was removed once its work was in {start}. You are in a new worktree{moved} on branch `{branch}`, made from {start} as it is now. Files may differ from what you saw earlier.]"
             );
             lock(&self.pending_notes).insert(id.clone(), (notice, note));
         }
