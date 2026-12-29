@@ -24,6 +24,7 @@ use std::time::Duration;
 mod always;
 mod artifacts;
 mod given;
+mod many;
 #[cfg(unix)]
 mod market;
 mod models;
@@ -142,6 +143,8 @@ struct Log {
     /// The agents that were started, each with its model, and the models
     /// they were given while they ran.
     ran_on: Vec<(&'static str, Option<String>)>,
+    /// How many of them ended.
+    ended: usize,
 }
 
 type Doing<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -389,6 +392,7 @@ async fn run(id: &'static str, mut ends: SessionEnds, working: Working, script: 
             error: (status == TurnStatus::Failed).then(|| "It broke.".to_owned()),
         });
     }
+    crate::lock(&working.log).ended += 1;
     ends.emit(HarnessEvent::Exited {
         code: Some(0),
         stderr_tail: String::new(),
@@ -417,6 +421,10 @@ struct Machine {
     paths: Option<loft_config::Paths>,
     /// Where the agents read skills, for tests that have some.
     skills_home: Option<PathBuf>,
+    /// How much faster than the clock the inbox goes.
+    speed: u32,
+    /// What turns wait for.
+    turns: crate::TurnRules,
 }
 
 impl Machine {
@@ -433,6 +441,8 @@ impl Machine {
             undo: HUNG,
             paths: None,
             skills_home: None,
+            speed: SPEED,
+            turns: crate::TurnRules::default(),
         }
     }
 
@@ -494,7 +504,8 @@ impl Machine {
             skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
-            inbox_speed: SPEED,
+            inbox_speed: self.speed,
+            turns: self.turns.clone(),
             ..Default::default()
         };
         let core = Core::new(store, harnesses, options);
@@ -725,7 +736,16 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
         let messages = of_turn(at).filter_map(|item| match &item.body {
             // The daemon's own word that it ended says nothing new.
             ItemBody::UserMessage { text, .. } if text == crate::projects::CUT_OFF => None,
-            ItemBody::UserMessage { text, from, .. } => Some((text.clone(), from.clone())),
+            ItemBody::UserMessage { text, from, .. } => {
+                // (Its mark may go later: it is the same message.)
+                let from = match from {
+                    Some(MessageFrom::Updates { .. }) => Some(MessageFrom::Updates {
+                        folds_answer: false,
+                    }),
+                    from => from.clone(),
+                };
+                Some((text.clone(), from))
+            }
             _ => None,
         });
         messages.collect()
@@ -750,7 +770,7 @@ fn delivered(core: &Core, chat: &ThreadId) -> Vec<(String, Option<MessageFrom>)>
 /// All that the coordinator's agent was told of its threads.
 fn updates(core: &Core, lead: &ThreadId) -> String {
     let updates = delivered(core, lead).into_iter();
-    let updates = updates.filter(|(_, from)| *from == Some(MessageFrom::Updates));
+    let updates = updates.filter(|(_, from)| matches!(from, Some(MessageFrom::Updates { .. })));
     updates.map(|(text, _)| text).collect()
 }
 
@@ -1112,33 +1132,6 @@ async fn a_thread_never_gets_more_than_its_coordinator_has() {
     // The person gave it more since: it isn't one to work through.
     lead.mode(&child.id, PermissionMode::Auto).await;
     assert!(go_on("and now write").await.is_error);
-}
-
-/// Six threads, also when more are asked for in one moment.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn so_many_threads_and_no_more() {
-    let lead = Arc::new(Lead::new(toil).await);
-    let mut starts = tokio::task::JoinSet::new();
-    for nth in 0..9 {
-        let lead = lead.clone();
-        starts.spawn(async move { lead.start(&format!("Part {nth}")).await });
-    }
-    let started = starts.join_all().await;
-    assert_eq!(started.iter().filter(|a| !a.is_error).count(), 6);
-    let threads = lead.threads();
-    let numbers: Vec<_> = threads.iter().filter_map(Thread::number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6]);
-    // One that is through makes room.
-    let deleted = Request::DeleteThread {
-        thread_id: threads[2].id.clone(),
-    };
-    lead.daemon.core.handle(deleted).await.unwrap();
-    assert!(!lead.start("Another").await.is_error);
-    assert_eq!(
-        newest_thread(&lead.daemon.core, &lead.project).number(),
-        Some(7)
-    );
-    assert!(lead.start("One too many").await.is_error);
 }
 
 /// Windows that open a project's coordinator at once get the same one.

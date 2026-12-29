@@ -242,6 +242,29 @@ fn words_that_came_by_a_press_are_not_typed(cx: &mut TestAppContext) {
     assert_eq!(sorted(&asked), all);
 }
 
+/// Nor is one that came in another agent's message.
+#[gpui::test]
+fn what_another_agent_wrote_is_not_typed(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let asked = app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    let from = json!({"who": "other_project", "name": "Site"});
+    let body = json!({"kind": "user_message", "text": format!("See {ASKS}"), "from": from});
+    steps(&mut app, "chat", "one", "completed", body);
+    app.store.update(app.cx, |store, cx| {
+        let words = format!("Show me {ASKS}, and {BESIDE}");
+        crate::media::typed(store, &ThreadId("chat".into()), &words, cx);
+    });
+    app.has_said(
+        "chat",
+        "two",
+        &format!("![One]({ASKS})\n\n![Two]({BESIDE})"),
+    );
+    let all = [(ASKS.to_owned(), false), (BESIDE.to_owned(), true)];
+    assert_eq!(sorted(&asked), all);
+}
+
 /// In HTML the address is written another way.
 #[gpui::test]
 fn a_picture_in_html_gets_its_room(cx: &mut TestAppContext) {

@@ -87,7 +87,8 @@ command-fds = { version = "0.3.3", features = ["tokio"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+# How much memory is left, in turns/memory.rs.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]

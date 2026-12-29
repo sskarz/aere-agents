@@ -58,6 +58,7 @@ mod suggestions;
 mod terminals;
 mod thread;
 mod titles;
+mod turns;
 mod usage;
 mod voice;
 mod who_pays;
@@ -320,6 +321,8 @@ pub struct CoreOptions {
     /// How long an agent may have nothing to do before its process is
     /// ended, in place of `[harness.*] idle_timeout_minutes` (tests).
     pub idle_timeout: Option<Duration>,
+    /// What turns wait for.
+    pub turns: TurnRules,
 }
 
 pub use agent_setup::AgentParts;
@@ -329,6 +332,7 @@ pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use pages::Installed;
+pub use turns::TurnRules;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -366,6 +370,7 @@ impl Default for CoreOptions {
             env_ready: None,
             inbox_speed: 1,
             idle_timeout: None,
+            turns: TurnRules::default(),
         }
     }
 }
@@ -379,12 +384,15 @@ pub struct Core {
     shop: std::sync::OnceLock<project_market::Shop>,
     /// What is under way with projects' tools.
     servers: project_servers::Servers,
-    /// Threads that are being opened again. Held while a coordinator's open
-    /// ones are counted, and one more is made.
-    starting_threads: Mutex<project_tools::Opening>,
+    /// Held while a project's thread is made with its number.
+    starting_threads: Mutex<()>,
     /// Held while a folder's project is looked for and made, or two that ask
     /// at once would get two.
     finding_projects: Mutex<()>,
+    /// Which turns may run now, and which wait.
+    turns: Arc<turns::Turns>,
+    /// Lists of threads look into this many copies at once, together.
+    git_looks: Arc<tokio::sync::Semaphore>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -690,6 +698,8 @@ impl Core {
             shop: Default::default(),
             starting_threads: Mutex::default(),
             finding_projects: Mutex::default(),
+            turns: Arc::new(turns::Turns::new(opts.turns.clone())),
+            git_looks: Arc::new(tokio::sync::Semaphore::new(project_tools::LOOKS_AT_ONCE)),
             deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),

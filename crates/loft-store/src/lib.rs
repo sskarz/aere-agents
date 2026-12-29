@@ -1071,12 +1071,22 @@ impl Store {
     pub fn find_item_newest_first<T>(
         &self,
         thread: &ThreadId,
+        pick: impl FnMut(Item) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.find_item_with(thread, "", pick)
+    }
+
+    /// The same, looking only at those that have `text` in their stored form: the others aren't read, however much they hold.
+    pub fn find_item_with<T>(
+        &self,
+        thread: &ThreadId,
+        text: &str,
         mut pick: impl FnMut(Item) -> Option<T>,
     ) -> Result<Option<T>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal DESC")?;
-        let mut rows = stmt.query([thread.as_str()])?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT data FROM items WHERE thread_id = ?1 AND instr(data, ?2) > 0 ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([thread.as_str(), text])?;
         while let Some(row) = rows.next()? {
             let Some(item) = read(row.get_ref(0)?) else {
                 continue;

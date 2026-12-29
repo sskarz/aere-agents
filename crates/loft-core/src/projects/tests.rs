@@ -249,7 +249,12 @@ fn what_waits_since_a_stop_stays() {
         });
         messages.collect()
     };
-    let (yes, news) = (Some(MessageFrom::Allowed), Some(MessageFrom::Updates));
+    let (yes, news) = (
+        Some(MessageFrom::Allowed),
+        Some(MessageFrom::Updates {
+            folds_answer: false,
+        }),
+    );
     for (of, stays) in [
         (vec![], false),
         (vec![(None, 5)], true),

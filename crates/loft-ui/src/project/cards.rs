@@ -310,6 +310,22 @@ pub(crate) fn render(
                 .child(news_name(who, item, store, p).min_w_0())
                 .into_any_element()
         }
+        // To somebody outside the project.
+        Ok(CardKind::Asked {
+            thread: id,
+            name,
+            text,
+        }) => {
+            let id = thread_in(&item.thread_id, id);
+            let name = one_line(&name, TITLE_CHARACTERS);
+            let there = Who {
+                name: format!("Wrote to {name}:").into(),
+                opens: there.known(&id).map(|_| id),
+                // The words are of this chat's agent, and so are the files it names.
+                cwd: None,
+            };
+            line(there, &text)
+        }
         Ok(CardKind::Report {
             thread: Some(id),
             from,
@@ -324,13 +340,9 @@ pub(crate) fn render(
             text,
             how,
         }) => {
-            let who = who(there, &thread_in(&item.thread_id, id), &from, ":");
-            // Its last words say it all when it simply finished.
-            let how = match how.as_str() {
-                "Finished" if !text.trim().is_empty() => String::new(),
-                how => format!("{}. ", one_line(how, 80)),
-            };
-            line(who, &format!("{how}{}", text.trim()))
+            let (says, text) = ending(&how, text.trim());
+            let who = who(there, &thread_in(&item.thread_id, id), &from, says);
+            line(who, &text)
         }
         Ok(CardKind::Plan { items }) => {
             super::plan::render(thread, store, state, model, item, &items, p, cx)
@@ -659,7 +671,18 @@ fn one_line_spaced(text: &str) -> String {
     crate::command_text::words_on_a_line(text, TITLE_CHARACTERS)
 }
 
-/// The engine told the coordinator what its threads did, which the lines above say already. A press shows the words.
+/// What stands behind a thread's name when it came to an end, and what after that.
+fn ending(how: &str, text: &str) -> (&'static str, String) {
+    match how {
+        "Stuck" => (" is stuck:", text.to_owned()),
+        // Its last words say it all when it simply finished.
+        "Finished" if !text.is_empty() => (":", text.to_owned()),
+        how => (":", format!("{}. {text}", one_line(how, 80))),
+    }
+}
+
+/// The engine told the coordinator what its threads did, which the lines above say already. A press shows the words, and what the
+/// coordinator did and wrote then, where that is folded into this line.
 pub(crate) fn caught_up(
     thread: &Entity<ThreadState>,
     state: &ThreadState,
@@ -670,12 +693,13 @@ pub(crate) fn caught_up(
     let key = ItemId(format!("fold:{}", item.id.0));
     let is_open = state.is_expanded(&key, false);
     let toggle = {
-        let thread = thread.clone();
+        let (thread, item) = (thread.clone(), item.clone());
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            let key = key.clone();
-            thread.update(cx, |t, cx| t.toggle(key, false, cx));
+            thread.update(cx, |t, cx| t.toggle_news(&item, cx));
         }
     };
+    let items = state.model.as_ref().map(|model| &model.items);
+    let folded = items.and_then(|items| crate::store::folded_words(items, item));
     let line = h_flex()
         .id(SharedString::from(format!("caught-up-{}", item.id)))
         .gap_1()
@@ -684,6 +708,12 @@ pub(crate) fn caught_up(
         .hover(|d| d.text_color(p.foreground))
         .on_click(toggle)
         .child("Caught up")
+        .children(folded.map(|folded| {
+            let words = div().child(format!("\u{B7} {folded}"));
+            #[cfg(all(test, feature = "test-support"))]
+            let words = words.debug_selector(|| "folded".into());
+            words
+        }))
         .child(crate::items::chevron(is_open));
     let all = v_flex();
     #[cfg(all(test, feature = "test-support"))]
@@ -717,6 +747,21 @@ mod tests {
             "offersAlways": false,
         }}});
         Asks::read(&card, &ThreadId::new()).unwrap()
+    }
+
+    #[test]
+    fn a_thread_that_cant_go_on_is_stuck() {
+        let of = |how, text| {
+            let (says, text) = ending(how, text);
+            format!("Fix it{says} {text}")
+        };
+        assert_eq!(
+            of("Stuck", "I need a key."),
+            "Fix it is stuck: I need a key."
+        );
+        assert_eq!(of("Finished", "It works."), "Fix it: It works.");
+        assert_eq!(of("Finished", ""), "Fix it: Finished. ");
+        assert_eq!(of("Failed", "No plan."), "Fix it: Failed. No plan.");
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn is_said(item: &loft_protocol::Item) -> bool {
 /// person's.
 pub fn is_news(body: &ItemBody) -> bool {
     use loft_protocol::MessageFrom::{Thread, Updates};
-    matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates), attachments, .. }
+    matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates { .. }), attachments, .. }
         if attachments.is_empty())
 }
 
@@ -88,6 +88,73 @@ fn shown_when_folded(
                 || still_running(i)
         })
         .collect()
+}
+
+/// The news that each item belongs to, where the coordinator is told while
+/// other threads still work: what it does and writes then is folded into the
+/// line of that news, which opens it.
+fn folded_into(items: &[loft_protocol::Item]) -> Vec<Option<usize>> {
+    let (mut folding, mut news) = (loft_protocol::Folding::default(), 0);
+    let into = items.iter().enumerate().map(|(ix, item)| {
+        folding.takes(item);
+        if is_said(item) {
+            news = ix;
+            return None;
+        }
+        folding.is_on().then_some(news)
+    });
+    into.collect()
+}
+
+fn opens_news(news: &loft_protocol::Item) -> ItemId {
+    ItemId(format!("fold:{}", news.id.0))
+}
+
+/// "2 steps, reply": what is folded into the line of `news`.
+pub(crate) fn folded_words(
+    items: &[loft_protocol::Item],
+    news: &loft_protocol::Item,
+) -> Option<String> {
+    let mut folding = loft_protocol::Folding::default();
+    folding.takes(news);
+    // (This is asked with every frame: only what came after it is looked at.)
+    if !folding.is_on() {
+        return None;
+    }
+    let from = items.iter().rposition(|item| item.id == news.id)? + 1;
+    let mut under = Vec::new();
+    for (ix, item) in items.iter().enumerate().skip(from) {
+        folding.takes(item);
+        if is_said(item) || !folding.is_on() {
+            break;
+        }
+        if item.parent_id.is_none() && !is_noise(item) {
+            under.push(ix);
+        }
+    }
+    let steps = |work: &[usize]| work_stats(items, work, &build_work_units(items, work)).steps;
+    let steps: usize = (under.split(|&ix| is_answer(&items[ix]))).map(steps).sum();
+    let says = |ix: &&usize| match &items[**ix].body {
+        ItemBody::AssistantMessage { text } => !text.trim().is_empty(),
+        _ => false,
+    };
+    let replies = under.iter().filter(says).count();
+    let steps = match steps {
+        0 => None,
+        1 => Some("1 step".to_owned()),
+        many => Some(format!("{many} steps")),
+    };
+    let replies = match replies {
+        0 => None,
+        1 => Some("reply".to_owned()),
+        many => Some(format!("{many} replies")),
+    };
+    let words: Vec<String> = steps.into_iter().chain(replies).collect();
+    (!words.is_empty()).then(|| words.join(", "))
+}
+
+fn is_answer(item: &loft_protocol::Item) -> bool {
+    matches!(item.body, ItemBody::AssistantMessage { .. })
 }
 
 /// Whether item `ix` is something the user said into a turn already under
@@ -186,6 +253,48 @@ mod steer_tests {
         }))
         .unwrap();
         assert_eq!(shown_when_folded(&asked, &[1, 3], |_| false), [3]);
+    }
+
+    #[test]
+    fn a_line_of_news_says_what_is_folded_into_it() {
+        let turn = TurnId::new();
+        let news = |folds_answer| {
+            let mut news = said(&turn, "t1 is done.");
+            if let ItemBody::UserMessage { from, .. } = &mut news.body {
+                *from = Some(loft_protocol::MessageFrom::Updates { folds_answer });
+            }
+            news
+        };
+        let step = || {
+            let kind = loft_protocol::ToolKind::Command;
+            let mut step = tool(&turn, kind, ItemStatus::Completed);
+            if let ItemBody::ToolCall { tool, .. } = &mut step.body {
+                *tool = "Bash".into();
+            }
+            step
+        };
+        let mut helpers = note(&turn, "a helper's");
+        helpers.parent_id = Some(ItemId::new());
+        let words = |after: Vec<Item>| {
+            let mut items = vec![news(true)];
+            items.extend(after);
+            folded_words(&items, &items[0])
+        };
+        assert_eq!(words(vec![]), None);
+        assert_eq!(words(vec![note(&turn, " "), helpers]), None);
+        assert_eq!(words(vec![step()]).as_deref(), Some("1 step"));
+        let one = words(vec![step(), note(&turn, "Fine."), step()]);
+        assert_eq!(one.as_deref(), Some("2 steps, reply"));
+        // Up to the next message.
+        let two = vec![
+            note(&turn, "a"),
+            note(&turn, "b"),
+            said(&turn, "and?"),
+            note(&turn, "c"),
+        ];
+        assert_eq!(words(two).as_deref(), Some("2 replies"));
+        let items = [news(false), note(&turn, "All done.")];
+        assert_eq!(folded_words(&items, &items[0]), None);
     }
 
     #[test]
@@ -5320,24 +5429,32 @@ impl ThreadState {
                 None => break,
             }
         }
-        self.rows.iter().position(|r| match r {
-            Row::Item(i) => *i == ix,
-            Row::ToolGroup { members } => members.contains(&ix),
-            Row::WorkStep {
-                reasoning, tools, ..
-            } => *reasoning == Some(ix) || tools.contains(&ix),
-            // (Opened, each has a row of its own.)
-            Row::WorkRollup {
-                steps, expanded, ..
-            } => !expanded && steps.contains(&ix),
-            Row::Work { behind, .. } => behind.contains(&ix),
-            Row::Waiting
-            | Row::TurnFooter { .. }
-            | Row::Card(_)
-            | Row::Limit
-            | Row::PicksUp
-            | Row::Worktree
-            | Row::Queued(_) => false,
+        let row = |ix: usize| {
+            self.rows.iter().position(|r| match r {
+                Row::Item(i) => *i == ix,
+                Row::ToolGroup { members } => members.contains(&ix),
+                Row::WorkStep {
+                    reasoning, tools, ..
+                } => *reasoning == Some(ix) || tools.contains(&ix),
+                // (Opened, each has a row of its own.)
+                Row::WorkRollup {
+                    steps, expanded, ..
+                } => !expanded && steps.contains(&ix),
+                Row::Work { behind, .. } => behind.contains(&ix),
+                Row::Waiting
+                | Row::TurnFooter { .. }
+                | Row::Card(_)
+                | Row::Limit
+                | Row::PicksUp
+                | Row::Worktree
+                | Row::Queued(_) => false,
+            })
+        };
+        // One that is folded shows with its news.
+        row(ix).or_else(|| {
+            let news = model.items[..=ix].iter().rposition(is_said)?;
+            folded_into(&model.items[news..=ix])[ix - news]?;
+            row(news)
         })
     }
 
@@ -5351,6 +5468,10 @@ impl ThreadState {
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
             .collect();
+        let into = folded_into(items);
+        let is_folded = |i: usize| {
+            into[i].is_some_and(|news| !self.is_expanded(&opens_news(&items[news]), false))
+        };
         let runs = |turn: &Option<loft_protocol::TurnId>| {
             (model.turns.iter()).any(|t| Some(&t.id) == turn.as_ref() && !t.status.is_terminal())
         };
@@ -5378,7 +5499,15 @@ impl ThreadState {
                 .as_ref()
                 .and_then(|id| model.turns.iter().position(|t| &t.id == id));
             let Some(turn_ix) = turn_ix else {
-                push_runs(&mut rows, items, run);
+                // (What another machine tells of a turn that is over.)
+                let shown = |i: &usize| {
+                    let is_error = matches!(items[*i].body, ItemBody::Error { .. });
+                    !is_folded(*i)
+                        || is_error
+                        || !shown_when_folded(items, &[*i], |_| false).is_empty()
+                };
+                let run: Vec<usize> = run.iter().copied().filter(shown).collect();
+                push_runs(&mut rows, items, &run);
                 continue;
             };
             let turn = &model.turns[turn_ix];
@@ -5400,6 +5529,35 @@ impl ThreadState {
                 &crate::picks_up::said(items, &run[..lead]),
             );
             let rest = &run[lead..];
+            let mut unfolded: Vec<usize> = Vec::new();
+            let rest = if rest.iter().any(|&i| is_folded(i)) {
+                // The person hears once, when the work is done. While it runs
+                // its steps are behind its line as ever.
+                let (folded, open): (Vec<_>, Vec<_>) =
+                    rest.iter().copied().partition(|&i| is_folded(i));
+                if done {
+                    let is_agent_at_work = |i: usize| {
+                        is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
+                    };
+                    let mut shown = shown_when_folded(items, &folded, |i| {
+                        is_agent_at_work(i) || matches!(items[i].body, ItemBody::Error { .. })
+                    });
+                    if open.is_empty() && crate::picks_up::went_on(model, turn_ix) {
+                        shown.pop_if(|i| matches!(items[*i].body, ItemBody::Error { .. }));
+                    }
+                    push_runs(&mut rows, items, &shown);
+                    if open.is_empty() {
+                        continue;
+                    }
+                    unfolded.extend(open);
+                } else {
+                    let is_shown = |i: &usize| !(is_folded(*i) && is_answer(&items[*i]));
+                    unfolded.extend(rest.iter().copied().filter(is_shown));
+                }
+                &unfolded[..]
+            } else {
+                rest
+            };
             // A turn that ends on a notice and no reply (a compaction: what
             // it saved) has that for its answer.
             let closing_notice = rest
@@ -5641,6 +5799,14 @@ impl ThreadState {
         };
         let open = self.expanded.get(&key).copied().unwrap_or(false);
         self.expanded.insert(key, !open);
+        self.sync_rows(None, cx);
+        cx.notify();
+    }
+
+    /// Show what the engine told the coordinator, and what is folded into that
+    /// line, or fold it again.
+    pub(crate) fn toggle_news(&mut self, news: &loft_protocol::Item, cx: &mut Context<Self>) {
+        self.toggle(opens_news(news), false, cx);
         self.sync_rows(None, cx);
         cx.notify();
     }

@@ -1,16 +1,50 @@
 //! What an agent does, step by step, as a device draws it.
 
-use aere_wire::{Activity, Entry, FileChange, MAX_TOOLS, Step, Tool};
-use loft_protocol::{Item, ItemBody, ItemStatus, ToolKind};
+use aere_wire::{
+    Activity, AnsweredTopic, Card, CardKind, Entry, FileChange, MAX_TOOLS, Step, Tool,
+};
+use loft_protocol::{Item, ItemBody, ItemStatus, Question, RuntimeRequest, ToolKind};
 use serde_json::Value;
 
 use crate::text::{counted, one_line};
+
+/// More than any agent asks at once, and picks of one question.
+const MAX_QUESTIONS: usize = 20;
+const MAX_WORDS: usize = 20;
 
 pub(crate) fn is_step(item: &Item) -> bool {
     matches!(
         item.body,
         ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. }
     )
+}
+
+/// What the person answered to the questions of the agent's that are step `place`: "You answered Claude Code", with each answer. A
+/// device shows what the agent says to that even where the chat folds what came before. Only the request knows what they answered:
+/// the step has what the agent says of it.
+pub(crate) fn answered(place: i64, request: &RuntimeRequest, agent: &str) -> Entry {
+    let reply = request.reply.as_ref();
+    let answer = |question: &Question| {
+        let topic = match question.header.trim() {
+            "" => &question.question,
+            header => header,
+        };
+        let given = reply.and_then(|reply| reply.answers.iter().find(|one| one.id == question.id));
+        let words = given.filter(|_| !question.secret).map(|one| &one.answers);
+        let words = words.into_iter().flatten().take(MAX_WORDS);
+        AnsweredTopic {
+            topic: one_line(topic, 1_200),
+            words: words.map(|word| one_line(word, 400)).collect(),
+            is_skipped: given.is_none(),
+        }
+    };
+    let questions = request.questions();
+    let kind = CardKind::Answered {
+        agent: agent.to_owned(),
+        answers: questions.iter().take(MAX_QUESTIONS).map(answer).collect(),
+    };
+    let id = crate::chat::wire_id(request.id.as_str());
+    Card { id, kind }.entry(place)
 }
 
 /// `None`: not a step with a tool.

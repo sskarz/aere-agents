@@ -946,9 +946,14 @@ impl Core {
             self.end_now(id);
             return Err(not_there());
         }
-        let open = lock(&self.deleting.open).remove(id).ok_or_else(not_there)?;
+        let open = {
+            // In one of the two all the while: `is_in_place_of_another`.
+            let mut all = lock(&self.deleting.open);
+            let open = all.remove(id).ok_or_else(not_there)?;
+            lock(&self.deleting.leaves).extend(new.clone());
+            open
+        };
         self.deleting.closes.notify_waiters();
-        lock(&self.deleting.leaves).extend(new.clone());
         let (core, id) = (self.clone(), id.clone());
         let back = tokio::spawn(async move {
             let back = core.bring_back(&open).await;
@@ -1085,6 +1090,13 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// Whether `id` is there for a coordinator chat that the person can still bring back, or is just bringing back.
+    pub(crate) fn is_in_place_of_another(&self, id: &ThreadId) -> bool {
+        let open = lock(&self.deleting.open);
+        let mut new = open.values().filter_map(|open| open.ending.new.as_ref());
+        new.any(|new| new == id) || lock(&self.deleting.leaves).contains(id)
     }
 
     fn make_final(&self, id: &DeletionId) -> Option<Open> {

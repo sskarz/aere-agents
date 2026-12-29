@@ -16,6 +16,7 @@ mod mcp_automations;
 mod mcp_devices;
 mod mcp_groups;
 mod mcp_tabs;
+pub mod open_files;
 mod outbox;
 mod pictures;
 mod reaper;
@@ -197,6 +198,12 @@ impl Daemon {
                     Arc::new(downloads::Downloads::of_plugins()) as Arc<dyn aere_market::Web>
                 }),
                 env_ready: env_ready_rx,
+                // (Tests don't depend on what else this computer does.)
+                turns: if opts.check_agent_updates {
+                    loft_core::TurnRules::of_this_computer()
+                } else {
+                    Default::default()
+                },
                 ..CoreOptions::default()
             },
         );

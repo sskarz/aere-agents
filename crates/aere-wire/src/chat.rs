@@ -199,6 +199,9 @@ pub struct Entry {
     /// Who sent a "user" entry that isn't the person ("the coordinator").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// Of a note to a coordinator while other threads still work: what it writes after it is folded into the note's line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folds_answer: Option<bool>,
     /// The chips that went with a message ("This tab").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,

@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use aere_inbox::{
-    About, Chat, Do, Event, MAX_NOTES, MAX_REPORTS, MAX_WAIT_FOR_ITS_OWN, MAX_WITHOUT_PERSON,
-    NOTE_CHARACTERS, Origin, REPORT_CHARACTERS, Reported, TurnEnd,
+    About, Chat, Do, Event, MAX_NOTES, MAX_NOTES_OF_ONE, MAX_REPORT_NOTES, MAX_REPORTS,
+    MAX_WAIT_FOR_ITS_OWN, MAX_WITHOUT_PERSON, NOTE_CHARACTERS, Origin, REPORT_CHARACTERS, Reported,
+    TurnEnd,
 };
 use aere_wire::{CardKind, Question};
 
@@ -419,21 +420,21 @@ fn a_message_taken_back_does_not_end_a_turn() {
 
 #[test]
 fn too_many_notes_leave_the_oldest_out_and_say_so() {
-    let mut desk = Desk::with_threads(5);
+    let mut desk = Desk::with_threads(50);
     desk.hear(Event::CoordinatorBusy);
-    for number in 0..15_u32 {
-        desk.report(number % 5 + 1, &format!("update {number}."));
+    for number in 0..MAX_REPORT_NOTES as u32 + 3 {
+        desk.report(number % 50 + 1, &format!("update {number}."));
         desk.after(20);
     }
     desk.hear(Event::CoordinatorFree);
     let told = lines(desk.last_told());
-    assert_eq!(told.len(), MAX_NOTES);
+    assert_eq!(told.len(), MAX_REPORT_NOTES);
     assert_eq!(
         told[0],
         "- (older updates left out: list_threads shows every thread)"
     );
     assert!(
-        told[1].ends_with("update 4.") && told[11].ends_with("update 14."),
+        told[1].ends_with("update 4.") && told[399].ends_with("update 402."),
         "{told:?}"
     );
 }
@@ -526,7 +527,7 @@ fn a_deleted_threads_notes_are_gone_and_wait_while_it_can_come_back() {
     desk.hear(Event::CoordinatorFree);
     desk.report(1, "three");
     desk.hear(Event::Deleted { thread: id(1) });
-    desk.after(600);
+    desk.after(300);
     assert_eq!(desk.told.len(), 2);
     assert_eq!(desk.report(1, "four"), Reported::NoThread);
 }
@@ -571,7 +572,7 @@ fn artifacts_take_no_place_from_what_happened() {
     let mut desk = Desk::with_threads(2);
     desk.hear(Event::CoordinatorBusy);
     desk.end(1, TurnEnd::Failed("No network".into()));
-    for number in 0..20 {
+    for number in 0..MAX_NOTES as u32 + 8 {
         let card = artifact(number, "saved", 1);
         desk.hear(Event::Artifact {
             thread: id(2),
@@ -583,7 +584,7 @@ fn artifacts_take_no_place_from_what_happened() {
     let told = lines(desk.last_told());
     assert_eq!(told.len(), MAX_NOTES);
     assert!(
-        told[0].ends_with("No network") && told[11].contains("a19"),
+        told[0].ends_with("No network") && told[39].contains("a47"),
         "{told:?}"
     );
 }
@@ -595,34 +596,36 @@ fn no_thread_takes_the_others_places() {
     desk.end(3, TurnEnd::Failed("No network".into()));
     desk.ask_person(Chat::Thread(id(1)), "q");
     desk.report(2, "important");
-    for number in 0..15 {
+    for number in 0..MAX_REPORT_NOTES {
         desk.report(1, &format!("update {number}"));
         desk.after(20);
     }
     desk.report(2, "also important");
     desk.hear(Event::CoordinatorFree);
     let told = lines(desk.last_told());
-    assert_eq!(told.len(), MAX_NOTES);
-    assert!(
-        told[0].contains("left out") && told[1].ends_with("No network"),
-        "{told:?}"
-    );
-    assert!(told[10].ends_with("update 14") && told[11].ends_with("also important"));
+    let ends = |at: usize, end: &str| assert!(told[at].ends_with(end), "{at}: {told:?}");
+    assert!(told[0].contains("left out"), "{told:?}");
+    ends(1, "No network");
+    ends(2, " important");
+    ends(3, "update 388");
+    ends(2 + MAX_NOTES_OF_ONE, "update 399");
+    ends(3 + MAX_NOTES_OF_ONE, "also important");
+    assert_eq!(told.len(), 4 + MAX_NOTES_OF_ONE);
 }
 
 #[test]
 fn of_as_many_threads_the_urgent_ones_stay() {
-    let mut desk = Desk::with_threads(20);
+    let mut desk = Desk::with_threads(MAX_REPORT_NOTES as u32 + 8);
     desk.hear(Event::CoordinatorBusy);
     desk.end(1, TurnEnd::Failed("No network".into()));
-    for number in 2..=20 {
+    for number in 2..=MAX_REPORT_NOTES as u32 + 8 {
         desk.report(number, "routine");
     }
     desk.hear(Event::CoordinatorFree);
     desk.after(20);
     let told = lines(desk.last_told());
     assert!(
-        told[1].ends_with("No network") && told[2].contains("t11"),
+        told[1].ends_with("No network") && told[2].contains("t11 "),
         "{told:?}"
     );
 }
@@ -631,11 +634,11 @@ fn of_as_many_threads_the_urgent_ones_stay() {
 fn left_out() -> Desk {
     let mut desk = Desk::with_threads(3);
     desk.hear(Event::CoordinatorBusy);
-    for number in 0..15_u32 {
+    for number in 0..MAX_REPORT_NOTES as u32 + 3 {
         desk.report(number % 2 + 1, &format!("update {number}"));
         desk.after(20);
     }
-    let read = desk.inbox.reports().map(|report| report.number).collect();
+    let read = (1..=MAX_REPORT_NOTES as u64 + 3).collect();
     desk.hear(Event::CoordinatorRead(read));
     desk
 }
@@ -651,7 +654,7 @@ fn what_was_left_out_is_said_also_when_nothing_else_is_left() {
     );
     assert_eq!(lines(desk.last_told()).len(), 1);
     desk.hear(Event::CoordinatorFree);
-    desk.after(600);
+    desk.after(300);
     assert_eq!(desk.told.len(), 1, "once");
 }
 
@@ -661,7 +664,7 @@ fn nothing_is_said_about_a_thread_that_is_hidden_or_gone() {
     let mut desk = left_out();
     desk.hear(hidden(id(1), true));
     desk.hear(hidden(id(2), true));
-    for number in 0..30 {
+    for number in 0..MAX_REPORT_NOTES + 10 {
         desk.report(1, &format!("more {number}"));
         desk.after(20);
     }
@@ -767,14 +770,14 @@ fn reports_have_limits() {
     let report = desk.inbox.reports().next().expect("one");
     assert_eq!(report.text.chars().count(), REPORT_CHARACTERS);
     assert_eq!(report.from, "Task 1 \u{B7} Codex");
-    for number in 0..30 {
+    for number in 0..MAX_REPORTS + 10 {
         desk.after(60);
         desk.report(1, &format!("{number}"));
     }
     assert_eq!(desk.inbox.reports().count(), MAX_REPORTS);
     assert_eq!(
         desk.inbox.reports().next_back().expect("the last").text,
-        "29"
+        "109"
     );
 }
 
@@ -851,7 +854,8 @@ fn nothing_rings_while_nothing_waits() {
 
 #[test]
 fn a_thread_that_comes_back_makes_no_message_too_long() {
-    let mut desk = Desk::with_threads(13);
+    let most = MAX_REPORT_NOTES as u32;
+    let mut desk = Desk::with_threads(most + 1);
     desk.hear(Event::CoordinatorBusy);
     desk.hear(Event::Hidden {
         thread: id(1),
@@ -861,7 +865,7 @@ fn a_thread_that_comes_back_makes_no_message_too_long() {
         desk.report(1, &format!("update {number}"));
         desk.after(20);
     }
-    for number in 2..=13 {
+    for number in 2..=most + 1 {
         desk.report(number, "routine");
     }
     desk.hear(Event::Hidden {
@@ -870,21 +874,22 @@ fn a_thread_that_comes_back_makes_no_message_too_long() {
     });
     desk.hear(Event::CoordinatorFree);
     desk.after(120);
-    assert_eq!(lines(desk.last_told()).len(), MAX_NOTES);
+    assert_eq!(lines(desk.last_told()).len(), MAX_REPORT_NOTES);
 }
 
 #[test]
 fn hidden_threads_take_no_place_of_the_others() {
-    let mut desk = Desk::with_threads(13);
+    let most = MAX_REPORT_NOTES as u32;
+    let mut desk = Desk::with_threads(most + 1);
     desk.hear(Event::CoordinatorBusy);
-    for number in 1..=12 {
+    for number in 1..=most {
         desk.end(number, TurnEnd::Failed("No network".into()));
         desk.hear(Event::Hidden {
             thread: id(number),
             is: true,
         });
     }
-    desk.report(13, "important");
+    desk.report(most + 1, "important");
     desk.hear(Event::CoordinatorFree);
     desk.after(20);
     let told = lines(desk.last_told());
@@ -901,7 +906,7 @@ fn a_refused_message_says_nothing_about_what_is_gone() {
     }
     desk.inbox.to_save();
     let step = desk.inbox.next().cloned().expect("the message");
-    assert!(matches!(step.what, Do::Tell(_)));
+    assert!(matches!(step.what, Do::Tell { .. }));
     desk.inbox.refused(desk.now, step.number);
     desk.hear(Event::CoordinatorFree);
     desk.after(600);
@@ -910,10 +915,11 @@ fn a_refused_message_says_nothing_about_what_is_gone() {
 
 #[test]
 fn a_hidden_threads_newest_goes_before_anothers_older_one() {
-    let mut desk = Desk::with_threads(12);
+    let most = MAX_REPORT_NOTES as u32;
+    let mut desk = Desk::with_threads(most);
     desk.hear(Event::CoordinatorBusy);
-    desk.report(12, "one");
-    for number in 1..=11 {
+    desk.report(most, "one");
+    for number in 1..most {
         desk.end(number, TurnEnd::Failed("No network".into()));
         desk.hear(Event::Hidden {
             thread: id(number),
@@ -921,7 +927,7 @@ fn a_hidden_threads_newest_goes_before_anothers_older_one() {
         });
     }
     desk.after(20);
-    desk.report(12, "two");
+    desk.report(most, "two");
     desk.hear(Event::CoordinatorFree);
     desk.after(130);
     assert!(

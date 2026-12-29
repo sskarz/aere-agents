@@ -11,7 +11,9 @@ use loft_protocol::{
     ThreadWorkspace,
 };
 
+mod across;
 mod deleted;
+mod once;
 
 /// Does what the line `do: …` of a message says.
 fn obey(me: &Working, message: String) -> Doing<'_> {
@@ -169,7 +171,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
 }
 
 impl Working {
-    fn ends(&self, status: TurnStatus) {
+    pub(super) fn ends(&self, status: TurnStatus) {
         self.events.send(HarnessEvent::TurnCompleted {
             status,
             usage: None,
@@ -195,14 +197,14 @@ impl Lead {
         newest_thread(self.core(), &self.project)
     }
 
-    async fn message(&self, thread: &Thread, text: &str) -> Answered {
+    pub(super) async fn message(&self, thread: &Thread, text: &str) -> Answered {
         let to = format!("t{}", thread.number().unwrap());
         self.call("message_thread", json!({ "thread": to, "text": text }))
             .await
     }
 
     /// The person writes in any chat.
-    async fn person(&self, chat: &ThreadId, text: &str) -> loft_protocol::Turn {
+    pub(super) async fn person(&self, chat: &ThreadId, text: &str) -> loft_protocol::Turn {
         let send = Request::SendMessage {
             thread_id: chat.clone(),
             text: text.to_owned(),
@@ -212,11 +214,11 @@ impl Lead {
         self.turns(chat).pop().unwrap()
     }
 
-    fn turns(&self, chat: &ThreadId) -> Vec<loft_protocol::Turn> {
+    pub(super) fn turns(&self, chat: &ThreadId) -> Vec<loft_protocol::Turn> {
         self.core().with_store(|s| s.turns(chat)).unwrap()
     }
 
-    fn waiting(&self, chat: &ThreadId) -> Vec<String> {
+    pub(super) fn waiting(&self, chat: &ThreadId) -> Vec<String> {
         let queue = self.core().with_store(|s| s.queue(chat)).unwrap();
         queue.into_iter().map(|m| m.text).collect()
     }
@@ -619,56 +621,6 @@ async fn the_persons_message_waits_behind_an_agents() {
     assert_eq!(lead.told(&passed)[0].0, "Paint it red.\ndo: pass");
 }
 
-/// Another project's coordinator hears whose message it is, and none goes to
-/// one that may do more.
-#[tokio::test]
-async fn another_project_is_written_to_by_name() {
-    let lead = Lead::new(rest).await;
-    let to = |name: &str, text: &str| {
-        lead.call("message_thread", json!({ "project": name, "text": text }))
-    };
-    let other = other_project(&lead, "Site").await;
-    let nobody = to("Site", "Hi").await;
-    assert!(nobody.is_error, "{}", nobody.text);
-    let theirs = coordinator_of(lead.core(), &other, LEAD).await.id;
-    lead.person(&theirs, "Begin.").await;
-    lead.rests(&theirs).await;
-    let unknown = to("Sight", "Hi").await;
-    assert!(
-        unknown.is_error && unknown.text.contains("Site"),
-        "{}",
-        unknown.text
-    );
-    assert!(to("work", "Hi").await.is_error);
-
-    lead.mode(&theirs, PermissionMode::FullAccess).await;
-    assert!(to("Site", "Hi").await.is_error);
-    assert_eq!(lead.told(&theirs).len(), 1);
-    lead.mode(&theirs, PermissionMode::ReadOnly).await;
-    let sent = to("site", "Hi there").await;
-    assert!(!sent.is_error, "{}", sent.text);
-    until("it is read", || lead.told(&theirs).len() == 2).await;
-    let from = MessageFrom::OtherProject {
-        name: "work".into(),
-    };
-    assert_eq!(lead.told(&theirs)[1], ("Hi there".to_owned(), Some(from)));
-
-    // Whether it may answer by itself is the person's setting.
-    let heard = |text: &str| {
-        let log = crate::lock(&lead.machine.log);
-        let mut all = log.heard.iter().filter(|heard| heard.contains(text));
-        all.next().cloned().unwrap_or_default()
-    };
-    let allowed = "the person themselves turned on";
-    assert!(!heard("Hi there").to_lowercase().contains(allowed));
-    lead.rests(&theirs).await;
-    lead.core().config.write().unwrap().projects.answer_others = true;
-    let sent = to("site", "And now").await;
-    assert!(!sent.is_error, "{}", sent.text);
-    until("it is read", || !heard("And now").is_empty()).await;
-    assert!(heard("And now").to_lowercase().contains(allowed));
-}
-
 /// "t1" is this project's, also when another one has a t1.
 #[tokio::test]
 async fn a_number_is_one_of_its_own_project() {
@@ -707,121 +659,6 @@ async fn a_number_is_one_of_its_own_project() {
 }
 
 // MARK: How much
-
-/// The person's own threads take no place of the coordinator's.
-#[tokio::test]
-async fn only_the_coordinators_threads_count() {
-    let lead = Lead::new(rest).await;
-    for _ in 0..7 {
-        let create = Request::CreateThread {
-            project_id: lead.project.clone(),
-            harness: HarnessId(HAND.into()),
-            title: None,
-        };
-        lead.core().handle(create).await.unwrap();
-    }
-    for nth in 0..6 {
-        let started = lead.start(&format!("Part {nth}")).await;
-        assert!(!started.is_error, "{}", started.text);
-    }
-    assert!(lead.start("One too many").await.is_error);
-}
-
-/// A place is taken from when it is given, while the agent still starts.
-#[tokio::test]
-async fn a_thread_that_is_being_opened_has_its_place() {
-    let lead = Lead::new(rest).await;
-    for nth in 0..7 {
-        let started = lead.start(&format!("Part {nth}")).await;
-        assert!(!started.is_error, "{}", started.text);
-        if nth < 2 {
-            let thread = &lead.threads()[nth];
-            lead.rests(&thread.id).await;
-            let away = json!({ "thread": format!("t{}", nth + 1) });
-            assert!(!lead.call("resolve_thread", away).await.is_error);
-        }
-    }
-    // Five are open, and two that are put away want the sixth place.
-    let [first, second] = &lead.threads()[..2] else {
-        unreachable!()
-    };
-    let place = lead.core().room_for(first).unwrap();
-    assert!(lead.core().room_for(second).is_err());
-    drop(place);
-    assert!(lead.core().room_for(second).is_ok());
-}
-
-/// Six are open, also when put away ones are opened again in one moment.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_thread_that_was_put_away_takes_a_place_again() {
-    let lead = Arc::new(Lead::new(rest).await);
-    for nth in 0..6 {
-        assert!(!lead.start(&format!("Part {nth}")).await.is_error);
-    }
-    for thread in lead.threads() {
-        lead.rests(&thread.id).await;
-        let to = format!("t{}", thread.number().unwrap());
-        let away = lead.call("resolve_thread", json!({ "thread": to })).await;
-        assert!(!away.is_error, "{}", away.text);
-    }
-    for nth in 6..11 {
-        assert!(!lead.start(&format!("Part {nth}")).await.is_error);
-    }
-    // One place, and six that want it.
-    let mut opens = tokio::task::JoinSet::new();
-    for nth in 1..=6 {
-        let lead = lead.clone();
-        opens.spawn(async move {
-            let thread = format!("t{nth}");
-            if nth % 2 == 0 {
-                let open = json!({ "thread": thread, "reopen": true });
-                lead.call("resolve_thread", open).await
-            } else {
-                let text = format!("Go on, {nth}.");
-                let write = json!({ "thread": thread, "text": text });
-                lead.call("message_thread", write).await
-            }
-        });
-    }
-    let opened = opens.join_all().await;
-    let all: Vec<_> = opened.iter().map(|a| &a.text).collect();
-    assert_eq!(opened.iter().filter(|a| !a.is_error).count(), 1, "{all:?}");
-    let open = lead.threads().into_iter().filter(|t| !t.is_resolved());
-    assert_eq!(open.count(), 6);
-    // The person opens as many as they like.
-    let away = lead
-        .threads()
-        .into_iter()
-        .find(Thread::is_resolved)
-        .unwrap();
-    let open = Request::SetThreadResolved {
-        thread_id: away.id,
-        resolved: false,
-    };
-    assert!(lead.core().handle(open).await.is_ok());
-}
-
-/// It starts no more and more of them with nobody there, also not after a
-/// restart.
-#[tokio::test]
-async fn threads_are_started_only_so_long_without_the_person() {
-    let mut lead = Lead::new(rest).await;
-    let most = aere_inbox::MAX_STARTS_WITHOUT_PERSON;
-    for nth in 1..=most {
-        let started = lead.start(&format!("Part {nth}")).await;
-        assert!(!started.is_error, "{nth}: {}", started.text);
-        let id = newest_thread(lead.core(), &lead.project).id;
-        lead.rests(&id).await;
-        let away = json!({ "thread": format!("t{nth}") });
-        assert!(!lead.call("resolve_thread", away).await.is_error);
-        if nth == most / 2 {
-            lead = lead.again().await;
-        }
-    }
-    assert!(lead.start("One too many").await.is_error);
-    lead.person_writes("Go on.").await;
-    assert!(!lead.start("One more").await.is_error);
-}
 
 /// So many messages in a minute, none twice, and so many questions.
 #[tokio::test]
@@ -871,11 +708,13 @@ async fn an_exchange_has_an_end() {
         }
         panic!("it may write no more");
     };
-    for nth in 0..aere_tools::limits::EXCHANGES {
+    for nth in 0..aere_inbox::Talk::MAX_EXCHANGES {
         let asked = ask(nth).await;
         assert!(!asked.is_error, "{nth}: {}", asked.text);
     }
-    assert!(ask(100).await.is_error);
+    let refused = ask(100).await;
+    assert!(refused.is_error);
+    assert!(refused.text.contains("6 messages"), "{}", refused.text);
     lead.person_writes("Go on.").await;
     let asked = ask(101).await;
     assert!(!asked.is_error, "{}", asked.text);
@@ -1582,7 +1421,9 @@ async fn a_setup_that_did_not_begin_isnt_left_out() {
 }
 
 fn aere_reports(lead: &Lead, thread: &ThreadId, text: &str) -> bool {
-    let reported = lead.core().take_report(thread, text, false);
+    let reported = lead
+        .core()
+        .take_report(thread, text, aere_inbox::Outlook::GoesOn);
     reported == aere_inbox::Reported::Taken
 }
 
@@ -1826,7 +1667,17 @@ async fn a_thread_with_uncommitted_work_isnt_done_yet() {
     let ThreadWorkspace::Worktree { path, .. } = &thread.workspace else {
         panic!("{:?}", thread.workspace)
     };
+    let list = || lead.call("list_threads", json!({}));
+    assert!(!list().await.text.contains("uncommitted changes"));
     std::fs::write(Path::new(path).join("new"), "b").unwrap();
+    // The coordinator sees it, and of whom.
+    lead.thread("Look too.").await;
+    let list = list().await.text;
+    let with: Vec<_> = list
+        .lines()
+        .filter(|l| l.contains("uncommitted changes"))
+        .collect();
+    assert!(with.len() == 1 && with[0].starts_with("- t1 "), "{list}");
     // In a turn of its own: what it says of being done counts at its end.
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread.id);
     let report = |text: &str| {
@@ -2258,7 +2109,12 @@ async fn going_on_after_a_limit_isnt_the_person() {
     lead.daemon.life.ends_after(usize::MAX);
     assert!(!is_planned);
     until("it went on", || lead.told(&lead.chat).len() == 2).await;
-    assert_eq!(lead.told(&lead.chat)[1].1, Some(MessageFrom::Updates));
+    assert_eq!(
+        lead.told(&lead.chat)[1].1,
+        Some(MessageFrom::Updates {
+            folds_answer: false
+        })
+    );
 }
 
 /// What an agent wrote and still waits doesn't keep the person from putting a

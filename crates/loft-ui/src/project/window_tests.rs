@@ -652,6 +652,187 @@ fn what_the_engine_told_the_coordinator_is_one_line(cx: &mut TestAppContext) {
     assert_eq!(height(&mut app), folded);
 }
 
+/// Aere's news to the coordinator, sent in a turn of its own.
+fn news(ordinal: u64, turn: &str, folds: bool) -> Item {
+    let from = json!({"who": "updates", "folds_answer": folds});
+    let said = json!({"kind": "user_message", "text": "t2 works. t1 is done.", "attachments": [], "from": from});
+    step(&format!("news-{ordinal}"), ordinal, turn, said)
+}
+
+fn says(ordinal: u64, turn: &str, text: &str) -> Item {
+    let said = json!({"kind": "assistant_message", "text": text});
+    step(&format!("says-{ordinal}"), ordinal, turn, said)
+}
+
+fn tool(name: &str, ordinal: u64, turn: &str) -> Item {
+    let call = json!({"kind": "tool_call", "tool": name, "tool_kind": "command", "title": "Looks", "input": {},
+        "output": "Looked.", "is_error": false});
+    step(&format!("tool-{ordinal}"), ordinal, turn, call)
+}
+
+/// The turn before is over, and the next one begins.
+fn begins(app: &mut Shown) -> String {
+    app.ends(COORDINATOR);
+    app.state(COORDINATOR).update(app.cx, |state, _| {
+        let turns = &mut state.model.as_mut().unwrap().turns;
+        let turn = json!({"id": "told", "thread_id": COORDINATOR, "ordinal": 2, "status": "running", "started_at_ms": 3_000});
+        turns.push(serde_json::from_value(turn).unwrap());
+    });
+    "told".into()
+}
+
+/// The rows from the news on, in words.
+fn after_the_news(app: &mut Shown) -> Vec<String> {
+    app.state(COORDINATOR).update(app.cx, |state, cx| {
+        state.sync_rows(None, cx);
+        let items = &state.model.as_ref().unwrap().items;
+        let row = |row: &Row| match row {
+            Row::Item(ix) => items[*ix].id.0.clone(),
+            Row::Work { stats, .. } => format!("{} steps", stats.steps),
+            Row::TurnFooter { .. } => "footer".into(),
+            other => format!("{other:?}"),
+        };
+        let mut rows = state
+            .rows
+            .iter()
+            .map(row)
+            .skip_while(|row| !row.starts_with("news"));
+        rows.by_ref().collect()
+    })
+}
+
+/// While other threads work, what the coordinator writes to the news is behind its line. A press opens it.
+#[gpui::test]
+fn an_answer_to_news_while_others_work_is_behind_its_line(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    let turn = begins(&mut app);
+    app.gets_card(news(10, &turn, true));
+    assert!(!app.sees("folded"), "nothing is folded yet");
+    app.gets_card(tool("Bash", 11, &turn));
+    app.gets_card(says(12, &turn, "t1 is done, t2 still works."));
+    // While it runs, its step shows on the line at the end, not what it wrote.
+    assert_eq!(after_the_news(&mut app), ["news-10", "1 steps"]);
+    app.ends(COORDINATOR);
+    assert_eq!(after_the_news(&mut app), ["news-10"]);
+    assert!(app.sees("folded"));
+
+    app.clicks("caught up words");
+    let open = ["news-10", "1 steps", "says-12", "footer"];
+    assert_eq!(after_the_news(&mut app), open);
+    app.clicks("caught up words");
+    assert_eq!(after_the_news(&mut app), ["news-10"]);
+
+    // Nothing more was written about it: the engine takes its mark off.
+    app.gets_card(news(10, &turn, false));
+    assert_eq!(after_the_news(&mut app), open);
+    assert!(!app.sees("folded"));
+}
+
+/// The last news isn't marked: what the coordinator writes to that is what the person came for.
+#[gpui::test]
+fn the_answer_when_the_work_is_done_stands_in_the_chat(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    let turn = begins(&mut app);
+    app.gets_card(news(10, &turn, false));
+    app.gets_card(says(11, &turn, "Both are done."));
+    app.ends(COORDINATOR);
+    let shown = after_the_news(&mut app);
+    assert_eq!(shown, ["news-10", "says-11", "footer"]);
+}
+
+/// Cards, an answered question with all after it, and what went wrong are never folded.
+#[gpui::test]
+fn what_the_person_needs_shows_in_a_folded_answer(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    let turn = begins(&mut app);
+    app.gets_card(news(10, &turn, true));
+    app.gets_card(says(11, &turn, "One moment."));
+    let mut told = report("First.");
+    told.ordinal = 12;
+    app.gets_card(told);
+    app.gets_card(tool("Bash", 13, &turn));
+    let wrong = json!({"kind": "error", "text": "No more."});
+    app.gets_card(step("wrong", 14, &turn, wrong));
+    app.ends(COORDINATOR);
+    let shown = after_the_news(&mut app);
+    assert_eq!(shown, ["news-10", "report", "wrong"]);
+
+    app.gets_card(tool("AskUserQuestion", 15, &turn));
+    app.gets_card(says(16, &turn, "SQLite it is."));
+    let shown = after_the_news(&mut app);
+    let after = ["1 steps", "tool-15", "says-16", "footer"];
+    assert_eq!(shown[..3], ["news-10", "report", "wrong"]);
+    assert_eq!(shown[3..], after);
+}
+
+/// Another machine tells of turns only while they run. What the person answered there is a card.
+#[gpui::test]
+fn an_answer_is_folded_in_another_machines_chat_too(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    app.ends(COORDINATOR);
+    let of_no_turn = |mut item: Item| {
+        item.turn_id = None;
+        item
+    };
+    app.gets_card(of_no_turn(news(10, "", true)));
+    app.gets_card(of_no_turn(tool("Bash", 11, "")));
+    app.gets_card(of_no_turn(says(12, "", "t1 is done.")));
+    assert_eq!(after_the_news(&mut app), ["news-10"]);
+    app.clicks("caught up words");
+    let open = after_the_news(&mut app);
+    assert_eq!((open.len(), &*open[2]), (3, "says-12"), "{open:?}");
+    app.clicks("caught up words");
+
+    let topic = json!({"topic": "DB", "words": ["SQLite"], "isSkipped": false});
+    let mut answered = card(json!({"answered": {"agent": "Codex", "answers": [topic]}}));
+    answered.ordinal = 13;
+    app.gets_card(answered);
+    app.gets_card(of_no_turn(says(14, "", "SQLite it is.")));
+    assert_eq!(after_the_news(&mut app), ["news-10", "card", "says-14"]);
+}
+
+/// Its turn was stopped, or failed and went on: nothing but the line stands there.
+#[gpui::test]
+fn a_folded_turn_that_failed_shows_why(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    let turn = begins(&mut app);
+    app.gets_card(news(10, &turn, true));
+    app.gets_card(tool("Bash", 11, &turn));
+    app.ends(COORDINATOR);
+    assert_eq!(after_the_news(&mut app), ["news-10"]);
+    let wrong = json!({"kind": "error", "text": "No more."});
+    app.gets_card(step("wrong", 12, &turn, wrong));
+    assert_eq!(after_the_news(&mut app), ["news-10", "wrong"]);
+}
+
+/// Search, or a link to a message, leads to the line that it is behind.
+#[gpui::test]
+fn a_folded_answer_is_found_at_its_line(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    let turn = begins(&mut app);
+    app.gets_card(news(10, &turn, true));
+    app.gets_card(says(11, &turn, "t1 is done."));
+    app.ends(COORDINATOR);
+    app.state(COORDINATOR).update(app.cx, |state, cx| {
+        state.sync_rows(None, cx);
+        let at = |id: &str| state.row_of_item(&ItemId(id.into()));
+        assert!(at("news-10").is_some());
+        assert_eq!(at("says-11"), at("news-10"));
+    });
+}
+
 #[gpui::test]
 fn a_press_that_wasnt_taken_can_be_made_again(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
@@ -716,6 +897,31 @@ fn the_list_says_what_a_threads_cards_say(cx: &mut TestAppContext) {
     assert!(!app.sees(asks));
     app.gets_card(report("It works.\nAll of it."));
     assert!(app.sees("status It works."));
+}
+
+/// What the agent wrote to somebody outside the project: a line that opens where it went, for as long as that is there.
+#[gpui::test]
+fn a_line_about_another_project_opens_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let theirs = helper(json!({"project_id": "other", "role": {"kind": "coordinator"}}));
+    app.has_project(3, vec![theirs]);
+    app.gets(HELPER, 3);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    let wrote = |thread: &str| {
+        card(json!({"asked": {
+            "thread": thread.to_uppercase(), "name": "Site", "text": "Which red?",
+        }}))
+    };
+    app.gets_card(wrote("0193a5c0-0000-7000-8000-00001a2b3c4d"));
+    app.draws();
+    assert!(app.sees("news"));
+    app.clicks("news from");
+    assert_eq!(app.selected(), Some(id(COORDINATOR)), "it is gone");
+    app.gets_card(wrote(HELPER));
+    app.draws();
+    app.clicks("news from");
+    assert_eq!(app.selected(), Some(id(HELPER)));
 }
 
 #[gpui::test]

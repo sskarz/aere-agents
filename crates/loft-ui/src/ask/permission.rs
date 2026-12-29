@@ -86,6 +86,12 @@ pub(crate) fn many_actions(req: &RuntimeRequest) -> Option<&'static str> {
     }
 }
 
+/// Where another chat is answered: "chat-1a2b3c4d".
+fn is_address(thread: &str) -> bool {
+    let start = thread.get(..5);
+    start.is_some_and(|start| start.eq_ignore_ascii_case("chat-"))
+}
+
 /// "wants to ask you something", when `req` is a call of one of the engine's own tools.
 pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
     if req.kind != RequestKind::ToolApproval {
@@ -136,6 +142,10 @@ pub(crate) fn our_tool(req: &RuntimeRequest) -> Option<String> {
         "start_thread" | "spawn_thread" => "wants to start a thread",
         "propose_threads" => "wants to suggest threads for you to start",
         "message_thread" => match text("project", 60) {
+            // (By the address that chat wrote from.)
+            project if project.is_empty() && is_address(&text("thread", 20)) => {
+                "wants to answer another of your chats"
+            }
             project if project.is_empty() => {
                 return Some(format!("wants to message thread{thread}"));
             }
@@ -319,6 +329,11 @@ mod tests {
                 "message_thread",
                 json!({"project": "Garden"}),
                 "wants to message the project “Garden”",
+            ),
+            (
+                "message_thread",
+                json!({"thread": "chat-1a2b3c4d", "project": ""}),
+                "wants to answer another of your chats",
             ),
             (
                 "resolve_thread",

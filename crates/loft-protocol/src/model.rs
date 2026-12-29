@@ -839,7 +839,12 @@ pub enum MessageFrom {
         note: Option<String>,
     },
     /// The app, about the project's threads.
-    Updates,
+    Updates {
+        /// Other threads still work: what the coordinator writes after it is
+        /// folded into its line ([`crate::Folding`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folds_answer: bool,
+    },
     /// The app, with the person's answer to what the agent asked them.
     Answer,
     /// The app, in the person's name: they allowed what the agent's reviewer
@@ -853,6 +858,29 @@ pub enum MessageFrom {
     /// The coordinator of another project, by the project's name.
     OtherProject {
         name: String,
+        /// The chat that wrote: another one of the same project, which the person began later, didn't.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        /// This chat had written to it first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answers: bool,
+        /// The agent was told that the person lets it answer without asking them ("Answer your other projects").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_answer: bool,
+    },
+    /// A thread of another project, by the names they had then.
+    OtherThread {
+        number: u32,
+        project: String,
+        thread: ThreadId,
+        /// The agent was told that the person lets it answer without asking them ("Answer your other projects").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_answer: bool,
+    },
+    /// A chat outside projects, by the title it had then.
+    OtherChat {
+        title: String,
+        thread: ThreadId,
     },
     /// An automation that an agent saved: its prompt.
     Automation,

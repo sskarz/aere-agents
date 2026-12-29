@@ -77,6 +77,8 @@ fn nobody_is_called_while_they_are_here_or_from_a_muted_project() {
 fn one_notification_for_all_the_rest_once_no_thread_works() {
     let mut desk = Desk::with_threads(2);
     desk.hear(Event::Left);
+    // A coordinator that tells nothing itself.
+    desk.hear(Event::CoordinatorRests { is_stopped: false });
     desk.report(1, "one");
     desk.end(1, TurnEnd::Finished);
     assert!(desk.notices.is_empty(), "the other one still works");
@@ -103,7 +105,9 @@ fn a_turn_that_was_reported_or_failed_still_counts() {
     assert!(desk.notices.is_empty(), "no news");
     desk.turn(1);
     desk.end(1, TurnEnd::Failed("No network".into()));
-    assert_eq!(desk.notices.len(), 1);
+    assert!(desk.notices.contains_key(&format!("stuck.{}", id(1))));
+    desk.hear(Event::CoordinatorRests { is_stopped: false });
+    assert_eq!(desk.notices.len(), 2);
 }
 
 #[test]
@@ -413,6 +417,8 @@ fn each_question_has_its_own_notification() {
 fn news_counts_on_after_the_list_is_full() {
     let mut desk = Desk::with_threads(1);
     desk.hear(Event::Left);
+    // A coordinator that tells nothing itself.
+    desk.hear(Event::CoordinatorRests { is_stopped: false });
     for number in 0..250 {
         let card = crate::desk::artifact(number, "saved", 1);
         desk.hear(Event::Artifact {
@@ -420,7 +426,7 @@ fn news_counts_on_after_the_list_is_full() {
             card,
         });
     }
-    let body = |desk: &Desk| desk.notices.values().next().map(|(_, body)| body.clone());
+    let body = |desk: &Desk| desk.notices.get("digest").map(|(_, body)| body.clone());
     desk.end(1, TurnEnd::Finished);
     let expected = "251 updates from its threads while you were away.";
     assert_eq!(body(&desk).as_deref(), Some(expected));
@@ -461,6 +467,8 @@ fn how_a_thread_stands_goes_by_the_last_that_happened() {
 fn news_of_a_deleted_thread_does_not_count() {
     let mut desk = Desk::with_threads(3);
     desk.hear(Event::Left);
+    // A coordinator that tells nothing itself.
+    desk.hear(Event::CoordinatorRests { is_stopped: false });
     desk.report(1, "one");
     desk.report(2, "two");
     desk.hear(Event::Deleted { thread: id(1) });
