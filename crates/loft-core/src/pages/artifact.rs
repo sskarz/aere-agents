@@ -56,9 +56,12 @@ const SAID_A_MINUTE: usize = 64 * 1_024 * 1_024;
 /// of one may be.
 const MOST_WAITING: usize = 1_000;
 const ADDRESS_BYTES: usize = 16 * 1_024;
-/// The size a picture is drawn at, and how much smaller the small one is.
+/// The size a picture is drawn at. For the small one the page has half the
+/// room, so that its text can still be read on a card.
 const DRAWN_AT: (u32, u32) = (1_200, 750);
-const SMALL: f64 = 0.4;
+const SMALL_AT: (u32, u32) = (600, 375);
+/// It is 480 × 300.
+const SMALL_WIDTH: f64 = 480.;
 /// The most pixels a side, and all in all, of a picture of the whole page.
 const LONGEST_SIDE: f64 = 16_000.;
 const MOST_PIXELS: f64 = 100_000_000.;
@@ -192,6 +195,13 @@ fn mistake(details: &Value) -> String {
     match details["lineNumber"].as_u64() {
         Some(line) => format!("{words} (line {})", line.saturating_add(1)),
         None => words,
+    }
+}
+
+fn drawn_at(what: Drawing) -> (u32, u32) {
+    match what {
+        Drawing::Small => SMALL_AT,
+        Drawing::Png | Drawing::Pdf => DRAWN_AT,
     }
 }
 
@@ -381,7 +391,7 @@ impl Pages {
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Vec<u8>, ErrorBody> {
-        (req.width, req.height) = DRAWN_AT;
+        (req.width, req.height) = drawn_at(what);
         req.is_dark = false;
         let size = (req.width, req.height, 1.);
         let one_at_a_time = self.opening.lock().await;
@@ -912,7 +922,7 @@ impl Browser {
     }
 
     async fn draw(&self, page: &Page, what: Drawing) -> Result<Vec<u8>, String> {
-        let (width, height) = DRAWN_AT;
+        let (width, height) = drawn_at(what);
         let picture = |width: f64, height: f64, scale: f64| {
             json!({
                 "format": "png",
@@ -928,13 +938,24 @@ impl Browser {
             let s = Some(page.session.as_str());
             self.cdp.send_within(method, params, s, within)
         };
+        let size = sent("Page.getLayoutMetrics", json!({})).await?;
+        let size = &size["cssContentSize"];
+        let side = |name: &str| size[name].as_f64().unwrap_or_default();
         let reply = if what == Drawing::Small {
-            let small = picture(width.into(), height.into(), SMALL);
+            let wide = side("width").clamp(width.into(), DRAWN_AT.0.into());
+            let high = wide * f64::from(height) / f64::from(width);
+            let mut small = picture(wide, high, SMALL_WIDTH / wide);
+            if wide > width.into() {
+                // One that doesn't fit into so little gets the room it needs.
+                let mut info = lock(&page.state).info.clone();
+                (info.width, info.height) = (wide.ceil() as u32, high.ceil() as u32);
+                info.scale = (SMALL_WIDTH / f64::from(info.width)) as f32;
+                sent("Emulation.setDeviceMetricsOverride", metrics(&info)).await?;
+                tokio::time::sleep(SETTLES).await;
+                small = json!({ "format": "png" });
+            }
             sent("Page.captureScreenshot", small).await?
         } else {
-            let size = sent("Page.getLayoutMetrics", json!({})).await?;
-            let size = &size["cssContentSize"];
-            let side = |name: &str| size[name].as_f64().unwrap_or_default();
             let wide = side("width").max(width.into());
             let (width, height, scale) = whole(wide, side("height"));
             if what == Drawing::Png {
@@ -1774,6 +1795,85 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         bench.pages.shutdown().await;
     }
 
+    /// What is saved, opened by itself from the disk. A mark says that a script ran.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_saved_file_is_held_back() {
+        let bench = Bench::new();
+        let has_run = async |file: PathBuf| {
+            let url = url::Url::from_file_path(&file).unwrap();
+            let (thread, bus) = (ThreadId::new(), bench.bus.clone());
+            let opened = (bench.pages).open_preview(
+                thread,
+                url.as_str(),
+                800,
+                600,
+                1.,
+                None,
+                &bench.profile,
+                bus,
+            );
+            let id = opened.await.unwrap().id;
+            let there = format!("document.readyState + location.href === 'complete{url}'");
+            bench.until(&id, &there).await;
+            let ran = "Promise.resolve(window.asked).catch(() => 0)
+                .then(() => document.documentElement.getAttribute('ran') ?? 'no')";
+            let ran = bench.run(&id, ran).await;
+            bench.pages.close(&id).await.unwrap();
+            ran
+        };
+        let run = "document.documentElement.setAttribute('ran', 'yes')";
+        let xhtml = "http://www.w3.org/1999/xhtml";
+        let svg = |body: &str| format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{body}</svg>");
+        let hidden = format!(
+            "<?xml version=\"1.0\" encoding=\"ISO-2022-JP\"?>{}",
+            svg(&format!("<scr\x1B(Bipt>{run}</scr\x1B(Bipt>"))
+        );
+        let plain = svg(&format!("<script>{run}</script>"));
+        let wide = format!("<?xml version=\"1.0\"?>{plain}");
+        let wide: Vec<u8> = wide.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let page = format!("<html xmlns=\"{xhtml}\"><script>{run}</script></html>");
+        // (Its mark says UTF-8, and one byte at its end is none.)
+        let marked = page.replace("</html>", "\u{1}</html>");
+        let mut marked = format!("\u{FEFF}{marked}").into_bytes();
+        let at = marked.iter().position(|byte| *byte == 1).unwrap();
+        marked[at] = 0xE9;
+        let asks = format!("<script>asked = fetch('data:,a').then(() => {{ {run} }})</script>");
+        let folder = tempfile::tempdir().unwrap();
+        let was = folder.path().join("was");
+        std::fs::create_dir(&was).unwrap();
+        for (name, data) in [
+            ("index.html", asks.as_bytes()),
+            ("plain.svg", plain.as_bytes()),
+            ("hidden.svg", hidden.as_bytes()),
+            ("wide.svg", &wide),
+            ("page.xhtml", page.as_bytes()),
+            ("page.svgz", page.as_bytes()),
+            ("page.ehtml", asks.as_bytes()),
+            ("page.xml", page.as_bytes()),
+            ("marked.xml", &marked),
+        ] {
+            std::fs::write(was.join(name), data).unwrap();
+        }
+        let roots = [aere_artifacts::Folder::chosen(&was).unwrap()];
+        let read = aere_artifacts::Reach {
+            base: Some(roots[0].path()),
+            home: None,
+            roots: &roots,
+            closed: None,
+        };
+        let saved = read.read(".", Kind::Page).unwrap().for_browsers();
+        let is = folder.path().join("is");
+        aere_artifacts::write_folder(&saved, &is, Uuid::new_v4()).unwrap();
+        for name in saved.files().keys() {
+            // (Each runs something by itself, or this would say nothing.)
+            let had = name.strip_suffix(".txt").unwrap_or(name);
+            assert_eq!(has_run(was.join(had)).await, "yes", "{had}");
+            assert_eq!(has_run(is.join(name)).await, "no", "{name}");
+        }
+        bench.pages.shutdown().await;
+    }
+
     /// Pictures and a PDF of it, drawn unseen.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "starts a real browser"]
@@ -1791,6 +1891,29 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         let small = bench.draw(&doc, Drawing::Small).await;
         assert_eq!(size(&small), (480, 300));
         assert!(small.len() < aere_artifacts::limits::PICTURE_BYTES);
+        // The page has less room there, so that its text is larger.
+        let page = bench.made(
+            Kind::Page,
+            "<style>body{background:#fff}@media(width:600px){body{background:#000}}</style>",
+        );
+        let dark = |png: &[u8]| {
+            let picture = image::load_from_memory(png).unwrap().to_rgb8();
+            picture.get_pixel(9, 9).0 == [0; 3]
+        };
+        assert!(dark(&bench.draw(&page, Drawing::Small).await));
+        assert!(!dark(&bench.draw(&page, Drawing::Png).await));
+        // One that needs more room is there with its right end.
+        let page = bench.made(
+            Kind::Page,
+            "<body style=\"margin:0\"><p style=\"margin:0;height:50vh;background:red\"></p>\
+             <div style=\"width:1000px;height:50vh;border-right:99px solid #000\">",
+        );
+        let small = bench.draw(&page, Drawing::Small).await;
+        assert_eq!(size(&small), (480, 300));
+        let picture = image::load_from_memory(&small).unwrap().to_rgb8();
+        assert_eq!(picture.get_pixel(470, 140).0, [255, 0, 0]);
+        assert_eq!(picture.get_pixel(470, 290).0, [0; 3]);
+        assert_eq!(picture.get_pixel(400, 290).0, [255; 3]);
         let all = size(&bench.draw(&doc, Drawing::Png).await);
         assert!(all.0 == 2_400 && all.1 > 4_000, "{all:?}");
         let pdf = bench.draw(&doc, Drawing::Pdf).await;

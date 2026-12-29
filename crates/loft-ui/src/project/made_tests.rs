@@ -91,8 +91,10 @@ impl Kept {
     fn note(&self, file: &str) -> Option<Value> {
         let at = self.notes.iter().position(|(f, _)| f == file)?;
         let name = file.trim_end_matches(".md");
+        // (Nobody described any: each has the line it starts with.)
+        let line = &self.notes[at].1;
         Some(
-            json!({"file": file, "name": name, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
+            json!({"file": file, "name": name, "description": line, "bytes": 1, "by": "t1", "at_ms": at as i64 + 100 * self.saves}),
         )
     }
 
@@ -486,6 +488,27 @@ fn a_note_is_read_and_changed_in_its_place(cx: &mut TestAppContext) {
     };
     assert_eq!(over, Some(seen));
     assert!(app.sees("note Newer"), "the list is back");
+}
+
+#[gpui::test]
+fn a_line_from_the_text_is_never_sent_as_an_older_one(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has_made(notes(&["One"]));
+    app.clicks("tab Context");
+    app.clicks("note One");
+    app.types("My ");
+    built::is_on_its_way();
+    app.clicks("save note");
+    app.types("own ");
+    built::arrives();
+    app.draws();
+    asked(&engine);
+    app.clicks("save note");
+    let Some(Request::SaveNote { draft, .. }) = asked(&engine).pop() else {
+        panic!("what was written meanwhile isn't saved");
+    };
+    assert_eq!(draft.body, "My own About One");
+    assert_eq!(draft.description, "My About One");
 }
 
 #[gpui::test]

@@ -1352,6 +1352,11 @@ impl Core {
             None => None,
         };
         let saved = tokio::task::spawn_blocking(move || {
+            let mut payload = payload;
+            if let ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg = format {
+                // A browser opens these.
+                payload = Arc::new(Arc::unwrap_or_clone(payload).for_browsers());
+            }
             if format == ArtifactFormat::Folder {
                 return aere_artifacts::write_folder(&payload, &to, Uuid::new_v4());
             }
