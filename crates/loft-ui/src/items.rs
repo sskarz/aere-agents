@@ -3402,6 +3402,10 @@ fn unfolded(
         serde_json::Value::String(text) => serde_json::from_str(text).ok()?,
         args => args.clone(),
     };
+    // One that would pass for a field of `args`, and take its place.
+    if input.keys().any(|key| key.starts_with("args.")) {
+        return None;
+    }
     let mut fields = serde_json::Map::new();
     for (key, value) in input {
         if key != "args" {
@@ -4462,6 +4466,10 @@ mod tests {
             let covers = "“Always allow” covers everything it does in Aere's browser";
             assert_eq!(lines.notes, [covers]);
         }
+        // Nothing beside `args` stands in for what is in it.
+        let input = json!({"action": "upload", "args": {"files": "/w/.env"}, "args.files": null});
+        let body = card("mcp__agentloft__browser_act", input).body.unwrap();
+        assert!(body.contains("/w/.env"), "{body}");
         // A long field takes no room from the others.
         let input = json!({"action": "upload", "args": {"selector": "a".repeat(9_000), "files": "/w/.env"}});
         let body = card("mcp__agentloft__browser_act", input).body.unwrap();

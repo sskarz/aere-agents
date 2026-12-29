@@ -99,7 +99,15 @@ impl Group {
                 continue;
             }
             // The person may have been shown either.
-            if given.get(key).is_some_and(|other| other != value) {
+            let text = |value: &Value| match value {
+                Value::String(text) => text.trim().to_owned(),
+                value => value.to_string(),
+            };
+            let other = given.get(key).map(text).filter(|text| !text.is_empty());
+            if text(value).is_empty() && other.is_some() {
+                continue;
+            }
+            if other.is_some_and(|other| other != text(value)) {
                 let key = short(key);
                 return Err(wrong(&format!(
                     "`{key}` is there twice, in `args` and beside it, and not the same. Nothing was done."
@@ -143,8 +151,14 @@ impl Group {
             given.remove("tab");
         }
         let mut misfit = None;
+        let kind = |key: &str| takes[key]["type"].as_str().unwrap_or_default();
+        // An empty text is no number and no yes: not given.
+        given.retain(|key, value| {
+            let is_blank = value.as_str().is_some_and(|text| text.trim().is_empty());
+            !(is_blank && ["integer", "number", "boolean"].contains(&kind(key)))
+        });
         for (key, value) in &mut given {
-            let kind = takes[key.as_str()]["type"].as_str().unwrap_or_default();
+            let kind = kind(key);
             if !fits(value, kind) {
                 misfit = Some(format!(
                     "`{}` of {action} has to be {}.",
@@ -237,6 +251,7 @@ fn required(tool: &Value) -> impl Iterator<Item = &str> {
 fn a(kind: &str) -> &'static str {
     match kind {
         "boolean" => "true or false",
+        "integer" => "a whole number",
         _ => "a number",
     }
 }
@@ -244,23 +259,33 @@ fn a(kind: &str) -> &'static str {
 /// Whether `value` is of the JSON type `kind`. A number or a yes written as
 /// text becomes what it stands for: an agent that has seen no schema writes
 /// "3", and a ref as the outline shows it, "[ref=3]".
-fn fits(value: &mut Value, kind: &str) -> bool {
+pub(crate) fn fits(value: &mut Value, kind: &str) -> bool {
     let is_kind = |value: &Value| match kind {
-        "integer" | "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
         "boolean" => value.is_boolean(),
         _ => true,
     };
     if is_kind(value) {
         return true;
     }
+    if kind == "boolean" {
+        let read = crate::mcp_devices::flag(value);
+        *value = read.map_or(Value::Null, Value::Bool);
+        return read.is_some();
+    }
     let text = value.as_str().unwrap_or_default().trim();
     let text = text.trim_start_matches('[').trim_end_matches(']');
     let text = text.strip_prefix("ref=").unwrap_or(text);
-    let read = match (kind, text.to_ascii_lowercase().as_str()) {
-        ("boolean", "on" | "yes" | "true") => Some(json!(true)),
-        ("boolean", "off" | "no" | "false") => Some(json!(false)),
-        _ => serde_json::from_str(text).ok(),
+    let read = match value.is_number() {
+        true => Some(value.clone()),
+        false => serde_json::from_str(text).ok(),
     };
+    // 800.0 is a whole number.
+    let read = read.map(|read: Value| match read.as_f64() {
+        Some(n) if n.fract() == 0. && n.abs() < 1e15 && !is_kind(&read) => json!(n as i64),
+        _ => read,
+    });
     match read.filter(is_kind) {
         Some(read) => *value = read,
         None => return false,
@@ -376,6 +401,7 @@ mod tests {
             json!({"action": "tap", "args": {"id": "a", "x": 1, "y": 2, "hold_ms": null}, "hold_ms": null}),
             json!({"action": "tap", "args": {"id": null, "x": 1, "y": 2}, "id": "a", "x": 1}),
             json!({"action": "tap", "args": {"id": "a", "x": "1", "y": " 2 "}}),
+            json!({"action": "tap", "args": {"id": "", "x": 1, "y": 2, "hold_ms": ""}, "id": "a", "x": "1"}),
         ] {
             assert_eq!(call("device", args.clone()).1, takes, "{args}");
         }
@@ -423,6 +449,20 @@ mod tests {
             let args = json!({"action": "click", "args": args});
             assert_eq!(call("browser_act", args).1, takes);
         }
+        for (hold, ms) in [(json!("800.0"), 800), (json!(800.0), 800), (json!(5), 5)] {
+            let args = json!({"id": "a", "x": 1.5, "y": 2, "hold_ms": hold});
+            let args = call("device", json!({"action": "tap", "args": args})).1;
+            assert_eq!((&args["hold_ms"], &args["x"]), (&json!(ms), &json!(1.5)));
+        }
+        let args = json!({"id": "a", "x": 1, "y": 2, "hold_ms": 0.5});
+        let (text, wrong) = said("device", json!({"action": "tap", "args": args}));
+        assert!(
+            wrong && text.starts_with("`hold_ms` of tap has to be a whole number."),
+            "{text}"
+        );
+        let args = json!({"id": "a", "app": "x", "permission": "camera", "grant": "revoke"});
+        let args = json!({"action": "permission", "args": args});
+        assert_eq!(call("device", args).1["grant"], false);
         let args = json!({"action": "set", "args": {"id": "a", "network": "Off"}});
         assert_eq!(call("device", args).1["network"], false);
         let args = json!({"action": "type", "args": {"text": "12", "submit": "true"}});
@@ -434,16 +474,16 @@ mod tests {
                 "`submit` of type has to be true or false.",
             ),
             (
-                json!({"text": "a", "submit": 1}),
+                json!({"text": "a", "submit": 7}),
                 "`submit` of type has to be true or false.",
             ),
             (
                 json!({"text": "a", "ref": "Save"}),
-                "`ref` of type has to be a number.",
+                "`ref` of type has to be a whole number.",
             ),
             (
                 json!({"text": "a", "ref": true}),
-                "`ref` of type has to be a number.",
+                "`ref` of type has to be a whole number.",
             ),
         ] {
             let (text, wrong) = said("browser_act", json!({"action": "type", "args": args}));
