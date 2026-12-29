@@ -6,6 +6,7 @@
 //!                 /kit.json            its folders, and the skills that are off
 //!                 /tools.json          its own MCP servers, and beside it their keys (tools.rs)
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
+//!                 /plugins.json, /plugins/<id>/   what they added from a marketplace (plugins.rs)
 //!                 /removed/<id>/       a skill that was removed, for a day
 //! <copies>/<project>/<what>-<layout>/  what an agent is given: read-only, and named after what is in it
 //! ```
@@ -15,16 +16,26 @@
 //! An agent is never given the project's own files, or it could change what the project's other chats are taught. It gets a copy
 //! ([`Copies`]), which is compared with its name each time a chat starts and made again when it isn't as it was made.
 
+mod contents;
 mod copies;
+mod files;
+mod plugins;
+#[cfg(test)]
+mod plugins_tests;
 mod skills;
 mod take;
 #[cfg(test)]
 mod tests;
 mod tools;
 
-pub use copies::{Copies, Copy, Held, Layout, Made};
+pub use contents::{Contents, Hook, MANIFESTS, PluginServer, PluginSkill, When, Wish, line};
+pub use copies::{Copies, Copy, Held, Layout, Made, Place};
+pub use files::{File, Files, parts};
+pub use plugins::{
+    CODEX_REPO, Changed, Fetched, MAX_PLUGINS, Market, Offer, Plugin, PluginOut, Source,
+};
 pub use skills::{Removed, Skill};
-pub use tools::{Draft, Found, Keys, SignIn, TakenOut, Tool};
+pub use tools::{Draft, Found, Keys, PartOf, SignIn, TakenOut, Tool};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -40,6 +51,11 @@ pub const MAX_FOLDERS: usize = 20;
 pub const MAX_SKILLS: usize = 20;
 pub const MAX_SKILL_FILES: usize = 500;
 pub const MAX_SKILL_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_PLUGIN_FILES: usize = 2_000;
+pub const MAX_PLUGIN_BYTES: u64 = 50 * 1024 * 1024;
+
+/// What the name of something begins with that is being added, or on its way out.
+const HALF_MADE: &str = ".adding-";
 
 /// What was removed goes for good after this long.
 const UNDO_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -64,6 +80,12 @@ impl From<io::Error> for Refusal {
 
 pub(crate) fn no<T>(why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal(why.into()))
+}
+
+/// `name` as an id: in small letters, digits and dashes. `None`: there is none of those in it.
+pub fn dashed_name(name: &str) -> Option<String> {
+    name.contains(|c: char| c.is_ascii_alphanumeric())
+        .then(|| skills::dashed(name))
 }
 
 /// What can't be seen, or turns the text around it.
@@ -134,6 +156,7 @@ pub struct Kits {
     /// One change at a time. (The folder is one engine's.)
     lock: Arc<Mutex<()>>,
     taken: Arc<tools::Taken>,
+    taken_plugins: Arc<plugins::Taken>,
 }
 
 impl Kits {
@@ -142,6 +165,7 @@ impl Kits {
             folder,
             lock: Arc::default(),
             taken: Arc::default(),
+            taken_plugins: Arc::default(),
         }
     }
 
@@ -150,6 +174,7 @@ impl Kits {
             folder: self.folder.join(project.to_string()),
             lock: self.lock.clone(),
             taken: self.taken.clone(),
+            taken_plugins: self.taken_plugins.clone(),
         }
     }
 
@@ -163,8 +188,10 @@ impl Kits {
         let mut ended = Ok(());
         for kit in copies::inside(&self.folder)? {
             let mut over = vec![kit.join("removed")];
-            let skills = copies::inside(&kit.join("skills")).unwrap_or_default();
-            over.extend(skills.into_iter().filter(|path| skills::is_half_made(path)));
+            for of in ["skills", "plugins"] {
+                let all = copies::inside(&kit.join(of)).unwrap_or_default();
+                over.extend(all.into_iter().filter(|path| skills::is_half_made(path)));
+            }
             for path in over.into_iter().filter(|path| is_over(path)) {
                 // One that can't go doesn't keep the others.
                 ended = ended.and(copies::erase(&path));
@@ -180,6 +207,7 @@ pub struct Kit {
     folder: PathBuf,
     lock: Arc<Mutex<()>>,
     taken: Arc<tools::Taken>,
+    taken_plugins: Arc<plugins::Taken>,
 }
 
 impl Kit {
@@ -322,6 +350,7 @@ impl Kit {
     pub fn forget(&self) -> io::Result<()> {
         let _alone = self.alone();
         self.forget_taken();
+        self.forget_taken_plugins();
         copies::erase(&self.folder)
     }
 }

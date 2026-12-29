@@ -138,10 +138,13 @@ fn what_is_started_never_prints_a_key() {
         keys: keys.clone(),
         path: None,
         folder: None,
+        vars: BTreeMap::new(),
+        secrets: Vec::new(),
     };
     let web = Launch::Web {
         url: url("https://example.com/secret-token"),
         headers: keys,
+        secrets: Vec::new(),
     };
     for launch in [program, web] {
         let printed = format!("{launch:?}");
@@ -293,6 +296,8 @@ mod programs {
             keys: BTreeMap::from([("TOKEN".into(), "secret-token".into())]),
             path: Some("/usr/bin:/bin".into()),
             folder: None,
+            vars: BTreeMap::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -344,6 +349,8 @@ mod programs {
             keys: BTreeMap::new(),
             path: None,
             folder: None,
+            vars: BTreeMap::new(),
+            secrets: Vec::new(),
         };
         let gone = check("Tool", gone, &env(), None, LONG, &Stop::default());
         assert_eq!(
@@ -501,6 +508,8 @@ fn a_tool_may_be_a_batch_file() {
         keys: BTreeMap::new(),
         path: Some(dir.path().to_string_lossy().into_owned()),
         folder: None,
+        vars: BTreeMap::new(),
+        secrets: Vec::new(),
     };
     let env = std::env::vars().collect();
     let found = check("Tool", launch, &env, None, LONG, &Stop::default());
@@ -609,6 +618,7 @@ fn web(there: &Url, headers: &[(&str, &str)]) -> Launch {
     Launch::Web {
         url: there.clone(),
         headers: headers.collect(),
+        secrets: Vec::new(),
     }
 }
 
@@ -956,6 +966,8 @@ fn what_looks_like_a_key_is_one() {
         keys: BTreeMap::new(),
         path: None,
         folder: None,
+        vars: BTreeMap::new(),
+        secrets: Vec::new(),
     };
     for (args, secret) in [
         (&["--api-key", "hunter22"][..], "hunter22"),

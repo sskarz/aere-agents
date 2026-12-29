@@ -55,6 +55,19 @@ pub(crate) fn shell_words(line: &str, is_windows: bool) -> Vec<String> {
     words
 }
 
+/// `word` as [`split`] reads it back.
+pub fn quoted(word: &str) -> String {
+    let is_plain =
+        |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c) || cfg!(windows) && c == '\\';
+    if !word.is_empty() && word.chars().all(is_plain) {
+        return word.into();
+    }
+    if cfg!(windows) {
+        return format!("\"{}\"", word.replace('"', "\\\""));
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 /// Whether a character shows nothing, or turns around what others show.
 pub fn is_unseen(c: char) -> bool {
     c.is_control()

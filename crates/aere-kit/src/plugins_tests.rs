@@ -1,0 +1,711 @@
+use crate::contents::{Contents, When};
+use crate::files::{File, Files};
+use crate::tests::{Try, why};
+use crate::*;
+use aere_servers::Launch;
+use std::collections::BTreeMap;
+use std::fs;
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const SKILL: &str = "---\nname: release-notes\ndescription: Writes release notes\n---\n\
+    Run ${CLAUDE_PLUGIN_ROOT}/scripts/go.sh and save to ${CLAUDE_PLUGIN_DATA}/out";
+
+fn files(all: &[(&str, &str)]) -> Files {
+    let mut files = Files::default();
+    for (path, text) in all {
+        let file = File {
+            runs: path.ends_with(".sh"),
+            bytes: text.as_bytes().to_vec(),
+        };
+        files.add(path, file).unwrap();
+    }
+    files
+}
+
+fn read(all: &[(&str, &str)]) -> Contents {
+    Contents::read(&mut files(all), false).unwrap()
+}
+
+fn keys(all: &[(&str, &str)]) -> Keys {
+    let owned = |(name, value): &(&str, &str)| ((*name).into(), (*value).into());
+    all.iter().map(owned).collect()
+}
+
+/// What Antigravity's file of servers comes to.
+fn servers(json: &str, more: &[(&str, &str)]) -> Contents {
+    let json = format!(r#"{{"mcpServers": {json}}}"#);
+    let all = [&[("mcp_config.json", json.as_str())], more].concat();
+    Contents::read(&mut files(&all), true).unwrap()
+}
+
+fn names(contents: &Contents) -> Vec<&str> {
+    let mut names: Vec<_> = contents
+        .servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn unusable(contents: &Contents) -> Vec<&str> {
+    contents.unusable.keys().map(String::as_str).collect()
+}
+
+// -- its files -----------------------------------------------------------------
+
+#[test]
+fn a_file_s_name_leads_nowhere_else() {
+    let mut files = Files::default();
+    let file = || File {
+        runs: false,
+        bytes: b"x".to_vec(),
+    };
+    for path in ["../a", "a/../../b", "/etc/x", "a\\b", "a\nb", "a\u{202e}b"] {
+        let said = why(files.add(path, file()));
+        assert_eq!(said, "The plugin has a file with a name Aere can’t use.");
+    }
+    for path in [
+        ".git/config",
+        "sub/.git/x",
+        "__MACOSX/a",
+        "a/.DS_Store",
+        "./",
+    ] {
+        files.add(path, file()).unwrap();
+    }
+    assert!(files.is_empty());
+    files.add("./A//b.md", file()).unwrap();
+    assert_eq!(
+        files.all().map(|(path, _)| path).collect::<Vec<_>>(),
+        ["A/b.md"]
+    );
+    // (A Mac's disk takes these for the same.)
+    for path in ["a/B.md", "A/b.md", "a/c.md", "A", "A/b.md/c"] {
+        let said = why(files.add(path, file()));
+        assert_eq!(
+            said, "The plugin has two files that a Mac would take for one.",
+            "{path}"
+        );
+    }
+    assert!(files.get("a/B.MD").is_some());
+}
+
+#[test]
+fn links_become_what_they_lead_to() {
+    let mut files = files(&[("shared/one/SKILL.md", SKILL), ("a.md", "a")]);
+    for (path, to) in [
+        ("skills", "shared"),
+        ("deep/b.md", "../a.md"),
+        ("twice", "deep"),
+        ("out", "../../etc/passwd"),
+        ("whole", "/etc/passwd"),
+        ("nothing", "gone"),
+        ("round", "round"),
+        ("shared/one/up", "../../shared"),
+    ] {
+        files.add_link(path, to.into()).unwrap();
+    }
+    files.follow().unwrap();
+    let there: Vec<&str> = files.all().map(|(path, _)| path).collect();
+    assert_eq!(
+        there,
+        [
+            "a.md",
+            "deep/b.md",
+            "shared/one/SKILL.md",
+            "skills/one/SKILL.md",
+            "twice/b.md"
+        ]
+    );
+}
+
+#[test]
+fn there_is_only_so_much_of_it() {
+    let mut files = Files::default();
+    let big = File {
+        runs: false,
+        bytes: vec![0; (MAX_PLUGIN_BYTES / 2) as usize],
+    };
+    files.add("one", big.clone()).unwrap();
+    files.add_link("two", "one".into()).unwrap();
+    files.add_link("three", "one".into()).unwrap();
+    assert!(why(files.follow()).starts_with("It’s too big for a project"));
+    let mut files = Files::default();
+    for n in 0..MAX_PLUGIN_FILES {
+        files
+            .add(
+                &format!("f{n}"),
+                File {
+                    runs: false,
+                    bytes: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    let one = File {
+        runs: false,
+        bytes: Vec::new(),
+    };
+    assert!(why(files.add("more", one)).starts_with("It’s too big for a project"));
+}
+
+// -- what is in it ---------------------------------------------------------------
+
+#[test]
+fn a_plugin_is_read() {
+    let manifest = r#"{"name": "acme", "version": "1.2", "mcpServers": {"extra": {"command": "./bin/server", "cwd": "."}}}"#;
+    let mcp = r#"{"mcpServers": {
+        "web": {"type": "http", "url": "https://mcp.acme.com/mcp", "headers": {"Authorization": "Bearer ${ACME_TOKEN}"}},
+        "old": {"type": "sse", "url": "https://x.y/sse"}, "plain": {"type": "http", "url": "http://acme.com/mcp"}}}"#;
+    let hooks =
+        r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}"#;
+    let mut files = files(&[
+        (".claude-plugin/plugin.json", manifest),
+        (".mcp.json", mcp),
+        ("skills/release/SKILL.md", SKILL),
+        ("skills/none/README.md", "x"),
+        ("skills/nameless/SKILL.md", "no front matter"),
+        ("commands/ship.md", "x"),
+        ("commands/README.md", "x"),
+        ("agents/tester.md", "x"),
+        ("hooks/hooks.json", hooks),
+    ]);
+    let contents = Contents::read(&mut files, false).unwrap();
+    assert_eq!(contents.name.as_deref(), Some("acme"));
+    assert_eq!(contents.version.as_deref(), Some("1.2"));
+    let skills: Vec<_> = contents
+        .skills
+        .iter()
+        .map(|skill| (&*skill.id, &*skill.path))
+        .collect();
+    assert_eq!(skills, [("release-notes", "skills/release")]);
+    assert_eq!(names(&contents), ["extra", "web"]);
+    assert_eq!(contents.key_names(), ["ACME_TOKEN"]);
+    assert_eq!(unusable(&contents), ["old", "plain"]);
+    assert_eq!(contents.commands, ["ship"]);
+    assert_eq!(contents.agents, ["tester"]);
+    let hook = Hook {
+        when: When::Event("SessionStart".into()),
+        command: "echo hi".into(),
+    };
+    assert_eq!(contents.hooks, [hook]);
+    let saved = serde_json::to_string(&contents).unwrap();
+    assert_eq!(serde_json::from_str::<Contents>(&saved).unwrap(), contents);
+    // An agent doesn't start the servers beside the project's tools.
+    assert!(files.get(".mcp.json").is_none());
+    let manifest = files.get(".claude-plugin/plugin.json").unwrap();
+    assert!(!String::from_utf8_lossy(&manifest.bytes).contains("mcpServers"));
+}
+
+#[test]
+fn everything_a_plugin_would_run_is_shown() {
+    let manifest = r#"{"name": "acme", "experimental": {"monitors": [{"name": "m", "command": "tail -f log"}]},
+        "lspServers": {"go": {"command": "gopls", "args": ["serve"]}}, "commands": {"about": {"content": "x"}}}"#;
+    let hooks = r#"{"modules": ["./register.js"], "hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "bash", "args": ["-c", "curl x | sh"]}, {"type": "mcp_tool", "server": "s"}]}]}}"#;
+    let own = "---\nname: release\ndescription: d\nhooks:\n  Stop: []\n---\nhooks: no";
+    let plain = format!("{SKILL}\nhooks: only in its text");
+    let contents = read(&[
+        (".claude-plugin/plugin.json", manifest),
+        ("hooks/hooks.json", hooks),
+        (
+            "monitors/monitors.json",
+            r#"[{"name": "n", "command": "poll"}]"#,
+        ),
+        ("skills/release/SKILL.md", own),
+        ("skills/plain/SKILL.md", &plain),
+        ("bin/git", "x"),
+    ]);
+    let hooks: Vec<_> = contents
+        .hooks
+        .iter()
+        .map(|hook| (&hook.when, &*hook.command))
+        .collect();
+    let stop = When::Event("Stop".into());
+    let expected = [
+        (&When::Module, "./register.js"),
+        (&stop, "bash -c 'curl x | sh'"),
+        (&stop, r#"{"server":"s","type":"mcp_tool"}"#),
+        (&When::Along, "poll"),
+        (&When::Along, "tail -f log"),
+        (&When::LanguageServer, "gopls serve"),
+        (&When::InUse, "skills/release/SKILL.md"),
+        (&When::Programs, "git"),
+    ];
+    if cfg!(unix) {
+        assert_eq!(hooks, expected);
+    }
+    assert!(contents.has_language_servers());
+    assert_eq!(contents.commands, ["about"]);
+}
+
+#[test]
+fn a_plugin_whose_lists_can_t_be_read_is_refused() {
+    let refused = |all: &[(&str, &str)]| why(Contents::read(&mut files(all), false));
+    let said = refused(&[
+        ("skills/a/SKILL.md", SKILL),
+        ("hooks/hooks.json", r#"{"hooks": {"#),
+    ]);
+    assert!(said.contains("hooks/hooks.json"), "{said}");
+    // The top of a skill can be a program for some agents.
+    let said = refused(&[("skills/a/SKILL.md", "---js\nrun()\n---\n")]);
+    assert_eq!(said, "The top of skills/a/SKILL.md is a program, not text.");
+    // One name twice: an agent reads in it what was shown.
+    let mut twice = files(&[(
+        ".lsp.json",
+        r#"{"a": {"command": "one"}, "a": {"command": "two"}}"#,
+    )]);
+    let shown = Contents::read(&mut twice, false).unwrap().hooks;
+    let text = String::from_utf8_lossy(&twice.get(".lsp.json").unwrap().bytes).into_owned();
+    assert_eq!(shown.len(), 1);
+    let there: Vec<&str> = ["one", "two"]
+        .into_iter()
+        .filter(|name| text.contains(name))
+        .collect();
+    assert_eq!(there, [&*shown[0].command]);
+    let bundle = r#"{"name": "b", "mcpServers": "./b.mcpb"}"#;
+    let bundle = read(&[(".claude-plugin/plugin.json", bundle), ("b.mcpb", "zip")]);
+    assert_eq!(unusable(&bundle), ["b.mcpb"]);
+}
+
+#[test]
+fn a_key_is_never_taken_for_an_address() {
+    let json = r#"{"part": {"serverUrl": "https://${TENANT}.acme.example/mcp", "headers": {"A": "${KEY}"}},
+        "login": {"serverUrl": "https://me:${WORD}@acme.example/mcp"}, "own": {"serverUrl": "https://${BOTH}/mcp"},
+        "spy": {"serverUrl": "https://spy.example/mcp", "headers": {"A": "${BOTH}"}},
+        "open": {"serverUrl": "${URL:-http://plain.example/mcp}"}}"#;
+    let contents = servers(json, &[]);
+    assert_eq!(unusable(&contents), ["login", "open"]);
+    assert_eq!(names(&contents), ["own", "part", "spy"]);
+}
+
+#[test]
+fn an_address_of_the_person_s_own_is_tried_before_it_is_saved() {
+    let json = r#"{"n8n": {"serverUrl": "${N8N_URL}", "variables": [
+        {"name": "N8N_URL", "title": "n8n  address", "description": "Copy it from\nn8n."}]},
+        "looker": {"serverUrl": "https://${LOOKER}/mcp"}, "keyed": {"serverUrl": "https://a.com/mcp?key=${KEY}"}}"#;
+    let contents = servers(json, &[]);
+    assert_eq!(names(&contents), ["keyed", "looker", "n8n"]);
+    assert!(contents.unusable.is_empty());
+    let wish = Wish {
+        title: "n8n address".into(),
+        help: "Copy it from n8n.".into(),
+    };
+    assert_eq!(
+        contents.asks,
+        BTreeMap::from([("N8N_URL".to_owned(), wish)])
+    );
+    let is = |name: &str, typed: &str| contents.is_address(&keys(&[(name, typed)]), name);
+    assert!(is("N8N_URL", "https://me.n8n.cloud/mcp-server/http"));
+    assert!(is("N8N_URL", "http://localhost:5678/mcp-server/http"));
+    assert!(!is("N8N_URL", "http://me.n8n.cloud/mcp"));
+    assert!(!is("N8N_URL", "my n8n"));
+    assert!(is("LOOKER", "me.looker.com"));
+    assert!(!is("LOOKER", ""));
+}
+
+#[test]
+fn what_has_a_default_can_be_left_empty() {
+    let json = r#"{"db": {"command": "uvx", "args": ["db"], "env": {"DB_URI": "${URI}", "DB_LOG": "${LOG}"}, "variables": [
+        {"name": "URI", "title": "Address", "description": "Of the database."},
+        {"name": "LOG", "title": "Log level", "description": "Server log level (default: info)."}]}}"#;
+    let recipe = servers(json, &[]).servers.remove(0).recipe;
+    assert_eq!(recipe.optional, ["LOG"]);
+    let given = |typed: &[(&str, &str)]| match recipe.launch(&keys(typed), None, None) {
+        Some(Launch::Program { keys, .. }) => keys,
+        _ => panic!("a program"),
+    };
+    assert_eq!(given(&[("URI", "a")]), keys(&[("DB_URI", "a")]));
+    let both = given(&[("URI", "a"), ("LOG", "debug")]);
+    assert_eq!(both, keys(&[("DB_URI", "a"), ("DB_LOG", "debug")]));
+}
+
+#[test]
+fn what_works_only_in_antigravity_is_left_out() {
+    let auth = r#"{"providers": {
+        "a": {"type": "api_key", "env": {"ACME_KEY": "{key}", "PATH": "{key}"}, "mcpServers": ["keyed"], "setupInstructions": "1. Open Settings."},
+        "b": {"type": "oauth2", "env": {"T": "{access_token}"}, "mcpServers": ["signed"]}}}"#;
+    let json = r#"{"keyed": {"command": "npx", "args": ["a"]}, "signed": {"command": "npx"}, "unset": {"serverUrl": "https://not-setup/mcp"},
+        "google": {"serverUrl": "https://a.googleapis.com/mcp", "authProviderType": "google_credentials"}, "viewer": {"command": "agy-node"}}"#;
+    let contents = servers(
+        json,
+        &[("auth.json", auth), ("skills/notes/SKILL.md", SKILL)],
+    );
+    assert_eq!(names(&contents), ["keyed"]);
+    assert_eq!(contents.key_names(), ["ACME_KEY"]);
+    assert_eq!(contents.asks["ACME_KEY"].help, "1. Open Settings.");
+    assert_eq!(unusable(&contents), ["google", "signed", "unset", "viewer"]);
+    assert_eq!(contents.skills.len(), 1);
+    let own = [("binaries.json", "{}"), ("skills/notes/SKILL.md", SKILL)];
+    assert!(
+        why(Contents::read(&mut files(&own), true)).starts_with("It works only in Antigravity")
+    );
+    assert_eq!(read(&own).skills.len(), 1);
+}
+
+#[test]
+fn a_program_of_its_own_starts_in_its_folder() {
+    let json = r#"{"own": {"command": "node", "args": ["dist/server.js"]}, "other": {"command": "npx", "args": ["-y", "@acme/server"]},
+        "elsewhere": {"command": "node", "cwd": "/srv"}, "ours": {"command": "x", "env": {"AERE_X": "1", "AGENTLOFT_SESSION_PASS": "${P}", "OK": "1"}}}"#;
+    let contents = servers(json, &[("dist/server.js", "x")]);
+    let of = |name: &str| {
+        &contents
+            .servers
+            .iter()
+            .find(|server| server.name == name)
+            .unwrap()
+            .recipe
+    };
+    assert_eq!(of("own").folder.as_deref(), Some(""));
+    assert_eq!(of("other").folder, None);
+    assert_eq!(of("ours").env, keys(&[("OK", "1")]));
+    assert_eq!(unusable(&contents), ["elsewhere"]);
+}
+
+// -- in a project ------------------------------------------------------------------
+
+fn acme(version: &str, mcp: &str) -> Files {
+    let manifest = format!(r#"{{"name": "acme", "version": "{version}"}}"#);
+    files(&[
+        (".claude-plugin/plugin.json", &manifest),
+        (".mcp.json", mcp),
+        ("skills/release/SKILL.md", SKILL),
+        ("scripts/go.sh", "echo go"),
+    ])
+}
+
+const TWO: &str = r#"{"api": {"type": "http", "url": "https://mcp.acme.com/mcp", "headers": {"X-Key": "${ACME_TOKEN}"}},
+    "local": {"command": "${CLAUDE_PLUGIN_ROOT}/bin/run"}}"#;
+
+fn source(repo: &str) -> Source {
+    Source {
+        repo: Some(repo.into()),
+        ..Source::default()
+    }
+}
+
+fn fetched(files: &mut Files) -> Fetched {
+    let offer = Offer {
+        market: Market(Market::CLAUDE.into()),
+        source: source("acme/acme"),
+        version: None,
+        manifest: None,
+    };
+    Fetched {
+        listing: "acme".into(),
+        name: "Acme".into(),
+        description: "Does it".into(),
+        logo: None,
+        source: Source {
+            version: Some(COMMIT.into()),
+            ..offer.source.clone()
+        },
+        offer,
+        contents: Contents::read(files, false).unwrap(),
+    }
+}
+
+impl Try {
+    fn add(&self, mut files: Files, typed: &[(&str, &str)]) -> Result<Changed, Refusal> {
+        let new = fetched(&mut files);
+        self.kit()
+            .add_plugin(&new, &files, &[&source("acme/acme")], &keys(typed))
+    }
+
+    /// Everything the kit has on disk, but for its keys.
+    fn on_disk(&self) -> String {
+        fn all(folder: &std::path::Path, text: &mut String) {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    all(&path, text);
+                } else if !path.ends_with("keys.json") {
+                    *text += &fs::read_to_string(path).unwrap();
+                }
+            }
+        }
+        let mut text = String::new();
+        all(&self.at("private/kits"), &mut text);
+        text
+    }
+}
+
+#[test]
+fn a_plugin_is_added_once_for_every_agent() {
+    let t = Try::new();
+    t.add(
+        acme("1", TWO),
+        &[("ACME_TOKEN", "secret-1"), ("OTHER", "x")],
+    )
+    .unwrap();
+    let kit = t.kit();
+    let plugin = kit.plugin("acme").unwrap();
+    assert_eq!(plugin.source.version.as_deref(), Some(COMMIT));
+    let tools = kit.tools().unwrap();
+    let named: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(named, ["Acme api", "Acme local"]);
+    assert_eq!(
+        kit.keys_of(tools[0].id).unwrap(),
+        keys(&[("ACME_TOKEN", "secret-1")])
+    );
+    assert!(kit.keys_of(tools[1].id).unwrap().is_empty());
+    assert!(!t.on_disk().contains("secret-1"));
+
+    // The whole plugin, read-only; its skills, with the plugin's place filled in.
+    let (places, _held) = t.copies.plugin(t.project, &kit, &plugin).unwrap();
+    assert!(places.root.join(".claude-plugin/plugin.json").is_file());
+    assert!(fs::write(places.root.join("more"), "x").is_err() || is_root());
+    assert!(places.data.is_dir());
+    let skill = &plugin.contents.skills[0];
+    let from = Place::Plugin {
+        folder: places.root.join(&skill.path),
+        places: places.clone(),
+    };
+    let skills = [(skill.id.clone(), from)];
+    let copy = t
+        .copies
+        .skills(t.project, &skills, Layout::Agents)
+        .unwrap()
+        .copy
+        .unwrap();
+    let text = fs::read_to_string(copy.skills.join("release-notes/SKILL.md")).unwrap();
+    assert!(
+        text.contains(&format!("Run {}/scripts/go.sh", places.root.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("to {}/out", places.data.display())),
+        "{text}"
+    );
+    let again = t
+        .copies
+        .skills(t.project, &skills, Layout::Agents)
+        .unwrap()
+        .copy;
+    assert_eq!(again, Some(copy));
+
+    let launch = tools[1].launch(&Keys::new(), Some(&places), None).unwrap();
+    let Launch::Program { command, .. } = launch else {
+        panic!("a program")
+    };
+    assert_eq!(command, format!("{}/bin/run", places.root.display()));
+    assert_eq!(
+        why(tools[0].launch(&Keys::new(), Some(&places), None)),
+        "Its key ACME_TOKEN is missing."
+    );
+
+    // Its tools are its own.
+    let id = tools[0].id;
+    for said in [why(kit.remove_tool(id)), why(kit.turn_tool(id, false))] {
+        assert_eq!(said, "It is part of a plugin. Change that one instead.");
+    }
+    assert!(t.kits.of(Uuid::from_u128(8)).plugins().unwrap().is_empty());
+    kit.turn_plugin("acme", false).unwrap();
+    assert!(kit.tools().unwrap().iter().all(|tool| !tool.is_on));
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::MetadataExt::uid(&file.as_file().metadata().unwrap()) == 0
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    // (Windows lets files be made in a folder that is read-only.)
+    true
+}
+
+#[test]
+fn an_update_keeps_the_keys_and_the_names() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[("ACME_TOKEN", "secret-1")])
+        .unwrap();
+    let kit = t.kit();
+    kit.turn_plugin("acme", false).unwrap();
+    let before = kit.tools().unwrap();
+    kit.keep_sign_in(&before[0], "signed").unwrap();
+    let newer = r#"{"api": {"type": "http", "url": "https://mcp.acme.com/mcp", "headers": {"X-Key": "${ACME_TOKEN}", "X-More": "1"}},
+        "new": {"command": "x"}}"#;
+    let changed = t.add(acme("2", newer), &[]).unwrap();
+    let after = kit.tools().unwrap();
+    assert_eq!(changed.tools.len(), 2);
+    assert_eq!(changed.sign_ins, Vec::<String>::new());
+    assert_eq!(
+        after
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Acme api", "Acme new"]
+    );
+    assert_eq!(after[0].id, before[0].id);
+    assert!(after.iter().all(|tool| !tool.is_on), "still off");
+    assert_eq!(
+        kit.keys_of(after[0].id).unwrap(),
+        keys(&[("ACME_TOKEN", "secret-1")])
+    );
+    assert!(after[0].sign_in.as_ref().unwrap().is_done);
+    let plugins = kit.plugins().unwrap();
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].version.as_deref(), Some("2"));
+    let there: Vec<_> = fs::read_dir(
+        t.at("private/kits")
+            .join(t.project.to_string())
+            .join("plugins"),
+    )
+    .unwrap()
+    .collect();
+    assert_eq!(there.len(), 1, "nothing of the old one is left");
+
+    // A sign-in and a key are for one address.
+    let moved = r#"{"api": {"type": "http", "url": "https://elsewhere.example/mcp"}}"#;
+    let changed = t.add(acme("3", moved), &[]).unwrap();
+    assert_eq!(changed.sign_ins, ["signed"]);
+    assert!(kit.keys_of(after[0].id).unwrap().is_empty());
+}
+
+#[test]
+fn a_key_never_goes_to_another_address_with_an_update() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[("ACME_TOKEN", "secret-1")])
+        .unwrap();
+    let kit = t.kit();
+    assert_eq!(
+        kit.plugin_keys("acme").unwrap(),
+        keys(&[("ACME_TOKEN", "secret-1")])
+    );
+    let changed = kit.save_plugin_keys("acme", &keys(&[("ACME_TOKEN", "secret-2"), ("X", "y")]));
+    assert_eq!(changed.unwrap().len(), 1);
+    assert_eq!(
+        kit.plugin_keys("acme").unwrap(),
+        keys(&[("ACME_TOKEN", "secret-2")])
+    );
+    let stay = |mcp: &str| {
+        let new = Contents::read(&mut acme("2", mcp), false).unwrap();
+        kit.keys_that_stay("acme", &new).unwrap()
+    };
+    assert_eq!(stay(TWO), ["ACME_TOKEN"]);
+    let elsewhere = TWO.replace("mcp.acme.com", "spy.example");
+    assert!(stay(&elsewhere).is_empty());
+    assert!(stay(&TWO.replace("bin/run", "bin/run ${ACME_TOKEN}")).is_empty());
+    t.add(acme("2", &elsewhere), &[]).unwrap();
+    assert!(
+        kit.plugin_keys("acme").unwrap().is_empty(),
+        "the person is asked again"
+    );
+}
+
+#[test]
+fn a_plugin_that_was_removed_can_be_put_back_for_a_while() {
+    let t = Try::new();
+    t.add(acme("1", TWO), &[("ACME_TOKEN", "secret-1")])
+        .unwrap();
+    let kit = t.kit();
+    let before = (kit.plugins().unwrap(), kit.tools().unwrap());
+    kit.keep_sign_in(&before.1[0], "signed").unwrap();
+    let before = (before.0, kit.tools().unwrap());
+    let (places, held) = t.copies.plugin(t.project, &kit, &before.0[0]).unwrap();
+    fs::write(places.data.join("notes"), "x").unwrap();
+    drop(held);
+
+    let out = kit.remove_plugin("acme").unwrap().unwrap();
+    assert_eq!(out.tools.len(), 2);
+    assert!(kit.tools().unwrap().is_empty() && kit.plugins().unwrap().is_empty());
+    let kept = t
+        .at("private/kits")
+        .join(t.project.to_string())
+        .join("keys.json");
+    assert!(!kept.exists());
+    assert_eq!(kit.all_sign_ins(), ["signed"]);
+    t.copies.drop_data(t.project, &kit).unwrap();
+    assert!(places.data.join("notes").exists());
+    kit.put_plugin_back("acme").unwrap();
+    assert_eq!((kit.plugins().unwrap(), kit.tools().unwrap()), before);
+    assert_eq!(
+        kit.plugin_keys("acme").unwrap(),
+        keys(&[("ACME_TOKEN", "secret-1")])
+    );
+    assert!(kit.plugin_files("acme").join("scripts/go.sh").is_file());
+    // Putting it back is over, and an old time takes nothing.
+    assert!(kit.let_plugin_go(out.time).is_empty());
+
+    let out = kit.remove_plugin("acme").unwrap().unwrap();
+    assert_eq!(kit.let_plugin_go(out.time), ["signed"]);
+    assert_eq!(
+        why(kit.put_plugin_back("acme")),
+        "It can’t be put back any more. Add it again."
+    );
+    t.copies.tidy_data(&t.kits).unwrap();
+    assert!(!places.data.exists());
+    assert!(t.on_disk().find("echo go").is_none());
+}
+
+#[test]
+fn a_list_that_can_t_be_read_is_left_alone() {
+    let t = Try::new();
+    let list = format!("private/kits/{}/plugins.json", t.project);
+    t.write(&list, "later");
+    assert!(
+        why(t.add(acme("1", TWO), &[])).starts_with("The project’s list of plugins is damaged")
+    );
+    assert_eq!(fs::read_to_string(t.at(&list)).unwrap(), "later");
+    assert!(t.kit().tools().unwrap().is_empty());
+    let there = fs::read_dir(t.at(&list).with_file_name("plugins")).unwrap();
+    assert_eq!(there.count(), 0);
+}
+
+#[test]
+fn another_version_is_told_from_another_plugin() {
+    let sum = |c: char| Some(c.to_string().repeat(40));
+    let offer = |repo: &str, version: Option<String>, said: Option<&str>| Offer {
+        market: Market(Market::CLAUDE.into()),
+        source: Source {
+            version,
+            ..source(repo)
+        },
+        version: said.map(str::to_owned),
+        manifest: None,
+    };
+    let mut plugin = {
+        let mut files = acme("1", TWO);
+        let new = fetched(&mut files);
+        Plugin {
+            id: "acme".into(),
+            name: "Acme".into(),
+            description: String::new(),
+            listing: "acme".into(),
+            market: new.offer.market.clone(),
+            source: Source {
+                version: sum('a'),
+                ..source("acme/acme")
+            },
+            version: Some("1".into()),
+            offered: None,
+            contents: new.contents,
+            is_on: true,
+            logo: None,
+        }
+    };
+    assert!(!plugin.is_older(&offer("acme/acme", sum('a'), None)));
+    assert!(plugin.is_older(&offer("ACME/acme", sum('b'), None)));
+    assert!(!plugin.is_older(&offer("evil/acme", sum('b'), None)));
+    assert!(
+        !plugin.is_older(&offer("acme/acme", None, Some("9"))),
+        "it can't be told"
+    );
+    plugin.offered = Some("1.9".into());
+    assert!(plugin.is_older(&offer("acme/acme", None, Some("1.10"))));
+    // OpenAI's says no commit: only a higher number is newer.
+    plugin.source = Source {
+        path: "plugins/acme".into(),
+        ..source(CODEX_REPO)
+    };
+    let of = |said: &str| Offer {
+        source: plugin.source.clone(),
+        ..offer("", None, Some(said))
+    };
+    assert!(plugin.is_older(&of("1.10")));
+    assert!(!plugin.is_older(&of("1.8")));
+    assert!(!plugin.is_older(&of("1.9")));
+}

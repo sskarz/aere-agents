@@ -13,14 +13,20 @@ pub enum Launch {
         args: Vec<String>,
         /// Variables with the tool's keys in them.
         keys: BTreeMap<String, String>,
+        /// Variables with nothing in them to keep to oneself.
+        vars: BTreeMap<String, String>,
         /// Where programs are looked for: the person's own `PATH`.
         path: Option<String>,
         /// Where it runs; else in the home folder.
         folder: Option<PathBuf>,
+        /// Keys that are in none of `keys`, but in an argument, say.
+        secrets: Vec<String>,
     },
     Web {
         url: Url,
         headers: BTreeMap<String, String>,
+        /// Keys that are somewhere in the address.
+        secrets: Vec<String>,
     },
 }
 
@@ -33,7 +39,7 @@ impl fmt::Debug for Launch {
                 .field("command", command)
                 .field("keys", &keys.keys())
                 .finish_non_exhaustive(),
-            Self::Web { url, headers } => f
+            Self::Web { url, headers, .. } => f
                 .debug_struct("Web")
                 .field("host", &url.host_str())
                 .field("headers", &headers.keys())
@@ -47,8 +53,13 @@ impl Launch {
     pub fn secrets(&self) -> Vec<String> {
         let mut secrets = Vec::new();
         match self {
-            Self::Program { args, keys, .. } => {
-                secrets.extend(keys.values().cloned());
+            Self::Program {
+                args,
+                keys,
+                secrets: more,
+                ..
+            } => {
+                secrets.extend(keys.values().chain(more).cloned());
                 let mut is_after_flag = false;
                 for arg in args {
                     // ("API_KEY=…", "Authorization: Bearer …")
@@ -74,8 +85,12 @@ impl Launch {
                     is_after_flag = arg.starts_with('-') && !arg.contains('=') && names_key(arg);
                 }
             }
-            Self::Web { url, headers } => {
-                secrets.extend(headers.values().cloned());
+            Self::Web {
+                url,
+                headers,
+                secrets: more,
+            } => {
+                secrets.extend(headers.values().chain(more).cloned());
                 of_address(url, &mut secrets);
             }
         }

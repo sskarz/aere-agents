@@ -209,6 +209,7 @@ dependencies = [
 name = "aere-kit"
 version = "0.0.0"
 dependencies = [
+ "aere-fetch",
  "aere-servers",
  "cap-fs-ext",
  "cap-std",
@@ -217,6 +218,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
  "uuid",
 ]
 

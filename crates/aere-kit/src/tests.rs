@@ -14,33 +14,33 @@ impl Drop for Try {
     }
 }
 
-struct Try {
+pub(crate) struct Try {
     home: tempfile::TempDir,
-    kits: Kits,
-    copies: Copies,
-    project: Uuid,
+    pub kits: Kits,
+    pub copies: Copies,
+    pub project: Uuid,
 }
 
 impl Try {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
         // (A Mac's temporary folder is behind a link.)
         let at = loft_config::canonicalize(home.path()).unwrap();
         Self {
             kits: Kits::new(at.join("private/kits")),
-            copies: Copies::new(at.join("skills")),
+            copies: Copies::new(at.join("skills"), at.join("plugin-data")),
             project: Uuid::from_u128(7),
             home,
         }
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub fn at(&self, path: &str) -> PathBuf {
         loft_config::canonicalize(self.home.path())
             .unwrap()
             .join(path)
     }
 
-    fn kit(&self) -> Kit {
+    pub fn kit(&self) -> Kit {
         self.kits.of(self.project)
     }
 
@@ -50,7 +50,7 @@ impl Try {
         folder
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub fn write(&self, path: &str, text: &str) {
         let file = self.at(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, text).unwrap();
@@ -63,10 +63,19 @@ impl Try {
         self.at(&format!("mine/{name}"))
     }
 
-    fn given(&self) -> Vec<(String, PathBuf)> {
+    fn given(&self) -> Vec<(String, Place)> {
         let skills = self.kit().skills().unwrap();
         let on = skills.into_iter().filter(|skill| skill.is_on);
-        on.map(|skill| (skill.id, skill.folder)).collect()
+        on.map(|skill| (skill.id, Place::Own(skill.folder)))
+            .collect()
+    }
+
+    /// Where the skill `ix` of those is.
+    fn mine(&self, ix: usize) -> PathBuf {
+        match self.given().swap_remove(ix).1 {
+            Place::Own(folder) => folder,
+            Place::Plugin { folder, .. } => folder,
+        }
     }
 
     fn copy(&self) -> Copy {
@@ -77,7 +86,7 @@ impl Try {
     }
 }
 
-fn why<T: std::fmt::Debug>(result: Result<T, Refusal>) -> String {
+pub(crate) fn why<T: std::fmt::Debug>(result: Result<T, Refusal>) -> String {
     result.unwrap_err().0
 }
 
@@ -327,7 +336,7 @@ fn the_top_of_a_skill_is_never_a_program() {
     }
     t.kit().add_skill(&skill, None).unwrap();
     // One that became so later isn't given to anyone.
-    fs::write(t.given()[0].1.join("within/SKILL.md"), program).unwrap();
+    fs::write(t.mine(0).join("within/SKILL.md"), program).unwrap();
     assert!(t.kit().skills().unwrap()[0].problem.is_some());
     let made = t.copies.skills(t.project, &t.given(), Layout::Agents);
     let made = made.unwrap();
@@ -491,7 +500,7 @@ fn one_bad_skill_leaves_the_others() {
     let t = Try::new();
     t.kit().add_skill(&t.skill("one"), None).unwrap();
     t.kit().add_skill(&t.skill("two"), None).unwrap();
-    let two = t.given()[1].1.clone();
+    let two = t.mine(1);
     for n in 0..=MAX_SKILL_FILES {
         fs::write(two.join(n.to_string()), "").unwrap();
     }
@@ -612,7 +621,7 @@ fn a_changed_skill_is_what_the_next_chat_gets() {
     let t = Try::new();
     t.kit().add_skill(&t.skill("one"), None).unwrap();
     let first = t.copy();
-    let mine = t.given()[0].1.join("SKILL.md");
+    let mine = t.mine(0).join("SKILL.md");
     let text = fs::read_to_string(&mine).unwrap().replace("Do it", "Do so");
     fs::write(mine, text).unwrap();
     let next = t.copy();
@@ -783,7 +792,7 @@ fn a_skill_that_cant_be_read_leaves_the_others() {
     for name in ["one", "two"] {
         t.kit().add_skill(&t.skill(name), None).unwrap();
     }
-    let two = t.given()[1].1.clone();
+    let two = t.mine(1);
     fs::remove_file(two.join("SKILL.md")).unwrap();
     // (Unlike rights, this stops the root user of a container too.)
     fs::write(two.join("SKILL.md"), [0xff, 0xfe, 0]).unwrap();
@@ -1286,7 +1295,8 @@ mod tools {
         let kit = kit(&dir);
         let tool = add(&kit, discord());
         let launch = |tool: &Tool, given: &[(&str, &str)]| {
-            tool.launch(&keys(given), Some("/bin")).map_err(|why| why.0)
+            tool.launch(&keys(given), None, Some("/bin"))
+                .map_err(|why| why.0)
         };
         assert_eq!(
             launch(&tool, &[]).unwrap_err(),
@@ -1298,6 +1308,7 @@ mod tools {
             keys: given,
             path,
             folder: None,
+            ..
         }) = launch(&tool, &[("DISCORD_TOKEN", "k"), ("OTHER", "o")])
         else {
             panic!("it is a program");
