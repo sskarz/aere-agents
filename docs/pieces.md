@@ -329,7 +329,7 @@ What is added to today's app is added here too. Built already: the coordinator h
 
 ### 39. The phone changes settings: `crates/aere-wire`, `crates/aere-door`
 
-- After aere-browser's pull request 460 is merged. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
+- As aere-browser has it since its pull request 460 (`4f525c09`; `docs/features/own-api-keys.md`, `RemoteAgentSettings`, `RemoteSettingChange`, `RemoteKeys`, `RemoteNextAgent`, the flags in `RemoteProjects`); each part is offered only when it is announced. The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, the coordinator's models, and the person's own API keys: a phone sends one, and never gets one back.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
 ### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`
