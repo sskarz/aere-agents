@@ -5794,6 +5794,19 @@ impl ThreadActor {
                     }
                 }
             }
+            HarnessEvent::StaysOnModel { asked, now } => {
+                // Unless the person picked another since.
+                if self.session_matches_harness() && self.thread.model == asked {
+                    self.session_model = Some(now.clone());
+                    if self.thread.model.as_ref() != Some(&now) {
+                        // The limit may have been the other model's.
+                        self.thread.low = None;
+                        self.look_is_moot();
+                        self.core.stays_on_model(&mut self.thread, now)?;
+                        self.save_thread()?;
+                    }
+                }
+            }
             HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
             HarnessEvent::OwnMode(id) => {
                 let harness = self.thread.harness.as_str().to_owned();
