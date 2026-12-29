@@ -86,16 +86,10 @@ fn as_swift_writes(json: &str, mut depth: usize) -> String {
 }
 
 /// What we tell agents says what there is, not how to work (since 2026-12-29). What the Mac app still says, and what stands here instead.
-const SAID_OTHERWISE: [(&str, &str); 2] = [
-    (
-        "You decide how many threads the work needs: there is no limit. Give a finished thread",
-        "Give a finished thread",
-    ),
-    (
-        "Don't look for its folder or among your own sessions.",
-        "No search of folders or of your own sessions finds them.",
-    ),
-];
+const SAID_OTHERWISE: [(&str, &str); 1] = [(
+    "You decide how many threads the work needs: there is no limit. Give a finished thread",
+    "Give a finished thread",
+)];
 
 /// The Mac app's text as it is here.
 fn as_here(text: &str) -> String {

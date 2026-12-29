@@ -194,9 +194,10 @@ fn thread_role() -> String {
 }
 
 /// OpenCode shows no tool of Aere's until it searches for one: without these words it looked for the other project's folder on
-/// the disk, and for a session of its own.
+/// the disk, and for a session of its own. The gentler words of [`PROJECTS_FOR_CHAT`] were tried here (2026-12-29): it read
+/// them and searched the disk all the same.
 const PROJECTS_FOR_THREAD: &str = "The person's projects are in Aere: to ask another one, call message_thread with project, its \
-     name (load the tool first if it is deferred). No search of folders or of your own sessions finds them.";
+     name (load the tool first if it is deferred). Don't look for its folder or among your own sessions.";
 
 /// It forbids nothing: there "my Garden project" can just as well be a folder.
 const PROJECTS_FOR_CHAT: &str = "The person's Aere projects have agents you can ask: message_thread with project, its name (load \
