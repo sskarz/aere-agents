@@ -913,6 +913,10 @@ impl WorkspaceView {
                     self.store.update(cx, |s, cx| s.open_project(id, cx));
                 }
             }
+            // `marketplace:<name>`: that project's marketplace.
+            Some(("marketplace", name)) => {
+                crate::project::market::show_named(&self.store.clone(), name, window, cx);
+            }
             // `projectsettings:<name>|<page>`: that project's settings.
             Some(("projectsettings", words)) => {
                 crate::settings::project_card::show_named(self.store.clone(), words, window, cx);

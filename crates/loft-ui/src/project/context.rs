@@ -6,8 +6,9 @@
 
 use super::given::{Given, folder_name, last_part, letter, pick_folder};
 use super::notes::{NoteEvent, NoteForm};
+use super::plugins::Kit;
 use super::tools::{self, Act};
-use super::{Asking, went_away};
+use super::{Asking, market, plugin_pictures, went_away};
 use crate::press::ClaimsPress as _;
 use crate::settings::project_card::{self, Page};
 use crate::store::{AppStore, StoreEvent, request_in};
@@ -25,7 +26,7 @@ use gpui_kit::{
 };
 use loft_protocol::{
     ContextChange, ErrorBody, GoneNote, NoteInfo, NotesOverview, ProjectContext, ProjectFolder,
-    ProjectId, ProjectSkill, ProjectTool, Request, Response,
+    ProjectId, ProjectSkill, Request, Response,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -87,8 +88,11 @@ impl Filter {
 /// A picture with its name, by its place in the project's list of such.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tile {
-    Tool(usize),
+    /// A plugin, or a tool of the person's own.
+    Kit(usize),
     Skill(usize),
+    /// The last one: where more comes from.
+    Marketplace,
 }
 
 /// What was taken out last, while it can be had back.
@@ -152,6 +156,7 @@ struct Shows<'a> {
     notes: &'a NotesOverview,
     /// `None`: the engine hasn't said yet.
     given: Option<&'a ProjectContext>,
+    kit: &'a [Rc<Kit>],
     problem: Option<String>,
     order: Order,
     filter: Filter,
@@ -173,12 +178,16 @@ impl Shows<'_> {
             rows.push(Row::Instructions);
         }
         let of = |kind: Filter| self.given.filter(|_| self.filter.has(kind)).into_iter();
-        let tools = of(Filter::Tools).flat_map(|given| given.tools.iter().enumerate());
-        let tools = tools.filter(|(_, tool)| is_meant(&tool.name));
+        let kit = of(Filter::Tools).flat_map(|_| self.kit.iter().enumerate());
+        let kit = kit.filter(|(_, kit)| is_meant(kit.name()));
         let skills = of(Filter::Skills).flat_map(|given| given.skills.iter().enumerate());
         let skills = skills.filter(|(_, skill)| is_meant(&skill.name));
-        let tiles: Vec<Tile> = (tools.map(|(ix, _)| Tile::Tool(ix)))
+        let has_market = self.given.is_some()
+            && !is_searched
+            && (self.filter.has(Filter::Tools) || self.filter.has(Filter::Skills));
+        let tiles: Vec<Tile> = (kit.map(|(ix, _)| Tile::Kit(ix)))
             .chain(skills.map(|(ix, _)| Tile::Skill(ix)))
+            .chain(has_market.then_some(Tile::Marketplace))
             .collect();
         if !tiles.is_empty() {
             rows.push(Row::Title(match self.filter {
@@ -220,8 +229,6 @@ impl Shows<'_> {
                 Filter::Everything => "No folders or notes yet",
                 Filter::Folders => "No folders yet",
                 Filter::Notes => "No notes yet",
-                Filter::Tools if tiles.is_empty() => "No tools yet",
-                Filter::Skills if tiles.is_empty() => "No skills yet",
                 Filter::Tools | Filter::Skills => return rows,
             }));
         }
@@ -265,13 +272,15 @@ pub(crate) struct ContextView {
     forms: HashMap<Option<String>, (Entity<NoteForm>, Subscription)>,
     /// It has the keys once a note was done with by one.
     focus: FocusHandle,
-    _subs: [Subscription; 3],
+    _subs: [Subscription; 4],
 }
 
 impl ContextView {
     pub fn new(store: Entity<AppStore>, project: ProjectId, cx: &mut Context<Self>) -> Self {
         let given = cx.new(|cx| Given::new(store.clone(), project.clone(), cx));
+        let pictures = plugin_pictures::of(&store, cx);
         let subs = [
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.observe(&given, |this, _, cx| {
                 this.list(cx);
                 cx.notify();
@@ -363,6 +372,7 @@ impl ContextView {
         let shows = Shows {
             notes,
             given: self.given.read(cx).context.as_ref(),
+            kit: &self.given.read(cx).kit,
             problem: self.given.read(cx).said(),
             order: self.order,
             filter: self.filter,
@@ -548,12 +558,15 @@ impl ContextView {
                 .child(*title)
                 .into_any_element(),
             Row::Tiles(tiles) => {
-                let Some(given) = self.given.read(cx).context.clone() else {
+                let has = self.given.read(cx);
+                let kit = has.kit.clone();
+                let Some(given) = has.context.clone() else {
                     return div().into_any_element();
                 };
                 let tiles = tiles.iter().filter_map(|tile| match tile {
-                    Tile::Tool(ix) => Some(self.tool(given.tools.get(*ix)?, p, cx)),
+                    Tile::Kit(ix) => Some(self.kit(kit.get(*ix)?, p, cx)),
                     Tile::Skill(ix) => Some(self.skill(given.skills.get(*ix)?, p, cx)),
+                    Tile::Marketplace => Some(self.market(p, cx)),
                 });
                 let tiles: Vec<_> = tiles.collect();
                 h_flex()
@@ -689,10 +702,18 @@ impl ContextView {
                         _ = view.update(cx, |view, cx| view.add(what, window, cx));
                     })
                 };
-                menu.item(item("New Note", IconName::FileText, Filter::Notes))
-                    .item(item("Add Folder…", IconName::Folder, Filter::Folders))
-                    .item(item("Add Skill…", IconName::Sparkles, Filter::Skills))
-                    .item(item("Add Tool…", IconName::Plug, Filter::Tools))
+                let market = PopupMenuItem::new("Marketplace…").icon(IconName::Store);
+                let opens = view.clone();
+                let market = market.on_click(move |_, window, cx| {
+                    _ = opens.update(cx, |view, cx| view.open_market(window, cx));
+                });
+                menu.item(market)
+                    .separator()
+                    .item(item("Folder…", IconName::Folder, Filter::Folders))
+                    .item(item("Note", IconName::FileText, Filter::Notes))
+                    .separator()
+                    .item(item("Your Own Tool…", IconName::Plug, Filter::Tools))
+                    .item(item("Skill Folder…", IconName::BookOpen, Filter::Skills))
             });
         let (view, filter) = (cx.weak_entity(), self.filter);
         let less = named("filter context", Button::new("filter-context"))
@@ -786,26 +807,27 @@ impl ContextView {
         project_card::show(self.store.clone(), self.project.clone(), page, window, cx);
     }
 
-    fn act(&mut self, act: Act, tool: &ProjectTool, window: &mut Window, cx: &mut Context<Self>) {
-        let id = tool.id.clone();
-        let change = match act {
-            Act::Turn(is_on) => ContextChange::TurnTool { id, is_on },
-            Act::SignOut => ContextChange::SignOutOfTool { id },
-            Act::Remove => {
-                let change = ContextChange::RemoveTool { id: id.clone() };
-                let back = ContextChange::RestoreTool { id };
-                self.take_out(change, back, tools::Look::of(tool).name, None, cx);
-                return;
+    fn open_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        market::open(&self.store, &self.project, window, cx);
+    }
+
+    fn act(&mut self, act: Act, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = kit.change(act) else {
+            let is_new = !self.given.read(cx).checking.contains(kit.id());
+            // (A plugin's check says so by itself.)
+            if let Kit::Tool(tool) = kit
+                && act == Act::Check
+                && is_new
+            {
+                tools::says_checking(&self.store, &tool.name, cx);
             }
-            act => {
-                let is_new = !self.given.read(cx).checking.contains(&tool.id);
-                if act == Act::Check && is_new {
-                    tools::says_checking(&self.store, &tool.name, cx);
-                }
-                (self.given).update(cx, |given, cx| given.act(act, tool, window, cx));
-                return;
-            }
+            (self.given).update(cx, |given, cx| given.act(act, kit, window, cx));
+            return;
         };
+        if act == Act::Remove {
+            self.take_out(change, kit.back(), kit.look().name, None, cx);
+            return;
+        }
         let store = self.store.clone();
         (self.given).update(cx, |given, cx| given.change(change, cx, says(store)));
     }
@@ -973,40 +995,45 @@ impl ContextView {
             .into_any_element()
     }
 
-    fn tool(&self, tool: &ProjectTool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let look = tools::Look::of(tool);
+    fn kit(&self, kit: &Rc<Kit>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let look = kit.look();
         let is_bad = look.is_bad;
-        let tile = v_flex().id(SharedString::from(format!("tool-{}", tool.id)));
+        let picture = kit.picture((&self.store, &self.project), 50., p, cx);
+        let tile = v_flex().id(SharedString::from(format!("tool-{}", kit.id())));
         #[cfg(all(test, feature = "test-support"))]
         let tile = {
             let name = look.name.clone();
             tile.debug_selector(move || format!("tool {name}"))
         };
         let is_elsewhere = self.store.read(cx).is_elsewhere();
-        let (view, opens, of) = (cx.weak_entity(), tool.clone(), tool.clone());
+        let (view, opens, of) = (cx.weak_entity(), kit.clone(), kit.clone());
         let is_told = is_bad || look.sign_in == tools::SignIn::Waiting;
         let tip = is_told.then_some(look.line);
-        Self::tile(
-            tile,
-            tools::plug(50., p),
-            look.name,
-            tool.is_on,
-            tip,
-            is_bad,
-            p,
-        )
-        // (What it needs is said where it is changed.)
-        .on_click(cx.listener(move |this, _, window, cx| match is_bad {
-            true => this.edit(Page::Tools, window, cx),
-            false => this.act(Act::Edit, &opens, window, cx),
-        }))
-        .context_menu(move |menu, _, _| {
-            let (view, tool) = (view.clone(), of.clone());
-            tools::menu(menu, &of, is_elsewhere, move |act, window, cx| {
-                _ = view.update(cx, |this, cx| this.act(act, &tool, window, cx));
+        Self::tile(tile, picture, look.name, kit.is_on(), tip, is_bad, p)
+            // (What it needs is said where it is changed.)
+            .on_click(cx.listener(move |this, _, window, cx| match is_bad {
+                true => this.edit(Page::Tools, window, cx),
+                false => this.act(Act::Edit, &opens, window, cx),
+            }))
+            .context_menu(move |menu, _, _| {
+                let (view, kit) = (view.clone(), of.clone());
+                of.menu(menu, is_elsewhere, move |act, window, cx| {
+                    _ = view.update(cx, |this, cx| this.act(act, &kit, window, cx));
+                })
             })
-        })
-        .into_any_element()
+            .into_any_element()
+    }
+
+    fn market(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tile = v_flex().id("marketplace");
+        #[cfg(all(test, feature = "test-support"))]
+        let tile = tile.debug_selector(|| "marketplace tile".into());
+        let store = Icon::new(IconName::Store).size(px(25.));
+        let picture = super::given::tile(50., p).child(store);
+        let name = "Marketplace".to_owned();
+        Self::tile(tile, picture, name, true, None, false, p)
+            .on_click(cx.listener(|this, _, window, cx| this.open_market(window, cx)))
+            .into_any_element()
     }
 
     fn tile(

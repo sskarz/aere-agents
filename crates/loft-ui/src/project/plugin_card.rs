@@ -160,7 +160,7 @@ impl PluginCard {
             at: self.at.clone(),
         };
         let window = window.window_handle();
-        request_in(&self.store.clone(), request, cx, move |this, answer, cx| {
+        request_in(&self.store.clone(), request, cx, move |_, answer, cx| {
             let this = cx.entity().downgrade();
             // (Its fields are made in the window.)
             cx.defer(move |cx| {
@@ -525,10 +525,10 @@ impl PluginCard {
         let help = on_a_line(&line.ask.help);
         #[cfg(all(test, feature = "test-support"))]
         let name = line.ask.name.clone();
-        let place = v_flex();
+        let field = div().child(Input::new(&line.field).disabled(self.state == State::Saving));
         #[cfg(all(test, feature = "test-support"))]
-        let place = place.debug_selector(move || format!("key {name}"));
-        place
+        let field = field.debug_selector(move || format!("key {name}"));
+        v_flex()
             .gap(px(4.))
             .child(
                 div()
@@ -536,7 +536,7 @@ impl PluginCard {
                     .font_weight(FontWeight::MEDIUM)
                     .child(title),
             )
-            .child(Input::new(&line.field).disabled(self.state == State::Saving))
+            .child(field)
             .when(!help.is_empty(), |d| {
                 let help = div().text_size(px(11.5)).child(help);
                 d.child(help.text_color(p.muted_foreground))

@@ -49,6 +49,13 @@ impl Kit {
         }
     }
 
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Plugin(plugin, _) => &plugin.name,
+            Self::Tool(tool) => &tool.name,
+        }
+    }
+
     pub fn is_on(&self) -> bool {
         match self {
             Self::Plugin(plugin, _) => plugin.is_on,

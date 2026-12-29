@@ -7,6 +7,7 @@
 use crate::ink;
 use crate::press::ClaimsPress as _;
 use crate::project::given::{GivenView, Part};
+use crate::project::market;
 use crate::settings::project_memory::MemoryPage;
 use crate::store::{AppStore, request_in};
 use crate::theme::{Palette, dialog_width};
@@ -661,13 +662,7 @@ impl ProjectCard {
     }
 
     /// What is done on the page, beside its title.
-    fn beside_title(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let add = |id, label, part: Part| {
-            button(id, label).on_click(cx.listener(move |this, _, window, cx| {
-                this.given
-                    .update(cx, |given, cx| given.add(part, window, cx));
-            }))
-        };
+    fn beside_title(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let button = match self.page {
             Page::Memory if !self.memory.read(cx).is_open(cx) => button("new-note", "New Note")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -675,14 +670,19 @@ impl ProjectCard {
                         .update(cx, |memory, cx| memory.open(None, window, cx));
                 })),
             Page::Tools => {
-                let tool = add("add-tool", "Add Tool…", Part::Tools);
-                let skill = add("add-skill", "Add Skill…", Part::Skills);
-                return vec![tool.into_any_element(), skill.into_any_element()];
+                button("marketplace", "Marketplace").on_click(cx.listener(|this, _, window, cx| {
+                    market::open(&this.store, &this.project, window, cx);
+                }))
             }
-            Page::Folders => add("add-folder", "Add…", Part::Folders),
-            _ => return Vec::new(),
+            Page::Folders => {
+                button("add-folder", "Add…").on_click(cx.listener(|this, _, window, cx| {
+                    this.given
+                        .update(cx, |given, cx| given.add_folder(window, cx));
+                }))
+            }
+            _ => return None,
         };
-        vec![button.into_any_element()]
+        Some(button.into_any_element())
     }
 
     fn title(&self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {

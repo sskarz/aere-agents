@@ -7,12 +7,13 @@ use crate::settings::project_card::Page;
 use crate::store::StoreEvent;
 use loft_protocol::{ContextChange, ProjectTool, SecretString, ToolDraft, ToolSignIn};
 
-fn tool(name: &str) -> ProjectTool {
+pub(super) fn tool(name: &str) -> ProjectTool {
     ProjectTool {
         id: name.to_lowercase(),
         name: name.into(),
         target: "npx some-server".into(),
         is_web: false,
+        plugin: None,
         key_names: Vec::new(),
         is_on: true,
         tool_count: Some(2),
@@ -83,7 +84,7 @@ impl Shown<'_> {
         assert!(self.sees("save tool"));
     }
 
-    fn clicks_right(&mut self, what: &'static str) {
+    pub(super) fn clicks_right(&mut self, what: &'static str) {
         let at = self.hovers(what);
         let (right, plain) = (gpui::MouseButton::Right, gpui::Modifiers::default());
         self.cx.simulate_mouse_down(at, right, plain);

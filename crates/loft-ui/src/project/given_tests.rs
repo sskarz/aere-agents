@@ -33,6 +33,7 @@ pub(super) fn given(instructions: &str, folders: &[&str], skills: &[&str]) -> Ke
             folders: folders.collect(),
             skills: skills.iter().map(|name| skill(name)).collect(),
             tools: Vec::new(),
+            plugins: Vec::new(),
             problem: None,
         },
         ..Kept::default()
@@ -92,6 +93,10 @@ impl Kept {
             | ContextChange::RemoveTool { .. }
             | ContextChange::RestoreTool { .. }
             | ContextChange::SignOutOfTool { .. } => self.changes_tools(change),
+            ContextChange::TurnPlugin { .. }
+            | ContextChange::RemovePlugin { .. }
+            | ContextChange::RestorePlugin { .. }
+            | ContextChange::SavePluginKeys { .. } => self.changes_plugins(change),
         }
         Ok(())
     }
@@ -138,7 +143,7 @@ impl Shown<'_> {
         }
     }
 
-    fn top_of(&mut self, name: &'static str) -> gpui::Pixels {
+    pub(super) fn top_of(&mut self, name: &'static str) -> gpui::Pixels {
         let bounds = self.cx.debug_bounds(name);
         bounds.unwrap_or_else(|| panic!("no {name}")).top()
     }

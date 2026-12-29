@@ -1209,3 +1209,51 @@ fn a_refusal_is_a_sentence() {
         assert!(Refusal::from(failure).0.ends_with('.'));
     }
 }
+
+#[test]
+fn a_key_that_cant_be_taken_is_named() {
+    let pairs = |name: &str, value: &str| [(name.to_owned(), value.to_owned())].into();
+    let recipe = Recipe {
+        url: Some("https://${MY_HOST}/mcp".into()),
+        headers: pairs("X-Key", "${ACME_TOKEN}"),
+        ..Recipe::default()
+    };
+    let server = PluginServer {
+        name: "api".into(),
+        recipe,
+    };
+    let mut contents = Contents {
+        servers: vec![server],
+        ..Contents::default()
+    };
+    let wish = aere_kit::Wish {
+        title: "Acme key".into(),
+        help: String::new(),
+    };
+    contents.asks.insert("ACME_TOKEN".into(), wish);
+    let refuses = |host: Option<&str>, token: Option<&str>, kept: &[&str]| {
+        let typed = [("MY_HOST", host), ("ACME_TOKEN", token)];
+        let typed = typed.into_iter();
+        let keys = typed.filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())));
+        let kept: Vec<_> = kept.iter().map(|name| name.to_string()).collect();
+        words::refuses(&contents, &keys.collect(), &kept)
+    };
+    let host = Some("acme.com");
+    assert_eq!(refuses(host, Some("abc"), &[]), None);
+    // One that is there already needn't be typed again.
+    assert_eq!(refuses(host, None, &["ACME_TOKEN"]), None);
+    assert_eq!(refuses(host, None, &[]).unwrap(), "Acme key is still empty.");
+    assert_eq!(
+        refuses(None, Some("abc"), &[]).unwrap(),
+        "Paste the key for MY_HOST."
+    );
+    let odd = "Acme key has a line break or another hidden character in it. Paste it again.";
+    assert_eq!(refuses(host, Some("a\nb"), &[]).unwrap(), odd);
+    assert!(refuses(host, Some(&"a".repeat(8001)), &[]).is_some());
+    // What is typed is never in what is said.
+    let bad = refuses(Some("evil.com/x y@"), Some("abc"), &[]).unwrap();
+    assert_eq!(
+        bad,
+        "MY_HOST isn’t an address Aere can use. Look at how its maker writes it."
+    );
+}

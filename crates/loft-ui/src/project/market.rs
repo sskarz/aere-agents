@@ -80,6 +80,7 @@ pub(crate) struct Market {
     asking: Asking,
     /// Return was pressed: the first of what was typed is opened, once it is known.
     opens_first: bool,
+    sought: String,
     form: Option<Form>,
     removed: Option<(String, Task<()>)>,
     tabs: [FocusHandle; KINDS.len()],
@@ -99,7 +100,9 @@ impl Market {
         let pictures = plugin_pictures::of(&store, cx);
         let subs = [
             cx.subscribe_in(&search, window, |this, _, event, _, cx| match event {
-                InputEvent::Change => {
+                // (Return says so too, with nothing changed.)
+                InputEvent::Change if this.typed(cx) != this.sought => {
+                    this.sought = this.typed(cx);
                     this.opens_first = false;
                     this.starts_over(cx);
                 }
@@ -142,6 +145,7 @@ impl Market {
             problem: None,
             asking: Asking::default(),
             opens_first: false,
+            sought: String::new(),
             form: None,
             removed: None,
             tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -872,6 +876,15 @@ pub(crate) fn add_skill(
             });
         });
     });
+}
+
+/// For trying it without a hand on the mouse.
+pub(crate) fn show_named(store: &Entity<AppStore>, name: &str, window: &mut Window, cx: &mut App) {
+    let mut projects = store.read(cx).workspace.projects.iter();
+    let project = projects.find(|one| one.name == name);
+    if let Some(project) = project.map(|one| one.id.clone()) {
+        open(store, &project, window, cx);
+    }
 }
 
 /// "Marketplace", wherever it stands.
