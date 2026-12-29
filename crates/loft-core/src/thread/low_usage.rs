@@ -755,7 +755,8 @@ impl ThreadActor {
         // the new agent hears of the thread.
         self.thread.ran_low = by_itself;
         // What the person stopped goes on only by their word.
-        let may_go_on = before.limit.is_some() || !by_itself;
+        let may_go_on =
+            !by_itself || before.limit.is_some() && !self.core.is_stopped(&self.thread.id);
         if may_go_on && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
         }

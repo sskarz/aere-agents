@@ -3398,6 +3398,43 @@ async fn an_agents_own_turn_gets_no_more_rights_at_the_reset() {
     assert!(d.sent().pop().unwrap().ends_with(CARRY_ON));
 }
 
+/// The person stopped it, and its agent began one more turn by itself: at the
+/// reset nothing goes on that they haven't asked for since.
+#[tokio::test]
+async fn nothing_goes_on_at_the_reset_after_a_stop() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.send("background").await;
+    d.turns(1).await;
+    d.begins(2).await;
+    d.is_through().await;
+    d.stop().await;
+    d.turns(2).await;
+    d.begins(3).await;
+    d.ends_at_limit(3).await;
+    d.until(|t, _| t.limit.is_some()).await;
+    assert!(!d.thread().limit.unwrap().resume);
+    assert!(d.core.is_stopped(&d.thread));
+}
+
+/// Stopped while its agent was about to start again: that is a stop too.
+#[tokio::test]
+async fn a_stop_before_it_starts_again_is_written_down() {
+    let d = desk_waiting(None, NEVER, "ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.starts_again_after("background").await;
+    assert!(!d.core.is_stopped(&d.thread));
+    d.stop().await;
+    assert!(d.core.is_stopped(&d.thread));
+    d.heard("claude: ended").await;
+    d.send("two").await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(2).await;
+    assert_eq!(d.thread().stopped_at_ms, None);
+    assert!(!d.core.is_stopped(&d.thread));
+}
+
 /// What the next agent isn't to be sent without the person holds up nothing
 /// else.
 #[tokio::test]

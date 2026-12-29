@@ -331,6 +331,18 @@ fn has_persons(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
     line.iter().any(|m| m.from.is_none() || is_held(m))
 }
 
+/// Whether all of `line` was there when the person stopped the thread, or
+/// what waits for them is: a turn that its agent began by itself doesn't
+/// bring that on, nor does an engine that is started again.
+fn stays_stopped(stopped_at: Option<i64>, line: &[QueuedMessage]) -> bool {
+    let is_before = |m: &QueuedMessage| stopped_at.is_some_and(|at| m.queued_at_ms <= at);
+    let mut theirs = line.iter().filter(|m| is_their_word(m)).peekable();
+    match theirs.peek() {
+        Some(_) => theirs.all(is_before),
+        None => !line.is_empty() && line.iter().all(is_before),
+    }
+}
+
 fn rest_of(store: &Store, id: &ThreadId) -> anyhow::Result<Option<Rest>> {
     let turns = store.turns(id)?;
     Ok(match stopped_at(store, id, &turns)? {
@@ -1843,15 +1855,9 @@ impl Core {
         Ok(has_persons(self.stopped_at(id)?, line))
     }
 
-    /// Whether what the person said before they stopped the thread is in
-    /// `line`, and nothing that they said since: a turn that its agent began
-    /// by itself doesn't bring that on.
+    /// Whether the person stopped the thread, and `line` waits since then.
     pub(crate) fn stays_stopped(&self, id: &ThreadId, line: &[QueuedMessage]) -> CoreResult<bool> {
-        let Some(at) = self.stopped_at(id)? else {
-            return Ok(false);
-        };
-        let mut theirs = line.iter().filter(|m| is_their_word(m)).peekable();
-        Ok(theirs.peek().is_some() && theirs.all(|m| m.queued_at_ms <= at))
+        Ok(stays_stopped(self.stopped_at(id)?, line))
     }
 
     /// When the person stopped the thread, if nobody wrote to it since.
@@ -2670,14 +2676,13 @@ impl Core {
                 let turns = s.turns(&id)?;
                 wait = cut_off_wait(&turns);
                 last = turns.last().map(|turn| turn.id.clone());
-                let is_persons = has_persons(stopped_at(s, &id, &turns)?, &s.queue(&id)?);
+                let (stopped, line) = (stopped_at(s, &id, &turns)?, s.queue(&id)?);
+                let is_persons = has_persons(stopped, &line);
+                let is_stopped = stays_stopped(stopped, &line);
                 Ok(match turns.last() {
                     None => false,
                     // Its agent may have begun this one by itself.
-                    Some(turn) if turn.status == TurnStatus::Completed => {
-                        let stopped = stopped_at(s, &id, &turns)?;
-                        stopped.is_some() && is_persons
-                    }
+                    Some(turn) if turn.status == TurnStatus::Completed => is_stopped,
                     // After a turn that failed or was stopped, what the
                     // person wrote waits for them, unless it is given again.
                     Some(turn) if turn.error.as_deref() == Some(RESTARTED) => {
@@ -2686,7 +2691,7 @@ impl Core {
                         let goes_on = after.transpose()? == Some(AfterCutOff::Again);
                         is_persons && !is_coordinator && !goes_on
                     }
-                    Some(_) => is_persons,
+                    Some(_) => is_persons || is_stopped,
                 })
             });
             if matches!(held, Ok(false)) {
@@ -2725,10 +2730,16 @@ impl Core {
                 .is_some_and(Known::waits)
     }
 
-    /// Its last turn, if any, neither failed nor was stopped.
+    /// Its last turn, if any, neither failed nor was stopped, nor does it rest
+    /// since the person stopped one before.
     pub(crate) fn ended_well(&self, id: &ThreadId) -> bool {
-        let last = self.with_store(|s| Ok(s.turns(id)?.pop()));
-        last.is_ok_and(|turn| turn.as_ref().and_then(Rest::after).is_none())
+        self.with_store(|s| rest_of(s, id))
+            .is_ok_and(|rests| rests.is_none())
+    }
+
+    /// The person stopped it, and nobody wrote to it since.
+    pub(crate) fn is_stopped(&self, id: &ThreadId) -> bool {
+        self.stopped_at(id).is_ok_and(|at| at.is_some())
     }
 
     /// A little later, for what is tried again soon.

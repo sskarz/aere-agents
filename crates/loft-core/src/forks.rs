@@ -240,12 +240,9 @@ impl Core {
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
         }])?;
-        Box::pin(self.handle(loft_protocol::Request::SendMessage {
-            thread_id: id.clone(),
-            text: prompt,
-            attachments: Vec::new(),
-        }))
-        .await?;
+        // (Not through `handle`, which may be what called this: it is so large
+        // that two of them don't fit on a test's stack.)
+        Box::pin(self.person_sends(&id, prompt, Vec::new(), crate::Way::Send, None)).await?;
         let thread = self.with_store(|s| s.thread(&id))?.unwrap_or(thread);
         Ok(Response::Thread { thread })
     }
