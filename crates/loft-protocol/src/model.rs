@@ -271,6 +271,10 @@ pub struct Thread {
     /// What the agent of a project's thread last said it is at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<Doing>,
+    /// When the person last stopped it while no turn ran, but it was about to
+    /// go on. (A turn that they stop says so itself.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at_ms: Option<i64>,
 }
 
 /// `Thread::doing`.
@@ -435,6 +439,7 @@ impl Thread {
             role,
             doing,
             own_model,
+            stopped_at_ms,
         } = self;
         Thread {
             id: id.clone(),
@@ -474,6 +479,7 @@ impl Thread {
             role: *role,
             doing: doing.clone(),
             own_model: *own_model,
+            stopped_at_ms: *stopped_at_ms,
         }
     }
 }
