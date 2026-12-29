@@ -821,7 +821,13 @@ impl WorkspaceView {
     }
 
     /// Whether the box of this chat may take the keyboard by itself: what comes back to it later must not take it from another chat.
-    pub(super) fn may_have_keys(&self, id: &ThreadId, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn may_have_keys(
+        &self,
+        id: &ThreadId,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
         self.store.read(cx).active_thread() == Some(id) && !window.has_active_dialog(cx)
     }
 
