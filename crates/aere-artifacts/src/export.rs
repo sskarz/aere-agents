@@ -12,7 +12,7 @@ use crate::words::{has_visible, is_unseen};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    // The version's own files as they are.
+    // The version's own files, what browsers run made safe ([`Payload::for_browsers`]).
     Html,
     Folder,
     Markdown,

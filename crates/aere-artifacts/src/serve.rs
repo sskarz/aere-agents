@@ -165,13 +165,7 @@ impl Shown {
         } else {
             ""
         };
-        format!(
-            "default-src 'none'; \
-             script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
-             style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
-             font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' data: blob:; \
-             connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
-        )
+        policy_of("'self'", kit)
     }
 
     fn asked(&self, address: &str) -> Asked {
@@ -244,12 +238,8 @@ impl Shown {
     /// head for a leading `<meta>` by itself.) The bytes of the `<meta>` read the same in every encoding that a page can be shown in.
     fn with_policy(&self, html: &[u8]) -> Vec<u8> {
         // (The header says it is UTF-8.)
-        let html = html.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(html);
-        let meta = format!(
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
-            self.page_policy()
-        );
-        let (before, after) = html.split_at(doctype_end(html));
+        let (before, after) = at_doctype(html);
+        let meta = policy_meta(&self.page_policy());
         [before, meta.as_bytes(), &self.with_kit(after)].concat()
     }
 
@@ -274,6 +264,50 @@ impl Shown {
         }
         out.extend_from_slice(rest);
         out.into()
+    }
+}
+
+/// `own`: where the page's own files are.
+fn policy_of(own: &str, kit: &str) -> String {
+    format!(
+        "default-src 'none'; \
+         script-src {own} 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
+         style-src {own} 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
+         font-src {own} data: https://fonts.gstatic.com; img-src {own} data: blob:; media-src {own} data: blob:; \
+         connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+    )
+}
+
+fn policy_meta(policy: &str) -> String {
+    format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">")
+}
+
+/// The page without a mark of UTF-8, before and after the end of its doctype.
+fn at_doctype(html: &[u8]) -> (&[u8], &[u8]) {
+    let html = html.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(html);
+    html.split_at(doctype_end(html))
+}
+
+/// A page's or a drawing's file for a browser that opens it without Aere: the policy stands in the page, and nothing in the drawing runs.
+/// Another file stays as it is. `None`: a browser would read it otherwise than Aere does.
+///
+/// Weaker than in a view: nobody keeps the page from going elsewhere, nor a drawing from loading a picture.
+pub(crate) fn for_browsers(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
+    match mime(name) {
+        "text/html" if is_wide(&data) => None,
+        "text/html" => {
+            // No header says that it is UTF-8, and what a page says of it has to be near its start.
+            let charset = b"<meta charset=\"utf-8\">";
+            // (`file:`, should a browser not take the files beside the page for its own.)
+            let meta = policy_meta(&policy_of("'self' file:", ""));
+            let (before, after) = at_doctype(&data);
+            Some([before, charset, meta.as_bytes(), after].concat())
+        }
+        "image/svg+xml" => {
+            let kept = stripped(&data);
+            (!kept.is_empty() || data.is_empty()).then_some(kept)
+        }
+        _ => Some(data),
     }
 }
 
@@ -672,6 +706,28 @@ mod tests {
             (r"^https://cdn\.jsdelivr\.net/", "ignore-previous-rules")
         );
         assert_eq!(rules.len(), 2 + LIBRARIES.len());
+    }
+
+    #[test]
+    fn a_saved_file_has_its_limits_with_it() {
+        let saved = |name: &str, data: &[u8]| {
+            for_browsers(name, data.to_vec()).map(|kept| String::from_utf8(kept).unwrap())
+        };
+        let page = "\u{FEFF}<!doctype html><html><script>a()</script><p>caf\u{e9}";
+        let page = saved("a/B.HTM", page.as_bytes()).unwrap();
+        let held = page.strip_prefix("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=");
+        let held = held.unwrap_or_else(|| panic!("{page}"));
+        let (policy, rest) = held.split_once('>').unwrap();
+        assert!(policy.contains("connect-src 'none'") && !policy.contains("aere-artifact"));
+        assert_eq!(rest, "<html><script>a()</script><p>caf\u{e9}");
+
+        let drawing = saved("a.svg", b"<svg onload=\"a()\"><path d=\"M0 0\"/></svg>").unwrap();
+        assert!(drawing.contains("<path d=\"M0 0\"/>") && !drawing.contains("a()"));
+        assert_eq!(saved("a.svg", b"").unwrap(), "");
+        assert_eq!(saved("a.js", b"<script>").unwrap(), "<script>");
+        // Aere shows it as text or not at all, a browser as a page.
+        assert!(saved("a.html", b"\xFF\xFE<\0p\0>\0").is_none());
+        assert!(saved("a.svg", b"<svg>\xE9</svg>").is_none());
     }
 
     #[test]

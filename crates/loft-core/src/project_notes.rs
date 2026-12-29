@@ -420,9 +420,15 @@ impl Core {
                 is_rule,
                 body,
             } = &draft;
+            // One that came from the text goes on following it.
+            let is_from_text = |line: &str| {
+                let was = |seen| aere_notes::is_start_line(line, &aere_notes::body(seen));
+                line.is_empty() || seen.is_some_and(was)
+            };
             let description = match description.trim() {
-                "" => aere_notes::start_line(body),
-                description => description.to_owned(),
+                line if !is_from_text(line) => line.to_owned(),
+                _ if body.trim().is_empty() => aere_notes::start_line(name),
+                _ => aere_notes::start_line(body),
             };
             let text = aere_notes::compose(name, &description, *is_rule, body, seen);
             let Some(over) = &over else {

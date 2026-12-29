@@ -495,6 +495,37 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert!(!is_there());
 }
 
+/// The form shows it the line that the engine took from the text.
+#[tokio::test]
+async fn a_line_from_the_text_follows_the_text() {
+    let lead = Lead::new(rest).await;
+    let draft = |description: &str, body: &str| NoteDraft {
+        name: "Units".into(),
+        description: description.into(),
+        body: body.into(),
+        ..NoteDraft::default()
+    };
+    let (note, mut text, ..) = lead.note(lead.save(draft("", "# Metric\n"), None)).await;
+    assert_eq!(note.description, "Metric");
+    let file = note.file;
+    for (line, body, becomes) in [
+        ("Metric", "# Imperial\n", "Imperial"),
+        (" ", "# Kelvin\n", "Kelvin"),
+        ("Before you measure", "# Kelvin\n", "Before you measure"),
+        // Somebody wrote that one.
+        ("Before you measure", "# Metric\n", "Before you measure"),
+        ("", "", "Units"),
+    ] {
+        let over = NoteSeen {
+            file: file.clone(),
+            text,
+        };
+        let saved = lead.note(lead.save(draft(line, body), Some(over))).await;
+        assert_eq!(saved.0.description, becomes, "{line:?} on {body:?}");
+        text = saved.1;
+    }
+}
+
 /// Its phone saves over it without knowing: a rule that was written by hand
 /// isn't shown as one.
 #[tokio::test]

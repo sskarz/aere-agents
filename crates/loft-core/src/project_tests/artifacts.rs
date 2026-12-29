@@ -846,13 +846,22 @@ async fn it_is_saved_where_the_person_says() {
     std::fs::create_dir_all(&site).unwrap();
     std::fs::write(site.join("index.html"), "<p>hi").unwrap();
     std::fs::write(site.join("a.css"), "p{}").unwrap();
+    let drawing = "<svg><script>a()</script><circle r=\"9\"/></svg>";
+    std::fs::write(site.join("a.svg"), drawing).unwrap();
+    std::fs::write(lead.machine.path("work/one.html"), "<p>hi").unwrap();
+    std::fs::write(lead.machine.path("work/one.svg"), drawing).unwrap();
     let mut jpeg = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(900, 600)
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .unwrap();
     std::fs::write(lead.machine.path("work/photo.jpg"), jpeg.get_ref()).unwrap();
     mate.does("create_artifact", doc("Prices")).await;
-    for (title, kind, path) in [("Site", "page", "site"), ("Photo", "image", "photo.jpg")] {
+    for (title, kind, path) in [
+        ("Site", "page", "site"),
+        ("Page", "page", "one.html"),
+        ("Drawing", "diagram", "one.svg"),
+        ("Photo", "image", "photo.jpg"),
+    ] {
         let made = json!({ "title": title, "kind": kind, "path": path });
         mate.does("create_artifact", made).await;
     }
@@ -898,6 +907,24 @@ async fn it_is_saved_where_the_person_says() {
             .await
     );
     assert_eq!(std::fs::read(to("s").join("a.css")).unwrap(), b"p{}");
+    // What a browser opens has its limits with it.
+    for (what, format, name) in [
+        ("Page", ArtifactFormat::Html, "p.html"),
+        ("Drawing", ArtifactFormat::Svg, "d.svg"),
+    ] {
+        assert!(lead.saved(of(what), format, &to(name)).await, "{name}");
+    }
+    for page in [to("p.html"), to("s").join("index.html")] {
+        let page = std::fs::read_to_string(page).unwrap();
+        assert!(page.contains("connect-src 'none'"), "{page}");
+        assert!(page.ends_with("<p>hi"), "{page}");
+    }
+    for drawing in [to("d.svg"), to("s").join("a.svg")] {
+        let drawing = std::fs::read_to_string(drawing).unwrap();
+        assert!(drawing.contains("circle") && !drawing.contains("script"));
+    }
+    std::fs::remove_file(to("p.html")).unwrap();
+    std::fs::remove_file(to("d.svg")).unwrap();
     assert!(
         !lead
             .saved(of("Site"), ArtifactFormat::Folder, &to("s"))

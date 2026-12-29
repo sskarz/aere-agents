@@ -1340,6 +1340,13 @@ impl Core {
             ArtifactFormat::Png if kind != Kind::Image => Some(Drawing::Png),
             _ => None,
         };
+        let payload = match format {
+            // A browser opens these.
+            ArtifactFormat::Html | ArtifactFormat::Folder | ArtifactFormat::Svg => {
+                payload.for_browsers().map_err(for_person)?
+            }
+            _ => payload,
+        };
         let payload = Arc::new(payload);
         let drawn = match drawing {
             None if format == ArtifactFormat::Png => {

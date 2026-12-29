@@ -56,9 +56,12 @@ const SAID_A_MINUTE: usize = 64 * 1_024 * 1_024;
 /// of one may be.
 const MOST_WAITING: usize = 1_000;
 const ADDRESS_BYTES: usize = 16 * 1_024;
-/// The size a picture is drawn at, and how much smaller the small one is.
+/// The size a picture is drawn at. For the small one the page has half the
+/// room, so that its text can still be read on a card.
 const DRAWN_AT: (u32, u32) = (1_200, 750);
-const SMALL: f64 = 0.4;
+const SMALL_AT: (u32, u32) = (600, 375);
+/// How much smaller the small one is: 480 × 300.
+const SMALL: f64 = 0.8;
 /// The most pixels a side, and all in all, of a picture of the whole page.
 const LONGEST_SIDE: f64 = 16_000.;
 const MOST_PIXELS: f64 = 100_000_000.;
@@ -192,6 +195,13 @@ fn mistake(details: &Value) -> String {
     match details["lineNumber"].as_u64() {
         Some(line) => format!("{words} (line {})", line.saturating_add(1)),
         None => words,
+    }
+}
+
+fn drawn_at(what: Drawing) -> (u32, u32) {
+    match what {
+        Drawing::Small => SMALL_AT,
+        Drawing::Png | Drawing::Pdf => DRAWN_AT,
     }
 }
 
@@ -381,7 +391,7 @@ impl Pages {
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Vec<u8>, ErrorBody> {
-        (req.width, req.height) = DRAWN_AT;
+        (req.width, req.height) = drawn_at(what);
         req.is_dark = false;
         let size = (req.width, req.height, 1.);
         let one_at_a_time = self.opening.lock().await;
@@ -912,7 +922,7 @@ impl Browser {
     }
 
     async fn draw(&self, page: &Page, what: Drawing) -> Result<Vec<u8>, String> {
-        let (width, height) = DRAWN_AT;
+        let (width, height) = drawn_at(what);
         let picture = |width: f64, height: f64, scale: f64| {
             json!({
                 "format": "png",
@@ -1791,6 +1801,17 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         let small = bench.draw(&doc, Drawing::Small).await;
         assert_eq!(size(&small), (480, 300));
         assert!(small.len() < aere_artifacts::limits::PICTURE_BYTES);
+        // The page has less room there, so that its text is larger.
+        let page = bench.made(
+            Kind::Page,
+            "<style>body{background:#fff}@media(width:600px){body{background:#000}}</style>",
+        );
+        let dark = |png: &[u8]| {
+            let picture = image::load_from_memory(png).unwrap().to_rgb8();
+            picture.get_pixel(9, 9).0 == [0; 3]
+        };
+        assert!(dark(&bench.draw(&page, Drawing::Small).await));
+        assert!(!dark(&bench.draw(&page, Drawing::Png).await));
         let all = size(&bench.draw(&doc, Drawing::Png).await);
         assert!(all.0 == 2_400 && all.1 > 4_000, "{all:?}");
         let pdf = bench.draw(&doc, Drawing::Pdf).await;
