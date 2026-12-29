@@ -676,7 +676,7 @@ impl<'a> Input<'a> {
             if copies == "paste" && clipboard != Clipboard::Own {
                 return Err(BrowserError::Blocked(
                     "the clipboard may have held what somebody else copied, so it wasn't pasted. \
-                     Use browser_paste with the text instead"
+                     `paste` takes the text itself"
                         .into(),
                 ));
             }

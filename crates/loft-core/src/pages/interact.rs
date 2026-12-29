@@ -86,12 +86,12 @@ fn not_kept(before: &Value, after: &Value, how: &str, untouched_counts: bool) ->
         return untouched_counts.then(|| {
             format!(
                 "{element} holds the same text as before: the page didn't take what was {how} \
-                 (it may refuse pastes; try browser_type)"
+                 (it may refuse pastes; `type` presses its keys)"
             )
         });
     }
     let instead = if how == "typed" {
-        "; for long text use browser_paste (or browser_fill to replace everything)"
+        "; for long text there is `paste` (and `fill` to replace everything)"
     } else {
         ""
     };
@@ -1602,7 +1602,7 @@ mod tests {
         );
         let paused = drive(json!({ "action": "snapshot" })).await.unwrap_err();
         assert!(
-            matches!(&paused, BrowserError::DialogOpen(m) if m.contains("browser_dialog")),
+            matches!(&paused, BrowserError::DialogOpen(m) if m.contains("`dialog`")),
             "{paused}"
         );
         let answered = drive(json!({ "action": "dialog", "accept": false }))
@@ -1823,10 +1823,7 @@ mod tests {
             .unwrap();
         assert_eq!(checked["challenge"]["kind"], "interactive", "{checked}");
         assert!(
-            checked["warning"]
-                .as_str()
-                .unwrap()
-                .contains("browser_handoff"),
+            checked["warning"].as_str().unwrap().contains("`handoff`"),
             "{checked}"
         );
 

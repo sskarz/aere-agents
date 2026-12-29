@@ -573,8 +573,8 @@ impl<'a> Agent<'a> {
                 object.insert(
                     "note".into(),
                     json!(format!(
-                        "The page shows this dialog and is paused until it is answered: call \
-                         browser_dialog. Unanswered, it is answered by itself in {} s.",
+                        "The page shows this dialog and is paused until it is answered with \
+                         `dialog`. Unanswered, it is answered by itself in {} s.",
                         dialogs::DIALOG_WAIT.as_secs()
                     )),
                 );

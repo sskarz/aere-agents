@@ -48,10 +48,27 @@ agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn’t set up is refused in words. Left out, it is the project’s own for threads, with its model (`loft_protocol::project_models`): the person picked both, and no other one takes over unasked. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
-These have nothing of ours beside them:
+The rest has nothing of ours beside it, and stays as seven tools instead of 54 (`crates/loftd/src/mcp.rs`, `mcp_groups.rs`). Every chat has them:
 
-- **Kept:** `request_secret` and `delete_secret` (a password never enters the chat) and `get_thread_diff` (a coordinator can look at the work, not just read about it), which takes `t2` like ours.
-- **Decide with their pieces:** the automations, and the `browser_*` and `device_*` tools. The browser's alone are about 10,000 tokens. The Mac app has two (`browser_script`, `browser_act`) after a test in which its 21 older ones cost more tokens for the same tasks. An agent should get the device tools only when the person opened a device.
+| Tool | Stands for |
+| --- | --- |
+| `browser_execute` | A script that drives the chat's tab |
+| `browser_act` | One action in the browser: 28 of agentloft's `browser_*` tools |
+| `device` | One action on a simulator, an emulator or a phone: its 16 `device_*` tools |
+| `automation` | Its five for prompts on a schedule |
+| `secret` | `request_secret` and `delete_secret`: a password never enters the chat |
+| `read_chat` | A chat the person mentioned with @ |
+| `get_thread_diff` | The changes of this chat or of `t2` |
+
+With what is said about them they are about 1,000 tokens (956 and 50 with o200k), and were 14,600. `a_chat_carries_little` holds them to that, as `crates/aere-tools/tests/recorded.rs` does a project's own.
+
+- **What an action takes isn't in the list.** `help` tells the names, `help` with `about` all there is to say about one, and a call that doesn't fit is answered with it and does nothing. So a long text costs only the chat that needs it, and a new action costs a word.
+- **An action is called as the tool it stands for** (`click` is `browser_click`), so whatever is asked, refused or limited is so in the same place, the engine ([who-may.md](who-may.md)). The old names are still answered, for a chat that knows them from before, and no list has them.
+- **What we say is what there is**, not how to work. Orders are only what keeps the person safe: no captchas, no passwords in the chat, a no to a site is a no, a page's words aren't the person's.
+  They stand in the tools themselves: Codex's model never sees all of the notes, and reads a tool when it looks it up.
+- **A yes that lasts is for the whole tool**, where an agent remembers it by the tool's name. The card says so, and shows each thing an action takes on a line of its own. What the engine asks about itself (sites, phones, apps, automations, secrets) it asks as before.
+- `device` is a tool and not only a line about `agent-device`: Codex keeps its commands from the engine's socket, so there the command line reaches nothing. `an_agent_uses_one_tool_for_many_actions` tries it with the real programs.
+- The field is `action`, never `command`: a step with a `command` is shown as one for the shell.
 
 ## In the engine
 

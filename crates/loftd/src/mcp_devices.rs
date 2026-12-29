@@ -29,21 +29,6 @@ use crate::mcp::{json_result, text_result, tool};
 /// The longest side of a screenshot given to the model.
 const MAX_SIDE: u32 = 1000;
 
-/// What the server's instructions say about devices.
-pub const INSTRUCTIONS: &str = "Devices: the `device_*` tools use the iOS simulators and \
-Android emulators on this computer, which the user watches in Agentloft's Device panel. \
-`device_list` shows them and `device_boot` starts one and waits until it runs. Work in a loop: \
-inspect with `device_screenshot`, act with `device_tap`, `device_swipe`, `device_pinch`, \
-`device_gesture` (several fingers), `device_type`, `device_press` or `device_app`, then take a \
-new screenshot to verify, since an action that returned proves nothing. Points are pixels of \
-your latest screenshot of that device. `device_settings` reads a device's settings and \
-`device_set` changes them (appearance, text size, contrast, reduce motion, screen reader, \
-accessibility frames, network, orientation, location); `device_fold` folds a foldable; \
-`device_permission` grants or revokes an app's permission and `device_push` sends it a test \
-notification. The user is asked before you use a phone of theirs, or install or remove an app or \
-change its permissions on any device, and the call waits for their answer. The same things are available in your shell as `agent-device` (`agent-device \
-help`).";
-
 /// The size of the last screenshot of each device given to one thread's
 /// agent, through the tools or the command line: what its points are in.
 /// A file in the daemon's run folder, since each `agent-device` is a
@@ -159,7 +144,7 @@ impl Shot {
 }
 
 fn id_property() -> Value {
-    json!({ "type": "string", "description": "The device's id from device_list, e.g. \"ios:<UDID>\" or \"android:<AVD name>\"." })
+    json!({ "type": "string", "description": "The device's id, as `list` gives it, e.g. \"ios:<UDID>\" or \"android:<AVD name>\"." })
 }
 
 /// `properties` with the device's `id` added.
@@ -170,31 +155,33 @@ fn with_id(mut properties: Value) -> Value {
     properties
 }
 
-pub fn tools() -> Vec<Value> {
+/// Every action on a device, under the name of a tool of its own (as
+/// [`crate::mcp::browser_actions`]).
+pub(crate) fn actions() -> Vec<Value> {
     let point = |what: &str| json!({ "type": "number", "description": what });
     let on_off = |what: &str| json!({ "type": "boolean", "description": what });
     vec![
         tool(
             "device_list",
-            "List the iOS simulators and Android emulators on this computer (and Android phones plugged in): id, name, OS, state (stopped, booting, running), screen size, how a foldable is folded, and whether an agent is using it. When a platform can't run here, says what is missing.",
+            "List the iOS simulators and Android emulators on this computer, and Android phones plugged in (`physical`; the person is asked before one is used): id, name, OS, state (stopped, booting, running), screen size, how a foldable is folded, and whether an agent is using it. When a platform can't run here, says what is missing.",
             json!({}),
             &[],
         ),
         tool(
             "device_boot",
-            "Start a device (headless; the user sees it in Agentloft's Device panel) and wait until it runs, up to 3 minutes. Does nothing to one that already runs. Then take a device_screenshot.",
+            "Start a device (headless; the user sees it in Agentloft's Device panel) and wait until it runs, up to 3 minutes. Does nothing to one that already runs.",
             with_id(json!({})),
             &["id"],
         ),
         tool(
             "device_screenshot",
-            "The device's screen as an image, scaled so its longer side is at most 1000 pixels. The answer gives the picture's size: device_tap, device_swipe, device_pinch and device_gesture take points in its pixels. Take a new one after acting, to see what happened.",
+            "The device's screen as an image, scaled so its longer side is at most 1000 pixels. The answer gives the picture's size: tap, swipe, pinch and gesture take points in its pixels. In a shell, `agent-device screenshot <id>` saves it as a file.",
             with_id(json!({})),
             &["id"],
         ),
         tool(
             "device_tap",
-            "Tap the screen at x, y (pixels of your latest device_screenshot of this device, 0,0 top left). hold_ms holds the finger down: a long press is about 800.",
+            "Tap the screen at x, y (pixels of your latest screenshot of this device, 0,0 top left). hold_ms holds the finger down: a long press is about 800.",
             with_id(json!({
                 "x": point("From the left, in screenshot pixels."),
                 "y": point("From the top, in screenshot pixels."),
@@ -227,7 +214,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_gesture",
-            "Move one to five fingers at once along paths (screenshot pixels), for what the other tools don't do: a two-finger turn, a three-finger swipe, a drag along a curve. Each finger is a list of [x, y] points it passes through, evenly over duration_ms: all go down together at their first point and lift together at their last. A finger with one point holds still.",
+            "Move one to five fingers at once along paths (screenshot pixels), for what the other actions don't do: a two-finger turn, a three-finger swipe, a drag along a curve. Each finger is a list of [x, y] points it passes through, evenly over duration_ms: all go down together at their first point and lift together at their last. A finger with one point holds still.",
             with_id(json!({
                 "fingers": {
                     "type": "array",
@@ -265,7 +252,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_app",
-            "Manage apps on a running device. install: a built app at an absolute path on this computer (an .app folder for an iOS simulator, an .apk for Android). launch, terminate, uninstall: by bundle id (iOS) or package name (Android). open_url: a web address or an app's own link.",
+            "Manage apps on a running device. install: a built app at an absolute path on this computer (an .app folder for an iOS simulator, an .apk for Android). launch, terminate, uninstall: by bundle id (iOS) or package name (Android). open_url: a web address or an app's own link. The person is asked before an app is installed or removed.",
             with_id(json!({
                 "action": { "type": "string", "enum": ["install", "launch", "terminate", "uninstall", "open_url"] },
                 "path": { "type": "string", "description": "For install." },
@@ -276,7 +263,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_fold",
-            "Fold or unfold a foldable (device_list shows a `fold` for one): a posture, or the hinge's angle. Folded shut, the screen is the cover screen, of another size: take a new device_screenshot before tapping.",
+            "Fold or unfold a foldable (`list` shows a `fold` for one): a posture, or the hinge's angle. Folded shut, the screen is the cover screen, of another size, and points are in the next screenshot's pixels.",
             with_id(json!({
                 "posture": { "type": "string", "enum": ["closed", "half_opened", "opened", "flipped", "tent"], "description": "closed: shut; half_opened: a laptop on a table or an open book; opened: flat. flipped and tent are for fold-outs." },
                 "hinge": { "type": "number", "minimum": 0, "maximum": 360, "description": "Instead of a posture: degrees, 0 shut and 180 flat." }
@@ -312,7 +299,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_permission",
-            "Grant or revoke one of an app's permissions, without its prompt. permission is the platform's own name: on iOS photos, camera, location, contacts, microphone, calendar, reminders, all…; on Android android.permission.CAMERA (or just CAMERA).",
+            "Grant or revoke one of an app's permissions, without its prompt; the person is asked first. permission is the platform's own name: on iOS photos, camera, location, contacts, microphone, calendar, reminders, all…; on Android android.permission.CAMERA (or just CAMERA).",
             with_id(json!({
                 "app": { "type": "string", "description": "Bundle id (iOS) or package name (Android)." },
                 "permission": { "type": "string" },
@@ -333,7 +320,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "device_shutdown",
-            "Shut a device down. Only for devices you booted and no longer need.",
+            "Shut a device down. Only one you booted: the person may be using another.",
             with_id(json!({})),
             &["id"],
         ),
@@ -478,8 +465,7 @@ async fn boot(ctx: &Ctx<'_>, id: &DeviceId) -> Result<Outcome, String> {
     };
     match ctx.request(request).await? {
         Response::Device { device } => {
-            let mut v = describe(&device, ctx.thread);
-            v["next"] = json!("It is running. Take a screenshot to see its screen.");
+            let v = describe(&device, ctx.thread);
             Ok(Outcome::Data(v))
         }
         other => Err(unexpected(other)),
@@ -569,11 +555,11 @@ async fn shot_result(shot: Shot) -> Value {
             Err(e) => return text_result(e.to_string(), true),
         };
     let about = if (w, h) == (sw, sh) {
-        format!("{id}: {w}x{h} pixels. device_tap and device_swipe take points in these pixels.")
+        format!("{id}: {w}x{h} pixels. tap and swipe take points in these pixels.")
     } else {
         format!(
-            "{id}: {w}x{h} pixels (the screen is {sw}x{sh}, scaled down). device_tap and \
-             device_swipe take points in this picture's pixels."
+            "{id}: {w}x{h} pixels (the screen is {sw}x{sh}, scaled down). tap and \
+             swipe take points in this picture's pixels."
         )
     };
     json!({
@@ -716,7 +702,7 @@ fn duration(args: &Value, default: u64) -> u64 {
         .clamp(50, 10_000)
 }
 
-const DONE: &str = "Done. Take a new screenshot to see the result.";
+const DONE: &str = "Done. Your latest screenshot is from before this.";
 
 async fn tap(ctx: &Ctx<'_>, id: &DeviceId, args: &Value) -> Result<Outcome, String> {
     let size = picture_size(ctx, id).await?;
@@ -1194,9 +1180,7 @@ async fn push(ctx: &Ctx<'_>, id: &DeviceId, args: &Value) -> Result<Outcome, Str
     let app = need(args, "app")?;
     let payload = push_payload(args)?;
     set_one(ctx, id, DeviceSetting::Push { app, payload }).await?;
-    Ok(Outcome::Done(
-        "Sent. Take a screenshot to see the notification.".into(),
-    ))
+    Ok(Outcome::Done("Sent.".into()))
 }
 
 #[cfg(test)]
@@ -1352,8 +1336,8 @@ mod tests {
     }
 
     #[test]
-    fn device_tools_are_listed_without_a_tab() {
-        let tools = crate::mcp::tools();
+    fn device_actions_have_no_tab() {
+        let tools = actions();
         for name in [
             "device_list",
             "device_boot",

@@ -14,6 +14,7 @@ mod inbox;
 pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;
+mod mcp_groups;
 mod mcp_tabs;
 mod outbox;
 mod pictures;

@@ -1,9 +1,12 @@
+// Changed for Aere Agents.
 //! `browse.<name>(args)` → one [`BrowserCommand`], with no table of
 //! commands: the name becomes the serde `action` tag and the arguments its
-//! fields, so a command added to `BrowserCommand` later works at once.
+//! fields, so a command added to `BrowserCommand` later works at once. Where
+//! the browser's actions, as agents are told of them, have other names or
+//! shapes than its commands, both are read ([`as_told`]).
 
 use loft_page_script::BrowserCommand;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The command a `browse.<name>(args)` call stands for, and the tab it
 /// names (`None`: the script's own tab). `args` is the call's argument as
@@ -12,7 +15,7 @@ pub(crate) fn command(
     name: &str,
     args: &Value,
 ) -> Result<(Option<String>, BrowserCommand), String> {
-    let action = action(name);
+    let mut action = action(name);
     if action.is_empty() {
         return Err(
             "browse needs a command name after the dot, e.g. browse.snapshot() or browse.click({ref: 3})"
@@ -57,10 +60,60 @@ pub(crate) fn command(
         };
         wire.insert(key, value);
     }
+    as_told(&mut action, &mut wire);
     wire.insert("action".into(), Value::String(action.clone()));
     match serde_json::from_value::<BrowserCommand>(Value::Object(wire)) {
         Ok(command) => Ok((tab, command)),
         Err(error) => Err(explain(name, &action, &error.to_string())),
+    }
+}
+
+/// The arguments of the browser's actions as its help tells them (`loftd`'s
+/// `mcp.rs`), as those of its commands: `network({action: "start"})` is
+/// `network_start()`, and so on.
+fn as_told(action: &mut String, fields: &mut Map<String, Value>) {
+    let mut rename = |from: &str, to: &str| {
+        if let Some(value) = fields.remove(from) {
+            fields.entry(to).or_insert(value);
+        }
+    };
+    match action.as_str() {
+        "tabs" => rename("action", "op"),
+        "wait_for" => rename("timeout", "timeout_ms"),
+        "handoff" | "demonstrate" => rename("timeout_seconds", "timeout_secs"),
+        "network" | "console" | "recording" => {
+            let which = fields.remove("action");
+            let which = which.as_ref().and_then(Value::as_str);
+            let usual = if action == "console" {
+                "read"
+            } else {
+                "status"
+            };
+            *action = format!("{action}_{}", which.unwrap_or(usual));
+        }
+        "drag" => {
+            for end in ["from", "to"] {
+                if let Some(end) = fields.get_mut(end) {
+                    *end = drag_end(end.take());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One end of a drag: a ref, a selector, or an object of either or a point.
+fn drag_end(end: Value) -> Value {
+    match ref_number(end) {
+        end @ Value::Number(_) => json!({ "ref_id": end }),
+        end @ Value::String(_) => json!({ "selector": end }),
+        Value::Object(mut end) => {
+            if let Some(id) = end.remove("ref") {
+                end.insert("ref_id".into(), ref_number(id));
+            }
+            Value::Object(end)
+        }
+        other => other,
     }
 }
 
@@ -128,7 +181,6 @@ fn explain(name: &str, action: &str, error: &str) -> String {
 mod tests {
     use super::*;
     use loft_page_script::Target;
-    use serde_json::json;
 
     #[test]
     fn names_become_actions() {
@@ -208,6 +260,64 @@ mod tests {
             serde_json::to_value(&cmd).unwrap(),
             json!({"action": "emulate", "color_scheme": "dark"})
         );
+    }
+
+    /// What the help of the browser's actions says of their arguments holds
+    /// in a script too.
+    #[test]
+    fn actions_are_called_as_they_are_told() {
+        for (name, told, action, args) in [
+            (
+                "tabs",
+                json!({"action": "new", "name": "docs"}),
+                "tabs",
+                json!({"op": "new", "name": "docs"}),
+            ),
+            ("tabs", json!({}), "tabs", json!({})),
+            (
+                "network",
+                json!({"action": "start", "methods": ["POST"]}),
+                "network_start",
+                json!({"methods": ["POST"]}),
+            ),
+            ("network", json!({}), "network_status", json!({})),
+            ("console", json!({}), "console_read", json!({})),
+            (
+                "recording",
+                json!({"action": "stop"}),
+                "recording_stop",
+                json!({}),
+            ),
+            (
+                "wait_for",
+                json!({"text": "Done", "timeout": 30000}),
+                "wait_for",
+                json!({"text": "Done", "timeout_ms": 30000}),
+            ),
+            (
+                "handoff",
+                json!({"reason": "Sign in", "timeout_seconds": 50}),
+                "handoff",
+                json!({"reason": "Sign in", "timeout_secs": 50}),
+            ),
+            (
+                "drag",
+                json!({"from": 1, "to": "#bin"}),
+                "drag",
+                json!({"from": {"ref_id": 1}, "to": {"selector": "#bin"}}),
+            ),
+            (
+                "drag",
+                json!({"from": "[ref=1]", "to": {"ref": 2}}),
+                "drag",
+                json!({"from": {"ref_id": 1}, "to": {"ref_id": 2}}),
+            ),
+        ] {
+            let read = command(name, &told).unwrap().1;
+            assert_eq!(read, command(action, &args).unwrap().1, "{name} {told}");
+        }
+        let tabs = serde_json::to_value(command("tabs", &json!({"action": "close"})).unwrap().1);
+        assert_eq!(tabs.unwrap()["op"], "close");
     }
 
     #[test]
