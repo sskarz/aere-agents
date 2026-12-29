@@ -334,7 +334,7 @@ impl WorkspaceView {
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
             .pl(px(left + lights))
-            .pr(px(if beside { 12. } else { corner_width() }))
+            .pr(px(if beside { 12. } else { self.corner_width(cx) }))
             .gap(if narrow { px(4.) } else { px(10.) })
             .items_center()
             // (A project's page has its own head.)
@@ -410,8 +410,10 @@ impl WorkspaceView {
         }
         let is_chat = self.store.read(cx).is_chats(&project);
         // A chat outside every project has no folder to speak of.
-        let has_place = !is_chat || !matches!(thread.workspace, ThreadWorkspace::Local);
+        let extras = theme::extras(cx);
+        let has_place = extras && (!is_chat || !matches!(thread.workspace, ThreadWorkspace::Local));
         let pr_badge = (thread.pull_request.as_ref())
+            .filter(|_| extras)
             .map(|pr| crate::pull_request::badge(pr, thread.id.clone(), self.store.clone(), p));
         let project = (!narrow && !is_chat).then_some(project);
         let name = match self.header.field_of(&thread.id, Renames::Header) {
@@ -524,6 +526,7 @@ impl WorkspaceView {
         let (renames, details) = (cx.weak_entity(), cx.weak_entity());
         let of = id.clone();
         let anchor = self.details_anchor.clone();
+        let extras = theme::extras(cx);
         let title = ink::title(NAME).id("hdr-name");
         #[cfg(all(test, feature = "test-support"))]
         let title = title.debug_selector({
@@ -576,17 +579,19 @@ impl WorkspaceView {
                         });
                     }),
                 )
-                .item(
-                    PopupMenuItem::new("Details").on_click(move |_, window, cx| {
-                        _ = details.update(cx, |this, cx| this.toggle_details(window, cx));
-                    }),
-                )
+                .when(extras, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Details").on_click(move |_, window, cx| {
+                            _ = details.update(cx, |this, cx| this.toggle_details(window, cx));
+                        }),
+                    )
+                })
             })
             .into_any_element()
     }
 
     /// The card with what there is to say of the chat: beside it where there is room, and it stays; else over it.
-    pub(super) fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_dock() {
             self.details_open = !self.details_open;
             cx.notify();
@@ -623,6 +628,16 @@ impl WorkspaceView {
             .items_center()
             .children(usage)
             .children(earlier)
+            // (On a phone there is no key for it.)
+            .when(narrow && crate::host::IS_WEB, |d| {
+                d.child(
+                    tool("hdr-commands", IconName::Ellipsis, "Commands", p).on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(Box::new(crate::workspace::OpenPalette), cx)
+                        },
+                    ),
+                )
+            })
             .when(has_side, |d| {
                 let (icon, says) = match is_aside {
                     true => (IconName::Maximize2, "Open as a tab"),
@@ -630,7 +645,7 @@ impl WorkspaceView {
                 };
                 d.child(
                     tool("hdr-side", icon, says, p)
-                        .on_click(cx.listener(|this, _, _, cx| this.moves_aside(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.moves_aside(window, cx))),
                 )
             })
             .when(!is_project, |d| {
@@ -730,7 +745,7 @@ impl WorkspaceView {
     }
 
     /// The chat makes room for what stands beside it, or takes the window again as it was before.
-    fn moves_aside(&mut self, cx: &mut Context<Self>) {
+    fn moves_aside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = self.store.read(cx).selected.clone();
         if self.is_aside() {
             match self.header.aside {
@@ -743,7 +758,7 @@ impl WorkspaceView {
                     self.header.aside = None;
                 }
                 before => {
-                    self.toggle_panel(cx);
+                    self.toggle_panel(window, cx);
                     // Only what was asked for is undone: the panel wasn't closed to be rid of it.
                     if let Some(here) = &here
                         && before.is_some_and(|before| !before.was_shut)
@@ -762,7 +777,8 @@ impl WorkspaceView {
             });
             self.header.moves_aside = true;
             if !was_out {
-                self.toggle_panel(cx);
+                // (A page of the web, as a chat stands beside one in today's app.)
+                self.toggle_panel_on(Tab::Browser, window, cx);
             }
             self.panel.update(cx, |panel, cx| {
                 if panel.maximized {

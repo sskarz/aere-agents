@@ -697,7 +697,7 @@ impl WorkspaceView {
             self.innermost(cx),
             super::leaving::Innermost::Artifact | super::leaving::Innermost::Beside
         ) || self.sides.is_out() && self.panel.read(cx).maximized;
-        let is_elses = has_keys || is_covered || !self.multi.is_empty();
+        let is_elses = has_keys || is_covered || self.is_picking || !self.multi.is_empty();
         if is_elses || !id.is_some_and(|id| self.escape_stops(&id, window, cx)) {
             cx.propagate();
         }

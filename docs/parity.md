@@ -191,7 +191,7 @@ The owner wants this feature reworked to be like Claude's artifacts, in both app
 
 These came with agentloft unless it says otherwise. For exactly the same app the owner may want them hidden, or kept on purpose.
 
-**Seen without looking for them**, so they change the first impression:
+**Seen without looking for them**, so they change the first impression. Since piece 34 they show by themselves only with Settings ▸ General ▸ "Show all tools" (`[ui] extras`, off at first); else they are in the command bar. Not hidden: the "Needs you" list, nested forks and the low-usage card.
 
 - Panel tabs Files, Changes (stage, discard, commit, review comments, checks), Terminal, Browser, Device.
 - Sidebar: "Needs you" list, pinned projects and threads, selecting several rows, nested forks.

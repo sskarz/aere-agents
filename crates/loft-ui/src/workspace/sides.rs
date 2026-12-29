@@ -3,6 +3,7 @@
 //! start; beside a chat it comes when it is wanted. Each is as wide as it was left.
 
 use super::WorkspaceView;
+use crate::panel::Tab;
 use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::{App, Context, Entity, Window};
 use loft_protocol::{ArtifactId, ThreadId};
@@ -32,6 +33,11 @@ pub(crate) struct Sides {
     pub cramped: bool,
     /// Chats whose panel the person closed: nothing opens it there unasked.
     pub closed_in: HashSet<ThreadId>,
+    /// The chat that shows, and those whose panel was out when they last did (what each comes back with where `ui.extras` is off).
+    chat: Option<ThreadId>,
+    out_in: HashSet<ThreadId>,
+    /// A press began in another of the chats side by side and isn't over: what it was meant for stays where it is until then.
+    pub is_pressed: bool,
     /// The page that shows is of another kind than the one before.
     pub turned: bool,
     /// What `width` is the width of, and how wide the others were.
@@ -107,6 +113,9 @@ impl Default for Sides {
             unasked: false,
             cramped: false,
             closed_in: HashSet::new(),
+            chat: None,
+            out_in: HashSet::new(),
+            is_pressed: false,
             turned: false,
             name: "",
             widths: HashMap::new(),
@@ -163,17 +172,52 @@ impl Sides {
             self.turned = true;
         }
     }
+
+    /// This chat shows now, or none.
+    fn shows(&mut self, chat: Option<ThreadId>) {
+        if self.chat == chat {
+            return;
+        }
+        // (A project's page has a panel of its own meanwhile.)
+        let is_out = match self.on_project {
+            true => self.other.open,
+            false => self.open,
+        };
+        if let Some(left) = std::mem::replace(&mut self.chat, chat) {
+            match is_out {
+                true => self.out_in.insert(left),
+                false => self.out_in.remove(&left),
+            };
+        }
+    }
+
+    /// The panel beside this chat is as it was left there: nothing else opened it. Beside several it never takes the place of one unasked.
+    fn comes_back(&mut self, has_several: bool) {
+        let was_out = (self.chat.as_ref()).is_some_and(|chat| self.out_in.contains(chat));
+        self.turned |= self.open != was_out;
+        self.open = was_out;
+        self.unasked = has_several;
+    }
 }
 
 impl WorkspaceView {
     /// The panel is that of the page that shows.
     pub(crate) fn sync_sides(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        // With nothing open it stays as it was, and with several chats side by side too: a press into another of them moves nothing.
-        if store.selected.is_none() || store.panes().len() > 1 {
+        // With nothing open it stays as it was. With several chats side by side too, where all have one panel: a press into another of
+        // them moves nothing.
+        let Some(here) = store.selected.clone() else {
             return;
-        }
-        let on_project = store.project_shown().is_some();
+        };
+        let extras = crate::theme::extras(cx);
+        let has_several = store.panes().len() > 1;
+        let on_project = match extras && has_several {
+            true => self.sides.on_project,
+            false => store.project_shown().is_some(),
+        };
+        let chat = (!on_project).then_some(here);
+        let is_another = chat.is_some() && chat != self.sides.chat;
+        self.sides.shows(chat);
         if on_project != self.sides.on_project {
             self.sides.turn_to(on_project);
             // It never comes over the whole page by itself.
@@ -182,6 +226,32 @@ impl WorkspaceView {
                     panel.set_maximized(false, cx);
                 }
             });
+        }
+        // Each chat has its own panel, and one with nothing in it isn't open.
+        if is_another && !extras {
+            self.sides.comes_back(has_several);
+            self.panel
+                .update(cx, |panel, cx| panel.set_maximized(false, cx));
+        }
+        if has_several && !extras {
+            // The panel of the chat that was pressed slides in or out.
+            self.sides.turned = false;
+        }
+        if on_project || extras {
+            return;
+        }
+        if self.sides.open && !self.panel.read(cx).has_tabs(cx) {
+            self.sides.open = false;
+            self.panel
+                .update(cx, |panel, cx| panel.set_maximized(false, cx));
+        }
+    }
+
+    /// The button is up again: the panel is that of the chat that was pressed. What the press was for comes after.
+    pub(super) fn press_is_over(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.sides.is_pressed) {
+            self.sync_sides(cx);
+            cx.notify();
         }
     }
 
@@ -230,14 +300,33 @@ impl WorkspaceView {
         }
     }
 
+    /// Whether the window's corner has a button for it: beside a chat without anything in it only the keys and the command bar bring it.
+    pub(super) fn has_panel(&self, cx: &App) -> bool {
+        crate::theme::extras(cx) || self.sides.is_out() || self.panel.read(cx).has_tabs(cx)
+    }
+
     /// The person opens or closes it.
-    pub(crate) fn toggle_panel(&mut self, cx: &App) {
+    pub(crate) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_panel_on(Tab::Changes, window, cx)
+    }
+
+    /// `first` is what it shows with nothing in it yet.
+    pub(super) fn toggle_panel_on(
+        &mut self,
+        first: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let here = self.store.read(cx).selected.clone();
         if self.sides.is_out() {
             self.sides.open = false;
             self.sides.closed_in.extend(here);
         } else {
             self.open_panel();
+            if !crate::theme::extras(cx) && !self.panel.read(cx).has_tabs(cx) {
+                self.panel
+                    .update(cx, |panel, cx| panel.show(first, window, cx));
+            }
             if let Some(here) = here {
                 self.sides.closed_in.remove(&here);
             }

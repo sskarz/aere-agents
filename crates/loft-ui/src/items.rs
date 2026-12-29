@@ -564,20 +564,37 @@ pub fn render_row(
         Row::PicksUp => crate::picks_up::waiting_line(model, p),
         Row::Worktree => {
             let cfg = store.read(cx).worktrees_config.clone();
-            render_worktree(&state.id, store, model, &cfg, p)
+            let extras = crate::theme::extras(cx);
+            let is_there = matches!(
+                model.thread.workspace,
+                loft_protocol::ThreadWorkspace::Worktree { .. }
+            );
+            // (Cleaning up is in the command bar then.)
+            if is_there && !extras {
+                return div().into_any_element();
+            }
+            render_worktree(&state.id, store, model, &cfg, extras, p)
         }
         Row::Queued(id) => render_queued(thread, state, store, model, *id, p, cx),
         Row::TurnFooter { turn_ix } => {
-            let agents = store.read(cx).available_harnesses();
-            let changes = render_turn_changes(thread, store, state, model, *turn_ix, p);
-            let footer = render_turn_footer(store, model, *turn_ix, agents, p);
-            match changes {
-                Some(card) => v_flex()
-                    .gap(p.row_gap)
-                    .child(card)
-                    .child(footer)
-                    .into_any_element(),
-                None => footer,
+            if !crate::theme::extras(cx) {
+                // Most have nothing to say then, and take no room.
+                match render_turn_end(store, model, *turn_ix, p) {
+                    Some(end) => end,
+                    None => return div().into_any_element(),
+                }
+            } else {
+                let agents = store.read(cx).available_harnesses();
+                let changes = render_turn_changes(thread, store, state, model, *turn_ix, p);
+                let footer = render_turn_footer(store, model, *turn_ix, agents, p);
+                match changes {
+                    Some(card) => v_flex()
+                        .gap(p.row_gap)
+                        .child(card)
+                        .child(footer)
+                        .into_any_element(),
+                    None => footer,
+                }
             }
         }
     };
@@ -2030,6 +2047,7 @@ fn render_worktree(
     store: &Entity<AppStore>,
     model: &ThreadModel,
     cfg: &loft_config::WorktreeConfig,
+    extras: bool,
     p: &Palette,
 ) -> AnyElement {
     use loft_protocol::ThreadWorkspace;
@@ -2037,6 +2055,7 @@ fn render_worktree(
         let (store, thread_id) = (store.clone(), thread_id.clone());
         div()
             .id(name)
+            .debug_selector(|| name.into())
             .flex_none()
             .px_2()
             .py(px(3.))
@@ -2084,7 +2103,7 @@ fn render_worktree(
             .child(div().min_w_0().child(format!(
                 "Worktree removed: its work is in {base}. Your next message makes a new one from {base}."
             )))
-            .when(tip.is_some(), |d| {
+            .when(tip.is_some() && extras, |d| {
                 d.child(button("worktree-restore-branch", "Restore branch", true))
             })
             .into_any_element(),
@@ -3633,6 +3652,7 @@ fn render_turn_changes(
     };
     let header = h_flex()
         .id(SharedString::from(format!("turn-changes-{}", turn.id)))
+        .debug_selector(|| "changed files".into())
         .px(px(14.))
         .py(px(8.))
         .gap(px(10.))
@@ -3718,6 +3738,141 @@ fn render_turn_changes(
     )
 }
 
+/// How a turn ended, where that needs a word.
+fn how_it_ended(
+    model: &ThreadModel,
+    turn_ix: usize,
+    p: &Palette,
+) -> Option<(IconName, &'static str, gpui_kit::Hsla)> {
+    match model.turns.get(turn_ix)?.status {
+        TurnStatus::Completed | TurnStatus::Running => None,
+        TurnStatus::Interrupted => Some((IconName::CircleStop, "Stopped", p.muted_foreground)),
+        TurnStatus::Failed if crate::picks_up::went_on(model, turn_ix) => None,
+        TurnStatus::Failed => Some((IconName::CircleX, "Failed", p.danger)),
+    }
+}
+
+/// In a thread several agents worked in: whose turn it was, and that agent.
+pub(crate) fn whose_turn(
+    model: &ThreadModel,
+    turn: &loft_protocol::Turn,
+) -> (loft_protocol::HarnessId, Option<String>) {
+    let harness = (turn.harness.clone()).unwrap_or_else(|| model.thread.harness.clone());
+    let mut agents = model.turns.iter().filter_map(|t| t.harness.as_ref());
+    let who = agents.any(|h| *h != harness).then(|| {
+        (turn.model.as_deref())
+            .map(crate::workspace::pretty_model)
+            .unwrap_or_else(|| crate::workspace::harness_name(&harness).to_owned())
+    });
+    (harness, who)
+}
+
+/// Retry: the last turn failed (signed out, offline, …); ask it again without typing it again.
+fn retry_button(store: &Entity<AppStore>, model: &ThreadModel, turn_ix: usize) -> Option<Button> {
+    let turn = can_retry(model).filter(|turn| turn.id == model.turns[turn_ix].id)?;
+    let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
+    let button = Button::new(SharedString::from(format!("retry-{}", turn.id)))
+        .cursor_pointer()
+        .icon(IconName::RotateCcw)
+        .label("Retry")
+        .ghost()
+        .xsmall()
+        .tooltip("Send this turn's message again")
+        .on_click(move |_, _, cx| {
+            store.update(cx, |s, cx| {
+                s.retry_turn(thread_id.clone(), turn_id.clone(), cx)
+            })
+        });
+    Some(button.debug_selector(|| "Retry".into()))
+}
+
+/// The last turn, when it failed and its message can be sent again.
+pub(crate) fn can_retry(model: &ThreadModel) -> Option<&loft_protocol::Turn> {
+    let last = model.turns.last()?;
+    (last.status == TurnStatus::Failed && model.running_turn().is_none()).then_some(last)
+}
+
+/// The agent did nothing in this turn: the message never got to it.
+fn is_unsent(model: &ThreadModel, turn: &loft_protocol::Turn) -> bool {
+    let mut items = model.items.iter();
+    !items.any(|item| {
+        item.turn_id.as_ref() == Some(&turn.id)
+            && !matches!(
+                item.body,
+                ItemBody::UserMessage { .. } | ItemBody::Error { .. } | ItemBody::Notice { .. }
+            )
+    })
+}
+
+/// What stands under a finished turn without `ui.extras`: that it was stopped or failed, a message that didn't get to the agent to
+/// send again, and whose turn it was.
+fn render_turn_end(
+    store: &Entity<AppStore>,
+    model: &ThreadModel,
+    turn_ix: usize,
+    p: &Palette,
+) -> Option<AnyElement> {
+    let turn = model.turns.get(turn_ix)?;
+    if turn.status == TurnStatus::Running {
+        return None;
+    }
+    let ended = how_it_ended(model, turn_ix, p);
+    let (harness, who) = whose_turn(model, turn);
+    if ended.is_none() && who.is_none() {
+        return None;
+    }
+    let retry = is_unsent(model, turn)
+        .then(|| retry_button(store, model, turn_ix))
+        .flatten();
+    Some(turn_line(ended, retry, who, &harness, p).into_any_element())
+}
+
+/// "Failed · Retry · Codex"
+fn turn_line(
+    ended: Option<(IconName, &'static str, gpui_kit::Hsla)>,
+    retry: Option<Button>,
+    who: Option<String>,
+    harness: &loft_protocol::HarnessId,
+    p: &Palette,
+) -> gpui_kit::Div {
+    h_flex()
+        .w_full()
+        .min_h(px(26.))
+        .gap_2()
+        .items_center()
+        .text_sm()
+        .children(ended.map(|(icon, label, color)| {
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(color)
+                .debug_selector(|| label.into())
+                .child(Icon::new(icon).small())
+                .child(label)
+        }))
+        .children(retry)
+        .children(who.map(|who| {
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(p.muted_foreground)
+                .child(crate::brand::agent_logo(harness.as_str(), px(13.), p))
+                .child(who)
+        }))
+}
+
+/// What the agent said in a turn.
+pub(crate) fn reply_of(model: &ThreadModel, turn: &loft_protocol::Turn) -> Option<String> {
+    let said: Vec<&str> = (model.items.iter())
+        .filter(|i| i.turn_id.as_ref() == Some(&turn.id) && i.parent_id.is_none())
+        .filter_map(|i| match &i.body {
+            ItemBody::AssistantMessage { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
+
 fn render_turn_footer(
     store: &Entity<AppStore>,
     model: &ThreadModel,
@@ -3729,54 +3884,23 @@ fn render_turn_footer(
     let Some(turn) = model.turns.get(turn_ix) else {
         return div().into_any_element();
     };
-    // A turn that went well needs no word about it.
-    let ended = match turn.status {
-        TurnStatus::Completed => None,
-        TurnStatus::Interrupted => Some((IconName::CircleStop, "Stopped", p.muted_foreground)),
-        TurnStatus::Failed if crate::picks_up::went_on(model, turn_ix) => None,
-        TurnStatus::Failed => Some((IconName::CircleX, "Failed", p.danger)),
-        TurnStatus::Running => return div().into_any_element(),
-    };
+    if turn.status == TurnStatus::Running {
+        return div().into_any_element();
+    }
+    let ended = how_it_ended(model, turn_ix, p);
     let idle = model.running_turn().is_none();
-
-    // Copy: the turn's reply (main-thread assistant text).
-    let reply: Vec<&str> = model
-        .items
-        .iter()
-        .filter(|i| i.turn_id.as_ref() == Some(&turn.id) && i.parent_id.is_none())
-        .filter_map(|i| match &i.body {
-            ItemBody::AssistantMessage { text } if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let copy = (!reply.is_empty()).then(|| {
+    let copy = reply_of(model, turn).map(|reply| {
         copy_button(
             format!("copy-turn-{}", turn.id),
-            {
-                let reply = reply.join("\n\n");
-                move || crate::media::to_copy(&reply).into_owned()
-            },
+            move || crate::media::to_copy(&reply).into_owned(),
             "Copy response",
             p,
         )
+        .debug_selector(|| "copy the answer".into())
     });
 
     // Fork the conversation (and files) as of the end of this turn.
-    let turn_harness = turn
-        .harness
-        .clone()
-        .unwrap_or_else(|| model.thread.harness.clone());
-    let multi_harness = model
-        .turns
-        .iter()
-        .filter_map(|t| t.harness.as_ref())
-        .any(|h| h != &turn_harness);
-    // In a thread several agents worked in: whose turn it was.
-    let who = multi_harness.then(|| {
-        (turn.model.as_deref())
-            .map(crate::workspace::pretty_model)
-            .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned())
-    });
+    let (turn_harness, who) = whose_turn(model, turn);
     // (A project has one coordinator, and what is on another machine isn't continued here.)
     let is_there = model.thread.id.is_there().is_some();
     let may_fork = idle && !model.thread.is_coordinator() && !is_there;
@@ -3788,6 +3912,7 @@ fn render_turn_footer(
             .icon(IconName::GitFork)
             .ghost()
             .xsmall()
+            .debug_selector(|| "fork from here".into())
             .tooltip("Fork from here")
             .dropdown_menu(move |mut menu, _, _| {
                 for &(id, name) in &agents {
@@ -3807,24 +3932,7 @@ fn render_turn_footer(
             })
     });
 
-    // Retry: the last turn failed (signed out, offline, …); ask it again
-    // without typing it again.
-    let last = turn_ix + 1 == model.turns.len();
-    let retry = (turn.status == TurnStatus::Failed && last && idle).then(|| {
-        let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
-        Button::new(SharedString::from(format!("retry-{}", turn.id)))
-            .cursor_pointer()
-            .icon(IconName::RotateCcw)
-            .label("Retry")
-            .ghost()
-            .xsmall()
-            .tooltip("Send this turn's message again")
-            .on_click(move |_, _, cx| {
-                store.update(cx, |s, cx| {
-                    s.retry_turn(thread_id.clone(), turn_id.clone(), cx)
-                })
-            })
-    });
+    let retry = retry_button(store, model, turn_ix);
 
     // Undo: restore files to before this turn.
     let can_undo = turn.checkpoint_before.is_some() && idle;
@@ -3836,6 +3944,7 @@ fn render_turn_footer(
             .icon(IconName::RotateCw)
             .ghost()
             .xsmall()
+            .debug_selector(|| "undo changes".into())
             .tooltip("Undo this turn's changes")
             .on_click(move |_, window, cx| {
                 confirm_revert(
@@ -3843,36 +3952,15 @@ fn render_turn_footer(
                     thread_id.clone(),
                     turn_id.clone(),
                     later,
+                    false,
                     window,
                     cx,
                 )
             })
     });
     let last = turn_ix + 1 == model.turns.len();
-    h_flex()
+    turn_line(ended, retry, who, &turn_harness, p)
         .group("turn-footer")
-        .w_full()
-        .min_h(px(26.))
-        .gap_2()
-        .items_center()
-        .text_sm()
-        .children(ended.map(|(icon, label, color)| {
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .text_color(color)
-                .child(Icon::new(icon).small())
-                .child(label)
-        }))
-        .children(retry)
-        .children(who.map(|who| {
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .text_color(p.muted_foreground)
-                .child(crate::brand::agent_logo(turn_harness.as_str(), px(13.), p))
-                .child(who)
-        }))
         .child(
             h_flex()
                 .ml(px(-6.))
@@ -3947,6 +4035,8 @@ pub(crate) fn confirm_revert(
     thread_id: loft_protocol::ThreadId,
     turn_id: loft_protocol::TurnId,
     later_turns: usize,
+    // From the command bar it comes under a Return: that one, pressed twice or held, doesn't say yes.
+    by_a_key: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -3958,9 +4048,14 @@ pub(crate) fn confirm_revert(
         1 => "the changes made in this turn and the one after it".to_owned(),
         n => format!("the changes made in this turn and the {n} after it"),
     };
+    // (A key that is held comes again after a second at the latest, then faster.)
+    let opened = cx.background_executor().now();
+    let from = opened + web_time::Duration::from_millis(1_100);
+    let from = std::rc::Rc::new(std::cell::Cell::new(if by_a_key { from } else { opened }));
     window.open_dialog(cx, move |dialog, _, _| {
         let dialog = dialog.centered();
         let (store, thread_id, turn_id) = (store.clone(), thread_id.clone(), turn_id.clone());
+        let from = from.clone();
         dialog
             .title("Undo changes?")
             .child(format!(
@@ -3974,6 +4069,11 @@ pub(crate) fn confirm_revert(
 .cursor_pointer().danger().label("Undo changes"))),
             )
             .on_ok(move |_, _, cx| {
+                let now = cx.background_executor().now();
+                if now < from.get() {
+                    from.set(from.get().max(now + crate::just_came::ALL));
+                    return false;
+                }
                 let (t, u) = (thread_id.clone(), turn_id.clone());
                 store.update(cx, |s, cx| s.revert_turn(t, u, cx));
                 true

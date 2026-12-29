@@ -16,7 +16,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 /// So long a card takes nothing.
-const ALL: Duration = Duration::from_millis(700);
+pub(crate) const ALL: Duration = Duration::from_millis(700);
 /// So long it doesn't take the second press of a double-click.
 const DOUBLE: Duration = Duration::from_secs(3);
 /// So long it takes to read a question.
