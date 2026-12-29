@@ -25,7 +25,7 @@ fn labour(me: &Working, _: String) -> Doing<'_> {
 }
 
 /// Works while the test holds it, and is there for more.
-fn stays(me: &Working, _: String) -> Doing<'_> {
+pub(super) fn stays(me: &Working, _: String) -> Doing<'_> {
     Box::pin(async move {
         while crate::lock(&me.log).holds {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -35,7 +35,7 @@ fn stays(me: &Working, _: String) -> Doing<'_> {
 }
 
 /// A computer whose memory is short when the test says so.
-fn with_memory(hand: Script) -> (Machine, Arc<AtomicBool>) {
+pub(super) fn with_memory(hand: Script) -> (Machine, Arc<AtomicBool>) {
     let is_short = Arc::new(AtomicBool::new(false));
     let mut machine = Machine::new(rest, hand);
     let memory = is_short.clone();
@@ -48,7 +48,7 @@ fn with_memory(hand: Script) -> (Machine, Arc<AtomicBool>) {
 }
 
 impl Lead {
-    fn holds(&self, holds: bool) {
+    pub(super) fn holds(&self, holds: bool) {
         crate::lock(&self.machine.log).holds = holds;
     }
 
@@ -752,4 +752,310 @@ async fn one_that_writes_a_lot_keeps_nobody_from_the_coordinator() {
     let line = core.with_store(|s| s.queue(&lead.chat)).unwrap();
     assert_eq!(line.len(), 8);
     lead.holds(false);
+}
+
+impl Lead {
+    async fn puts_away(&self, archived: bool) {
+        let project_id = self.project.clone();
+        let put = Request::ArchiveProject {
+            project_id,
+            archived,
+        };
+        self.daemon.core.handle(put).await.unwrap();
+    }
+}
+
+/// Nobody writes again what a coordinator hadn't read when it was stopped: it
+/// waits for the person's next message, and comes after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_stopped_coordinator_didnt_read_is_in_line_again() {
+    fn hand(me: &Working, message: String) -> Doing<'_> {
+        let title = me.core.load_thread(me.pass.thread()).unwrap().title;
+        if title == "Works" {
+            return stays(me, message);
+        }
+        Box::pin(async move {
+            while !crate::lock(&me.log).decided.contains_key("done") {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let report = json!({ "text": "Half of it.", "done": true });
+            let told = me.call("report", report).await;
+            assert!(!told.is_error, "{}", told.text);
+            "Done.".to_owned()
+        })
+    }
+    let (machine, is_short) = with_memory(hand);
+    let lead = Lead::on(machine).await;
+    let core = &lead.daemon.core;
+    lead.person_writes("Begin.").await;
+    until("the coordinator rests", || is_free(core, &lead.chat)).await;
+    lead.holds(true);
+    assert!(!lead.start("Reports").await.is_error);
+    assert!(!lead.start("Works").await.is_error);
+    until("both work", || lead.hears() == 3).await;
+    is_short.store(true, Ordering::SeqCst);
+    let go = ("done".to_owned(), DecisionKind::AllowOnce);
+    crate::lock(&lead.machine.log).decided.extend([go]);
+    until("its news wait", || core.turns.is_held(&lead.chat)).await;
+    lead.stops(&lead.chat).await;
+    let stopped = lead.last_turn(&lead.chat).unwrap();
+    assert_eq!(stopped.status, TurnStatus::Interrupted);
+    let waiting = lead.waiting(&lead.chat);
+    assert!(
+        waiting.len() == 1 && waiting[0].contains("Half of it."),
+        "{waiting:?}"
+    );
+    let heard = |text: &str| {
+        let heard = crate::lock(&lead.machine.log).heard.clone();
+        let at = heard.iter().position(|heard| heard.contains(text));
+        at.map(|at| (at, heard.iter().filter(|m| m.contains(text)).count()))
+    };
+    lead.holds(false);
+    let works = lead.threads().remove(1);
+    until("the other thread is done", || is_free(core, &works.id)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(heard("Half of it."), None);
+    lead.person_writes("Go on.").await;
+    until("it has all", || {
+        heard("Half of it.").is_some() && lead.waiting(&lead.chat).is_empty()
+    })
+    .await;
+    let ((asked, _), (told, times)) = (heard("Go on.").unwrap(), heard("Half of it.").unwrap());
+    assert!(asked < told);
+    assert_eq!(times, 1);
+}
+
+/// What changed of the agent while a message waits counts for that message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_waits_goes_to_the_agent_as_it_is_by_then() {
+    for what in ["effort", "key"] {
+        let (mut machine, is_short) = with_memory(stays);
+        machine.turns.just_free = 10 * HUNG;
+        let lead = Lead::on(machine).await;
+        let core = &lead.daemon.core;
+        assert!(!lead.start("Look.").await.is_error);
+        let thread = lead.threads().remove(0);
+        until("it is done", || is_free(core, &thread.id)).await;
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        assert!(!lead.start("Works").await.is_error);
+        assert!(!lead.message(&thread, "Again.").await.is_error);
+        until("it waits", || core.turns.is_held(&thread.id)).await;
+        if what == "effort" {
+            let set = Request::SetEffort {
+                thread_id: thread.id.clone(),
+                effort: Some("high".to_owned()),
+                agent: None,
+            };
+            core.handle(set).await.unwrap();
+        } else {
+            core.rest_all(&thread.harness).await;
+        }
+        let programs = || crate::lock(&lead.machine.log).efforts.clone();
+        assert_eq!(programs().len(), 2, "{what}");
+        lead.holds(false);
+        until("it is done", || is_free(core, &thread.id)).await;
+        let programs = programs();
+        assert_eq!(programs.len(), 3, "{what}");
+        let effort = (what == "effort").then(|| "high".to_owned());
+        assert_eq!(programs[2], effort);
+        let heard = crate::lock(&lead.machine.log).heard.clone();
+        assert_eq!(heard.iter().filter(|m| m.contains("Again.")).count(), 1);
+        let last = lead.last_turn(&thread.id).unwrap();
+        assert_eq!(last.status, TurnStatus::Completed);
+    }
+}
+
+/// "Send now" is the person's word: the turn ahead of what they send waits for
+/// no other thread's program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_person_sends_now_waits_for_no_program() {
+    let (mut machine, _) = with_memory(stays);
+    machine.turns.pace = 100 * HUNG;
+    let lead = Lead::on(machine).await;
+    let core = &lead.daemon.core;
+    let (tell, _told) = tokio::sync::mpsc::unbounded_channel();
+    let tell = tell.downgrade();
+    let _load: Vec<_> = (0..4)
+        .map(|_| core.place_for_turn(&ThreadId::new(), true, &tell))
+        .collect();
+    for (nth, how) in ["all of it", "one"].into_iter().enumerate() {
+        assert!(!lead.start("Waits").await.is_error);
+        let thread = lead.threads().remove(nth);
+        assert!(!lead.message(&thread, "And this.").await.is_error);
+        until("it is in line", || lead.waiting(&thread.id).len() == 1).await;
+        let queue = core.with_store(|s| s.queue(&thread.id)).unwrap();
+        let (thread_id, id) = (thread.id.clone(), queue[0].id);
+        let send = if how == "one" {
+            Request::SendQueued { thread_id, id }
+        } else {
+            let first = Some(id);
+            Request::SendQueueNow { thread_id, first }
+        };
+        assert!(!is_free(core, &thread.id));
+        core.handle(send).await.unwrap();
+        until("it goes", || {
+            is_free(core, &thread.id) && lead.waiting(&thread.id).is_empty()
+        })
+        .await;
+    }
+}
+
+/// Stopped just as what the agent did by itself ends, however that ends: the
+/// message is not called done, and nothing goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_counts_when_the_agent_is_done_at_that_moment() {
+    fn hand(me: &Working, message: String) -> Doing<'_> {
+        let title = me.core.load_thread(me.pass.thread()).unwrap().title;
+        if title == "Works" {
+            return stays(me, message);
+        }
+        let me = me.clone();
+        tokio::spawn(async move {
+            let is_held = || me.core.turns.is_held(me.pass.thread());
+            until("the next message waits", is_held).await;
+            me.events.send(HarnessEvent::TurnStarted);
+            me.events.send(HarnessEvent::Notice {
+                level: loft_protocol::NoticeLevel::Info,
+                text: "By itself.".to_owned(),
+            });
+            until("it is stopped", || crate::lock(&me.log).stops > 0).await;
+            match title.as_str() {
+                "Ends" => me.events.send(HarnessEvent::Exited {
+                    code: Some(9),
+                    stderr_tail: String::new(),
+                }),
+                "Fails" => me.ends(TurnStatus::Failed),
+                _ => me.ends(TurnStatus::Completed),
+            }
+        });
+        Box::pin(async { "Done.".to_owned() })
+    }
+    for how in ["Is done", "Fails", "Ends"] {
+        let (mut machine, is_short) = with_memory(hand);
+        machine.turns.just_free = 10 * HUNG;
+        let lead = Lead::on(machine).await;
+        let core = &lead.daemon.core;
+        assert!(!lead.start(how).await.is_error);
+        let thread = lead.threads().remove(0);
+        until("it is done", || is_free(core, &thread.id)).await;
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        assert!(!lead.start("Works").await.is_error);
+        assert!(!lead.message(&thread, "Again.").await.is_error);
+        until("it goes on by itself", || {
+            let said = lead.notices(&thread.id);
+            said.iter().any(|(said, _)| said == "By itself.")
+        })
+        .await;
+        assert!(!lead.message(&thread, "And again.").await.is_error);
+        until("it is in line", || lead.waiting(&thread.id).len() == 1).await;
+        lead.stops(&thread.id).await;
+        until("it is stopped", || is_free(core, &thread.id)).await;
+        let last = lead.last_turn(&thread.id).unwrap();
+        assert_eq!(last.status, TurnStatus::Interrupted, "{how}");
+        lead.holds(false);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(lead.waiting(&thread.id), ["And again."], "{how}");
+        assert_eq!(lead.turns(&thread.id).len(), 2, "{how}");
+        let status = core.load_thread(&thread.id).unwrap().status;
+        assert_eq!(status, ThreadStatus::Idle, "{how}");
+    }
+}
+
+/// The engine ends while a message waits: it is given again, also when its
+/// agent did something by itself meanwhile, and also when the project is put
+/// away and comes back only after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_outlives_the_engine() {
+    fn hand(me: &Working, message: String) -> Doing<'_> {
+        let title = me.core.load_thread(me.pass.thread()).unwrap().title;
+        if title == "Works" || message.contains("Again") {
+            return stays(me, message);
+        }
+        let me = me.clone();
+        tokio::spawn(async move {
+            let is_held = || me.core.turns.is_held(me.pass.thread());
+            until("the next message waits", is_held).await;
+            me.events.send(HarnessEvent::TurnStarted);
+            me.events.send(HarnessEvent::ItemStarted {
+                native_id: "own".to_owned(),
+                parent: None,
+                body: ItemBody::ToolCall {
+                    tool: "Bash".to_owned(),
+                    tool_kind: ToolKind::Command,
+                    title: "make".to_owned(),
+                    input: json!({ "command": "make" }),
+                    output: None,
+                    is_error: false,
+                    images: vec![],
+                },
+            });
+        });
+        Box::pin(async { "Done.".to_owned() })
+    }
+    for is_put_away in [false, true] {
+        let (mut machine, is_short) = with_memory(hand);
+        machine.turns.just_free = 10 * HUNG;
+        let lead = Lead::on(machine).await;
+        assert!(!lead.start("Look.").await.is_error);
+        let thread = lead.threads().remove(0);
+        until("it is done", || is_free(&lead.daemon.core, &thread.id)).await;
+        lead.holds(true);
+        is_short.store(true, Ordering::SeqCst);
+        assert!(!lead.start("Works").await.is_error);
+        assert!(!lead.message(&thread, "Again.").await.is_error);
+        until("it does something by itself", || {
+            let items = lead.daemon.core.with_store(|s| s.items(&thread.id));
+            (items.unwrap().iter()).any(|i| matches!(i.body, ItemBody::ToolCall { .. }))
+        })
+        .await;
+        if is_put_away {
+            lead.puts_away(true).await;
+        }
+        is_short.store(false, Ordering::SeqCst);
+        lead.holds(false);
+        let lead = lead.again().await;
+        let core = &lead.daemon.core;
+        let heard = || {
+            let heard = crate::lock(&lead.machine.log).heard.clone();
+            heard.iter().filter(|m| m.contains("Again.")).count()
+        };
+        if is_put_away {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!((heard(), lead.waiting(&thread.id).len()), (0, 1));
+            lead.puts_away(false).await;
+        }
+        until("it has it", || heard() == 1 && is_free(core, &thread.id)).await;
+        let last = lead.last_turn(&thread.id).unwrap();
+        assert_eq!(last.status, TurnStatus::Completed);
+    }
+}
+
+/// A folder that git hangs in holds up neither its thread nor the others.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_git_hangs_in_holds_nobody_up() {
+    let mut machine = Machine::new(rest, rest);
+    machine.git_wait = Duration::from_secs(2);
+    let lead = Lead::on(machine).await;
+    let work = lead.machine.path("folders");
+    let mut folders = Vec::new();
+    for nth in 0..=crate::project_tools::LOOKS_AT_ONCE {
+        let folder = work.join(nth.to_string());
+        std::fs::create_dir_all(folder.join("new")).unwrap();
+        crate::tests::git(&folder, &["init", "-b", "main"]);
+        std::fs::write(folder.join("a.txt"), "a").unwrap();
+        if nth < crate::project_tools::LOOKS_AT_ONCE {
+            let pipe = folder.join("new/.gitignore");
+            let pipe = std::process::Command::new("mkfifo").arg(pipe).status();
+            assert!(pipe.unwrap().success());
+        }
+        folders.push(folder);
+    }
+    let healthy = folders.last().unwrap().clone();
+    let began = std::time::Instant::now();
+    let found = lead.daemon.core.uncommitted(folders).await;
+    assert_eq!(found.into_keys().collect::<Vec<_>>(), [healthy]);
+    assert!(began.elapsed() < Duration::from_secs(8));
 }

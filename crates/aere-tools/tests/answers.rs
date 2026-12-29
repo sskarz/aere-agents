@@ -540,8 +540,7 @@ fn a_started_thread_is_told_of() {
         ..started(Place::CopyBeingMade)
     });
     assert!(short.ends_with(&format!(
-        " This computer is short on memory: the thread starts when memory frees up or no other agent works, so don't wait \
-         for it in this turn. {ends}"
+        " This computer is short on memory: the thread starts when memory frees up or no other agent works. {ends}"
     )));
     let bench = |shared_with| Place::Workbench {
         folder: "/bench".to_owned(),
@@ -737,27 +736,26 @@ fn messages_reports_and_questions_are_answered() {
         ),
         (
             threads::sent_across(&coordinator(), Reached::Now),
-            "Sent to the coordinator of “Site”. If it answers, that comes as a message from it: don't wait for it in this \
-             turn.",
+            "Sent to the coordinator of “Site”. If it answers, that comes as a message from it.",
         ),
         (
             threads::sent_across(&coordinator(), Reached::Busy),
             "The coordinator of “Site” is busy; your message waits and goes when its turn ends. If it answers, that comes as \
-             a message from it: don't wait for it in this turn.",
+             a message from it.",
         ),
         (
             threads::sent_across(&coordinator(), Reached::First),
             "Sent to the coordinator of “Site”, which is starting for the first time. If nothing comes back, ask the person \
-             to open that project. If it answers, that comes as a message from it: don't wait for it in this turn.",
+             to open that project. If it answers, that comes as a message from it.",
         ),
         (
             threads::sent_across(&a_thread(), Reached::Now),
-            "Sent to thread t3 of “Site”. If it answers, that comes as a message from it: don't wait for it in this turn.",
+            "Sent to thread t3 of “Site”. If it answers, that comes as a message from it.",
         ),
         (
             threads::sent_across(&a_chat(), Reached::Busy),
             "The chat “Taxes” is busy; your message waits and goes when its turn ends. If it answers, that comes as a message \
-             from it: don't wait for it in this turn.",
+             from it.",
         ),
         (
             threads::already_sent_across(&coordinator()),

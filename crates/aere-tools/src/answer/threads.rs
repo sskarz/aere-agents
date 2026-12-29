@@ -630,8 +630,7 @@ pub fn started(started: &Started, nonce: Nonce) -> Answer {
     }
     if started.waits_for_memory {
         said.push_str(
-            " This computer is short on memory: the thread starts when memory frees up or no other agent works, so don't \
-             wait for it in this turn.",
+            " This computer is short on memory: the thread starts when memory frees up or no other agent works.",
         );
     }
     said.push_str(" Check on it with read_thread or list_threads.");
@@ -682,9 +681,7 @@ pub fn sent_across(to: &Peer, reached: Reached) -> Answer {
             to.name()
         ),
     };
-    Answer::said(
-        sent + " If it answers, that comes as a message from it: don't wait for it in this turn.",
-    )
+    Answer::said(sent + " If it answers, that comes as a message from it.")
 }
 
 pub fn already_sent_across(to: &Peer) -> Answer {

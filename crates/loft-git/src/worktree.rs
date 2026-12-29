@@ -332,9 +332,16 @@ pub fn is_dirty(dir: &Path) -> Result<bool> {
     Ok(!out.is_empty())
 }
 
-/// The files [`is_dirty`] is about, as git names them.
-pub fn uncommitted(dir: &Path) -> Result<Vec<String>> {
-    let out = run(git(dir).args(["status", "--porcelain", "-z", "--untracked-files=normal"]))?;
+/// More of git's list isn't read.
+const MAX_STATUS: usize = 4 << 20;
+
+/// The files [`is_dirty`] is about, as git names them. A git that takes longer
+/// than `patience` is ended.
+pub fn uncommitted(dir: &Path, patience: std::time::Duration) -> Result<Vec<String>> {
+    let status = ["status", "--porcelain", "-z", "--untracked-files=normal"];
+    let until = std::time::Instant::now() + patience;
+    let (out, _) = crate::contents::read(git(dir).args(status), MAX_STATUS, until)?;
+    let out = String::from_utf8_lossy(&out);
     let mut files = Vec::new();
     let mut entries = out.split('\0');
     while let Some(entry) = entries.next() {

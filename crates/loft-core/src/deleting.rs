@@ -802,7 +802,7 @@ impl Core {
     ) -> CoreResult<Response> {
         let _begins = self.deleting.begins.lock().await;
         let _opening = match what {
-            Doomed::Coordinator { .. } => Some(self.projects.opening.lock().await),
+            Doomed::Coordinator { project_id } => Some(self.projects.opening(project_id).await),
             _ => None,
         };
         let doom = self.doom(what)?;
@@ -985,7 +985,7 @@ impl Core {
     async fn bring_back(self: &Arc<Self>, open: &Open) -> CoreResult<bool> {
         let new = open.ending.new.as_ref();
         let _opening = match new {
-            Some(_) => Some(self.projects.opening.lock().await),
+            Some(_) => Some(self.projects.opening(&open.ending.project).await),
             None => None,
         };
         // Its agents may still be stopping.

@@ -85,6 +85,24 @@ fn as_swift_writes(json: &str, mut depth: usize) -> String {
     out
 }
 
+/// What we tell agents says what there is, not how to work (since 2026-12-29). What the Mac app still says, and what stands here instead.
+const SAID_OTHERWISE: [(&str, &str); 2] = [
+    (
+        "You decide how many threads the work needs: there is no limit. Give a finished thread",
+        "Give a finished thread",
+    ),
+    (
+        "Don't look for its folder or among your own sessions.",
+        "No search of folders or of your own sessions finds them.",
+    ),
+];
+
+/// The Mac app's text as it is here.
+fn as_here(text: &str) -> String {
+    let say = |text: String, (theirs, ours): &(&str, &str)| text.replace(theirs, ours);
+    SAID_OTHERWISE.iter().fold(text.to_owned(), say)
+}
+
 fn json(tools: &[Tool]) -> String {
     serde_json::to_string(tools).unwrap()
 }
@@ -281,7 +299,10 @@ fn the_instructions_are_the_recorded_ones() {
         let browser = all
             .split("\n\n")
             .find(|part| part.starts_with("Aere Browser"));
-        assert_eq!(seat.instructions(browser.unwrap(), None, true), all);
+        assert_eq!(
+            seat.instructions(browser.unwrap(), None, true),
+            as_here(all)
+        );
     }
 }
 
@@ -468,12 +489,18 @@ fn codex_gets_its_part_as_a_short_note() {
 /// Both write these files into the same folders on a Mac, so a change of one is a change of the other.
 #[test]
 fn the_skills_are_the_mac_apps() {
-    // FNV-1a of the texts at sskarz/aere-browser d22f0779.
+    // FNV-1a of the texts at sskarz/aere-browser d22f0779, but for what is said otherwise here.
+    let (theirs, ours) = SAID_OTHERWISE[0];
+    let as_there = |skill: Skill| {
+        skill
+            .text(true)
+            .replace(&format!("- {ours}"), &format!("- {theirs}"))
+    };
     let hash = |text: &str| {
         let add = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
         text.bytes().fold(0xCBF2_9CE4_8422_2325, add)
     };
-    let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&skill.text(true))));
+    let hashes = Skill::ALL.map(|skill| format!("{:016x}", hash(&as_there(skill))));
     assert_eq!(
         hashes,
         ["f1de482f2bfe6dd7", "dc1571ea7efd4db2", "d65de31dd4f88866"]

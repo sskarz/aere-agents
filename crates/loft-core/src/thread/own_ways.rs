@@ -262,6 +262,7 @@ impl ThreadActor {
         }
         if self.pending_start.is_some() || self.after_compact.is_some() {
             // A stop would drop the message before them, which hasn't gone out: they go right after its turn.
+            self.is_wanted(true);
             self.for_the_turn.clear();
             return Ok(Response::Ok);
         }

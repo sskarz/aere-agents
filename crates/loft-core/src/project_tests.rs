@@ -143,6 +143,8 @@ struct Log {
     /// The agents that were started, each with its model, and the models
     /// they were given while they ran.
     ran_on: Vec<(&'static str, Option<String>)>,
+    /// The effort each was started with.
+    efforts: Vec<Option<String>>,
     /// How many of them ended.
     ended: usize,
     /// How often one that does nothing it was told was told to stop.
@@ -304,6 +306,7 @@ impl Harness for StandIn {
             let found = log.looks_for.iter().all(|file| file.is_file());
             log.found.push(found);
             log.ran_on.push((self.id, cfg.model.clone()));
+            log.efforts.push(cfg.effort.clone());
         }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
@@ -428,6 +431,7 @@ struct Machine {
     speed: u32,
     /// What turns wait for.
     turns: crate::TurnRules,
+    git_wait: Duration,
 }
 
 impl Machine {
@@ -446,6 +450,7 @@ impl Machine {
             skills_home: None,
             speed: SPEED,
             turns: crate::TurnRules::default(),
+            git_wait: Duration::from_secs(10),
         }
     }
 
@@ -509,6 +514,7 @@ impl Machine {
             stop_wait: Duration::from_millis(100),
             inbox_speed: self.speed,
             turns: self.turns.clone(),
+            git_wait: self.git_wait,
             ..Default::default()
         };
         let core = Core::new(store, harnesses, options);
@@ -1150,7 +1156,7 @@ async fn a_project_has_one_coordinator() {
     let Ok(Response::Project { project }) = added else {
         panic!("{added:?}")
     };
-    let opening = daemon.core.projects.opening.lock().await;
+    let opening = daemon.core.projects.opening(&project.id).await;
     let mut opens = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let (core, project) = (daemon.core.clone(), project.id.clone());

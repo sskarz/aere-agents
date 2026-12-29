@@ -694,8 +694,9 @@ struct ThreadActor {
     /// The user's message, held while the conversation is compacted first
     /// (it had sat idle): it goes out, in the same turn, once that's done.
     after_compact: Option<(String, Vec<AttachmentRef>)>,
-    /// The person pressed Stop meanwhile. The compaction may have ended just
-    /// before the agent heard of it.
+    /// The person pressed Stop meanwhile, or while the agent did something by
+    /// itself ahead of its message. That may have ended just before the agent
+    /// heard of it.
     is_stopped: bool,
     /// The model the running session said it uses (recorded on each turn).
     session_model: Option<String>,
@@ -957,6 +958,15 @@ impl ThreadActor {
                         let _ = done.send(());
                     }
                     Some(ThreadCmd::MakeRoom) => self.make_room(),
+                    Some(ThreadCmd::Go) => {
+                        // It was to end or start again after its last turn, and
+                        // this one hasn't reached it.
+                        if self.goes_to_a_new_one() {
+                            self.restart_session = false;
+                            self.stop_session().await;
+                        }
+                        self.goes_now();
+                    }
                     Some(cmd) => {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
                             // It has been of use: count from now.
@@ -1004,6 +1014,7 @@ impl ThreadActor {
                             && matches!(cmd, ThreadCmd::Checkpoint { before: true, .. })
                         {
                             self.stop_session().await;
+                            self.close_what_it_asked();
                         }
                         if self.session.is_none() && cmd.begins_a_turn() {
                             let _ = self.core.env_async().await;
@@ -1113,9 +1124,12 @@ impl ThreadActor {
     /// stop or lose: the next message then starts it again, with the same
     /// conversation.
     fn can_rest(&self) -> bool {
+        self.turn.is_none() && self.pending_start.is_none() && self.has_nothing_to_do()
+    }
+
+    /// The same for one whose next turn hasn't reached it.
+    fn has_nothing_to_do(&self) -> bool {
         self.session.is_some()
-            && self.turn.is_none()
-            && self.pending_start.is_none()
             && self.requests.is_empty()
             && self.handovers == 0
             && self.thread.waiting_on.is_empty()
@@ -1343,6 +1357,7 @@ impl ThreadActor {
             }
             ThreadCmd::SendQueued { id, reply } => {
                 self.person_goes_on();
+                self.is_wanted(true);
                 let _ = reply.send(self.send_queued(id));
             }
             ThreadCmd::ResumeAtReset { on, reply } => {
@@ -1690,8 +1705,8 @@ impl ThreadActor {
             ThreadCmd::Settle { reply } => {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
-            ThreadCmd::Go => self.goes_now(),
-            ThreadCmd::Shutdown { .. }
+            ThreadCmd::Go
+            | ThreadCmd::Shutdown { .. }
             | ThreadCmd::Rest { .. }
             | ThreadCmd::Place { .. }
             | ThreadCmd::MakeRoom => {
@@ -2176,14 +2191,22 @@ impl ThreadActor {
         self.take_back_yes()?;
         // The agent works by itself while its next message waits in line: the
         // message goes, and what ends the turn is the agent's end.
-        if self.turn_started
-            && self.session.is_some()
-            && let Some(said) = self.held.take()
-        {
+        if self.turn_started && self.session.is_some() && self.held.is_some() {
+            if self.back_in_line_unread()
+                && let Err(err) = self.save_queue()
+            {
+                // It is written down with the next change of the line.
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "keep what wasn't read");
+            }
             self.pending_start = None;
-            self.waited(said, STOPPED_IN_LINE);
+            // However that ends, which may be just now, the turn is stopped.
+            self.is_stopped = true;
+            if let Some(said) = self.held.take() {
+                self.waited(said, STOPPED_IN_LINE);
+            }
         }
         if self.pending_start.is_some() {
+            self.goes_back = self.back_in_line_unread();
             // The prompt never reached the agent; just end the turn.
             self.pending_start = None;
             self.stop_setup();
@@ -2198,7 +2221,7 @@ impl ThreadActor {
                 .map(|_| Response::Ok);
         }
         if let (Some(s), Some(_)) = (&self.session, &self.turn) {
-            self.is_stopped = self.after_compact.is_some();
+            self.is_stopped |= self.after_compact.is_some();
             let _ = s.commands.send(SessionCommand::Interrupt);
             return Ok(Response::Ok);
         }
@@ -3397,20 +3420,33 @@ impl ThreadActor {
         self.set_up(turn)
     }
 
+    /// Whether the turn that waited in line may begin.
+    fn may_go_now(&self) -> bool {
+        // (One that was stopped meanwhile has no place any more. While the
+        // agent does something by itself, it waits for the end of that.)
+        self.held.is_some()
+            && !self.turn_started
+            && self.place.as_ref().is_some_and(crate::turns::Place::may_go)
+    }
+
+    /// Whether that turn has to start the agent again: with another key, or
+    /// another effort. If it still has something to do, that comes later.
+    fn goes_to_a_new_one(&self) -> bool {
+        self.may_go_now() && (self.rests_soon || self.restart_session) && self.has_nothing_to_do()
+    }
+
     /// The turn's place in line has come.
     fn goes_now(&mut self) {
-        // (One that was stopped meanwhile has no place any more.)
-        if !self.place.as_ref().is_some_and(crate::turns::Place::may_go) {
-            return;
-        }
-        // The agent began something by itself meanwhile: once that is over.
-        if self.turn_started && self.held.is_some() {
+        if !self.may_go_now() {
             return;
         }
         let Some(said) = self.held.take() else {
             return;
         };
         self.waited(said, "Waited for memory to free up");
+        if let Err(err) = self.mark_again() {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "look whether a message may be answered");
+        }
         // Its project was put away, or it may do more by now.
         if self.holds_prompt() {
             return;
@@ -3423,11 +3459,96 @@ impl ThreadActor {
         }
     }
 
+    /// Whether agents outside the project are answered without a question is
+    /// the person's setting as it is when their message goes, not as it was
+    /// when that got in line.
+    fn mark_again(&mut self) -> CoreResult<()> {
+        let (mut events, mut texts) = (Vec::new(), Vec::new());
+        for (mut item, mut message) in self.messages_of_turn()? {
+            let was = message.from.clone();
+            self.core.mark_whether_it_may_answer(message.from.as_mut());
+            texts.push(self.core.delivered(message.from.as_ref(), &message.text));
+            if message.from != was
+                && let ItemBody::UserMessage { from, .. } = &mut item.body
+            {
+                *from = message.from;
+                item.updated_at_ms = now_ms();
+                events.push(Event::ItemUpserted { item });
+            }
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        if let Some((prompt, _)) = self.after_compact.as_mut().or(self.pending_start.as_mut()) {
+            *prompt = texts.join("\n\n");
+        }
+        self.core.commit(events).map(|_| ())
+    }
+
+    /// The messages that the turn began with, as they were written.
+    fn messages_of_turn(&self) -> CoreResult<Vec<(Item, Outgoing)>> {
+        let Some(turn) = &self.turn else {
+            return Ok(Vec::new());
+        };
+        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
+        let its = items
+            .into_iter()
+            .filter(|item| item.turn_id.as_ref() == Some(&turn.id) && item.parent_id.is_none());
+        let messages = its.filter_map(|item| match &item.body {
+            ItemBody::UserMessage {
+                text,
+                attachments,
+                from,
+            } => {
+                let message = Outgoing {
+                    from: from.clone(),
+                    most: turn.most.clone(),
+                    ..Outgoing::typed(text.clone(), attachments.clone())
+                };
+                Some((item, message))
+            }
+            _ => None,
+        });
+        Ok(messages.collect())
+    }
+
+    /// What agents and Aere wrote to a coordinator that is stopped before it
+    /// got it is back in line: nobody writes it again. It waits there until
+    /// the person writes, like all that is written to a stopped one. Whether
+    /// there was any.
+    fn back_in_line_unread(&mut self) -> bool {
+        if !self.thread.is_coordinator() {
+            return false;
+        }
+        let messages = self.messages_of_turn().unwrap_or_else(|err| {
+            tracing::error!(thread = %self.thread.id, err = %err.message, "keep what wasn't read");
+            Vec::new()
+        });
+        // (What only has it go on is what they stopped.)
+        let goes_on = |m: &Outgoing| [CARRY_ON, projects::CUT_OFF].contains(&&*m.text);
+        let messages = messages.into_iter().map(|(_, message)| message);
+        let unread: Vec<_> = (messages.filter(|m| !goes_on(m)))
+            .map(|message| self.queued(message))
+            .filter(|message| !projects::is_their_word(message))
+            .collect();
+        let is_any = !unread.is_empty();
+        self.queue.splice(0..0, unread);
+        is_any
+    }
+
     /// What the agent did by itself while its next message waits in line has
-    /// ended, or its process has. What was asked in it isn't answered any
-    /// more: another turn's or process' question may have the same name.
+    /// ended, or its process has.
     fn own_turn_is_over(&mut self) {
         self.turn_started = false;
+        self.close_what_it_asked();
+        if let Some(me) = self.self_tx.upgrade() {
+            let _ = me.send(ThreadCmd::Go);
+        }
+    }
+
+    /// What was asked ahead of the message that the turn is for isn't answered
+    /// any more: another turn's or process' question may have the same name.
+    fn close_what_it_asked(&mut self) {
         let events = self.expire_requests().and_then(|mut events| {
             if self.handovers == 0 && self.thread.status == ThreadStatus::WaitingApproval {
                 self.thread.status = ThreadStatus::Running;
@@ -3440,7 +3561,6 @@ impl ThreadActor {
         if let Err(err) = events {
             tracing::error!(thread = %self.thread.id, err = %err.message, "expire what was asked");
         }
-        self.goes_now();
     }
 
     /// Says once that the turn waits for memory, if it does. (Else it goes in
@@ -5625,6 +5745,11 @@ impl ThreadActor {
         if self.held.is_some() {
             // Its turn hasn't begun: it gets a new process.
             self.own_turn_is_over();
+        } else if self.turn.is_some() && self.is_stopped {
+            if let Err(err) = self.finish_turn(TurnStatus::Interrupted, None, None) {
+                tracing::error!(%err, "failed to record session loss");
+            }
+            self.left_open.clear();
         } else if self.turn.is_some() {
             let mut msg = match code {
                 Some(c) => format!("The agent process exited unexpectedly (code {c})."),

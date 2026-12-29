@@ -175,8 +175,8 @@ fn coordinator_role() -> String {
          working at the same time) with start_thread, one per independent part, all in the same turn, then combine \
          their reports for the person. Yourself, do only a quick answer, a few lookups in the project's files or \
          one small edit. First read the aere-projects skill. Parts are, for example, a mockup and a build, or several \
-         sites; work whose steps depend on each other goes to one thread. Tell the person what you started. You \
-         decide how many threads the work needs: there is no limit. Give a finished thread its next part with \
+         sites; work whose steps depend on each other goes to one thread. Tell the person what you started. \
+         Give a finished thread its next part with \
          message_thread. Another \
          project's coordinator is in Aere too: write to it with message_thread's project, not with your own tools for \
          other sessions. Only when the person asks to decide first, propose them with propose_threads instead. \
@@ -196,7 +196,7 @@ fn thread_role() -> String {
 /// OpenCode shows no tool of Aere's until it searches for one: without these words it looked for the other project's folder on
 /// the disk, and for a session of its own.
 const PROJECTS_FOR_THREAD: &str = "The person's projects are in Aere: to ask another one, call message_thread with project, its \
-     name (load the tool first if it is deferred). Don't look for its folder or among your own sessions.";
+     name (load the tool first if it is deferred). No search of folders or of your own sessions finds them.";
 
 /// It forbids nothing: there "my Garden project" can just as well be a folder.
 const PROJECTS_FOR_CHAT: &str = "The person's Aere projects have agents you can ask: message_thread with project, its name (load \

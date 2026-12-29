@@ -170,7 +170,7 @@ impl Core {
         let mut there = coordinator();
         if !there.as_ref().is_some_and(Thread::is_started) {
             // Until it has its first message nobody else starts or deletes it.
-            let _opening = self.projects.opening.lock().await;
+            let _opening = self.projects.opening(&other.id).await;
             there = coordinator();
             if !there.as_ref().is_some_and(Thread::is_started) {
                 return self.write_to_first(caller, there, &other, text).await;
