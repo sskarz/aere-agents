@@ -572,10 +572,7 @@ impl AskForm {
 
         // Top line: who asks (or the questions, as tabs) and where we are.
         let asks = (self.on_card_of.as_ref()).and_then(|_| {
-            self.store
-                .read(cx)
-                .workspace
-                .thread(&self.request.thread_id)
+            self.store.read(cx).known(&self.request.thread_id)
         });
         let mut top = h_flex()
             .gap_1()
@@ -584,7 +581,7 @@ impl AskForm {
             .min_w_0()
             .child(match asks {
                 Some(thread) => div().flex_none().mr_1().child(crate::brand::agent_logo(
-                    thread.harness.as_str(),
+                    &thread.harness,
                     px(17.),
                     p,
                 )),

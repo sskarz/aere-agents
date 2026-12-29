@@ -30,6 +30,10 @@ const FOLDED_HEIGHT: f32 = 240.;
 /// `file://…`, or a path relative to the thread's folder. `None` for web
 /// addresses and data URLs.
 pub(crate) fn local_image_path(raw: &str, cwd: &str) -> Option<std::path::PathBuf> {
+    // What a chat on another machine names isn't here, whatever is called the same here.
+    if cwd.starts_with(crate::workspace::machines::CWD_THERE) {
+        return None;
+    }
     if raw.contains("://") && !raw.starts_with("file://") || raw.starts_with("data:") {
         return None;
     }
@@ -1237,21 +1241,25 @@ fn render_news(
     if *from == MessageFrom::Updates {
         return crate::project::cards::caught_up(thread, state, item, text, p);
     }
+    let store_now = store.read(cx);
     let sender = match from {
         MessageFrom::Thread { number } => {
-            let threads = &store.read(cx).workspace.threads;
+            let threads = &store_now.workspace.threads;
             sender(threads, &model.thread.project_id, *number)
+                .map(|t| t.id.clone())
+                .or_else(|| store_now.numbered_there(&item.thread_id, *number))
         }
         _ => None,
     };
-    let title = sender.map(|t| command_text::words_on_a_line(&t.title, 200));
+    let known = sender.as_ref().and_then(|id| store_now.known(id));
+    let title = known.as_ref().map(|t| command_text::words_on_a_line(&t.title, 200));
     let title = title.map(|title| title.trim().to_owned());
     let title = title.filter(|t| !t.is_empty());
     let title = title.map_or_else(|| written_by(from), SharedString::from);
     let who = Who {
         name: format!("{title}:").into(),
-        opens: sender.map(|t| t.id.clone()),
-        cwd: sender.map(|t| t.cwd.clone()),
+        opens: sender,
+        cwd: known.and_then(|t| t.cwd),
     };
     news_line(thread, store, state, model, item, who, text, p)
 }
@@ -4255,8 +4263,9 @@ fn render_turn_footer(
             .map(crate::workspace::pretty_model)
             .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned())
     });
-    // (A project has one coordinator.)
-    let may_fork = idle && !model.thread.is_coordinator();
+    // (A project has one coordinator, and what is on another machine isn't continued here.)
+    let is_there = model.thread.id.is_there().is_some();
+    let may_fork = idle && !model.thread.is_coordinator() && !is_there;
     let fork = may_fork.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();

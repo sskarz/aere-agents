@@ -1075,6 +1075,8 @@ pub struct AppStore {
     pub browser_setup: crate::browser_setup::BrowserState,
     pub(crate) agent_setups: crate::agent_setup::Setups,
     pub(crate) machines: crate::settings::machines::Machines,
+    /// What is on the person's other machines.
+    pub(crate) other_machines: crate::workspace::machines::OtherMachines,
     /// Blank threads left for another folder, or made for a move that didn't
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
@@ -1320,6 +1322,7 @@ impl AppStore {
             browser_setup: Default::default(),
             agent_setups: Default::default(),
             machines: Default::default(),
+            other_machines: Default::default(),
             set_aside: set_aside.into_iter().collect(),
             automations_open: false,
             requests_on_screen: Default::default(),
@@ -1485,6 +1488,7 @@ impl AppStore {
         self.browser_after_reconnect(cx);
         self.follow_agent_setups();
         self.follow_machines();
+        self.follow_other_machines();
         self.models_loading.clear();
         // Let the workspace and selected thread paint first before kicking off
         // CLI probes and model queries (each spawns agent subprocesses).
@@ -2090,6 +2094,9 @@ impl AppStore {
     }
 
     fn on_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
+        let Some(event) = self.on_other_machines(event, cx) else {
+            return;
+        };
         match event {
             ClientEvent::Snapshot { sub_id, snapshot } => {
                 if let Snapshot::AgentSetup { agents } = snapshot {
@@ -2142,6 +2149,7 @@ impl AppStore {
                     self.refresh_badge();
                     // Reopen the most recently active thread on launch.
                     if self.selected.is_none()
+                        && self.other_machines.open().is_none()
                         && let Some(first) = self
                             .workspace
                             .threads
@@ -2514,6 +2522,10 @@ impl AppStore {
     }
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if id.is_there().is_some() {
+            return self.open_there(&id, cx);
+        }
+        self.leave_place(cx);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         // Somewhere else than where it was going: it stays where it is.
         if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
@@ -2685,6 +2697,13 @@ impl AppStore {
         self.layout.iter().flatten().cloned().collect()
     }
 
+    /// Nothing of this computer's is on the screen: what is open is on another one.
+    pub(crate) fn leave_selected(&mut self) {
+        self.selected = None;
+        self.layout.clear();
+        self.next_in_new_pane = false;
+    }
+
     /// Take `thread` out of the layout (dropping a column left empty).
     fn take_pane(&mut self, thread: &ThreadId) -> Option<(usize, usize)> {
         let (c, r) = self.pane_at(thread)?;
@@ -2816,6 +2835,10 @@ impl AppStore {
     }
 
     pub fn open_file(&mut self, thread_id: ThreadId, rel_path: String, cx: &mut Context<Self>) {
+        // Its files aren't here.
+        if thread_id.is_there().is_some() {
+            return;
+        }
         cx.emit(StoreEvent::OpenFile {
             thread_id,
             rel_path,
@@ -3252,6 +3275,9 @@ impl AppStore {
         crate::items::built::one(&thread_id, "answer");
         let now = cx.background_executor().now();
         self.requests_just_came.borrow_mut().start_over(now);
+        if thread_id.is_there().is_some() {
+            return self.press_there(&project_id, &thread_id, &request_id, press, cx, not_taken);
+        }
         let request = Request::PressCard {
             project_id,
             thread_id,
@@ -4622,6 +4648,18 @@ pub struct ThreadState {
 const OLDER_WITHIN_ROWS: usize = 8;
 
 impl ThreadState {
+    /// A chat on another machine: nothing it names is a file here.
+    pub(crate) fn of_another_machine(
+        id: ThreadId,
+        store: WeakEntity<AppStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            elsewhere: true,
+            ..Self::new(id, store, cx)
+        }
+    }
+
     fn new(id: ThreadId, store: WeakEntity<AppStore>, cx: &mut Context<Self>) -> Self {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         // Near the top of what is here: the turns before come in.
@@ -5496,7 +5534,7 @@ impl ThreadState {
         });
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         let Some(model) = ThreadModel::from_snapshot(snapshot) else {
             return;
         };
@@ -5578,7 +5616,7 @@ impl ThreadState {
         cx.notify();
     }
 
-    fn apply_event(&mut self, env: &loft_protocol::EventEnvelope, cx: &mut Context<Self>) {
+    pub(crate) fn apply_event(&mut self, env: &loft_protocol::EventEnvelope, cx: &mut Context<Self>) {
         let Some(model) = self.model.as_mut() else {
             return;
         };
@@ -5628,7 +5666,7 @@ impl ThreadState {
         cx.notify();
     }
 
-    fn apply_delta(&mut self, delta: &Delta, cx: &mut Context<Self>) {
+    pub(crate) fn apply_delta(&mut self, delta: &Delta, cx: &mut Context<Self>) {
         let Some(model) = self.model.as_mut() else {
             return;
         };
@@ -5837,7 +5875,7 @@ impl ThreadState {
     fn ask_which_are_files(&mut self, id: &ItemId, text: &str, cx: &mut Context<Self>) {
         // (Not the store's to say here: it may be mid-update, with this
         // thread inside it.)
-        if !self.elsewhere {
+        if !self.elsewhere || self.id.is_there().is_some() {
             return;
         }
         let Some(cwd) = self.model.as_ref().map(|m| m.thread.cwd.clone()) else {

@@ -16,7 +16,7 @@ pub(super) fn is_mac(kind: &str) -> bool {
     !matches!(kind, "linux" | "windows")
 }
 
-fn noun(kind: &str) -> &'static str {
+pub(super) fn noun(kind: &str) -> &'static str {
     if is_mac(kind) { "Mac" } else { "computer" }
 }
 

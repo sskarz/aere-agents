@@ -308,7 +308,7 @@ fn words(state: &ThreadState) -> HashMap<ThreadId, Word> {
         let ItemBody::Card { card, .. } = &item.body else {
             continue;
         };
-        if let Some(asks) = Asks::read(card) {
+        if let Some(asks) = Asks::of(item) {
             let word = words.entry(asks.thread).or_default();
             if asks.answer.is_none() {
                 word.wants = Some(Wants::words(&asks.wants));
