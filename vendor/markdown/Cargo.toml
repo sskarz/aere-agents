@@ -1,0 +1,63 @@
+# From crates.io, changed for Aere Agents: see AERE.md.
+[package]
+edition = "2018"
+rust-version = "1.65"
+name = "markdown"
+version = "1.0.0"
+authors = ["Titus Wormer <tituswormer@gmail.com>"]
+build = false
+include = [
+    "src/",
+    "license",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "CommonMark compliant markdown parser in Rust with ASTs and extensions"
+homepage = "https://github.com/wooorm/markdown-rs"
+readme = "README.md"
+keywords = [
+    "commonmark",
+    "markdown",
+    "parse",
+    "render",
+    "tokenize",
+]
+categories = [
+    "compilers",
+    "encoding",
+    "parser-implementations",
+    "parsing",
+    "text-processing",
+]
+license = "MIT"
+repository = "https://github.com/wooorm/markdown-rs"
+
+[features]
+default = []
+json = ["serde"]
+log = ["dep:log"]
+serde = ["dep:serde"]
+
+[lib]
+name = "markdown"
+path = "src/lib.rs"
+
+[dependencies.log]
+version = "0.4"
+optional = true
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+optional = true
+
+[dependencies.unicode-id]
+version = "0.3"
+features = ["no_std"]
+
+[[test]]
+name = "aere"
+path = "tests/aere.rs"

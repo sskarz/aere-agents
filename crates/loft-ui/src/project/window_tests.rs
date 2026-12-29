@@ -518,7 +518,8 @@ fn threads_and_pull_requests_in_an_answer_are_links(cx: &mut TestAppContext) {
     app.draws();
     assert!(app.sees("mark named/thread-needs-you.svg"));
     app.clicks("mark named/thread-needs-you.svg");
-    assert_eq!(app.selected(), Some(id(HELPER)));
+    // Beside the chat, as from everywhere else in it.
+    assert_eq!(app.beside(), Some(id(HELPER)));
 }
 
 #[gpui::test]

@@ -259,3 +259,58 @@ fn a_picture_in_html_gets_its_room(cx: &mut TestAppContext) {
     );
     assert!(page >= line + 44., "{line} {page}");
 }
+
+/// While an answer is written, its pictures come as each of them is whole, and the last one with its end.
+#[gpui::test]
+fn pictures_come_while_the_answer_is_written(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let asked = app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    app.writes_this("chat", &["\n\n![Mi", "ne](/work/", "a.png)", "\n\nAnd"]);
+    app.draws();
+    assert_eq!(sorted(&asked), [(FILE.to_owned(), false)]);
+    app.writes_this("chat", &[" more.\n\n![Go", "ne](/work/gone.png)"]);
+    app.draws();
+    assert_eq!(sorted(&asked), []);
+    let last = app.state("chat").read_with(app.cx, |state, _| {
+        let last = state.model.as_ref().unwrap().items.last().unwrap();
+        assert!(state.media.growing.contains_key(&last.id));
+        last.clone()
+    });
+    let ItemBody::AssistantMessage { text } = &last.body else {
+        unreachable!()
+    };
+    app.has_said("chat", last.id.as_str(), text);
+    assert_eq!(sorted(&asked), [(GONE.to_owned(), false)]);
+    let growing = |state: &ThreadState, _: &App| state.media.growing.len();
+    assert_eq!(app.state("chat").read_with(app.cx, growing), 0);
+}
+
+/// One that is long and all of one block comes in parts while it is written. All of it is there when it ends, or is another.
+#[gpui::test]
+fn a_long_answer_is_whole_when_it_ends(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.finds_media();
+    app.gets("chat", 3);
+    app.opens("chat");
+    let list = "- one ![Mine](/work/a.png)\n".repeat(800);
+    app.writes_this("chat", &["\n\n", &list, "- the last word"]);
+    let state = app.state("chat");
+    let last = state.read_with(app.cx, |state, _| {
+        state.model.as_ref().unwrap().items.last().unwrap().clone()
+    });
+    let shows = |app: &mut Shown| {
+        app.draws();
+        state.read_with(app.cx, |state, cx| {
+            let shown = state.markdown[&last.id].read(cx).rendered_text();
+            shown.as_str().contains("the last word")
+        })
+    };
+    assert!(!shows(&mut app), "it isn't read for these few words");
+    let ItemBody::AssistantMessage { text } = &last.body else {
+        unreachable!()
+    };
+    app.has_said("chat", last.id.as_str(), text);
+    assert!(shows(&mut app));
+}

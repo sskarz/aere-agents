@@ -236,7 +236,7 @@ fn write_executable(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 /// Slash commands per (harness, folder), with when they were asked.
 type CommandCache =
-    HashMap<(String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
+    HashMap<(String, String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
 
 pub struct CoreOptions {
     /// Initial environment; callers inside `Core` must read [`Core::env`] or
@@ -374,6 +374,9 @@ pub struct Core {
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
+    /// Held while a folder's project is looked for and made, or two that ask
+    /// at once would get two.
+    finding_projects: Mutex<()>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -672,6 +675,7 @@ impl Core {
             places: opts.paths.as_ref().map(project_context::Places::of),
             servers: Default::default(),
             starting_threads: Mutex::default(),
+            finding_projects: Mutex::default(),
             deleting: Default::default(),
             shelf: Default::default(),
             earlier: Default::default(),
@@ -798,6 +802,15 @@ impl Core {
     /// thread works on ([`Core::works_on`]).
     pub(crate) fn setup_approved(&self, works_on: &str, cmd: &str) -> bool {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
+        approved.get(works_on).is_some_and(|c| c == cmd)
+    }
+
+    /// `approved` with what was saved.
+    fn saved_setups<'a>(
+        &self,
+        approved: &'a mut HashMap<String, String>,
+    ) -> &'a mut HashMap<String, String> {
         if approved.is_empty()
             && let Some(file) = self.setup_approvals_file()
             && let Ok(text) = std::fs::read_to_string(file)
@@ -805,20 +818,25 @@ impl Core {
         {
             *approved = saved;
         }
-        approved.get(works_on).is_some_and(|c| c == cmd)
+        approved
+    }
+
+    fn save_setups(&self, approved: &HashMap<String, String>) {
+        if let Some(file) = self.setup_approvals_file()
+            && let Ok(json) = serde_json::to_vec_pretty(approved)
+            && let Err(err) = loft_config::replace_private(&file, &json)
+        {
+            tracing::warn!(%err, "couldn't save the setup commands' approvals");
+        }
     }
 
     /// Remember that the user allowed `cmd` as the setup there (until the
     /// project's config names another command).
     pub(crate) fn approve_setup(&self, works_on: &str, cmd: &str) {
         let mut approved = lock(&self.setup_approved);
+        let approved = self.saved_setups(&mut approved);
         approved.insert(works_on.to_owned(), cmd.to_owned());
-        if let Some(file) = self.setup_approvals_file()
-            && let Ok(json) = serde_json::to_vec_pretty(&*approved)
-            && let Err(err) = loft_config::replace_private(&file, &json)
-        {
-            tracing::warn!(%err, "couldn't save the setup command's approval");
-        }
+        self.save_setups(approved);
     }
 
     pub(crate) fn take_pending_note(&self, thread: &ThreadId) -> Option<(String, String)> {
@@ -1502,18 +1520,19 @@ impl Core {
         Ok((modes::Picked::by_id(&mode), thread.harness))
     }
 
-    /// Slash commands a live session reported for `(harness, cwd)`.
+    /// Slash commands a live session of `thread` reported.
     pub(crate) fn set_commands(
         &self,
-        harness: &HarnessId,
-        cwd: &str,
+        thread: &Thread,
         commands: Vec<loft_protocol::SlashCommandInfo>,
     ) {
         if !commands.is_empty() {
-            lock(&self.commands).insert(
-                (harness.as_str().to_owned(), cwd.to_owned()),
-                (std::time::Instant::now(), commands),
+            let key = (
+                thread.harness.as_str().to_owned(),
+                thread.cwd.clone(),
+                self.works_on(thread),
             );
+            lock(&self.commands).insert(key, (std::time::Instant::now(), commands));
         }
     }
 
@@ -1675,16 +1694,17 @@ impl Core {
         if models.is_empty() {
             return Ok(cached.unwrap_or_default());
         }
-        if pays_by_model {
-            // As it was said last, until it is asked again.
-            self.who_pays.say(harness, &mut models);
-        } else {
+        if !pays_by_model {
             for m in &mut models {
                 m.pay = (m.pay.take()).map(|pay| self.with_source(harness, pay));
             }
         }
         let (had, is_new) = {
             let mut all = lock(&self.models);
+            if pays_by_model {
+                // As it was said last, until it is asked again.
+                self.who_pays.say(harness, &mut models);
+            }
             let is_new = self.who_pays.changed(harness) == before;
             if is_new {
                 lock(&self.models_listed).insert(harness.as_str().to_owned());
@@ -1703,15 +1723,27 @@ impl Core {
         Ok(models)
     }
 
-    /// The commands `harness` offers in `cwd` (asked without a session;
-    /// kept for a few minutes, as skills can change on disk).
+    /// The commands `harness` offers in `cwd` to `thread`, if it works there
+    /// (asked without a session; kept for a few minutes, as skills can change
+    /// on disk).
     async fn list_commands(
         self: &Arc<Self>,
         harness: &HarnessId,
         cwd: String,
+        thread: Option<ThreadId>,
     ) -> CoreResult<Response> {
         const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let key = (harness.as_str().to_owned(), cwd.clone());
+        let thread = match thread {
+            Some(id) => self.with_store(|s| s.thread(&id))?,
+            None => None,
+        };
+        let thread = thread.filter(|thread| thread.cwd == cwd);
+        let works_on = thread.map(|thread| self.works_on(&thread));
+        let key = (
+            harness.as_str().to_owned(),
+            cwd.clone(),
+            works_on.clone().unwrap_or_default(),
+        );
         if let Some((at, commands)) = lock(&self.commands).get(&key)
             && at.elapsed() < FRESH_FOR
         {
@@ -1731,7 +1763,8 @@ impl Core {
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
         let core = self.clone();
-        let list = move || match core.project_files_unasked(&*h, cwd.as_ref()) {
+        let list = move || match core.project_files_unasked(&*h, cwd.as_ref(), works_on.as_deref())
+        {
             Some(files) => h.list_commands(&env, binary, &cwd, files),
             None => Ok(Vec::new()),
         };
@@ -1910,6 +1943,7 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         self.give_old_projects_folders()?;
+        self.take_kits_folders()?;
         Ok(recovered_turns)
     }
 
@@ -2408,8 +2442,9 @@ impl Core {
                 harness,
                 id,
                 hidden,
+                at_agent,
             } => {
-                self.hide_earlier_chat(&harness, id, hidden)?;
+                self.hide_earlier_chat(harness, id, hidden, at_agent)?;
                 Ok(Response::Ok)
             }
             // (Together, and boxed: each arm here takes room on the stack of
@@ -3216,7 +3251,11 @@ impl Core {
             }
             Request::ReloadConfig => self.reload_config(),
             Request::ListModels { harness, refresh } => self.list_models(&harness, refresh).await,
-            Request::ListCommands { harness, cwd } => self.list_commands(&harness, cwd).await,
+            Request::ListCommands {
+                harness,
+                cwd,
+                thread_id,
+            } => self.list_commands(&harness, cwd, thread_id).await,
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,
             Request::SetUpAgent { harness, action } => self.set_up_agent(&harness, action).await,
@@ -3613,9 +3652,9 @@ impl Core {
             return;
         };
         let path = path.to_string_lossy();
-        let there = self.with_store(|s| {
-            let there = s.project_by_path_even_aside(&path)?;
-            Ok(there.filter(|it| s.project(&it.id).is_ok_and(|seen| seen.is_none())))
+        let there = self.with_store(|s| match s.project_by_path(&path)? {
+            Some(_) => Ok(None),
+            None => s.project_by_path_even_aside(&path),
         });
         if let Ok(Some(project)) = there {
             self.finish_deletions(&project.id, None).await;
@@ -3641,6 +3680,8 @@ impl Core {
                 .into_owned(),
             false => self.picked(&path)?,
         };
+        let is_git = !is_chats && named_projects::is_git(&root_path);
+        let _alone = lock(&self.finding_projects);
         // One that is put away stays so: the folder gets a new one.
         let there = self.with_store(|s| s.projects())?;
         let mut there = there
@@ -3649,7 +3690,6 @@ impl Core {
         if let Some(project) = there.next() {
             return Ok((project, false));
         }
-        let is_git = !is_chats && named_projects::is_git(&root_path);
         let folder = loft_protocol::WorkFolder {
             path: root_path.clone(),
             own_copy: is_git && (own_copy || self.config().worktrees.mode == "worktree"),
@@ -3670,14 +3710,9 @@ impl Core {
             is_muted: false,
             id,
         };
-        let added = self.commit(vec![Event::ProjectAdded {
+        self.commit(vec![Event::ProjectAdded {
             project: project.clone(),
-        }]);
-        if let Err(err) = added {
-            // Asked for twice at once: the other one was first.
-            let there = self.with_store(|s| s.project_by_path(&project.root_path))?;
-            return there.map(|project| (project, false)).ok_or(err);
-        }
+        }])?;
         Ok((project, true))
     }
 

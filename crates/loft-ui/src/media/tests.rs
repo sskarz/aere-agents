@@ -1,5 +1,5 @@
 // Changed for Aere Agents: new here.
-use super::text::read;
+use super::text::{Growing, is_too_much, read};
 use super::*;
 
 /// The Markdown with its comments as `{words|address}`.
@@ -115,6 +115,13 @@ fn pictures_stand_under_their_text() {
         ("**Before: ![a](1)**", "**Before:**\n{a|1}\n"),
         ("So **![a](1) it** is", "So **it** is\n{a|1}\n"),
         ("A ![a](1) *b*", "A *b*\n{a|1}\n"),
+        ("![a](1) <me@example.com>", "<me@example.com>\n\n{a|1}\n"),
+        ("Code `a\n![x](y)` ![b](2)", "Code `a\n![x](y)`\n{b|2}\n"),
+        ("Code `a\nb` ![b](2) `c`", "Code `a\nb` `c`\n{b|2}\n"),
+        (
+            "> Code `a\n> ![x](y)` ![b](2)",
+            "> Code `a\n> ![x](y)`\n> {b|2}\n",
+        ),
         // No words are lost with an address that isn't one.
         (
             "![x](<a.png> is broken, see (this) ok",
@@ -250,13 +257,199 @@ fn there_is_a_most() {
     let (left, comment) = made.split_once('\n').unwrap();
     assert_eq!(read(comment).unwrap().1.len(), 40);
     assert_eq!(left.matches("!\\[a](1)").count(), 10);
-    // Many that never close are given up on.
-    let open = "![".repeat(200_000);
-    let begun = std::time::Instant::now();
-    let _ = set_apart(&open);
-    assert!(begun.elapsed() < Duration::from_secs(20));
     let long = format!("![{}](1)", "w".repeat(1_000));
     assert_eq!(read(&set_apart(&long)).unwrap().1[0].words.len(), 300);
+}
+
+/// Text made to hold the window: just under what is still read, and over it.
+#[test]
+fn hostile_text_is_read_soon_or_left_as_it_is() {
+    let took = |text: &str| {
+        let begun = std::time::Instant::now();
+        set_apart(text);
+        begun.elapsed()
+    };
+    // Measured by an answer that somebody could write, so that a slow computer counts for both.
+    let usual =
+        "Some **words**, `code` and [a link](https://a.com).\n\n- one\n- two\n\n".repeat(700);
+    let usual = format!("![a](1)\n\n{usual}");
+    let usual = (0..3).map(|_| took(&usual)).max().unwrap();
+    for (start, part, under) in [
+        ("", "![", 1_900),
+        ("", "[", 1_900),
+        ("", "[a](", 1_900),
+        ("", "*a*", 2_900),
+        ("", "a~ ", 950),
+        ("", "a~~~", 950),
+        ("", "``\\", 950),
+        ("", "$$\\", 950),
+        ("", "_www.a_", 450),
+        ("", "<!-- ", 180),
+        ("", "<? ", 180),
+        ("", "a\n", 5_500),
+        ("", "\n", 5_500),
+        ("", "a\r", 5_500),
+        ("", "a\n\n", 2_700),
+        ("", "> ", 31),
+        ("", "- ", 31),
+        ("", "1. ", 31),
+        // Few lines of many cells, and many of few.
+        ("|a|a|\n|-|-|\n", "|a", 5_500),
+        ("|a|a|\n|-|-|\n", "|a|a|\n", 1_700),
+        ("", "|a|\n|-|\n|a|\n\n", 750),
+    ] {
+        let text = |many: usize| format!("![a](1)\n\n{start}{}![b](2)", part.repeat(many));
+        assert!(!is_too_much(&text(under)), "{part:?}");
+        let over = text(under * 3 / 2);
+        assert!(is_too_much(&over), "{part:?}");
+        assert_eq!(set_apart(&over), over.replace("![", "!\\["), "{part:?}");
+        // (It is about as long. Without a limit it would be hundreds of times.)
+        let is_soon = (0..5).any(|_| took(&text(under)) < usual * 20);
+        assert!(is_soon, "{part:?}");
+    }
+}
+
+/// Code takes the parser no time, however long it is and whatever is in it, and it is copied as it stands there.
+#[test]
+fn code_takes_no_answer_its_pictures() {
+    let code = "    let snake_case_name = vec![a_b[0], *c_d]; // ~ | ![x](y)\n".repeat(7_000);
+    for (before, after) in [
+        ("```rust\n", "```\n"),
+        ("~~~~\n```\n", "~~~~\n"),
+        ("1. a\n   ```\n", "   ```\n"),
+    ] {
+        let text = |more: &str| format!("![a](1)\n\n{before}{code}{after}{more}\n![b](2)\n");
+        let made = set_apart(&text("")).into_owned();
+        assert!(made.contains(&code), "{before:?}");
+        assert_eq!(made.lines().filter_map(read).count(), 2, "{before:?}");
+        // Nor is a backslash written into it where the rest is too much.
+        let made = set_apart(&text(&"[".repeat(3_000))).into_owned();
+        assert!(made.contains(&code) && made.starts_with("!\\[a](1)"));
+        assert!(made.ends_with("!\\[b](2)\n"));
+    }
+    // What only looks like code, or ends sooner, is counted.
+    let slow = "[".repeat(3_000);
+    for not in [
+        format!("a\n    ```\n{slow}"),
+        format!("<!-- a\n```\n-->\n{slow}"),
+        format!("<div>\n```\n\n{slow}"),
+        format!("- a\n  ```\n{slow}"),
+        format!("- ```\n  ```\n{slow}"),
+        format!("$$\n```\n$$\n{slow}"),
+        format!("```\na\n```\n{slow}"),
+        format!("``` `a`\n{slow}"),
+    ] {
+        assert!(is_too_much(&not), "{:?}", &not[..20]);
+    }
+    assert!(!is_too_much(&format!("```\n{slow}")));
+}
+
+/// An answer comes word by word: what is shown goes on where it was, only its last block is read again, and at the end it is what it is when
+/// read whole.
+#[test]
+fn an_answer_that_is_written_goes_on() {
+    let text = "Two pictures: ![a](1) and **![b](2) this**.\n\n![c](3)\n\n- one ![d](4)\n- ![e](5)\n- three\n\n> said ![f](6)\n\n\
+        | a | b |\n|---|---|\n| ![g](7) | c |\n\n```\n![x](y)\n```\nEnd `![x\n](y)` ![h](8)\n\n";
+    let (mut growing, mut shown, mut replaced) = (Growing::default(), String::new(), 0);
+    for (at, c) in text.char_indices() {
+        let arrived = crate::items::arrived(&text[..at + c.len_utf8()]);
+        let now = growing.grows(arrived).unwrap().into_owned();
+        replaced += usize::from(!now.starts_with(&shown));
+        shown = now;
+    }
+    assert_eq!(shown, set_apart(text));
+    // (All of it anew only where a picture's text begins and ends.)
+    assert!(replaced <= 8 * 2, "{replaced}");
+    // What is settled isn't read again.
+    assert!(growing.last(text) < 30, "{}", growing.last(text));
+    // Another text begins anew.
+    assert_eq!(
+        growing.grows("![a](1)\n\n").unwrap(),
+        set_apart("![a](1)\n\n")
+    );
+
+    // After the last picture it comes as it is written, however long it gets, code with `![` in it too.
+    for tail in [
+        "A line of words.\n\n",
+        "A line of `vec![1]` in a block\nof two.\n\n",
+        "    vec![1];\n",
+    ] {
+        let start = match tail.starts_with(' ') {
+            true => "![a](1)\n\n```\n",
+            false => "![a](1)\n\n",
+        };
+        let text = format!("{start}{}", tail.repeat(40_000 / tail.len()));
+        let (mut growing, mut shown) = (Growing::default(), String::new());
+        for end in (start.len()..text.len()).step_by(97) {
+            let now = growing.grows(&text[..end]).expect(tail).into_owned();
+            // (Code that hasn't ended yet is no code.)
+            assert!(now.starts_with(&shown) || tail.contains('`'), "{tail:?}");
+            shown = now;
+        }
+        assert!(shown.len() > 39_000);
+    }
+
+    // One block that is long is read again now and then.
+    let list = "- one ![a](1)\n".repeat(3_000);
+    let mut growing = Growing::default();
+    let ends = (140..list.len()).step_by(140);
+    let read = ends.filter(|end| growing.grows(&list[..*end]).is_some());
+    assert!(read.count() < 160);
+    // Not so if it is another text, though it is about as long.
+    let mut growing = Growing::default();
+    assert!(growing.grows(&list).is_some());
+    assert!(growing.grows(&format!("{list}- ")).is_none());
+    let other = list.replace("one", "two") + "- ";
+    assert_eq!(
+        growing.grows(&other).unwrap().matches("- two").count(),
+        3_000
+    );
+}
+
+/// Whatever comes, and in whatever pieces: at its end it is what it is when read whole.
+#[test]
+fn random_answers_are_the_same_in_the_end() {
+    const BLOCKS: [&str; 24] = [
+        "- one ![a](1)",
+        "- ![b](2)",
+        "Text ![b](2) here",
+        "And **bold ![g](7)** `code` ![",
+        "```\nlet x = vec![1];\n\n![a](1)\n```",
+        "   ```\n   ![a](1)\n   ```",
+        "~~~",
+        "> said ![c](3)\n> and more",
+        "# Head ![d](4)",
+        "Head ![d](4)\n===",
+        "| a | b |\n|---|---|\n| ![e](5) | c |",
+        "  more of it",
+        "1. x ![f](6)\n2. y",
+        "`vec![1]\n![x](y)` and so",
+        "---",
+        "<img src=\"/a.png\">",
+        "<p>\n<img src=\"/a.png\">\n</p>",
+        "<!-- ![a](1)",
+        "![h](8)",
+        "![h](8) ![i](9)",
+        "[![i](9)](https://a.com)",
+        "- [ ] do ![j](10)",
+        "   - in ![k](11)",
+        "$$\n![a](1)\n$$",
+    ];
+    let mut seed = 11_u64;
+    let mut next = |most: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % most
+    };
+    for _ in 0..3_000 {
+        let blocks: Vec<_> = (0..7).map(|_| BLOCKS[next(BLOCKS.len())]).collect();
+        let text = blocks.join("\n\n");
+        let (mut growing, mut end) = (Growing::default(), 0);
+        while end < text.len() {
+            end = (end + 1 + next(16)).min(text.len());
+            growing.grows(&text[..end]);
+        }
+        assert_eq!(growing.read(&text), set_apart(&text), "{text:?}");
+    }
 }
 
 #[test]

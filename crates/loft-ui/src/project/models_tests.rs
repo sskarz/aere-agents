@@ -53,10 +53,14 @@ impl Shown<'_> {
     }
 
     fn shows_picker(&mut self, chat: &str) {
+        self.shows_list(chat, Menu::Model);
+    }
+
+    fn shows_list(&mut self, chat: &str, menu: Menu) {
         let (store, chat) = (self.store.clone(), id(chat));
         self.cx.update(|window, cx| {
             let picker = cx.new(|cx| ModelPicker::new(store, chat, window, cx));
-            picker.update(cx, |picker, cx| picker.opens(Menu::Model, window, cx));
+            picker.update(cx, |picker, cx| picker.opens(menu, window, cx));
             window.replace_root(cx, |window, cx| {
                 gpui_kit::component::Root::new(picker, window, cx)
             });
@@ -160,4 +164,31 @@ fn a_thread_with_a_model_of_its_own_takes_the_projects_again(cx: &mut TestAppCon
     of_thread(&mut app, true);
     app.clicks("Same as the project’s threads");
     assert_eq!(app.models_set(), [(id(HELPER), None)]);
+}
+
+/// What is picked for one thread of a project isn't how the agent's next chats think.
+#[gpui::test]
+fn how_hard_a_thread_thinks_is_only_its_own(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_made(Kept::default());
+    app.has_agents();
+    app.store.update(app.cx, |store, _| {
+        for model in store.models.get_mut(&agent("claude")).unwrap() {
+            model.efforts = vec!["low".into(), "high".into()];
+        }
+    });
+    app.gets(HELPER, 3);
+    app.state(HELPER).update(app.cx, |state, _| {
+        let more = json!({"harness": "claude", "model": "opus"});
+        state.model.as_mut().unwrap().thread = helper(more);
+    });
+    app.shows_list(HELPER, Menu::Thinking);
+    app.clicks("High");
+    app.cx.run_until_parked();
+    let sent = built::sent();
+    let is_set =
+        |r: &Request| matches!(r, Request::SetEffort { effort: Some(e), .. } if e == "high");
+    assert!(sent.iter().any(is_set), "{sent:?}");
+    let is_kept = |r: &Request| matches!(r, Request::ReloadConfig);
+    assert!(!sent.iter().any(is_kept), "{sent:?}");
 }

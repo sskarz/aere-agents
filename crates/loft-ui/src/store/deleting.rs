@@ -587,6 +587,8 @@ impl AppStore {
     }
 
     fn show_again(&mut self, was: Shown, cx: &mut Context<Self>) {
+        // (First: another machine's page puts back what was here before it, as it was then.)
+        self.leave_place(cx);
         let had: Vec<_> = was.layout.iter().flatten().cloned().collect();
         // Nothing else was opened beside it meanwhile: the panes are what they were.
         if had.len() > 1 && self.panes().iter().all(|id| had.contains(id)) {

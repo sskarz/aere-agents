@@ -37,4 +37,8 @@ pub struct EarlierPage {
     /// Asks for the next ones. `None`: these were the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// The agent can delete its own copy of one that is deleted here, as far
+    /// as is known. (An older daemon never asks it to.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deletes_copies: bool,
 }

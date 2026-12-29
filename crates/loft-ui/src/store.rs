@@ -1123,8 +1123,10 @@ pub struct AppStore {
     next_in_new_pane: bool,
     pub(crate) selection_revision: u64,
     /// Commands an agent offers in a folder, asked without a session
-    /// (Codex's skills), by (harness, folder); `None` while asking.
-    pub commands: HashMap<(String, String), Option<Vec<loft_protocol::SlashCommandInfo>>>,
+    /// (Codex's skills), by (harness, folder, project): what one project may
+    /// start in a folder, another one may not. `None` while asking.
+    pub commands:
+        HashMap<(String, String, ProjectId), Option<Vec<loft_protocol::SlashCommandInfo>>>,
     /// Harness for new threads (the last one the user picked).
     pub default_harness: HarnessId,
     /// The Automations page is showing in this window's main area (until
@@ -2662,16 +2664,23 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Ask (once) which commands `harness` offers in `cwd`.
-    pub fn ensure_commands(&mut self, harness: &str, cwd: &str, cx: &mut Context<Self>) {
-        let key = (harness.to_owned(), cwd.to_owned());
+    /// By what [`Self::commands`] has those for `thread`.
+    pub fn commands_key(thread: &Thread) -> (String, String, ProjectId) {
+        let harness = thread.harness.as_str().to_owned();
+        (harness, thread.cwd.clone(), thread.project_id.clone())
+    }
+
+    /// Ask (once) which commands its agent offers `thread`.
+    pub fn ensure_commands(&mut self, thread: &Thread, cx: &mut Context<Self>) {
+        let key = Self::commands_key(thread);
         if self.commands.contains_key(&key) || self.client.is_none() {
             return;
         }
         self.commands.insert(key.clone(), None);
         let body = Request::ListCommands {
-            harness: HarnessId(harness.to_owned()),
-            cwd: cwd.to_owned(),
+            harness: thread.harness.clone(),
+            cwd: thread.cwd.clone(),
+            thread_id: Some(thread.id.clone()),
         };
         // Background discovery: don't flash an error toast if an agent isn't
         // installed or signed in yet.
@@ -3213,6 +3222,7 @@ impl AppStore {
             .workspace
             .threads
             .iter()
+            .filter(|t| !self.begins_once_placed(&t.id))
             .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
         // What was begun elsewhere gets a fresh one: this may be set up
@@ -3266,6 +3276,7 @@ impl AppStore {
             .workspace
             .threads
             .iter()
+            .filter(|t| !self.begins_once_placed(&t.id))
             .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
         // What was begun elsewhere gets a fresh one: this may be set up
@@ -4229,6 +4240,9 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
+        let Some(message) = self.once_placed(&thread_id, message) else {
+            return;
+        };
         let body = Request::Enqueue {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
@@ -4308,6 +4322,9 @@ impl AppStore {
         message: Outgoing,
         cx: &mut Context<Self>,
     ) {
+        let Some(message) = self.once_placed(&thread_id, message) else {
+            return;
+        };
         let body = Request::SendMessage {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
@@ -4415,7 +4432,12 @@ impl AppStore {
         );
     }
 
+    /// Stops what runs in this chat, here or on another machine.
     pub fn interrupt(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some((machine, chat)) = thread_id.is_there() {
+            let act = loft_protocol::MachineAct::Stop { chat: chat.into() };
+            return self.do_there(machine, act, cx);
+        }
         self.request(Request::Interrupt { thread_id }, cx, |_, _, _| {});
     }
 
@@ -5068,7 +5090,7 @@ impl ThreadState {
             model.older = older;
         }
         for item in &items {
-            self.sync_markdown(&item.id, &item.body, cx);
+            self.sync_markdown(item, cx);
             self.sync_view(item, cx);
         }
         if items.iter().any(is_card) {
@@ -5169,7 +5191,7 @@ impl ThreadState {
         let bookmark = self.scroll_bookmark(top);
         self.merge_keeping_cards(items.clone());
         for item in &items {
-            self.sync_markdown(&item.id, &item.body, cx);
+            self.sync_markdown(item, cx);
             self.sync_view(item, cx);
         }
         tracing::debug!(items = items.len(), "a subagent's steps came");
@@ -5847,6 +5869,7 @@ impl ThreadState {
             (top, self.scroll_bookmark(top))
         });
         self.markdown.clear();
+        self.media.growing.clear();
         self.named.clear();
         // What was fetched besides went with the old model.
         self.steps_asked.clear();
@@ -5939,7 +5962,7 @@ impl ThreadState {
         let changed = match &env.event {
             Event::ItemUpserted { item } => {
                 if self.markdown.contains_key(&item.id) || item.status == ItemStatus::InProgress {
-                    self.sync_markdown(&item.id, &item.body, cx);
+                    self.sync_markdown(item, cx);
                 }
                 self.sync_view(item, cx);
                 if item.status != ItemStatus::InProgress
@@ -5997,7 +6020,10 @@ impl ThreadState {
         if let ItemBody::AssistantMessage { text } = &item.body {
             // `set_text` appends incrementally when the new text extends the old.
             let shown = crate::items::arrived(text);
-            Self::sync_markdown_text(&mut self.markdown, &item.id, shown, cx);
+            let growing = self.media.growing.entry(item.id.clone()).or_default();
+            if let Some(shown) = growing.grows(shown) {
+                Self::show_markdown(&mut self.markdown, &item.id, &shown, cx);
+            }
             // A chunk that may close an inline code span, on a daemon
             // elsewhere: what is in it might be a file there.
             if self.elsewhere && delta.text.contains('`') {
@@ -6176,9 +6202,15 @@ impl ThreadState {
     }
 
     /// Keep a markdown document per assistant message in sync with its text.
-    fn sync_markdown(&mut self, id: &ItemId, body: &ItemBody, cx: &mut Context<Self>) {
-        if let ItemBody::AssistantMessage { text } = body {
-            Self::sync_markdown_text(&mut self.markdown, id, text, cx);
+    fn sync_markdown(&mut self, item: &loft_protocol::Item, cx: &mut Context<Self>) {
+        let id = &item.id;
+        if let ItemBody::AssistantMessage { text } = &item.body {
+            if item.status == ItemStatus::InProgress {
+                self.grow_markdown(id, text, cx);
+            } else {
+                self.media.growing.remove(id);
+                Self::sync_markdown_text(&mut self.markdown, id, text, cx);
+            }
             self.ask_which_are_files(id, text, cx);
         }
     }
@@ -6251,7 +6283,23 @@ impl ThreadState {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let text = &*crate::media::set_apart(text);
+        Self::show_markdown(markdown, id, &crate::media::set_apart(text), cx);
+    }
+
+    /// A reply that is still being written.
+    fn grow_markdown(&mut self, id: &ItemId, text: &str, cx: &mut Context<Self>) {
+        let growing = self.media.growing.entry(id.clone()).or_default();
+        if let Some(shown) = growing.grows(text) {
+            Self::show_markdown(&mut self.markdown, id, &shown, cx);
+        }
+    }
+
+    fn show_markdown(
+        markdown: &mut HashMap<ItemId, Entity<TextViewState>>,
+        id: &ItemId,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         match markdown.get(id) {
             Some(md) => md.update(cx, |md, cx| md.set_text(text, cx)),
             None => {

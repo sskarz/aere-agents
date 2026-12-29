@@ -230,11 +230,14 @@ impl WorkspaceView {
 
     /// What had the keyboard is gone from a project's page. Whether its chat has it now.
     pub(crate) fn chat_takes_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::component::WindowExt as _;
         let store = self.store.read(cx);
         let is_there = store.project_shown().is_some()
             && !(store.automations_open || store.inbox_open || store.board_open);
         let is_seen = store.selected.as_ref().is_some_and(|id| store.is_seen(id));
-        if !is_there || !is_seen || window.last_input_was_touch() {
+        // (What lies over the page keeps them.)
+        let is_under = window.has_active_dialog(cx);
+        if !is_there || !is_seen || is_under || window.last_input_was_touch() {
             return false;
         }
         self.focus_chat(window, cx);

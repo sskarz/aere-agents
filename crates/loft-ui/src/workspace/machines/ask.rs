@@ -5,7 +5,7 @@
 use super::super::*;
 use super::page::{Chat, ThereView};
 use super::*;
-use crate::ask::AskForm;
+use crate::ask::{Among, AskForm};
 use crate::command_text;
 use aere_wire::{Ask, AskOption, Tool};
 use gpui_kit::Focusable as _;
@@ -37,6 +37,15 @@ pub(super) fn read(chat: &ThreadId, state: &MachineChatState) -> Option<Asked> {
         question.options.truncate(aere_wire::MAX_CHOICES);
         question.position_count = question.position_count.clamp(0, 99);
         question.position_index = question.position_index.clamp(0, 99);
+    }
+    // Where a secret goes stands in the first line. If that isn't shown whole, it can't be given here.
+    let first = ask.question.as_ref().and_then(|question| {
+        let line = question.text.split('\n').next().unwrap_or_default();
+        question.hides_answer().then(|| command_text::words(line))
+    });
+    if first.is_some_and(|line| line.chars().count() > crate::ask::MOST_OF_A_LINE) {
+        ask.question = None;
+        ask.tool.is_cut = Some(true);
     }
     take_plan(&mut ask.tool);
     let mut parts = parts(&ask.tool);
@@ -329,60 +338,23 @@ impl ThereView {
                 let field = writing.field.read(cx);
                 field.focus_handle(cx).is_focused(window) && field.value().is_empty()
             });
+            let place = |place: i64| usize::try_from(place).unwrap_or(0);
+            let among = Among {
+                at: place(question.position_index),
+                count: place(question.position_count),
+                was_asked: question.answered_before == Some(true),
+                request: ask.id.clone(),
+            };
             let now = cx.background_executor().now();
             let is_typing = (store.read(cx).requests_just_came).borrow().is_typing(now);
             let takes_keys = is_in_box && !is_typing;
             let form = cx.new(|cx| {
-                AskForm::from_there(
-                    project,
-                    request,
-                    store,
-                    agent.into(),
-                    takes_keys,
-                    window,
-                    cx,
-                )
+                AskForm::new(request, store, agent, takes_keys, window, cx)
+                    .stands_there(project, among)
             });
             self.forms.insert(name.clone(), form);
         }
         let form = self.forms.get(name)?.clone();
-        let at = question.position_index;
-        let count = question.position_count;
-        let step = |way: &'static str, icon, is_on: bool, back: bool| {
-            let (chat, request) = (chat.clone(), ask.id.clone());
-            Button::new(way)
-                .cursor_pointer()
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(icon))
-                .tooltip(way)
-                .disabled(!is_on)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let Some(id) = chat.id.clone() else { return };
-                    let act = MachineAct::Move {
-                        chat: id,
-                        request: request.clone(),
-                        back,
-                    };
-                    let store = this.store.clone();
-                    store.update(cx, |s, cx| s.do_there(&chat.machine, act, cx));
-                }))
-        };
-        let steps = (count > 1).then(|| {
-            let may_go_on = question.answered_before == Some(true) && at + 1 < count;
-            // At the end of the card's first line, where it says so for a chat here.
-            h_flex()
-                .absolute()
-                .top(px(9.))
-                .right(px(12.))
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(step("Back", IconName::ChevronLeft, at > 0, true))
-                .child(format!("{} of {count}", at + 1))
-                .child(step("Next", IconName::ChevronRight, may_go_on, false))
-        });
         let earlier = question.earlier_answer.as_ref().map(|answer| {
             let words = answer.join(", ");
             div()
@@ -398,7 +370,7 @@ impl ThereView {
             v_flex()
                 .gap_1()
                 .children(earlier)
-                .child(div().relative().w_full().child(form).children(steps))
+                .child(form)
                 .into_any_element(),
         )
     }

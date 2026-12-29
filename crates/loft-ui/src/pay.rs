@@ -174,10 +174,18 @@ pub(crate) fn group_heading(
         row.debug_selector(|| name)
     };
     div()
-        .when(has_line, |d| d.mt_1().pt_1().border_t_1())
+        .when(has_line, |d| d.mt(px(OVER)).pt(px(OVER)).border_t_1())
         .border_color(p.border)
         .child(row)
         .into_any_element()
+}
+
+/// Over and under the line that keeps a heading from the models before it.
+const OVER: f32 = 4.;
+
+/// How high a heading is, with that line or without.
+pub(crate) fn heading_high(has_line: bool) -> f32 {
+    28. + if has_line { 2. * OVER + 1. } else { 0. }
 }
 
 #[cfg(test)]

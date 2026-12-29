@@ -266,10 +266,10 @@ impl Core {
             _ => return Ok(None),
         };
         let project = self.project(&thread.project_id)?;
-        let roots = roots(
-            &[&project.root_path, &thread.cwd],
-            self.opts().persons_home.clone(),
-        );
+        let mut folders = vec![PathBuf::from(&project.root_path), (&thread.cwd).into()];
+        let further = crate::named_projects::further_folders(thread, &project);
+        folders.extend(further.into_iter().map(|folder| folder.path));
+        let roots = roots(&folders, self.opts().persons_home.clone());
         let private = self.opts().paths.as_ref().map(|p| p.private_dir());
         let private = private.and_then(|dir| resolved(&dir));
         let is_change = what == Allowed::Edit;
@@ -472,12 +472,12 @@ pub(crate) fn paths(detail: &Value) -> Option<Vec<String>> {
 /// The folders a yes may cover, links followed. Never the whole disk, the
 /// person's home or a folder it is in: their shell, their keys and their
 /// agents' own settings are there.
-fn roots(folders: &[&str], home: Option<PathBuf>) -> Vec<PathBuf> {
+fn roots(folders: &[PathBuf], home: Option<PathBuf>) -> Vec<PathBuf> {
     // Not known, nothing is safe to cover.
     let Some(home) = home.and_then(|home| resolved(&home)) else {
         return Vec::new();
     };
-    let folders = folders.iter().map(Path::new).filter_map(resolved);
+    let folders = folders.iter().filter_map(|folder| resolved(folder));
     folders.filter(|root| !is_in(&home, root)).collect()
 }
 

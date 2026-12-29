@@ -2,6 +2,7 @@
 //! Deleting as a person sees it: the question where something would be lost, the line with Undo, what comes back, and what the person is told of
 //! while they are elsewhere. A stand-in answers for the engine.
 
+use super::machines::{machine, row, there};
 use super::project::{COORDINATOR, HELPER, helper, member};
 use super::*;
 use crate::attention;
@@ -363,6 +364,36 @@ fn two_come_back_at_once(cx: &mut TestAppContext) {
     assert!(app.sees("chat a") && app.sees("chat b") && app.lines().is_empty());
     // Each was open when it went: the last to come back is.
     assert!(["a", "b"].contains(&&*app.open_now()));
+}
+
+/// The person has gone on to a chat on another machine meanwhile.
+#[gpui::test]
+fn undo_shows_what_was_open_instead_of_another_machines_chat(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let engine = app.has(vec![plain("a", 1), plain("b", 9)]);
+    app.hears_machines(vec![machine(json!({"chats": [row("c", json!({}))]}))]);
+    app.opens("a");
+    app.store
+        .update(app.cx, |store, cx| store.open_pane(id("b"), cx));
+    app.draws();
+    for selected in ["b", "a"] {
+        app.opens(selected);
+        assert!(app.sees("chat a") && app.sees("chat b"));
+        app.deletes_chats(&["b"], &engine);
+        assert!(!app.sees("chat b"));
+        app.store
+            .update(app.cx, |store, cx| store.open_there(&there("c"), cx));
+        app.draws();
+        let is_there = |app: &Shown| {
+            app.store
+                .read_with(app.cx, |store, _| store.place_shown().is_some())
+        };
+        assert!(is_there(&app));
+        app.answers_with("undo delete", &engine);
+        assert!(!is_there(&app));
+        assert!(app.sees("chat a") && app.sees("chat b"));
+        assert_eq!(app.open_now(), selected);
+    }
 }
 
 /// The window has just come, and knows no chats yet.

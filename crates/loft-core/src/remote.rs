@@ -1540,6 +1540,7 @@ mod tests {
                 Request::ListCommands {
                     harness: HarnessId(HarnessId::FAKE.into()),
                     cwd: "/".into(),
+                    thread_id: None,
                 }
             )
             .await
