@@ -30,7 +30,7 @@ const DAYS: i64 = 30;
 const WITHIN: Duration = Duration::from_secs(300);
 /// So many programs of this computer are heard at a time, each so long. Of
 /// more the first goes: a crowd of them can't keep the browser out.
-const MOST_CALLERS: usize = 32;
+pub(super) const MOST_CALLERS: usize = 32;
 const CALLER_WITHIN: Duration = Duration::from_secs(10);
 const LONGEST_HEAD: usize = 16 * 1024;
 const LONGEST_CODE: usize = 4096;

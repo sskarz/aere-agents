@@ -140,6 +140,28 @@ mod tests {
     use flate2::write::GzEncoder;
 
     #[test]
+    fn a_program_that_comes_by_itself_is_put_down_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        fs::write(&from, "12345").unwrap();
+        let stop = AtomicBool::new(false);
+        for (room, fits) in [(5, true), (4, false)] {
+            let to = dir.path().join(format!("to{room}"));
+            let done = bare(File::open(&from).unwrap(), &to, room, &stop);
+            assert_eq!(done.is_ok(), fits);
+            if fits {
+                assert_eq!(fs::read(&to).unwrap(), b"12345");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = fs::metadata(&to).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o700, 0o700);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_file_with_more_than_fits_is_refused() {
         let try_with = |limits: &Limits| {
             let dir = tempfile::tempdir().unwrap();

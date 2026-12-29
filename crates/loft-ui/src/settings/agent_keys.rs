@@ -296,7 +296,7 @@ impl KeysView {
         let has_kept_key = kept.is_some_and(|row| row.has_key);
         let key = cx.new(|cx| {
             let hint = match has_kept_key {
-                true => "Saved key kept (type to replace)",
+                true => "Saved key kept for this address (type to replace)",
                 false => "Key, if the server wants one (optional)",
             };
             InputState::new(window, cx).placeholder(hint).masked(true)
@@ -337,7 +337,10 @@ impl KeysView {
         self.round += 1;
         if card.busy.is_some() {
             let change = KeyChange::Cancel;
-            self.asks_engine(Request::ChangeKeys { change }, cx, |_, _, _| {});
+            // (It may just have been kept.)
+            self.asks_engine(Request::ChangeKeys { change }, cx, |view, _, cx| {
+                view.looks(cx);
+            });
         }
         cx.notify();
     }
@@ -395,7 +398,10 @@ impl KeysView {
                             return;
                         }
                         KeyAnswer::Page { page } => {
-                            crate::file_links::open_outside(&page, cx);
+                            // (Who has it could bring a key of their own.)
+                            if crate::file_links::opens_outside(&page) {
+                                super::web::open_secret_link(cx, &page);
+                            }
                             return view.changes(KeyChange::Connected, cx);
                         }
                         KeyAnswer::Not { why, may_anyway } => (why, may_anyway),

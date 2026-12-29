@@ -675,13 +675,13 @@ impl SettingsView {
     }
 }
 
-/// Open a link whose fragment is a secret (the pairing token) in
-/// the browser. On Linux the URL would be the
+/// Open a link with a secret in it (the pairing token, where a key is
+/// brought) in the browser. On Linux the URL would be the
 /// command line of `xdg-open` and of the browser, which every account on
 /// the computer can read (`/proc/<pid>/cmdline`): there the browser is
 /// sent to a page of the user's own that goes on to the link instead, and
 /// that is deleted again.
-fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
+pub(super) fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
     #[cfg(target_os = "linux")]
     if let Some(page) = redirect_page(url) {
         cx.open_url(&format!("file://{}", page.display()));

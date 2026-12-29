@@ -354,3 +354,37 @@ fn sum_of(integrity: &str) -> Option<[u8; 64]> {
     let engine = base64::engine::general_purpose::STANDARD;
     engine.decode(sum).ok()?.try_into().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nowhere;
+
+    impl Source for Nowhere {
+        fn text(&self, _: &str) -> Result<String, String> {
+            Err("nobody is asked".into())
+        }
+
+        fn file(&self, _: &str, _: u64) -> Result<Body, String> {
+            Err("nobody is asked".into())
+        }
+    }
+
+    #[test]
+    fn a_file_is_the_one_whose_hash_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agy");
+        let job = Job {
+            source: &Nowhere,
+            stop: &AtomicBool::new(false),
+            heard: &|_| {},
+            start: &|_| Ok(()),
+        };
+        let sum = Sum::Known("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        for (says, is_it) in [("abc", true), ("abd", false)] {
+            fs::write(&file, says).unwrap();
+            assert_eq!(check(&file, &sum, "Google", &job).is_ok(), is_it);
+        }
+    }
+}
