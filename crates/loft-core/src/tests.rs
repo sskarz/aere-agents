@@ -4643,7 +4643,7 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
     let thread = new_thread(&f.core, f._dir.path()).await;
     let other = new_thread(&f.core, f._dir.path()).await;
     // What the thread's browser commands have to pass.
-    let gate = f.core.drive_options(Some(&thread)).gate.unwrap();
+    let gate = f.core.drive_options(Some(&thread)).await.gate.unwrap();
     let site = |url: &str| crate::sites::Site::of(url).unwrap();
     let bank = site("https://bank.example/login");
     let turn = async |text: &str| {
@@ -5252,8 +5252,8 @@ async fn only_full_access_opens_any_local_file() {
     let thread = new_thread(&f.core, f._dir.path()).await;
     let mut unset = thread.clone();
     unset.permission_mode = None;
-    assert!(!f.core.drive_options(Some(&unset)).any_local_file);
-    let options = f.core.drive_options(Some(&thread));
+    assert!(!f.core.drive_options(Some(&unset)).await.any_local_file);
+    let options = f.core.drive_options(Some(&thread)).await;
     assert!(!options.any_local_file);
     assert_eq!(options.private_dir, Some(private));
     assert!(
@@ -5275,7 +5275,7 @@ async fn only_full_access_opens_any_local_file() {
         .with_store(|s| s.thread(&thread.id))
         .unwrap()
         .unwrap();
-    assert!(f.core.drive_options(Some(&thread)).any_local_file);
+    assert!(f.core.drive_options(Some(&thread)).await.any_local_file);
 }
 
 // One-off answers (titles, suggestions) carry the user's conversation, and

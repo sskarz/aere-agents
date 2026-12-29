@@ -670,6 +670,7 @@ impl Core {
         project: &ProjectId,
         id: &str,
     ) -> CoreResult<Response> {
+        self.check_not_archived(&self.project(project)?)?;
         let (id, kit) = (id_of(id)?, self.kit_of(project)?);
         let stop = Arc::new(Stop::default());
         let (says, done) = watch::channel(None);
@@ -862,6 +863,7 @@ impl Core {
         project: &ProjectId,
         draft: ToolDraft,
     ) -> CoreResult<Response> {
+        self.check_not_archived(&self.project(project)?)?;
         let (kit, draft) = (self.kit_of(project)?, draft_of(draft)?);
         self.env_async().await;
         let (core, of, id) = (self.clone(), project.clone(), draft.id);
@@ -884,6 +886,7 @@ impl Core {
         project: &ProjectId,
         id: &str,
     ) -> CoreResult<Response> {
+        self.check_not_archived(&self.project(project)?)?;
         let (kit, id) = (self.kit_of(project)?, id_of(id)?);
         self.env_async().await;
         let (core, of) = (self.clone(), project.clone());

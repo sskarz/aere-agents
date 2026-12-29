@@ -98,7 +98,8 @@ pub struct DriveOptions {
     /// Folders whose files `upload` may hand to a page (the thread's
     /// workspace); the system's temporary folder always may. An agent
     /// below full access opens local pages from these and its own
-    /// captures folder only (`uploads::check_open`).
+    /// captures folder only (`uploads::check_open`). Each without links: one
+    /// that became a link since counts for nothing.
     pub file_roots: Vec<PathBuf>,
     /// The thread has full access: it may open any local file (its agent
     /// can read any anyway).
@@ -1029,12 +1030,11 @@ impl<'a> Agent<'a> {
         let path = url
             .to_file_path()
             .map_err(|_| BrowserError::Blocked(format!("{url} isn't a local file's address")))?;
-        let mut roots = self.options.file_roots.clone();
-        if let Ok(captures) = super::capture::folder(self.page) {
-            roots.push(captures);
-        }
+        let mut roots = super::uploads::real_roots(&self.options.file_roots);
+        let captures = super::capture::folder(self.page).ok();
+        roots.extend(captures.and_then(|dir| loft_config::canonicalize(dir).ok()));
         let private = self.options.private_dir.as_deref();
-        super::uploads::check_open(&path, &super::uploads::real_roots(&roots))
+        super::uploads::check_open(&path, &roots)
             .and_then(|real| super::uploads::not_private(real, private))
             .map(|_| ())
             .map_err(BrowserError::Blocked)
@@ -1516,7 +1516,7 @@ mod tests {
         // file elsewhere is refused before the page goes there.
         let within = DriveOptions {
             search_template: search.to_owned(),
-            file_roots: vec![dir.path().to_path_buf()],
+            file_roots: vec![loft_config::canonicalize(dir.path()).unwrap()],
             ..DriveOptions::default()
         };
         let restricted = async |command: Value| {
