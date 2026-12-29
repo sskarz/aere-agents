@@ -113,6 +113,8 @@ fn a_pick_for_threads_is_their_agent_and_model(cx: &mut TestAppContext) {
         view.open_project(ProjectId("p".into()));
         cx.notify();
     });
+    // (All of its page.)
+    app.cx.simulate_resize(gpui::size(px(1200.), px(1200.)));
     app.draws();
 
     // Automatic, Opus, Sonnet; then what other agents have.

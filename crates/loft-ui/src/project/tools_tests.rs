@@ -150,6 +150,7 @@ fn a_tool_is_tried_and_added_with_one_press(cx: &mut TestAppContext) {
     assert_eq!((&*draft.name, &*draft.target), ("Discord", "npx some-server"));
     assert_eq!(draft.keys[0].name, "TOKEN");
     assert_eq!(draft.keys[0].value, Some(SecretString::new("abc")));
+    app.is_given();
     assert!(app.sees("tool Discord") && !app.sees("save tool"));
 }
 

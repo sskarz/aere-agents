@@ -201,7 +201,8 @@ async fn a_tool_that_cant_be_had_answers_without_tools() {
         running.ends().await;
     };
     has_none("not a key").await;
+    let over = env.over();
     env.daemon.shutdown().await;
     has_none(&key).await;
-    assert!(!env.over().exists(), "it was started");
+    assert!(!over.exists(), "it was started");
 }
