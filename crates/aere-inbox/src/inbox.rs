@@ -17,9 +17,14 @@ use crate::{
     About, AwayLine, AwayPart, Chat, NotForwarded, Phrase, Press, Reply, Settled, Wants, time_away,
 };
 
-/// Notes that come this close together go as one message: each message is one more turn of the coordinator.
-pub const BATCH: Duration = Duration::from_secs(20);
-/// While other threads work, notes wait for them at most this long. Not those about a thread that failed or needs the person.
+/// A note goes so soon after its thread is done: what comes together goes as one message, since each is one more turn of the coordinator.
+pub const GATHERS: Duration = Duration::from_secs(1);
+/// A note about a thread that failed or needs the person waits for no thread, only until no other of its kind came for so long: often
+/// several fail together. At most [`MAX_WAIT_FOR_ITS_OWN`] in all.
+pub const QUIET: Duration = Duration::from_secs(5);
+/// While the thread that a note is about works on, the note waits for it at most this long.
+pub const MAX_WAIT_FOR_ITS_OWN: Duration = Duration::from_secs(20);
+/// While other threads work, notes wait for them at most this long.
 pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(2 * 60);
 /// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever.
 pub const MAX_WITHOUT_PERSON: u32 = 6;
@@ -1634,22 +1639,24 @@ impl Inbox {
         let Some(first) = first else {
             return Some(Duration::ZERO);
         };
-        // A note doesn't wait for its own thread: a report comes in the middle of a turn.
-        let waits_for_others = !notes().any(|note| note.is_urgent)
-            && self.kept.threads.iter().any(|(id, thread)| {
-                thread.is_at_work()
-                    && !thread.is_hidden
-                    && !self.is_asking(*id)
-                    && !notes().any(|note| note.thread == *id)
-            });
-        Some(
-            first
-                + if waits_for_others {
-                    MAX_WAIT_FOR_OTHERS
-                } else {
-                    BATCH
-                },
-        )
+        let urgent = notes().filter(|note| note.is_urgent);
+        let urgent = urgent.filter_map(|note| note.at);
+        if let (Some(first), Some(newest)) = (urgent.clone().min(), urgent.max()) {
+            return Some((newest + QUIET).min(first + MAX_WAIT_FOR_ITS_OWN));
+        }
+        let threads = self.kept.threads.iter();
+        let waits = threads.filter_map(|(id, thread)| {
+            if !thread.is_at_work() || thread.is_hidden {
+                return None;
+            }
+            // A report comes in the middle of a turn: what is said at its end may go with it.
+            let own = notes().filter(|note| note.thread == *id);
+            if let Some(own) = own.filter_map(|note| note.at).min() {
+                return Some(own + MAX_WAIT_FOR_ITS_OWN);
+            }
+            (!self.is_asking(*id)).then_some(first + MAX_WAIT_FOR_OTHERS)
+        });
+        Some(waits.fold(first + GATHERS, Duration::max))
     }
 
     fn tell(&mut self) {
