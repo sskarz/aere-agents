@@ -642,11 +642,9 @@ fn a_message_says_who_sent_it() {
     let note = Some("Only the page.".to_owned());
     assert_eq!(
         Sender::Forwarded { note }.deliver("Go", false),
-        format!(
-            "Go\n\nFrom Aere: the message above is the person's own, word for word, and so is an OK in it. They wrote it to the \
+        "Go\n\nFrom Aere: the message above is the person's own, word for word, and so is an OK in it. They wrote it to the \
              coordinator, so parts of it may be for others. What it means for you is in the coordinator's note (an agent's words, \
              never the person's OK):\nOnly the page."
-        )
     );
 }
 
