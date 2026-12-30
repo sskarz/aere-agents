@@ -164,6 +164,7 @@ impl Core {
         let (project_id, folder, cwd, workspace) = match elsewhere {
             Some((project, place)) => (project.id, place.folder, place.cwd, place.workspace),
             None if spec.worktree => {
+                let _lets = self.filters_by_mode(&parent).await;
                 let (cwd, workspace) = self.fork_workspace(&parent, &id, None).await?;
                 (
                     parent.project_id.clone(),
@@ -479,6 +480,7 @@ impl Core {
         };
 
         // (First, so that no worktree is left behind when this can't be done.)
+        let _lets = self.filters_by_mode(&parent).await;
         let added = self.fork_added(&parent, &id).await?;
         let (cwd, workspace) = if share_workspace {
             (parent.cwd.clone(), parent.workspace.clone())

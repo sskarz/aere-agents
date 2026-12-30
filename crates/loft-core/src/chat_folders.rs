@@ -146,7 +146,7 @@ impl Maker {
             wt::prune(&repo)?;
             if !Path::new(&copy.path).exists() && wt::has_branch(&repo, &copy.branch) {
                 // It was put away with the chat.
-                wt::add_existing_no_hooks(&repo, Path::new(&copy.path), &copy.branch)?;
+                wt::add_existing(&repo, Path::new(&copy.path), &copy.branch)?;
                 return Ok(Making::Made(Made {
                     copy: copy.clone(),
                     setup: self.fill(&repo, Path::new(&copy.path)),
@@ -188,7 +188,7 @@ impl Maker {
             path = dir.join(format!("{name}-{leaf}-{n}"));
             n += 1;
         }
-        if let Err(err) = wt::add_no_hooks(&repo, &path, &branch, &start) {
+        if let Err(err) = wt::add(&repo, &path, &branch, &start) {
             let _ = wt::set_aside(&path);
             let _ = wt::prune(&repo);
             if wt::has_branch(&repo, &branch) {

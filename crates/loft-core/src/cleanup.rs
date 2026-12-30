@@ -113,6 +113,7 @@ impl Core {
             true => Some(self.env_async().await),
             false => None,
         };
+        let _lets = self.filters_by_mode(thread).await;
         blocking(move || {
             wt::worktree_landed(
                 &repo,
@@ -294,6 +295,7 @@ impl Core {
             PathBuf::from(&path),
             branch.clone(),
         );
+        let _lets = self.filters_by_mode(&thread).await;
         let tip = blocking(move || {
             let tip = wt::tip(&repo, &b)?;
             wt::remove(&repo, &dir, false)?;

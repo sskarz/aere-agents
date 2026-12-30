@@ -568,7 +568,8 @@ impl Core {
                 Plan::ToWorkingTree(first)
             }
         };
-        let found = tokio::task::spawn_blocking(move || match plan {
+        let thread = self.with_store(|s| s.thread(thread_id))?;
+        let look = move || match plan {
             Plan::WorkingTree => loft_git::diff_working_tree(&dir).map(|d| Some((d, None))),
             Plan::Turn(a, b) => loft_git::turn_diff(&dir, &a, &b, true).map(|d| Some((d, None))),
             Plan::ToWorkingTree(a) => {
@@ -580,6 +581,10 @@ impl Core {
                 }
                 None => Ok(None),
             },
+        };
+        let found = tokio::task::spawn_blocking(move || {
+            let _lets = thread.as_ref().map(crate::git_filters::by_mode);
+            look()
         })
         .await
         .map_err(internal)?
@@ -632,7 +637,9 @@ impl Core {
         if rel.is_empty() {
             return Err(bad("path cannot be empty"));
         }
+        let thread = self.with_store(|s| s.thread(thread_id))?;
         tokio::task::spawn_blocking(move || {
+            let _lets = thread.as_ref().map(crate::git_filters::by_mode);
             // In the thread's folder, which the diff's paths start from: it
             // can be one inside the repository.
             match action {
@@ -665,10 +672,14 @@ impl Core {
         validate_patch_paths(patch)?;
         let dir = self.root_dir(&FsRoot::Thread(thread_id.clone()))?;
         let patch = patch.to_owned();
-        tokio::task::spawn_blocking(move || loft_git::apply_patch(&dir, &patch, cached, reverse))
-            .await
-            .map_err(internal)?
-            .map_err(|e| bad(e.to_string()))
+        let thread = self.with_store(|s| s.thread(thread_id))?;
+        tokio::task::spawn_blocking(move || {
+            let _lets = thread.as_ref().map(crate::git_filters::by_mode);
+            loft_git::apply_patch(&dir, &patch, cached, reverse)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad(e.to_string()))
     }
 
     pub(crate) fn list_threads_json(
