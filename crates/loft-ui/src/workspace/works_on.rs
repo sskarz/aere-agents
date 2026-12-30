@@ -2,7 +2,7 @@
 //! In a chat's header, while its agent may work on another machine of the person's: which one, and a press takes that back
 //! (`docs/agents-on-other-machines.md`).
 
-use super::machines::picture::picture;
+use super::machines::picture;
 use crate::buttons;
 use crate::store::AppStore;
 use crate::theme::Palette;

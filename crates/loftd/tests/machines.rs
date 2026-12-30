@@ -57,6 +57,7 @@ impl Computer {
                 is_announced: false,
                 tailscale: Some(Arc::new(|| None)),
                 home: Some(dir.path().to_owned()),
+                ssh: None,
                 // Each takes the other for another computer.
                 is_this_machine: Arc::new(|_| false),
             }),
