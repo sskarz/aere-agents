@@ -20,6 +20,8 @@ use tokio::sync::mpsc;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
+// Tests have a desk on paper in its place.
+#[cfg_attr(all(test, feature = "test-support"), allow(dead_code))]
 mod mac;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
