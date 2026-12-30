@@ -13,7 +13,13 @@ const SHADE: f32 = 3.;
 /// And how wide the one is that a whole sheet over the page has on its left.
 pub(crate) const SHADOW: f32 = 5.;
 
-fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, cx: &App) {
+pub(crate) fn place(
+    at: Point<Pixels>,
+    placed: &Placed,
+    color: Hsla,
+    window: &mut Window,
+    cx: &App,
+) {
     // In whole pixels of the screen: pieces that touch keep touching.
     let scale = window.scale_factor();
     let on = |v: Pixels| (f32::from(v) * scale).round();
@@ -59,7 +65,7 @@ fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, c
 }
 
 /// Something drawn over the whole of the (`relative`) element it is in.
-fn drawn(
+pub(crate) fn drawn(
     draw: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement + gpui_kit::Styled {
     canvas(

@@ -8,7 +8,13 @@ use super::*;
 use crate::buttons::{self};
 
 /// Left and right of the rows.
-const MARGIN: f32 = 11.;
+pub(super) const MARGIN: f32 = 12.;
+/// How high its top is. (With the window's buttons in it as high as today's.)
+pub(super) const TOP: f32 = if window_buttons::DRAWN {
+    42.
+} else {
+    HEADER_HEIGHT
+};
 /// How far a row is moved in under another.
 const STEP: f32 = 14.;
 /// So much above and below what is in sight is built too.
@@ -253,7 +259,8 @@ impl WorkspaceView {
             .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
-            .bg(p.sidebar)
+            // (Elsewhere the window's frame paints its paper.)
+            .when(phone, |d| d.bg(p.page))
             .on_drop(
                 cx.listener(|this, paths: &gpui_kit::ExternalPaths, window, cx| {
                     this.drop_folders(paths, window, cx)
@@ -682,30 +689,26 @@ impl WorkspaceView {
             .on_click(titlebar_double_click)
             .moves_window()
             .flex_none()
-            .h(px(HEADER_HEIGHT))
-            .pl(px(16.))
+            .h(px(TOP))
+            .pl(px(
+                TRAFFIC_LIGHTS_INSET - if window_buttons::DRAWN { 2. } else { 0. }
+            ))
             .pr(px(10.))
             .gap(px(4.))
             .items_center()
-            .when(!cfg!(target_os = "macos"), |d| {
-                d.child(ink::title(20.).child("Aere"))
+            .child(match window_buttons::DRAWN {
+                // Right of the window's buttons, where the one that opens it is too.
+                true => self.closes_sidebar(p, cx),
+                false => ink::title(20.).child("Aere").into_any_element(),
             })
             .child(div().flex_1())
-            .child(
+            .children((!window_buttons::DRAWN).then(|| {
                 div()
                     .when(!phone && !window.last_input_was_touch(), |d| {
                         d.invisible().group_hover("sidebar-top", |d| d.visible())
                     })
-                    .child(icon_button(
-                        "toggle-sidebar",
-                        IconName::PanelLeft,
-                        p,
-                        cx.listener(|this, _, _, cx| {
-                            this.sidebar_open = false;
-                            cx.notify();
-                        }),
-                    )),
-            )
+                    .child(self.closes_sidebar(p, cx))
+            }))
             .child(icon_button(
                 "sidebar-search",
                 IconName::Search,
@@ -719,6 +722,18 @@ impl WorkspaceView {
                 }),
             ))
             .into_any_element()
+    }
+
+    fn closes_sidebar(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        icon_button(
+            "toggle-sidebar",
+            IconName::PanelLeft,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_open = false;
+                cx.notify();
+            }),
+        )
     }
 
     fn search_field(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -792,21 +807,23 @@ impl WorkspaceView {
                         )
                     }),
             )
-            .child(icon_button(
-                "sidebar-automations",
-                IconName::Clock,
-                p,
-                cx.listener(|this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.automations_open = !s.automations_open;
-                        if s.automations_open {
-                            s.inbox_open = false;
-                            s.board_open = false;
+            // (Today's app has none: they are in the command bar.)
+            .when(theme::extras(cx), |d| {
+                d.child(icon_button(
+                    "sidebar-automations",
+                    IconName::CalendarClock,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        if !this.store.read(cx).automations_open {
+                            return this.open_automations(cx);
                         }
-                        cx.notify();
-                    });
-                }),
-            ))
+                        this.store.update(cx, |s, cx| {
+                            s.automations_open = false;
+                            cx.notify();
+                        });
+                    }),
+                ))
+            })
             .children(status.map(|status| {
                 div()
                     .flex_1()

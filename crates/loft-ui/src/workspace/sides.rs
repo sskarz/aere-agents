@@ -45,6 +45,8 @@ pub(crate) struct Sides {
     widths: HashMap<&'static str, f32>,
     /// What `width` was made to fit the window, and what it would be with more room.
     fitted: Option<(f32, f32)>,
+    /// How much of the chat's right side it covers, and the message box makes room for.
+    pub(super) covers: Rc<Cell<f32>>,
 }
 
 /// The panel beside a project's page.
@@ -120,6 +122,7 @@ impl Default for Sides {
             name: "",
             widths: HashMap::new(),
             fitted: None,
+            covers: Rc::default(),
         }
     }
 }

@@ -600,6 +600,9 @@ fn build(
             Some(Box::new(OpenBoard)),
             |v, _, cx| v.open_board(cx),
         ),
+        entry("Automations", IconName::CalendarClock, None, |v, _, cx| {
+            v.open_automations(cx)
+        }),
         entry(
             "Quick side-chat (/btw)…",
             IconName::Sparkles,
