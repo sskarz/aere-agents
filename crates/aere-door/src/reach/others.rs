@@ -436,7 +436,7 @@ impl Others {
     }
 
     /// A question would come up there, and nobody here asked for it.
-    fn is_turned_away(&self, id: &str) -> bool {
+    pub(super) fn is_turned_away(&self, id: &str) -> bool {
         let place = self.places.iter().find(|place| place.id == id);
         let over_ssh = place.and_then(|place| place.over_ssh.as_ref());
         over_ssh.is_some_and(|it| it.is_turned_away) && self.is_one_way(id)

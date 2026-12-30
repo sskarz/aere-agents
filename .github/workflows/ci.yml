@@ -84,6 +84,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # An agent's way to another machine is tried with the real ones.
+      - name: The system's sshd and rsync
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server rsync
       - name: Test headless crates
         run: >
           cargo test

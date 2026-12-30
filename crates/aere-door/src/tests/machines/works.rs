@@ -271,3 +271,47 @@ async fn a_phone_never_works_here() {
     assert_eq!(desk.heard(), [(stream, no)]);
     assert!(room.engine.state().works.is_empty());
 }
+
+/// It is no device here, so only the line says what it is called.
+#[tokio::test]
+async fn one_added_by_its_address_is_there_for_agents_until_it_takes_this_one_out() {
+    let mut two = added_over_ssh().await;
+    let there = two.id(1);
+    let names = |two: &Two| -> Vec<(String, String)> {
+        let all = two.all[0].others.works(|_| None);
+        all.into_iter().map(|one| (one.id, one.name)).collect()
+    };
+    assert_eq!(names(&two), [(there.clone(), "Workshop".to_owned())]);
+    takes_it_out_unheard(&mut two);
+    two.wait(3).await;
+    assert_eq!(names(&two), []);
+    // An agent that still tries brings no question up there.
+    for _ in 0..3 {
+        let one = &mut two.all[0];
+        one.others.tries(&there, one.room.now);
+        two.wait(20).await;
+        assert!(!two.is_asked(1) && two.lines.is_empty());
+    }
+}
+
+/// Nothing arrives there any more, and no system says so: what is said is no question that would be waited for.
+#[tokio::test]
+async fn a_line_that_takes_what_is_said_and_never_answers_is_given_up() {
+    let mut two = Two::that_works(WorkRule::Always).await;
+    let (mut ssh, _sshd) = two.talking(1).await;
+    heard(&mut ssh).await;
+    let on_after = async |two: &mut Two, seconds| {
+        let one = &mut two.all[0];
+        one.room.now.steady += Duration::from_secs(seconds);
+        one.others.tick(&mut one.room.host.gate, one.room.now);
+        // (Only this machine goes on: nothing is passed on.)
+        while two.go_on(0).await {}
+        shown(two, 0)[0].is_on()
+    };
+    assert!(on_after(&mut two, 300).await, "at rest nobody asks");
+    ssh.write_all(b"a key").await.unwrap();
+    assert!(on_after(&mut two, 0).await);
+    assert!(on_after(&mut two, 2).await);
+    assert!(on_after(&mut two, 19).await);
+    assert!(!on_after(&mut two, 1).await);
+}
