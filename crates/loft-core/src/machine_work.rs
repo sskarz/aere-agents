@@ -59,6 +59,8 @@ pub struct MachineThere {
     pub name: String,
     /// What it called itself when the person let it in, if it calls itself otherwise since.
     pub old_name: Option<String>,
+    /// Another number than before: a person said yes to the connection once more, so that no yes from before counts.
+    pub let_in: u64,
     /// There is a line to it, and it has said what it lets this machine do.
     pub is_here: bool,
     /// What it says about agents that work on it. `None`: it can't be reached now, or they can't ([`Self::is_here`]).
@@ -199,6 +201,8 @@ struct State {
     last_run: u64,
     /// Whose each name is or was since the engine started. A chat with a yes for one machine must not reach another one by the name it knows.
     given: HashMap<String, String>,
+    /// [`MachineThere::let_in`] of each, as it was looked at last.
+    let_in: HashMap<String, u64>,
     /// What stands in the file for `ssh`.
     written: Option<String>,
     has_looked: bool,
@@ -236,6 +240,7 @@ impl Default for MachineWork {
                 running: Vec::new(),
                 last_run: 0,
                 given: HashMap::new(),
+                let_in: HashMap::new(),
                 written: None,
                 has_looked: false,
             }),
@@ -267,10 +272,15 @@ impl State {
             .map_or_else(Vec::new, |lines| lines.machines())
     }
 
+    fn is_let_in_anew(&self, one: &MachineThere) -> bool {
+        self.let_in.get(&one.id).copied().unwrap_or(0) != one.let_in
+    }
+
     /// `None`: it isn't one of the person's any more.
     fn place(&self, id: &str) -> Option<Place> {
         let machines = self.machines();
-        let one = machines.iter().find(|one| one.id == id)?;
+        // (One that was let in anew only once the yeses from before are gone.)
+        let one = (machines.iter()).find(|one| one.id == id && !self.is_let_in_anew(one))?;
         let kept = self.kept.as_ref()?;
         let here = kept.rule(id);
         Some(Place {
@@ -439,8 +449,12 @@ impl Core {
     pub fn machines_changed(self: &Arc<Self>) {
         let mut state = self.machine_state();
         let machines = state.machines();
-        self.name_machines(&mut state, &machines);
-        let ended = Self::take_back_machines(&mut state, &machines);
+        let anew: HashSet<String> = (machines.iter().filter(|one| state.is_let_in_anew(one)))
+            .map(|one| one.id.clone())
+            .collect();
+        self.name_machines(&mut state, &machines, &anew);
+        (state.let_in).extend(machines.iter().map(|one| (one.id.clone(), one.let_in)));
+        let ended = Self::take_back_machines(&mut state, &machines, &anew);
         self.write_for_ssh(&mut state, &machines);
         let mut chats = state.chats();
         chats.extend(ended.iter().map(|(chat, _)| chat.clone()));
@@ -503,7 +517,8 @@ impl Core {
     }
 
     /// Which account it is there, and by which name each goes.
-    fn name_machines(&self, state: &mut State, machines: &[MachineThere]) {
+    /// `anew`: those that a person let in once more.
+    fn name_machines(&self, state: &mut State, machines: &[MachineThere], anew: &HashSet<String>) {
         let Some(kept) = &state.kept else { return };
         let named: Vec<Named> = machines
             .iter()
@@ -520,7 +535,8 @@ impl Core {
         // Taken out by the person: a yes from before is none for the day it is connected again. A Never stays.
         let is_gone = |id: &String| {
             let mut given = state.given.values();
-            given.any(|known| known == id) && !machines.iter().any(|one| one.id == *id)
+            anew.contains(id)
+                || given.any(|known| known == id) && !machines.iter().any(|one| one.id == *id)
         };
         let gone: Vec<String> = (kept.machines.keys().filter(|id| is_gone(id)).cloned()).collect();
         let kept = self.keep_machine_work(state, |kept| {
@@ -546,7 +562,11 @@ impl Core {
 
     /// Never, here or there, ends what runs and every yes from before, also one that is only being asked for. (That a line is gone ends
     /// what is on it by itself, and takes no yes back.)
-    fn take_back_machines(state: &mut State, machines: &[MachineThere]) -> Vec<Where> {
+    fn take_back_machines(
+        state: &mut State,
+        machines: &[MachineThere],
+        anew: &HashSet<String>,
+    ) -> Vec<Where> {
         let mut rules = HashMap::new();
         for one in machines {
             let Some(place) = state.place(&one.id) else {
@@ -554,7 +574,9 @@ impl Core {
             };
             rules.insert(one.id.clone(), (place.rule, one.work.is_some()));
         }
-        let is_over = |id: &str| rules.get(id).is_none_or(|(rule, _)| *rule == Rule::Never);
+        let is_over = |id: &str| {
+            anew.contains(id) || rules.get(id).is_none_or(|(rule, _)| *rule == Rule::Never)
+        };
         // What went by Always goes with it. (An away machine may still say it.)
         let is_always = |id: &str| match rules.get(id) {
             Some((rule, is_known)) => *rule == Rule::Always || !is_known,

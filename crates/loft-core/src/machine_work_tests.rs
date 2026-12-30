@@ -59,6 +59,7 @@ fn there(id: &str, name: &str, rule: Rule) -> MachineThere {
         id: id.into(),
         name: name.into(),
         old_name: None,
+        let_in: 0,
         is_here: true,
         work: Some(WorkHere { rule, user }),
     }
@@ -517,6 +518,35 @@ async fn one_that_was_taken_out_begins_anew() {
     room.set(Some(MINI), MayWork::Never).await;
     room.now(vec![]);
     room.now(vec![there(MINI, "Mac mini", Rule::Ask)]);
+    assert_eq!(room.core.machine_work().machines[0].may, MayWork::Never);
+}
+
+/// It took this one out, and its person said yes again: it was in the list all the time.
+#[tokio::test]
+async fn one_that_let_this_one_in_anew_starts_at_asking() {
+    let room = Room::new().await;
+    let ssh = room.ssh(MINI);
+    let card = room.asked().await;
+    room.answer(&card, DecisionKind::AllowSession).await;
+    drop(ssh.await.unwrap().unwrap());
+    room.shows(1).await;
+    let anew = |let_in, rule| MachineThere {
+        let_in,
+        ..there(MINI, "Mac mini", rule)
+    };
+    room.now(vec![anew(1, Rule::Ask)]);
+    assert_eq!(room.core.machine_work().machines[0].may, MayWork::Ask);
+    room.shows(0).await;
+    let ssh = room.ssh(MINI);
+    let card = room.asked().await;
+    room.answer(&card, DecisionKind::AllowOnce).await;
+    drop(ssh.await.unwrap().unwrap());
+    // The same number is the same connection.
+    room.now(vec![anew(1, Rule::Ask)]);
+    drop(room.ssh(MINI).await.unwrap().unwrap());
+    // A Never stays.
+    room.set(Some(MINI), MayWork::Never).await;
+    room.now(vec![anew(2, Rule::Ask)]);
     assert_eq!(room.core.machine_work().machines[0].may, MayWork::Never);
 }
 

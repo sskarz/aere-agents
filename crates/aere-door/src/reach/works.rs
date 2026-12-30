@@ -20,6 +20,8 @@ pub struct WorkThere {
     pub name: String,
     /// What it called itself when the person let it in, if `name` is its own word and another one since.
     pub old_name: Option<String>,
+    /// Another number than before: a person said yes to the connection once more, so that no yes from before counts.
+    pub let_in: u64,
     /// There is a line to it, and it has said what it says.
     pub is_here: bool,
     /// What it says about them. `None`: not here, or it can't.
@@ -45,6 +47,8 @@ pub(crate) type WorkMoved = (Key, Moved);
 pub(super) struct Works {
     all: HashMap<Key, Work>,
     jobs: Vec<BoxFuture<'static, WorkMoved>>,
+    /// How often each machine was let in, or let this one in, since Aere opened.
+    pub let_in: HashMap<String, u64>,
 }
 
 impl Others {
@@ -176,15 +180,17 @@ impl Others {
             if self.is_turned_away(&place.id) {
                 return None;
             }
-            let own = place.over_ssh.as_ref().map(|it| it.name.as_str());
+            let own = place.over_ssh.as_ref().map(|it| {
+                let old = it.first_name.as_deref().filter(|old| *old != it.name);
+                (it.name.as_str(), old)
+            });
             let given = place.name.as_deref().map(|name| (name, None));
-            let (name, old_name) = given
-                .or_else(|| name(&place.id))
-                .or(own.map(|own| (own, None)))?;
+            let (name, old_name) = given.or_else(|| name(&place.id)).or(own)?;
             Some(WorkThere {
                 id: place.id.clone(),
                 name: name.to_owned(),
                 old_name: old_name.map(str::to_owned),
+                let_in: self.works.let_in.get(&place.id).copied().unwrap_or(0),
                 is_here: state.is_some(),
                 work: state.and_then(|state| state.work.clone()),
             })

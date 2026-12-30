@@ -179,6 +179,8 @@ pub(crate) enum Act {
     IsOn {
         host: String,
         name: String,
+        /// Its person had to say yes to this machine once more.
+        is_anew: bool,
     },
     /// The state, or its projects.
     Changed,
@@ -596,10 +598,12 @@ impl Link {
                 self.sign = None;
                 self.needs_person = false;
                 self.may_ask = false;
+                let is_anew = matches!(self.state, State::Waits { .. });
                 self.set(State::On);
                 self.out.push(Act::IsOn {
                     host: host.clone(),
                     name: name.clone(),
+                    is_anew,
                 });
                 self.catch_up(now);
             }
