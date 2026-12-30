@@ -6129,10 +6129,12 @@ impl ThreadActor {
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.say_what_ends("The agent's process ended.");
         self.core.session_pays_no_more(&self.thread.id);
-        self.session = None;
-        self.rests_soon = false;
+        // Its process is gone. What it was given goes first: whoever sees that
+        // the session has ended can count on it.
         let given = self.session_given.take();
         self.core.late_agent_ended(&self.thread.project_id, given);
+        self.session = None;
+        self.rests_soon = false;
         let harness = self.session_harness.take();
         self.session_key = None;
         self.agent_there = None;
