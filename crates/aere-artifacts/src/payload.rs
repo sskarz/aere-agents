@@ -70,6 +70,8 @@ pub struct Payload {
     files: Files,
     /// A design made of one page that was handed over alone. In a design that is there it is one frame, not all of it.
     is_one_page: bool,
+    /// A design's pages that nobody gave a width: the agent is told how wide they are.
+    widthless: Vec<String>,
 }
 
 /// Says how much there is, not what.
@@ -122,9 +124,13 @@ impl Payload {
 
     /// A design with one frame, or slides with one.
     pub(crate) fn one_page(page: Vec<u8>, kind: Kind) -> Result<Self, Problem> {
-        let files = Design::of_page(page, kind == Kind::Slides);
-        let mut payload = Self::design(files, kind, false)?;
+        let mut files = Design::of_page(page, kind == Kind::Slides);
+        let mut payload = Self::design(files.clone(), kind, false)?;
         payload.is_one_page = true;
+        if kind == Kind::Design {
+            files.remove(DESIGN_FILE);
+            payload.widthless = Design::handed_over(&files).1;
+        }
         Ok(payload)
     }
 
@@ -134,9 +140,15 @@ impl Payload {
     pub(crate) fn design(mut files: Files, kind: Kind, may_wait: bool) -> Result<Self, Problem> {
         let is_given = files.contains_key(DESIGN_FILE);
         let is_slides = kind == Kind::Slides;
-        let mut design = Design::of_kind(&files, is_slides);
-        if !is_given {
-            design.add_pages(&files);
+        let (mut design, mut widthless) = Design::handed_over(&files);
+        if is_slides || design.is_slides {
+            design = Design::of_kind(&files, is_slides);
+            if !is_given {
+                design.add_pages(&files);
+            }
+        }
+        if is_slides || may_wait {
+            widthless.clear();
         }
         if design.frames.is_empty() {
             return Problem::refused(if is_given && is_slides {
@@ -156,7 +168,9 @@ impl Payload {
             ));
         }
         files.insert(DESIGN_FILE.to_owned(), design.write());
-        Self::checked(kind, DESIGN_FILE.to_owned(), files)
+        let mut payload = Self::checked(kind, DESIGN_FILE.to_owned(), files)?;
+        payload.widthless = widthless;
+        Ok(payload)
     }
 
     /// A design as the person left it on its canvas: also without a frame.
@@ -236,6 +250,7 @@ impl Payload {
             entry,
             files,
             is_one_page: false,
+            widthless: Vec::new(),
         };
         if payload.bytes() > limits::VERSION_BYTES {
             return Problem::refused("Over 25 MB, the limit for one version.");
@@ -250,7 +265,12 @@ impl Payload {
         self.kind
     }
 
-    pub(crate) fn is_one_page(&self) -> bool {
+    /// The pages of a design, as an agent handed it over, for which neither `design.json` nor their viewport gives a width.
+    pub fn widthless(&self) -> &[String] {
+        &self.widthless
+    }
+
+    pub fn is_one_page(&self) -> bool {
         self.is_one_page
     }
 
@@ -440,6 +460,44 @@ mod tests {
             let files = Files::from([(DESIGN_FILE.to_owned(), line.into_bytes())]);
             assert!(Payload::drawn(files, kind).is_err());
         }
+    }
+
+    /// (As `testTheAgentHearsWhichFramesNobodyGaveAWidth` in aere-browser.)
+    #[test]
+    fn a_frame_that_nobody_gave_a_width_is_known() {
+        const PLAIN: &str = "<style>body { width: 375px }</style><h1>Pay</h1>";
+        let made = |frames: Option<&str>| {
+            let cart = r#"<meta name="viewport" content="width=390"><h1>Cart</h1>"#;
+            let mut files = Files::from([
+                ("cart.html".to_owned(), cart.into()),
+                ("pay.html".to_owned(), PLAIN.into()),
+            ]);
+            if let Some(frames) = frames {
+                let design = format!(r#"{{"frames":[{frames}]}}"#);
+                files.insert(DESIGN_FILE.to_owned(), design.into_bytes());
+            }
+            Payload::design(files, Kind::Design, false).unwrap()
+        };
+        let stand = |payload: &Payload| {
+            let frames = Design::read(&payload.files()[DESIGN_FILE]).frames;
+            Vec::from_iter(frames.iter().map(|frame| (frame.x, frame.width)))
+        };
+        assert_eq!(made(None).widthless(), ["pay.html"]);
+        // What `design.json` leaves out, the page's viewport says, and the next one stands beside it.
+        let listed = made(Some(
+            r#"{"file":"cart.html"},{"file":"pay.html","width":"375"}"#,
+        ));
+        assert_eq!(stand(&listed), [(0., 390.), (486., 1_280.)]);
+        assert_eq!(listed.widthless(), ["pay.html"]);
+        let given = made(Some(
+            r#"{"file":"cart.html","width":800},{"file":"pay.html","width":375}"#,
+        ));
+        assert_eq!(stand(&given), [(0., 800.), (896., 375.)]);
+        assert!(given.widthless().is_empty());
+        let content = |kind| Payload::from_content(PLAIN, kind).unwrap();
+        assert_eq!(content(Kind::Design).widthless(), ["page.html"]);
+        assert!(content(Kind::Slides).widthless().is_empty());
+        assert!(content(Kind::Page).widthless().is_empty());
     }
 
     #[test]
