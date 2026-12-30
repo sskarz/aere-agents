@@ -4,9 +4,7 @@ use super::*;
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{CoreOptions, McpBridge};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{
-    HarnessId, PermissionMode, Request, RequestStatus, RuntimeRequest, ThreadStatus,
-};
+use loft_protocol::{PermissionMode, Request, RequestStatus, RuntimeRequest, ThreadStatus};
 use loft_store::Store;
 
 const MINI: &str = "bWluaS1taW5pLW1pbmktbWluaS1taW5pLW1pbmktbWk=";
@@ -625,6 +623,7 @@ async fn agents_are_told_of_them_last() {
 #[cfg(unix)]
 #[tokio::test]
 async fn antigravity_gets_it_as_a_skill() {
+    use loft_protocol::HarnessId;
     let room = Room::new().await;
     let person = room.dir.path().join("person");
     std::fs::create_dir(&person).unwrap();
