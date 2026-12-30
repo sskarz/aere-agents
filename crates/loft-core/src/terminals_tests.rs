@@ -150,8 +150,16 @@ async fn a_late_device_hears_what_is_switched_on() {
             }
         }
     };
-    tokio::time::timeout(HUNG, has_all).await.expect("in time");
+    let is_there = tokio::time::timeout(HUNG, has_all).await;
     let begins = room.all.beginning(&id, None).unwrap();
+    if is_there.is_err() {
+        let last = room.all.read(&id, begins.end.saturating_sub(500), 500);
+        let ShellRead::Bytes(last) = last else {
+            panic!("{last:?}");
+        };
+        let last = String::from_utf8_lossy(&last);
+        panic!("in time: heard of {end}, wrote {}: {last:?}", begins.end);
+    }
     assert!(begins.is_cut && begins.end - begins.place <= 2 * 1024 * 1024);
     assert_eq!(begins.modes, "\u{1b}[?25l\u{1b}[?1049h");
     // It begins with a whole line.
