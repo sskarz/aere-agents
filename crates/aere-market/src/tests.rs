@@ -581,7 +581,10 @@ fn a_link_cant_lead_out_by_another_one() {
 fn zipped(entries: &[(&str, u32, &str)]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, mode, text) in entries {
-        let options = SimpleFileOptions::default().unix_permissions(*mode);
+        // (Made on Windows it would say nothing of what runs.)
+        let options = SimpleFileOptions::default()
+            .system(zip::System::Unix)
+            .unix_permissions(*mode);
         if *mode & 0o170_000 == 0o120_000 {
             zip.add_symlink(*name, *text, options).unwrap();
             continue;
