@@ -524,6 +524,31 @@ mod tests {
         assert!(Payload::from_content("Hello", Kind::Design).is_err());
     }
 
+    /// It would leave a design without frames.
+    #[test]
+    fn what_cant_be_read_of_the_persons_changes_is_refused() {
+        let mut shelf = shelf();
+        for design in [&b""[..], b"[]", b"{\"frames\":"] {
+            let drawn = Drawn {
+                design: design.to_vec(),
+                files: Files::new()
+                    .into_iter()
+                    .map(|(n, d)| (n, Some(d)))
+                    .collect(),
+            };
+            let refused = shelf.all.draw(SHOP, &drawn, 1, None, None, 5);
+            assert!(refused.is_err(), "{design:?}");
+        }
+        assert_eq!(shelf.all.shows(SHOP).unwrap(), (1, 1));
+        // Of a sitting only what differs is written, and all of it is there.
+        shelf.types("a.html", "A1", 1, 6);
+        shelf.types("b.html", "B1", 1, 7);
+        assert_eq!(
+            (shelf.page("a.html"), shelf.page("b.html")),
+            ("A1".into(), "B1".into())
+        );
+    }
+
     #[test]
     fn a_project_has_one_house_style() {
         let mut shelf = shelf();

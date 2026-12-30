@@ -369,6 +369,42 @@ mod tests {
             .unwrap()
     }
 
+    /// Nobody waits any more for what an agent said to it.
+    #[test]
+    fn after_a_restart_a_comment_without_an_answer_can_go_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Artifacts::open(&dir.path().join("a.db")).unwrap();
+        let mut all = open();
+        let it = design(&mut all);
+        let anchor = Anchor::on_design(&told()).unwrap();
+        let ids = [10, 11, 12].map(Uuid::from_u128);
+        for (at, id) in ids.into_iter().enumerate() {
+            all.add_comment(id, it.id, 1, &anchor, &format!("{at}"), 5)
+                .unwrap();
+        }
+        let [there, answered, other] = ids;
+        let sent = all.mark_sent(&[there, answered], "t3", None, true, 6);
+        assert_eq!(sent.unwrap(), [there, answered]);
+        // What was sent or taken away meanwhile doesn't go a second time.
+        all.remove_comments(&[other], 6).unwrap();
+        let again = all.mark_sent(&[there, other], "t3", None, true, 6);
+        assert_eq!(again.unwrap(), Vec::<Uuid>::new());
+        all.got_there(&[there, answered]).unwrap();
+        all.answer_comment(answered, Ok(("Red.", "claude")))
+            .unwrap();
+        drop(all);
+        let comments = open().comments(it.id).unwrap();
+        let shown: Vec<_> = comments
+            .iter()
+            .map(|one| {
+                let place = one.anchor.design().unwrap();
+                let is_sent = one.state != crate::CommentState::Unsent;
+                (is_sent, place.answer.as_deref(), place.problem.is_some())
+            })
+            .collect();
+        assert_eq!(shown, [(false, None, true), (true, Some("Red."), false)]);
+    }
+
     #[test]
     fn a_comment_has_a_number_of_its_own_and_an_answer_until_it_is_resolved() {
         let dir = tempfile::tempdir().unwrap();

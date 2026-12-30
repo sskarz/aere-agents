@@ -149,6 +149,78 @@ async fn a_comment_on_a_design_gets_an_answer() {
     assert_eq!(read(core, &on.id).await.2.len(), 2);
 }
 
+/// What became of the comment that says `body`: its answer, or why it goes
+/// again.
+async fn comes_of(core: &Arc<Core>, on: &ArtifactInfo, body: &str) -> Result<String, String> {
+    let comes = async {
+        loop {
+            let there = place(core, &on.id).await;
+            let one = there.iter().find(|one| one.body == body).unwrap();
+            let place = one.anchor.design().unwrap();
+            if let Some(answer) = place.answer.clone() {
+                break Ok(answer);
+            }
+            if let Some(problem) = place.problem.clone() {
+                break Err(problem);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, comes).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_comment_in_line_gets_its_own_answer() {
+    let hand: Script = |me, message| {
+        Box::pin(async move {
+            match message {
+                it if it.contains("for a while") => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    "That was long.".to_owned()
+                }
+                it if it.contains(": Red") => "It is red.".to_owned(),
+                it if it.contains(": Breaks") => {
+                    me.events.send(HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        usage: None,
+                        error: Some("no network".to_owned()),
+                    });
+                    ENDED.to_owned()
+                }
+                it if it.contains(": Never") => std::future::pending().await,
+                _ => "Done.".to_owned(),
+            }
+        })
+    };
+    let lead = Lead::with(hand, rest).await;
+    let core = lead.core();
+    let on = drawn(core, &lead.mate(), &lead.project).await;
+    let sends = async |body: &str| {
+        let one = remark(core, &on, body).await;
+        core.handle(send(&on, &[one.id])).await.unwrap();
+    };
+    lead.person_writes("Work for a while.").await;
+    sends("Red").await;
+    assert_eq!(comes_of(core, &on, "Red").await.unwrap(), "It is red.");
+    lead.rests(&lead.chat).await;
+    // One whose turn failed, or whose chat is gone, can go again.
+    sends("Breaks").await;
+    comes_of(core, &on, "Breaks").await.unwrap_err();
+    sends("Never").await;
+    let is_at_it = || {
+        let given = delivered(core, &lead.chat);
+        given.iter().any(|(text, _)| text.contains(": Never"))
+    };
+    until("it is at it", is_at_it).await;
+    // Nor does it wait for ever after a restart.
+    let lead = lead.again().await;
+    let problem = comes_of(lead.core(), &on, "Never").await.unwrap_err();
+    assert!(!problem.is_empty());
+    let first = place(lead.core(), &on.id).await.remove(0);
+    let place = first.anchor.design().unwrap();
+    assert_eq!(place.answer.as_deref(), Some("It is red."));
+}
+
 #[tokio::test]
 async fn a_design_is_built_and_followed() {
     let lead = Lead::new(rest).await;
@@ -180,6 +252,32 @@ async fn a_design_is_built_and_followed() {
         lead.asks(build(&["pay.html"], None)).await,
         Ok(Response::Ok)
     ));
+    let is_told = || {
+        let given = delivered(core, &lead.chat);
+        given.iter().any(|(text, _)| *text == task)
+    };
+    until("it is told", is_told).await;
+    // In another project it is a design of that one's: its agents read no others.
+    let path = lead.machine.path("other");
+    std::fs::create_dir_all(&path).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let other = lead.asks(Request::AddProject { path, name: None }).await;
+    let Ok(Response::Project { project: other }) = other else {
+        panic!("{other:?}");
+    };
+    let built = lead.asks(build(&["pay.html"], Some(&other.id))).await;
+    let Ok(Response::Thread { thread }) = built else {
+        panic!("{built:?}");
+    };
+    assert_eq!(thread.project_id, other.id);
+    let theirs = all(core, &other.id).await;
+    assert_eq!((theirs.len(), theirs[0].version), (1, 1));
+    until("it is there too", || {
+        !delivered(core, &thread.id).is_empty()
+    })
+    .await;
+    let task = delivered(core, &thread.id).remove(0).0;
+    assert!(task.contains("a1 · “Shop” (v1)"), "{task}");
 
     let style = |is_it| Request::SetHouseStyle {
         artifact_id: on.id.clone(),
@@ -258,7 +356,7 @@ async fn live_the_canvas_saves_and_follows() {
             .await
     };
     let is = async |script: &str| {
-        for _ in 0..200 {
+        for _ in 0..600 {
             if run(script).await == Some(true.into()) {
                 return;
             }
@@ -309,12 +407,46 @@ async fn live_the_canvas_saves_and_follows() {
     assert!(file(&first).await.contains(">Hi</h1>"));
     assert!(file("pay.html").await.contains("Pay later"));
 
+    // Words that are being typed: another version waits, and once the person's keys go elsewhere they are kept, and it comes.
+    let types = |words: &str| {
+        format!(
+            "(() => {{ for (const frame of canvas.design.frames) {{ \
+             const el = canvas.pageOf(frame).doc.querySelector('h1'); if (!el) continue; \
+             canvas.setPick({{ kind: 'thing', frame, el }}); canvas.type(true); const area = canvas.typing.area; \
+             area.value = '{words}'; area.dispatchEvent(new Event('input')); return !!canvas.typing; }} }})()"
+        )
+    };
+    let edit = |old: &str, new: &str| {
+        json!({ "artifact": "a1", "note": "Words", "file": "pay.html",
+            "edits": [{ "old_text": old, "new_text": new }] })
+    };
+    assert_eq!(run(&types("Half")).await, Some(true.into()));
+    let before = read(core, &one.id).await.0.version;
+    let version = edit("Pay later", "Pay today");
+    mate.does("edit_artifact", version).await;
+    assert!(read(core, &one.id).await.0.version > before);
+    let rest_ask = Request::ArtifactCanvas {
+        id: page.clone(),
+        ask: CanvasAsk::Rest,
+    };
+    lead.asks(rest_ask).await.unwrap();
+    is("!canvas.typing && canvas.files['pay.html'].includes('Pay today')").await;
+    canvas.settles().await;
+    assert!(file(&first).await.contains(">Half</h1>"));
+    assert!(file("pay.html").await.contains("Pay today"));
+    // Nobody looks at it any more: the same.
+    assert_eq!(run(&types("Whole")).await, Some(true.into()));
+    canvas.left();
+    canvas.settles().await;
+    assert!(file(&first).await.contains(">Whole</h1>"));
+
     // Picked, asked, commented: whoever used it last hears of it.
     let pick = "(() => { const frame = canvas.design.frames.find((one) => one.file === 'pay.html'); \
         canvas.setPick({ kind: 'frame', frame }); return true; })()";
     run(pick).await;
     let picked = hears(&mut events, |said| {
-        matches!(said, CanvasSaid::Picked { .. })
+        matches!(said, CanvasSaid::Picked { part: Some(part) }
+            if part.file.as_deref() == Some("pay.html"))
     })
     .await;
     let CanvasSaid::Picked { part: Some(part) } = picked else {
@@ -330,6 +462,16 @@ async fn live_the_canvas_saves_and_follows() {
         id: page.clone(),
         ask,
     };
+    // And whoever comes later can ask.
+    let Ok(Response::CanvasSaid { said }) = lead.asks(ask(CanvasAsk::Say)).await else {
+        panic!("it says nothing");
+    };
+    let has = |it: &CanvasSaid| said.contains(it);
+    assert!(
+        has(&CanvasSaid::Picked { part: Some(part) })
+            && has(&CanvasSaid::Tool { is_comment: false }),
+        "{said:?}"
+    );
     lead.asks(ask(CanvasAsk::Play)).await.unwrap();
     let play = hears(&mut events, |said| matches!(said, CanvasSaid::Play { .. })).await;
     assert_eq!(
@@ -414,6 +556,8 @@ async fn live_the_canvas_saves_and_follows() {
     assert_eq!(size.0, 600);
     save(ArtifactFormat::Frames, &to("frames")).await;
     assert_eq!(std::fs::read_dir(to("frames")).unwrap().count(), 2);
+    save(ArtifactFormat::Zip, &to("it.zip")).await;
+    assert!(std::fs::read(to("it.zip")).unwrap().starts_with(b"PK"));
     save(ArtifactFormat::Folder, &to("pages")).await;
     assert!(to("pages/pay.html").exists() && !to("pages/design.json").exists());
     if let Some(kept) = std::env::var_os("AERE_KEEP") {

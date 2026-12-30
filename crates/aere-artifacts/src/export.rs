@@ -403,6 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn a_zip_holds_the_folder() {
+        use std::io::Read as _;
+        let packed = zipped(&payload(&["css/a.css"]), "Shop").unwrap();
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(packed)).unwrap();
+        let mut names: Vec<_> = (zip.file_names())
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Shop/css/a.css", "Shop/index.html"]);
+        let mut page = String::new();
+        let mut file = zip.by_name("Shop/index.html").unwrap();
+        file.read_to_string(&mut page).unwrap();
+        assert_eq!(page, "page");
+    }
+
+    #[test]
     fn a_folder_never_replaces_anything() {
         let all = tempfile::tempdir().unwrap();
         let (folder, file) = (all.path().join("folder"), all.path().join("file"));

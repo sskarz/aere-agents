@@ -224,6 +224,7 @@ fn a_frame_is_played_and_its_links_followed(cx: &mut TestAppContext) {
     app.pictures_of("play2 Checkout.html");
     app.clicks("artifact page");
     app.cx.simulate_keystrokes("escape");
+    app.draws();
     app.pictures_of("canvas");
     assert!(app.sees("comment") && !app.sees("page width"));
 }

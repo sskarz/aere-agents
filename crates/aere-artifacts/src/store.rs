@@ -288,7 +288,10 @@ mod tests {
                 .create(THIRD, "Third", "", &page("c"), &maker(), 3)
                 .map(drop)
         },
-        |store| store.mark_sent(&[COMMENT], "chat", Some(CHAT), false, 4),
+        |store| {
+            let sent = store.mark_sent(&[COMMENT], "chat", Some(CHAT), false, 4);
+            sent.map(|_| ())
+        },
         |store| {
             store
                 .agent_updated(
