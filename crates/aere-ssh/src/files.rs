@@ -64,6 +64,7 @@ pub fn program(ssh: &str, config: &str) -> Option<String> {
 }
 
 /// What `sshd -i -f` reads. `folder`: this connection's own, with the host's key in `host` and the one that may sign in in `key`.
+/// (Each kind of forwarding is named too: `DisableForwarding` alone leaves the agent's and X11's on before OpenSSH 10, and so on a Mac.)
 pub fn host(folder: &str) -> Option<String> {
     is_plain(folder).then_some(())?;
     Some(format!(
@@ -76,6 +77,10 @@ KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
 DisableForwarding yes
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+AllowTcpForwarding no
+X11Forwarding no
 PermitTunnel no
 PermitUserRC no
 PermitUserEnvironment no
