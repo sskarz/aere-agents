@@ -14,8 +14,8 @@ use tokio::sync::Notify;
 use super::fake::project;
 use super::room::Room;
 use crate::host::Out;
-use crate::reach::{Came, Do, Found, Others};
-use crate::ssh::Address;
+use crate::reach::{Came, Do, Found, Others, Trouble};
+use crate::ssh::{Address, No};
 
 struct Machine {
     room: Room,
@@ -1375,6 +1375,128 @@ async fn one_that_doesnt_want_this_machine_is_asked_only_when_the_person_tries()
     assert!(shown(&two, 0)[0].is_on() && !place(&two).is_turned_away);
 }
 
+/// Its person takes this machine out while there is no line, so nobody here hears of it.
+fn takes_it_out_unheard(two: &mut Two) {
+    two.break_lines();
+    let id = two.id(0);
+    let room = &mut two.all[1].room;
+    room.host.remove(&id, room.now);
+}
+
+async fn asks_after_a_try_again(two: &mut Two) {
+    let there = two.id(1);
+    let one = &mut two.all[0];
+    one.others.try_again(&there, one.room.now.steady);
+    two.settle().await;
+    assert!(two.is_asked(1));
+    two.answer_there(1, true).await;
+    two.wait(1).await;
+    assert!(shown(two, 0)[0].is_on());
+}
+
+#[tokio::test]
+async fn one_that_took_this_machine_out_unheard_asks_nobody_there() {
+    let mut two = added_over_ssh().await;
+    takes_it_out_unheard(&mut two);
+    two.wait(3).await;
+    let place = |two: &Two| two.all[0].others.places()[0].over_ssh.clone().unwrap();
+    assert!(!two.is_asked(1) && two.lines.is_empty());
+    assert!(place(&two).is_turned_away && !shown(&two, 0)[0].is_on());
+    asks_after_a_try_again(&mut two).await;
+    assert!(!place(&two).is_turned_away);
+}
+
+/// Two that open each other, and this one has the other's SSH address.
+async fn both_ways_with_an_address() -> Two {
+    let mut two = added_over_ssh().await;
+    two.press_connect(0);
+    two.settle().await;
+    if two.is_asked(1) {
+        two.answer_there(1, true).await;
+    }
+    two.answer_here(0, true).await;
+    two.wait(3).await;
+    assert!(shown(&two, 0)[0].is_on() && !shown(&two, 0)[0].is_one_way);
+    two
+}
+
+#[tokio::test]
+async fn one_that_opens_both_ways_asks_nobody_there_either() {
+    // On the same network, and on another one.
+    for is_near in [true, false] {
+        let mut two = both_ways_with_an_address().await;
+        two.is_near = is_near;
+        takes_it_out_unheard(&mut two);
+        let place = |two: &Two| two.all[0].others.places()[0].over_ssh.clone().unwrap();
+        for _ in 0..4 {
+            two.wait(20).await;
+            assert!(!two.is_asked(1), "near: {is_near}");
+        }
+        assert!(place(&two).is_turned_away && !shown(&two, 0)[0].is_on());
+        // Neither when somebody looks again.
+        two.look(0, false);
+        two.wait(120).await;
+        two.look(0, true);
+        two.wait(20).await;
+        assert!(!two.is_asked(1), "near: {is_near}");
+        asks_after_a_try_again(&mut two).await;
+    }
+}
+
+/// Connected again on the network, the address counts again too.
+#[tokio::test]
+async fn what_was_turned_away_is_over_once_both_say_yes() {
+    let mut two = both_ways_with_an_address().await;
+    takes_it_out_unheard(&mut two);
+    two.wait(20).await;
+    let place = |two: &Two| two.all[0].others.places()[0].over_ssh.clone().unwrap();
+    assert!(place(&two).is_turned_away);
+    two.press_connect(0);
+    two.settle().await;
+    two.answer_there(1, true).await;
+    two.answer_here(0, true).await;
+    assert!(!place(&two).is_turned_away);
+}
+
+/// Its SSH address leads nowhere any more: that is no reason to stop looking on the network.
+#[tokio::test]
+async fn whatever_is_wrong_over_ssh_the_network_is_tried_on() {
+    let refused = |why| aere_wire::line(&Greeting::Refused { why });
+    for wrong in [
+        None,
+        Some(Refusal::HostIsOlder),
+        Some(Refusal::NotForAgents),
+    ] {
+        let mut two = both_ways_with_an_address().await;
+        drops(&mut two);
+        let one = &mut two.all[0];
+        let (others, gate) = (&mut one.others, &mut one.room.host.gate);
+        let mut now = one.room.now;
+        let mut ways = Vec::new();
+        while ways.len() < 4 {
+            for act in others.take_out() {
+                let Do::Dial { conn, there } = act else {
+                    continue;
+                };
+                ways.push(there.ssh.is_some());
+                if there.ssh.is_some() {
+                    others.opened(conn, None, None, gate, now);
+                    match wrong {
+                        Some(why) => others.heard(conn, &refused(why), gate, now),
+                        None => others.failed(conn, Trouble::Ssh(No::LoginOff), gate, now),
+                    }
+                } else {
+                    others.closed(conn, gate, now);
+                }
+            }
+            let next = others.deadline().expect("it is tried again");
+            now.steady = now.steady.max(next);
+            others.tick(gate, now);
+        }
+        assert_eq!(ways, [false, true, false, true]);
+    }
+}
+
 #[tokio::test]
 async fn why_it_cant_be_added_over_ssh_is_said_until_it_was_read() {
     let mut two = Two::new().await;
@@ -1422,6 +1544,8 @@ async fn the_address_of_this_very_machine_is_known_as_that() {
     let said = others.connecting(gate).and_then(|new| new.problem);
     assert_eq!(
         said.as_deref(),
-        Some("That is the address of this computer.")
+        Some(
+            "That leads back to this computer, or through a tunnel. Use the machine\u{2019}s own address."
+        )
     );
 }

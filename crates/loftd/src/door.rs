@@ -19,9 +19,9 @@ use loft_protocol::agent_rows::RowChange;
 use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
-    AccountState, AgentHas, AgentItem, AgentRead, AgentsMay, ArtifactInfo, DoorStatus, ErrorBody,
-    ErrorCode, HarnessId, KeyService, MachineChatState, Project, ProjectId, Request, Response,
-    RuntimeRequest, ServerMsg, ServiceKey, Snapshot, Thread, ThreadId, Topic,
+    AccountState, AgentHas, AgentItem, AgentRead, AgentsMay, ArtifactInfo, DoorDevice, DoorStatus,
+    ErrorBody, ErrorCode, HarnessId, KeyService, MachineChatState, Project, ProjectId, Request,
+    Response, RuntimeRequest, ServerMsg, ServiceKey, Snapshot, Thread, ThreadId, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -183,7 +183,7 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
             now.asking.as_ref().map(|asking| DoorStatus {
                 asking: Some(asking.clone()),
                 is_sharing: now.is_sharing,
-                devices: now.let_in_by_a_yes().to_vec(),
+                devices: now.let_in_by_a_yes().iter().map(only_who).collect(),
                 ..DoorStatus::default()
             })
         };
@@ -198,6 +198,16 @@ pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
         if status.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// Who it is. What it does meanwhile makes no new question.
+fn only_who(device: &DoorDevice) -> DoorDevice {
+    DoorDevice {
+        last_seen: 0,
+        is_here: false,
+        machine: None,
+        ..device.clone()
     }
 }
 

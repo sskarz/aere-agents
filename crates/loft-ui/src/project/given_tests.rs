@@ -917,4 +917,13 @@ fn saved_instructions_say_who_gets_them_until_the_next_word(cx: &mut TestAppCont
     app.cx.simulate_input("!");
     app.draws();
     assert!(!app.sees("instructions are saved"));
+    // Nothing is left of them: no chat starts with any.
+    app.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a backspace"
+    } else {
+        "ctrl-a backspace"
+    });
+    app.clicks("save instructions");
+    assert_eq!(engine.borrow().context.instructions, "");
+    assert!(app.sees("instructions are saved") && !app.sees("new chats start with these"));
 }

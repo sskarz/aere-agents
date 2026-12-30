@@ -227,6 +227,7 @@
     {"op": "door_answer", "allow": false, "code": "none"},
     {"op": "door_remove", "id": "none"},
     {"op": "door_connect", "to": "none"},
+    {"op": "door_connect_ssh", "address": "me@nowhere.invalid"},
     {"op": "door_confirm", "allow": false, "code": "none"},
     {"op": "machine", "machine": "none", "act": "try_again"},
     {"op": "voice_status"},

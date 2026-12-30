@@ -477,12 +477,19 @@ impl GivenView {
                 this.filled = sent;
                 this.is_saved = !this.is_changed(cx);
                 if this.is_saved {
-                    crate::reader::notes(SAVED);
+                    crate::reader::notes(this.saved());
                 }
             }
             // Somebody else may have saved others by now.
             this.hears(cx);
         });
+    }
+
+    fn saved(&self) -> &'static str {
+        if self.filled.trim().is_empty() {
+            return "Saved.";
+        }
+        SAVED
     }
 
     /// The person saw that they were changed. Theirs go over that, or go.
@@ -796,8 +803,11 @@ impl GivenView {
             .children(self.said_of(Part::Instructions, p))
             .children(self.is_saved.then(|| {
                 let said = div().text_size(px(12.5)).text_color(p.muted_foreground);
-                said.child(SAVED)
-                    .debug_selector(|| "instructions are saved".into())
+                let words = self.saved();
+                said.child(div().child(words).when(words == SAVED, |it| {
+                    it.debug_selector(|| "new chats start with these".into())
+                }))
+                .debug_selector(|| "instructions are saved".into())
             }))
             .children(other)
             .child(
