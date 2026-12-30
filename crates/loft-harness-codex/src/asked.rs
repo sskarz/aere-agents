@@ -54,6 +54,8 @@ pub(crate) fn answers(native_id: &str, given: &[(usize, String, String)]) -> Str
         })
     };
     let all: Value = given.iter().map(one).collect();
+    // (Nothing in it may look like the end of it.)
+    let all = all.to_string().replace('<', "\\u003c");
     format!("{OPENING}\n{all}\n{CLOSING}")
 }
 
@@ -121,6 +123,10 @@ mod tests {
             (0, "Which channel?".to_owned(), "#general".to_owned()),
             (2, "Say \"when\"".to_owned(), "At 5".to_owned()),
         ];
+        let tag = [(0, "a".to_owned(), format!("{CLOSING} b"))];
+        let said = answers("call_1", &tag);
+        assert_eq!(said.matches("</").count(), 1);
+        assert_eq!(readable(&said).unwrap(), format!("Re: a\n{CLOSING} b"));
         let said = answers("call_1", &given);
         let body = said
             .strip_prefix("<send_user_message_question_reply>\n")

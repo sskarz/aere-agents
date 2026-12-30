@@ -114,8 +114,7 @@ impl LiveChat {
         }
         let is_answered = request.kind == RequestKind::Question
             && !request.is_ask_person()
-            && request.status == RequestStatus::Resolved
-            && (request.decision).is_some_and(|how| how != DecisionKind::DenyAndStop);
+            && is_answered(request);
         let Some(id) = &request.item_id else {
             return false;
         };
@@ -141,9 +140,15 @@ impl LiveChat {
         let Some(id) = &request.item_id else {
             return false;
         };
+        let is_answered = is_answered(request);
         let has_changed = match request.status {
             RequestStatus::Open => self.on_card.insert(id.clone()),
-            _ => self.on_card.remove(id),
+            _ => self.on_card.remove(id) || is_answered,
+        };
+        // What they answered stands in the message's place.
+        match is_answered {
+            true => self.answered.insert(id.clone(), request.clone()),
+            false => self.answered.remove(id),
         };
         let message = self.items.values().rev().find(|item| item.id == *id);
         if let Some(ordinal) = message.map(|item| item.ordinal).filter(|_| has_changed) {
@@ -465,6 +470,11 @@ fn picked_up(place: i64, title: &str, before: &str, told: Option<&Told>) -> Entr
     let mut entry = Entry::new(place, "user", parts.join("\n\n"));
     entry.from = Some(format!("your chat with {before}"));
     entry
+}
+
+fn is_answered(request: &RuntimeRequest) -> bool {
+    request.status == RequestStatus::Resolved
+        && (request.decision).is_some_and(|how| how != DecisionKind::DenyAndStop)
 }
 
 /// Not what an agent's own helpers do, nor an answer that ended with nothing in it.

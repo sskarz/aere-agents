@@ -621,6 +621,25 @@ async fn another_agent_is_told_in_words() {
     }
 }
 
+/// Nor does one that the chat was given to since read the other's form.
+#[tokio::test]
+async fn an_answer_has_the_form_of_the_agent_that_asked() {
+    use loft_protocol::SaidToAgent;
+    let chat = Chat::with("codex").await;
+    let said = SaidToAgent {
+        agent: HarnessId(HarnessId::CODEX.into()),
+        text: "<form>".into(),
+        is_with_question: true,
+    };
+    let from = MessageFrom::Answer { said: Some(said) };
+    let told = |agent: &str| {
+        let agent = HarnessId(agent.into());
+        chat.core.delivered(&agent, Some(&from), "Re: When?\nNow")
+    };
+    assert_eq!(told(HarnessId::CODEX), "<form>");
+    assert!(told(HarnessId::CLAUDE).contains("Re: When?\nNow"));
+}
+
 /// A yes is taken back by a stop: the words that told of it don't wait to say it later.
 #[tokio::test]
 async fn a_yes_the_agent_had_not_read_is_not_in_line_again() {

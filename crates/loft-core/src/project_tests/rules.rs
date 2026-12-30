@@ -2356,3 +2356,36 @@ async fn a_message_in_a_project_that_was_put_away_says_nobody_can_be_woken() {
     assert!(sent.is_error);
     assert!(!sent.text.contains("messages waiting"), "{}", sent.text);
 }
+
+/// How far they had got with several questions isn't written down: they begin with the first again, and once.
+#[tokio::test]
+async fn several_questions_begin_again_after_a_restart() {
+    let mut lead = Lead::new(rest).await;
+    lead.rests(&lead.chat).await;
+    let question = |id: &str| json!({ "id": id, "question": format!("{id}?"), "options": [], "allow_other": true });
+    let questions = json!({ "questions": [question("Oak"), question("When")], loft_protocol::ASKED_IN: "call_1" });
+    let request: loft_protocol::RuntimeRequest = serde_json::from_value(json!({
+        "id": RequestId::new(), "thread_id": lead.chat, "turn_id": null, "item_id": null, "kind": "question",
+        "title": "Question: Oak?", "detail": questions, "options": ["allow_once", "deny"], "status": "open",
+        "decision": null, "opened_at_ms": 0,
+    }))
+    .unwrap();
+    let asked = Event::RequestOpened {
+        request: request.clone(),
+    };
+    lead.core().commit(vec![asked]).unwrap();
+    let on_cards = |lead: &Lead| lead.core().coordinators_questions(&lead.project);
+    let says = |words: &str| CardPress::Words { text: words.into() };
+    for _ in 0..2 {
+        assert_eq!(on_cards(&lead), std::slice::from_ref(&request.id));
+        let chat = lead.chat.clone();
+        let first = lead.press_on(&lead.project, &chat, request.id.clone(), says("Yes"));
+        first.await.unwrap();
+        until("the second is asked", || {
+            on_cards(&lead).first().is_some_and(|id| *id != request.id)
+        })
+        .await;
+        lead = lead.again().await;
+    }
+    assert_eq!(on_cards(&lead), std::slice::from_ref(&request.id));
+}

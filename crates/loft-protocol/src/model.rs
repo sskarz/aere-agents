@@ -848,6 +848,17 @@ pub struct Writer {
     pub mode_id: Option<String>,
 }
 
+/// `MessageFrom::Answer::said`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaidToAgent {
+    /// Any other that the chat has by now is told in words.
+    pub agent: HarnessId,
+    pub text: String,
+    /// The chat shows the answers where the questions stood, so the message isn't shown as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_with_question: bool,
+}
+
 /// Who a message to an agent comes from, when it isn't the person. The
 /// daemon says so to the agent; nothing in the message's text does.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -868,9 +879,9 @@ pub enum MessageFrom {
     },
     /// The app, with the person's answer to what the agent asked them.
     Answer {
-        /// The same as the agent reads it, where it has a form of its own for answers.
+        /// The same as the agent that asked reads it, where it has a form of its own for answers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        said: Option<String>,
+        said: Option<SaidToAgent>,
     },
     /// The app, about a change of its project that the agent asked for.
     Change,

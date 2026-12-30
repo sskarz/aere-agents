@@ -44,6 +44,21 @@ pub(crate) fn is_question(item: &Item) -> bool {
     matches!(&item.body, ItemBody::ToolCall { tool, .. } if tool == QUESTION_TOOL)
 }
 
+/// Whether what the person answered stands in the place of `item`, a message
+/// that had the questions in it (Codex's, outside its Plan mode).
+pub(crate) fn is_answered_message(model: &loft_client::model::ThreadModel, item: &Item) -> bool {
+    matches!(item.body, ItemBody::AssistantMessage { .. }) && answered::is_in_place_of(model, item)
+}
+
+pub(crate) fn render_answered(
+    thread: &Entity<ThreadState>,
+    state: &ThreadState,
+    item: &Item,
+    p: &Palette,
+) -> AnyElement {
+    answered::row(thread, state, item, p)
+}
+
 /// A request answered through a form rather than approval buttons. (A change
 /// an agent wants for its project has a card of its own.)
 pub(crate) fn is_form(req: &RuntimeRequest) -> bool {

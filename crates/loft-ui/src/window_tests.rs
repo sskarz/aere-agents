@@ -975,6 +975,76 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     });
 }
 
+/// What Codex asks in passing is a message; the card has it, and then the answers stand in its place. The message that tells the agent of
+/// them isn't shown as well.
+#[gpui::test]
+fn what_was_asked_in_passing_is_there_once(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 3);
+    app.opens("chat");
+    let words = json!({ "kind": "assistant_message", "text": "Which?" });
+    steps(&mut app, "chat", "asks", "completed", words);
+    let mut asked = which();
+    asked[loft_protocol::ASKED_IN] = json!("call_1");
+    app.asks_for("chat", "in", "question", asked);
+    let answers = |app: &mut Shown, decision: loft_protocol::DecisionKind| {
+        app.state("chat").update(app.cx, |state, _| {
+            let request = state.model.as_mut().unwrap().requests.last_mut().unwrap();
+            request.item_id = Some(ItemId("asks".into()));
+            request.decision = Some(decision);
+            let given = json!({ "answers": [{ "id": "q", "answers": ["Two"] }] });
+            request.reply = serde_json::from_value(given).ok();
+        });
+        app.hears("chat", "in");
+    };
+    let is_there = |app: &mut Shown, item: &str| {
+        app.state("chat").update(app.cx, |state, cx| {
+            state.sync_rows(None, cx);
+            state.row_of_item(&ItemId(item.into())).is_some()
+        })
+    };
+    answers(&mut app, loft_protocol::DecisionKind::AllowOnce);
+    let said = json!({ "agent": "codex", "text": "<form>", "is_with_question": true });
+    let told = json!({ "kind": "user_message", "text": "Re: Which?\nTwo", "from": { "who": "answer", "said": said } });
+    steps(&mut app, "chat", "told", "completed", told);
+    let words = json!({ "kind": "assistant_message", "text": "Two it is." });
+    steps(&mut app, "chat", "goes on", "completed", words);
+    app.ends("chat");
+    assert!(is_there(&mut app, "asks") && !is_there(&mut app, "told"));
+    app.draws();
+    assert!(app.cx.debug_bounds("you answered").is_some());
+
+    // Stopped instead, the message says it.
+    answers(&mut app, loft_protocol::DecisionKind::DenyAndStop);
+    app.draws();
+    assert!(app.cx.debug_bounds("you answered").is_none());
+}
+
+/// A new chat begins with the agent that the person used last, if it is there and signed in.
+#[gpui::test]
+fn the_usual_agent_is_the_one_used_last(cx: &mut TestAppContext) {
+    use loft_protocol::HarnessId;
+    let app = Shown::new(cx);
+    app.store.update(app.cx, |store, cx| {
+        let agent = |id: &str| HarnessId(id.into());
+        let mut chats = [thread("old"), thread("new"), thread("automated")];
+        for (at, chat) in chats.iter_mut().enumerate() {
+            chat.started_at_ms = Some(at as i64);
+        }
+        (chats[0].harness, chats[1].harness) = (agent("claude"), agent("codex"));
+        chats[2].automation_id = Some("auto".to_owned().into());
+        store.workspace.threads.extend(chats);
+        store.on_workspace_snapshot(cx);
+        assert_eq!(store.usual_agent(), agent("codex"));
+        // Picked since, it stays when the line to the engine comes back.
+        store.default_harness = agent("claude");
+        store.on_workspace_snapshot(cx);
+        assert_eq!(store.usual_agent(), agent("claude"));
+        store.default_harness = agent("opencode");
+        assert_eq!(store.usual_agent(), agent("claude"), "it isn't here");
+    });
+}
+
 #[path = "workspace/projects_tests.rs"]
 mod projects;
 #[path = "setting_up_tests.rs"]

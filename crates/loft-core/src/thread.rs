@@ -3603,11 +3603,17 @@ impl ThreadActor {
     fn send(&mut self, mut message: Outgoing, with: With) -> CoreResult<Response> {
         self.core.mark_whether_it_may_answer(message.from.as_mut());
         // Who wrote it, if that wasn't the person.
-        let mut text = self.core.delivered(message.from.as_ref(), &message.text);
+        let mut text =
+            self.core
+                .delivered(&self.thread.harness, message.from.as_ref(), &message.text);
         for (from, others) in &mut message.with_others {
             self.core.mark_whether_it_may_answer(Some(from));
             text.push_str("\n\n");
-            text.push_str(&self.core.delivered(Some(from), others));
+            text.push_str(
+                &self
+                    .core
+                    .delivered(&self.thread.harness, Some(from), others),
+            );
         }
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
@@ -4000,7 +4006,11 @@ impl ThreadActor {
         for (mut item, mut message) in self.messages_of_turn()? {
             let was = message.from.clone();
             self.core.mark_whether_it_may_answer(message.from.as_mut());
-            texts.push(self.core.delivered(message.from.as_ref(), &message.text));
+            texts.push(self.core.delivered(
+                &self.thread.harness,
+                message.from.as_ref(),
+                &message.text,
+            ));
             if message.from != was
                 && let ItemBody::UserMessage { from, .. } = &mut item.body
             {
@@ -4294,7 +4304,8 @@ impl ThreadActor {
         }
         self.core.mark_whether_it_may_answer(message.from.as_mut());
         let (text, attachments) = (
-            self.core.delivered(message.from.as_ref(), &message.text),
+            self.core
+                .delivered(&self.thread.harness, message.from.as_ref(), &message.text),
             message.attachments.clone(),
         );
         let writer = message.most.clone().or_else(|| message.lifted.clone());

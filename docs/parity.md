@@ -232,8 +232,9 @@ These came with agentloft unless it says otherwise. For exactly the same app the
 ## Not sure
 
 - **Look and movement:** nothing was run. Sizes, colours, spacing and motion need the two apps side by side.
+- **The agent of a new chat** is the one of the chat the person began last, if it is there and signed in, else the first that is. Today's app also remembers one that was only picked.
 - **Queue:** whether today's rule "one per turn" or "all together" after a turn matches wasn't followed to the end.
-- **Codex's questions** come in two ways, both cards since the first try on a Mac: the ones it waits for, and those it asks in passing in a message, outside its Plan mode (`loft-harness-codex/src/asked.rs`). The second kind was tried with a stand-in and by today's Mac app's description of it, not yet with a signed-in Codex.
+- **Codex's questions** come in two ways, both cards since the first try on a Mac: the ones it waits for, and those it asks in passing in a message, outside its Plan mode (`loft-harness-codex/src/asked.rs`). The second kind was tried with a stand-in and by today's Mac app's description of it, not yet with a signed-in Codex. Once answered, "You answered Codex" stands where the message was, here and on a phone.
 - **Deleting a chat:** the agents' own copies are asked to go once Undo is over, as today; which agents do it (`Harness::forget`) was tried with stand-ins only.
 - **Find in a chat** and folding of long messages weren't found in today's docs or code; they are listed as extras.
 - **A folder dropped on the sidebar** makes a project, or goes to the one that has it, as today (`ui/workspace/projects.rs`). Dragging one from a real file manager wasn't tried.

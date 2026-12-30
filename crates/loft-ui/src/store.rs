@@ -60,6 +60,14 @@ fn is_about_change(body: &ItemBody) -> bool {
     matches!(body, ItemBody::UserMessage { from, .. } if *from == of_change)
 }
 
+/// The person's answers to what an agent asked in passing: they stand where it
+/// asked.
+fn is_with_question(body: &ItemBody) -> bool {
+    use loft_protocol::MessageFrom::Answer;
+    matches!(body, ItemBody::UserMessage { from: Some(Answer { said: Some(said) }), .. }
+        if said.is_with_question)
+}
+
 /// News from the project's threads: a quiet line, never a message of the
 /// person's.
 pub fn is_news(body: &ItemBody) -> bool {
@@ -1266,6 +1274,8 @@ pub struct AppStore {
         HashMap<(String, String, ProjectId), Option<Vec<loft_protocol::SlashCommandInfo>>>,
     /// Harness for new threads (the last one the user picked).
     pub default_harness: HarnessId,
+    /// It was asked once which one that is, of the chats there were.
+    knows_last_agent: bool,
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
@@ -1472,6 +1482,7 @@ impl AppStore {
             selection_revision: 0,
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
+            knows_last_agent: false,
             picked: HashMap::new(),
             choosing: HashMap::new(),
             moved: None,
@@ -1946,6 +1957,38 @@ impl AppStore {
         out.retain(|(id, _)| is_there(id));
         out.retain(|(id, _)| !self.disabled_agents.contains(*id));
         out
+    }
+
+    /// The agent that whatever is new begins with: the one used last if it is
+    /// ready, else the first that is.
+    pub(crate) fn usual_agent(&self) -> HarnessId {
+        let mut all: Vec<HarnessId> = (self.available_harnesses_all().into_iter())
+            .map(|(id, _)| HarnessId(id))
+            .collect();
+        all.sort_by_key(|id| *id != self.default_harness);
+        let is_signed_out = |id: &&HarnessId| {
+            (self.harness_status.get(id))
+                .is_some_and(|status| crate::agent_setup::needs_sign_in(status, id))
+        };
+        let ready = all.iter().find(|id| !is_signed_out(id));
+        let first = ready.or(all.first()).cloned();
+        first.unwrap_or_else(|| self.default_harness.clone())
+    }
+
+    /// The agent of the chat that the person began last: this app's own
+    /// memory of it is gone with every start.
+    fn agent_used_last(&self) -> Option<HarnessId> {
+        use loft_protocol::{StartedBy, ThreadRole};
+        let is_persons = |thread: &&Thread| {
+            let by_person = match &thread.role {
+                None | Some(ThreadRole::Coordinator) => true,
+                Some(ThreadRole::Thread { started_by, .. }) => *started_by == StartedBy::Person,
+            };
+            by_person && thread.automation_id.is_none() && thread.started_at_ms.is_some()
+        };
+        let threads = self.workspace.threads.iter().filter(is_persons);
+        let last = threads.max_by_key(|thread| thread.started_at_ms);
+        last.map(|thread| thread.harness.clone())
     }
 
     /// All available built-in agents plus any installed custom `[[harness.acp]]` agents.
@@ -2735,6 +2778,11 @@ impl AppStore {
             self.forget_thread(&id, None, cx);
         }
         self.ws_ready = true;
+        if !std::mem::replace(&mut self.knows_last_agent, true)
+            && let Some(last) = self.agent_used_last()
+        {
+            self.default_harness = last;
+        }
         let Some(client) = &self.client else {
             return;
         };
@@ -3369,7 +3417,7 @@ impl AppStore {
         let new_pane = std::mem::take(&mut self.next_in_new_pane);
         self.request(
             Request::CreateChat {
-                harness: self.default_harness.clone(),
+                harness: self.usual_agent(),
                 folder: None,
                 own_copy: false,
             },
@@ -3421,7 +3469,7 @@ impl AppStore {
         self.request(
             Request::CreateThread {
                 project_id,
-                harness: self.default_harness.clone(),
+                harness: self.usual_agent(),
                 title: None,
             },
             cx,
@@ -3554,7 +3602,7 @@ impl AppStore {
         let new_pane = std::mem::take(&mut self.next_in_new_pane);
         let open = Request::OpenCoordinator {
             project_id,
-            harness: self.default_harness.clone(),
+            harness: self.usual_agent(),
         };
         self.request(open, cx, move |store, resp, cx| {
             if let Response::Thread { thread } = resp
@@ -5523,6 +5571,13 @@ impl ThreadState {
             .filter(|request| request.is_ask_person())
             .filter_map(|request| request.item_id.as_ref())
             .collect();
+        // Nor is what they answered folded away.
+        let answered: HashSet<usize> = match model.requests.iter().any(|r| r.asked_in().is_some()) {
+            true => (0..items.len())
+                .filter(|&i| crate::ask::is_answered_message(model, &items[i]))
+                .collect(),
+            false => HashSet::new(),
+        };
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
             .filter(|&i| !on_card.contains(&items[i].id))
@@ -5563,7 +5618,7 @@ impl ThreadState {
                     let is_error = matches!(items[*i].body, ItemBody::Error { .. });
                     !is_folded(*i)
                         || is_error
-                        || !shown_when_folded(items, &[*i], |_| false).is_empty()
+                        || !shown_when_folded(items, &[*i], |i| answered.contains(&i)).is_empty()
                 };
                 let run: Vec<usize> = run.iter().copied().filter(shown).collect();
                 push_runs(&mut rows, items, &run);
@@ -5599,7 +5654,9 @@ impl ThreadState {
                         is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
                     };
                     let mut shown = shown_when_folded(items, &folded, |i| {
-                        is_agent_at_work(i) || matches!(items[i].body, ItemBody::Error { .. })
+                        is_agent_at_work(i)
+                            || answered.contains(&i)
+                            || matches!(items[i].body, ItemBody::Error { .. })
                     });
                     if open.is_empty() && crate::picks_up::went_on(model, turn_ix) {
                         shown.pop_if(|i| matches!(items[*i].body, ItemBody::Error { .. }));
@@ -5671,7 +5728,8 @@ impl ThreadState {
                     rows.extend(on_a_rail(steps.collect()));
                 } else {
                     let shown = shown_when_folded(items, &work, |i| {
-                        is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
+                        answered.contains(&i)
+                            || is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
                     });
                     push_runs(&mut rows, items, &shown);
                 }
@@ -6657,7 +6715,7 @@ pub(crate) fn is_noise(item: &loft_protocol::Item) -> bool {
         ItemBody::Reasoning { text } => {
             text.trim().is_empty() && item.status != ItemStatus::InProgress
         }
-        body => is_about_change(body),
+        body => is_about_change(body) || is_with_question(body),
     }
 }
 

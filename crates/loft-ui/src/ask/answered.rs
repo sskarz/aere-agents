@@ -15,6 +15,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
+use loft_client::model::ThreadModel;
 use loft_protocol::{DecisionKind, Item, ItemBody, Question, RequestStatus, RuntimeRequest};
 
 /// Longer topics stand above their answers.
@@ -47,10 +48,13 @@ fn title(agent: &str, answers: &[Answered]) -> String {
 
 /// What became of the questions. `None`: they still wait, or nobody answered before the turn was over.
 fn answers(request: Option<&RuntimeRequest>, item: &Item) -> Option<Vec<Answered>> {
-    let ItemBody::ToolCall { input, output, .. } = &item.body else {
-        return None;
+    let (input, output) = match &item.body {
+        ItemBody::ToolCall { input, output, .. } => (input, output.as_deref()),
+        // A message whose questions were on a card.
+        _ if request.is_some() => (&serde_json::Value::Null, None),
+        _ => return None,
     };
-    let output = output.as_deref().unwrap_or_default();
+    let output = output.unwrap_or_default();
     let is_over = |request: &RuntimeRequest| {
         request.status == RequestStatus::Resolved
             && (request.decision).is_some_and(|d| d != DecisionKind::DenyAndStop)
@@ -98,6 +102,13 @@ fn answers(request: Option<&RuntimeRequest>, item: &Item) -> Option<Vec<Answered
     // (Without its request, only the tool's result tells that somebody was there.)
     let is_known = request.is_some() || answers.iter().any(|a| a.words.is_some());
     (is_known && !answers.is_empty()).then_some(answers)
+}
+
+/// A message of the agent's whose questions the person answered on a card: that stands in its place.
+pub(super) fn is_in_place_of(model: &ThreadModel, item: &Item) -> bool {
+    let request = model.request_for_item(&item.id);
+    let request = request.filter(|request| request.asked_in().is_some());
+    request.is_some_and(|request| answers(Some(request), item).is_some())
 }
 
 pub(super) fn row(

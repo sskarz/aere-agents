@@ -985,7 +985,8 @@ impl Core {
                 let is_same = *by.get_or_insert_with(|| from.clone()) == from;
                 if !text.trim().is_empty() {
                     texts.push(match from {
-                        Some(_) if !is_same => self.delivered(from.as_ref(), &text),
+                        // (In words: a form of its own would be the whole message.)
+                        Some(_) if !is_same => projects::delivered(from.as_ref(), &text),
                         _ => text,
                     });
                 }
@@ -1008,10 +1009,16 @@ impl Core {
                 "that turn has no message to send again",
             ));
         }
+        let mut from = by.flatten();
+        if let Some(loft_protocol::MessageFrom::Answer { said }) = &mut from
+            && texts.len() > 1
+        {
+            *said = None;
+        }
         Ok(Outgoing {
             text: texts.join("\n\n"),
             attachments: images,
-            from: by.flatten(),
+            from,
             most: None,
             lifted: None,
             answers: None,

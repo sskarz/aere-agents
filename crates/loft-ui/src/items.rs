@@ -650,6 +650,9 @@ fn render_item_spaced(
     if crate::ask::is_record(item) {
         return crate::ask::render_record(thread, state, item, p);
     }
+    if (state.model.as_ref()).is_some_and(|model| crate::ask::is_answered_message(model, item)) {
+        return crate::ask::render_answered(thread, state, item, p);
+    }
     if crate::view::is_view(item) {
         return crate::view::render(state, item, p);
     }

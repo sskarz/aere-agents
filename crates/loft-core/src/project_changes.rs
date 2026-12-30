@@ -412,7 +412,7 @@ impl Core {
         models.get(agent.as_str()).cloned().unwrap_or_default()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn changes_under_way(&self) -> usize {
         lock(&self.changes.busy).len() + lock(&self.changes.alone).len()
     }
@@ -933,10 +933,11 @@ impl Core {
         let tried = draft.clone();
         let work = move |stop: &aere_servers::Stop| {
             let (tool, keys) = kit.drafted(tried)?;
-            Ok::<_, Refusal>((core.try_tool(&kit, &of, &tool, &keys, stop), tool))
+            let checked = core.try_tool(&kit, &of, &tool, &keys, stop);
+            Ok::<_, Refusal>((checked, tool, keys))
         };
         let checked = self.checking(project, id, work).await?;
-        let (checked, tool) = checked.map_err(|why| conflict(why.0))?;
+        let (checked, tool, keys) = checked.map_err(|why| conflict(why.0))?;
         if let (Some(why), None) = (&checked.problem, &checked.sign_in) {
             return Err(conflict(why.clone()));
         }
@@ -952,7 +953,10 @@ impl Core {
             ));
         }
         let names = checked.tools.iter().take(30);
-        let names: Vec<_> = names.map(|name| one_line(name, 60)).collect();
+        // (Some tools repeat the key they were given.)
+        let keys: Vec<String> = keys.into_values().collect();
+        let clean = |name: &String| one_line(&aere_servers::words::sentence(name, &keys), 60);
+        let names: Vec<_> = names.map(clean).collect();
         let with = match names.is_empty() {
             true => String::new(),
             false => format!(", with: {}", names.join(", ")),

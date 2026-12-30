@@ -7,7 +7,7 @@ use super::{Outgoing, StepDone, ThreadActor};
 use crate::{CoreResult, now_ms, projects};
 use loft_protocol::{
     ASKED_IN, DecisionKind, Event, MessageFrom, Question, RequestId, RequestKind, RequestReply,
-    RequestStatus, Response, RuntimeRequest, answered_line,
+    RequestStatus, Response, RuntimeRequest, SaidToAgent, answered_line,
 };
 
 impl ThreadActor {
@@ -87,8 +87,13 @@ impl ThreadActor {
             .iter()
             .map(|(_, asked, said)| answered_line(asked, said));
         let agent = self.core.harness(&self.thread.harness);
+        let said = agent.and_then(|agent| agent.answers(native_id, &given));
         let from = MessageFrom::Answer {
-            said: agent.and_then(|agent| agent.answers(native_id, &given)),
+            said: said.map(|text| SaidToAgent {
+                agent: self.thread.harness.clone(),
+                text,
+                is_with_question: request.item_id.is_some(),
+            }),
         };
         let message = Outgoing {
             text: lines.collect::<Vec<_>>().join("\n\n"),

@@ -1410,17 +1410,15 @@ fn is_space(c: char) -> bool {
 /// The commands in a skill's text, as Claude Code finds them.
 fn inline(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    let mut rest = text;
-    while let Some((_, after)) = rest.split_once("```!") {
-        let Some((command, more)) = after.split_once("```") else {
-            break;
-        };
-        found.push(command.trim().to_owned());
-        rest = more;
+    // From each on its own: where one ends says nothing of where the next begins.
+    for (at, fence) in text.match_indices("```!") {
+        if let Some((command, _)) = text[at + fence.len()..].split_once("```") {
+            found.push(command.trim().to_owned());
+        }
     }
     for (at, _) in text.match_indices("!`") {
         let before = text[..at].chars().next_back();
-        if before.is_none_or(is_space)
+        if before.is_none_or(|c| is_space(c) || c == '-')
             && let Some((command, _)) = text[at + 2..].split_once('`')
         {
             found.push(command.trim().to_owned());

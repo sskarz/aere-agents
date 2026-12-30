@@ -1169,6 +1169,13 @@ impl Inbox {
         }
     }
 
+    /// The questions of the chat's own agent that wait for the person, by their requests.
+    pub fn questions_of(&self, chat: Chat) -> Vec<Id> {
+        let shown = self.kept.asks.iter();
+        let shown = shown.filter(|ask| ask.chat == chat && ask.question().is_some());
+        shown.map(|ask| ask.request).collect()
+    }
+
     /// The request that words in the box of the chat `at` would answer now.
     pub fn asks_in_the_box(&self, at: Chat) -> Option<Id> {
         self.asked_in_the_box(at)

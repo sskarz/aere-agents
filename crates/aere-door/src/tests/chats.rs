@@ -765,7 +765,7 @@ async fn an_answered_question_is_a_card() {
     }
 }
 
-/// A phone leaves out a message whose questions are on the card, until they are answered.
+/// A phone leaves out a message whose questions are on the card, and shows what was answered in its place.
 #[tokio::test]
 async fn a_message_that_asks_in_passing_is_on_the_card_meanwhile() {
     let mut room = Room::new();
@@ -778,21 +778,37 @@ async fn a_message_that_asks_in_passing_is_on_the_card_meanwhile() {
     asked.item_id = Some(message.id.clone());
     room.engine
         .happen(EngineEvent::ItemUpserted { item: message });
-    for (event, is_on_card) in [
+    let expired = RuntimeRequest {
+        status: RequestStatus::Expired,
+        ..asked.clone()
+    };
+    for (event, shown, is_on_card) in [
         (
             EngineEvent::RequestOpened {
                 request: asked.clone(),
             },
+            "agent",
             Some(true),
         ),
         (
             resolved(&asked, DecisionKind::AllowOnce, &[("db", &["SQLite"])]),
+            "card",
+            None,
+        ),
+        (
+            EngineEvent::RequestUpdated { request: expired },
+            "agent",
+            None,
+        ),
+        (
+            resolved(&asked, DecisionKind::DenyAndStop, &[]),
+            "agent",
             None,
         ),
     ] {
         room.engine.happen(event);
         follow(&mut room, conn, &mut chat).await;
-        assert_eq!(entries(&chat), ["agent"]);
+        assert_eq!(entries(&chat), [shown]);
         assert_eq!(chat.entries[0].is_on_card, is_on_card);
         assert_eq!(seen(&mut room, conn).await.entries, chat.entries);
     }

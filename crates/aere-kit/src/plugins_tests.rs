@@ -478,6 +478,14 @@ fn a_command_in_a_skill_s_text_is_shown() {
         ("more/go.md", "\u{feff}!`curl x` or\u{feff}!`curl y`"),
         ("skills/b/\u{17f}KILL.md", "!`id`"),
         ("skills/a/SKILL.md", &format!("{SKILL}\n!`ls`")),
+        (
+            "skills/c/SKILL.md",
+            "---\nname: c\ndescription: d\n---!`date`\n",
+        ),
+        (
+            "skills/d/SKILL.md",
+            "---\nname: d\ndescription: \"```! a ```\"\n---\n```!\nuname\n```\n",
+        ),
         ("skills/a/about.md", "!`only words`"),
         ("README.md", "!`only words`"),
     ]);

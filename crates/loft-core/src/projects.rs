@@ -508,10 +508,25 @@ impl Core {
         }
     }
 
+    /// What waits for the person on the cards of the coordinator's own questions.
+    #[cfg(test)]
+    pub(crate) fn coordinators_questions(&self, project: &ProjectId) -> Vec<RequestId> {
+        let state = self.projects.state();
+        let waiting = state.homes[project].inbox.questions_of(Chat::Coordinator);
+        waiting.into_iter().map(|id| RequestId(plain(id))).collect()
+    }
+
     /// A message as its agent gets it now.
-    pub(crate) fn delivered(&self, from: Option<&MessageFrom>, text: &str) -> String {
-        if let Some(MessageFrom::Answer { said: Some(said) }) = from {
-            return said.clone();
+    pub(crate) fn delivered(
+        &self,
+        agent: &HarnessId,
+        from: Option<&MessageFrom>,
+        text: &str,
+    ) -> String {
+        if let Some(MessageFrom::Answer { said: Some(said) }) = from
+            && said.agent == *agent
+        {
+            return said.text.clone();
         }
         let is_marked = matches!(
             from,
@@ -962,6 +977,41 @@ impl Home {
             holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
+    }
+
+    /// After a restart: how far the person had got with a request of several questions was only in memory, and a card for a later one of
+    /// them belongs to nothing any more. It begins with the first again.
+    fn ask_from_the_start(
+        &mut self,
+        now: Duration,
+        known: &Known,
+        thread: &ThreadId,
+        open: &[RuntimeRequest],
+    ) {
+        let here = || open.iter().filter(|r| r.thread_id == *thread);
+        let waits: Vec<Id> = here().filter_map(|r| wire(r.id.as_str())).collect();
+        let chat = known.chat();
+        let on_cards = self.inbox.questions_of(chat);
+        let is_begun = |r: &&RuntimeRequest| {
+            r.holds_no_turn()
+                && r.questions().len() > 1
+                && wire(r.id.as_str()).is_some_and(|id| !on_cards.contains(&id))
+        };
+        let begun: Vec<&RuntimeRequest> = here().filter(is_begun).collect();
+        if begun.is_empty() {
+            return;
+        }
+        for request in on_cards.iter().filter(|id| !waits.contains(id)) {
+            let settled = aere_inbox::Event::Settled {
+                chat,
+                request: *request,
+                how: Settled::WentBack,
+            };
+            self.inbox.hear(now, settled);
+        }
+        for request in begun {
+            self.asked(now, chat, known, request);
+        }
     }
 
     fn settled(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
@@ -1939,6 +1989,7 @@ impl State {
             }
         }
         let running = store.running_turns()?;
+        let open = store.open_requests()?;
         for project in store.projects()? {
             self.names.insert(project.id.clone(), Named::of(&project));
             let Some(threads) = threads.remove(&project.id) else {
@@ -1954,7 +2005,7 @@ impl State {
                 continue;
             };
             // One that can't be read doesn't keep the others from work.
-            if let Err(err) = self.read_project(store, now, &project, threads, &running) {
+            if let Err(err) = self.read_project(store, now, &project, threads, &running, &open) {
                 tracing::error!(project = %project.id, %err, "couldn't read a project's inbox");
                 self.unread.insert(project.id);
             }
@@ -1969,6 +2020,7 @@ impl State {
         project: &loft_protocol::Project,
         threads: Vec<Thread>,
         running: &[Turn],
+        open: &[RuntimeRequest],
     ) -> anyhow::Result<()> {
         let (saved, done) = store.inbox(&project.id)?;
         let mut again = Vec::new();
@@ -2025,6 +2077,7 @@ impl State {
                 home.inbox
                     .hear(now, aere_inbox::Event::Resolved { thread: id, is });
             }
+            home.ask_from_the_start(now, &known, &thread.id, open);
             self.chats.insert(thread.id, known);
         }
         self.homes.insert(project.id.clone(), home);
