@@ -16,7 +16,7 @@ use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
-    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PRESENCE,
+    ClientKind, ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PRESENCE,
     PROTOCOL_VERSION, PageButton, PageInput, PageMouse, RemoteAccess, Request, Response,
     SecretString, ServerMsg, Snapshot, Topic, Welcome,
 };
@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, broadcast, watch};
@@ -38,6 +38,29 @@ pub(crate) struct Hub {
     pub web: Option<Arc<crate::web::Web>>,
     /// Where other machines come in, likewise.
     pub door: crate::door::Doorway,
+    pub apps: Apps,
+}
+
+/// The person's apps on this daemon, by connection: those on this computer,
+/// and another one's over SSH.
+#[derive(Clone, Default)]
+pub(crate) struct Apps(Arc<Mutex<HashMap<u64, App>>>);
+
+/// Which app: how it is connected, and its process.
+type App = (ClientKind, Option<u32>);
+
+impl Apps {
+    fn open(&self) -> MutexGuard<'_, HashMap<u64, App>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `app` ends, with all its connections. Whether it was the last one.
+    fn ends(&self, app: Option<App>) -> bool {
+        let mut open = self.open();
+        // (An older app doesn't say its process.)
+        open.retain(|_, other| other.1.is_none() || Some(*other) != app);
+        open.is_empty()
+    }
 }
 
 /// Who is on the other end.
@@ -275,6 +298,8 @@ fn quiet_op(op: &str) -> bool {
 
 /// Undoes a connection's registrations however its task ends.
 struct Registered {
+    id: u64,
+    apps: Apps,
     subs: HashMap<u64, tokio::task::AbortHandle>,
     /// For subscriptions to a page: the last picture its viewer has shown.
     page_acks: HashMap<u64, watch::Sender<u64>>,
@@ -285,6 +310,7 @@ impl Drop for Registered {
         for (_, task) in self.subs.drain() {
             task.abort();
         }
+        self.apps.open().remove(&self.id);
     }
 }
 
@@ -295,6 +321,7 @@ where
     S: Stream<Item = Bytes> + Unpin,
 {
     let core = hub.core.clone();
+    let is_app = matches!(peer, Peer::App);
     let (remote, agent) = match peer {
         Peer::App => (None, None),
         Peer::Agent(agent) => (None, Some(agent)),
@@ -311,6 +338,7 @@ where
     let plays_sound: bool;
     let tells_presence: bool;
     let has_window: bool;
+    let app: Option<App>;
     match hello {
         Some(ClientMsg::Hello(h))
             if h.protocol_version == PROTOCOL_VERSION
@@ -321,6 +349,9 @@ where
                 && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
             tells_presence = h.capabilities.iter().any(|c| c == PRESENCE);
             has_window = !(h.capabilities.iter()).any(|c| c == loft_protocol::NO_WINDOW);
+            let is_app =
+                is_app && matches!(h.client_kind, ClientKind::LocalUi | ClientKind::RemoteUi);
+            app = is_app.then_some((h.client_kind, h.process));
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
             let _ = out_tx
                 .send(ServerMsg::Welcome(Welcome {
@@ -363,7 +394,12 @@ where
 
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(app) = app {
+        hub.apps.open().insert(conn_id, app);
+    }
     let mut registered = Registered {
+        id: conn_id,
+        apps: hub.apps.clone(),
         subs: HashMap::new(),
         page_acks: HashMap::new(),
     };
@@ -487,7 +523,7 @@ where
                 let hub = hub.clone();
                 let out = out_tx.clone();
                 tokio::spawn(async move {
-                    let result = handle_app(&hub, body).await;
+                    let result = handle_app(&hub, body, app).await;
                     let _ = out.send(ServerMsg::Response { id, result }).await;
                 });
             }
@@ -634,7 +670,7 @@ async fn too_many(id: u64, out: &Outbox) {
 
 /// The app's own request: the daemon's own (shutdown, web access), else
 /// the core's.
-async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
+async fn handle_app(hub: &Hub, body: Request, app: Option<App>) -> Result<Response, ErrorBody> {
     let web = || {
         hub.web
             .clone()
@@ -655,6 +691,12 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 is_free()?;
                 hub.core.wait_for_undo().await;
                 is_free()?;
+            }
+            if reason == loft_protocol::ShutdownReason::AppEnds && !hub.apps.ends(app) {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    "another app is open on this daemon",
+                ));
             }
             tracing::info!(?reason, "shutdown requested by client");
             let _ = hub.shutdown.send(true);

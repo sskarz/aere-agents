@@ -1,18 +1,20 @@
 // Changed for Aere Agents: new here.
 //! Agents go on once the app is closed. They are the engine's, so nothing here keeps them alive: this keeps the person told. On a Mac, quitting
 //! while an agent works closes the windows and takes the app out of the Dock, and its mark stands in the menu bar until they are done. With
-//! the switch in Settings ▸ Your Machines off, and with "Quit and Stop Agents", the engine goes with the app.
+//! the switch in Settings ▸ Your Machines off, and with "Quit Aere" in that menu, the engine goes with the app, unless another one is open on
+//! it. "Quit and Stop Agents" ends it for all.
 //!
 //! Everything here follows what the engine says ([`Work`]); without a change nothing runs but one timer, once the last agent is done.
 
 use crate::attention;
-use crate::store::AppStore;
+use crate::store::{AppStore, Before};
 use crate::windows::{self, AppEnv};
 use gpui_kit::{
     ActivityGuard, App, AppContext as _, BorrowAppContext as _, Entity, Global, Subscription, Task,
 };
-use loft_protocol::ThreadId;
 use loft_protocol::waits::{self, Work, quoted};
+use loft_protocol::{ShutdownReason, ThreadId};
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -57,7 +59,7 @@ enum Row {
 enum Pressed {
     Open,
     Answer(ThreadId),
-    /// `stops`: the engine and its agents too.
+    /// The engine goes with it. `stops`: also from another app that is open on it, so that the agents stop.
     Quit {
         stops: bool,
     },
@@ -105,11 +107,10 @@ impl Shown {
             .chain([
                 Row::Between,
                 Row::Press("Open Aere".into(), Pressed::Open),
-                // (With nothing to stay for, only the app goes, as it would by itself.)
                 Row::Press(
                     quit.into(),
                     Pressed::Quit {
-                        stops: self.stays(),
+                        stops: self.work.is_any(),
                     },
                 ),
             ])
@@ -127,7 +128,7 @@ trait Desk {
     fn comes_back(&mut self, cx: &mut App);
     fn quits(&mut self, cx: &mut App);
     /// The engine and its agents end too.
-    fn stops_engine(&mut self, cx: &mut App);
+    fn stops_engine(&mut self, why: ShutdownReason, cx: &mut App);
 }
 
 struct KeepWorking {
@@ -138,8 +139,10 @@ struct KeepWorking {
     had_work: bool,
     /// "Your agents are done" may be there, also from before this start.
     may_have_told: bool,
-    /// "Quit and Stop Agents".
-    stops: bool,
+    /// Pressed in the mark's menu: the engine goes with the app.
+    stops: Option<ShutdownReason>,
+    /// How the chats stood in the last window.
+    stood: HashMap<ThreadId, Before>,
     /// What the engine says while there is no window.
     behind: Option<(Entity<AppStore>, Subscription)>,
     shown: Option<Shown>,
@@ -171,8 +174,9 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
     cx.on_window_closed(|cx, _| cx.defer(look)).detach();
     cx.on_app_quit(|cx| {
-        if cx.global::<KeepWorking>().stops || !is_wanted(cx) {
-            at_desk(cx, |desk, cx| desk.stops_engine(cx));
+        let pressed = cx.global::<KeepWorking>().stops;
+        if let Some(why) = pressed.or((!is_wanted(cx)).then_some(ShutdownReason::AppEnds)) {
+            at_desk(cx, |desk, cx| desk.stops_engine(why, cx));
         }
         async {}
     })
@@ -185,7 +189,8 @@ fn start(desk: Box<dyn Desk>, cx: &mut App) {
         is_away: false,
         had_work: false,
         may_have_told: true,
-        stops: false,
+        stops: None,
+        stood: HashMap::new(),
         behind: None,
         shown: None,
         settles: None,
@@ -208,14 +213,32 @@ fn is_wanted(cx: &App) -> bool {
 
 /// What the engine says. `None`: it hasn't said yet.
 fn known(store: &Entity<AppStore>, cx: &App) -> Option<Shown> {
+    let it = cx.global::<KeepWorking>();
     let store = store.read(cx);
-    let is_known = store.has_workspace() && store.machines.lets_in.is_some();
-    is_known.then(|| Shown::of(store))
+    if !store.has_workspace() {
+        return None;
+    }
+    let shown = Shown::of(store);
+    // (An engine from before an update never says whether another device may come in.)
+    let is_enough = it.shown.is_some() || it.had_work || shown.work.is_any();
+    (is_enough || store.machines.lets_in.is_some()).then_some(shown)
 }
 
 fn known_behind(cx: &App) -> Option<Shown> {
     let (store, _) = cx.global::<KeepWorking>().behind.as_ref()?;
     known(store, cx)
+}
+
+/// Nothing runs here that could have anything at work.
+fn finds_no_engine(cx: &App) -> bool {
+    let behind = cx.global::<KeepWorking>().behind.as_ref();
+    behind.is_some_and(|(store, _)| store.read(cx).finds_no_engine())
+}
+
+/// The last window is about to go.
+pub(crate) fn goes(cx: &mut App) {
+    let stood = windows::store_here(cx).map(|store| store.read(cx).all_stood());
+    cx.global_mut::<KeepWorking>().stood = stood.unwrap_or_default();
 }
 
 /// The person quits. (Whoever has something unsaved was asked before.) The Dock's own Quit, logging out and a restart don't come by here:
@@ -227,14 +250,18 @@ pub(crate) fn quit(cx: &mut App) {
     };
     let stays = cx.global::<KeepWorking>().desk.has_mark()
         && is_wanted(cx)
-        && here.is_none_or(|shown| shown.stays());
+        && !finds_no_engine(cx)
+        && here.as_ref().is_none_or(Shown::stays);
     if !stays {
         at_desk(cx, |desk, cx| desk.quits(cx));
         return;
     }
     windows::save_session(cx);
+    goes(cx);
     let it = cx.global_mut::<KeepWorking>();
-    (it.is_away, it.had_work) = (true, false);
+    // (It may end before what stands in for the windows hears of it.)
+    it.had_work = here.is_some_and(|shown| shown.work.is_any());
+    it.is_away = true;
     for window in cx.windows() {
         _ = window.update(cx, |_, window, _| window.remove_window());
     }
@@ -268,7 +295,10 @@ fn press(what: Pressed, cx: &mut App) {
             }
         }
         Pressed::Quit { stops } => {
-            cx.global_mut::<KeepWorking>().stops = stops;
+            cx.global_mut::<KeepWorking>().stops = Some(match stops {
+                true => ShutdownReason::User,
+                false => ShutdownReason::AppEnds,
+            });
             at_desk(cx, |desk, cx| desk.quits(cx));
         }
     }
@@ -279,6 +309,8 @@ pub(crate) fn comes_back(cx: &mut App) {
     let it = cx.global_mut::<KeepWorking>();
     (it.behind, it.settles, it.awake) = (None, None, None);
     (it.ends, it.answers) = (None, None);
+    it.stood.clear();
+    it.had_work = false;
     let was_shown = it.shown.take().is_some();
     let was_away = std::mem::take(&mut it.is_away);
     let may_have_told = std::mem::take(&mut it.may_have_told);
@@ -317,9 +349,9 @@ pub(crate) fn look(cx: &mut App) {
     let Some(now) = known_behind(cx) else { return };
     let (stays, is_any) = (now.stays(), now.work.is_any());
     let reason = "Agents work while Aere is closed";
-    let nap = (stays).then(|| cx.background_executor().clone());
+    let nap = is_any.then(|| cx.background_executor().clone());
     let it = cx.global_mut::<KeepWorking>();
-    if is_away && !stays && it.shown.is_none() {
+    if is_away && !stays && it.shown.is_none() && !it.had_work {
         at_desk(cx, |desk, cx| desk.quits(cx));
         return;
     }
@@ -349,7 +381,8 @@ pub(crate) fn look(cx: &mut App) {
 fn follow(cx: &mut App) {
     let env = cx.global::<AppEnv>();
     let (runtime, paths) = (env.runtime.clone(), env.paths.clone());
-    let store = cx.new(|cx| AppStore::behind(runtime, paths, cx));
+    let stood = std::mem::take(&mut cx.global_mut::<KeepWorking>().stood);
+    let store = cx.new(|cx| AppStore::behind(runtime, paths, stood, cx));
     let hears = cx.observe(&store, |_, cx| changed(cx));
     cx.global_mut::<KeepWorking>().behind = Some((store, hears));
 }
@@ -358,6 +391,10 @@ fn follow(cx: &mut App) {
 fn changed(cx: &mut App) {
     let it = cx.global::<KeepWorking>();
     if it.settles.is_some() {
+        return;
+    }
+    if it.is_away && finds_no_engine(cx) {
+        at_desk(cx, |desk, cx| desk.quits(cx));
         return;
     }
     let now = known_behind(cx);
@@ -450,7 +487,7 @@ impl Desk for Computer {
     }
 
     /// Asked over a line of its own: at the app's end the windows' may be gone already.
-    fn stops_engine(&mut self, cx: &mut App) {
+    fn stops_engine(&mut self, why: ShutdownReason, cx: &mut App) {
         /// So long the app waits at its end.
         const HEARS: Duration = Duration::from_secs(2);
         let Some(env) = cx.try_global::<AppEnv>() else {
@@ -460,9 +497,9 @@ impl Desk for Computer {
         let (heard, hears) = std::sync::mpsc::channel();
         env.runtime.spawn(async move {
             let kind = loft_protocol::ClientKind::LocalUi;
-            let stops = loft_client::Client::stop_daemon(&paths, kind, crate::store::BUILD);
+            let stops = loft_client::Client::stop_daemon(&paths, kind, crate::store::BUILD, why);
             if let Err(err) = stops.await {
-                tracing::warn!(%err, "the engine goes on");
+                tracing::info!(%err, "the engine goes on");
             }
             _ = heard.send(());
         });

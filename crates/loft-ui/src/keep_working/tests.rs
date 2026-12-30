@@ -44,8 +44,11 @@ impl Desk for Paper {
         self.note("quits");
     }
 
-    fn stops_engine(&mut self, _: &mut App) {
-        self.note("stops the engine");
+    fn stops_engine(&mut self, why: ShutdownReason, _: &mut App) {
+        self.note(match why {
+            ShutdownReason::User => "stops the engine",
+            _ => "leaves the engine to others",
+        });
     }
 }
 
@@ -104,6 +107,19 @@ impl<'a> Aere<'a> {
         self.cx.update(|cx| cx.windows().len())
     }
 
+    /// What stands in for the windows.
+    fn behind(&mut self) -> Entity<AppStore> {
+        let behind = |cx: &mut App| {
+            cx.global::<KeepWorking>()
+                .behind
+                .as_ref()
+                .unwrap()
+                .0
+                .clone()
+        };
+        self.cx.update(behind)
+    }
+
     /// The engine says what goes on, to the window or to what stands in for it.
     fn hears(&mut self, chats: &[(&str, &str)], lets_in: bool) {
         let chats = chats.iter().map(|(id, status)| chat(id, status)).collect();
@@ -113,6 +129,26 @@ impl<'a> Aere<'a> {
             let store = store.or_else(|| windows::store_here(cx)).unwrap();
             store.update(cx, |store, cx| store.hears(chats, lets_in, cx));
         });
+        self.cx.run_until_parked();
+    }
+
+    fn hears_of_an_older_engine(&mut self, chats: &[(&str, &str)]) {
+        let chats = chats.iter().map(|(id, status)| chat(id, status)).collect();
+        self.cx.update(|cx| {
+            let behind = cx.global::<KeepWorking>().behind.as_ref();
+            let store = behind.map(|(store, _)| store.clone());
+            let store = store.or_else(|| windows::store_here(cx)).unwrap();
+            store.update(cx, |store, cx| {
+                store.hears(chats, false, cx);
+                store.machines.lets_in = None;
+            });
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// Without a window.
+    fn quits_from_the_dock(&mut self) {
+        self.cx.update(quit);
         self.cx.run_until_parked();
     }
 
@@ -188,9 +224,9 @@ fn the_menu_says_who_waits() {
     assert_eq!(shown.rows().last(), Some(&quit(false)));
     assert_eq!(shown.rows()[0], Row::Says("Your agents are done".into()));
     assert_eq!(shown.count(), "");
-    // Another device could go on coming in, and nothing would show it.
+    // The same words do the same.
     shown.work.is_shared = true;
-    assert_eq!(shown.rows().last(), Some(&quit(true)));
+    assert_eq!(shown.rows().last(), Some(&quit(false)));
 }
 
 #[gpui::test]
@@ -313,7 +349,7 @@ fn with_the_switch_off_the_agents_go_too(cx: &mut TestAppContext) {
     aere.quits();
     assert_eq!(aere.told(), ["quits"]);
     aere.ends();
-    assert_eq!(aere.told(), ["stops the engine"]);
+    assert_eq!(aere.told(), ["leaves the engine to others"]);
 }
 
 #[gpui::test]
@@ -419,11 +455,98 @@ fn the_marks_own_quit_stops_them(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn with_nothing_to_stop_only_the_app_goes(cx: &mut TestAppContext) {
+fn with_nothing_to_stop_the_engine_goes_unless_another_app_has_it(cx: &mut TestAppContext) {
     let mut aere = Aere::new(cx, true);
     aere.presses(Pressed::Quit { stops: false });
     aere.ends();
+    assert_eq!(aere.told(), ["quits", "leaves the engine to others"]);
+}
+
+/// Its last agent ended after the windows had gone, before anything else heard of it.
+#[gpui::test]
+fn what_ends_as_it_goes_is_told_too(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    aere.hears(&[("a", "running")], false);
+    aere.quits();
+    aere.hears(&[("a", "idle")], false);
+    assert_eq!(aere.told(), ["leaves", "Your agents are done"]);
+    aere.waits(IDLE + TOLD);
     assert_eq!(aere.told(), ["quits"]);
+    let told = &aere.notes.borrow()[0];
+    assert_eq!(told.1, "Your agents are done");
+}
+
+/// How the chats stood in the window goes with what stands in for it, whether it was closed or the person quit.
+#[gpui::test]
+fn it_knows_how_the_chats_stood(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    for closes in [false, true] {
+        aere.hears(&[("a", "running")], false);
+        match closes {
+            true => aere.closes(),
+            false => aere.quits(),
+        }
+        let behind = aere.behind();
+        let stood = aere.cx.update(|cx| behind.read(cx).stood_in_the_windows());
+        assert_eq!(stood, [ThreadId::from("a".to_owned())]);
+        aere.presses(Pressed::Open);
+    }
+}
+
+/// Only another computer's window was open.
+#[gpui::test]
+fn no_engine_is_started_to_ask_it(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    aere.closes();
+    let behind = aere.behind();
+    let nobody = |aere: &mut Aere, behind: &Entity<AppStore>| {
+        aere.cx
+            .update(|cx| behind.update(cx, |store, cx| store.hears_nobody(cx)));
+        aere.cx.run_until_parked();
+    };
+    nobody(&mut aere, &behind);
+    assert_eq!(aere.told(), NOTHING);
+    aere.quits_from_the_dock();
+    assert_eq!(aere.told(), ["quits"]);
+    // And with a window until then.
+    aere.presses(Pressed::Open);
+    aere.quits();
+    assert_eq!(aere.told(), ["leaves"]);
+    let behind = aere.behind();
+    nobody(&mut aere, &behind);
+    assert_eq!(aere.told(), ["quits"]);
+}
+
+/// It doesn't know the question whether another device may come in.
+#[gpui::test]
+fn an_engine_from_before_an_update_counts_too(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    aere.hears_of_an_older_engine(&[("a", "running")]);
+    aere.quits();
+    aere.hears_of_an_older_engine(&[("a", "running")]);
+    aere.waits(ANSWERS);
+    assert_eq!(aere.told(), ["leaves", "1 agent is working"]);
+    aere.hears_of_an_older_engine(&[("a", "idle")]);
+    aere.waits(SETTLES);
+    aere.waits(IDLE + TOLD);
+    assert_eq!(aere.told(), ["Your agents are done", "quits"]);
+}
+
+/// Waiting for another device takes nothing from the computer.
+#[gpui::test]
+fn it_is_kept_awake_only_for_work(cx: &mut TestAppContext) {
+    let mut aere = Aere::new(cx, true);
+    let is_awake = |aere: &mut Aere| {
+        let awake = |cx: &mut App| cx.global::<KeepWorking>().awake.is_some();
+        aere.cx.update(awake)
+    };
+    aere.hears(&[("a", "running")], true);
+    aere.quits();
+    aere.hears(&[("a", "running")], true);
+    assert!(is_awake(&mut aere));
+    aere.hears(&[("a", "idle")], true);
+    aere.waits(SETTLES);
+    assert!(!is_awake(&mut aere));
 }
 
 /// The engine was gone for a moment as the person quit, and the mark was there already.

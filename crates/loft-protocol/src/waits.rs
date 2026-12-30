@@ -36,7 +36,7 @@ impl Work {
         for thread in threads {
             if asks_you(thread) {
                 work.needs_you += 1;
-            } else if thread.status == ThreadStatus::Running || thread.is_waiting() {
+            } else if goes_on(thread) {
                 work.working += 1;
             }
         }
@@ -68,6 +68,15 @@ impl Work {
             (true, false) => "Your agents are done".to_owned(),
         }
     }
+}
+
+/// Its agent works, or will without a word of the person's: once what it waits for is done, or its plan's limit resets.
+fn goes_on(thread: &Thread) -> bool {
+    let waits_for_reset = thread.limit.is_some_and(|limit| limit.resume);
+    let is_put_away = thread.is_resolved() || thread.status == ThreadStatus::Archived;
+    thread.status == ThreadStatus::Running
+        || thread.is_waiting()
+        || (waits_for_reset && !is_put_away)
 }
 
 /// An agent waits for the person's answer in it. (One that failed waits for them too, but there is nobody at work in it.)
@@ -232,6 +241,35 @@ mod tests {
             let counted = (work.working, work.needs_you);
             assert_eq!(counted, (working, needs_you), "{status} {more}");
         }
+    }
+
+    #[test]
+    fn who_goes_on_without_the_person() {
+        let of = |more: serde_json::Value| {
+            let mut thread = json!({
+                "id": "a", "project_id": "p", "title": "", "harness": "fake", "model": null, "interaction_mode": "ask",
+                "cwd": "/", "status": "idle", "created_at_ms": 0, "updated_at_ms": 0,
+            });
+            let more = more.as_object().unwrap().clone();
+            thread.as_object_mut().unwrap().extend(more);
+            let work = Work::of(&[serde_json::from_value(thread).unwrap()], false);
+            (work.working, work.needs_you)
+        };
+        let resets = |resume: bool| json!({ "resets_at_ms": 5, "resume": resume });
+        assert_eq!(of(json!({})), (0, 0));
+        assert_eq!(of(json!({ "status": "running" })), (1, 0));
+        assert_eq!(of(json!({ "starts_again": true })), (1, 0));
+        assert_eq!(of(json!({ "status": "waiting_approval" })), (0, 1));
+        // Its plan's limit stopped it: it goes on at the reset, if it was told to.
+        assert_eq!(of(json!({ "limit": resets(true) })), (1, 0));
+        assert_eq!(
+            of(json!({ "status": "error", "limit": resets(false) })),
+            (0, 0)
+        );
+        assert_eq!(
+            of(json!({ "status": "archived", "limit": resets(true) })),
+            (0, 0)
+        );
     }
 
     #[test]

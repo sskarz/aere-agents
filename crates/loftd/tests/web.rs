@@ -219,6 +219,7 @@ impl Socket {
             client_kind: ClientKind::LocalUi,
             client_build: "test".into(),
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            process: None,
         }))
         .await;
         // A browser session is always told it is one, whatever it claimed.

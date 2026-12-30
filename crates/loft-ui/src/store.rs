@@ -26,6 +26,7 @@ mod drafts;
 mod named_projects;
 pub(crate) use named_projects::Step;
 mod notices;
+pub(crate) use notices::Before;
 mod unread;
 pub(crate) mod work_folders;
 
@@ -1263,6 +1264,8 @@ pub struct AppStore {
     remote: Option<String>,
     /// No window shows it: it only follows what goes on ([`crate::keep_working`]).
     is_behind: bool,
+    /// How the chats stood in the windows before it.
+    stood_there: HashMap<ThreadId, Before>,
     /// Connection attempts that failed in a row (the wait before the next
     /// grows with them).
     failures: u32,
@@ -1464,6 +1467,16 @@ impl AppStore {
         let mut this = Self::unconnected(runtime, paths, remote, cx);
         this.connect(cx);
         this.watch_settings(cx);
+        // The pictures' line to another computer goes with its last window: as long as it is up, the engine there counts a window.
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.on_release(|store, cx| {
+            if let Some(host) = &store.remote
+                && !crate::windows::is_open_on(host, cx)
+            {
+                crate::host::set_remote_client(host, None);
+            }
+        })
+        .detach();
         // Agents' new releases: the daemon asks npm or Homebrew at most
         // every six hours, so a long-open window asks it that often too.
         cx.spawn(async move |this, cx| {
@@ -1484,15 +1497,17 @@ impl AppStore {
     }
 
     /// For the time without a window: it shows no chat and looks for no agents. (It follows a chat that waits for the person, to say what
-    /// it asks.)
+    /// it asks.) `stood`: how the chats did in the windows, so that what changes before it hears anything is told too.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn behind(
         runtime: crate::host::Runtime,
         paths: Paths,
+        stood: HashMap<ThreadId, Before>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::unconnected(runtime, paths, None, cx);
         this.is_behind = true;
+        this.stood_there = stood;
         this.connect(cx);
         this
     }
@@ -1515,6 +1530,7 @@ impl AppStore {
             paths,
             remote,
             is_behind: false,
+            stood_there: HashMap::new(),
             failures: 0,
             there: None,
             client: None,
@@ -1666,7 +1682,10 @@ impl AppStore {
             self.paths.clone(),
             self.remote.clone(),
             BUILD,
-            !self.is_behind,
+            self.is_behind.then_some(match self.daemon_pid {
+                None => crate::host::Behind::First,
+                Some(_) => crate::host::Behind::Again,
+            }),
         );
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match connecting.await {
@@ -1680,17 +1699,19 @@ impl AppStore {
                 }
                 Err(err) => {
                     tracing::error!("connect failed: {err:#}");
-                    let Ok(wait) = this.update(cx, |store, cx| {
+                    let Ok(Some(wait)) = this.update(cx, |store, cx| {
                         store.conn = ConnState::Disconnected(format!("{err:#}"));
                         store.failures += 1;
                         cx.notify();
+                        if store.finds_no_engine() {
+                            return None;
+                        }
                         // Another computer may be asleep or offline: try
                         // less often the longer it stays away.
-                        if store.remote.is_some() {
-                            Duration::from_secs(2u64.pow(store.failures.min(5)).min(30))
-                        } else {
-                            Duration::from_secs(2)
-                        }
+                        Some(match store.remote {
+                            Some(_) => Duration::from_secs(2u64.pow(store.failures.min(5)).min(30)),
+                            None => Duration::from_secs(2),
+                        })
                     }) else {
                         return;
                     };
@@ -1705,6 +1726,12 @@ impl AppStore {
             },
         )
         .detach();
+    }
+
+    /// It stands in for the windows, and no engine runs here: none is started for that.
+    pub(crate) fn finds_no_engine(&self) -> bool {
+        let is_down = matches!(self.conn, ConnState::Disconnected(_));
+        self.is_behind && self.daemon_pid.is_none() && is_down
     }
 
     fn on_connected(&mut self, client: Client, cx: &mut Context<Self>) {
@@ -2436,6 +2463,18 @@ impl AppStore {
         cx.notify();
     }
 
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn stood_in_the_windows(&self) -> Vec<ThreadId> {
+        self.stood_there.keys().cloned().collect()
+    }
+
+    /// For tests: nothing listens where the engine would.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn hears_nobody(&mut self, cx: &mut Context<Self>) {
+        self.conn = ConnState::Disconnected("connect".into());
+        cx.notify();
+    }
+
     /// The list of chats is in.
     pub(crate) fn has_workspace(&self) -> bool {
         self.ws_ready
@@ -2546,7 +2585,10 @@ impl AppStore {
                         });
                     }
                 } else if Some(sub_id) == self.ws_sub {
-                    let before = self.all_stood();
+                    let mut before = self.all_stood();
+                    if before.is_empty() {
+                        before = std::mem::take(&mut self.stood_there);
+                    }
                     let drafts = self.drafts_there(None);
                     self.forgets_drafts_under_way();
                     self.workspace.apply_snapshot(snapshot);

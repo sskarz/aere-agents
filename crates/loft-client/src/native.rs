@@ -10,7 +10,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_protocol::{
     ClientKind, ClientMsg, ErrorBody, ErrorCode, Hello, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN,
-    PROTOCOL_VERSION, Request, SecretString, ServerMsg,
+    PROTOCOL_VERSION, Request, SecretString, ServerMsg, ShutdownReason,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,12 +32,23 @@ impl Client {
 
     /// Ends the daemon of `paths` and its agents, if it runs. (It isn't
     /// started for this.)
-    pub async fn stop_daemon(paths: &Paths, kind: ClientKind, build: &str) -> Result<()> {
+    pub async fn stop_daemon(
+        paths: &Paths,
+        kind: ClientKind,
+        build: &str,
+        reason: ShutdownReason,
+    ) -> Result<()> {
         let Ok((client, _events)) = Self::connect(paths, kind, build).await else {
             return Ok(());
         };
-        let reason = loft_protocol::ShutdownReason::User;
-        let stops = client.request(Request::Shutdown { reason }).await;
+        let mut stops = client.request(Request::Shutdown { reason }).await;
+        // (One from before an update knows only this.)
+        if reason == ShutdownReason::AppEnds
+            && matches!(&stops, Err(err) if err.code == ErrorCode::Unsupported)
+        {
+            let reason = ShutdownReason::User;
+            stops = client.request(Request::Shutdown { reason }).await;
+        }
         stops.map(drop).map_err(|err| anyhow::anyhow!(err.message))
     }
 
@@ -104,6 +115,7 @@ impl Client {
             client_kind: kind,
             client_build: build.to_owned(),
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            process: Some(std::process::id()),
         });
         // A daemon that refuses us may be gone already: what it said first
         // tells more than that this couldn't be sent.
@@ -276,7 +288,7 @@ pub async fn connect_or_spawn(
         let asked = conn
             .0
             .request(Request::Shutdown {
-                reason: loft_protocol::ShutdownReason::Upgrade,
+                reason: ShutdownReason::Upgrade,
             })
             .await;
         if asked.is_err() {

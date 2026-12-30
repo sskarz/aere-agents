@@ -83,6 +83,7 @@ impl Inner {
             web: self.me.upgrade(),
             // A browser elsewhere lets nobody else in.
             door: Err("Do this in the app on this computer.".into()),
+            apps: Default::default(),
         }
     }
 
