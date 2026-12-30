@@ -2095,7 +2095,8 @@ async fn each_tells_its_earlier_chats() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
 async fn a_chat_its_agent_has_lost_goes_on() {
-    const LOST: &str = "doesn't have this chat any more";
+    // (OpenCode only says that something failed.)
+    const LOST: &str = "so it carries on in a new session";
     for agent in agents() {
         let mut chat = Chat::in_a_project(agent.clone(), vec![]).await;
         let name = chat.harness.clone();
