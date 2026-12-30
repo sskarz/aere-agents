@@ -607,6 +607,9 @@ impl Core {
         let (Some(bridge), Some(kept)) = (self.opts().mcp_bridge.as_ref(), &state.kept) else {
             return;
         };
+        if !state.has_looked {
+            self.take_earlier_machines_skill();
+        }
         let known = known(machines, kept);
         let folder = bridge.home.join("run").join(PROGRAM);
         let (config, key) = (folder.join("config"), folder.join("key"));
@@ -1080,4 +1083,4 @@ fn known(machines: &[MachineThere], kept: &Kept) -> Vec<files::Machine> {
 
 #[cfg(test)]
 #[path = "machine_work_tests.rs"]
-mod tests;
+pub(crate) mod tests;

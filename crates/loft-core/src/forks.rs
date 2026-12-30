@@ -287,6 +287,7 @@ impl Core {
             native_turn: last.and_then(|turn| turn.native_turn),
             had_mode: thread.permission_mode.is_some() || session.is_some_and(|s| s.left_mode),
             instructions: session.and_then(|s| s.instructions.clone()),
+            machines: session.and_then(|s| s.machines.clone()),
         }))
     }
 

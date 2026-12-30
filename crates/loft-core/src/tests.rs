@@ -8248,6 +8248,94 @@ async fn only_codex_gets_the_standing_note_and_only_when_the_user_wants_it() {
     }
 }
 
+/// Codex keeps the instructions a conversation began with: it is told once of a machine that was connected later.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_hears_once_of_a_machine_connected_later() {
+    let programs = tempfile::tempdir().unwrap();
+    crate::write_executable(&programs.path().join("ssh"), "#!/bin/sh\n").unwrap();
+    let mut p = Played::new(NEVER, |o| {
+        let home = programs.path().join("home");
+        o.env = Arc::new([("PATH".into(), programs.path().display().to_string())].into());
+        o.paths = Some(loft_config::Paths::new(home.clone()));
+        std::fs::create_dir_all(home.join("private")).unwrap();
+        o.mcp_bridge = Some(McpBridge {
+            exe: "/opt/aere/agentloftd".into(),
+            home,
+        });
+    })
+    .await;
+    p.send("one").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.standing_note, None);
+    s.ready("S");
+    assert_eq!(s.turn(vec![]).await.text, "one");
+    p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == 1)
+        .await;
+
+    let machines = crate::machine_work::tests::with_a_mac_mini(&p.core);
+    let mut said = Vec::new();
+    for (turn, text) in ["/status", "two", "three", "four", "five", "six"]
+        .into_iter()
+        .enumerate()
+    {
+        match text {
+            "four" => machines(&["Mac mini", "Workshop"]),
+            // None is left, and there it is again.
+            "five" => machines(&[]),
+            "six" => machines(&["Mac mini", "Workshop"]),
+            _ => {}
+        }
+        p.send(text).await;
+        said.push(s.turn(vec![]).await.text);
+        p.until(|t, turns| t.status == ThreadStatus::Idle && turns.len() == turn + 2)
+            .await;
+    }
+    assert_eq!(
+        [&*said[0], &said[2], &said[4], &said[5]],
+        ["/status", "three", "five", "six"]
+    );
+    let line = p.core.codex_machines_line().unwrap();
+    assert_eq!(said[3], format!("[Aere: {line}]\n\nfour"));
+    assert!(
+        said[1].starts_with("[Aere: This chat\u{2019}s commands run on this computer."),
+        "{}",
+        said[1]
+    );
+    assert!(
+        said[1].contains("by ssh: mac-mini.") && said[1].ends_with("]\n\ntwo"),
+        "{}",
+        said[1]
+    );
+    // What the person reads is what they wrote.
+    let items = thread_snapshot(&p.core, &p.thread.id).2;
+    assert!(
+        items
+            .iter()
+            .all(|i| !format!("{:?}", i.body).contains("[Aere:"))
+    );
+
+    // One that begins with them has them in its instructions.
+    let Response::Thread { thread } = p
+        .core
+        .handle(Request::CreateThread {
+            project_id: p.thread.project_id.clone(),
+            harness: HarnessId(HarnessId::CODEX.into()),
+            title: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    p.thread = thread;
+    p.send("one").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.standing_note, Some(line));
+    s.ready("T");
+    assert_eq!(s.turn(vec![]).await.text, "one");
+}
+
 #[tokio::test]
 async fn an_agent_is_not_ended_while_its_turn_runs() {
     let mut p = Played::new(SOON, |_| {}).await;

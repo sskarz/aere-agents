@@ -5287,6 +5287,7 @@ impl ThreadActor {
         let Some((text, attachments)) = self.pending_start.take() else {
             return;
         };
+        self.tell_codex_of_machines(&text);
         // A note waits for the user's message, not `/compact`.
         let note = if self.after_compact.is_some() {
             None
@@ -5835,6 +5836,11 @@ impl ThreadActor {
         if harness.takes().instructions == Some(Words::Text) {
             self.keep_instructions(given.instructions.as_ref().map(|i| i.text.as_str()));
         }
+        // Which other machines there are, whatever the setting of the note below.
+        let machines = (self.thread.harness.as_str() == HarnessId::CODEX)
+            .then(|| self.core.codex_machines_line())
+            .flatten();
+        self.begins_with_machines(machines.as_deref());
         let opts = self.core.opts();
         let base_env = self.core.env();
         let hcfg = crate::harness_config(&self.core.config(), &self.thread.harness);
@@ -5868,11 +5874,6 @@ impl ThreadActor {
                     .note_for_codex(self.core.config().projects.answer_others)
             })
             .flatten();
-        // Which other machines there are, too, whatever the setting.
-        let machines = (self.thread.harness.as_str() == HarnessId::CODEX
-            && opts.mcp_bridge.is_some())
-        .then(|| self.core.codex_machines_line())
-        .flatten();
         let standing_note = match (standing_note, machines) {
             (Some(note), Some(line)) => Some(format!("{note}\n\n{line}")),
             (note, line) => note.or(line),
@@ -6015,6 +6016,42 @@ impl ThreadActor {
         }
         let session = self.thread.harness_sessions.entry(agent).or_default();
         session.instructions = print;
+    }
+
+    /// A conversation that begins has `line` in its instructions. One that goes on keeps what it was told, a fork what that was.
+    fn begins_with_machines(&mut self, line: Option<&str>) {
+        if self.thread.harness.as_str() != HarnessId::CODEX
+            || self.thread.native_session_id.is_some()
+        {
+            return;
+        }
+        let told = match self.native_fork_source() {
+            Some(source) => source.machines,
+            None => line.map(crate::project_context::print_of),
+        };
+        let entry = self.thread.harness_sessions.entry(HarnessId::CODEX.into());
+        entry.or_default().machines = told;
+    }
+
+    /// Codex (0.180.0) heeds other instructions in a conversation that goes on only once it shortens that. So one that began before a
+    /// machine was connected hears of it with the next message, once.
+    fn tell_codex_of_machines(&mut self, text: &str) {
+        if self.thread.harness.as_str() != HarnessId::CODEX
+            || self.after_compact.is_some()
+            || text.starts_with('/')
+        {
+            return;
+        }
+        let Some(line) = self.core.codex_machines_line() else {
+            return;
+        };
+        let print = Some(crate::project_context::print_of(&line));
+        let entry = self.thread.harness_sessions.entry(HarnessId::CODEX.into());
+        let told = &mut entry.or_default().machines;
+        if *told != print {
+            *told = print;
+            self.add_note(format!("[Aere: {line}]"));
+        }
     }
 
     /// The agent has shown no sign of having heard the last note.

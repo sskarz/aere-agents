@@ -67,6 +67,20 @@ fn there(id: &str, name: &str, rule: Rule) -> MachineThere {
     }
 }
 
+/// `core` has one other machine, a Mac mini, until the answer is told of others.
+pub(crate) fn with_a_mac_mini(core: &Arc<Core>) -> impl Fn(&[&str]) + use<> {
+    let stands = Arc::new(Stands::default());
+    lock(&stands.machines).push(there(MINI, "Mac mini", Rule::Ask));
+    core.set_machine_lines(stands.clone());
+    let core = core.clone();
+    move |names| {
+        let ids = [MINI, BOOK];
+        let all = ids.iter().zip(names);
+        *lock(&stands.machines) = all.map(|(id, name)| there(id, name, Rule::Ask)).collect();
+        core.machines_changed();
+    }
+}
+
 fn core(dir: &Path) -> Arc<Core> {
     let paths = loft_config::Paths::new(dir.join("home"));
     std::fs::create_dir_all(paths.private_dir()).unwrap();
@@ -619,6 +633,32 @@ async fn agents_are_told_of_them_last() {
     assert!(told().await.ends_with(&line), "{}", told().await);
     room.set(Some(MINI), MayWork::Never).await;
     assert!(!told().await.contains("by ssh"), "{}", told().await);
+}
+
+/// They go once, but not one that is the person's own.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_earlier_engine_s_skill_goes() {
+    let room = Room::new().await;
+    let text = aere_tools::skill::OTHER_MACHINES_TEXT
+        .replace("name: aere-ssh\n", "name: aere-ssh-to-other-machines\n");
+    let skill = |folder: &str| {
+        let person = room.dir.path().join("person").join(folder);
+        person.join("skills/aere-ssh-to-other-machines/SKILL.md")
+    };
+    for (folder, text) in [
+        (".agents", &*text),
+        (
+            ".gemini",
+            "---\nname: aere-ssh-to-other-machines\n---\nMine.",
+        ),
+    ] {
+        std::fs::create_dir_all(skill(folder).parent().unwrap()).unwrap();
+        std::fs::write(skill(folder), text).unwrap();
+    }
+    let (ours, theirs) = (skill(".agents"), skill(".gemini"));
+    let _room = room.again();
+    assert!(!ours.parent().unwrap().exists() && theirs.exists());
 }
 
 /// It doesn't show its model what it is told of the other machines, only what skills there are.

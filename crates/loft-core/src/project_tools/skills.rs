@@ -98,6 +98,23 @@ impl Core {
         }
     }
 
+    /// What an engine from before put there, for Codex too. One of the person's with that name stays.
+    pub(crate) fn take_earlier_machines_skill(&self) {
+        const BEGAN: &str = "---\nname: aere-ssh-to-other-machines\ndescription: The person has other computers, and commands in \
+            this chat run on this one only.";
+        let Some(home) = self.opts().skills_home.as_deref() else {
+            return;
+        };
+        for folder in [".agents", ".gemini"] {
+            let folder = home.join(folder).join("skills/aere-ssh-to-other-machines");
+            let file = folder.join("SKILL.md");
+            let is_ours = std::fs::read(&file).is_ok_and(|it| it.starts_with(BEGAN.as_bytes()));
+            if is_ours && std::fs::remove_file(&file).is_ok() {
+                std::fs::remove_dir(&folder).ok();
+            }
+        }
+    }
+
     /// The agents that have a skill of that name among the person's own.
     pub(crate) fn has_own_skill(&self, name: &str) -> Vec<HarnessId> {
         let home = self.opts().skills_home.as_deref();
