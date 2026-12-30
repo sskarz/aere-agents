@@ -864,11 +864,7 @@ impl Tiles {
                         .on_click(move |_, _, cx| crate::file_links::open_outside(&address, cx))
                 });
                 let show = own.clone().map(|path| {
-                    let name = match crate::host::is_mac() {
-                        true => "Show in Finder",
-                        false => "Show in Folder",
-                    };
-                    PopupMenuItem::new(name)
+                    PopupMenuItem::new(crate::workspace::SHOW_IN)
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, _, cx| cx.reveal_path(&path))
                 });

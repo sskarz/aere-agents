@@ -146,7 +146,7 @@ pub(super) struct OfThread {
     delete: String,
 }
 
-const SHOW_FOLDER: &str = if cfg!(target_os = "macos") {
+pub(super) const SHOW_FOLDER: &str = if cfg!(target_os = "macos") {
     "Show Its Folder in Finder"
 } else {
     "Show Its Folder"
@@ -309,7 +309,7 @@ pub(super) fn of_a_copy(
         // (That computer's folders aren't here to be shown.)
         .when(!store.read(cx).is_elsewhere(), |menu| {
             menu.item(
-                PopupMenuItem::new("Reveal worktree in Finder")
+                PopupMenuItem::new(SHOW_FOLDER)
                     .icon(IconName::FolderOpen)
                     .on_click(move |_, _, cx| cx.reveal_path(&path)),
             )

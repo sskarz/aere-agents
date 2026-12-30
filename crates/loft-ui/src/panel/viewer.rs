@@ -925,7 +925,7 @@ impl Render for FileViewer {
             // Finder and other apps are on the computer the file is on.
             .when(!self.store.read(cx).is_elsewhere(), |d| {
                 d.child(
-                    header_icon("reveal", IconName::FolderOpen, "Reveal in Finder", &p)
+                    header_icon("reveal", IconName::FolderOpen, crate::workspace::SHOW_IN, &p)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal(cx))),
                 )
                 .child(

@@ -8327,7 +8327,7 @@ pub(crate) fn thread_menu_items(
             menu = menu
                 .item(side_menus::merge(&store, &id, base, running))
                 .item(
-                    PopupMenuItem::new("Reveal worktree in Finder")
+                    PopupMenuItem::new(side_menus::SHOW_FOLDER)
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, _, cx| {
                             cx.reveal_path(std::path::Path::new(&path));
