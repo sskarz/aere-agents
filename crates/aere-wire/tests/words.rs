@@ -3,7 +3,8 @@
 use aere_wire::{
     AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Event, Greeting,
     Id, MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
-    Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION, files_only, read, start,
+    Request, SENT_SCHEME, SKIP, START_ALL, SignIn, SignInAsk, SignInPage, SignInStep, Step, Thread,
+    VERSION, files_only, read, start,
 };
 use serde_json::json;
 
@@ -342,4 +343,116 @@ fn what_a_chat_used_has_the_names_the_phone_reads() {
     // A machine from before this.
     let old: aere_wire::Usage = read(br#"{"agent":"codex","limits":[]}"#).unwrap();
     assert_eq!((old.reply, old.days), (None, None));
+}
+
+/// As Swift writes them where `setsUpProjects` and `signIns` are said (`RemoteWire.swift`, `RemoteProjectSetup.swift` and
+/// `RemoteSignIn.swift` of aere-browser at d86ccc6).
+#[test]
+fn a_projects_setup_and_a_sign_in_are_read_and_written() {
+    let id = "AB12CD34-0000-4000-8000-00000000000B";
+    let path = "/home/sam/code/app";
+    let project = |change| json!({"project": {"id": "p1", "_1": change}});
+    let sign_in = |ask| json!({"signIn": {"id": "p1", "run": id, "_2": ask}});
+    let requests = [
+        project(json!({"unarchive": {"project": id}})),
+        project(json!({"icon": {"project": id, "_1": "stamp:moon:moss"}})),
+        project(json!({"newCoordinator": {"project": id, "chat": id}})),
+        project(json!({"folder": {"project": id, "path": path, "_2": {"add": {}}}})),
+        project(json!({"folder": {"project": id, "path": path, "_2": {"remove": {}}}})),
+        project(json!({"folder": {"project": id, "path": path, "_2": {"ownCopy": {"_0": true}}}})),
+        project(json!({"part": {"project": id, "part": "tool.a", "_2": {"turn": {"on": false}}}})),
+        project(json!({"part": {"project": id, "part": "skill.a", "_2": {"remove": {}}}})),
+        project(json!({"disallow": {"project": id, "rule": "edit"}})),
+        sign_in(json!({"start": {"agent": "claude"}})),
+        sign_in(json!({"pick": {"_0": "openai"}})),
+        sign_in(json!({"code": {"_0": "ABCD-1234"}})),
+        sign_in(json!({"stop": {}})),
+    ];
+    for said in requests {
+        let request: Request = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(request.press(), Some("p1"));
+        assert!(request.is_within_limits());
+        assert_eq!(serde_json::to_value(&request).unwrap(), said);
+    }
+
+    let settings = json!({"instructions": "", "most": 20_000, "models": [],
+        "folders": [{"path": path, "name": "app", "line": "~/code", "ownCopy": true}, {"path": "/x", "name": "x", "line": "/", "isMissing": true}],
+        "parts": [{"id": "tool.a", "kind": "tool", "name": "A", "line": "14 tools", "isOn": true, "isProblem": true}],
+        "allowed": [{"id": "edit", "name": "Edit files"}]});
+    let step = |step| json!({"signIn": {"_0": {"run": id, "agent": "claude", "step": step}}});
+    let archived = json!({"id": id, "name": "Shed", "icon": "stamp:moon:moss", "folderLine": "", "needsYou": 0, "threads": []});
+    let offers = json!([{"agent": "claude", "name": "Claude Code", "endsAt": 1_798_300_800.5}, {"agent": "codex", "name": "Codex"}]);
+    let events = [
+        json!({"projectSettings": {"id": "p1", "_1": settings}}),
+        json!({"projectSetup": {"project": id, "_1": settings}}),
+        json!({"projects": {"_0": {"projects": [], "setsUpProjects": true, "archived": [archived], "signIns": offers}}}),
+        json!({"alerts": {"_0": {"isPossible": false, "way": 2}}}),
+        step(json!({"starting": {}})),
+        step(json!({"choose": {"_0": [{"id": "openai", "name": "OpenAI"}]}})),
+        step(
+            json!({"page": {"_0": {"address": "https://claude.ai/x", "code": "A", "takesCode": true, "said": "No."}}}),
+        ),
+        step(json!({"checking": {}})),
+        step(json!({"done": {}})),
+        step(json!({"otherAccount": {"was": "sa\u{2026}@example.com", "now": "b@example.com"}})),
+        step(json!({"failed": {"_0": "It took too long."}})),
+    ];
+    for said in events {
+        let event: Event = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), said);
+    }
+}
+
+#[test]
+fn a_sign_ins_code_is_short_and_never_printed() {
+    let asks = |code: String| {
+        let ask = SignInAsk::Code { code };
+        let (id, run) = ("p1".to_owned(), Id::new());
+        Request::SignIn { id, run, ask }
+    };
+    assert!(asks("a".repeat(4_096)).is_within_limits());
+    assert!(!asks("a".repeat(4_097)).is_within_limits());
+    assert!(!asks("a\nb".into()).is_within_limits());
+
+    let secret = "MY-CODE";
+    let page = SignInPage {
+        address: format!("https://claude.ai/{secret}"),
+        code: Some(secret.into()),
+        takes_code: false,
+        said: Some(secret.into()),
+    };
+    let sign_in = SignIn {
+        run: Id::NO_PROJECT,
+        agent: "claude".into(),
+        step: SignInStep::Page { page },
+    };
+    let code = asks(secret.into());
+    let Request::SignIn { ask, .. } = &code else {
+        unreachable!()
+    };
+    assert_eq!(format!("{code:?} {ask:?}"), "signIn p1 code");
+    assert_eq!(format!("{sign_in:?}"), "claude: page");
+}
+
+#[test]
+fn a_phone_hears_of_the_archive_only_when_it_changed() {
+    let project = |name: &str| {
+        let project = json!({"id": Id::NO_PROJECT, "name": name, "folderLine": "", "needsYou": 0, "threads": []});
+        serde_json::from_value(project).unwrap()
+    };
+    let with = |names: &[&str]| Projects {
+        archived: Some(names.iter().map(|name| project(name)).collect()),
+        ..Projects::default()
+    };
+    let had = with(&["A"]);
+    for (now, before, is_said) in [
+        (&["A"][..], None, true),
+        (&["A"], Some(&had), false),
+        (&["A", "B"], Some(&had), true),
+        (&[], Some(&had), true),
+    ] {
+        let mut said = with(now);
+        said.leave_out_archived(before);
+        assert_eq!(said.archived.is_some(), is_said, "{now:?}");
+    }
 }

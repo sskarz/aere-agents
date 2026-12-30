@@ -3,6 +3,7 @@
 //! an Undo brings back.
 
 use super::*;
+use loft_protocol::project_kit::SetupChange;
 use loft_protocol::{Deletion, Doomed, Loses};
 
 impl Lead {
@@ -398,4 +399,31 @@ async fn a_daemon_that_stops_leaves_the_new_chat() {
             .any(|(text, _)| text.contains("The roof is on."))
     })
     .await;
+}
+
+/// The person's phone has no Undo: the old chat is gone at once.
+#[tokio::test]
+async fn a_phone_has_the_coordinator_start_over() {
+    let lead = Lead::new(obey).await;
+    let over = async |chat: &ThreadId| {
+        let change = SetupChange::NewCoordinator(chat.clone());
+        let core = lead.core();
+        let done = core.change_device_setup(&lead.project, change);
+        let done = tokio::time::timeout(HUNG, done).await;
+        done.expect("it ends").unwrap();
+    };
+    over(&lead.chat).await;
+    assert_eq!(lead.coordinator(), lead.chat, "nothing was said in it");
+    lead.person_writes("Begin.").await;
+    let thread = lead.thread("Look.").await.id;
+
+    over(&lead.chat).await;
+    let new = lead.coordinator();
+    assert_ne!(new, lead.chat);
+    assert!(!lead.core().load_thread(&new).unwrap().is_started());
+    lead.gone().await;
+    assert!(!lead.is_there(&lead.chat) && lead.is_there(&thread));
+    // Asked for once more after a line that broke, the new one stays.
+    over(&lead.chat).await;
+    assert_eq!(lead.coordinator(), new);
 }

@@ -8,6 +8,7 @@ use super::tools::{place_among, tool_in};
 use super::*;
 use loft_harness::own::{OwnServer, Runs};
 use loft_harness::{SessionCommand, SessionConfig, SessionHandle, Takes};
+use loft_protocol::project_kit::{Part, SetupChange};
 use loft_protocol::{AgentsTools, ContextChange, ErrorBody, LeftOut, LeftOutBy, ProjectContext};
 use std::path::PathBuf;
 
@@ -817,6 +818,16 @@ async fn a_project_with_one_that_moved_is_deleted_only_where_that_is_said() {
     let why = place.removes_project().await.unwrap_err();
     assert!(why.message.starts_with("Its tools can’t be read."));
     std::fs::write(&list, was).unwrap();
+    // Nor does it go by itself from a phone. It can be off there.
+    let part = Part::Tool(tool.clone());
+    let why = place.sets_up(SetupChange::Remove(part.clone())).await;
+    let said = "It moved here from your agents. Remove it on its own computer.";
+    assert_eq!(why.unwrap_err().message, said);
+    for is_on in [false, true] {
+        let turn = SetupChange::Turn(part.clone(), is_on);
+        place.sets_up(turn).await.unwrap();
+        assert_eq!(place.context().await.tools[0].is_on, is_on);
+    }
     // Back with its agent, it keeps nothing any more.
     place.moves_back(&tool).await.unwrap();
     place.removes_project().await.unwrap();

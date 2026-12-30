@@ -6,7 +6,7 @@
 //! The agents' settings are read when one of the two is opened, never before. What is in them stays with the engine: here is only what a tool is
 //! called and who has it.
 
-use super::tools::{self, called, on_a_line, says};
+use super::tools::{self, says};
 use super::{Asking, given, went_away, when_done};
 use crate::buttons::{self, Fits as _};
 use crate::settings::agent_row::HERE;
@@ -19,6 +19,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     AgentsTool, AgentsTools, ErrorBody, ErrorCode, HarnessId, ProjectId, Request, Response,
 };

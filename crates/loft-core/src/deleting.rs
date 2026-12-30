@@ -1253,7 +1253,7 @@ impl Core {
     // MARK: For good
 
     /// There is no Undo for it any more.
-    fn end_now(&self, id: &DeletionId) {
+    pub(crate) fn end_now(&self, id: &DeletionId) {
         if let Some(open) = lock(&self.deleting.open).get(id) {
             open.now.notify_one();
         }

@@ -19,73 +19,29 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::{SignIn, Stands, called, count_of, on_a_line};
 use loft_protocol::{
     ContextChange, ErrorBody, ErrorCode, ProjectId, ProjectTool, Request, Response, SecretString,
     ToolDraft, ToolFound, ToolKey,
 };
 use std::rc::Rc;
 
-const NAME_CHARACTERS: usize = 100;
-const WORDS_CHARACTERS: usize = 1_000;
 /// As many as the engine takes.
 const MAX_KEYS: usize = 6;
 /// So many of the names of what a tool has are told.
 const MAX_NAMES: usize = 40;
 
-/// How it stands with the person's sign-in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignIn {
-    /// It never asked for one.
-    None,
-    Wanted,
-    /// They are signed in, and it needs them to do it again.
-    WantsMore,
-    /// Its page is open.
-    Waiting,
-    Done,
-}
-
-impl SignIn {
-    pub fn of(tool: &ProjectTool) -> Self {
-        let is = &tool.sign_in;
-        match (is.is_waiting, is.is_wanted && tool.is_on, is.is_done) {
-            (true, ..) => Self::Waiting,
-            (_, true, true) => Self::WantsMore,
-            (_, true, false) => Self::Wanted,
-            (_, _, true) => Self::Done,
-            _ => Self::None,
-        }
-    }
-
-    pub fn is_wanted(self) -> bool {
-        matches!(self, Self::Wanted | Self::WantsMore)
-    }
-}
-
 /// How a tool is shown.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Look {
     pub name: String,
-    /// "14 tools · this project only", "Couldn’t start: …".
+    /// [`Stands::line`]
     pub line: String,
     /// "Runs npx · 1 key", "example.com · signed in".
     pub detail: String,
     /// It doesn't work, or wants the person.
     pub is_bad: bool,
     pub sign_in: SignIn,
-}
-
-/// "2 tools"
-pub(crate) fn count_of(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "tool" } else { "tools" })
-}
-
-pub(crate) fn on_a_line(words: &str) -> String {
-    crate::command_text::words_on_a_line(words, WORDS_CHARACTERS)
-}
-
-pub(crate) fn called(name: &str) -> String {
-    crate::command_text::words_on_a_line(name, NAME_CHARACTERS)
 }
 
 /// What a command starts, without the folders it is in.
@@ -100,24 +56,11 @@ fn program(command: &str) -> &str {
 
 impl Look {
     pub fn of(tool: &ProjectTool) -> Self {
-        let sign_in = SignIn::of(tool);
-        let line = match (sign_in, &tool.problem, tool.tool_count) {
-            _ if !tool.is_on => "Off · chats don’t load it".into(),
-            // (Whose page it is isn't the tool's word: that is the browser's address.)
-            (SignIn::Waiting, ..) => match &tool.sign_in.at {
-                Some(at) => format!("Waiting for you to sign in at {}…", called(at)),
-                None => "Opening its page…".into(),
-            },
-            (SignIn::WantsMore, ..) if tool.sign_in.wants_more => {
-                "Sign in again to allow what it needs".into()
-            }
-            (SignIn::WantsMore, ..) => "Sign in again to use it".into(),
-            (SignIn::Wanted, None, Some(_)) => "Sign in to use all of it".into(),
-            (SignIn::Wanted, ..) => "Sign in to use it".into(),
-            (_, Some(problem), _) => format!("Couldn’t start: {}", on_a_line(problem)),
-            (_, None, Some(count)) => format!("{} · this project only", count_of(count as usize)),
-            (_, None, None) => "This project only".into(),
-        };
+        let Stands {
+            line,
+            is_bad,
+            sign_in,
+        } = Stands::of(tool);
         let place = match tool.is_web {
             true => url::Url::parse(tool.target.trim())
                 .ok()
@@ -134,12 +77,11 @@ impl Look {
             true => " · signed in",
             false => "",
         };
-        let fails = tool.is_on && tool.problem.is_some() && sign_in != SignIn::Waiting;
         Self {
             name: called(&tool.name),
-            line,
             detail: format!("{place}{keys}{signed}"),
-            is_bad: fails || sign_in.is_wanted(),
+            line,
+            is_bad,
             sign_in,
         }
     }

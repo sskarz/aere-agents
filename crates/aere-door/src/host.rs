@@ -11,10 +11,10 @@ use aere_secure::{GREETING_TIME, Gate, Guest, Next, Now, Step, Way};
 use aere_wire::{
     About, AgentSettings, AlertOffer, Artifact, ArtifactAsk, ArtifactCard, ArtifactEdit,
     ArtifactItem, ArtifactState, Card, CardKind, ChatEdit, DeviceKind, Ending, Event, FileState,
-    Greeting, Id, KeyAnswer, KeyChange, Mark, Media, MediaState, NextAgent, Note, NoteChange,
-    NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage, PortProblem, Presses, ProjectChange,
-    Projects, QueueEdit, Refusal, Request as Asked, Route, SettingChange, Stream, Thread as Row,
-    phone_may_press,
+    FolderChange, Greeting, Id, KeyAnswer, KeyChange, Mark, Media, MediaState, NextAgent, Note,
+    NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage, PortProblem, Presses,
+    ProjectChange, ProjectSettings, Projects, QueueEdit, Refusal, Request as Asked, Route,
+    SettingChange, SignIn, Stream, Thread as Row, phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -39,6 +39,7 @@ use crate::jobs::{
 use crate::kept::{AGAIN_PAUSE, Kept, Looked};
 use crate::notes;
 use crate::settings;
+use crate::setup::{self, Change as Setup, NOT_OPEN};
 use crate::text::{agent_name, one_line};
 use crate::work::Work;
 
@@ -70,7 +71,6 @@ const CANT: &str = "That machine can't do that.";
 /// Of an artifact. A longer name isn't cut, it is something else.
 const MAX_TITLE_BYTES: usize = 10_000;
 const TOO_LONG: &str = "That message is too long.";
-const NOT_OPEN: &str = "This project isn\u{2019}t open on that machine any more.";
 const COORDINATOR_STAYS: &str = "A project's own chat goes with its project.";
 
 /// About this machine.
@@ -145,6 +145,7 @@ pub(crate) enum Done {
     Limits(HarnessId, Option<serde_json::Value>),
     Notes(u64, Looked<Note>),
     Artifacts(u64, Looked<ArtifactItem>),
+    Setups(u64, Looked<ProjectSettings>),
 }
 
 /// What is asked of an agent that was looked at already.
@@ -161,6 +162,7 @@ pub(crate) enum Fresh {
     Artifacts(ProjectId, Vec<ArtifactItem>),
     /// How new chats begin.
     Settings,
+    Setup(ProjectId, ProjectSettings),
 }
 
 pub(crate) struct Host {
@@ -199,6 +201,8 @@ pub(crate) struct Host {
     removes_key: Arc<tokio::sync::Mutex<()>>,
     notes: Kept<Note>,
     artifacts: Kept<ArtifactItem>,
+    /// How the projects that a phone has open are set up, but for the models: one of each.
+    setups: Kept<ProjectSettings>,
     served: Arc<Mutex<Served>>,
     out: Vec<Out>,
 }
@@ -233,6 +237,10 @@ struct Conn {
     /// The page with how agents work is open there, and as it was said last.
     follows_settings: bool,
     settings: Option<AgentSettings>,
+    /// The project whose settings it asked for last.
+    setup: Option<setup::Follows>,
+    /// How far the sign-ins that its phone began are, as it heard last.
+    sign_ins: Vec<SignIn>,
     artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
     /// Those it asked about, by the chat that names them. It hears when one changes.
     named: HashMap<Id, HashSet<Id>>,
@@ -348,6 +356,7 @@ impl Host {
             removes_key: Arc::default(),
             notes: Kept::default(),
             artifacts: Kept::default(),
+            setups: Kept::default(),
             served: Arc::default(),
             out: Vec::new(),
         }
@@ -402,6 +411,8 @@ impl Host {
             follows_settings: false,
             settings: None,
             artifacts: HashMap::new(),
+            setup: None,
+            sign_ins: Vec::new(),
             named: HashMap::new(),
         };
         self.conns.insert(conn, new);
@@ -501,8 +512,10 @@ impl Host {
             let offer = AlertOffer {
                 is_possible: false,
                 key: None,
+                way: Some(AlertOffer::WAY),
             };
             self.say(conn, Event::Alerts { offer });
+            self.engine.look_at_sign_ins();
         }
         match self.state {
             Follow::No => self.follow(),
@@ -639,6 +652,7 @@ impl Host {
     fn forget(&mut self, device: &str, why: Ending, now: Now) {
         self.end_all(device, why, now);
         self.devices.remove(device);
+        self.engine.forget_phone(device);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         files.forget(device);
     }
@@ -667,7 +681,8 @@ impl Host {
                 }
             }
             // What wasn't begun isn't done, and may be asked for again. What was stays known, so that it isn't done twice.
-            for device in self.devices.values_mut() {
+            for (id, device) in &mut self.devices {
+                self.engine.forget_phone(id);
                 for press in device.queue.drain(..) {
                     device.doing.remove(&press.id);
                     device.begins.remove(&press.id);
@@ -692,7 +707,11 @@ impl Host {
         let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let streams = self.live.values().filter_map(|live| live.unwatched);
         let is_here = self.state == Follow::Here;
-        let kept = [self.notes.deadline(), self.artifacts.deadline()];
+        let kept = [
+            self.notes.deadline(),
+            self.artifacts.deadline(),
+            self.setups.deadline(),
+        ];
         greets
             .chain(streams.map(|since| since + STREAM_LIFETIME))
             .chain(self.gate.deadline())
@@ -741,6 +760,7 @@ impl Host {
             self.keep_up(now);
             self.say_notes();
             self.say_artifacts();
+            self.say_setups();
         }
         self.live.retain(|_, live| {
             live.unwatched
@@ -781,6 +801,7 @@ impl Host {
         self.coming.clear();
         self.notes.let_go();
         self.artifacts.let_go();
+        self.setups.let_go();
         for agent in self.agents.values_mut() {
             agent.sign_in = None;
         }
@@ -820,6 +841,13 @@ impl Host {
                 self.say_settings();
             }
             Change::Agent(kind) => self.look_again_at(kind, Again::All),
+            Change::SignIns => {
+                self.say_sign_ins();
+                self.list_at.get_or_insert(now.steady + LIST_PAUSE);
+                if self.all_in().iter().any(|(_, is_phone)| *is_phone) {
+                    self.engine.look_at_sign_ins();
+                }
+            }
             Change::Missed => self.start_over(now),
             Change::Event(envelope) => {
                 match &mut self.state {
@@ -858,6 +886,7 @@ impl Host {
         self.look_at_work();
         self.notes.all_are_different(now.steady);
         self.artifacts.all_are_different(now.steady);
+        self.setups.all_are_different(now.steady);
         artifacts::lock(&self.served).clear();
         self.say_artifact_changed(None);
         if self.conns.values().any(|one| one.follows_settings) {
@@ -879,6 +908,13 @@ impl Host {
         let is_watched = thread.is_some_and(|thread| self.is_watched(thread));
         let soon = now.steady + LIST_PAUSE;
         match &envelope.event {
+            EngineEvent::ProjectContextChanged { project_id }
+            | EngineEvent::AllowedChanged { project_id, .. } => {
+                self.setups.is_different(project_id, soon);
+            }
+            EngineEvent::ProjectUpdated { project } => {
+                self.setups.is_different(&project.id, soon);
+            }
             EngineEvent::NotesChanged { project_id } => self.notes.is_different(project_id, soon),
             EngineEvent::ArtifactsChanged {
                 project_id,
@@ -972,7 +1008,14 @@ impl Host {
                 }
                 if let Some(one) = self.conns.get_mut(&conn) {
                     one.looks = one.looks.saturating_sub(1);
+                    // From here on it hears what is different.
+                    if let Event::ProjectSettings { id, settings } = &event
+                        && let Some(open) = one.setup.as_mut().filter(|open| open.ask == *id)
+                    {
+                        open.said = settings.clone();
+                    }
                     self.say(conn, event);
+                    self.say_setups();
                 }
             }
             Done::Status(kind, status) => {
@@ -1036,6 +1079,7 @@ impl Host {
                 }
                 self.say_agents();
                 self.say_settings();
+                self.say_setups();
                 // What a project's threads begin with.
                 self.list_at.get_or_insert(now.steady + LIST_PAUSE);
             }
@@ -1058,6 +1102,12 @@ impl Host {
             Done::Notes(look, found) => {
                 if self.notes.take(look, found, now.steady) {
                     self.say_notes();
+                }
+                self.keep_up(now);
+            }
+            Done::Setups(look, found) => {
+                if self.setups.take(look, found, now.steady) {
+                    self.say_setups();
                 }
                 self.keep_up(now);
             }
@@ -1159,7 +1209,7 @@ impl Host {
                 Change::Delta(delta) => {
                     chat.grow(delta);
                 }
-                Change::Settings | Change::Agent(_) | Change::Missed => {}
+                Change::Settings | Change::SignIns | Change::Agent(_) | Change::Missed => {}
             }
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
@@ -1429,6 +1479,9 @@ impl Host {
             makes_folders: yes.filter(|_| is_phone),
             takes_free_modes: yes.filter(|_| is_phone),
             takes_settings: yes.filter(|_| is_phone),
+            sets_up_projects: yes.filter(|_| is_phone),
+            archived: is_phone.then(|| self.work.archived()),
+            sign_ins: is_phone.then(|| self.engine.sign_ins()),
             ..Projects::default()
         };
         if one.projects.as_ref() == Some(&all) {
@@ -1440,12 +1493,34 @@ impl Host {
         if is_phone {
             all.leave_out_chats(known.as_deref());
             all.leave_out_icons(had.as_ref());
+            all.leave_out_archived(had.as_ref());
         }
         if let Some(one) = self.conns.get_mut(&conn) {
             one.projects = Some(whole);
         }
         let projects = Box::new(all);
         self.say(conn, Event::Projects { projects });
+        self.say_sign_ins();
+    }
+
+    /// To phones that know the list: how far what they began is, where it is another step than they heard last.
+    fn say_sign_ins(&mut self) {
+        let mut new = Vec::new();
+        for (conn, one) in &mut self.conns {
+            let Who::In(device, DeviceKind::Phone) = &one.who else {
+                continue;
+            };
+            if one.projects.is_none() {
+                continue;
+            }
+            let now = self.engine.signing_in(device);
+            let is_new = |it: &&SignIn| !one.sign_ins.contains(it);
+            new.extend(now.iter().filter(is_new).map(|it| (*conn, it.clone())));
+            one.sign_ins = now;
+        }
+        for (conn, sign_in) in new {
+            self.say(conn, Event::SignIn { sign_in });
+        }
     }
 
     // What the engine keeps for each project
@@ -1466,6 +1541,25 @@ impl Host {
         } else {
             self.artifacts.let_go();
             artifacts::lock(&self.served).clear();
+        }
+        let open = self.conns.values().filter_map(|one| one.setup.as_ref());
+        let open = open.map(|open| &open.project);
+        let open: Vec<_> = open
+            .filter(|project| self.work.project(project.as_str()).is_some())
+            .collect();
+        if open.is_empty() {
+            self.setups.let_go();
+        } else {
+            self.setups.follow(open.into_iter(), now.steady);
+        }
+        if let Some((look, projects)) = self.setups.due(now.steady) {
+            let (engine, home) = (self.engine.clone(), self.machine.home.clone());
+            let found = look_up(projects, move |project| {
+                let (engine, home) = (engine.clone(), home.clone());
+                async move { Ok(vec![setup::of(&*engine, project, &home).await?]) }
+            });
+            let job = found.map(move |found| Done::Setups(look, found));
+            self.out.push(Out::Start(job.boxed()));
         }
         if let Some((look, projects)) = self.notes.due(now.steady) {
             let engine = self.engine.clone();
@@ -1491,6 +1585,10 @@ impl Host {
         match fresh {
             Some(Fresh::Notes(project, list)) => self.notes.put(project, list, now.steady),
             Some(Fresh::Artifacts(project, list)) => self.artifacts.put(project, list, now.steady),
+            Some(Fresh::Setup(project, settings)) => {
+                self.setups.put(project, vec![settings], now.steady);
+                self.say_setups();
+            }
             Some(Fresh::Settings) => {
                 self.say_agents();
                 self.say_settings();
@@ -1567,6 +1665,35 @@ impl Host {
                 let settings = now.clone();
                 self.say(conn, Event::Settings { settings });
             }
+        }
+    }
+
+    /// To the phones that have a project's settings open, once they heard how they were.
+    fn say_setups(&mut self) {
+        if self.state != Follow::Here {
+            return;
+        }
+        let mut new = Vec::new();
+        for (conn, one) in &self.conns {
+            let Some(open) = &one.setup else { continue };
+            let there = self.setups.of(&open.project).and_then(|list| list.first());
+            let project = self.work.project(open.project.as_str());
+            if let (Some(said), Some(there), Some(project)) = (&open.said, there, project) {
+                let now = ProjectSettings {
+                    models: self.models_of(project),
+                    ..there.clone()
+                };
+                if *said != now {
+                    new.push((*conn, self.work.place(&project.id), now));
+                }
+            }
+        }
+        for (conn, project, settings) in new {
+            let open = self.conns.get_mut(&conn).and_then(|one| one.setup.as_mut());
+            if let Some(open) = open {
+                open.said = Some(settings.clone());
+            }
+            self.say(conn, Event::ProjectSetup { project, settings });
         }
     }
 
@@ -2045,13 +2172,28 @@ impl Host {
                     settings: None,
                 };
                 let known = self.work.project(&engine_id(project));
-                let Some(known) = known.filter(|_| is_phone) else {
+                let known = known.filter(|_| is_phone);
+                let known = known.map(|project| (project.id.clone(), self.models_of(project)));
+                if let Some(one) = self.conns.get_mut(&conn) {
+                    one.setup = known.as_ref().map(|(project, _)| setup::Follows {
+                        project: project.clone(),
+                        ask: id.clone(),
+                        said: None,
+                    });
+                }
+                let Some((project, models)) = known else {
                     return self.say(conn, none);
                 };
-                let (engine, project) = (self.engine.clone(), known.id.clone());
-                let look = settings::of_project(engine, project, self.models_of(known));
-                let job = look.map(|settings| Event::ProjectSettings { id, settings });
+                // (Whether a folder is there isn't heard of by itself.)
+                self.setups.forget(&project);
+                let (engine, home) = (self.engine.clone(), self.machine.home.clone());
+                let job = async move {
+                    let settings = setup::of(&*engine, project, &home).await.ok();
+                    let settings = settings.map(|now| ProjectSettings { models, ..now });
+                    Event::ProjectSettings { id, settings }
+                };
                 self.look(conn, none, job.boxed());
+                self.keep_up(now);
             }
             Asked::Media { id, .. } => {
                 let media = Media::new(MediaState::Missing);
@@ -2220,6 +2362,16 @@ impl Host {
             tracing::debug!("a device stops a turn");
             let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
+        }
+        // It waits for nothing in a chat, and nothing there for it.
+        if let Asked::SignIn { run, ask, .. } = press.asked {
+            let done = match press.is_phone {
+                true => self.engine.sign_in(device, run, ask),
+                false => Err(CANT.to_owned()),
+            };
+            // (What was said before could come again before anybody looks.)
+            self.say_sign_ins();
+            return self.finish(device, &press.id, done.err(), now);
         }
         one.queue.push_back(press);
         self.next_press(device, now);
@@ -2853,6 +3005,23 @@ impl Host {
         settings::models_of(project, main.or_else(|| self.any_agent()), &self.agents)
     }
 
+    fn set_up(&self, project: Id, change: Setup) -> Begun {
+        let Some(project) = self.work.project(&engine_id(project)) else {
+            return Begun::no(NOT_OPEN);
+        };
+        let project = project.id.clone();
+        let (engine, home) = (self.engine.clone(), self.machine.home.clone());
+        let job = async move {
+            let problem = setup::change(&engine, &project, change).await;
+            if problem.is_some() {
+                return (problem, None);
+            }
+            let now = setup::of(&*engine, project.clone(), &home).await.ok();
+            (None, now.map(|now| Fresh::Setup(project, now)))
+        };
+        Begun::Job(job.boxed())
+    }
+
     fn change_project(&mut self, change: ProjectChange, is_phone: bool, now: Now) -> Begun {
         let engine = self.engine.clone();
         let known = |project: Id| self.work.project(&engine_id(project));
@@ -2884,7 +3053,8 @@ impl Host {
                 ))
             }
             ProjectChange::Remove { project } => {
-                let Some(project) = known(project) else {
+                // (Or one that was put away.)
+                let Some(project) = self.work.any_project(&engine_id(project)) else {
                     return Begun::Done(None);
                 };
                 let project_id = project.id.clone();
@@ -2925,8 +3095,61 @@ impl Host {
                     },
                 ))
             }
-            ProjectChange::Instruct { .. } | ProjectChange::Model { .. } if !is_phone => {
+            // (Another machine's person does that there.)
+            ProjectChange::Instruct { .. }
+            | ProjectChange::Model { .. }
+            | ProjectChange::Unarchive { .. }
+            | ProjectChange::Icon { .. }
+            | ProjectChange::NewCoordinator { .. }
+            | ProjectChange::Folder { .. }
+            | ProjectChange::Part { .. }
+            | ProjectChange::Disallow { .. }
+                if !is_phone =>
+            {
                 Begun::no(CANT)
+            }
+            ProjectChange::Unarchive { project } => {
+                let Some(project) = self.work.any_project(&engine_id(project)) else {
+                    return Begun::no(NOT_OPEN);
+                };
+                if !project.is_archived {
+                    return Begun::Done(None);
+                }
+                let project_id = project.id.clone();
+                let archived = false;
+                Begun::job(jobs::ask(
+                    engine,
+                    Request::ArchiveProject {
+                        project_id,
+                        archived,
+                    },
+                ))
+            }
+            ProjectChange::Icon { project, icon } => self.set_up(project, Setup::Icon(icon)),
+            ProjectChange::NewCoordinator { project, chat } => {
+                let chat = ThreadId(engine_id(chat));
+                self.set_up(project, Setup::NewCoordinator(chat))
+            }
+            ProjectChange::Folder {
+                project,
+                path,
+                change: FolderChange::Add {},
+            } => {
+                let typed = self.typed(path, is_phone);
+                self.set_up(project, Setup::AddFolder(typed))
+            }
+            ProjectChange::Folder {
+                project,
+                path,
+                change,
+            } => self.set_up(project, Setup::Folder(path, change)),
+            ProjectChange::Part {
+                project,
+                part,
+                change,
+            } => self.set_up(project, Setup::Part(part, change)),
+            ProjectChange::Disallow { project, rule } => {
+                self.set_up(project, Setup::Disallow(rule))
             }
             ProjectChange::Instruct {
                 project,

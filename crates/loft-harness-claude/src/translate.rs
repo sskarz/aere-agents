@@ -122,6 +122,8 @@ pub struct Translator {
     limits_hit: HashMap<String, Option<i64>>,
     /// An answer in this turn was refused for a rate limit.
     refused_for_limit: bool,
+    /// Or because nobody is signed in, or not any more.
+    refused_signed_out: bool,
     /// What Claude Code said in place of an answer it couldn't get (an
     /// `assistant` line with `error` set: signed out, refused, …). The
     /// turn's failure says the same, so it isn't shown as a reply too.
@@ -1331,6 +1333,7 @@ impl Translator {
         let failed_request = parent.is_none() && str_at(v, "error").is_some();
         if parent.is_none() {
             self.refused_for_limit = str_at(v, "error") == Some("rate_limit");
+            self.refused_signed_out = str_at(v, "error") == Some("authentication_failed");
             if self.refused_for_limit {
                 // What that refusal said about the limit, when it did.
                 if let Some(info) = v.pointer("/api_error_params/rate_limit_info") {
@@ -1939,6 +1942,9 @@ impl Translator {
             && let Some(limit) = limit
         {
             out.push(Out::Event(HarnessEvent::LimitReached(limit)));
+        }
+        if std::mem::take(&mut self.refused_signed_out) && status == TurnStatus::Failed {
+            out.push(Out::Event(HarnessEvent::SignedOut));
         }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
@@ -2933,9 +2939,15 @@ mod tests {
                 _ => None,
             })
         };
+        let is_out = |events: &[HarnessEvent]| {
+            let at = |is: fn(&HarnessEvent) -> bool| events.iter().position(is);
+            let over = at(|event| matches!(event, HarnessEvent::TurnCompleted { .. }));
+            at(|event| matches!(event, HarnessEvent::SignedOut)).is_some_and(|at| Some(at) < over)
+        };
         let mut t = Translator::new();
         let events = turn(&mut t, &[answer.clone(), failed(said)]);
         assert_eq!(replies(&events), 0);
+        assert!(is_out(&events));
         assert_eq!(error(&events).as_deref(), Some(said));
         // A result that says nothing: what the message said is the error.
         let events = turn(&mut t, &[answer, failed("")]);
@@ -2945,6 +2957,7 @@ mod tests {
             "message": {"id": "m2", "content": [{"type": "text", "text": "hi"}]}});
         let events = turn(&mut t, &[reply, failed("")]);
         assert_eq!(replies(&events), 1);
+        assert!(!is_out(&events));
         assert_eq!(error(&events).as_deref(), Some("success"));
     }
 

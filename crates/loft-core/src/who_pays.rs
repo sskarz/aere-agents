@@ -6,7 +6,9 @@
 //! for this chat alone.
 
 use crate::{Core, CoreResult, harness_config, lock};
-use loft_protocol::{ErrorBody, ErrorCode, Event, HarnessId, ModelInfo, Pay, Response, ThreadId};
+use loft_protocol::{
+    ErrorBody, ErrorCode, Event, HarnessId, ModelInfo, Pay, PayKind, Response, ThreadId,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -111,6 +113,13 @@ impl WhoPays {
         }
         let chat = known.chats.remove(id)?;
         Some((chat.agent, chat.pay))
+    }
+
+    /// Whether the chat's session said that a key pays for it.
+    pub(crate) fn is_by_key(&self, id: &ThreadId) -> bool {
+        let known = lock(&self.0);
+        let pay = known.chats.get(id).and_then(|chat| chat.pay.as_ref());
+        pay.is_some_and(|pay| pay.kind == PayKind::Key)
     }
 
     pub(crate) fn changed(&self, harness: &HarnessId) -> u64 {

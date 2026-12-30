@@ -1727,6 +1727,26 @@ mod tests {
         )));
     }
 
+    /// It has no command of its own to name there.
+    #[test]
+    fn opencode_says_that_nobody_is_signed_in_to_it() {
+        assert_eq!(AcpHarness::opencode().auth_hint, None);
+        for at in [1, 2] {
+            let mut translator =
+                Translator::new("OpenCode", "/tmp/probe".into(), None, None, None, vec![]);
+            translator.initialize();
+            translator.start_turn("Hello");
+            if at == 2 {
+                translator.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            }
+            let out = translator.on_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":{at},"error":{{"code":-32000,"message":"Authentication required"}}}}"#
+            ));
+            let is_said = |o: &Out| matches!(o, Out::Event(HarnessEvent::SignedOut));
+            assert!(out.iter().any(is_said), "{at}: {out:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_sign_in_error_ends_the_failed_session() {

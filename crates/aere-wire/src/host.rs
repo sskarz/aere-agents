@@ -5,7 +5,8 @@ use serde_json::value::RawValue;
 
 use crate::{
     AgentCommands, AgentSettings, AlertOffer, Artifact, ArtifactItem, Chat, ChatChange, FileState,
-    Folders, Id, KeyAnswer, Media, Notes, Options, PortMessage, ProjectSettings, Projects, Usage,
+    Folders, Id, KeyAnswer, Media, Notes, Options, PortMessage, ProjectSettings, Projects, SignIn,
+    Usage,
 };
 
 /// A line from the host. Every line has the next number.
@@ -72,6 +73,12 @@ pub enum Event {
         id: String,
         #[serde(rename = "_1", skip_serializing_if = "Option::is_none")]
         settings: Option<ProjectSettings>,
+    },
+    /// (To a phone) The project whose settings it asked for last is set up differently now.
+    ProjectSetup {
+        project: Id,
+        #[serde(rename = "_1")]
+        settings: ProjectSettings,
     },
     Media {
         id: String,
@@ -140,6 +147,11 @@ pub enum Event {
         id: String,
         #[serde(rename = "_1")]
         answer: KeyAnswer,
+    },
+    /// (To the phone that began it) How far a sign-in is, with every step, and once more when that phone comes back.
+    SignIn {
+        #[serde(rename = "_0")]
+        sign_in: SignIn,
     },
     Port {
         stream: i64,

@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
+use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::*;
 use serde_json::json;
@@ -53,8 +55,19 @@ pub struct State {
     /// How often it was asked that.
     pub asked_codex: usize,
     pub is_claude_signed_out: bool,
+    pub sign_ins: Vec<SignInOffer>,
+    /// By the phone that began it.
+    pub signing_in: Vec<(String, SignIn)>,
+    /// Why the next one isn't begun, or goes on.
+    pub cant_sign_in: Option<String>,
+    /// What phones did about them.
+    pub signed_in: Vec<(Id, SignInAsk)>,
+    pub looks_at_sign_ins: usize,
+    pub forgot: Vec<String>,
     /// Of the project.
     pub instructions: String,
+    /// How each project is set up, but for the instructions.
+    pub setup: Setup,
     /// What it did that isn't a request.
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
@@ -903,6 +916,60 @@ impl Engine for Fake {
         assert_eq!(agent.as_str(), HarnessId::CODEX);
         state.asked_codex += 1;
         std::future::ready(state.codex).boxed()
+    }
+
+    fn sign_ins(&self) -> Vec<SignInOffer> {
+        self.state().sign_ins.clone()
+    }
+
+    fn signing_in(&self, phone: &str) -> Vec<SignIn> {
+        let state = self.state();
+        let its = state.signing_in.iter().filter(|(by, _)| by == phone);
+        its.map(|(_, one)| one.clone()).collect()
+    }
+
+    fn sign_in(&self, _: &str, run: Id, ask: SignInAsk) -> Result<(), String> {
+        let mut state = self.state();
+        state.signed_in.push((run, ask));
+        state.cant_sign_in.take().map_or(Ok(()), Err)
+    }
+
+    fn look_at_sign_ins(&self) {
+        self.state().looks_at_sign_ins += 1;
+    }
+
+    fn forget_phone(&self, phone: &str) {
+        self.state().forgot.push(phone.into());
+    }
+
+    fn setup(&self, _: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {
+        async {
+            let state = self.state();
+            let mut setup = state.setup.clone();
+            setup.context.instructions = state.instructions.clone();
+            Ok(setup)
+        }
+        .boxed()
+    }
+
+    fn change_setup(
+        &self,
+        _: ProjectId,
+        change: SetupChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            let what = format!("{change:?}");
+            if let Some((_, why)) = state.refuses.take_if(|(it, _)| what.contains(*it)) {
+                return Err(why);
+            }
+            if let SetupChange::Disallow(what) = &change {
+                state.setup.allowed.retain(|one| one != what);
+            }
+            state.did.push(what);
+            Ok(())
+        }
+        .boxed()
     }
 
     fn instructions(&self, _: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {
