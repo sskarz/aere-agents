@@ -710,12 +710,15 @@ async fn a_project_forgets_everything() {
     assert_eq!(lead.list().await.notes.len(), 1);
 
     let chats = core.load_thread(&first.chat).unwrap().project_id;
-    let theirs = Request::ForgetNotes { project_id: chats };
-    assert_eq!(
-        core.handle(theirs).await.unwrap_err().code,
-        ErrorCode::NotFound
-    );
     assert!(first.view().await.contains("release-flow.md"));
+    // The chats forget theirs alone too.
+    let theirs = Request::ForgetNotes { project_id: chats };
+    let Response::Notes { notes } = core.handle(theirs).await.unwrap() else {
+        panic!("their notes")
+    };
+    assert_eq!((notes.notes.len(), notes.gone.len()), (0, 0));
+    assert!(!first.view().await.contains("release-flow.md"));
+    assert_eq!(lead.list().await.notes.len(), 1);
 }
 
 /// The entry goes, what the person wanted remembered doesn't. And nobody gets

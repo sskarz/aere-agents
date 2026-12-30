@@ -8,6 +8,7 @@
 use super::agent_keys::KeysView;
 use super::agent_row::RowEvent;
 use super::look::{self, stacked};
+use super::project_memory::MemoryPage;
 use super::{Section, SettingsView};
 use crate::agent_setup::AgentCard;
 use crate::buttons::{self, Fits as _};
@@ -47,6 +48,9 @@ pub(super) struct AgentsPage {
     comes_back: Option<Subscription>,
     /// "More" is open.
     shows_more: bool,
+    /// What the chats outside projects remember, and whether it is unfolded. It outlives the page: something may be begun in it.
+    notes: Option<Entity<MemoryPage>>,
+    shows_notes: bool,
     built_for: Option<&'static str>,
     path: Option<Entity<InputState>>,
     args: Option<Entity<InputState>>,
@@ -62,6 +66,8 @@ impl AgentsPage {
             keys: None,
             comes_back: None,
             shows_more: false,
+            notes: None,
+            shows_notes: false,
             built_for: None,
             path: None,
             args: None,
@@ -377,6 +383,8 @@ impl SettingsView {
         if !self.agents.rows.is_empty() {
             self.agents = AgentsPage {
                 shows_more: self.agents.shows_more,
+                notes: self.agents.notes.take(),
+                shows_notes: self.agents.shows_notes,
                 ..AgentsPage::new()
             };
         }
@@ -533,10 +541,18 @@ impl SettingsView {
                 .part("New chats start in")
                 .children(rows.collect::<Vec<_>>());
         }
-        page.part("What agents can do")
+        self.ensure_notes(window, cx);
+        let notes = self.agents.notes.clone();
+        let notes = notes.filter(|_| self.agents.shows_notes);
+        page = page
+            .part("What agents can do")
             .child(self.remembers_row(p, cx))
-            .child(self.answers_row(p, cx))
-            .part("")
+            .child(self.answers_row(p, cx));
+        if let Some(notes) = notes {
+            let notes = crate::agent_setup::opens("chats-notes", notes.into_any_element());
+            page = page.part("Notes").under(notes);
+        }
+        page.part("")
             .child(look::row("More", "", more.into_any_element(), p))
             .children(shows_more.then(|| {
                 crate::agent_setup::opens("agents-under-more", under_more.into_any_element())
@@ -641,6 +657,52 @@ impl SettingsView {
     }
 
     /// Chats outside projects keep notes for the next ones.
+    /// The notes of the chats outside projects, once there were any such chats.
+    fn ensure_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let chats = store.read(cx).chats_projects().into_iter().next();
+        if self.agents.notes.is_none()
+            && let Some(chats) = chats
+        {
+            let notes = cx.new(|cx| MemoryPage::of_chats(store, chats, window, cx));
+            // (How many there are stands on this page.)
+            cx.observe(&notes, |_, _, cx| cx.notify()).detach();
+            self.agents.notes = Some(notes);
+        }
+    }
+
+    /// A note is begun there and the person wasn't told yet that it isn't saved: they are, and see it.
+    pub(super) fn holds_note(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(notes) = self.agents.notes.clone() else {
+            return false;
+        };
+        let holds = notes.update(cx, |notes, cx| {
+            notes.holds("Not saved yet. Once more throws it away.", cx)
+        });
+        self.agents.shows_notes |= holds;
+        holds
+    }
+
+    /// "3 notes ›", which unfolds them.
+    fn notes_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.agents.notes.as_ref()?.read(cx).count(cx)?;
+        let is_open = self.agents.shows_notes;
+        let label = match (is_open, count) {
+            (true, _) => "Hide notes".to_owned(),
+            (false, 1) => "1 note ›".into(),
+            (false, count) => format!("{count} notes ›"),
+        };
+        let button = buttons::flat("agents-notes", cx)
+            .debug_selector(|| "agents-notes".into())
+            .accessibility_label(label.trim_end_matches(" ›").to_owned())
+            .label(label)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.agents.shows_notes ^= true;
+                cx.notify();
+            }));
+        Some(button.into_any_element())
+    }
+
     fn remembers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let remembers = Switch::new("threads-remember-chats")
             .accessibility_label("Remember across chats")
@@ -654,7 +716,12 @@ impl SettingsView {
                 this.write(&["threads", "remember_chats"], value, true, cx);
             }))
             .cursor_pointer();
-        self.toggle_row("Remember across chats", "", remembers.into_any_element(), p)
+        let ends = h_flex()
+            .gap(px(12.))
+            .items_center()
+            .children(self.notes_button(cx))
+            .child(remembers);
+        self.toggle_row("Remember across chats", "", ends.into_any_element(), p)
     }
 
     /// The agents that the person added themselves.

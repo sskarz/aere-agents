@@ -593,10 +593,25 @@ fn a_deleted_note_can_be_put_back(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let engine = app.has_made(notes(&["One", "Two"]));
     app.clicks("tab Context");
-    app.hovers("note One");
-    app.clicks("delete note One");
-    assert_eq!(engine.borrow().notes.len(), 1);
-    assert!(!app.sees("note One"));
+    let deletes = |app: &mut Shown| {
+        app.clicks_right("note One");
+        app.cx.simulate_keystrokes("up enter");
+        app.settles();
+        assert_eq!(engine.borrow().notes.len(), 1);
+        assert!(!app.sees("note One"));
+    };
+    deletes(&mut app);
+    app.clicks("undo delete note");
+    app.has_noted();
+    assert_eq!(engine.borrow().notes.len(), 2);
+    app.settles();
+    assert!(app.sees("note One"));
+    // All that were deleted are one of agentloft's extras.
+    deletes(&mut app);
+    assert!(!app.sees("deleted notes"));
+    app.has_extras(true);
+    app.has_noted();
+    app.settles();
     app.clicks("deleted notes");
     app.clicks("put back");
     assert_eq!(engine.borrow().notes.len(), 2);

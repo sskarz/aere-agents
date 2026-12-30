@@ -953,6 +953,8 @@ pub enum StoreEvent {
     ToolMoved(crate::project::shared::Moved),
     /// A note says again what it said earlier. The notice has Undo.
     NotePutBack(crate::project::note_menu::PutBack),
+    /// A note was deleted. The notice has Undo.
+    NoteGone(crate::project::note_menu::Gone),
     /// A newer release of an agent's CLI is out (shown once per release).
     AgentUpdate {
         harness: HarnessId,

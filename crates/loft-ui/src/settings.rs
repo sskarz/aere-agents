@@ -1352,11 +1352,20 @@ impl SettingsView {
     }
 
     /// Whether they may close: what is typed is kept, or the person was told why it isn't.
-    fn may_go(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn may_go(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let refused = self.saves_typed(window, cx).err();
         let was_told = self.told == refused;
         self.told = refused;
-        self.told.is_none() || was_told
+        if self.told.is_some() && !was_told {
+            return false;
+        }
+        if self.holds_note(cx) {
+            self.section = Section::Agents;
+            self.agents.open = None;
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     /// No key is waited for any more, for a shortcut or for dictation: the next one is typed as ever.

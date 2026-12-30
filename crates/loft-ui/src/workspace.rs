@@ -894,8 +894,19 @@ impl WorkspaceView {
             StoreEvent::ToolMoved(moved) => {
                 crate::project::shared::says_moved(&self.store, moved, window, cx);
             }
+            // (Those of the chats are in Settings, which says it itself.)
             StoreEvent::NotePutBack(note) => {
-                crate::project::note_menu::says_put_back(&self.store, note, window, cx);
+                let mut chats = self.store.read(cx).chats_projects().into_iter();
+                if !chats.any(|chats| note.is_of(&chats)) {
+                    note.notice().show(&self.store, window, cx);
+                }
+            }
+            StoreEvent::NoteGone(note) => {
+                let store = self.store.read(cx);
+                if !store.chats_projects().contains(&note.project) {
+                    let notice = note.notice(store);
+                    notice.show(&self.store, window, cx);
+                }
             }
             StoreEvent::AgentUpdate {
                 harness,

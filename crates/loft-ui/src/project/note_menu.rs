@@ -4,6 +4,7 @@
 use super::naming::{NameField, Named};
 use crate::command_text::words_on_a_line;
 use crate::store::{AppStore, StoreEvent, request_in};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, IntoElement, KeyDownEvent, Keystroke, Modifiers,
@@ -277,19 +278,19 @@ pub(crate) fn send_put_back<T: 'static>(
     });
 }
 
-pub(crate) fn says_put_back(
-    store: &Entity<AppStore>,
-    note: &PutBack,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (store, of) = (store.clone(), note.clone());
-    let undo = move |cx: &mut App| {
-        let request = Request::RestoreNote {
-            project_id: of.project.clone(),
-            file: of.file.clone(),
-            version: of.before.clone(),
-        };
+/// What was done with a note, and the way back.
+#[derive(Clone)]
+pub(crate) struct Notice {
+    pub said: String,
+    /// Which change it was.
+    what: String,
+    pub selector: &'static str,
+    back: Request,
+}
+
+impl Notice {
+    pub fn undo(&self, store: &Entity<AppStore>, cx: &mut App) {
+        let request = self.back.clone();
         store.update(cx, |store, cx| {
             store.request_result(request, cx, |store, answer, cx| {
                 if let Err(err) = answer {
@@ -297,10 +298,98 @@ pub(crate) fn says_put_back(
                 }
             });
         });
+    }
+
+    /// Over the window. Not where a card is open: that covers it, and says this itself.
+    pub fn show(self, store: &Entity<AppStore>, window: &mut Window, cx: &mut App) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let (said, what, selector) = (self.said.clone(), self.what.clone(), self.selector);
+        let store = store.clone();
+        let undo = move |cx: &mut App| self.undo(&store, cx);
+        super::shared::says_with_undo(said, what, selector, undo, window, cx);
+    }
+}
+
+impl PutBack {
+    pub fn is_of(&self, project: &ProjectId) -> bool {
+        self.project == *project
+    }
+
+    pub fn notice(&self) -> Notice {
+        Notice {
+            said: "Put back an earlier version".into(),
+            what: format!("{} {}", self.project, self.file),
+            selector: "undo put back",
+            back: Request::RestoreNote {
+                project_id: self.project.clone(),
+                file: self.file.clone(),
+                version: self.before.clone(),
+            },
+        }
+    }
+}
+
+/// A note went, and what it said last is kept.
+#[derive(Clone, Debug)]
+pub struct Gone {
+    pub project: ProjectId,
+    file: String,
+    name: String,
+    /// What it said.
+    last: String,
+}
+
+/// At once: the notice of it has Undo.
+pub(crate) fn send_delete<T: 'static>(
+    store: &Entity<AppStore>,
+    project: &ProjectId,
+    file: String,
+    name: String,
+    cx: &mut Context<T>,
+    done: impl FnOnce(&mut T, Result<Response, ErrorBody>, &mut Context<T>) + 'static,
+) {
+    let (there, project) = (store.clone(), project.clone());
+    let request = Request::DeleteNote {
+        project_id: project.clone(),
+        file: file.clone(),
     };
-    let what = format!("{} {}", note.project, note.file);
-    let said = "Put back an earlier version".to_owned();
-    super::shared::says_with_undo(said, what, "undo put back", undo, window, cx);
+    request_in(store, request, cx, move |this, answer, cx| {
+        if let Ok(Response::Notes { notes }) = &answer
+            && let Some(gone) = notes.gone.iter().find(|gone| gone.file == file)
+        {
+            let gone = Gone {
+                project,
+                name,
+                last: gone.version.id.clone(),
+                file,
+            };
+            there.update(cx, |_, cx| cx.emit(StoreEvent::NoteGone(gone)));
+        }
+        done(this, answer, cx);
+    });
+}
+
+impl Gone {
+    pub fn notice(&self, store: &AppStore) -> Notice {
+        let project = store.project(&self.project);
+        let place = match project.filter(|project| !store.is_chats(project)) {
+            Some(project) => project.name.clone(),
+            None => "memory".into(),
+        };
+        let name = words_on_a_line(&self.name, 80);
+        Notice {
+            said: format!("Deleted \u{201C}{name}\u{201D} from {place}"),
+            what: format!("gone {} {}", self.project, self.file),
+            selector: "undo delete note",
+            back: Request::RestoreNote {
+                project_id: self.project.clone(),
+                file: self.file.clone(),
+                version: self.last.clone(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
