@@ -933,21 +933,6 @@ impl Home {
         self.inbox.hear(now, asked);
     }
 
-    /// What `thread` did by itself was stopped. It hasn't finished, which is
-    /// what the inbox would make of it.
-    fn own_work_stopped(&mut self, now: Duration, thread: Id) {
-        use aere_inbox::Event as Says;
-        let for_person = false;
-        self.inbox
-            .hear(now, Says::TurnStarted { thread, for_person });
-        let ended = Says::TurnEnded {
-            thread,
-            how: TurnEnd::Stopped,
-            is_quiet: false,
-        };
-        self.inbox.hear(now, ended);
-    }
-
     fn settled(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
         // The card that stands for it now may be a later question's.
         let mut ids: Vec<Id> = wire(request.id.as_str()).into_iter().collect();
@@ -1230,6 +1215,7 @@ impl State {
             } else if known.is_coordinator {
                 home.coordinator = its_chat(&self.chats, &known.project);
                 if !has_other {
+                    home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorDeleted);
                 }
             } else {
@@ -1267,6 +1253,7 @@ impl State {
             request.status = RequestStatus::Expired;
             home.settled(now, Chat::Coordinator, request);
         }
+        home.inbox.hear(now, aere_inbox::Event::CoordinatorAside);
         // Nothing holds up a new one.
         home.inbox.hear(now, aere_inbox::Event::CoordinatorFree);
     }
@@ -1607,15 +1594,16 @@ fn in_thread(
                     };
                     return home.inbox.hear(now, failed);
                 }
-                if turn.status == TurnStatus::Interrupted {
-                    return home.own_work_stopped(now, thread);
-                }
                 let ended = Says::Background {
                     thread,
                     tasks: known.tasks as u32,
                     in_turn: false,
                 };
-                return home.inbox.hear(now, ended);
+                home.inbox.hear(now, ended);
+                if turn.status == TurnStatus::Interrupted && known.tasks == 0 {
+                    home.inbox.hear(now, Says::WorkStopped { thread });
+                }
+                return;
             }
             let how = match turn.status {
                 TurnStatus::Failed => {
@@ -2146,7 +2134,8 @@ impl Core {
             self.with_projects(|state| {
                 let now = state.clock.now();
                 if let Some((known, home)) = state.of_thread(&thread.id) {
-                    home.own_work_stopped(now, known.id);
+                    let stopped = aere_inbox::Event::WorkStopped { thread: known.id };
+                    home.inbox.hear(now, stopped);
                 }
             });
         }
