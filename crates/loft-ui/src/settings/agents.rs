@@ -412,7 +412,11 @@ impl SettingsView {
         let lit = |card: Entity<AgentCard>| {
             let id = card.read(cx).agent().clone();
             let name = AGENTS.iter().find(|(agent, _)| *agent == id.as_str());
-            self.lit(name.map_or("", |(_, name)| name), card.into_any_element(), p)
+            self.lit(
+                name.map_or("", |(_, name)| name),
+                card.into_any_element(),
+                p,
+            )
         };
         let usual: Vec<_> = usual.into_iter().map(lit).collect();
         let others: Vec<_> = others.into_iter().map(lit).collect();

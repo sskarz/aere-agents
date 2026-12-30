@@ -15,8 +15,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, FontWeight, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Task, div, prelude::FluentBuilder as _, px,
+    AnyElement, ClipboardItem, Context, IntoElement, ParentElement as _, SharedString, Styled as _,
+    Task, div, px,
 };
 use loft_config::SettingValue;
 use loft_protocol::{Request, Response, WebAddress, WebSession, WebStatus};
@@ -187,22 +187,24 @@ impl SettingsView {
         } else {
             ("Starting…".into(), p.muted_foreground)
         };
-        let mut page = self.boxes(p).child(self.toggle_row(
-            "Use Agentloft in a browser",
-            "",
-            Switch::new("web-enabled")
-                .checked(web.enabled)
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    let value = if *on {
-                        SettingValue::Bool(true)
-                    } else {
-                        SettingValue::Unset
-                    };
-                    this.set_web("enabled", value, cx);
-                }))
-                .into_any_element(),
-            p,
-        ));
+        let mut page = self.boxes(p).child(
+            self.toggle_row(
+                "Use Agentloft in a browser",
+                "",
+                Switch::new("web-enabled")
+                    .checked(web.enabled)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let value = if *on {
+                            SettingValue::Bool(true)
+                        } else {
+                            SettingValue::Unset
+                        };
+                        this.set_web("enabled", value, cx);
+                    }))
+                    .into_any_element(),
+                p,
+            ),
+        );
         page = page.child(
             h_flex()
                 .min_h(px(36.))
@@ -221,31 +223,35 @@ impl SettingsView {
             .iter()
             .find(|a| a.default && a.kind != "local")
             .map(|a| a.url.clone());
-        page = page.child(self.toggle_row(
-            "Network access",
-            &match (&default_url, web.network && status.running) {
-                (Some(url), true) => format!("Reachable at {url}/"),
-                _ => "Let your phone or another computer on your local network open Agentloft. \
+        page = page.child(
+            self.toggle_row(
+                "Network access",
+                &match (&default_url, web.network && status.running) {
+                    (Some(url), true) => format!("Reachable at {url}/"),
+                    _ => {
+                        "Let your phone or another computer on your local network open Agentloft. \
                       Connections from anywhere else are refused."
-                    .to_owned(),
-            },
-            Switch::new("web-network")
-                .checked(web.network)
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    let value = if *on {
-                        SettingValue::Bool(true)
-                    } else {
-                        SettingValue::Unset
-                    };
-                    // Turning it on turns web access on too.
-                    if *on && !this.config.web.enabled {
-                        this.set_web("enabled", SettingValue::Bool(true), cx);
+                            .to_owned()
                     }
-                    this.set_web("network", value, cx);
-                }))
-                .into_any_element(),
-            p,
-        ));
+                },
+                Switch::new("web-network")
+                    .checked(web.network)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let value = if *on {
+                            SettingValue::Bool(true)
+                        } else {
+                            SettingValue::Unset
+                        };
+                        // Turning it on turns web access on too.
+                        if *on && !this.config.web.enabled {
+                            this.set_web("enabled", SettingValue::Bool(true), cx);
+                        }
+                        this.set_web("network", value, cx);
+                    }))
+                    .into_any_element(),
+                p,
+            ),
+        );
         if web.enabled && status.running && status.addresses.len() > 1 {
             for address in &status.addresses {
                 page = page.child(self.address_row(address, p, cx));
@@ -596,7 +602,12 @@ impl SettingsView {
                     .min_w_0()
                     .gap_0p5()
                     .child(div().text_size(px(13.)).child(session.label.clone()))
-                    .child(div().text_size(px(12.)).text_color(p.muted_foreground).child(detail)),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(detail),
+                    ),
             )
             .child(
                 buttons::flat(SharedString::from(format!("web-revoke-{}", session.id)), cx)

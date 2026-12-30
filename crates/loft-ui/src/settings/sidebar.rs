@@ -3,7 +3,7 @@
 //! something is looked for, the settings that match stand in place of the pages.
 
 use super::find::{self, Hit};
-use super::look::Found;
+use super::look::{Found, grounds};
 use super::{Section, SettingsView};
 use crate::ink;
 use crate::press::ClaimsPress as _;
@@ -71,14 +71,16 @@ pub(super) fn tile(section: Section, p: &Palette) -> AnyElement {
 fn name(words: &'static str, is_on: bool, p: &Palette) -> Div {
     let name = div()
         .relative()
+        .min_w_0()
+        .mr(px(5.))
         .text_size(px(13.))
         .font_weight(match is_on {
             true => FontWeight::BOLD,
             false => FontWeight::SEMIBOLD,
         })
-        .child(words)
+        .child(div().truncate().child(words))
         .when(is_on, |d| d.child(ink::underline(p)));
-    h_flex().child(name)
+    h_flex().min_w_0().child(name)
 }
 
 /// What every row of it has.
@@ -101,8 +103,10 @@ fn row(id: SharedString, focus: &FocusHandle, is_on: bool, p: &Palette) -> State
             d.bg(p.elevated)
                 .child(ink::outline(aere_ink::Corners::Row, p.foreground))
         })
-        .when(!is_on, |d| d.hover(|d| d.bg(p.hover)))
-        .focus_visible(|d| d.border_color(p.foreground))
+        .when(!is_on, |d| {
+            d.hover(|d| d.bg(p.hover))
+                .focus_visible(|d| d.border_color(p.foreground))
+        })
 }
 
 /// Where the arrows lead from the row `at` of `count`.
@@ -271,14 +275,12 @@ impl SettingsView {
                 .h(px(50.))
                 .child(crate::brand::app_icon(px(36.)))
                 .child(
-                    v_flex()
-                        .child(name(crate::brand::NAME, is_on, p))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(p.muted_foreground)
-                                .child(format!("Version {}", crate::brand::VERSION)),
-                        ),
+                    v_flex().child(name(crate::brand::NAME, is_on, p)).child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(format!("Version {}", crate::brand::VERSION)),
+                    ),
                 )
                 .into_any_element();
         }
@@ -296,12 +298,16 @@ impl SettingsView {
             .debug_selector(move || format!("settings hit {}", hit.label))
             .py(px(5.))
             .child(
-                v_flex().min_w_0().child(name(hit.label, is_on, p)).child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.muted_foreground)
-                        .child(hit.section.label()),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(name(hit.label, is_on, p))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(hit.section.label()),
+                    ),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.goes_to_setting(hit, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -399,7 +405,7 @@ impl SettingsView {
         v_flex()
             .h_full()
             .flex_none()
-            .bg(p.sidebar)
+            .bg(grounds(p).0)
             .when(is_whole, |d| d.w_full())
             .when(!is_whole, |d| {
                 d.w(px(WIDTH)).border_r_1().border_color(p.border)

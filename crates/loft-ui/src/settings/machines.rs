@@ -644,9 +644,7 @@ impl Render for MachinesView {
                 );
         }
         if let Some(invite) = &status.invite {
-            page = page
-                .part("Add an iPhone")
-                .child(self.invite(invite));
+            page = page.part("Add an iPhone").child(self.invite(invite));
         }
         page = page.part("Add a computer");
         if status.found.is_empty() {

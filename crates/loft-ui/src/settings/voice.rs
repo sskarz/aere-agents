@@ -262,7 +262,12 @@ impl SettingsView {
                     self.model_row("cleanup", model, selected, false, p, cx)
                 })
                 .collect();
-            page = page.child(model_list("cleanup-models", &self.voice.cleanup_scroll, rows, p));
+            page = page.child(model_list(
+                "cleanup-models",
+                &self.voice.cleanup_scroll,
+                rows,
+                p,
+            ));
         }
         if voice.cleanup.trim() != "off" && !voice.cleanup.trim().is_empty() {
             page = page.child(self.setting_row(

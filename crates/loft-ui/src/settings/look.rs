@@ -5,8 +5,8 @@ use super::{SettingsView, selectable};
 use crate::theme::Palette;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
-    SharedString, Styled as _, canvas, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    ScrollHandle, SharedString, Styled as _, canvas, div, point, prelude::FluentBuilder as _, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -146,11 +146,7 @@ pub(super) fn heading(
                         .child(selectable(title)),
                 )
                 .when(!note.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(px(12.))
-                            .child(selectable(note.clone())),
-                    )
+                    d.child(div().text_size(px(12.)).child(selectable(note.clone())))
                 }),
         )
         .children(beside.map(|beside| div().flex_none().child(beside)))
@@ -175,6 +171,14 @@ fn sheet(rows: Vec<AnyElement>, p: &Palette) -> AnyElement {
         .overflow_hidden()
         .children(rows)
         .into_any_element()
+}
+
+/// Behind the sidebar, and behind a page: a page is darker than the boxes on it, and the sidebar than the page.
+pub(super) fn grounds(p: &Palette) -> (Hsla, Hsla) {
+    match p.dark {
+        true => (p.sidebar, p.background),
+        false => (p.muted, p.sidebar),
+    }
 }
 
 /// What a setting is called, and a line about it.

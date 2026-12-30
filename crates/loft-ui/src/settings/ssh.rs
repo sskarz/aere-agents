@@ -242,15 +242,17 @@ impl SettingsView {
         if let Some(reach) = self.ssh.reach_me.clone() {
             let copy = reach.clone();
             let button = buttons::flat("computers-copy-address", cx);
-            page = page.child(self.setting_row(
-                "Address",
-                &reach,
-                buttons::copies(button, "computers-copy-address", "Copy", move || {
-                    copy.clone()
-                })
-                .into_any_element(),
-                p,
-            ));
+            page = page.child(
+                self.setting_row(
+                    "Address",
+                    &reach,
+                    buttons::copies(button, "computers-copy-address", "Copy", move || {
+                        copy.clone()
+                    })
+                    .into_any_element(),
+                    p,
+                ),
+            );
         }
         page.into_any_element()
     }

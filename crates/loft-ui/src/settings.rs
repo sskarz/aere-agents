@@ -17,8 +17,9 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
     FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _, px, size,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _,
+    px, size,
 };
 use loft_config::{Config, SettingValue};
 use loft_protocol::Request;
@@ -1119,7 +1120,7 @@ impl SettingsView {
             .justify_center()
             .rounded(px(7.))
             .claims_press()
-            .child(Icon::new(IconName::ChevronLeft).small())
+            .child(Icon::new(IconName::ChevronLeft).size(px(19.)))
             .when(!leads_back, |d| d.opacity(0.3))
             .when(leads_back, |d| {
                 d.debug_selector(|| "settings page back".into())
@@ -1308,13 +1309,11 @@ impl Render for SettingsView {
         let page = (!narrow || !self.mobile_nav_open).then(|| self.page(&p, window, cx));
         h_flex()
             .size_full()
-            .bg(p.background)
+            .bg(look::grounds(&p).1)
             .text_color(p.foreground)
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|this, _: &CloseInnermost, window, cx| this.closes(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &CloseInnermost, window, cx| this.closes(window, cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.closes(window, cx)))
             .on_action(
                 cx.listener(|this, _: &FindInThread, window, cx| this.focuses_search(window, cx)),
@@ -1388,11 +1387,9 @@ impl SettingsView {
                             .children(head)
                             .children(close),
                     )
-                    .children(
-                        crate::title_bar::controls(window, p).map(|controls| {
-                            div().absolute().top_0().right_0().h_full().child(controls)
-                        }),
-                    ),
+                    .children(crate::title_bar::controls(window, p).map(|controls| {
+                        div().absolute().top_0().right_0().h_full().child(controls)
+                    })),
             )
             .children(error)
             .child(

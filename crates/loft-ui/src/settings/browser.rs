@@ -10,7 +10,7 @@ use crate::buttons::{self};
 use crate::theme::Palette;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, div};
+use gpui_kit::{AnyElement, Context, IntoElement as _, Styled as _, div};
 use loft_config::{SEARCH_ENGINES, SettingValue};
 use loft_protocol::{BrowserAppAction, BrowserCopy, BrowserSetup};
 

@@ -103,7 +103,8 @@ const DESKTOP: &[Findable] = findable! {
 pub fn findable() -> impl Iterator<Item = &'static Findable> {
     let desktop = (!crate::host::IS_WEB).then_some(DESKTOP);
     let here = Section::all();
-    (FINDABLE.iter().chain(desktop.into_iter().flatten())).filter(move |it| here.contains(&it.section))
+    (FINDABLE.iter().chain(desktop.into_iter().flatten()))
+        .filter(move |it| here.contains(&it.section))
 }
 
 /// One line of the answer.
@@ -124,7 +125,10 @@ pub(super) fn hits(asked: &str) -> Vec<Hit> {
     let agents = super::agents::AGENTS.map(|(_, name)| (name, Section::Agents, "agent"));
     let keys = (crate::keymap::SHORTCUTS.iter())
         .map(|it| (it.label, Section::Shortcuts, it.group))
-        .chain((crate::keymap::FIXED.iter()).map(|(group, label, _)| (*label, Section::Shortcuts, *group)));
+        .chain(
+            (crate::keymap::FIXED.iter())
+                .map(|(group, label, _)| (*label, Section::Shortcuts, *group)),
+        );
     let (mut named, mut others) = (Vec::new(), Vec::new());
     for (label, section, more) in pages.chain(settings).chain(agents).chain(keys) {
         let has = |text: &str| {

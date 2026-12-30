@@ -102,7 +102,12 @@ impl SettingsView {
                 .into_any_element()
         });
         let how = "Click a shortcut and press the keys you want. Esc cancels.";
-        let how = super::look::row(how, "", reset.unwrap_or_else(|| div().into_any_element()), p);
+        let how = super::look::row(
+            how,
+            "",
+            reset.unwrap_or_else(|| div().into_any_element()),
+            p,
+        );
         let mut page = self.boxes(p).child(how);
         for group in keymap::GROUPS {
             page = page.part(*group);

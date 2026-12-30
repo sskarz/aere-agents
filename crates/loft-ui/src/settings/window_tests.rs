@@ -34,33 +34,39 @@ fn types(app: &mut Shown, words: &str) {
 fn the_sidebar_has_today_s_pages_and_more_the_rest(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::General);
     let listed = [
-        "About",
-        "General",
-        "Appearance",
-        "Shortcuts",
-        "AI Agents",
-        "Plugins & Skills",
-        "Your Machines",
-        "More",
+        "settings section About",
+        "settings section General",
+        "settings section Appearance",
+        "settings section Shortcuts",
+        "settings section AI Agents",
+        "settings section Plugins & Skills",
+        "settings section Your Machines",
+        "settings section More",
     ];
     for name in listed {
-        app.clicks(&format!("settings section {name}"));
-        assert_eq!(at(&mut app, &view).label(), name);
+        app.clicks(name);
+        assert_eq!(
+            format!("settings section {}", at(&mut app, &view).label()),
+            name
+        );
     }
     let rest = [
-        "Chats",
-        "Projects",
-        "Worktrees",
-        "Voice",
-        "Browser",
-        "Usage",
-        "Themes & Fonts",
-        "Web Access",
+        "settings section Chats",
+        "settings section Projects",
+        "settings section Worktrees",
+        "settings section Voice",
+        "settings section Browser",
+        "settings section Usage",
+        "settings section Themes & Fonts",
+        "settings section Web Access",
     ];
     for name in rest {
-        assert!(app.sees(&format!("settings section {name}")), "{name}");
-        app.clicks(&format!("settings section {name}"));
-        assert_eq!(at(&mut app, &view).label(), name);
+        assert!(app.sees(name), "{name}");
+        app.clicks(name);
+        assert_eq!(
+            format!("settings section {}", at(&mut app, &view).label()),
+            name
+        );
         // (More is still the one that is chosen, and a way back.)
         app.clicks("settings section More");
     }
@@ -106,7 +112,10 @@ fn search_goes_to_the_setting_itself(cx: &mut TestAppContext) {
     presses(&mut app, "secondary-f");
     types(&mut app, "resets");
     assert!(app.sees("settings hit Carry on when the limit resets"));
-    assert!(!app.sees("settings section General"), "in place of the pages");
+    assert!(
+        !app.sees("settings section General"),
+        "in place of the pages"
+    );
     presses(&mut app, "enter");
     assert_eq!(at(&mut app, &view), Section::Threads);
     assert!(app.sees("found setting"));
@@ -124,6 +133,10 @@ fn search_goes_to_the_setting_itself(cx: &mut TestAppContext) {
     presses(&mut app, "down down");
     assert!(app.sees("settings hit Code text size"));
     presses(&mut app, "enter");
+    // (A row is pressed when the key is let go.)
+    let keystroke = gpui_kit::Keystroke::parse("enter").unwrap();
+    app.cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    app.draws();
     assert_eq!(at(&mut app, &view), Section::Themes);
 }
 
@@ -133,7 +146,8 @@ fn every_setting_is_where_search_goes(cx: &mut TestAppContext) {
     let (mut app, view) = page(cx, Section::General);
     for it in findable() {
         // (A page of its own kind, and one that only comes with the engine's answer.)
-        if matches!(it.section, Section::Plugins | Section::Machines) || it.label == "Pairing link" {
+        if matches!(it.section, Section::Plugins | Section::Machines) || it.label == "Pairing link"
+        {
             continue;
         }
         app.cx.update(|_, cx| {

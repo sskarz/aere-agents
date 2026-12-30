@@ -11,8 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 impl SettingsView {
@@ -65,7 +64,8 @@ impl SettingsView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div()
+                            .child(
+                                div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()

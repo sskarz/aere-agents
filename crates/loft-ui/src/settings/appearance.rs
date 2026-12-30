@@ -605,7 +605,10 @@ impl SettingsView {
             .children(note)
             .children(editor)
             .child(grid);
-        let (own, mono) = (self.text_field(Field::UiFont), self.text_field(Field::MonoFont));
+        let (own, mono) = (
+            self.text_field(Field::UiFont),
+            self.text_field(Field::MonoFont),
+        );
         let mut page = self.boxes(p).part("Themes");
         page = match self.narrow {
             true => page.under(theme_actions),

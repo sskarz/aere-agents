@@ -300,7 +300,13 @@ fn leftover_row(
                 .text_color(p.faint_foreground)
                 .child(kind_text),
         )
-        .child(div().flex_none().text_size(px(12.)).text_color(color).child(state))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(state),
+        )
         .when_some(remove, |d, remove| d.child(remove))
         .when(!l.landed, |d| d.child(div().flex_none().w(px(22.))))
         .into_any_element()
