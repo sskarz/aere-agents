@@ -2725,6 +2725,12 @@ impl Translator {
                         },
                     )));
                 }
+                let why = turn.pointer("/error/codexErrorInfo");
+                if status == TurnStatus::Failed
+                    && why.and_then(Value::as_str) == Some("unauthorized")
+                {
+                    out.push(Out::Event(HarnessEvent::SignedOut));
+                }
                 out.push(Out::Event(HarnessEvent::TurnCompleted {
                     status,
                     usage,

@@ -128,6 +128,23 @@ It stands on each model (`ModelInfo::pay`). A chat's own session may say somethi
 
 **Not seen:** a key in OpenCode's own `opencode.json` (no tag); OpenCode's Go plan going over to the balance once it is used up (it stays "Go plan"); another account signed in to in a terminal, until that agent's next session or Refresh; a project's own key, before the chat's first session, and after the engine started again until its next one (it shows the account).
 
+## Signing in again from the iPhone
+
+When an agent's sign-in here ended, the iPhone says so and can sign it in again. The agent does that by itself, as in Settings ▸ Agents, in the way that ends on another device (`Way::of(agent, true)`):
+
+| Agent | How one is known to be out | On the phone | Whose account it is then |
+|---|---|---|---|
+| Claude Code | `claude auth status`, or a message refused with `authentication_failed`; offered three days before `loginExpiresAt` | Its page gives a code | Compared: `email` |
+| Codex | `account/read`, or a message refused with `unauthorized` | Its page takes a code | Compared: `account/read` |
+| Antigravity | `agy login --status`, or ACP's `-32000` at a chat's start | Its page gives a code | It doesn't say |
+| OpenCode | A message refused, after one that wasn't | An account it had, where one of the ways ends on another device | It doesn't say |
+
+- A refused message counts for more than what the agent says of itself: a token that its service took back still looks like a sign-in.
+- The harness sends `HarnessEvent::SignedOut` before the turn's end, and the chat says "Claude Code isn't signed in. Sign in from Settings ▸ Agents, then go on here." The iPhone app knows that line by its words and keeps the message for afterwards: change both or neither. A chat that is paid by a key keeps the agent's own words.
+- While a phone has it, Settings here shows the agent as being signed in, without its page. Signing in here takes it over.
+
+What a phone may in this: [who-may.md](who-may.md#from-the-persons-other-machines). **Not tried:** a real account of any of them.
+
 ## An API key in the place of an account
 
 Claude Code, Codex and Antigravity can be signed in with a key of the person's (Settings ▸ Agents, the first start, or the iPhone): one for each agent on this computer. OpenCode has one for each service, beside these. Nothing is written into an agent's settings, and no key is ever an argument. Tried with the real programs and made-up keys.

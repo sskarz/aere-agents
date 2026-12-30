@@ -1993,12 +1993,15 @@ impl Translator {
             Pending::Initialize | Pending::NewSession => {
                 let mut error = format!("{}: {msg}", self.agent);
                 // -32000 = auth_required.
+                let mut out = Vec::new();
                 if code == Some(-32000)
                     && let Some(hint) = &self.auth_hint
                 {
                     error.push_str(&format!(" — {hint}"));
+                    out.push(Out::Event(HarnessEvent::SignedOut));
                 }
-                self.cannot_begin(error)
+                out.extend(self.cannot_begin(error));
+                out
             }
             Pending::HandOver => {
                 let key = self.sign_in_key.clone();

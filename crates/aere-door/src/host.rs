@@ -14,7 +14,7 @@ use aere_wire::{
     FolderChange, Greeting, Id, KeyAnswer, KeyChange, Mark, Media, MediaState, NextAgent, Note,
     NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage, PortProblem, Presses,
     ProjectChange, ProjectSettings, Projects, QueueEdit, Refusal, Request as Asked, Route,
-    SettingChange, Stream, Thread as Row, phone_may_press,
+    SettingChange, SignIn, Stream, Thread as Row, phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -239,6 +239,8 @@ struct Conn {
     settings: Option<AgentSettings>,
     /// The project whose settings it asked for last.
     setup: Option<setup::Follows>,
+    /// How far the sign-ins that its phone began are, as it heard last.
+    sign_ins: Vec<SignIn>,
     artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
     /// Those it asked about, by the chat that names them. It hears when one changes.
     named: HashMap<Id, HashSet<Id>>,
@@ -410,6 +412,7 @@ impl Host {
             settings: None,
             artifacts: HashMap::new(),
             setup: None,
+            sign_ins: Vec::new(),
             named: HashMap::new(),
         };
         self.conns.insert(conn, new);
@@ -512,6 +515,7 @@ impl Host {
                 way: Some(AlertOffer::WAY),
             };
             self.say(conn, Event::Alerts { offer });
+            self.engine.look_at_sign_ins();
         }
         match self.state {
             Follow::No => self.follow(),
@@ -648,6 +652,7 @@ impl Host {
     fn forget(&mut self, device: &str, why: Ending, now: Now) {
         self.end_all(device, why, now);
         self.devices.remove(device);
+        self.engine.forget_phone(device);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         files.forget(device);
     }
@@ -676,7 +681,8 @@ impl Host {
                 }
             }
             // What wasn't begun isn't done, and may be asked for again. What was stays known, so that it isn't done twice.
-            for device in self.devices.values_mut() {
+            for (id, device) in &mut self.devices {
+                self.engine.forget_phone(id);
                 for press in device.queue.drain(..) {
                     device.doing.remove(&press.id);
                     device.begins.remove(&press.id);
@@ -835,6 +841,13 @@ impl Host {
                 self.say_settings();
             }
             Change::Agent(kind) => self.look_again_at(kind, Again::All),
+            Change::SignIns => {
+                self.say_sign_ins();
+                self.list_at.get_or_insert(now.steady + LIST_PAUSE);
+                if self.all_in().iter().any(|(_, is_phone)| *is_phone) {
+                    self.engine.look_at_sign_ins();
+                }
+            }
             Change::Missed => self.start_over(now),
             Change::Event(envelope) => {
                 match &mut self.state {
@@ -1196,7 +1209,7 @@ impl Host {
                 Change::Delta(delta) => {
                     chat.grow(delta);
                 }
-                Change::Settings | Change::Agent(_) | Change::Missed => {}
+                Change::Settings | Change::SignIns | Change::Agent(_) | Change::Missed => {}
             }
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
@@ -1468,6 +1481,7 @@ impl Host {
             takes_settings: yes.filter(|_| is_phone),
             sets_up_projects: yes.filter(|_| is_phone),
             archived: is_phone.then(|| self.work.archived()),
+            sign_ins: is_phone.then(|| self.engine.sign_ins()),
             ..Projects::default()
         };
         if one.projects.as_ref() == Some(&all) {
@@ -1486,6 +1500,27 @@ impl Host {
         }
         let projects = Box::new(all);
         self.say(conn, Event::Projects { projects });
+        self.say_sign_ins();
+    }
+
+    /// To phones that know the list: how far what they began is, where it is another step than they heard last.
+    fn say_sign_ins(&mut self) {
+        let mut new = Vec::new();
+        for (conn, one) in &mut self.conns {
+            let Who::In(device, DeviceKind::Phone) = &one.who else {
+                continue;
+            };
+            if one.projects.is_none() {
+                continue;
+            }
+            let now = self.engine.signing_in(device);
+            let is_new = |it: &&SignIn| !one.sign_ins.contains(it);
+            new.extend(now.iter().filter(is_new).map(|it| (*conn, it.clone())));
+            one.sign_ins = now;
+        }
+        for (conn, sign_in) in new {
+            self.say(conn, Event::SignIn { sign_in });
+        }
     }
 
     // What the engine keeps for each project
@@ -2327,6 +2362,14 @@ impl Host {
             tracing::debug!("a device stops a turn");
             let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
+        }
+        // It waits for nothing in a chat, and nothing there for it.
+        if let Asked::SignIn { run, ask, .. } = press.asked {
+            let done = match press.is_phone {
+                true => self.engine.sign_in(device, run, ask),
+                false => Err(CANT.to_owned()),
+            };
+            return self.finish(device, &press.id, done.err(), now);
         }
         one.queue.push_back(press);
         self.next_press(device, now);

@@ -1,6 +1,7 @@
 // Changed for Aere Agents.
 use std::sync::Arc;
 
+use aere_wire::{Id, SignIn, SignInAsk, SignInOffer};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::project_kit::{Setup, SetupChange};
@@ -88,6 +89,21 @@ pub trait Engine: Send + Sync + 'static {
 
     /// How an agent that keeps its own key (Codex) is signed in. `None`: it didn't say. Its program is started for it.
     fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>>;
+
+    /// The agents that a phone may sign in again here.
+    fn sign_ins(&self) -> Vec<SignInOffer>;
+
+    /// How far those are that this phone began. The last of each agent, also once it is over.
+    fn signing_in(&self, phone: &str) -> Vec<SignIn>;
+
+    /// What a phone's person did about one of them (`run`). The error is for them.
+    fn sign_in(&self, phone: &str, run: Id, ask: SignInAsk) -> Result<(), String>;
+
+    /// Somebody may want to know whose the agents' accounts are. It looks as rarely as is enough.
+    fn look_at_sign_ins(&self);
+
+    /// This phone may not come in now: what it began ends.
+    fn forget_phone(&self, phone: &str);
 
     /// How a project is set up. An archived one says nothing.
     fn setup(&self, project: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>>;
@@ -260,6 +276,8 @@ pub enum Change {
     Settings,
     /// Its program may be another one, or what it is signed in with.
     Agent(HarnessId),
+    /// Which agents can be signed in again from a phone, or how far one is.
+    SignIns,
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

@@ -392,6 +392,9 @@ pub enum HarnessEvent {
     /// picked, or can't be, and the person has to pick another: sent just
     /// before the `TurnCompleted` that fails it.
     NeedsMode,
+    /// The person has to sign it in, first or again: sent just before the
+    /// `TurnCompleted` that fails for it.
+    SignedOut,
     TurnCompleted {
         status: TurnStatus,
         usage: Option<Usage>,

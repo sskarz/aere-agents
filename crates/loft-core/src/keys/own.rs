@@ -196,6 +196,7 @@ impl Core {
     /// Something else pays for `agent` from now on. What is at work ends with
     /// what it began with.
     pub(crate) async fn other_key(&self, agent: &HarnessId) {
+        self.sign_ins_afar.key_changed(agent);
         self.forget_agent(agent);
         self.rest_all(agent).await;
     }

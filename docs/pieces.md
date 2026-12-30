@@ -334,7 +334,9 @@ What is added to today's app is added here too. Built already: the coordinator h
 - **Built.** The agents' settings, modes that never ask (only with a warning there and the phone's own unlocking), another agent for a chat, new folders, a project's instructions and models, and the person's own API keys: a phone sends one, and never gets one back.
 - The wire is that of aere-browser's pull request 460 as merged (4f525c09), and each part is offered only to a phone, by a flag in the list of projects. What a phone may: [who-may.md](who-may.md#from-the-persons-other-machines). The code: `aere-wire/src/settings.rs`, `aere-door/src/settings.rs` and `jobs.rs`, `loft-core/src/device_settings.rs`. The 95 lines that the real app's code wrote are answered in `aere-door/src/tests/answers.txt`.
 - **Own keys for Claude Code, Codex and Antigravity**, here and from the phone: [agents.md](agents.md#an-api-key-in-the-place-of-an-account).
-- **Not in it:** setting an agent up from the phone, and its sign-in.
+- **How a project is set up** (icon, folders, tools, skills, plugins, what may be done without asking, a new start for its coordinator) and the archived projects: `aere-door/src/setup.rs`, `loft-core/src/device_setup.rs`.
+- **Signing an agent in again** when its sign-in here ended: `loft-core/src/sign_ins_afar.rs`, [agents.md](agents.md#signing-in-again-from-the-iphone).
+- **Not in it:** setting an agent up from the phone, and what a plugin's agents are called there. **Not tried:** a real iPhone, and a real sign-in.
 - Alerts between phone and computer go the way of the Mac's pull request 435 (`RemoteAlertOffer.way`, `RemoteAlertPost`).
 
 ### 40. Streams between machines, and a yes for each device: `crates/aere-wire`, `aere-door`, `loft-core/src/device_role.rs`

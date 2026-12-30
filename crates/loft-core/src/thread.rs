@@ -613,6 +613,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         queue,
         handoff_pending,
         limit_hit: None,
+        is_signed_out: false,
         resumed: false,
         look: low_usage::Look::default(),
         has_failed,
@@ -713,6 +714,8 @@ struct ThreadActor {
     queue: Vec<QueuedMessage>,
     /// The agent said its usage limit is what ends the running turn.
     limit_hit: Option<loft_harness::LimitHit>,
+    /// The turn that runs fails because nobody is signed in to its agent.
+    is_signed_out: bool,
     /// The running turn is one started by a limit's reset.
     resumed: bool,
     /// The look at how much of its plan the agent has used.
@@ -5869,6 +5872,11 @@ impl ThreadActor {
                 error,
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
+            HarnessEvent::SignedOut => {
+                if self.session_matches_harness() {
+                    self.is_signed_out = self.core.is_signed_out(&self.thread.harness);
+                }
+            }
             HarnessEvent::NeedsMode => {
                 self.needs_mode = true;
                 self.turn_started = false;
@@ -6144,6 +6152,17 @@ impl ThreadActor {
         usage: Option<loft_protocol::Usage>,
         error: Option<String>,
     ) -> CoreResult<()> {
+        let is_signed_out = std::mem::take(&mut self.is_signed_out);
+        let error = match status {
+            TurnStatus::Failed if is_signed_out => {
+                Some(crate::sign_ins_afar::signed_out(&self.thread.harness))
+            }
+            TurnStatus::Completed if self.session_matches_harness() => {
+                self.core.sign_ins_afar.worked(&self.thread.harness);
+                error
+            }
+            _ => error,
+        };
         if let Some(note) = self.unheard.take()
             && status != TurnStatus::Completed
         {
