@@ -341,7 +341,7 @@ fn a_plugin_in_several_marketplaces_is_one_card() {
 #[test]
 fn a_marketplace_of_the_persons_is_read_from_claude_codes_copy() {
     let shares = |name: &str, skill: &str| json!({"name": name, "source": "./", "strict": false, "skills": [skill]});
-    let files = |path: &std::path::Path| match path.to_str()? {
+    let files = |path: &std::path::Path| match &*path.to_str()?.replace('\\', "/") {
         "/c/skills/.claude-plugin/marketplace.json" => Some(json!({"plugins": [
             shares("docs", "./skills/pdf"), shares("examples", "./skills/art")]})),
         "/c/claude-plugins-official/.claude-plugin/marketplace.json" => Some(json!({"plugins": [
