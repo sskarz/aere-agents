@@ -74,6 +74,12 @@ actions!(
         Back,
         CloseWindow,
         ToggleFullScreen,
+        /// What every Mac app has in its menus, for whichever window is in front.
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
         ToggleProjectPanel,
         SearchProject,
         /// Whoever waits for you, else a new chat (Cue in the sidebar).
@@ -140,13 +146,33 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
             }
         });
     });
-    cx.on_action(|_: &ToggleFullScreen, cx| {
-        // (The window that was typed in is being updated now.)
-        cx.defer(|cx| {
-            if let Some(window) = cx.active_window() {
-                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
-            }
-        });
+    cx.on_action(|_: &ToggleFullScreen, cx| in_front(cx, |window| window.toggle_fullscreen()));
+    cx.on_action(|_: &Minimize, cx| in_front(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| in_front(cx, |window| window.zoom_window()));
+    if crate::host::is_mac() && !crate::host::IS_WEB {
+        cx.bind_keys(system_keys());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    }
+}
+
+/// They mean the same in every Mac app, so they aren't among the shortcuts a person changes.
+fn system_keys() -> [gpui_kit::KeyBinding; 3] {
+    use gpui_kit::KeyBinding;
+    [
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+    ]
+}
+
+/// The window in front does it. (The one that was typed in is being updated now.)
+fn in_front(cx: &mut gpui_kit::App, does: fn(&mut Window)) {
+    cx.defer(move |cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| does(window));
+        }
     });
 }
 
@@ -161,6 +187,10 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Agentloft", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Agentloft", Quit),
         ]),
@@ -207,6 +237,11 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::action("Full Screen", ToggleFullScreen),
         ]),
         Menu::new("Agent").items([MenuItem::action("Stop", Interrupt)]),
+        // (By this name the system knows it, and lists the windows in it.)
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
     ]
 }
 
@@ -6792,9 +6827,8 @@ impl Render for WorkspaceView {
         let (panel_name, panel_min, panel_max) = match &project_sides {
             Some(own) => {
                 // (A box's room if there is any: it moves aside.)
-                let has_box = settled - project_hero::LEAST >= own.least;
-                let left = if lies_over && has_box {
-                    project_hero::LEAST
+                let left = if lies_over && settled / 2. >= project_hero::LEAST {
+                    (settled / 2.).min(project_hero::EASY)
                 } else if lies_over {
                     sides::STRIP
                 } else {

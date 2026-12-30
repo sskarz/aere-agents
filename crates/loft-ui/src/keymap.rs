@@ -741,6 +741,16 @@ mod tests {
         }
     }
 
+    /// ⌘H, ⌥⌘H and ⌘M are the system's.
+    #[test]
+    fn no_shortcut_takes_the_systems_keys() {
+        for s in SHORTCUTS {
+            let keys = s.default.replace("secondary", "cmd");
+            let is_the_systems = ["cmd-h", "alt-cmd-h", "cmd-m"].contains(&keys.as_str());
+            assert!(!is_the_systems, "{}", s.id);
+        }
+    }
+
     #[test]
     fn the_keys_of_todays_app() {
         let keys = |id: &str| SHORTCUTS.iter().find(|s| s.id == id).unwrap().default;
