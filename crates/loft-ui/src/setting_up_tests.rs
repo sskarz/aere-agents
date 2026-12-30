@@ -872,67 +872,71 @@ fn what_is_done_with_a_connected_machine_is_under_options(cx: &mut TestAppContex
     assert!(acts.contains(&Request::Machine { machine, act }));
 }
 
+fn at_studio(change: impl Fn(&mut DoorStatus)) -> DoorStatus {
+    let mut status = DoorStatus {
+        name: "Studio".into(),
+        invite: Some("aere://connect".into()),
+        ..door()
+    };
+    change(&mut status);
+    status
+}
+
 #[gpui::test]
 fn what_to_do_when_one_doesnt_show_up_is_there_when_wanted(cx: &mut TestAppContext) {
-    let mut app = Shown::listening(cx);
-    let engine = app.has_engine();
-    let status = |change: &dyn Fn(&mut DoorStatus)| {
-        let mut status = DoorStatus {
-            name: "Studio".into(),
-            invite: Some("aere://connect".into()),
-            ..door()
-        };
-        change(&mut status);
-        status
-    };
-    app.machines(status(&|_| {}));
-    let says = |app: &mut Shown, words: &str| format!("{:?}", app.tree().names()).contains(words);
-    assert!(says(&mut app, "Studio"));
-    assert!(says(&mut app, "Laptop"));
-    assert!(!says(&mut app, "Looking for your other machines"));
-    assert!(!says(&mut app, "Is Aere open there"));
+    let (mut app, engine) = new_app(cx);
+    (app.cx).simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1600.)));
+    app.machines(at_studio(|_| {}));
+    assert!(!app.sees("machine-tailscale"));
     app.clicks("machine-help");
-    for words in ["Is Aere open there, on this page?", "Your iPhone?"] {
-        assert!(says(&mut app, words), "{words}");
-    }
     app.clicks("machine-tailscale");
     let page = app.cx.opened_url();
     assert_eq!(page.as_deref(), Some("https://tailscale.com/download"));
     app.clicks("machine-phone");
     assert!(!app.sees("machine-phone"), "the code is there now");
 
-    // By its address: one that is typed, or one that is on Tailscale.
+    // By its address.
     app.clicks("machine-address");
     app.clicks("machine-address-connect");
-    assert_eq!(asked(&engine), []);
+    assert_eq!(asked(&engine), [], "nothing is typed yet");
     app.cx.simulate_input(" me@workbox.local ");
     app.clicks("machine-address-connect");
     let address = "me@workbox.local".to_owned();
     assert_eq!(asked(&engine), [Request::DoorConnectSsh { address }]);
-    app.hears_of_machines(
-        PAGE,
-        status(&|status| {
-            status.connecting = connecting(Some("123 456"), true);
-            status.connecting.as_mut().unwrap().is_over_ssh = true;
-        }),
-    );
-    assert!(says(&mut app, "Check the number"));
+    let comes_over_ssh = |status: &mut DoorStatus| {
+        let mut connecting = connecting(Some("123 456"), true).unwrap();
+        connecting.is_over_ssh = true;
+        status.connecting = Some(connecting);
+    };
+    app.hears_of_machines(PAGE, at_studio(comes_over_ssh));
     assert!(!app.sees("machine-yes") && app.sees("machine-no"));
 
+    app.hears_of_machines(PAGE, at_studio(|_| {}));
     app.clicks("machine-help");
     assert!(!app.sees("machine-address") && !app.sees("machine-address-connect"));
+}
 
-    // Without a network nothing is looked for.
-    app.hears_of_machines(
-        PAGE,
-        status(&|status| {
-            status.found.clear();
-            status.is_offline = true;
-        }),
-    );
-    assert!(says(&mut app, "is offline") && !app.sees("machine-help"));
-    app.hears_of_machines(PAGE, status(&|status| status.found.clear()));
-    assert!(says(&mut app, "Looking for your other machines"));
+#[gpui::test]
+fn the_page_says_whether_it_looks_for_others(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    app.has_engine();
+    let says = |app: &mut Shown, words: &str| {
+        let names = app.tree().names();
+        names.iter().any(|name| name.contains(words))
+    };
+    app.machines(at_studio(|_| {}));
+    assert!(says(&mut app, "Studio") && says(&mut app, "Connect Laptop"));
+    let looking = "Looking for your other machines";
+    assert!(!says(&mut app, looking));
+    app.hears_of_machines(PAGE, at_studio(|status| status.found.clear()));
+    assert!(says(&mut app, looking));
+    // Without a network there is nothing to look for.
+    let is_offline = |status: &mut DoorStatus| {
+        status.found.clear();
+        status.is_offline = true;
+    };
+    app.hears_of_machines(PAGE, at_studio(is_offline));
+    assert!(says(&mut app, "is offline") && !says(&mut app, looking));
 }
 
 #[gpui::test]

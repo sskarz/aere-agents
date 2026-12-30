@@ -28,6 +28,7 @@ Without a press of a button, once there is a reason:
 | Where this computer is, on the same local network (Bonjour: a mark of its key and a port, and its name while the page for it is open) | Everybody on that network, not past it | The page for other machines is open, or a device that comes without SSH was allowed | Turn sharing off there |
 | A question where the person's other machines are (Bonjour: marks of their keys) | Everybody on the same local network, not past it | The page for other machines is open, or one that is connected both ways can't be reached while the app shows them | Take them out of the list |
 | A line to each machine that is connected both ways | That machine, where it was the last time or says it is now | The app shows them, and a minute longer | Take it out of the list |
+| The same to a machine that was added by an address | That machine, through the person's own `ssh` | As above | Take it out of the list |
 | `tailscale status` | Tailscale's own program on this computer. It asks no server | A device comes in over Tailscale, once in 30 seconds at most. Every ten seconds while the page for other machines is open | Turn sharing off, close the page |
 | A question who is there | The person's own machines on Tailscale that are on now, ports 47370 and 47371 | Every ten seconds while the page for other machines is open | Close the page |
 | A window on another computer | That computer, through the person's `ssh` | An app opens, if it was open last time | Close that window |

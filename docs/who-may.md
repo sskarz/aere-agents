@@ -461,6 +461,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `door_answer` | no | no | The person's answer to a new one. A yes turns sharing on, also for those of before; for another machine once its person said yes too |
 | `door_remove` | no | no | |
 | `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
+| `door_connect_ssh` | no | no | The same, for a machine at an address the person gave, through their own `ssh`. Who can sign in there with it counts as that person there, so nobody compares digits |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
 | `machine` | no | no | What the person does on another machine from here. That machine decides what this one may do there, as it does for an iPhone (below) |
 | `voice_status` | no | yes | |
