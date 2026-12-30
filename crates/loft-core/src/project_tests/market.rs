@@ -10,6 +10,7 @@ use aere_market::{Failure, Web};
 use flate2::{Compression, write::GzEncoder};
 use loft_harness::Takes;
 use loft_harness::given::SkillsIn;
+use loft_protocol::project_kit::{Part, SetupChange};
 use loft_protocol::{
     ContextChange, DecisionKind, ErrorCode, Event, PluginAt, PluginLook, PluginSearch,
     PluginsFound, ProjectContext, ProjectPlugin, ProjectTool, SecretString, ToolKey,
@@ -675,4 +676,34 @@ async fn a_project_that_is_put_away_gets_nothing_new() {
     assert!(place.gives(gone).await.plugins.is_empty());
     let back = ContextChange::RestorePlugin { id };
     assert_eq!(place.gives(back).await.plugins.len(), 1);
+}
+
+/// From the person's phone, as with its switch here.
+#[tokio::test]
+async fn a_phone_turns_a_plugin_off_and_takes_it_out() {
+    let (place, _shelf) = place(ALL).await;
+    let (plugin, tool) = place.has_acme().await;
+    let part = Part::Plugin(plugin.id.clone());
+    for is_on in [false, true] {
+        let turn = SetupChange::Turn(part.clone(), is_on);
+        place.sets_up(turn).await.unwrap();
+        let setup = place.core.device_setup(&place.project).await.unwrap();
+        assert_eq!(setup.context.plugins[0].is_on, is_on);
+    }
+    // What is a plugin's goes only with it.
+    let its = Part::Tool(tool.id.clone());
+    let turn = SetupChange::Turn(its.clone(), false);
+    let why = place.sets_up(turn).await.unwrap_err();
+    assert_eq!(
+        why.message,
+        "The project doesn\u{2019}t have that any more."
+    );
+    place.sets_up(SetupChange::Remove(its)).await.unwrap();
+    assert_eq!(place.context().await.tools.len(), 1);
+    for _ in 0..2 {
+        let remove = SetupChange::Remove(part.clone());
+        place.sets_up(remove).await.unwrap();
+        let left = place.context().await;
+        assert!(left.plugins.is_empty() && left.tools.is_empty());
+    }
 }

@@ -25,6 +25,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::SignIn;
 use loft_protocol::{
     AgentsTool, ContextChange, ErrorBody, MAX_INSTRUCTIONS, ProjectContext, ProjectId,
     ProjectSkill, Request, Response, WorkFolder,
@@ -872,7 +873,7 @@ impl GivenView {
         };
         // (Its page answers to the computer the engine is on.)
         let sign_in = match look.sign_in {
-            tools::SignIn::Waiting => Some(button("stop-sign-in", "Cancel", Act::StopSignIn)),
+            SignIn::Waiting => Some(button("stop-sign-in", "Cancel", Act::StopSignIn)),
             state if state.is_wanted() && !at.is_elsewhere => {
                 Some(button("sign-in", "Sign In", Act::SignIn))
             }

@@ -8,7 +8,6 @@
 
 use super::given::pick_folder;
 use super::shared::{self, listed};
-use super::tools::{called, on_a_line};
 use super::{Asking, plugin_card, plugin_pictures, went_away};
 use crate::buttons::{self, Fits as _};
 use crate::ink;
@@ -29,6 +28,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px, rgb, size,
 };
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     ContextChange, ErrorBody, PluginAt, PluginCard, PluginKind, PluginSearch, PluginsFound,
     ProjectId, Request, Response,

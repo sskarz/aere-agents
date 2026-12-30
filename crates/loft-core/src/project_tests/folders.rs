@@ -11,7 +11,7 @@ use loft_protocol::{
 };
 
 /// A folder with one saved version.
-fn repo(place: &Place, name: &str) -> String {
+pub(super) fn repo(place: &Place, name: &str) -> String {
     let at = place.dir.path().join(name);
     std::fs::create_dir_all(&at).unwrap();
     std::fs::write(at.join("a.txt"), "one\n").unwrap();

@@ -13,6 +13,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_core::{BusMsg, Core, DeviceKey, DeviceUsual};
+use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
     AccountState, ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, KeyService,
@@ -398,6 +399,18 @@ impl Engine for OnCore {
 
     fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>> {
         async move { self.core.device_sign_in(&agent).await }.boxed()
+    }
+
+    fn setup(&self, project: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {
+        async move { self.core.device_setup(&project).await }.boxed()
+    }
+
+    fn change_setup(
+        &self,
+        project: ProjectId,
+        change: SetupChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move { self.core.change_device_setup(&project, change).await }.boxed()
     }
 
     fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {

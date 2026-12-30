@@ -21,6 +21,7 @@ mod context;
 mod deleting;
 mod device_role;
 mod device_settings;
+mod device_setup;
 mod device_shelf;
 pub mod devices;
 mod earlier_chats;

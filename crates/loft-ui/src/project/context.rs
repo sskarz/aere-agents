@@ -29,6 +29,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder as _, px, size,
 };
+use loft_protocol::project_kit::SignIn;
 use loft_protocol::{
     ContextChange, ErrorBody, GoneNote, NoteInfo, NotesOverview, ProjectContext, ProjectId,
     ProjectSkill, Request, Response, WorkFolder,
@@ -1203,7 +1204,7 @@ impl ContextView {
         };
         let at = At::of(&self.project, self.store.read(cx));
         let (view, opens, of) = (cx.weak_entity(), kit.clone(), kit.clone());
-        let is_told = is_bad || look.sign_in == tools::SignIn::Waiting;
+        let is_told = is_bad || look.sign_in == SignIn::Waiting;
         let tip = is_told.then_some(look.line);
         Self::tile(tile, picture, look.name, kit.is_on(), tip, is_bad, p)
             // (What it needs is said where it is changed.)

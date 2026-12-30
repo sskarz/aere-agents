@@ -19,6 +19,7 @@ pub mod machines;
 pub mod model;
 pub mod pages;
 pub mod pay;
+pub mod project_kit;
 pub mod project_models;
 pub mod project_shape;
 pub mod thread_ref;

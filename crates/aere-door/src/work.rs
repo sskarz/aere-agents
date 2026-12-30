@@ -204,6 +204,36 @@ impl Work {
             .find(|project| project.id.as_str() == id)
     }
 
+    /// Those that were put away, by their names.
+    pub fn archived(&self) -> Vec<WireProject> {
+        let away = self.projects.iter().filter(|project| project.is_archived);
+        let mut away: Vec<_> = away
+            .filter(|project| self.chats.as_ref() != Some(&project.id))
+            .map(|project| WireProject {
+                id: wire_id(project.id.as_str()),
+                name: one_line(&project.name, 200),
+                icon: self.icon(project),
+                folder_line: String::new(),
+                profile: None,
+                needs_you: 0,
+                coordinator: None,
+                threads: Vec::new(),
+                thread_agent: None,
+                thread_models: None,
+                coordinator_models: None,
+                is_muted: None,
+            })
+            .collect();
+        away.sort_by_cached_key(|project| (project.name.to_lowercase(), project.id));
+        away
+    }
+
+    /// One of those too.
+    pub fn any_project(&self, id: &str) -> Option<&Project> {
+        let mut all = self.projects.iter();
+        all.find(|project| project.id.as_str() == id && self.chats.as_ref() != Some(&project.id))
+    }
+
     /// The project of the chats outside projects. `None`: there was no such chat yet.
     pub fn chats(&self) -> Option<&ProjectId> {
         self.chats.as_ref()

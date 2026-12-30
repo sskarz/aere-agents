@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
+use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::*;
 use serde_json::json;
@@ -55,6 +56,8 @@ pub struct State {
     pub is_claude_signed_out: bool,
     /// Of the project.
     pub instructions: String,
+    /// How each project is set up, but for the instructions.
+    pub setup: Setup,
     /// What it did that isn't a request.
     pub did: Vec<String>,
     /// Gets to work once another chat got its message.
@@ -903,6 +906,36 @@ impl Engine for Fake {
         assert_eq!(agent.as_str(), HarnessId::CODEX);
         state.asked_codex += 1;
         std::future::ready(state.codex).boxed()
+    }
+
+    fn setup(&self, _: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>> {
+        async {
+            let state = self.state();
+            let mut setup = state.setup.clone();
+            setup.context.instructions = state.instructions.clone();
+            Ok(setup)
+        }
+        .boxed()
+    }
+
+    fn change_setup(
+        &self,
+        _: ProjectId,
+        change: SetupChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        async move {
+            let mut state = self.state();
+            let what = format!("{change:?}");
+            if let Some((_, why)) = state.refuses.take_if(|(it, _)| what.contains(*it)) {
+                return Err(why);
+            }
+            if let SetupChange::Disallow(what) = &change {
+                state.setup.allowed.retain(|one| one != what);
+            }
+            state.did.push(what);
+            Ok(())
+        }
+        .boxed()
     }
 
     fn instructions(&self, _: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>> {

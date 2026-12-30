@@ -5,7 +5,6 @@
 //!
 //! All of it is a stranger's words: shown as text. A key goes to the engine, and never comes back.
 
-use super::tools::{called, on_a_line};
 use super::{plugin_pictures, plugins, when_done};
 use crate::buttons::{self, Fits as _};
 use crate::store::{AppStore, request_in};
@@ -19,6 +18,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
+use loft_protocol::project_kit::{called, on_a_line};
 use loft_protocol::{
     ContextChange, ErrorBody, ErrorCode, PluginAsk, PluginAt, PluginLook, ProjectContext,
     ProjectId, Request, Response, SecretString, ToolKey,

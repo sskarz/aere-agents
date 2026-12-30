@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use loft_protocol::project_kit::{Setup, SetupChange};
 use loft_protocol::project_models::Seat;
 use loft_protocol::{
     AccountState, ArtifactInfo, ArtifactKind, Delta, ErrorBody, EventEnvelope, HarnessId,
@@ -87,6 +88,16 @@ pub trait Engine: Send + Sync + 'static {
 
     /// How an agent that keeps its own key (Codex) is signed in. `None`: it didn't say. Its program is started for it.
     fn sign_in_of(&self, agent: HarnessId) -> BoxFuture<'_, Option<AccountState>>;
+
+    /// How a project is set up. An archived one says nothing.
+    fn setup(&self, project: ProjectId) -> BoxFuture<'_, Result<Setup, ErrorBody>>;
+
+    /// What is so already is done.
+    fn change_setup(
+        &self,
+        project: ProjectId,
+        change: SetupChange,
+    ) -> BoxFuture<'_, Result<(), ErrorBody>>;
 
     /// What a project's agents are told.
     fn instructions(&self, project: ProjectId) -> BoxFuture<'_, Result<String, ErrorBody>>;

@@ -32,6 +32,7 @@ mod models;
 mod notes;
 mod plans;
 mod rules;
+mod setup;
 #[cfg(unix)]
 mod shared;
 #[cfg(unix)]

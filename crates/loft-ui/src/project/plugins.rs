@@ -3,13 +3,14 @@
 //! Both are shown alike, in the Context tab and in the project's settings, and much the same can be done with each: that is [`Kit`]. A
 //! plugin's tools are only shown as the plugin's.
 
-use super::tools::{self, Act, At, Look, SignIn, called, count_of, on_a_line, says};
+use super::tools::{self, Act, At, Look, says};
 use super::{plugin_card, plugin_pictures};
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{App, Div, Entity, Window};
+use loft_protocol::project_kit::{Stands, called, count_of, on_a_line, sign_in, signs_in};
 use loft_protocol::{
     ContextChange, ErrorCode, PluginAt, ProjectContext, ProjectId, ProjectPlugin, ProjectTool,
     Request, Response,
@@ -187,65 +188,22 @@ impl Kit {
     }
 }
 
-fn signs_in(tools: &[ProjectTool]) -> Option<&ProjectTool> {
-    let with = |is: fn(SignIn) -> bool| tools.iter().find(|tool| is(SignIn::of(tool)));
-    with(|is| is == SignIn::Waiting)
-        .or_else(|| with(SignIn::is_wanted))
-        .or_else(|| with(|is| is == SignIn::Done))
-}
-
-/// How a plugin stands with it, by its tools.
-fn sign_in(tools: &[ProjectTool]) -> SignIn {
-    signs_in(tools).map_or(SignIn::None, SignIn::of)
-}
-
 fn look(plugin: &ProjectPlugin, tools: &[ProjectTool]) -> Look {
-    let sign_in = sign_in(tools);
-    let failed = tools.iter().find_map(|tool| tool.problem.as_deref());
-    let (line, is_bad) = match (sign_in, failed) {
-        _ if !plugin.is_on => ("Off · chats don’t load it".into(), false),
-        (SignIn::Waiting, _) => {
-            let waits = signs_in(tools).map(Look::of);
-            (waits.map(|look| look.line).unwrap_or_default(), false)
-        }
-        (is, _) if is.is_wanted() => match tools.len() {
-            1 => ("Sign in to use it".into(), true),
-            _ => ("Sign in to use all of it".into(), true),
-        },
-        (_, Some(why)) => (
-            format!("Its tools couldn’t start: {}", on_a_line(why)),
-            true,
-        ),
-        _ => (brings(plugin, tools), false),
-    };
+    let Stands {
+        line,
+        is_bad,
+        sign_in,
+    } = Stands::of_plugin(plugin, tools);
     let signed = match tools.iter().any(|tool| tool.sign_in.is_done) {
         true => " · signed in",
         false => "",
     };
     Look {
         name: called(&plugin.name),
-        line,
         detail: format!("From {} · this project only{signed}", called(&plugin.from)),
+        line,
         is_bad,
         sign_in,
-    }
-}
-
-/// "2 tools and 4 skills · update available"
-fn brings(plugin: &ProjectPlugin, tools: &[ProjectTool]) -> String {
-    let counts: Option<Vec<u32>> = tools.iter().map(|tool| tool.tool_count).collect();
-    let counts = counts.filter(|counts| !counts.is_empty());
-    let brings = on_a_line(&plugin.brings);
-    let line = match (counts, brings.strip_prefix("Tools")) {
-        (Some(counts), Some(rest)) => {
-            let count: u64 = counts.into_iter().map(u64::from).sum();
-            format!("{}{rest}", count_of(count as usize))
-        }
-        _ => brings,
-    };
-    match plugin.has_update {
-        true => format!("{line} · update available"),
-        false => line,
     }
 }
 
@@ -459,7 +417,10 @@ mod tests {
         wants.sign_in.is_wanted = true;
         let kit = Kit::Plugin(plugin(), vec![its(None), done, wants]);
         assert_eq!(kit.signs_in().unwrap().id, "wants");
-        assert_eq!(kit.look().sign_in, SignIn::Wanted);
+        assert_eq!(
+            kit.look().sign_in,
+            loft_protocol::project_kit::SignIn::Wanted
+        );
         let detail = "From Claude Code · this project only · signed in";
         assert_eq!(kit.look().detail, detail);
         let plain = Kit::Plugin(plugin(), vec![its(None)]);
