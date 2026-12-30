@@ -247,13 +247,13 @@ pub(super) fn ask_name(
         let (read, then) = (field.clone(), then.clone());
         dialog
             .centered()
-            .title(title.clone())
+            .title(crate::reader::title(title.clone()))
             .child(
                 v_flex().gap(px(8.)).child(Input::new(&field)).child(
                     div()
                         .text_sm()
                         .text_color(p.muted_foreground)
-                        .child(note.clone()),
+                        .child(crate::reader::text(note.clone())),
                 ),
             )
             .footer(buttons(ok, false))
@@ -332,8 +332,8 @@ fn ask(
         let then = then.clone();
         dialog
             .centered()
-            .title(title.clone())
-            .child(text.clone())
+            .title(crate::reader::title(title.clone()))
+            .child(crate::reader::text(text.clone()))
             .footer(buttons("Remove", true))
             .on_ok(move |_, _, cx| {
                 then(cx);

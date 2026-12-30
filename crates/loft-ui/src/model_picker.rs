@@ -6,6 +6,7 @@
 
 use crate::ink;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::{self, Palette};
 use crate::workspace::Slide;
@@ -873,7 +874,11 @@ impl ModelPicker {
             let (title, is_on) = (title.clone(), pick.is_on);
             move || format!("{}{title}", if is_on { "✓ " } else { "" })
         });
-        row.relative()
+        row.says_quietly(title.clone())
+            .picked(pick.is_on)
+            .has_mark(is_active, title.clone())
+            .when_some(detail.clone(), |d, detail| d.aria_description(detail))
+            .relative()
             .mx(px(4.))
             .h_full()
             .pl(px(26.))
@@ -1143,6 +1148,20 @@ pub(crate) struct Choice {
     pub warns: bool,
     /// What pays for it.
     pub pay: Option<Pay>,
+}
+
+impl Choice {
+    /// What a screen reader calls it: what it is about too, which a look at the row tells.
+    pub(crate) fn said(&self) -> String {
+        let of = match self.menu {
+            Menu::Agent => "Agent: ",
+            Menu::Model => "Model: ",
+            Menu::Permissions => "Permissions: ",
+            // (Its own words say it.)
+            Menu::Thinking => "",
+        };
+        format!("{of}{}", self.long)
+    }
 }
 
 /// The four words of `thread`, without the ones its agent has no choice for. `models`: as it lists them, if it did yet.
@@ -1526,6 +1545,7 @@ pub fn compaction_row<V: 'static>(
         )
         .child(
             Switch::new(id)
+                .accessibility_label("Compact when idle")
                 .checked(on)
                 .xsmall()
                 .on_click(move |on: &bool, _, cx| {

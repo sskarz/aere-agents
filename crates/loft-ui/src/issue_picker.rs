@@ -1,7 +1,9 @@
+// Changed for Aere Agents.
 //! GitHub Issues kickstart picker: browse/search open GitHub issues for the
 //! active project and start a new (worktree) thread pre-loaded with the issue
 //! context and an instruction to reference `Closes #<number>` in the PR.
 
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
@@ -257,6 +259,7 @@ impl Render for IssuePickerView {
                     .child("Worktree")
                     .child(
                         Switch::new("issue-worktree-switch")
+                            .accessibility_label("Worktree")
                             .checked(self.use_worktree)
                             .small()
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -273,6 +276,7 @@ impl Render for IssuePickerView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Look again")
                     .child(Icon::new(IconName::RefreshCw).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         let q =
@@ -288,6 +292,7 @@ impl Render for IssuePickerView {
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Close")
                     .child(Icon::new(IconName::X).xsmall())
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             );
@@ -418,6 +423,9 @@ impl Render for IssuePickerView {
                                     .child(preview),
                             )
                         })
+                        .says_quietly(format!("#{} {}", issue.number, issue.title))
+                        .aria_selected(active)
+                        .has_mark(active, issue.title.clone())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_issue(picked.clone(), window, cx);
                         })),

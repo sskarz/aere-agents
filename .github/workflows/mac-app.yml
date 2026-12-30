@@ -1,6 +1,7 @@
 # Added for Aere Agents.
-# The Mac app as it would ship, built and started on GitHub's Mac: pictures of its pages, what it uses at rest, and the app
-# itself for a try by hand. A test build with its own data, kept for some days; nothing is published.
+# The Mac app as it would ship, built and started on GitHub's Mac: pictures of its pages, what a screen reader is told of
+# them, what it uses at rest, and the app itself for a try by hand. A test build with its own data, kept for some days;
+# nothing is published.
 name: Mac app
 
 on:
@@ -67,13 +68,15 @@ jobs:
           python-version: "3.13"
       - name: Look at its pages
         run: |
-          python -m pip install --quiet psutil==7.2.2 pyobjc-framework-Quartz==13.1
+          python -m pip install --quiet psutil==7.2.2 pyobjc-framework-Quartz==13.1 pyobjc-framework-ApplicationServices==13.1
           mkdir "$RUNNER_TEMP/look"
           python tools/look/look.py target/bundle/Agentloft.app "$RUNNER_TEMP/look" "$RUNNER_TEMP/pictures" | tee look.json
       - name: What it saw
         if: always()
         run: |
           { echo '```json'; cat look.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # What a reader is told goes into the log too (made-up chats, nothing of anybody's).
+          for page in "$RUNNER_TEMP/pictures/"*.reader.txt; do echo "== $(basename "$page")"; cut -c1-300 "$page"; done || true
           mkdir -p "$RUNNER_TEMP/pictures" && cp look.json "$RUNNER_TEMP/look/"*.log "$RUNNER_TEMP/pictures/" || true
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()

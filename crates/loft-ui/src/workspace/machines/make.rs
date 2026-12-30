@@ -220,6 +220,9 @@ fn folder_row(
         })
         .when(is_chosen, |d| d.bg(p.selected))
         .hover(|d| d.bg(p.selected))
+        .says(crate::command_text::line(&folder.name, 255))
+        .picked(is_chosen)
+        .when(!note.is_empty(), |d| d.aria_description(note.clone()))
         .child(Icon::new(IconName::Folder).size(px(20.)).flex_none())
         .child(
             v_flex()
@@ -258,6 +261,7 @@ fn folder_row(
             .justify_center()
             .text_color(p.muted_foreground)
             .hover(|d| d.text_color(p.foreground))
+            .says(format!("Open {}", folder.name))
             .child(Icon::new(IconName::ChevronRight).small())
             .claims_press()
             .on_click(move |_, window, cx| {
@@ -463,6 +467,7 @@ impl Render for FolderSheet {
                 .cursor_pointer()
                 .when(at < last, |d| d.text_color(p.muted_foreground))
                 .hover(|d| d.text_color(p.foreground).underline())
+                .says(name.clone())
                 .child(cut(&name, 22))
                 .claims_press()
                 .on_click(cx.listener(move |this, _, _, cx| this.open(path.clone(), cx)));
@@ -642,6 +647,9 @@ pub(crate) fn where_tiles(
             .when(is_picked, |d| d.bg(p.selected))
             .cursor_pointer()
             .hover(|d| d.bg(p.selected))
+            .says(name.clone())
+            .picked(is_picked)
+            .aria_description(note.clone())
             .child(
                 div()
                     .flex_none()

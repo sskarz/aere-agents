@@ -208,6 +208,8 @@ pub(crate) fn says_with_undo(
     let undo = Rc::new(undo);
     // (The second press of a double-click comes while the notice goes.)
     let is_undone = Rc::new(std::cell::Cell::new(false));
+    let said: SharedString = said.into();
+    crate::reader::notes(said.clone());
     let note = Notification::new()
         .id1::<UndoToast>(key.clone())
         .message(said)
@@ -435,7 +437,7 @@ pub(crate) fn open_add_card(
         dialog
             .centered()
             .w(crate::theme::dialog_width(window, 480.))
-            .title("Add a tool")
+            .title(crate::reader::title("Add a tool"))
             .child(shown.0.clone())
             // (Return says nothing here.)
             .on_ok(|_, _, _| false)

@@ -281,6 +281,9 @@ pub fn apply(cx: &mut App) {
     let on_accent: Hsla = rgb(crate::themes::text_on(accent_hex)).into();
     let c = |v: u32| -> Hsla { rgb(v).into() };
     Theme::update(cx, |theme| {
+        // Each blink draws the window again, all day long where a text field has the keys: it stands still once nobody types.
+        theme.cursor_blink = gpui_kit::base::input::CursorBlink::default()
+            .with_idle_timeout(std::time::Duration::from_secs(10));
         let colors = &mut theme.colors;
         colors.background = c(sw.background);
         colors.foreground = c(sw.foreground);

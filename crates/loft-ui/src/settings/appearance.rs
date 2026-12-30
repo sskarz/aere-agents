@@ -7,6 +7,7 @@
 use super::{ACCENTS, Field, SettingsView, segmented};
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::theme::{self, Palette};
 use crate::themes::{self, Swatch, Theme, ThemeFile};
@@ -151,7 +152,40 @@ impl SettingsView {
         [ed.name.clone(), ed.fields[0].1.clone()]
     }
 
+    /// The first colour on either side of the theme that is edited.
+    #[cfg(test)]
+    pub(crate) fn first_colors(&self) -> [String; 2] {
+        let ed = self.studio.editing.as_ref().unwrap();
+        [&ed.file.light, &ed.file.dark].map(|side| {
+            let theme = Theme {
+                id: ed.id.clone(),
+                name: ed.file.name.clone(),
+                custom: true,
+                file: ed.file.clone(),
+            };
+            let is_dark = std::ptr::eq(side, &ed.file.dark);
+            token_value(side, &theme.swatch(is_dark, 1.), TOKENS[0].0)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turns_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_dark = self.studio.editing.as_ref().unwrap().dark;
+        self.shows_side(!is_dark, window, cx);
+    }
+
+    fn shows_side(&mut self, is_dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // (What is typed belongs to the side that was shown.)
+        _ = self.saves_theme_typed(window, cx);
+        if let Some(ed) = &mut self.studio.editing {
+            ed.dark = is_dark;
+        }
+        self.rebuild_fields(window, cx);
+    }
+
     fn start_editing(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // (What is typed belongs to the one that was open.)
+        _ = self.saves_theme_typed(window, cx);
         let Some(theme) = self.studio.themes.iter().find(|t| t.id == id).cloned() else {
             return;
         };
@@ -162,7 +196,8 @@ impl SettingsView {
         });
         self._subs
             .push(cx.subscribe_in(&name, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let is_open = (this.studio.editing.as_ref()).is_some_and(|ed| ed.name == *state);
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && is_open {
                     let text = state.read(cx).value().trim().to_owned();
                     this.rename_theme(text, cx);
                 }
@@ -246,7 +281,10 @@ impl SettingsView {
             });
             self._subs.push(
                 cx.subscribe_in(&input, window, move |this, state, event, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let is_open = (this.studio.editing.as_ref())
+                        .is_some_and(|ed| ed.fields.iter().any(|(_, it)| it == state));
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && is_open
+                    {
                         let text = state.read(cx).value().trim().to_owned();
                         this.edit_token(key, text, cx);
                     }
@@ -501,7 +539,12 @@ impl SettingsView {
                     this.studio.choice_open = *open;
                     cx.notify();
                 }))
-                .trigger(buttons::bare("theme-agent-chip").low().child(chip))
+                .trigger(
+                    buttons::bare("theme-agent-chip")
+                        .low()
+                        .accessibility_label("Agent")
+                        .child(chip),
+                )
                 .content(move |_, _, _| choice.clone())
         });
         let describe = self.studio.describe.clone().map(|input| {
@@ -608,6 +651,8 @@ impl SettingsView {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
                     })
+                    .says(label)
+                    .picked(selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let v = match &value {
                             Some(h) => SettingValue::Str(h.clone()),
@@ -701,24 +746,36 @@ impl SettingsView {
                 h_flex()
                     .gap_0p5()
                     .child(
-                        icon_action(&format!("edit-{id}"), IconName::SquarePen, "Edit", p)
-                            .claims_press()
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.select_theme(&id, cx);
-                                    this.start_editing(&id, window, cx);
-                                }
-                            })),
+                        icon_action(
+                            &format!("edit-{id}"),
+                            IconName::SquarePen,
+                            "Edit",
+                            &theme.name,
+                            p,
+                        )
+                        .claims_press()
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.select_theme(&id, cx);
+                                this.start_editing(&id, window, cx);
+                            }
+                        })),
                     )
                     .child(
-                        icon_action(&format!("delete-{id}"), IconName::Trash, "Delete", p)
-                            .claims_press()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.delete_theme(&id, cx);
-                            })),
+                        icon_action(
+                            &format!("delete-{id}"),
+                            IconName::Trash,
+                            "Delete",
+                            &theme.name,
+                            p,
+                        )
+                        .claims_press()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_theme(&id, cx);
+                        })),
                     )
                     .into_any_element()
             } else {
@@ -726,6 +783,7 @@ impl SettingsView {
                     &format!("copy-{id}"),
                     IconName::Copy,
                     "Make a copy to edit",
+                    &theme.name,
                     p,
                 )
                 .claims_press()
@@ -787,6 +845,8 @@ impl SettingsView {
                     )
                     .child(action),
             )
+            .says(theme.name.clone())
+            .picked(selected)
             .on_click(cx.listener(move |this, _, _, cx| this.select_theme(&id, cx)))
             .into_any_element()
     }
@@ -798,10 +858,7 @@ impl SettingsView {
             if ed.dark { "dark" } else { "light" },
             p,
             cx.listener(|this, value: &&str, window, cx| {
-                if let Some(ed) = &mut this.studio.editing {
-                    ed.dark = *value == "dark";
-                }
-                this.rebuild_fields(window, cx);
+                this.shows_side(*value == "dark", window, cx)
             }),
         );
         let mut fields = div()
@@ -831,10 +888,18 @@ impl SettingsView {
                     .child(div().w(px(110.)).child(Input::new(input).small())),
             );
         }
-        let done_btn = buttons::close("done-editing").on_click(cx.listener(|this, _, _, cx| {
-            this.studio.editing = None;
-            cx.notify();
-        }));
+        let done_btn =
+            buttons::close("done-editing").on_click(cx.listener(|this, _, window, cx| {
+                // What isn't taken stays there, and why is said: the next
+                // time it closes.
+                let refused = this.saves_theme_typed(window, cx).err();
+                let was_told = this.told == refused;
+                this.told = refused;
+                if this.told.is_none() || was_told {
+                    this.studio.editing = None;
+                }
+                cx.notify();
+            }));
         let editor_header: AnyElement = if self.narrow {
             v_flex()
                 .gap_2()
@@ -990,6 +1055,7 @@ fn icon_action(
     id: &str,
     icon: IconName,
     tooltip: &'static str,
+    of: &str,
     p: &Palette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
@@ -999,6 +1065,7 @@ fn icon_action(
         .cursor_pointer()
         .text_color(p.muted_foreground)
         .hover(|d| d.bg(p.selected).text_color(p.foreground))
+        .says(format!("{of}: {tooltip}"))
         .child(Icon::new(icon).xsmall())
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)

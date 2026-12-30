@@ -1,6 +1,8 @@
+// Changed for Aere Agents.
 //! Where a new worktree starts: a branch (searchable, the main branch
 //! first) and whether to take the local copy or the remote's.
 
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -277,6 +279,10 @@ impl Render for BranchPicker {
                     .text_sm()
                     .when(active, |d| d.bg(p.selected))
                     .when(!active, |d| d.hover(|d| d.bg(p.hover)))
+                    .says_quietly(branch.name.clone())
+                    .aria_selected(active)
+                    .has_mark(active, branch.name.clone())
+                    .when(chosen, |d| d.aria_value("chosen"))
                     .child(
                         Icon::new(IconName::GitBranch)
                             .xsmall()

@@ -6,6 +6,7 @@ use super::sheet::{answer, answers, is_low, paper, points, soft_shadow};
 use crate::buttons;
 use crate::command_text::words_on_a_line;
 use crate::items::{asked_lines, decision_words};
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use aere_steps::OURS;
@@ -261,6 +262,7 @@ pub(crate) fn card(
     };
     let headline = div()
         .id("asks")
+        .heads(asked.headline.clone(), 2)
         .text_size(points(15.))
         .line_height(relative(1.3))
         .font_weight(FontWeight::SEMIBOLD)
@@ -268,8 +270,10 @@ pub(crate) fn card(
         .when_some(asked.call, |d, call| {
             d.tooltip(move |window, cx| Tooltip::new(call.clone()).build(window, cx))
         });
-    let quiet = |words: String| {
+    let quiet = |(at, words): (usize, String)| {
         div()
+            .id(("asked line", at))
+            .reads(words.clone())
             .text_size(points(13.5))
             .line_height(relative(1.3))
             .text_color(p.muted_foreground)
@@ -292,10 +296,12 @@ pub(crate) fn card(
                         .overflow_y_scroll()
                         .gap(px(6.))
                         .child(headline)
-                        .children(asked.title.map(quiet))
+                        .children(asked.title.map(|title| quiet((0, title))))
                         .when_some(asked.body, |d, body| {
                             d.child(
                                 div()
+                                    .id("asked body")
+                                    .reads(body.clone())
                                     .min_w_0()
                                     .font_family(p.mono.clone())
                                     .text_size(points(12.))
@@ -304,7 +310,7 @@ pub(crate) fn card(
                                     .child(body),
                             )
                         })
-                        .children(asked.notes.into_iter().map(quiet)),
+                        .children((1..).zip(asked.notes).map(quiet)),
                 )
                 .child(answers),
         )

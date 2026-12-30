@@ -585,6 +585,36 @@ fn a_machine_that_asks_gets_no_yes_by_accident(cx: &mut TestAppContext) {
     assert_eq!(asked(&engine), [Request::DoorAnswer { allow, code }]);
 }
 
+#[gpui::test]
+fn whom_a_yes_lets_in_can_be_read_and_answered(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let engine = app.has_engine();
+    app.machines(door());
+    let mut asks = asking("123 456").unwrap();
+    asks.is_over_ssh = true;
+    app.hears_of_machines(
+        PAGE,
+        DoorStatus {
+            asking: Some(asks),
+            ..door()
+        },
+    );
+    app.waits(800);
+    let tree = format!("{:?}", app.tree().names());
+    for words in [
+        "Does Laptop show this number?",
+        "1 2 3 4 5 6",
+        "If you didn\u{2019}t just press Connect there",
+        "answer their questions",
+    ] {
+        assert!(tree.contains(words), "{words} isn't in {tree}");
+    }
+    asked(&engine);
+    app.reader_presses("Allow");
+    let (allow, code) = (true, "123 456".to_owned());
+    assert_eq!(asked(&engine), [Request::DoorAnswer { allow, code }]);
+}
+
 fn connecting(code: Option<&str>, has_said_yes: bool) -> Option<DoorConnecting> {
     Some(DoorConnecting {
         name: "Laptop".into(),

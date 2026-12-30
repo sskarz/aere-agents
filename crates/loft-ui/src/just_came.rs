@@ -21,7 +21,7 @@ pub(crate) const ALL: Duration = Duration::from_millis(700);
 const DOUBLE: Duration = Duration::from_secs(3);
 /// So long nothing is taken by a card that somebody has read and that only went
 /// up or down: in a chat that is being written it does so all the time.
-const MOVED: Duration = Duration::from_millis(200);
+const MOVED: Duration = Duration::from_millis(300);
 /// So long it takes to read a question.
 const READ: Duration = Duration::from_secs(2);
 /// So long after a key somebody may still be typing.
@@ -134,7 +134,8 @@ impl JustCame {
         };
         let others = |card: &Card| card.id != *id && card.at.intersects(&at);
         let read_and_moved = |card: &&Card| {
-            let edges = |at: &Bounds<Pixels>| (at.left(), at.right());
+            // (With another height its answers may stand elsewhere in it.)
+            let edges = |at: &Bounds<Pixels>| (at.left(), at.right(), at.size.height);
             card.id == *id
                 && card.is_read(now)
                 && edges(&card.at) == edges(&at)
@@ -236,7 +237,8 @@ pub(crate) fn guard_among(
                 let now = cx.background_executor().now();
                 if phase == DispatchPhase::Capture
                     && card.is_hovered(window)
-                    && (cards.borrow()).is_too_soon(&pressed, e.click_count, now)
+                    && ((cards.borrow()).is_too_soon(&pressed, e.click_count, now)
+                        || crate::reader::press::is_astray(e, card.bounds, window))
                 {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -303,7 +305,7 @@ mod tests {
         cards.next_frame(time(10_100));
         cards.drawn(&id, lower, pointer, time(10_100));
         assert!(cards.is_too_soon(&id, 1, time(10_250)));
-        assert!(!cards.is_too_soon(&id, 1, time(10_310)));
+        assert!(!cards.is_too_soon(&id, 1, time(10_410)));
         // With the pointer elsewhere it was there to see.
         let away = point(px(500.), px(500.));
         cards.next_frame(time(20_000));
@@ -323,13 +325,13 @@ mod tests {
         let mut cards = JustCame::default();
         let mut could = 0;
         for line in 0..12 {
-            let now = 300 * line;
+            let now = 400 * line;
             cards.next_frame(time(now));
             cards.drawn(&id, at(215. - line as f32), pointer, time(now));
-            could += usize::from(!cards.is_too_soon(&id, 1, time(now + 250)));
+            could += usize::from(!cards.is_too_soon(&id, 1, time(now + 350)));
         }
         // Not before it can have been read.
-        assert_eq!(could, 4);
+        assert_eq!(could, 7);
     }
 
     #[test]

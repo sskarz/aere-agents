@@ -3,6 +3,7 @@
 //! tools it ran, its messages, and the report it returned.
 
 use crate::items::{render_item, render_tool_group};
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::AppStore;
 use crate::store::Row;
@@ -243,6 +244,7 @@ impl Render for AgentView {
                             })
                             .xsmall(),
                         )
+                        .unfolds("Task given to the agent", open)
                         .child("Task given to the agent")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_prompt = !this.show_prompt;

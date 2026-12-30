@@ -12,6 +12,7 @@ use crate::workspace::{
     ShowBrowser, ShowChanges, ShowDevice, ShowFiles, ShowTerminal, TogglePanel, ToggleSidebar,
     ToggleTerminal, ToggleTheme, WorkspaceView, harness_name,
 };
+use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::{IndexPath, WindowExt as _};
@@ -24,6 +25,7 @@ use std::rc::Rc;
 type Run = Rc<dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>)>;
 
 struct Entry {
+    name: SharedString,
     item: CommandItem,
     run: Run,
 }
@@ -34,12 +36,14 @@ fn entry(
     action: Option<Box<dyn Action>>,
     run: impl Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>) + 'static,
 ) -> Entry {
-    let mut item = CommandItem::new().label(label.into()).icon(icon);
+    let name = SharedString::from(label.into());
+    let mut item = CommandItem::new().label(name.clone()).icon(icon);
     // The action is only for the shortcut hint; `run` does the work.
     if let Some(action) = action {
         item = item.action(action);
     }
     Entry {
+        name,
         item,
         run: Rc::new(run),
     }
@@ -131,8 +135,16 @@ pub fn open_with(
                     esc_state.update(cx, |s, cx| s.set_query("", window, cx));
                 }
             });
+        // The keyboard stays in the field: where the arrow keys are is told.
+        let marked = crate::reader::is_on(window).then(|| {
+            let at = state.read(cx).selected_index();
+            let entry = at.and_then(|at| all.get(at.section)?.1.get(at.row));
+            let name = entry.map_or_else(SharedString::default, |entry| entry.name.clone());
+            crate::reader::tells("mark", name, false)
+        });
         let narrow = crate::theme::is_narrow(window);
         dialog
+            .children(marked)
             .w(crate::theme::dialog_width(window, 640.))
             .p_0()
             .overflow_hidden()
@@ -335,6 +347,7 @@ fn message_entries(found: &Entity<Found>, cx: &App) -> Vec<Entry> {
             let (hit2, title2) = (hit.clone(), title.clone());
             let (id, item) = (hit.thread_id.clone(), hit.item_id.clone());
             Entry {
+                name: title.clone().into(),
                 item: CommandItem::new()
                     .label(title.clone())
                     // It matched the query that found it.
@@ -437,9 +450,11 @@ fn build(
             let id = t.id.clone();
             let (title, harness) = (store.title_of(t), t.harness.clone());
             let (fork, branch) = (t.parent.is_some(), t.workspace.branch().is_some());
+            let name = SharedString::from(format!("{title} — {project}"));
             Entry {
+                name: name.clone(),
                 item: CommandItem::new()
-                    .label(format!("{title} — {project}"))
+                    .label(name)
                     .keywords(keywords)
                     .child(move |_, cx| thread_row(&title, &project, &harness, fork, branch, cx)),
                 run: Rc::new(move |v, _, cx| {

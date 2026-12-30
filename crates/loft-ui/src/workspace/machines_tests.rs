@@ -588,6 +588,27 @@ fn a_yes_goes_to_the_machine_once_and_with_its_own_button(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn what_a_machine_asks_can_be_read_and_answered(cx: &mut TestAppContext) {
+    let mut app = Shown::listening(cx);
+    let chats = json!({"chats": [row("c", json!({}))]});
+    app.has_machines(vec![machine(chats)]);
+    // (And when it was used last, which is another month in another time zone.)
+    let names = app.tree().names();
+    let row = names.iter().find(|name| name.starts_with("c, ")).unwrap();
+    app.reader_presses(row);
+    app.hears_chat("c", said("c", "chats"));
+    app.stands_there("c", permission(json!({"isCut": true})));
+    app.acts();
+    app.waits_a_while();
+    let tree = format!("{:?}", app.tree().names());
+    for words in ["Run this command?", "rm -r build", "Not all of it can be"] {
+        assert!(tree.contains(words), "{words} isn't in {tree}");
+    }
+    app.reader_presses("Deny");
+    assert!(matches!(&app.acts()[..], [MachineAct::Answer { .. }]));
+}
+
+#[gpui::test]
 fn an_answer_that_wasnt_taken_can_be_given_again(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     let answers = asks_first(&mut app, json!({}));

@@ -1,10 +1,11 @@
+// Changed for Aere Agents.
 //! A browser tab's toolbar beyond going somewhere: a screenshot for the
 //! composer, notes for the agent, other screens, zoom and the ⋮ menu. All of
 //! it acts on the daemon's page, so whoever else shows the same tab (the
 //! web client, another window) sees it too.
 
 use super::{PageEvent, PageView};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::store::request_in;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -312,7 +313,7 @@ impl PageView {
             buttons::glyph("page-shot")
                 .small()
                 .icon(IconName::Camera)
-                .tooltip("Screenshot to the composer")
+                .tip("Screenshot to the composer")
                 .disabled(!ready)
                 .on_click(cx.listener(|this, _, _, cx| this.take_screenshot(cx)))
                 .into_any_element(),
@@ -320,7 +321,7 @@ impl PageView {
                 .small()
                 .icon(IconName::MonitorSmartphone)
                 .selected(self.is_responsive())
-                .tooltip(if self.is_responsive() {
+                .tip(if self.is_responsive() {
                     "Fill the panel again"
                 } else {
                     "Responsive: give the page a size of its own, or a phone's or a tablet's"
@@ -335,7 +336,7 @@ impl PageView {
                 .small()
                 .icon(ANNOTATE_ICON)
                 .selected(annotating)
-                .tooltip(if annotating {
+                .tip(if annotating {
                     "Stop annotating"
                 } else {
                     "Annotate: click an element or drag over an area to leave notes for the agent"
@@ -387,7 +388,7 @@ impl PageView {
         let button = buttons::glyph("page-more")
             .small()
             .icon(IconName::EllipsisVertical)
-            .tooltip("More")
+            .tip("More")
             .disabled(self.info.is_none())
             .on_click(move |_, window, cx| {
                 let act = |label: String,

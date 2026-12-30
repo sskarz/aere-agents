@@ -1,5 +1,6 @@
 # Added for Aere Agents.
-"""Starts the built app on a Mac with made-up chats, takes a picture of each of its pages, and says what it uses at rest.
+"""Starts the built app on a Mac with made-up chats, takes a picture of each of its pages, says what a screen reader is told of
+them, and what the app uses at rest.
 
     python look.py <Agentloft.app> <scratch folder> <folder for the pictures>
 
@@ -16,6 +17,9 @@ import time
 
 import psutil
 import Quartz
+from AppKit import NSRunningApplication
+
+import reader
 
 APP, SCRATCH, PICTURES = (os.path.abspath(path) for path in sys.argv[1:4])
 APP = os.path.join(APP, "Contents", "MacOS")
@@ -73,6 +77,66 @@ def windows(pid):
     return [one["kCGWindowNumber"] for one in sorted(own, key=size, reverse=True) if size(one) > 40000]
 
 
+def does(pid):
+    """What its main thread was at while nobody touched it: how often each thing was seen, a thousand looks a second."""
+    path = os.path.join(SCRATCH, "sample.log")
+    subprocess.run(["sample", str(pid), "10", "-mayDie", "-file", path], check=False, capture_output=True)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as file:
+        graph = file.read().partition("Call graph:")[2].partition("Total number in stack")[0]
+    # (The main thread comes first.)
+    return [line.rstrip() for line in graph.splitlines() if line.strip()][:240]
+
+
+def bounds(window):
+    of = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionIncludingWindow, window)
+    return dict(of[0]["kCGWindowBounds"]) if of else None
+
+
+def presses(kind, at):
+    event = Quartz.CGEventCreateMouseEvent(None, kind, at, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+    time.sleep(0.03)
+
+
+def types(key):
+    """A key with Command."""
+    for down in (True, False):
+        event = Quartz.CGEventCreateKeyboardEvent(None, key, down)
+        Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskCommand)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+        time.sleep(0.05)
+    time.sleep(1.5)
+
+
+def by_hand(pid):
+    """The window moved by its top, then Command-H and Command-M. (Nobody else uses that Mac. Where it lets no program press anything,
+    nothing happens: this only says what came of it.)"""
+    (window, *_) = windows(pid) or [None]
+    if window is None:
+        return None
+    was = bounds(window)
+    x, y = was["X"] + was["Width"] * 0.6, was["Y"] + 8
+    presses(Quartz.kCGEventMouseMoved, (x, y))
+    presses(Quartz.kCGEventLeftMouseDown, (x, y))
+    for step in range(1, 21):
+        presses(Quartz.kCGEventLeftMouseDragged, (x + 3 * step, y + 2 * step))
+    presses(Quartz.kCGEventLeftMouseUp, (x + 60, y + 40))
+    time.sleep(0.5)
+    now = bounds(window)
+    said = {"window_moved": [now["X"] - was["X"], now["Y"] - was["Y"]]}
+    for name, key in (("hides", 4), ("minimizes", 46)):
+        types(key)
+        said[name] = not windows(pid)
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app:
+            app.unhide()
+            app.activateWithOptions_(3)
+        time.sleep(1)
+    return said
+
+
 def look(name, hook):
     env = {"PATH": os.environ["PATH"], "HOME": os.path.join(SCRATCH, "person"), "USER": "person", "SHELL": "/bin/zsh", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
     env.update(AGENTLOFT_HOME=probe.HOME, AGENTLOFT_FAKE_DEVICES="1", AGENTLOFT_DEV_TAB=hook)
@@ -87,7 +151,25 @@ def look(name, hook):
             subprocess.run(["screencapture", "-x", "-o", "-l", str(window), path], check=False)
         seen["is_running"] = app.is_running() and app.status() != psutil.STATUS_ZOMBIE
         if name == "chat":
+            # (By then Cue sleeps and the caret stands still.)
+            time.sleep(15)
             seen["at_rest"] = probe.cost(app, 30)
+            seen["does_at_rest"] = does(app.pid)
+        # (After what it uses at rest: from here on the app has a reader.)
+        if reader.may():
+            reader.comes(app.pid)
+            time.sleep(2)
+            lines, seen["reader_wrong"] = reader.tells(app.pid)
+            seen["reader_lines"] = len(lines)
+            with open(os.path.join(PICTURES, f"{name}.reader.txt"), "w") as file:
+                file.write("\n".join(lines))
+            if name == "chat":
+                seen["at_rest_with_a_reader"] = probe.cost(app, 30)
+        if name == "chat":
+            try:
+                seen["by_hand"] = by_hand(app.pid)
+            except Exception as why:
+                seen["by_hand"] = repr(why)
         return seen
     finally:
         app.send_signal(signal.SIGTERM)
@@ -101,7 +183,9 @@ def main():
     os.makedirs(PICTURES, exist_ok=True)
     engine = probe.start()
     wrong = []
-    saw = {}
+    saw = {"may_ask_as_a_reader": reader.may()}
+    if not reader.may():
+        wrong.append("this Mac lets nobody ask as a reader: that part wasn't looked at")
     try:
         seed()
         for name, hook in PAGES.items():
@@ -110,6 +194,8 @@ def main():
                 wrong.append(name)
             elif not os.path.exists(os.path.join(PICTURES, f"{name}.png")):
                 wrong.append(f"{name}: no picture")
+            elif saw[name].get("reader_wrong"):
+                wrong.append(f"{name}: a reader")
         subprocess.run(["screencapture", "-x", os.path.join(PICTURES, "whole-screen.png")], check=False)
     finally:
         engine.kill()

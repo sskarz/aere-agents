@@ -5,6 +5,7 @@
 use super::SHOW_IN;
 use crate::folder_search::{self, FolderSearch, FolderSearchEvent, Own, ROW, WIDE};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, ConnState, Step};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -513,6 +514,7 @@ impl AddMenu {
                             .child(word),
                     )
                     .when(self.at == Some(ix), |d| d.bg(hover))
+                    .has_mark(self.at == Some(ix), word)
                     .when(name == "folder", |d| d.children(count.take()))
                     .when(name != "folder", |d| {
                         d.tooltip(move |window, cx| Tooltip::new(says.clone()).build(window, cx))
@@ -566,6 +568,7 @@ impl AddMenu {
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover))
                 .when(self.at == Some(ix), |d| d.bg(hover))
+                .has_mark(self.at == Some(ix), title.clone())
                 .child(Icon::new(icon).size(px(16.)))
                 .child(
                     div()

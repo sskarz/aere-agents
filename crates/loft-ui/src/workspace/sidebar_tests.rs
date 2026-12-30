@@ -739,3 +739,24 @@ fn cue_counts_what_runs_on_and_not_a_chat_that_failed(cx: &mut TestAppContext) {
     assert!(app.cue_button().2.starts_with("Ask an agent"));
     assert!(!app.sees("b waits"));
 }
+
+/// Without a screen reader too: the menu gives the keyboard back to what had it.
+#[gpui::test]
+fn a_right_click_leaves_the_keyboard_where_it_is(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.stands(&[], &[("a", 2), ("b", 1)]);
+    app.opens("a");
+    let has_keys = |app: &mut Shown| app.cx.update(|window, cx| window.focused(cx));
+    let before = has_keys(&mut app);
+    assert!(before.is_some(), "the message box has it");
+    let row = app.cx.debug_bounds("chat b").unwrap().center();
+    for button in [gpui::MouseButton::Right, gpui::MouseButton::Middle] {
+        let none = gpui::Modifiers::default();
+        app.cx.simulate_mouse_down(row, button, none);
+        app.cx.simulate_mouse_up(row, button, none);
+        app.draws();
+        app.cx.simulate_keystrokes("escape");
+        app.draws();
+        assert!(has_keys(&mut app) == before, "{button:?}");
+    }
+}

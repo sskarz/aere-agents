@@ -12,6 +12,7 @@ use super::{Section, SettingsView};
 use crate::agent_setup::AgentCard;
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -224,19 +225,27 @@ impl SettingsView {
             h.path.clone()
         };
         let path = text_field(self, path_value, "auto (login-shell PATH)", window, cx);
-        self._subs
-            .push(cx.subscribe_in(&path, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        // (The field may hear that it was left when another agent's page is there already.)
+        let is_shown = move |this: &Self| this.agents.selected == id;
+        self._subs.push(
+            cx.subscribe_in(&path, window, move |this, state, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && is_shown(this)
+                {
                     this.save_path(&state.read(cx).value(), cx);
                 }
-            }));
+            }),
+        );
         let args = text_field(self, join_args(&h.extra_args), "none", window, cx);
-        self._subs
-            .push(cx.subscribe_in(&args, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        self._subs.push(
+            cx.subscribe_in(&args, window, move |this, state, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && is_shown(this)
+                {
                     this.save_args(&state.read(cx).value(), cx);
                 }
-            }));
+            }),
+        );
         let mut env = Vec::new();
         for (k, v) in &h.env {
             env.push(self.env_row(k.clone(), v.clone(), window, cx));
@@ -266,8 +275,12 @@ impl SettingsView {
         });
         for input in [&k, &v] {
             self._subs
-                .push(cx.subscribe_in(input, window, |this, _, event, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                .push(cx.subscribe_in(input, window, |this, state, event, _, cx| {
+                    // (One that lost the keys because its page went is none of the page there now.)
+                    let mut rows = this.agents.env.iter();
+                    let is_here = rows.any(|(k, v)| k == state || v == state);
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && is_here
+                    {
                         this.save_env(cx);
                     }
                 }));
@@ -297,6 +310,11 @@ impl SettingsView {
     #[cfg(test)]
     pub(crate) fn agent_fields(&self) -> [Entity<InputState>; 2] {
         [&self.agents.path, &self.agents.args].map(|it| it.clone().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_variable(&self) -> Entity<InputState> {
+        self.agents.env[0].1.clone()
     }
 
     /// The window goes while something is typed in one of an agent's fields. (Never what is typed for a key.) `Err`: what couldn't be kept.
@@ -388,18 +406,23 @@ impl SettingsView {
         }
         for (id, _) in AGENTS {
             let row = cx.new(|cx| AgentCard::new(&self.store, HarnessId(id.into()), true, cx));
-            let follows = cx.subscribe(&row, move |this, _, event, cx| match event {
-                RowEvent::More => {
-                    this.opens_agent(id, cx);
-                }
-                RowEvent::Turn(on) => {
-                    let value = match on {
-                        true => SettingValue::Unset,
-                        false => SettingValue::Bool(false),
-                    };
-                    this.write(&["harness", id, "enabled"], value, false, cx);
-                }
-            });
+            let follows =
+                cx.subscribe_in(
+                    &row,
+                    window,
+                    move |this, _, event, window, cx| match event {
+                        RowEvent::More => {
+                            this.opens_agent(id, window, cx);
+                        }
+                        RowEvent::Turn(on) => {
+                            let value = match on {
+                                true => SettingValue::Unset,
+                                false => SettingValue::Bool(false),
+                            };
+                            this.write(&["harness", id, "enabled"], value, false, cx);
+                        }
+                    },
+                );
             self.agents.rows.push((row, follows));
         }
         // (A browser neither sees nor changes them.)
@@ -437,8 +460,8 @@ impl SettingsView {
         });
     }
 
-    fn opens_agent(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        self.goes_to((Section::Agents, Some(id)), cx);
+    fn opens_agent(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.goes_to((Section::Agents, Some(id)), window, cx);
     }
 
     pub(super) fn agents_page(
@@ -564,6 +587,7 @@ impl SettingsView {
 
     fn answers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let answers = Switch::new("agents-answer-others")
+            .accessibility_label("Answer your other projects")
             .checked(self.config.projects.answer_others)
             .on_click(cx.listener(|this, on: &bool, _, cx| {
                 let value = match on {
@@ -583,6 +607,7 @@ impl SettingsView {
     /// Chats outside projects keep notes for the next ones.
     fn remembers_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let remembers = Switch::new("threads-remember-chats")
+            .accessibility_label("Remember across chats")
             .checked(self.config.threads.remember_chats)
             .on_click(cx.listener(|this, on: &bool, _, cx| {
                 // On is the default.
@@ -761,17 +786,21 @@ impl SettingsView {
             .child(
                 div()
                     .id("agent-recheck")
+                    .debug_selector(|| "agent recheck".into())
                     .flex_none()
                     .p(px(5.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says("Check again")
                     .child(Icon::new(IconName::RefreshCw).small())
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new("Check again").build(window, cx)
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // (With the path as it stands there.)
+                        _ = this.saves_typed(window, cx);
                         let h = HarnessId(this.agents.selected.into());
                         this.store.update(cx, |s, cx| {
                             s.probe_harnesses(cx);
@@ -781,6 +810,7 @@ impl SettingsView {
             )
             .child(
                 Switch::new("agent-enabled")
+                    .accessibility_label("On")
                     .checked(enabled)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let key = this.agent_key("enabled");
@@ -843,6 +873,8 @@ impl SettingsView {
                             d.text_color(p.muted_foreground)
                                 .hover(|d| d.text_color(p.foreground))
                         })
+                        .says(label.clone())
+                        .picked(active)
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let key = this.agent_key("default_effort");
@@ -898,6 +930,7 @@ impl SettingsView {
                             .cursor_pointer()
                             .text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .says("Remove the variable")
                             .child(Icon::new(IconName::X).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if ix < this.agents.env.len() {
@@ -917,6 +950,7 @@ impl SettingsView {
                 .text_color(p.muted_foreground)
                 .cursor_pointer()
                 .hover(|d| d.text_color(p.foreground))
+                .says("Add variable")
                 .child(Icon::new(IconName::Plus).xsmall())
                 .child("Add variable")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -937,6 +971,7 @@ impl SettingsView {
             let shown = !hidden.contains(&m.id);
             let mid = m.id.clone();
             let toggle = Switch::new(SharedString::from(format!("show-{}", m.id)))
+                .accessibility_label(m.display_name.clone())
                 .small()
                 .checked(shown)
                 .on_click(cx.listener(move |this, on: &bool, _, cx| {
@@ -1079,10 +1114,12 @@ impl SettingsView {
                 .text_size(px(12.))
                 .text_color(p.muted_foreground)
                 .when(!models_loading, |d| {
-                    d.cursor_pointer()
+                    d.says("Ask for the models again")
+                        .cursor_pointer()
                         .claims_press()
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            _ = this.saves_typed(window, cx);
                             let h = HarnessId(this.agents.selected.into());
                             this.store.update(cx, |s, cx| s.refresh_models(h, cx));
                         }))

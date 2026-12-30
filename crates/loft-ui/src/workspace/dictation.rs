@@ -10,6 +10,7 @@
 
 use super::{Way, WorkspaceView};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use crate::voice::capture::{Recorder, SAMPLE_RATE};
 use gpui_kit::assets::IconName;
@@ -860,6 +861,7 @@ impl WorkspaceView {
                     .text_color(p.muted_foreground)
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    .says(what)
                     .child(Icon::new(IconName::Mic).small())
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -894,6 +896,7 @@ impl WorkspaceView {
             .text_color(p.muted_foreground)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .says("Cancel dictation")
             .child(Icon::new(IconName::X).xsmall())
             .claims_press()
             .on_click(cx.listener(|this, _, _, cx| {
@@ -926,6 +929,7 @@ impl WorkspaceView {
                             .bg(p.danger)
                             .text_color(gpui_kit::white())
                             .cursor_pointer()
+                            .says("Dictation is done")
                             .child(Icon::new(IconName::Check).small())
                             .claims_press()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -960,6 +964,7 @@ impl WorkspaceView {
                         .text_color(p.foreground)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover))
+                        .says("Skip")
                         .child("Skip")
                         .claims_press()
                         .on_click(cx.listener(|this, _, window, cx| {

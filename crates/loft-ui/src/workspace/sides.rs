@@ -69,8 +69,6 @@ const MOST: f32 = 600.;
 pub(super) const PROJECT_CHAT_MIN: f32 = 420.;
 /// In a window narrower than this the list, or a thread, lies over the chat instead of beside it.
 pub(super) const NARROW: f32 = 1_100.;
-/// So much of the chat is to be seen beside it then.
-pub(super) const STRIP: f32 = 44.;
 /// An artifact stands beside the chat from this window and this room on. Else it has the chat's place.
 pub(super) const MADE_WINDOW: f32 = 760.;
 pub(super) const MADE_ROOM: f32 = MADE_LEAST + PROJECT_CHAT_MIN;

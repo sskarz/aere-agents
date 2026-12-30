@@ -14,6 +14,7 @@ pub(crate) mod sheet;
 pub(crate) use sheet::{TEXT as MOST_OF_A_LINE, points, soft_shadow};
 
 use crate::buttons::{self};
+use crate::reader::{Says as _, press};
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -540,15 +541,25 @@ impl AskForm {
         let tall = (window - rest).min(window * 0.6).max(px(100.));
         let id = self.request.id.clone();
         let plan = self.request.plan().unwrap_or_default().to_owned();
+        let headline = format!("{} made a plan. Go ahead with it?", self.agent);
         let headline = div()
+            .id("made a plan")
+            .heads(headline.clone(), 2)
             .text_size(sheet::points(15.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(format!("{} made a plan. Go ahead with it?", self.agent));
+            .child(headline);
         // All of it, scrolling where the window is too low.
         let body = div()
             .id(SharedString::from(format!("plan-{id}")))
             .max_h(tall)
             .overflow_y_scroll()
+            .relative()
+            .children(crate::reader::words(
+                "plan-said",
+                None,
+                &plan,
+                std::sync::Arc::new(|url, _, cx| crate::file_links::open_outside(url, cx)),
+            ))
             .child(
                 crate::items::code_blocks(crate::text::markdown(
                     SharedString::from(format!("plan-md-{id}")),
@@ -584,7 +595,12 @@ impl AskForm {
             .child(sheet::paper(p).shadow(sheet::soft_shadow(p.dark)))
             .child(headline)
             .child(body)
-            .child(Input::new(&self.feedback).appearance(false).small())
+            .child(
+                div()
+                    .relative()
+                    .child(Input::new(&self.feedback).appearance(false).small())
+                    .children(press::field()),
+            )
             .child(answers)
             .into_any_element()
     }
@@ -682,7 +698,7 @@ impl AskForm {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child(label),
+                    .child(crate::reader::line("secret", label)),
             )
             .when(!reason.is_empty(), |d| {
                 d.child(
@@ -691,7 +707,7 @@ impl AskForm {
                         .min_w_0()
                         .text_xs()
                         .text_color(p.muted_foreground)
-                        .child(reason),
+                        .child(crate::reader::line("why", reason)),
                 )
             });
 
@@ -714,7 +730,7 @@ impl AskForm {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
-                            .child(dest_headline),
+                            .child(crate::reader::line("goes to", dest_headline)),
                     )
                     .when_some(env_badge, |d, key| {
                         d.child(
@@ -728,7 +744,7 @@ impl AskForm {
                                 .font_family(p.mono.clone())
                                 .text_xs()
                                 .text_color(p.accent)
-                                .child(key),
+                                .child(crate::reader::line("variable", key)),
                         )
                     }),
             )
@@ -740,7 +756,7 @@ impl AskForm {
                         .font_family(p.mono.clone())
                         .text_xs()
                         .text_color(p.muted_foreground)
-                        .child(dest_detail),
+                        .child(crate::reader::line("path", dest_detail)),
                 )
             })
             .child(
@@ -749,17 +765,19 @@ impl AskForm {
                     .min_w_0()
                     .text_xs()
                     .text_color(p.faint_foreground)
-                    .child(
+                    .child(crate::reader::text(
                         "Delivered directly on the host machine — never saved to chat history, \
                          logs, or sent to the AI model.",
-                    ),
+                    )),
             );
 
         let has_value = !self.secret_input.read(cx).value().is_empty();
         let input_row = div()
             .w_full()
             .min_w_0()
-            .child(Input::new(&self.secret_input).mask_toggle());
+            .relative()
+            .child(Input::new(&self.secret_input).mask_toggle())
+            .children(press::field());
 
         let submit_label = if narrow {
             "Submit secret".to_owned()
@@ -773,22 +791,23 @@ impl AskForm {
             .items_center()
             .flex_wrap()
             .gap(px(buttons::GAP))
-            .child(
+            .child(press::answers(
                 buttons::soft(SharedString::from(format!("{id}-secret-cancel")))
                     .label("Cancel")
                     .disabled(self.sent)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.cancel_secret(Some(window), cx);
                     })),
-            )
-            .child(
+            ))
+            .child(press::answers(
                 buttons::main(SharedString::from(format!("{id}-secret-submit")))
                     .label(submit_label)
+                    .accessibility_label("Submit secret")
                     .disabled(!has_value || self.sent)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.submit_secret(Some(window), cx);
                     })),
-            );
+            ));
 
         shell(p, "secret", &id)
             .gap_2()
@@ -822,7 +841,11 @@ impl Render for AskForm {
         }
         let p = Palette::of(cx);
         let narrow = crate::theme::is_narrow(window);
-        let tall = (window.viewport_size().height * 0.6).max(px(300.));
+        // (In a low window the header, the message box and the card's own foot keep their room.)
+        let height = window.viewport_size().height;
+        let tall = (height * 0.6)
+            .max(px(300.))
+            .min((height - px(300.)).max(px(120.)));
         let body = match self.request.kind {
             RequestKind::Plan => self.render_plan(&p, window.viewport_size().height, cx),
             RequestKind::Secret => self.render_secret(&p, narrow, cx),
@@ -937,6 +960,7 @@ pub(crate) fn render_record(
             .child(
                 h_flex()
                     .id(SharedString::from(format!("plan-rec-{}", item.id)))
+                    .unfolds(format!("Plan, {status}"), unfolded)
                     .gap_2()
                     .items_center()
                     .cursor_pointer()

@@ -7,6 +7,7 @@
 
 use super::{DraggedThread, WorkspaceView};
 use crate::buttons::{self, Fits as _};
+use crate::reader::Says as _;
 use crate::recall::{Recall, Step};
 use crate::store::ThreadState;
 use crate::theme::Palette;
@@ -281,6 +282,7 @@ impl WorkspaceView {
                     .rounded(px(5.))
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.selected).text_color(p.foreground))
+                    .says("Take the chat out")
                     .child(Icon::new(IconName::X).xsmall())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(list) = this.pasted.get_mut(&tid)

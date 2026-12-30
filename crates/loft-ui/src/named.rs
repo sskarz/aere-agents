@@ -7,6 +7,7 @@
 //! mark looks up how things stand whenever it is drawn.
 
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, Row, ThreadState, request_in};
 use crate::theme::Palette;
 use gpui_kit::component::text::{
@@ -846,6 +847,7 @@ impl MarkdownPlugin for Marks {
                     .size(px(side))
                     .text_color(mark.color(&p)),
             )
+            .says(tip.clone())
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .claims_press()
             .on_click(move |_, window, cx| {

@@ -4,6 +4,7 @@
 //! Ready/Done — with 1-click navigation, PR inspection, and quick archiving.
 
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::spinner::Spinner;
 use crate::store::AppStore;
 use crate::theme::Palette;
@@ -151,6 +152,8 @@ impl Render for BoardPage {
                     d.text_color(p.muted_foreground)
                         .hover(|d| d.bg(p.hover).text_color(p.foreground))
                 })
+                .says("All projects")
+                .picked(all_active)
                 .child("All projects")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.project_filter = None;
@@ -177,6 +180,8 @@ impl Render for BoardPage {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
+                    .says(name.clone())
+                    .picked(active)
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.project_filter = Some(pid_click.clone());
@@ -325,6 +330,7 @@ impl Render for BoardPage {
                             .border_color(p.border)
                             .cursor_pointer()
                             .hover(|d| d.border_color(p.accent.opacity(0.6)))
+                            .says(thread.title.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
@@ -364,6 +370,7 @@ impl Render for BoardPage {
                                             .rounded(px(4.))
                                             .text_color(p.faint_foreground)
                                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                            .says("Archive thread")
                                             .child(Icon::new(IconName::Archive).xsmall())
                                             .tooltip(|window, cx| {
                                                 gpui_kit::component::tooltip::Tooltip::new(
@@ -422,6 +429,7 @@ impl Render for BoardPage {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(col)
                                                 .cursor_pointer()
+                                                .says(format!("Pull request {}", pr.number))
                                                 .child(format!("#{}", pr.number))
                                                 .claims_press()
                                                 .on_click(move |_, window, cx| {

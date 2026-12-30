@@ -3,6 +3,7 @@
 
 use super::{Section, SettingsView, sidebar};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
@@ -17,7 +18,6 @@ impl SettingsView {
             h_flex()
                 .id(section.label())
                 .debug_selector(move || format!("settings section {}", section.label()))
-                .tab_index(0)
                 .mx(px(-13.))
                 .px(px(13.))
                 .h(px(42.))
@@ -30,6 +30,7 @@ impl SettingsView {
                 .cursor_pointer()
                 .claims_press()
                 .hover(|d| d.bg(p.hover))
+                .says(section.label())
                 .child(sidebar::tile(section, p))
                 .child(
                     div()
@@ -44,7 +45,7 @@ impl SettingsView {
                         .xsmall()
                         .text_color(p.muted_foreground),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.goes(section, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.goes(section, window, cx)))
         };
         let pages = Section::all().into_iter();
         let pages = pages.filter(|it| it.parent() == Some(Section::More));

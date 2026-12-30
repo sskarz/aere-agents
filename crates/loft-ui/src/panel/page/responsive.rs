@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Responsive mode: the tab shown at a size of its own rather than the
 //! panel's. A strip under the toolbar picks a screen or takes a width and
 //! height; the page sits centred with handles on its sides and corners that
@@ -6,7 +7,7 @@
 
 use super::PageView;
 use super::tools::{Anchor, DEVICES};
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -448,7 +449,7 @@ impl PageView {
                             IconName::Unlink2
                         })
                         .selected(locked)
-                        .tooltip(if locked {
+                        .tip(if locked {
                             "Unlock the proportions"
                         } else {
                             "Keep the proportions while resizing"
@@ -467,7 +468,7 @@ impl PageView {
                     buttons::glyph("page-rotate")
                         .xsmall()
                         .icon(IconName::RotateCwSquare)
-                        .tooltip("Rotate")
+                        .tip("Rotate")
                         .on_click(cx.listener(|this, _, _, cx| this.rotate(cx))),
                 )
                 .child(div().flex_1())
@@ -475,7 +476,7 @@ impl PageView {
                     buttons::glyph("page-responsive-off")
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("Fill the panel again")
+                        .tip("Fill the panel again")
                         .on_click(cx.listener(|this, _, _, cx| this.set_responsive(false, cx))),
                 )
                 .into_any_element(),

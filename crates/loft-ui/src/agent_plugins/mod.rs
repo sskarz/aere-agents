@@ -254,6 +254,7 @@ fn say(window: AnyWindowHandle, words: String, is_bad: bool, cx: &mut App) {
             true => NotificationType::Error,
             false => NotificationType::Success,
         };
+        crate::reader::notes(words.clone());
         let note = Notification::new().message(words).with_type(kind);
         window.push_notification(note, cx);
     });

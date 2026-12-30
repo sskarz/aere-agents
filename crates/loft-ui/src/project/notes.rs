@@ -3,7 +3,7 @@
 //! place of the list in the Context tab. What isn't saved stays until it is, also when the list is back; what an agent saved meanwhile is never
 //! written over unseen.
 
-use crate::buttons::{self, Fits as _};
+use crate::buttons::{self, Fits as _, Tip as _};
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::InteractiveElement as _;
@@ -368,7 +368,7 @@ impl NoteForm {
             .small()
             // One that is put back takes the place of what is there.
             .disabled(self.is_busy || self.is_changed(cx))
-            .tooltip("Earlier versions");
+            .tip("Earlier versions");
         Some(button.dropdown_menu(move |mut menu, _, _| {
             for version in &versions {
                 let when = crate::settings::web::ago(version.at_ms);
@@ -419,6 +419,7 @@ impl Render for NoteForm {
             .items_center()
             .child(
                 named("leave note", buttons::glyph("leave-note"))
+                    .accessibility_label("Back")
                     .icon(IconName::ArrowLeft)
                     .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
             )
@@ -472,6 +473,7 @@ impl Render for NoteForm {
             .child("My rule: agents can’t change it")
             .child(
                 Switch::new("note-rule")
+                    .accessibility_label("My rule: agents can’t change it")
                     .cursor_pointer()
                     .small()
                     .checked(self.is_rule)

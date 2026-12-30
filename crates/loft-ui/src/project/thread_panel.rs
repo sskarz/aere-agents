@@ -3,8 +3,9 @@
 //! press away.
 
 use super::naming::{NameField, Named};
-use crate::buttons::{self};
+use crate::buttons::{self, Tip as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, ThreadState};
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
@@ -371,14 +372,14 @@ impl WorkspaceView {
                 .child(Icon::new(icon).size(px(16.)).text_color(p.foreground))
         };
         let back = icon("back-to-the-threads", IconName::ChevronLeft)
-            .tooltip("Back to the threads (Esc)")
+            .tip("Back to the threads (Esc)")
             .on_click(cx.listener(|this, _, window, cx| this.leave_beside(window, cx)));
         let view = cx.weak_entity();
         let rename = move |id, window: &mut Window, cx: &mut App| {
             _ = view.update(cx, |view, cx| view.start_rename_beside(id, window, cx));
         };
         let more = icon("thread-beside-menu", IconName::Ellipsis)
-            .tooltip("Open in a tab, rename, resolve or delete")
+            .tip("Open in a tab, rename, resolve or delete")
             .dropdown_menu_with_anchor(
                 gpui_kit::Anchor::TopRight,
                 menu(thread, &self.store, true, rename),
@@ -407,6 +408,7 @@ impl WorkspaceView {
                     .text_size(px(15.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .heads(super::thread_row::one_line(&thread.title), 1)
                     .child(super::thread_row::one_line(&thread.title))
                     .tooltip(super::thread_row::tip(tip))
                     .claims_press()

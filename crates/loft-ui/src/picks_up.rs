@@ -6,6 +6,7 @@
 use crate::buttons;
 use crate::ink;
 use crate::items::chevron;
+use crate::reader::Says as _;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
 use crate::workspace::harness_name;
@@ -221,6 +222,7 @@ pub(crate) fn line(
                     .id(SharedString::from(format!("picks-up-{}", item.id)))
                     .min_w_0()
                     .cursor_pointer()
+                    .unfolds("What the next agent was told", open)
                     .on_click(move |_, _, cx| {
                         thread.update(cx, |t, cx| t.toggle(key.clone(), false, cx));
                     })

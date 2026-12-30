@@ -18,6 +18,8 @@ mod machines;
 mod message_box;
 #[path = "project/window_tests.rs"]
 mod project;
+#[path = "reader/window_tests.rs"]
+mod reader;
 #[path = "workspace/sidebar_tests.rs"]
 mod sidebar;
 
@@ -38,6 +40,8 @@ struct Shown<'a> {
     _runtime: tokio::runtime::Runtime,
     store: Entity<AppStore>,
     view: Entity<WorkspaceView>,
+    /// The screen reader, in a window opened with [`Shown::listening`].
+    reader: Option<crate::reader::stand_in::Reader>,
     cx: &'a mut VisualTestContext,
 }
 
@@ -119,6 +123,20 @@ fn id(chat: &str) -> ThreadId {
 
 impl<'a> Shown<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
+        let shown = Self::on(cx, None);
+        shown.cx.simulate_resize(size(px(1200.), px(800.)));
+        shown
+    }
+
+    /// The same on a computer with a screen reader on. (Its window takes keys, but nothing of the pointer.)
+    pub(crate) fn listening(cx: &'a mut TestAppContext) -> Self {
+        let reader = crate::reader::stand_in::turn_on(cx);
+        let mut shown = Self::on(cx, Some(reader));
+        shown.draws();
+        shown
+    }
+
+    fn on(cx: &'a mut TestAppContext, reader: Option<crate::reader::stand_in::Reader>) -> Self {
         built::clear();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
@@ -142,12 +160,12 @@ impl<'a> Shown<'a> {
             view = Some(workspace.clone());
             gpui_kit::component::Root::new(workspace, window, cx)
         });
-        cx.simulate_resize(size(px(1200.), px(800.)));
         Shown {
             _home: home,
             _runtime: runtime,
             store,
             view: view.unwrap(),
+            reader,
             cx,
         }
     }
@@ -177,6 +195,12 @@ impl<'a> Shown<'a> {
         self.cx.run_until_parked();
         self.cx.update(|window, _| window.refresh());
         self.cx.run_until_parked();
+        // (Twice: what is measured in one picture is used in the next.)
+        for _ in 0..2 {
+            let Some(reader) = &self.reader else { break };
+            reader.draws();
+            self.cx.run_until_parked();
+        }
     }
 
     fn state(&self, name: &str) -> Entity<ThreadState> {
@@ -261,6 +285,10 @@ impl<'a> Shown<'a> {
             cx.notify();
         });
         self.draws();
+    }
+
+    pub(crate) fn reader(&self) -> &crate::reader::stand_in::Reader {
+        self.reader.as_ref().expect("a window that listens")
     }
 
     /// How often it was answered since it was asked last.

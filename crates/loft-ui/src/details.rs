@@ -8,6 +8,7 @@
 
 use crate::panel::Tab;
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
@@ -746,6 +747,7 @@ impl Render for DetailsCard {
                                 .cursor_pointer()
                                 .text_color(p.muted_foreground)
                                 .hover(|d| d.bg(p.selected).text_color(p.foreground))
+                                .says("Show the folder")
                                 .child(Icon::new(IconName::FolderOpen).small())
                                 .on_click(move |_, window, cx| {
                                     cx.open_with_system(std::path::Path::new(&folder));
@@ -762,6 +764,7 @@ impl Render for DetailsCard {
                 Some(ed) => {
                     let folder = cwd.clone();
                     row("details-editor", &p)
+                        .says(format!("Open in {}", EDITORS[ed].1))
                         .cursor_pointer()
                         .hover(|d| d.bg(p.selected))
                         .child(match editor_icon(ed) {
@@ -796,6 +799,7 @@ impl Render for DetailsCard {
                                             .rounded(px(5.))
                                             .text_color(p.muted_foreground)
                                             .hover(|d| d.bg(p.border).text_color(p.foreground))
+                                            .says("Another editor")
                                             .child(Icon::new(IconName::ChevronDown).xsmall())
                                             .claims_press()
                                             .on_click(move |_, window, cx| {
@@ -896,6 +900,7 @@ impl Render for DetailsCard {
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
                 .claims_press()
+                .says("Restore the branch")
                 .child("Restore")
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -905,6 +910,10 @@ impl Render for DetailsCard {
         });
         top = top.child(
             row("details-branch", &p)
+                .says(match &branch {
+                    Some(name) => format!("Copy the branch {name}"),
+                    None => "No git branch".into(),
+                })
                 .cursor_pointer()
                 .hover(|d| d.bg(p.selected))
                 .child(icon(IconName::GitBranch, &p))
@@ -966,6 +975,11 @@ impl Render for DetailsCard {
             .into_iter()
             .filter(|(n, ..)| *n > 0 && pr.is_open())
             .collect();
+            let said = (counts.iter())
+                .map(|(n, what, _)| format!("{n} {what}"))
+                .fold(format!("Pull request: {}", pr.title), |all, one| {
+                    format!("{all}, {one}")
+                });
             let review = pr.review.filter(|_| pr.is_open());
             let status = (!counts.is_empty() || review.is_some()).then(|| {
                 let mut line = h_flex()
@@ -995,6 +1009,7 @@ impl Render for DetailsCard {
             let about = format!("#{} {} · {}", pr.number, pr.title, show::describe(&pr));
             top = top.child(
                 row("details-pull-request", &p)
+                    .says(said)
                     .h(px(TALL_ROW))
                     .cursor_pointer()
                     .hover(|d| d.bg(p.selected))
@@ -1067,6 +1082,12 @@ impl Render for DetailsCard {
         };
         top = top.child(
             row("details-changes", &p)
+                .says(match self.changes {
+                    Some((files, added, removed)) if files > 0 => {
+                        format!("Changes: {files} files, {added} added, {removed} removed")
+                    }
+                    _ => "Changes".into(),
+                })
                 .cursor_pointer()
                 .hover(|d| d.bg(p.selected))
                 .child(icon(IconName::FileDiff, &p))
@@ -1103,6 +1124,7 @@ impl Render for DetailsCard {
             };
             top = top.child(divider(&p)).child(
                 row("details-parent", &p)
+                    .says(from.clone())
                     .cursor_pointer()
                     .hover(|d| d.bg(p.selected))
                     .child(icon(IconName::GitFork, &p))
@@ -1172,6 +1194,10 @@ impl Render for DetailsCard {
                 let (open_id, stop_id) = (agent.id.clone(), agent.id.clone());
                 lists = lists.child(
                     row(&format!("details-agent-{}", agent.id), &p)
+                        .says(match status.running {
+                            true => format!("{title}, working"),
+                            false => title.to_string(),
+                        })
                         .group("details-agent")
                         .cursor_pointer()
                         .hover(|d| d.bg(p.selected))
@@ -1235,6 +1261,11 @@ impl Render for DetailsCard {
             let open_id = thread.id.clone();
             lists = lists.child(
                 row(&format!("details-thread-{}", thread.id.0), &p)
+                    .says(match (note, running) {
+                        (Some(note), _) => format!("{}, {note}", thread.title),
+                        (_, true) => format!("{}, working", thread.title),
+                        _ => thread.title.clone(),
+                    })
                     .cursor_pointer()
                     .hover(|d| d.bg(p.selected))
                     .child(crate::items::agent_avatar(

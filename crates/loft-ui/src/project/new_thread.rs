@@ -4,6 +4,7 @@
 
 use crate::buttons::{self, Fits as _};
 use crate::press::ClaimsPress as _;
+use crate::reader::Says as _;
 use crate::store::{AppStore, StoreEvent, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -254,6 +255,7 @@ impl Render for NewThreadCard {
         let view = cx.weak_entity();
         let chosen = agent.clone();
         let chip = buttons::bare("new-thread-agent").low();
+        let chip = chip.accessibility_label(format!("Agent: {name}"));
         #[cfg(all(test, feature = "test-support"))]
         let chip = chip.debug_selector(|| "new thread agent".into());
         let chip = chip
@@ -310,6 +312,7 @@ impl Render for NewThreadCard {
         #[cfg(all(test, feature = "test-support"))]
         let card = card.debug_selector(|| "new thread card".into());
         card.key_context(super::KEY_CONTEXT)
+            .holds("New thread")
             // A press on it ends here: the list lies under it.
             .occlude()
             .claims_press()
