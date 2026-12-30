@@ -15,6 +15,8 @@ pub enum Kind {
     Page,
     /// Frames on a canvas, each a page of HTML ([`Design`]).
     Design,
+    /// A design whose frames are shown one after another.
+    Slides,
     /// Markdown.
     Doc,
     /// Mermaid or SVG.
@@ -24,9 +26,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Page,
         Self::Design,
+        Self::Slides,
         Self::Doc,
         Self::Diagram,
         Self::Image,
@@ -37,15 +40,21 @@ impl Kind {
         match self {
             Self::Page => "page",
             Self::Design => "design",
+            Self::Slides => "slides",
             Self::Doc => "doc",
             Self::Diagram => "diagram",
             Self::Image => "image",
         }
     }
 
+    /// Frames that stand on a canvas.
+    pub fn is_design(self) -> bool {
+        matches!(self, Self::Design | Self::Slides)
+    }
+
     /// The person changes it right where it is shown: a design on its canvas, a document by typing in it.
     pub fn is_typed_in(self) -> bool {
-        matches!(self, Self::Design | Self::Doc)
+        self.is_design() || self == Self::Doc
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -86,8 +95,13 @@ impl Payload {
         }
         let entry = match kind {
             Kind::Page => "index.html",
-            Kind::Design if content.trim_start().starts_with('<') => {
-                return Self::one_page(content.as_bytes().to_vec());
+            Kind::Design | Kind::Slides if content.trim_start().starts_with('<') => {
+                return Self::one_page(content.as_bytes().to_vec(), kind);
+            }
+            Kind::Slides => {
+                return Problem::refused(
+                    "The content of slides is one slide's HTML page. For several pass path: a folder with a page for each and a design.json.",
+                );
             }
             Kind::Design => {
                 return Problem::refused(
@@ -106,24 +120,30 @@ impl Payload {
         Self::single(kind, entry, content.as_bytes().to_vec())
     }
 
-    /// A design with one frame.
-    pub(crate) fn one_page(page: Vec<u8>) -> Result<Self, Problem> {
-        let mut payload = Self::design(Design::of_page(page), false)?;
+    /// A design with one frame, or slides with one.
+    pub(crate) fn one_page(page: Vec<u8>, kind: Kind) -> Result<Self, Problem> {
+        let files = Design::of_page(page, kind == Kind::Slides);
+        let mut payload = Self::design(files, kind, false)?;
         payload.is_one_page = true;
         Ok(payload)
     }
 
     /// A design as it is stored: its `design.json` as the canvas writes it (what can't be drawn is left out), every frame with its page.
     /// Pages that came without a `design.json` are its frames, side by side. `may_wait`: a frame's page may come later (an agent draws them
-    /// one by one).
-    pub(crate) fn design(mut files: Files, may_wait: bool) -> Result<Self, Problem> {
+    /// one by one). Whether they are slides is the artifact's `kind`, whatever the file says.
+    pub(crate) fn design(mut files: Files, kind: Kind, may_wait: bool) -> Result<Self, Problem> {
         let is_given = files.contains_key(DESIGN_FILE);
-        let mut design = Design::of(&files);
+        let is_slides = kind == Kind::Slides;
+        let mut design = Design::of_kind(&files, is_slides);
         if !is_given {
             design.add_pages(&files);
         }
         if design.frames.is_empty() {
-            return Problem::refused(if is_given {
+            return Problem::refused(if is_given && is_slides {
+                "design.json has no slides Aere can read. It needs {\"frames\": [{\"name\": \"Start\", \"file\": \"start.html\"}]}, in their order."
+            } else if is_slides {
+                "No page in that folder: slides need one .html file for each slide."
+            } else if is_given {
                 "design.json has no frames Aere can read. It needs {\"frames\": [{\"name\": \"Page\", \"file\": \"page.html\", \"width\": 1280, \"x\": 0, \"y\": 0}]}."
             } else {
                 "No page in that folder: a design needs one .html file for each frame."
@@ -136,12 +156,17 @@ impl Payload {
             ));
         }
         files.insert(DESIGN_FILE.to_owned(), design.write());
-        Self::checked(Kind::Design, DESIGN_FILE.to_owned(), files)
+        Self::checked(kind, DESIGN_FILE.to_owned(), files)
     }
 
     /// A design as the person left it on its canvas: also without a frame.
-    pub(crate) fn drawn(files: Files) -> Result<Self, Problem> {
-        Self::checked(Kind::Design, DESIGN_FILE.to_owned(), files)
+    pub(crate) fn drawn(mut files: Files, kind: Kind) -> Result<Self, Problem> {
+        // (One that is too large reads as an empty design: it is refused, not written over.)
+        if (files.get(DESIGN_FILE)).is_none_or(|design| design.len() <= BYTES) {
+            let design = Design::of_kind(&files, kind == Kind::Slides);
+            files.insert(DESIGN_FILE.to_owned(), design.write());
+        }
+        Self::checked(kind, DESIGN_FILE.to_owned(), files)
     }
 
     pub(crate) fn single(kind: Kind, entry: &str, data: Vec<u8>) -> Result<Self, Problem> {
@@ -193,7 +218,7 @@ impl Payload {
                 shown_name(&entry)
             ));
         }
-        if kind == Kind::Design {
+        if kind.is_design() {
             // (One that isn't read any more would lose all that is on the canvas.)
             if files.get(&entry).is_some_and(|data| data.len() > BYTES) {
                 return Problem::refused("design.json is over 4 MB, the limit for it.");
@@ -248,7 +273,7 @@ impl Payload {
     ///
     /// Of a design, its pages with the dials as they stand, and what they show: `design.json` is only Aere's.
     pub fn for_browsers(mut self) -> Self {
-        if self.kind == Kind::Design {
+        if self.kind.is_design() {
             let design = Design::of(&self.files);
             self.files.remove(DESIGN_FILE);
             let dials = design.dialled_html();
@@ -288,27 +313,32 @@ impl Payload {
                 "file is for one page: give content, or path to one .html file.",
             );
         };
-        let mut design = Design::of(&self.files);
+        let is_slides = self.kind == Kind::Slides;
+        let mut design = Design::of_kind(&self.files, is_slides);
         let first = design.frames.first().map(|frame| frame.file.clone());
         let Some(file) = file.map(str::to_owned).or(first) else {
-            return Problem::refused("The design has no frame yet. Say with file what to call it.");
+            let what = if is_slides { "slide" } else { "frame" };
+            return Problem::refused(format!(
+                "There is no {what} yet. Say with file what to call it."
+            ));
         };
         if !design.frames.iter().any(|frame| frame.file == file) {
             let width = width_of(page).or(design.frames.last().map(|frame| frame.width));
             if !design.add(&file, width.unwrap_or(WIDE)) {
-                return Problem::refused("The design has no room for another frame.");
+                let what = if is_slides { "slide" } else { "frame" };
+                return Problem::refused(format!("There is no room for another {what}."));
             }
         }
         self.files.insert(DESIGN_FILE.to_owned(), design.write());
         self.files.insert(file, page.clone());
-        Self::design(self.files, true)
+        Self::design(self.files, self.kind, true)
     }
 
     /// The same files, one of them with other bytes.
     pub(crate) fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
         self.files.insert(name.to_owned(), data);
-        if self.kind == Kind::Design {
-            return Self::design(self.files, true);
+        if self.kind.is_design() {
+            return Self::design(self.files, self.kind, true);
         }
         Self::checked(self.kind, self.entry, self.files)
     }
@@ -401,6 +431,59 @@ mod tests {
             Err(Problem::Refused(words)) => words,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_design_that_grew_too_large_is_refused_and_not_emptied() {
+        for kind in [Kind::Design, Kind::Slides] {
+            let line = format!("{{\"frames\": [], \"notes\": \"{}\"}}", "a".repeat(BYTES));
+            let files = Files::from([(DESIGN_FILE.to_owned(), line.into_bytes())]);
+            assert!(Payload::drawn(files, kind).is_err());
+        }
+    }
+
+    #[test]
+    fn slides_stand_in_the_order_of_their_names_and_are_always_slides() {
+        let page = b"<h1>One</h1>".to_vec();
+        let settled = |kind, files: &[(&str, &[u8])]| {
+            let files = files
+                .iter()
+                .map(|(name, data)| ((*name).to_owned(), data.to_vec()));
+            let payload = Payload::design(files.collect(), kind, false).unwrap();
+            let design = Design::read(&payload.files()[DESIGN_FILE]);
+            assert_eq!(design.is_slides, kind == Kind::Slides);
+            design
+        };
+        let names = |design: &Design| {
+            let names = design.frames.iter().map(|frame| frame.file.clone());
+            names.collect::<Vec<_>>()
+        };
+        let plain = ["slide-10.html", "slide-2.html", "slide-1.html"].map(|name| (name, &*page));
+        let plain = settled(Kind::Slides, &plain);
+        assert_eq!(
+            names(&plain),
+            ["slide-1.html", "slide-2.html", "slide-10.html"]
+        );
+        // An agent that wrote it like a design, with places and sizes, still made slides.
+        let given = br#"{"frames":[{"file":"b.html","width":390,"x":900},{"file":"a.html"}],"notes":[{"x":1,"y":1,"text":"Hi"}]}"#;
+        let pages = [
+            ("a.html", &*page),
+            ("b.html", &*page),
+            (DESIGN_FILE, &given[..]),
+        ];
+        let given = settled(Kind::Slides, &pages);
+        assert_eq!(names(&given), ["b.html", "a.html"]);
+        for frame in &given.frames {
+            assert_eq!((frame.width, frame.height), (1_280., Some(720.)));
+        }
+        assert!(given.notes.is_empty());
+        // And a design isn't slides, whatever its file says.
+        let not = br#"{"slides":true,"frames":[{"file":"a.html"}]}"#;
+        settled(Kind::Design, &[("a.html", &*page), (DESIGN_FILE, &not[..])]);
+
+        let one = Payload::from_content("<h1>One</h1>", Kind::Slides).unwrap();
+        let files: Vec<_> = one.files().keys().map(String::as_str).collect();
+        assert_eq!(files, [DESIGN_FILE, "slide-1.html"]);
     }
 
     #[test]

@@ -263,7 +263,12 @@ mod tests {
     fn shelf() -> Shelf {
         let folder = tempfile::tempdir().unwrap();
         let mut all = Artifacts::open(&folder.path().join("a.db")).unwrap();
-        let payload = Payload::design(files(&[("a.html", "A"), ("b.html", "B")]), false).unwrap();
+        let payload = Payload::design(
+            files(&[("a.html", "A"), ("b.html", "B")]),
+            Kind::Design,
+            false,
+        )
+        .unwrap();
         all.create(SHOP, "Shop", "", &payload, &agent(1, 0), 0)
             .unwrap();
         Shelf {
@@ -455,7 +460,7 @@ mod tests {
         shelf.gives(&by, Some("b.html"), "<p>Its", 7).unwrap();
         assert_eq!(shelf.page("a.html"), "Mine");
         // All of it: not before it read that.
-        let whole = Payload::design(files(&[("a.html", "Its")]), false).unwrap();
+        let whole = Payload::design(files(&[("a.html", "Its")]), Kind::Design, false).unwrap();
         assert!(shelf.updates(&by, &whole, None, 8).is_err());
         shelf.reads(&by, "a.html");
         shelf.updates(&by, &whole, None, 8).unwrap();
@@ -496,7 +501,7 @@ mod tests {
             .all
             .draw(SHOP, &drawn, 1, Some(&design), None, 10)
             .unwrap();
-        let whole = Payload::design(files(&[("a.html", "Its")]), false).unwrap();
+        let whole = Payload::design(files(&[("a.html", "Its")]), Kind::Design, false).unwrap();
         shelf.reads(&by, "a.html");
         assert!(shelf.updates(&by, &whole, None, 11).is_err());
         shelf.reads(&by, DESIGN_FILE);
@@ -516,7 +521,12 @@ mod tests {
             "a1 has 2 frames. Say with file which one content is for: a.html, b.html."
         );
         assert!(slip(Some("design.json")).contains("Change design.json with edit_artifact"));
-        let whole = Payload::design(files(&[("a.html", "Its"), ("b.html", "")]), false).unwrap();
+        let whole = Payload::design(
+            files(&[("a.html", "Its"), ("b.html", "")]),
+            Kind::Design,
+            false,
+        )
+        .unwrap();
         let refused = shelf.updates(&by, &whole, Some("a.html"), 6).unwrap_err();
         assert!(
             refused.words().starts_with("file is for one page"),
@@ -536,7 +546,7 @@ mod tests {
                 "design.json has no frames Aere can read.",
             ),
         ] {
-            let refused = Payload::design(given, false).unwrap_err();
+            let refused = Payload::design(given, Kind::Design, false).unwrap_err();
             assert!(refused.words().starts_with(words), "{refused}");
         }
         assert!(Payload::from_content("Hello", Kind::Design).is_err());

@@ -43,6 +43,8 @@ const CANVAS: &str = concat!(
     "\n",
     include_str!("../assets/canvas/canvas-hands.js"),
     "\n",
+    include_str!("../assets/canvas/canvas-slides.js"),
+    "\n",
     include_str!("../assets/canvas/canvas-parts.js"),
 );
 
@@ -159,18 +161,22 @@ impl Shown {
         self.kind.is_typed_in() && self.played.is_none()
     }
 
-    /// Whether it is a design on its canvas.
+    /// Whether it is a design, or slides, on its canvas.
     pub fn is_canvas(&self) -> bool {
-        self.kind == Kind::Design && self.played.is_none()
+        self.kind.is_design() && self.played.is_none()
     }
 
     /// The same design with the frame `file` as the real page it is, to be used. `None`: it is no design, or that is no page's name.
     pub fn playing(mut self, file: &str) -> Option<Self> {
-        if self.kind != Kind::Design || !is_page(file) {
+        if !self.kind.is_design() || !is_page(file) {
             return None;
         }
         self.played = Some(file.to_owned());
         Some(self)
+    }
+
+    pub fn is_played(&self) -> bool {
+        self.played.is_some()
     }
 
     /// The frame that is played at `address`: while a design is played, its pages lead from one to the next.
@@ -504,7 +510,7 @@ impl Artifacts {
                 "text/css",
                 Cow::Borrowed(include_bytes!("../assets/canvas/canvas.css")),
             )),
-            VIEW_FILE if shown.kind == Kind::Design => self.canvas_state(shown)?.map(|state| {
+            VIEW_FILE if shown.kind.is_design() => self.canvas_state(shown)?.map(|state| {
                 let html = canvas_html(&state);
                 ("text/html", shown.with_policy(html.as_bytes(), "").into())
             }),
@@ -517,7 +523,7 @@ impl Artifacts {
             }
             file if is_safe_name(file) => {
                 // (A frame of a design, played: as its dials stand.)
-                let dials = if shown.kind == Kind::Design && mime(file) == "text/html" {
+                let dials = if shown.kind.is_design() && mime(file) == "text/html" {
                     let design = stored(&shown.entry)?.unwrap_or_default();
                     Design::read(&design).dialled_html()
                 } else {
@@ -1145,7 +1151,7 @@ mod tests {
             ("one.css", "a{}"),
         ];
         let files = files.map(|(name, data)| (name.to_owned(), data.as_bytes().to_vec()));
-        let payload = crate::Payload::design(files.into(), false).unwrap();
+        let payload = crate::Payload::design(files.into(), Kind::Design, false).unwrap();
         let id = Uuid::from_u128(2);
         all.create(id, "Shop", "", &payload, &by, 1).unwrap();
         let shown = all.show(id, 1, Origin::Web).unwrap().unwrap();

@@ -429,6 +429,7 @@ impl Core {
             | Request::BuildDesign { .. }
             | Request::AskAboutArtifact { .. }
             | Request::ArtifactAt { .. }
+            | Request::ArtifactTakesPress { .. }
             | Request::ArtifactPins { .. }
             | Request::AddArtifactComment { .. }
             | Request::EditArtifactComment { .. }

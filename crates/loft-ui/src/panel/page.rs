@@ -315,6 +315,9 @@ pub struct PageView {
     _left: Option<Subscription>,
     /// As wide as it is laid out, if not as wide as the place it is drawn in.
     width: Option<u32>,
+    /// It is a slide that is shown to a room: always of one size, and drawn as
+    /// large as its place is.
+    is_stage: bool,
     /// How an artifact was last asked for: in the dark or not.
     asked_dark: bool,
     /// When its page was opened last.
@@ -387,12 +390,13 @@ impl PageView {
             }),
             // The view going away stops watching the page. It doesn't close
             // browser tabs (the web client, an agent, or another window may be
-            // using them), but a file preview belongs only to this viewer.
+            // using them), but a file preview belongs only to this viewer, and
+            // so does a design's page that is played.
             cx.on_release(|this, cx| {
                 if let Some(info) = this.info.take() {
                     this.store
                         .update(cx, |store, _| store.forget_page(&info.id));
-                    if this.file.is_some()
+                    if (this.file.is_some() || this.is_played())
                         && let Some(client) = this.store.read(cx).client()
                     {
                         let sent = client.request(Request::PageClose { id: info.id });
@@ -444,6 +448,7 @@ impl PageView {
             artifact: None,
             _left: None,
             width: None,
+            is_stage: false,
             asked_dark: false,
             opened: None,
             ends: 0,
@@ -517,6 +522,15 @@ impl PageView {
         this
     }
 
+    /// How large a slide is, in its own pixels.
+    pub(crate) const STAGE: (u32, u32) = (1_280, 720);
+
+    /// It is laid out as large as a slide, whatever the place it is drawn in
+    /// (which has the same shape).
+    pub(crate) fn is_stage(&mut self) {
+        self.is_stage = true;
+    }
+
     /// How wide it is laid out. `None`: as wide as it is drawn.
     pub(crate) fn set_width(&mut self, width: Option<u32>, cx: &mut Context<Self>) {
         if self.width != width {
@@ -533,6 +547,11 @@ impl PageView {
     /// It has something to show, or says why not.
     pub(crate) fn is_settled(&self) -> bool {
         self.picture.is_some() || self.note.is_some()
+    }
+
+    /// The engine hasn't said yet whether there is a page.
+    pub(crate) fn is_on_its_way(&self) -> bool {
+        self.info.is_none() && self.note.is_none()
     }
 
     pub(crate) fn id(&self) -> Option<&PageId> {
@@ -847,6 +866,11 @@ impl PageView {
         if self.view.is_some() {
             return (w >= 1.).then(|| (w.round() as u32, 0, window.scale_factor().clamp(1., 2.)));
         }
+        if self.is_stage {
+            let (width, height) = Self::STAGE;
+            let scale = (window.scale_factor() * w / width as f32).clamp(1., 3.);
+            return (w >= 1.).then_some((width, height, scale));
+        }
         if let Some(width) = self.width.filter(|_| w >= 1. && h >= 1.) {
             return Some(laid_out(width, (w, h), window.scale_factor()));
         }
@@ -956,6 +980,23 @@ impl PageView {
         }
     }
 
+    /// A page of a design, or a slide, that is played: this view's own.
+    fn is_played(&self) -> bool {
+        (self.artifact.as_ref()).is_some_and(|(_, shown)| shown.play.is_some())
+    }
+
+    /// The page it has is over: it opens another.
+    fn lets_go(&mut self, cx: &mut Context<Self>) {
+        if let Some(info) = self.info.take() {
+            (self.store).update(cx, |store, _| store.forget_page(&info.id));
+            self.send(Request::PageClose { id: info.id }, cx);
+        }
+        self.asked = None;
+        self.held = PageButton::None;
+        self.keys_down.clear();
+        cx.notify();
+    }
+
     /// The app got dark or light: so does the artifact, on the page it has.
     fn follow_dark(&mut self, cx: &mut Context<Self>) {
         if let Some(size) = self.asked
@@ -963,6 +1004,10 @@ impl PageView {
             && self.info.is_some()
             && self.asked_dark != Palette::of(cx).dark
         {
+            // (One that is played would begin anew: it keeps the look it began with.)
+            if self.is_played() {
+                return;
+            }
             let open = self.artifact_open(size, cx);
             self.send(open, cx);
         }
@@ -1088,6 +1133,11 @@ impl PageView {
                     }
                     if gone.get_or_insert_with(Instant::now).elapsed() < VIEW_UNSEEN {
                         return false;
+                    }
+                    // (Nobody finds one again that is played.)
+                    if this.is_played() {
+                        this.lets_go(cx);
+                        return true;
                     }
                     let id = info.id.clone();
                     this.store.update(cx, |store, _| store.forget_page(&id));
@@ -1283,6 +1333,9 @@ impl PageView {
         let bounds = self.bounds.get()?;
         let info = self.info.as_ref()?;
         let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if self.is_stage {
+            return Some((bounds, w / Self::STAGE.0 as f32));
+        }
         let fit = fit_page(
             (w, h),
             (info.width as f32, info.height as f32),
@@ -1471,8 +1524,7 @@ impl PageView {
         }
         self.claim(window, cx);
         let keystroke = &event.keystroke;
-        let is_played = (self.artifact.as_ref()).is_some_and(|(_, shown)| shown.play.is_some());
-        if is_played && keystroke.key == "escape" && !keystroke.modifiers.modified() {
+        if self.is_played() && keystroke.key == "escape" && !keystroke.modifiers.modified() {
             cx.stop_propagation();
             return cx.emit(PageEvent::Escape);
         }

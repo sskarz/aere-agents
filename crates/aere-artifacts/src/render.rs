@@ -69,7 +69,7 @@ pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
     let text = &*text;
     match kind {
         // (A design's is `canvas_html`.)
-        Kind::Page | Kind::Design => text.to_owned(),
+        Kind::Page | Kind::Design | Kind::Slides => text.to_owned(),
         Kind::Doc => {
             let blocks = doc_html(text);
             // (Its script does nothing until the engine says that the document may be typed in.)

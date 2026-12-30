@@ -42,6 +42,7 @@ mod problem;
 mod reach;
 mod render;
 mod serve;
+mod slides_file;
 mod store;
 mod svg;
 mod words;
@@ -54,7 +55,7 @@ pub use artifacts::{
 };
 pub use comments::{Anchor, Comment, CommentState, Update, clean_body, message, message_header};
 pub use design::{
-    DESIGN_FILE, Design, Dial, DialKind, Drawn, Frame, Line, Note, is_page, loose_ends,
+    DESIGN_FILE, Design, Dial, DialKind, Drawn, Frame, Line, Note, SLIDE, is_page, loose_ends,
 };
 pub use edit::{Edit, apply};
 pub use export::{
@@ -71,4 +72,5 @@ pub use serve::{
     MERMAID_FILE, Origin, Response, SCRIPT_FILE, Served, Shown, VIEW_FILE, eyes_script,
     from_canvas, guard_script, opens_outside, webkit_rules,
 };
+pub use slides_file::{SLIDE_WORDS, Slide, Words, power_point};
 pub use store::Artifacts;

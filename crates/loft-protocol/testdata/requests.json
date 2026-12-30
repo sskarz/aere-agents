@@ -101,6 +101,7 @@
     {"op": "ask_about_artifact", "artifact_id": "none", "text": "x"},
     {"op": "artifact_at", "id": "none", "x": 1, "y": 1},
     {"op": "artifact_pins", "id": "none"},
+    {"op": "artifact_takes_press", "id": "none", "x": 1.0, "y": 1.0},
     {"op": "add_artifact_comment", "artifact_id": "none", "version": 1, "anchor": {}, "body": "x"},
     {"op": "edit_artifact_comment", "artifact_id": "none", "comment_id": "none", "body": "x"},
     {"op": "remove_artifact_comments", "artifact_id": "none", "comment_ids": ["none"]},

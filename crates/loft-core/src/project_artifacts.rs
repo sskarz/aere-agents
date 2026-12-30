@@ -371,6 +371,7 @@ pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
     match kind {
         Kind::Page => ArtifactKind::Page,
         Kind::Design => ArtifactKind::Design,
+        Kind::Slides => ArtifactKind::Slides,
         Kind::Doc => ArtifactKind::Doc,
         Kind::Diagram => ArtifactKind::Diagram,
         Kind::Image => ArtifactKind::Image,
@@ -381,6 +382,7 @@ fn from_tool(kind: ToolKind) -> Kind {
     match kind {
         ToolKind::Page => Kind::Page,
         ToolKind::Design => Kind::Design,
+        ToolKind::Slides => Kind::Slides,
         ToolKind::Doc => Kind::Doc,
         ToolKind::Diagram => Kind::Diagram,
         ToolKind::Image => Kind::Image,
@@ -391,6 +393,7 @@ fn to_tool(kind: Kind) -> ToolKind {
     match kind {
         Kind::Page => ToolKind::Page,
         Kind::Design => ToolKind::Design,
+        Kind::Slides => ToolKind::Slides,
         Kind::Doc => ToolKind::Doc,
         Kind::Diagram => ToolKind::Diagram,
         Kind::Image => ToolKind::Image,
@@ -409,6 +412,7 @@ fn format_of(format: Format) -> ArtifactFormat {
         Format::Png => ArtifactFormat::Png,
         Format::Frames => ArtifactFormat::Frames,
         Format::Zip => ArtifactFormat::Zip,
+        Format::PowerPoint => ArtifactFormat::PowerPoint,
     }
 }
 
@@ -669,7 +673,7 @@ fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Res
         } => {
             let payload = files.ok_or_else(|| Problem::Failed("It has no files.".into()))?;
             let new = all.create(Uuid::new_v4(), &title, &summary, &payload, &by.maker, now)?;
-            let is_design = new.kind == Kind::Design;
+            let is_design = new.kind.is_design();
             let told = as_told(&new, 1, Some(payload.bytes() as u64));
             let in_project = by.maker.place != Place::Chats;
             Ok(Made {
@@ -1818,7 +1822,7 @@ impl Core {
         frame: Option<&str>,
     ) -> CoreResult<Response> {
         let (artifact, version) = self.settled(id, version).await?;
-        if artifact.kind == Kind::Design {
+        if artifact.kind.is_design() {
             let _one_at_a_time = self.shelf.saving.lock().await;
             let png = self.frame_picture(&artifact, version, frame).await?;
             let png = self.on_picture(move || to_copy(&png)).await;
@@ -1868,7 +1872,7 @@ impl Core {
         let payload = self.for_person(move |all| all.payload(of, version)).await?;
         // Its own form is the first. (A design is its pages.)
         let mut form = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
-        form.retain(|form| kind != Kind::Design || *form == Format::Folder);
+        form.retain(|form| !kind.is_design() || *form == Format::Folder);
         let form = *form.first().ok_or_else(isnt_there)?;
         let name = match form {
             Format::Folder => aere_artifacts::folder_name(&artifact.title),
@@ -1933,14 +1937,14 @@ impl Core {
         }
         let mut folder = None;
         let drawing = match format {
-            _ if kind == Kind::Design => None,
+            _ if kind.is_design() => None,
             ArtifactFormat::Pdf => Some(Drawing::Pdf),
             ArtifactFormat::Png if kind != Kind::Image => Some(Drawing::Png),
             _ => None,
         };
         let payload = Arc::new(payload);
         let drawn = match drawing {
-            None if kind == Kind::Design => {
+            None if kind.is_design() => {
                 let _one_at_a_time = self.shelf.saving.lock().await;
                 match self.design_as(&artifact, version, format, frame).await? {
                     Some(DesignFile::One(file)) => Some(file),
@@ -2022,6 +2026,19 @@ impl Core {
                 rects,
             }),
         })
+    }
+
+    pub(crate) async fn artifact_takes_press(
+        &self,
+        id: &PageId,
+        (x, y): (f64, f64),
+    ) -> CoreResult<Response> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "That is no point."));
+        }
+        self.pages.artifact_shown(id)?;
+        let is_it = self.pages.artifact_takes_press(id, (x, y)).await?;
+        Ok(Response::TakesPress { is_it })
     }
 
     pub(crate) async fn artifact_pins(&self, id: &PageId) -> CoreResult<Response> {
@@ -2150,7 +2167,7 @@ impl Core {
         let chat = self.hears_of(&artifact, to)?;
         self.check_thread_goes_on(&chat.id)?;
         let (label, chat_id) = (label(&chat), uuid(chat.id.as_str())?);
-        if artifact.kind == Kind::Design {
+        if artifact.kind.is_design() {
             let (of, wanted) = (artifact.id, wanted.clone());
             let its = self.for_person(move |all| {
                 let mut its = all.comments(of)?;

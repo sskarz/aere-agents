@@ -9,6 +9,7 @@
 //! Names and words that it says are an agent's: shown as text on a line.
 
 use super::artifact::{ArtifactView, WIDTHS, acts};
+use super::present::{self, Presenter, Slides};
 use crate::buttons::{self, Tip as _};
 use crate::command_text::words_on_a_line;
 use crate::press::ClaimsPress as _;
@@ -20,9 +21,9 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, px,
+    AnyElement, AnyWindowHandle, App, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, px,
 };
 use loft_protocol::{
     ArtifactComment, ArtifactCommentId, ArtifactId, ArtifactInfo, ArtifactKind, CanvasAsk,
@@ -40,6 +41,10 @@ pub(super) struct Hand {
     part: Option<DesignPart>,
     /// The next press on the canvas is where a comment goes.
     pub has_comment_tool: bool,
+    /// Slides that are shown to a room, over this very window.
+    pub presenting: Option<Entity<Presenter>>,
+    /// The window that it was drawn in last.
+    pub window: Option<AnyWindowHandle>,
 }
 
 /// What a design needs of the window that it stands in.
@@ -53,13 +58,18 @@ pub(crate) enum DesignEvent {
 impl EventEmitter<DesignEvent> for ArtifactView {}
 
 impl ArtifactView {
+    /// Slides are one, too.
     pub(super) fn is_design(&self) -> bool {
-        self.kind() == Some(ArtifactKind::Design)
+        self.kind().is_some_and(is_design)
+    }
+
+    fn is_slides(&self) -> bool {
+        self.kind() == Some(ArtifactKind::Slides)
     }
 
     /// The person changes it right where it is shown: a design, or a document they type in.
     pub(super) fn is_typed_in(&self) -> bool {
-        self.is_design() || self.kind() == Some(ArtifactKind::Doc)
+        self.kind().is_some_and(is_typed_in)
     }
 
     /// What is picked goes with the next message to the chat beside it.
@@ -138,6 +148,7 @@ impl ArtifactView {
             CanvasSaid::Picked { part } => self.hand.part = part,
             CanvasSaid::Tool { is_comment } => self.hand.has_comment_tool = is_comment,
             CanvasSaid::Escape => cx.emit(DesignEvent::Escaped),
+            CanvasSaid::Play { file, .. } if self.is_slides() => self.presents(Some(file), cx),
             CanvasSaid::Play { file, width } => self.plays(file, width, cx),
             CanvasSaid::Plays { file } => {
                 if self.hand.playing.is_some() {
@@ -236,6 +247,7 @@ impl ArtifactView {
     pub(super) fn play_button(&self, cx: &mut Context<Self>) -> Button {
         let is_playing = self.hand.playing.is_some();
         let (icon, words) = match is_playing {
+            false if self.is_slides() => (IconName::Play, "Present"),
             false => (IconName::Play, "Play"),
             true => (IconName::Frame, "Back to the design"),
         };
@@ -253,6 +265,25 @@ impl ArtifactView {
         // What was changed a moment ago is saved first, and it is the frame that is picked.
         if self.is_live() {
             return self.asks_canvas(CanvasAsk::Play, cx);
+        }
+        if self.is_slides() {
+            // From the one that its canvas is at.
+            let Some(id) = self.page().and_then(|page| page.read(cx).id().cloned()) else {
+                return self.presents(None, cx);
+            };
+            let ask = CanvasAsk::Play;
+            let (store, request) = (self.store.clone(), Request::ArtifactCanvas { id, ask });
+            request_in(&store, request, cx, |this, answer, cx| {
+                let at = match answer {
+                    Ok(Response::CanvasSaid { said }) => said.into_iter().find_map(|it| match it {
+                        CanvasSaid::Play { file, .. } => Some(file),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                this.presents(at, cx);
+            });
+            return;
         }
         let Some(version) = self.version() else {
             return;
@@ -275,6 +306,80 @@ impl ArtifactView {
             Ok(_) => {}
             Err(err) => this.fails(err.message, cx),
         });
+    }
+
+    /// The slides of the version on the screen on the whole screen, from `at`. `None`: from the first.
+    fn presents(&mut self, at: Option<String>, cx: &mut Context<Self>) {
+        // (What the person did a moment ago may have made a new version.)
+        let artifact_id = self.id.clone();
+        self.change(
+            Request::ReadArtifact { artifact_id },
+            cx,
+            |_, answer, cx| {
+                let Response::Artifact { artifact, .. } = answer else {
+                    return;
+                };
+                let latest = artifact.version;
+                // (The answer is taken in first.)
+                let me = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    _ = me.update(cx, |this, cx| this.presents_version(latest, at, cx));
+                });
+            },
+        );
+    }
+
+    fn presents_version(&mut self, latest: u32, at: Option<String>, cx: &mut Context<Self>) {
+        let version = match self.is_live() {
+            true => Some(latest),
+            false => self.version(),
+        };
+        let (Some(version), Some(window)) = (version, self.hand.window) else {
+            return;
+        };
+        let request = Request::DesignFrames {
+            artifact_id: self.id.clone(),
+            version,
+        };
+        let store = self.store.clone();
+        request_in(&store, request, cx, move |this, answer, cx| match answer {
+            Ok(Response::DesignFrames { frames }) => {
+                let files: Vec<_> = frames.into_iter().map(|frame| frame.file).collect();
+                let Some(first) = files.first() else {
+                    return this.says("There are no slides yet.".into(), cx);
+                };
+                let slides = Slides {
+                    artifact: this.id.clone(),
+                    version,
+                    at: at.filter(|at| files.contains(at)).unwrap_or(first.clone()),
+                    files,
+                };
+                let me = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    _ = window.update(cx, |_, window, cx| begins(&me, slides, window, cx));
+                });
+            }
+            Ok(_) => {}
+            Err(err) => this.fails(err.message, cx),
+        });
+    }
+
+    /// Back from the slides, at the one they ended on.
+    fn is_back(&mut self, file: String, cx: &mut Context<Self>) {
+        // (The canvas of an earlier version, too.)
+        if let Some(id) = self.page().and_then(|page| page.read(cx).id().cloned()) {
+            let ask = CanvasAsk::Slide { file };
+            let (store, request) = (self.store.clone(), Request::ArtifactCanvas { id, ask });
+            request_in(&store, request, cx, |_, _, _| {});
+        }
+        let (page, window) = (self.page().cloned(), self.hand.window);
+        if let (Some(page), Some(window)) = (page, window) {
+            cx.defer(move |cx| {
+                _ = window.update(cx, |_, window, cx| {
+                    window.focus(&gpui_kit::Focusable::focus_handle(page.read(cx), cx), cx);
+                });
+            });
+        }
     }
 
     /// The frame is laid out as the narrowest of the widths that has room for it.
@@ -306,6 +411,42 @@ impl ArtifactView {
         let picked = self.part().and_then(|part| part.file.clone());
         super::build::ask(&self.store, artifact, version, picked, window, cx);
     }
+}
+
+/// What the canvas is for.
+fn is_design(kind: ArtifactKind) -> bool {
+    matches!(kind, ArtifactKind::Design | ArtifactKind::Slides)
+}
+
+/// The person changes it right where it is shown.
+pub(super) fn is_typed_in(kind: ArtifactKind) -> bool {
+    is_design(kind) || kind == ArtifactKind::Doc
+}
+
+fn begins(view: &WeakEntity<ArtifactView>, slides: Slides, window: &mut Window, cx: &mut App) {
+    let Some(there) = view.upgrade() else {
+        return;
+    };
+    // (Pressed twice.)
+    if present::is_showing(&slides.artifact, cx) {
+        return;
+    }
+    let (store, back) = (there.read(cx).store.clone(), view.clone());
+    let done = move |file, cx: &mut App| {
+        _ = back.update(cx, |view, cx| view.is_back(file, cx));
+    };
+    let over = present::start(store, slides, done, window, cx);
+    there.update(cx, |view, cx| {
+        if let Some(over) = &over {
+            let ended = cx.subscribe(over, |view, _, _: &present::Ended, cx| {
+                view.hand.presenting = None;
+                cx.notify();
+            });
+            ended.detach();
+        }
+        view.hand.presenting = over;
+        cx.notify();
+    });
 }
 
 /// An agent reads what the person means after their words.

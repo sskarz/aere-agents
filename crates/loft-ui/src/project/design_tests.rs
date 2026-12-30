@@ -421,3 +421,159 @@ fn a_document_is_typed_in_where_it_stands(cx: &mut TestAppContext) {
     assert!(app.looks_at(2) && !app.looks_at_page("canvas"));
     assert!(!app.sees("picked part"));
 }
+
+/// Three slides, shown on the whole screen from the second.
+fn shown_slides<'a>(cx: &'a mut TestAppContext) -> (Shown<'a>, Engine) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Talk"]);
+    kept.kinds = vec!["slides"];
+    kept.frames = vec!["One", "Two", "Three"];
+    let engine = app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Talk");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    app.clicks("play");
+    app.canvas_says(CanvasSaid::Play {
+        file: "Two.html".into(),
+        width: 1280,
+    });
+    app.pictures_of("play1 Two.html");
+    (app, engine)
+}
+
+/// The one the canvas was told to go to.
+fn went_to(engine: &Engine) -> Vec<String> {
+    let asked = asked(engine).into_iter();
+    let slides = asked.filter_map(|r| match r {
+        Request::ArtifactCanvas {
+            ask: CanvasAsk::Slide { file },
+            ..
+        } => Some(file),
+        _ => None,
+    });
+    slides.collect()
+}
+
+#[gpui::test]
+fn slides_are_turned_by_keys_and_end_where_they_were(cx: &mut TestAppContext) {
+    let (mut app, engine) = shown_slides(cx);
+    assert!(app.sees("slides"));
+    asked(&engine);
+    app.cx.simulate_keystrokes("right");
+    app.draws();
+    // The one before stands until the next can be seen.
+    assert!(app.looks_at_page("play1 Two.html"));
+    app.pictures_of("play1 Three.html");
+    app.draws();
+    assert!(!app.looks_at_page("play1 Two.html"));
+    // It stays at the last, and what a clicker sends turns them, too.
+    app.cx.simulate_keystrokes("space pagedown right");
+    app.draws();
+    assert!(app.looks_at_page("play1 Three.html"));
+    app.cx.simulate_keystrokes("pageup");
+    app.draws();
+    app.pictures_of("play1 Two.html");
+    app.cx.simulate_keystrokes("home");
+    app.draws();
+    app.pictures_of("play1 One.html");
+    app.cx.simulate_keystrokes("left");
+    app.draws();
+    assert!(app.sees("slides") && app.looks_at_page("play1 One.html"));
+    assert_eq!(went_to(&engine), [""; 0]);
+    app.cx.simulate_keystrokes("end");
+    app.draws();
+    app.pictures_of("play1 Three.html");
+    app.cx.simulate_keystrokes("escape");
+    app.plays(300);
+    assert!(!app.sees("slides") && app.looks_at_page("canvas"));
+    assert_eq!(went_to(&engine), ["Three.html"]);
+}
+
+#[gpui::test]
+fn a_click_turns_a_slide_unless_it_is_the_slides_own(cx: &mut TestAppContext) {
+    let (mut app, engine) = shown_slides(cx);
+    engine.borrow_mut().takes_presses = true;
+    app.clicks("slides");
+    app.plays(300);
+    assert!(app.looks_at_page("play1 Two.html") && !app.looks_at_page("play1 Three.html"));
+    // It is a link to another, which is the last.
+    let file = "Three.html".into();
+    app.says_on("play1 Two.html", CanvasSaid::Plays { file });
+    engine.borrow_mut().takes_presses = false;
+    app.clicks("slides");
+    app.plays(300);
+    assert!(app.looks_at_page("play1 Two.html") && !app.looks_at_page("play1 Three.html"));
+    app.cx.simulate_keystrokes("home");
+    app.draws();
+    app.pictures_of("play1 One.html");
+    app.clicks("slides");
+    app.plays(300);
+    app.pictures_of("play1 Two.html");
+    assert!(app.sees("slides") && !app.looks_at_page("play1 One.html"));
+}
+
+#[gpui::test]
+fn slides_have_no_house_style_and_nothing_to_build(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut kept = artifacts(&["Talk"]);
+    kept.kinds = vec!["slides"];
+    let engine = app.has_made(kept);
+    app.shows_all_artifacts();
+    app.clicks("artifact Talk");
+    app.pictures_of("canvas");
+    app.plays(1_000);
+    assert!(!app.sees("build"));
+    // None is there yet.
+    app.canvas_says(CanvasSaid::Play {
+        file: "One.html".into(),
+        width: 1280,
+    });
+    app.plays(300);
+    assert!(!app.sees("slides"));
+    assert_eq!(went_to(&engine), [""; 0]);
+}
+
+#[gpui::test]
+fn slides_that_are_passed_over_are_never_opened(cx: &mut TestAppContext) {
+    use crate::items::built;
+    let (mut app, engine) = shown_slides(cx);
+    let opened = |engine: &Engine| {
+        let asked = asked(engine).into_iter();
+        let played = asked.filter_map(|r| match r {
+            Request::ArtifactOpen { play, .. } => play,
+            _ => None,
+        });
+        played.collect::<Vec<_>>()
+    };
+    opened(&engine);
+    // Present is pressed twice.
+    app.canvas_says(CanvasSaid::Play {
+        file: "One.html".into(),
+        width: 1280,
+    });
+    app.plays(300);
+    assert_eq!(opened(&engine), [""; 0]);
+    built::is_on_its_way();
+    for key in ["home", "right", "end"] {
+        app.cx.simulate_keystrokes(key);
+        app.draws();
+    }
+    built::arrives();
+    app.draws();
+    app.draws();
+    assert_eq!(opened(&engine), ["One.html", "Three.html"]);
+    app.pictures_of("play1 Three.html");
+    // It ends while one is on its way: nobody else would close that.
+    built::is_on_its_way();
+    app.cx.simulate_keystrokes("home");
+    app.draws();
+    app.cx.simulate_keystrokes("escape");
+    app.plays(300);
+    assert!(!app.sees("slides"));
+    built::arrives();
+    app.draws();
+    let id = PageId("play1 One.html".into());
+    let asked = asked(&engine);
+    assert!(asked.contains(&Request::PageClose { id }), "{asked:?}");
+}

@@ -15,3 +15,10 @@ A design is a canvas with frames side by side. Each frame is an HTML page of its
   "dials": [{"id": "accent", "name": "Accent", "kind": "color", "value": "#d9482b", "options": ["#d9482b", "#2f6fde"]}, {"id": "round", "name": "Corners", "kind": "range", "value": 12, "min": 0, "max": 32, "step": 2, "unit": "px"}, {"id": "badge", "name": "Show the badge", "kind": "switch", "value": true}, {"id": "tone", "name": "Tone", "kind": "choice", "value": "calm", "options": ["calm", "loud"]}]
   Colours and ranges come to every page as CSS variables (--accent, --round), over the page's own of that name; switches and choices as attributes: html[data-badge="on"], html[data-tone="calm"].
 - list_artifacts says which design is the project's house style (its colours, letters and tone). The person picks it in a design's ··· menu.
+
+## Slides
+
+Slides are a design with a page for each slide, 1280 by 720. What doesn't fit is cut off.
+
+- design.json holds their order and names: {"frames": [{"name": "Start", "file": "start.html"}, {"name": "Prices", "file": "prices.html"}]}. Without it they go by file name.
+- The person presents them full screen; Aere turns them. In the PowerPoint file words in real elements stay words; words in an SVG, turned or in a gradient become part of the picture.

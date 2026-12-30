@@ -1025,6 +1025,14 @@ pub fn request_in<T: 'static>(
     cx: &mut Context<T>,
     then: impl FnOnce(&mut T, Result<Response, ErrorBody>, &mut Context<T>) + 'static,
 ) {
+    // A played page is of the one who opens it alone: nobody else would close it.
+    let is_own = matches!(body, Request::ArtifactOpen { play: Some(_), .. });
+    let own = move |result: &Result<Response, ErrorBody>| match result {
+        Ok(Response::Page { page }) if is_own => Some(Request::PageClose {
+            id: page.id.clone(),
+        }),
+        _ => None,
+    };
     #[cfg(all(test, feature = "test-support"))]
     {
         crate::items::built::send(&body);
@@ -1033,14 +1041,19 @@ pub fn request_in<T: 'static>(
             let held = crate::items::built::held();
             cx.spawn(async move |this: WeakEntity<T>, cx: &mut AsyncApp| {
                 held.await;
-                let _ = this.update(cx, |this, cx| then(this, result, cx));
+                let own = own(&result);
+                let there = this.update(cx, |this, cx| then(this, result, cx));
+                if let Some(close) = own.filter(|_| there.is_err()) {
+                    _ = engine(&close);
+                }
             })
             .detach();
             return;
         }
     }
+    let client = store.read(cx).client.clone();
     let fut: std::pin::Pin<Box<dyn Future<Output = Result<Response, ErrorBody>>>> =
-        match store.read(cx).client.clone() {
+        match client.clone() {
             Some(client) => Box::pin(client.request(body)),
             None => Box::pin(async {
                 Err(ErrorBody::new(
@@ -1051,7 +1064,11 @@ pub fn request_in<T: 'static>(
         };
     cx.spawn(async move |this: WeakEntity<T>, cx: &mut AsyncApp| {
         let result = fut.await;
-        let _ = this.update(cx, |this, cx| then(this, result, cx));
+        let own = own(&result);
+        let there = this.update(cx, |this, cx| then(this, result, cx));
+        if let (Some(close), Some(client)) = (own.filter(|_| there.is_err()), client) {
+            _ = client.request(close).await;
+        }
     })
     .detach();
 }

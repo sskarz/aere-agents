@@ -16,6 +16,8 @@ pub enum ArtifactKind {
     Page,
     /// HTML frames on a canvas, which the person changes by hand.
     Design,
+    /// The same, one after another.
+    Slides,
     Doc,
     Diagram,
     Image,
@@ -97,10 +99,12 @@ pub enum ArtifactFormat {
     Image,
     Pdf,
     Png,
-    /// A PNG of each of a design's frames, in a new folder.
+    /// A PNG of each of a design's frames, or of the slides, in a new folder.
     Frames,
     /// What `Folder` has, in one file.
     Zip,
+    /// Slides', whose words can be changed there.
+    PowerPoint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,7 +195,8 @@ pub enum CanvasSaid {
     /// They pressed Escape, and the canvas had no use for it.
     Escape,
     /// They want to see this frame as the page it is
-    /// (`Request::ArtifactOpen`'s `play`).
+    /// (`Request::ArtifactOpen`'s `play`), or slides from this one on, on the
+    /// whole screen.
     Play {
         file: String,
         width: u32,
@@ -233,9 +238,13 @@ pub enum CanvasAsk {
     Zoom {
         by: i32,
     },
-    /// Play the frame that is picked, or else the first
-    /// ([`CanvasSaid::Play`]).
+    /// Play the frame that is picked, or else the first, or slides from the one
+    /// that is shown ([`CanvasSaid::Play`]).
     Play,
+    /// Show the slide with this page.
+    Slide {
+        file: String,
+    },
     Tool {
         is_comment: bool,
     },

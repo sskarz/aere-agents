@@ -1,9 +1,11 @@
 //! A design: frames, each an HTML page of its own, on one canvas. Its `design.json` says where they stand, and holds the person's notes and
 //! lines and the agent's dials. The canvas that draws it (`assets/canvas`, the same files as in Aere's Mac and iPhone apps) reads the file by
-//! the same rules; both are held to `assets/canvas/design-cases.json`.
+//! the same rules; both are held to `assets/canvas/design-cases.json`. Slides are a design too, whose frames are all alike and stand in their
+//! order.
 //!
 //! An agent writes `design.json`, so nothing in it is trusted: [`Design::read`] keeps only what can be drawn, and never fails.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use icu_properties::props::GeneralCategory;
@@ -16,6 +18,8 @@ pub const DESIGN_FILE: &str = "design.json";
 const GAP: f64 = 96.0;
 /// As wide as a page is that doesn't say.
 pub(crate) const WIDE: f64 = 1_280.0;
+/// How wide and high every slide is.
+pub const SLIDE: (f64, f64) = (1_280.0, 720.0);
 
 const FRAMES: usize = 40;
 const NOTES: usize = 100;
@@ -94,6 +98,8 @@ pub enum DialKind {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Design {
+    /// Its frames are slides: all alike, one after the other. Whether they are is the artifact's kind, whatever a file says.
+    pub is_slides: bool,
     pub frames: Vec<Frame>,
     pub notes: Vec<Note>,
     pub lines: Vec<Line>,
@@ -136,7 +142,10 @@ impl Design {
     }
 
     fn from_raw(raw: &Item) -> Self {
-        let mut design = Self::default();
+        let mut design = Self {
+            is_slides: raw.get("slides") == Some(&Value::Bool(true)),
+            ..Self::default()
+        };
         let mut taken = HashSet::new();
         let mut files = HashSet::new();
         let mut right = 0.0;
@@ -170,7 +179,10 @@ impl Design {
                 height,
             });
         }
-        for item in items(raw.get("notes"), NOTES) {
+        design.line_up();
+        // (Slides have no notes and no lines.)
+        let beside = |name| raw.get(name).filter(|_| !design.is_slides);
+        for item in items(beside("notes"), NOTES) {
             let at = |key| whole(number(item, key, -PLACE, PLACE).unwrap_or(0.0));
             design.notes.push(Note {
                 id: free(&given_id(item).unwrap_or_else(|| "note".into()), &mut taken),
@@ -181,7 +193,7 @@ impl Design {
                 text: cut(text(item, "text").unwrap_or_default(), WORDS).to_owned(),
             });
         }
-        for item in items(raw.get("lines"), LINES) {
+        for item in items(beside("lines"), LINES) {
             let Some(Value::Array(given)) = item.get("points") else {
                 continue;
             };
@@ -214,6 +226,30 @@ impl Design {
         design
     }
 
+    /// What `files` hold, as what the artifact is.
+    pub(crate) fn of_kind(files: &Files, is_slides: bool) -> Self {
+        let mut design = Self::of(files);
+        if design.is_slides != is_slides {
+            design.is_slides = is_slides;
+            // (Slides have less, and stand elsewhere.)
+            design = Self::read(&design.write());
+        }
+        design
+    }
+
+    /// Slides stand in their order.
+    fn line_up(&mut self) {
+        if !self.is_slides {
+            return;
+        }
+        let mut x = 0.0;
+        for frame in &mut self.frames {
+            (frame.width, frame.height) = (SLIDE.0, Some(SLIDE.1));
+            (frame.x, frame.y) = (x, 0.0);
+            x += SLIDE.0 + GAP;
+        }
+    }
+
     // Writing.
 
     /// As the canvas writes it: one thing to a line.
@@ -234,10 +270,11 @@ impl Design {
                 .collect();
             format!("  \"{name}\": [\n{}\n  ]", items.join(",\n"))
         };
-        let parts: Vec<_> = (self.fields().into_iter())
+        let slides = self.is_slides.then(|| "  \"slides\": true".to_owned());
+        let parts = (self.fields().into_iter())
             .filter(|(name, items)| *name == "frames" || !items.is_empty())
-            .map(part)
-            .collect();
+            .map(part);
+        let parts: Vec<_> = slides.into_iter().chain(parts).collect();
         format!("{{\n{}\n}}\n", parts.join(",\n")).into_bytes()
     }
 
@@ -247,10 +284,15 @@ impl Design {
                 ("id", Value::from(frame.id.as_str())),
                 ("name", frame.name.as_str().into()),
                 ("file", frame.file.as_str().into()),
+            ];
+            if self.is_slides {
+                return fields;
+            }
+            fields.extend([
                 ("width", written(frame.width)),
                 ("x", written(frame.x)),
                 ("y", written(frame.y)),
-            ];
+            ]);
             fields.extend(frame.height.map(|height| ("height", written(height))));
             fields
         };
@@ -317,14 +359,21 @@ impl Design {
 
     // Changing.
 
-    /// The files of a design made of one page.
-    pub(crate) fn of_page(page: Vec<u8>) -> Files {
-        const FILE: &str = "page.html";
-        let mut design = Self::default();
-        design.add(FILE, width_of(&page).unwrap_or(WIDE));
+    /// The files of a design, or of slides, made of one page.
+    pub(crate) fn of_page(page: Vec<u8>, is_slides: bool) -> Files {
+        let file = if is_slides {
+            "slide-1.html"
+        } else {
+            "page.html"
+        };
+        let mut design = Self {
+            is_slides,
+            ..Self::default()
+        };
+        design.add(file, width_of(&page).unwrap_or(WIDE));
         BTreeMap::from([
             (DESIGN_FILE.to_owned(), design.write()),
-            (FILE.to_owned(), page),
+            (file.to_owned(), page),
         ])
     }
 
@@ -352,10 +401,12 @@ impl Design {
                 .unwrap_or(0.0),
             height: None,
         });
+        self.line_up();
         true
     }
 
-    /// Pages that came without a `design.json`: side by side, the one people begin with first, each as wide as it says it is made for.
+    /// Pages that came without a `design.json`: side by side, the one people begin with first (slide 2 before slide 10), each as wide as it says it is
+    /// made for.
     pub(crate) fn add_pages(&mut self, files: &Files) {
         const STARTS: [&str; 5] = ["index", "home", "start", "main", "welcome"];
         let rank = |file: &str| {
@@ -366,7 +417,7 @@ impl Design {
                 .unwrap_or(STARTS.len())
         };
         let mut pages: Vec<_> = files.keys().filter(|file| !file.contains('/')).collect();
-        pages.sort_by_key(|file| (rank(file), file.as_str()));
+        pages.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| by_number(a, b)));
         for file in pages {
             self.add(file, width_of(&files[file]).unwrap_or(WIDE));
         }
@@ -470,7 +521,43 @@ impl Design {
                 .collect();
             raw.insert(name.to_owned(), Value::Array(all));
         }
-        Self::from_raw(&raw)
+        // (Which of the two they are doesn't change: that is the artifact's kind.)
+        raw.insert("slides".to_owned(), mine.is_slides.into());
+        let mut result = Self::from_raw(&raw);
+        if mine.is_slides {
+            result.sort(base, mine, &theirs);
+        }
+        result
+    }
+
+    /// Slides in the person's order if they moved any, else in the other's. One that only the other has comes after the slide it stood after.
+    fn sort(&mut self, base: &Self, mine: &Self, theirs: &Self) {
+        let ids =
+            |of: &Self| -> Vec<String> { of.frames.iter().map(|one| one.id.clone()).collect() };
+        let (old, own, new) = (ids(base), ids(mine), ids(theirs));
+        let of_both = |all: &[String], other: &[String]| -> Vec<String> {
+            all.iter()
+                .filter(|id| other.contains(id))
+                .cloned()
+                .collect()
+        };
+        let is_moved = of_both(&own, &old) != of_both(&old, &own);
+        let (mut order, other) = if is_moved { (own, new) } else { (new, own) };
+        for (at, id) in other.iter().enumerate() {
+            if !order.contains(id) {
+                let before = at
+                    .checked_sub(1)
+                    .and_then(|at| order.iter().position(|one| *one == other[at]));
+                order.insert(before.map_or(0, |at| at + 1), id.clone());
+            }
+        }
+        (self.frames).sort_by_key(|frame| {
+            order
+                .iter()
+                .position(|id| *id == frame.id)
+                .unwrap_or(usize::MAX)
+        });
+        self.line_up();
     }
 
     /// Both added something since `base` and called it the same ("note"): these are two things, and this one's gets another id.
@@ -803,6 +890,34 @@ fn plain_name(file: &str) -> &str {
     last.rsplit_once('.').map_or(last, |(plain, _)| plain)
 }
 
+/// "slide-2.html" before "slide-10.html".
+fn by_number(a: &str, b: &str) -> Ordering {
+    let (mut one, mut two) = (a, b);
+    let digits = |of: &str| of.bytes().take_while(u8::is_ascii_digit).count();
+    loop {
+        let (first, second) = (one.chars().next(), two.chars().next());
+        let (Some(first), Some(second)) = (first, second) else {
+            // (As they are written, where they count the same: "1" and "01".)
+            return first.cmp(&second).then_with(|| a.cmp(b));
+        };
+        let (left, right) = (digits(one), digits(two));
+        let order = if left > 0 && right > 0 {
+            let (x, y) = (
+                one[..left].trim_start_matches('0'),
+                two[..right].trim_start_matches('0'),
+            );
+            (one, two) = (&one[left..], &two[right..]);
+            x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+        } else {
+            (one, two) = (&one[first.len_utf8()..], &two[second.len_utf8()..]);
+            first.cmp(&second)
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+}
+
 fn id_from(plain: &str) -> String {
     let mut id = String::new();
     for c in plain.to_lowercase().chars() {
@@ -1103,5 +1218,47 @@ mod tests {
             "<html data-card=\"off\"><style data-aere-own>:root:root:root{--round:14px}</style>";
         assert_eq!(design.dialled_html(), html);
         assert_eq!(Design::default().dialled_html(), "");
+    }
+
+    #[test]
+    fn pages_become_slides_in_their_order() {
+        let pages = [
+            "slide-10.html",
+            "slide-2.html",
+            "b1.html",
+            "start.html",
+            "slide-02a.html",
+        ];
+        let files = pages.map(|name| (name, "<p>"));
+        let mut design = Design {
+            is_slides: true,
+            ..Design::default()
+        };
+        design.add_pages(&self::files(&files));
+        let order: Vec<_> = design
+            .frames
+            .iter()
+            .map(|one| (&*one.file, one.x))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("start.html", 0.),
+                ("b1.html", 1_376.),
+                ("slide-2.html", 2_752.),
+                ("slide-02a.html", 4_128.),
+                ("slide-10.html", 5_504.)
+            ]
+        );
+        // What a file says of itself doesn't count: its artifact's kind does.
+        let files = Files::from([(DESIGN_FILE.to_owned(), design.write())]);
+        assert!(Design::of_kind(&files, true) == design);
+        let as_frames = Design::of_kind(&files, false);
+        assert!(!as_frames.is_slides && as_frames.frames.len() == 5);
+        assert!(
+            !String::from_utf8(as_frames.write())
+                .unwrap()
+                .contains("slides\"")
+        );
     }
 }

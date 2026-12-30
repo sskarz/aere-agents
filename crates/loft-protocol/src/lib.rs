@@ -1823,6 +1823,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<(f64, f64)>,
     },
+    /// Whether something at a point of an artifact's page takes a press itself:
+    /// a link, a button, a field (`Response::TakesPress`). Yes, if the page
+    /// doesn't say.
+    ArtifactTakesPress {
+        id: PageId,
+        x: f64,
+        y: f64,
+    },
     /// Where the comments on an artifact are in its page now
     /// (`Response::ArtifactPins`).
     ArtifactPins {
@@ -2386,6 +2394,9 @@ pub enum Response {
     ArtifactSpot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<ArtifactSpot>,
+    },
+    TakesPress {
+        is_it: bool,
     },
     DesignFrames {
         frames: Vec<DesignFrame>,

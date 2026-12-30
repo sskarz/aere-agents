@@ -30,6 +30,7 @@ mod plan;
 mod plugin_card;
 pub(crate) mod plugin_pictures;
 pub(crate) mod plugins;
+mod present;
 pub(crate) mod search;
 pub(crate) mod shared;
 pub(crate) mod sheet;

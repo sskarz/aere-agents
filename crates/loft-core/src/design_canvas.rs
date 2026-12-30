@@ -12,7 +12,7 @@
 //! ([`told`]): so it is known what the person saw when they changed something.
 
 use crate::{BusMsg, Core};
-use aere_artifacts::{DESIGN_FILE, Design, Drawn, Kind, Look, Maker, Origin, Part, is_page};
+use aere_artifacts::{DESIGN_FILE, Design, Drawn, Frame, Kind, Look, Maker, Origin, Part, is_page};
 use loft_protocol::{
     ArtifactCommentId, CanvasAsk, CanvasSaid, DesignPart, Event, PageAction, PageId, ThreadId,
 };
@@ -88,6 +88,7 @@ impl Canvas {
             given: canvas.given.clone(),
             artifact,
             is_doc: false,
+            is_slides: false,
             chat: None,
             page: None,
             known: None,
@@ -194,6 +195,8 @@ struct Hand {
     artifact: Uuid,
     /// It is a document, not a design.
     is_doc: bool,
+    /// Its frames are slides.
+    is_slides: bool,
     /// The one that made it.
     chat: Option<ThreadId>,
     /// `None`: its page isn't there yet.
@@ -418,9 +421,10 @@ impl Hand {
             let frame =
                 json!({ "name": fix["name"], "frameName": fix["name"], "file": fix["file"] });
             let problem = aere_artifacts::title_line(&problem);
+            let thing = if self.is_slides { "slide" } else { "frame" };
             said.push(CanvasSaid::Ask {
                 part: part(&frame),
-                text: Some(format!("Fix this frame: {problem}.")),
+                text: Some(format!("Fix this {thing}: {problem}.")),
             });
         }
         if let Some(comment) = what.get("comment") {
@@ -467,14 +471,14 @@ impl Hand {
         let id = self.artifact;
         let what = core.on_shelf(move |all| {
             let Look::Here(artifact) = all.look(id)? else {
-                return Ok((false, json!({})));
+                return Ok((Kind::Design, json!({})));
             };
             if artifact.kind == Kind::Doc {
                 let shown = all.show(id, artifact.latest, Origin::Web)?;
                 let state = shown.map(|shown| all.doc_state(&shown)).transpose()?;
                 let state = state.flatten().unwrap_or_default();
                 return Ok((
-                    true,
+                    artifact.kind,
                     json!({ "canEdit": state["canEdit"], "isTheirs": true }),
                 ));
             }
@@ -484,11 +488,11 @@ impl Hand {
                 "isTheirs": true,
                 "colours": all.house_colours(artifact.place)?,
             });
-            Ok((false, state))
+            Ok((artifact.kind, state))
         });
         let state = match what.await {
-            Ok((is_doc, state)) => {
-                self.is_doc = is_doc;
+            Ok((kind, state)) => {
+                (self.is_doc, self.is_slides) = (kind == Kind::Doc, kind == Kind::Slides);
                 state
             }
             Err(why) => return tracing::warn!(%why, "a design can't be changed"),
@@ -698,6 +702,7 @@ impl Hand {
         }
         let call = match ask {
             CanvasAsk::DropPick => "aereCanvas.dropPick()",
+            CanvasAsk::Slide { file } => return self.goes_to(core, &file).await,
             CanvasAsk::Zoom { by: 0 } => "aereCanvas.fit()",
             CanvasAsk::Zoom { by } if by > 0 => "aereCanvas.zoom(1.25)",
             CanvasAsk::Zoom { .. } => "aereCanvas.zoom(0.8)",
@@ -761,10 +766,12 @@ impl Hand {
         }
     }
 
-    /// `frame`: its id. `None`: the one that is picked.
+    /// `frame`: its id. `None`: the one that is picked, or the slide that is
+    /// shown.
     async fn settle_and_play(&mut self, core: &Arc<Core>, frame: Option<&str>) {
         let frame = match frame {
             Some(frame) => js(&frame.into()),
+            None if self.is_slides => "(aereCanvas.view().slide ?? '')".to_owned(),
             None => "((pick) => pick && ['frame', 'thing'].includes(pick.kind) ? pick.id : '')\
                      (aereCanvas.view().pick)"
                 .to_owned(),
@@ -773,15 +780,27 @@ impl Hand {
         self.call(core, call).await;
     }
 
-    /// One that isn't there: the first.
-    async fn play(&mut self, core: &Arc<Core>, frame: &str) {
+    async fn frames(&self, core: &Arc<Core>) -> Vec<Frame> {
         let id = self.artifact;
         let design = core.on_shelf(move |all| {
             let latest = all.shows(id)?.0;
             all.file(id, latest, DESIGN_FILE)
         });
-        let design = design.await.ok().flatten().unwrap_or_default();
-        let frames = Design::read(&design).frames;
+        Design::read(&design.await.ok().flatten().unwrap_or_default()).frames
+    }
+
+    /// Shows the slide that the person ended at. (One that is gone by now:
+    /// the canvas stays where it is.)
+    async fn goes_to(&self, core: &Arc<Core>, file: &str) {
+        let frames = self.frames(core).await;
+        if let Some(slide) = frames.iter().find(|one| one.file == file) {
+            self.call(core, to_slide(&slide.id)).await;
+        }
+    }
+
+    /// One that isn't there: the first.
+    async fn play(&mut self, core: &Arc<Core>, frame: &str) {
+        let frames = self.frames(core).await;
         let found = frames.iter().find(|one| one.id == frame).or(frames.first());
         if let Some(found) = found {
             self.tell(
@@ -793,6 +812,14 @@ impl Hand {
             );
         }
     }
+}
+
+/// Shows the slide with that id.
+pub(crate) fn to_slide(id: &str) -> String {
+    let id = js(&id.into());
+    format!(
+        "aereCanvas.load({{ view: {{ ...aereCanvas.view(), slide: {id}, isFitted: true }} }}); 0"
+    )
 }
 
 /// Waits until a turn of `chat`'s ended.

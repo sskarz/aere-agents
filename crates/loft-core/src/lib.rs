@@ -2986,6 +2986,9 @@ impl Core {
                     .await
             }
             Request::ArtifactAt { id, x, y, to } => self.artifact_at(&id, (x, y), to).await,
+            Request::ArtifactTakesPress { id, x, y } => {
+                self.artifact_takes_press(&id, (x, y)).await
+            }
             Request::ArtifactPins { id } => self.artifact_pins(&id).await,
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,

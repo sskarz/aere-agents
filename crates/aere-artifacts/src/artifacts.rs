@@ -779,7 +779,7 @@ impl Artifacts {
             },
         )?;
         tx.commit()?;
-        if artifact.kind == Kind::Design {
+        if artifact.kind.is_design() {
             self.hands.saved_in_turn(id, by, 1);
         }
         Ok(artifact)
@@ -802,9 +802,9 @@ impl Artifacts {
                         .map(|summary| line(summary, limits::SUMMARY_CHARACTERS)),
                     into: None,
                 };
-                if artifact.kind == Kind::Design {
+                if artifact.kind.is_design() {
                     if let Some(payload) = &change.payload
-                        && payload.kind() == Kind::Design
+                        && payload.kind() == artifact.kind
                     {
                         let payload = replaced(db, artifact, payload, change.file, by, hands)?;
                         wanted.payload = Some(payload);
@@ -822,7 +822,7 @@ impl Artifacts {
                     }
                 } else if change.file.is_some() {
                     return Err(Problem::Slip(
-                        "file is only for a design's frames. Use edit_artifact, or give the whole folder with path."
+                        "file is only for a design's frames and for slides. Use edit_artifact, or give the whole folder with path."
                             .into(),
                     ));
                 }
@@ -842,7 +842,7 @@ impl Artifacts {
         let saved = change(self, &mut hands);
         hands.joins = std::mem::take(&mut self.hands.joins);
         if let Ok(Saved::Version(new) | Saved::Joined(new)) = &saved
-            && new.kind == Kind::Design
+            && new.kind.is_design()
         {
             hands.saved_in_turn(new.id, by, new.latest);
         }
@@ -863,7 +863,7 @@ impl Artifacts {
         now: i64,
     ) -> Result<Drew, Problem> {
         let artifact = self.kept(&self.db, id)?;
-        if artifact.kind == Kind::Design && !Design::is_one(&drawn.design) {
+        if artifact.kind.is_design() && !Design::is_one(&drawn.design) {
             return Problem::refused("Aere couldn’t read what was changed.");
         }
         let person = Maker::person(&artifact);
@@ -887,7 +887,10 @@ impl Artifacts {
                 let new = if artifact.kind == Kind::Doc {
                     typed(old.clone(), &drawn.design, base)?
                 } else {
-                    Payload::drawn(Design::applying(drawn, base, old.files().clone()))?
+                    {
+                        let files = Design::applying(drawn, base, old.files().clone());
+                        Payload::drawn(files, old.kind())?
+                    }
                 };
                 changed = different(old.files(), new.files());
                 Ok(Wanted {
@@ -1323,7 +1326,7 @@ impl Wanted {
         by: &Maker,
         hands: &Hands,
     ) -> Result<(), Problem> {
-        if artifact.kind != Kind::Design {
+        if !artifact.kind.is_design() {
             return Ok(());
         }
         self.into = hands.turns_version(artifact.id, by);
@@ -1407,9 +1410,14 @@ fn replaced(
                 .map(|frame| frame.file.as_str())
                 .collect();
             return slip(format!(
-                "{} has {} frames. Say with file which one content is for: {}.",
+                "{} has {} {}. Say with file which one content is for: {}.",
                 artifact.handle(),
                 frames.len(),
+                if artifact.kind == Kind::Slides {
+                    "slides"
+                } else {
+                    "frames"
+                },
                 files.join(", ")
             ));
         }
