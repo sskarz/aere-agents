@@ -430,7 +430,11 @@ impl SettingsView {
         let top = h_flex().h(px(TOP)).flex_none().items_center();
         let top = match is_over {
             true => top.child(back).into_any_element(),
-            false => (top.id("settings-titlebar-nav").moves_window()).into_any_element(),
+            false => top
+                .id("settings-titlebar-nav")
+                .on_click(crate::workspace::titlebar_double_click)
+                .moves_window()
+                .into_any_element(),
         };
         v_flex()
             .h_full()

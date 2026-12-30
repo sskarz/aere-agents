@@ -1487,6 +1487,7 @@ impl SettingsView {
                     .flex_none()
                     .justify_center()
                     .relative()
+                    .on_click(crate::workspace::titlebar_double_click)
                     .moves_window()
                     .child(
                         column()
