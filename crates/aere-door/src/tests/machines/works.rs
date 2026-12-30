@@ -300,6 +300,7 @@ async fn a_line_that_takes_what_is_said_and_never_answers_is_given_up() {
     let mut two = Two::that_works(WorkRule::Always).await;
     let (mut ssh, _sshd) = two.talking(1).await;
     heard(&mut ssh).await;
+    two.wait(3).await;
     let on_after = async |two: &mut Two, seconds| {
         let one = &mut two.all[0];
         one.room.now.steady += Duration::from_secs(seconds);
