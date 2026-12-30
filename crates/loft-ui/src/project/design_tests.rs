@@ -515,37 +515,39 @@ fn a_click_turns_a_slide_unless_it_is_the_slides_own(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_page_that_is_no_slide_is_left_for_the_next_one(cx: &mut TestAppContext) {
+    // (It begins at the second one.)
     let (mut app, engine) = shown_slides(cx);
-    app.cx.simulate_keystrokes("right");
-    app.draws();
-    app.pictures_of("play1 Two.html");
-    let elsewhere = |app: &mut Shown| {
+    engine.borrow_mut().is_new_each_time = true;
+    let elsewhere = |app: &mut Shown, from: &str| {
         let file = "notes/more.html".into();
-        app.says_on("play1 Two.html", CanvasSaid::Plays { file });
+        app.says_on(from, CanvasSaid::Plays { file });
         app.draws();
     };
+    let turns = |app: &mut Shown, key: &str, to: &str| {
+        app.cx.simulate_keystrokes(key);
+        app.draws();
+        app.pictures_of(to);
+    };
     // Back is to the slide that led there, and on is to the one after it.
-    elsewhere(&mut app);
-    app.cx.simulate_keystrokes("left");
-    app.draws();
-    app.pictures_of("play1 Two.html");
-    assert!(!app.looks_at_page("play1 One.html"));
-    elsewhere(&mut app);
-    app.cx.simulate_keystrokes("right");
-    app.draws();
-    app.pictures_of("play1 Three.html");
+    elsewhere(&mut app, "play1 Two.html");
+    turns(&mut app, "left", "play1 Two.html 2");
+    elsewhere(&mut app, "play1 Two.html 2");
+    turns(&mut app, "right", "play1 Three.html");
     // The link comes too late: the person has turned already.
-    app.cx.simulate_keystrokes("left");
-    app.draws();
-    app.pictures_of("play1 Two.html");
+    turns(&mut app, "left", "play1 Two.html 3");
     app.cx.simulate_keystrokes("right");
-    elsewhere(&mut app);
-    app.pictures_of("play1 Three.html");
+    elsewhere(&mut app, "play1 Two.html 3");
+    app.pictures_of("play1 Three.html 2");
     app.draws();
-    app.cx.simulate_keystrokes("left");
+    turns(&mut app, "left", "play1 Two.html 4");
+    // A late link to a slide turns nothing either.
+    app.cx.simulate_keystrokes("right");
+    let file = "One.html".into();
+    app.says_on("play1 Two.html 4", CanvasSaid::Plays { file });
     app.draws();
-    app.pictures_of("play1 Two.html");
-    assert!(!app.looks_at_page("play1 Three.html"));
+    app.pictures_of("play1 Three.html 3");
+    turns(&mut app, "left", "play1 Two.html 5");
+    assert!(!app.looks_at_page("play1 One.html"));
     app.cx.simulate_keystrokes("escape");
     app.plays(300);
     assert_eq!(went_to(&engine), ["Two.html"]);

@@ -47,6 +47,9 @@ struct Kept {
     /// A design's frames, and whether it is the house style.
     frames: Vec<&'static str>,
     is_style: bool,
+    /// The slides that were played, each time, and whether the page is a new one each time, as the engine's.
+    played: Vec<String>,
+    is_new_each_time: bool,
     /// A slide has something of its own wherever it is pressed.
     takes_presses: bool,
     /// Who made its latest version, if not t1.
@@ -334,7 +337,15 @@ impl Kept {
             } => Ok(read(json!({"kind": "page", "page": {
                 "id": match (version, play) {
                     (Some(version), None) => format!("page{version}"),
-                    (Some(version), Some(file)) => format!("play{version} {file}"),
+                    (Some(version), Some(file)) => {
+                        self.played.push(file.clone());
+                        match self.played.iter().filter(|one| *one == file).count() {
+                            n if n > 1 && self.is_new_each_time => {
+                                format!("play{version} {file} {n}")
+                            }
+                            _ => format!("play{version} {file}"),
+                        }
+                    }
                     (None, _) => "canvas".into(),
                 }, "thread_id": "", "url": "", "title": "", "loading": false,
                 "can_go_back": false, "can_go_forward": false, "width": width, "height": height, "scale": 1.0,
