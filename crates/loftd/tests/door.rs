@@ -117,6 +117,7 @@ impl Env {
     }
 
     /// The machine that is open from here, once it is.
+    #[cfg(unix)]
     async fn opens(&mut self, machines: u64) -> Machine {
         let opened = async {
             loop {
