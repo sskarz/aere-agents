@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Device panel (ADR-0020): an iOS simulator or Android emulator on the
 //! daemon's computer, its screen streamed as pictures like a browser tab's
 //! (`page.rs`) and driven by sending touches, keys and buttons back. With

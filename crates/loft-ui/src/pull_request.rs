@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! How a thread's pull request is shown: a badge by its branch in the title
 //! bar, the words and colours the details card uses, and an interactive PR
 //! inspection dialog with 1-click "Fix failing checks" and "Address review

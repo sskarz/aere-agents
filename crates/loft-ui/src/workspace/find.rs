@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Find in the conversation (⌘F, Ctrl+F): a bar over the timeline that
 //! highlights what is typed in every message shown, yours and the agent's
 //! replies, and steps through them (↩ next, ⇧↩ previous, Esc closes).

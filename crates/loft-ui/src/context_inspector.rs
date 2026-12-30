@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workspace Context Inspector: browse project & global Rules (`AGENTS.md`,
 //! `CLAUDE.md`, `GEMINI.md`, `.agentloft/config.toml`), `SKILL.md` skills, and
 //! configured MCP servers (with env secret values redacted). Click any file to

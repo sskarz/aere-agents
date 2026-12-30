@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The terminal dock under the conversation (Ctrl+`), like an editor's
 //! bottom panel. Its shells live in the workbench panel's per-thread state,
 //! so one moves between the dock and the side panel without restarting.

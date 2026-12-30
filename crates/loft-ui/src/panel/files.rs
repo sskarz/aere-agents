@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! File explorer: a lazily loaded tree of the thread's working directory,
 //! rendered as a virtualized flat list.
 

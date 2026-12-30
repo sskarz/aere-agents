@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings → Shortcuts: every shortcut, its keys, and a way to change them.
 //! Click the keys, press the new ones (Esc cancels); they're saved under
 //! `[ui.keys]` in config.toml and work straight away.

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A browser tab's toolbar beyond going somewhere: a screenshot for the
 //! composer, notes for the agent, other screens, zoom and the ⋮ menu. All of
 //! it acts on the daemon's page, so whoever else shows the same tab (the

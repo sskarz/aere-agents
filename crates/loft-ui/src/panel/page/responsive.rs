@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Responsive mode: the tab shown at a size of its own rather than the
 //! panel's. A strip under the toolbar picks a screen or takes a width and
 //! height; the page sits centred with handles on its sides and corners that

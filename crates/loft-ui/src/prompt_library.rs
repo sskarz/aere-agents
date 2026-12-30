@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Reusable Prompt Library: browse, insert, create, edit, and delete saved
 //! Markdown prompt templates stored in `<project>/.agentloft/prompts/*.md`
 //! (Project scope) or `<home>/prompts/*.md` (User scope).

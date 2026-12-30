@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The thread's device floating over the conversation (ADR-0020): its live
 //! screen (touch and type in it as in the panel), moved by its bar like the
 //! mini browser, and resized from any edge or corner. The screen keeps the

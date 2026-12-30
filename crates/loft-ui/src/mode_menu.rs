@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! How much an agent may do without asking, and what its new chats start in
 //! (Settings; a chat's own list is in `model_picker.rs`). The modes are the agent's own; where it
 //! says nothing about one, Aere has a line for how much it allows.

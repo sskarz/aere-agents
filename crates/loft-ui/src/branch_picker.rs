@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Where a new worktree starts: a branch (searchable, the main branch
 //! first) and whether to take the local copy or the remote's.
 

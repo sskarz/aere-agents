@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Device panel's tools drawer (ADR-0020): the app in front, and the
 //! device's settings it takes (`DeviceSettings::supported`): appearance,
 //! text size, contrast, reduce motion, the screen reader, accessibility

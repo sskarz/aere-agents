@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A file's path in backticks, shown as a link to the file: its icon and
 //! its name, which open it in the side panel. Only a path that is a file on
 //! this machine becomes one (`open /some/file` stays code), so there is

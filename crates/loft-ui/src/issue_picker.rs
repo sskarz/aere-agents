@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! GitHub Issues kickstart picker: browse/search open GitHub issues for the
 //! active project and start a new (worktree) thread pre-loaded with the issue
 //! context and an instruction to reference `Closes #<number>` in the PR.

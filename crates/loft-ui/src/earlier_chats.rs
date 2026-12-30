@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! The clock over the chat: the agent's own earlier chats, also those from its terminal, newest first. Typing searches them, one
 //! picked goes on here, a right-click renames one or takes it off the list.
