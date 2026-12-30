@@ -786,6 +786,7 @@ fn the_person_says_on_which_machines_agents_may_work(cx: &mut TestAppContext) {
         name: id.into(),
         may: MayWork::Ask,
         is_shut,
+        is_open: false,
     };
     engine.borrow_mut().work = MachineWork {
         here: Some(MayWork::Ask),

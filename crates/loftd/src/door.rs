@@ -78,6 +78,9 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
     };
     core.always_keep_pages_from(&options.ports);
     let received = paths.received_dir();
+    let ssh = paths.private_dir().join("ssh");
+    // What an engine left that was killed.
+    std::fs::remove_dir_all(&ssh).ok();
     let env = core.clone();
     let settings = aere_door::Settings {
         machine: aere_door::Machine {
@@ -109,6 +112,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         Arc::new(OnCore {
             core: core.clone(),
             received,
+            ssh,
             pictures: SmallPictures::new(small_pictures::app()),
         }),
     )
@@ -136,7 +140,13 @@ pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {
 /// A subscriber of it: how it is now, and again whenever that changes.
 /// While `is_page`, a new device may ask to come in, and others are looked
 /// for.
-pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outbox) {
+pub(crate) async fn forward(
+    core: Arc<Core>,
+    door: Doorway,
+    is_page: bool,
+    sub_id: u64,
+    out: Outbox,
+) {
     let send = async |status: DoorStatus| {
         let snapshot = Snapshot::Door { status };
         let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
@@ -155,9 +165,19 @@ pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outb
     };
     let _looking = if is_page { door.look() } else { door.watch() };
     let mut status = door.status();
+    // (Where agents may work is asked for with each of these.)
+    let mut rules = core.machine_rules_changes();
     loop {
+        rules.mark_unchanged();
         let now = status.borrow_and_update().clone();
-        if !send(now).await || status.changed().await.is_err() {
+        if !send(now).await {
+            return;
+        }
+        let is_there = tokio::select! {
+            changed = status.changed() => changed.is_ok(),
+            changed = rules.changed(), if is_page => changed.is_ok(),
+        };
+        if !is_there {
             return;
         }
     }
@@ -405,6 +425,8 @@ struct OnCore {
     core: Arc<Core>,
     /// Where a device's files wait for their message.
     received: PathBuf,
+    /// For the keys and files of each `sshd` for another machine's agent.
+    ssh: PathBuf,
     pictures: SmallPictures,
 }
 
@@ -762,7 +784,7 @@ impl Engine for OnCore {
         &self,
         opening: WorkOpening,
     ) -> BoxFuture<'static, Result<Box<dyn Line>, BytesProblem>> {
-        machine_lines::work_here(opening).boxed()
+        machine_lines::work_here(self.core.clone(), self.ssh.clone(), opening).boxed()
     }
 
     fn shells(&self) -> Arc<dyn Shells> {

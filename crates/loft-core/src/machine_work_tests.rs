@@ -4,7 +4,7 @@ use super::*;
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{CoreOptions, McpBridge};
 use loft_harness::fake::FakeHarness;
-use loft_protocol::{Request, RequestStatus, RuntimeRequest, ThreadStatus};
+use loft_protocol::{PermissionMode, Request, RequestStatus, RuntimeRequest, ThreadStatus};
 use loft_store::Store;
 
 const MINI: &str = "bWluaS1taW5pLW1pbmktbWluaS1taW5pLW1pbmktbWk=";
@@ -25,7 +25,13 @@ impl MachineLines for Stands {
 
     fn reach<'a>(&'a self, id: &'a str) -> Soon<'a, Result<WorkHere, NoWay>> {
         let there = self.machines().into_iter().find(|one| one.id == id);
-        let work = there.and_then(|one| one.work).ok_or(NoWay::Lost);
+        let work = match there {
+            Some(MachineThere {
+                work: Some(work), ..
+            }) => Ok(work),
+            Some(MachineThere { is_here: true, .. }) => Err(NoWay::Unable),
+            _ => Err(NoWay::Lost),
+        };
         Box::pin(async move { work })
     }
 
@@ -52,6 +58,7 @@ fn there(id: &str, name: &str, rule: Rule) -> MachineThere {
     MachineThere {
         id: id.into(),
         name: name.into(),
+        is_here: true,
         work: Some(WorkHere { rule, user }),
     }
 }
@@ -179,6 +186,14 @@ impl Room {
         self.core.handle(set).await.unwrap();
     }
 
+    async fn stop(&self) {
+        let stop = Request::StopMachineWork {
+            thread_id: self.id.clone(),
+            machine: MINI.into(),
+        };
+        self.core.handle(stop).await.unwrap();
+    }
+
     fn talk(&self) -> String {
         format!("{:?}", thread_snapshot(&self.core, &self.id).2)
     }
@@ -200,12 +215,24 @@ fn told(ssh: Result<MachineRun, String>) -> String {
 #[tokio::test]
 async fn a_chat_asks_once_and_shows_where_it_works() {
     let room = Room::new().await;
+    // In every mode.
+    let mode = Request::SetPermissionMode {
+        thread_id: room.id.clone(),
+        mode: Some(PermissionMode::FullAccess),
+        agent: None,
+        id: None,
+    };
+    room.core.handle(mode).await.unwrap();
     // Two at once are one question.
     let (one, two) = (room.ssh(MINI), room.ssh(MINI));
     let card = room.asked().await;
     assert_eq!(card.title, "Let this chat work on Mac mini?");
     assert!(card.holds_no_turn(), "{card:?}");
-    assert!(card.detail.to_string().contains("npm test"), "{card:?}");
+    let says = card.detail["decision_reason"].as_str().unwrap();
+    let all = "Commands there run as you, without asking.\nThe first one: npm test";
+    assert_eq!(says, all);
+    assert_eq!(card.label(DecisionKind::AllowSession), "Always allow");
+    assert_eq!(card.label(DecisionKind::AllowOnce), "Allow in this chat");
     assert!(lock(&room.stands.opened).is_empty());
     room.answer(&card, DecisionKind::AllowOnce).await;
     let one = one.await.unwrap().unwrap();
@@ -274,11 +301,7 @@ async fn a_late_answer_is_a_message() {
     assert!(room.talk().contains(yes), "{}", room.talk());
     room.ssh(MINI).await.unwrap().unwrap();
     // The same with a no, and that message isn't one of the person's.
-    let stop = Request::StopMachineWork {
-        thread_id: room.id.clone(),
-        machine: MINI.into(),
-    };
-    room.core.handle(stop).await.unwrap();
+    room.stop().await;
     room.core.set_machine_patience(Duration::from_millis(50));
     told(room.ssh(MINI).await.unwrap());
     let card = room.asked().await;
@@ -320,6 +343,7 @@ async fn a_never_there_ends_it_and_going_away_takes_no_yes_back() {
     let room = Room::new().await;
     let run = room.allowed().await;
     let away = MachineThere {
+        is_here: false,
         work: None,
         ..there(MINI, "Mac mini", Rule::Ask)
     };
@@ -344,11 +368,7 @@ async fn stop_ends_what_runs_and_always_asks_again() {
     room.set(Some(MINI), MayWork::Always).await;
     let run = room.ssh(MINI).await.unwrap().unwrap();
     room.shows(1).await;
-    let stop = Request::StopMachineWork {
-        thread_id: room.id.clone(),
-        machine: MINI.into(),
-    };
-    room.core.handle(stop).await.unwrap();
+    room.stop().await;
     is_over(run).await;
     room.shows(0).await;
     let ssh = room.ssh(MINI);
@@ -370,6 +390,202 @@ async fn a_chat_that_is_put_away_works_nowhere() {
     is_over(run).await;
     let thread = thread_snapshot(&room.core, &room.id).0;
     assert!(thread.on_machines.is_empty(), "{thread:?}");
+    // Nor does the yes come back with it.
+    let back = Request::UnarchiveThread {
+        thread_id: room.id.clone(),
+    };
+    room.core.handle(back).await.unwrap();
+    let ssh = room.ssh(MINI);
+    room.asked().await;
+    ssh.abort();
+}
+
+#[tokio::test]
+async fn another_agent_in_the_chat_has_no_yes() {
+    let room = Room::new().await;
+    let run = room.allowed().await;
+    room.shows(1).await;
+    room.core.sites_new_agent(&room.id);
+    is_over(run).await;
+    room.shows(0).await;
+    // Nor is what the one before asked for the next one's to be answered.
+    let ssh = room.ssh(MINI);
+    room.asked().await;
+    room.core.sites_new_agent(&room.id);
+    wait_for(&room.core, &room.id, |_, _| room.open().is_empty()).await;
+    told(ssh.await.unwrap());
+    // "Stop Working There" was said of the chat.
+    room.set(Some(MINI), MayWork::Always).await;
+    room.stop().await;
+    room.core.sites_new_agent(&room.id);
+    let ssh = room.ssh(MINI);
+    room.asked().await;
+    ssh.abort();
+}
+
+#[tokio::test]
+async fn always_answers_the_other_chats_but_no_no() {
+    let room = Room::new().await;
+    let other = new_thread(&room.core, room.dir.path()).await.id;
+    let (_session, seen) = watch::channel(());
+    let pass = AgentPass::new(other.clone(), seen);
+    let theirs = || {
+        let (core, pass) = (room.core.clone(), pass.clone());
+        tokio::spawn(async move { core.work_on_machine(&pass, MINI, None).await })
+    };
+    let (ssh, waits) = (room.ssh(MINI), theirs());
+    let its = || thread_snapshot(&room.core, &other).3;
+    let is_open = |r: &RuntimeRequest| r.status == RequestStatus::Open;
+    wait_for(&room.core, &other, |_, _| its().iter().any(is_open)).await;
+    let card = room.asked().await;
+    room.answer(&card, DecisionKind::AllowSession).await;
+    ssh.await.unwrap().unwrap();
+    let run = waits.await.unwrap().unwrap();
+    wait_for(&room.core, &other, |_, _| !its().iter().any(is_open)).await;
+    // Ask again: what went by Always ends, what this chat was allowed itself goes on.
+    let own = room.ssh(MINI).await.unwrap().unwrap();
+    room.set(Some(MINI), MayWork::Ask).await;
+    is_over(run).await;
+    let goes_on = tokio::time::timeout(Duration::from_millis(100), own.stopped).await;
+    assert!(goes_on.is_err(), "it ended");
+    wait_for(&room.core, &other, |t, _| t.on_machines.is_empty()).await;
+    // A no to one chat stays one when all others may.
+    let waits = theirs();
+    wait_for(&room.core, &other, |_, _| its().iter().any(is_open)).await;
+    let request = its().into_iter().find(is_open).unwrap();
+    let no = Request::RespondRequest {
+        thread_id: other.clone(),
+        request_id: request.id,
+        decision: DecisionKind::Deny,
+        reply: None,
+    };
+    room.core.handle(no).await.unwrap();
+    assert!(told(waits.await.unwrap()).contains("said no"));
+    room.set(Some(MINI), MayWork::Always).await;
+    assert!(told(theirs().await.unwrap()).contains("said no"));
+}
+
+#[tokio::test]
+async fn a_yes_that_never_overtook_is_none() {
+    let room = Room::new().await;
+    let ssh = room.ssh(MINI);
+    let card = room.asked().await;
+    let on = card.on_machine().unwrap();
+    room.core
+        .set_machine_work(Some(MINI), MayWork::Never)
+        .unwrap();
+    let late = (room.core).machine_answered(&room.id, &on, DecisionKind::AllowSession);
+    assert!(late.unwrap().contains("let agents work"));
+    assert_eq!(room.core.machine_work().machines[0].may, MayWork::Never);
+    told(ssh.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_never_that_cant_be_kept_still_ends_it() {
+    let room = Room::new().await;
+    let run = room.allowed().await;
+    // (A folder is where the file goes.)
+    let file = room.file("private/machine-work.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    let never = || room.core.set_machine_work(Some(MINI), MayWork::Never);
+    assert!(never().is_err());
+    is_over(run).await;
+    assert!(told(room.ssh(MINI).await.unwrap()).contains("let agents work"));
+    assert!(never().is_err(), "it isn't kept yet");
+    std::fs::remove_dir_all(&file).unwrap();
+    never().unwrap();
+    let room = room.again();
+    assert_eq!(room.core.machine_work().machines[0].may, MayWork::Never);
+}
+
+#[tokio::test]
+async fn one_that_was_taken_out_begins_anew() {
+    let room = Room::new().await;
+    room.set(Some(MINI), MayWork::Always).await;
+    room.now(vec![]);
+    room.now(vec![there(MINI, "Mac mini", Rule::Ask)]);
+    let ssh = room.ssh(MINI);
+    room.asked().await;
+    // Its question goes with it.
+    room.now(vec![]);
+    wait_for(&room.core, &room.id, |_, _| room.open().is_empty()).await;
+    told(ssh.await.unwrap());
+    // But for a Never.
+    room.now(vec![there(MINI, "Mac mini", Rule::Ask)]);
+    room.set(Some(MINI), MayWork::Never).await;
+    room.now(vec![]);
+    room.now(vec![there(MINI, "Mac mini", Rule::Ask)]);
+    assert_eq!(room.core.machine_work().machines[0].may, MayWork::Never);
+}
+
+#[tokio::test]
+async fn one_that_agents_cant_work_on_isnt_away() {
+    let room = Room::new().await;
+    let without = MachineThere {
+        work: None,
+        ..there(MINI, "Mac mini", Rule::Ask)
+    };
+    room.now(vec![without]);
+    let said = told(room.ssh(MINI).await.unwrap());
+    assert!(said.contains("no ssh server"), "{said}");
+    #[cfg(unix)]
+    assert_eq!(room.core.machines_line(), None);
+}
+
+#[tokio::test]
+async fn a_browser_elsewhere_needs_a_terminal_for_a_yes() {
+    let room = Room::new().await;
+    let ssh = room.ssh(MINI);
+    let card = room.asked().await;
+    let may = |decision, allow_terminal| {
+        let answer = Request::RespondRequest {
+            thread_id: room.id.clone(),
+            request_id: card.id.clone(),
+            decision,
+            reply: None,
+        };
+        let policy = crate::RemotePolicy {
+            allow_terminal,
+            allow_browser: true,
+        };
+        room.core.check_remote(&answer, &policy).is_ok()
+    };
+    for yes in [DecisionKind::AllowOnce, DecisionKind::AllowSession] {
+        assert!(!may(yes, false) && may(yes, true), "{yes:?}");
+    }
+    assert!(may(DecisionKind::Deny, false));
+    ssh.abort();
+}
+
+/// An agent that knows a name mustn't end up on another machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_stays_its_own() {
+    let room = Room::new().await;
+    room.now(vec![there(BOOK, "Mac mini", Rule::Ask)]);
+    let config = std::fs::read_to_string(room.file("run/aere-ssh/config")).unwrap();
+    let hosts: Vec<_> = (config.lines())
+        .filter_map(|line| line.trim().strip_prefix("Host "))
+        .collect();
+    assert!(hosts.contains(&"mac-mini-2"), "{config}");
+    assert!(!hosts.contains(&"mac-mini"), "{config}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agents_are_told_of_them_last() {
+    let room = Room::new().await;
+    let line = room.core.machines_line().unwrap();
+    let told = async || {
+        let Response::Json { value } = room.core.agent_tools(&room.id).await.unwrap() else {
+            panic!()
+        };
+        value["instructions"].as_str().unwrap().to_owned()
+    };
+    assert!(told().await.ends_with(&line), "{}", told().await);
+    room.set(Some(MINI), MayWork::Never).await;
+    assert!(!told().await.contains("by ssh"), "{}", told().await);
 }
 
 /// These two don't show their model by themselves what they are told of the other machines.

@@ -47,6 +47,7 @@ impl MachineLines for Lines {
         let one = |one: &WorkThere| MachineThere {
             id: one.id.clone(),
             name: one.name.clone(),
+            is_here: one.is_here,
             work: one.work.clone(),
         };
         works.iter().map(one).collect()
@@ -56,6 +57,8 @@ impl MachineLines for Lines {
         async move {
             let door = self.door.upgrade().ok_or(NoWay::Lost)?;
             let _watching = door.watch();
+            // (Somebody may look at the machines already, and the next try be minutes away.)
+            door.tries(id);
             let mut works = self.works.clone();
             let is_said = |all: &Vec<WorkThere>| {
                 let one = all.iter().find(|one| one.id == id);
@@ -63,7 +66,7 @@ impl MachineLines for Lines {
             };
             let all = works.wait_for(is_said).await.map_err(|_| NoWay::Lost)?;
             let one = all.iter().find(|one| one.id == id).ok_or(NoWay::Lost)?;
-            one.work.clone().ok_or(NoWay::NotAllowed)
+            one.work.clone().ok_or(NoWay::Unable)
         }
         .boxed()
     }
@@ -93,10 +96,17 @@ impl MachineLines for Lines {
 
 /// One from another machine. Whoever calls it has looked at whether that may be.
 #[cfg(unix)]
-pub(crate) async fn work_here(opening: Opening) -> Result<Box<dyn Line>, BytesProblem> {
-    let started = tokio::task::spawn_blocking(move || aere_ssh::Session::start(&opening));
+pub(crate) async fn work_here(
+    core: Arc<Core>,
+    folder: std::path::PathBuf,
+    opening: Opening,
+) -> Result<Box<dyn Line>, BytesProblem> {
+    let started = tokio::task::spawn_blocking(move || {
+        loft_config::private_dir(&folder)?;
+        aere_ssh::Session::start(&opening, &folder)
+    });
     match started.await {
-        Ok(Ok(session)) => Ok(Box::new(session.serve(PATIENCE))),
+        Ok(Ok(session)) => Ok(Box::new(session.serve(PATIENCE, core.works_here()))),
         Ok(Err(err)) => {
             tracing::warn!(%err, "no sshd for another machine");
             Err(BytesProblem::Refused)
@@ -106,6 +116,10 @@ pub(crate) async fn work_here(opening: Opening) -> Result<Box<dyn Line>, BytesPr
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn work_here(_: Opening) -> Result<Box<dyn Line>, BytesProblem> {
+pub(crate) async fn work_here(
+    _: Arc<Core>,
+    _: std::path::PathBuf,
+    _: Opening,
+) -> Result<Box<dyn Line>, BytesProblem> {
     Err(BytesProblem::Refused)
 }

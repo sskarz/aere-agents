@@ -2634,9 +2634,11 @@ impl Host {
                 let mut all = thread.on_machines.iter();
                 all.find(|on| machine_id(&on.id) == machine)
             });
-            // It has stopped already.
             let Some(on) = on else {
-                return self.finish(device, &press.id, None, now);
+                // It has stopped already, unless it isn't known yet what there is.
+                let is_known = self.state == Follow::Here;
+                let problem = (!is_known).then(|| "That machine is busy. Try again.".into());
+                return self.finish(device, &press.id, problem, now);
             };
             let machine = on.id.clone();
             let stop = Request::StopMachineWork { thread_id, machine };

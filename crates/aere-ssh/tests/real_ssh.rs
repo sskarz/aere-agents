@@ -92,6 +92,7 @@ fn way() -> Way {
         user: user(),
     };
     loft_write(&home.join("helper"), HELPER);
+    std::fs::create_dir(home.join("with a space")).unwrap();
     write(&home.join("ssh.key"), &key.private_file(), 0o600);
     let config = files::client(
         &[machine],
@@ -115,6 +116,7 @@ fn way() -> Way {
     let listener = UnixListener::bind(way.home.join("socket")).unwrap();
     let (told, may, open) = (way.told.clone(), way.may.clone(), way.open.clone());
     let cut = way.cut.subscribe();
+    let sessions = way.sessions();
     tokio::spawn(async move {
         loop {
             let (mut here, _) = listener.accept().await.unwrap();
@@ -122,7 +124,7 @@ fn way() -> Way {
                 continue;
             }
             let key = told.lock().unwrap().clone();
-            let mut session = Session::start(&Opening { key }).unwrap();
+            let mut session = Session::start(&Opening { key }, &sessions).unwrap();
             open.fetch_add(1, SeqCst);
             let (open, mut cut) = (open.clone(), cut.clone());
             cut.mark_unchanged();
@@ -181,6 +183,11 @@ impl Said {
 }
 
 impl Way {
+    /// Where each `sshd` has its files: a path as the app's own folder can have on a Mac.
+    fn sessions(&self) -> PathBuf {
+        self.home.join("with a space")
+    }
+
     fn ssh(&self) -> String {
         self.home.join("ssh").to_str().unwrap().to_owned()
     }
@@ -246,7 +253,9 @@ async fn a_command_runs_there_as_in_any_ssh() {
         .run(&["mac-mini", "echo out; echo no >&2; id -un; exit 7"])
         .await;
     assert_eq!(done.text(), format!("out\n{}\n", user()), "{}", done.err);
-    assert_eq!((done.err.as_str(), done.code), ("no\n", Some(7)));
+    assert_eq!(done.code, Some(7));
+    // (Before it stands what the account's own shell may have to say.)
+    assert!(done.err.ends_with("no\n"), "{}", done.err);
     // What it is given, and a lot of it, both ways.
     let much: Vec<u8> = (0..3_000_000_u32).map(|n| ((n * 31) >> 3) as u8).collect();
     let copied = way.start(&way.ssh(), &["mac-mini", "cat"], &much).await;
@@ -274,13 +283,13 @@ async fn files_and_repositories_go_through_it() {
         );
     }
     let make = format!(
-        "git init -q '{home}/repo' && cd '{home}/repo' && \
+        "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; git init -q '{home}/repo' && cd '{home}/repo' && \
          git -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m first"
     );
     let made = way.run(&["mac-mini", &make]).await;
     assert_eq!(made.code, Some(0), "{}", made.err);
     let clone = format!(
-        "GIT_SSH='{ssh}' git clone -q 'mac-mini:{home}/repo' '{home}/clone' && git -C '{home}/clone' log --format=%s"
+        "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; GIT_SSH='{ssh}' git clone -q 'mac-mini:{home}/repo' '{home}/clone' && git -C '{home}/clone' log --format=%s"
     );
     let cloned = way.start("/bin/sh", &["-c", &clone], b"").await;
     assert_eq!(cloned.text(), "first\n", "{}", cloned.err);
@@ -303,10 +312,20 @@ async fn nothing_but_commands_and_files() {
     let forward = way.run(&forward).await;
     assert_ne!(forward.code, Some(0));
     assert_eq!(forward.text(), "");
-    let agent = way
-        .run(&["-A", "mac-mini", "echo \"[$SSH_AUTH_SOCK]\""])
-        .await;
-    assert_eq!(agent.text(), "[]\n", "{}", agent.err);
+    let socket = way.home.join("agent");
+    let mut keys = std::process::Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&socket)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    until("there are keys to lend", || socket.exists()).await;
+    let with = format!("IdentityAgent={}", socket.display());
+    let lent = ["-A", "-o", &with, "mac-mini", "echo \"[$SSH_AUTH_SOCK]\""];
+    let lent = way.run(&lent).await;
+    keys.kill().unwrap();
+    keys.wait().unwrap();
+    assert_eq!(lent.text(), "[]\n", "{}", lent.err);
 
     // Another key than the one that was named, and none.
     *way.told.lock().unwrap() = SshKey::new().public().line().to_owned();
@@ -317,7 +336,7 @@ async fn nothing_but_commands_and_files() {
         let opening = Opening {
             key: key.to_owned(),
         };
-        assert!(Session::start(&opening).is_err(), "{key}");
+        assert!(Session::start(&opening, &way.sessions()).is_err(), "{key}");
     }
 
     // A machine it doesn't know isn't looked for by another way: this one might answer.
@@ -375,7 +394,7 @@ async fn dropped_it_ends_at_once() {
     let arguments = ["mac-mini", command.as_str()];
     let drops = async {
         let (mut here, _) = listener.accept().await.unwrap();
-        let mut session = Session::start(&Opening { key }).unwrap();
+        let mut session = Session::start(&Opening { key }, &way.sessions()).unwrap();
         tokio::select! {
             () = carry(&mut here, &mut session) => panic!("it ended by itself"),
             () = until("it began", || mark.exists()) => {}
@@ -405,31 +424,42 @@ async fn what_was_left_running_goes_on() {
     assert!(killed.unwrap().success());
 }
 
+/// Asked to end, it starts something that is nobody's child, and is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_it_starts_while_it_ends_ends_too() {
+    let way = way();
+    let at = way.home.to_str().unwrap();
+    // (It has to be found while whoever started it is still there: for a moment that is. And a shell says of what was ended under it that it
+    // was, to a line that may be closed already, which ends the shell.)
+    let command = format!(
+        "exec >/dev/null 2>&1; trap '' HUP; trap 'trap \"\" TERM; sleep 600 & echo $! > {at}/late.new; mv {at}/late.new {at}/late; sleep 0.2; exit' TERM; \
+         echo > {at}/began; while :; do sleep 0.05; done"
+    );
+    let cuts = async {
+        until("it began", || way.home.join("began").exists()).await;
+        way.cut.send_modify(|cuts| *cuts += 1);
+        way.is_over().await;
+        let late = std::fs::read_to_string(way.home.join("late")).unwrap();
+        until("it goes on", || !runs(late.trim())).await;
+    };
+    let arguments = ["mac-mini", command.as_str()];
+    let (ended, ()) = tokio::join!(way.run(&arguments), cuts);
+    assert_eq!(ended.code, Some(255));
+}
+
 /// Its keys are readable by nobody else while it runs, and gone after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn its_folder_is_its_own() {
-    let folders = || -> Vec<PathBuf> {
-        let all = std::fs::read_dir(std::env::temp_dir()).unwrap();
-        all.map(|one| one.unwrap().path())
-            .filter(|path| {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                name.starts_with("aere-ssh-") && path.join("key").exists()
-            })
-            .collect()
-    };
+    let parent = tempfile::tempdir().unwrap();
     let opening = Opening {
         key: SshKey::new().public().line().to_owned(),
     };
-    let session = Session::start(&opening).unwrap();
-    let is_ours = |folder: &PathBuf| {
-        std::fs::read_to_string(folder.join("key")).is_ok_and(|key| key.trim() == opening.key)
-    };
-    let ours: Vec<_> = folders().into_iter().filter(is_ours).collect();
-    let [ours] = ours.as_slice() else {
-        panic!("{ours:?}")
-    };
+    let session = Session::start(&opening, parent.path()).unwrap();
+    let mut there = std::fs::read_dir(parent.path()).unwrap();
+    let ours = there.next().unwrap().unwrap().path();
+    assert!(there.next().is_none());
     let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(ours), 0o700);
+    assert_eq!(mode(&ours), 0o700);
     for file in ["host", "key", "config"] {
         assert_eq!(mode(&ours.join(file)), 0o600);
     }

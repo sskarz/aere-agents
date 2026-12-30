@@ -62,7 +62,7 @@ impl ThreadActor {
 
     pub(super) fn answer_machine(
         &mut self,
-        mut request: RuntimeRequest,
+        request: RuntimeRequest,
         on: &OnMachine,
         decision: DecisionKind,
         step: Option<StepDone>,
@@ -73,10 +73,22 @@ impl ThreadActor {
                 "this answer was not among the choices",
             ));
         }
+        // First: the agent may be off again before the next line here.
+        let owed = self.core.machine_answered(&self.thread.id, on, decision);
+        self.machine_is_answered(request, decision, owed, step)
+    }
+
+    /// `owed`: what the agent has still to be told.
+    fn machine_is_answered(
+        &mut self,
+        mut request: RuntimeRequest,
+        decision: DecisionKind,
+        owed: Option<String>,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
         request.status = RequestStatus::Resolved;
         request.decision = Some(decision);
-        // First: the agent may be off again before the next line here.
-        match self.core.machine_answered(&self.thread.id, on, decision) {
+        match owed {
             None => {
                 self.person_goes_on();
                 let answered = vec![Event::RequestUpdated { request }];
@@ -93,10 +105,22 @@ impl ThreadActor {
         }
     }
 
-    /// Nobody may work there any more: nothing is left to answer.
-    pub(super) fn withdraw_machine(&mut self, id: &str) -> CoreResult<()> {
+    /// Every chat may work there now: the person said so in another one, or in Settings.
+    pub(super) fn machine_is_allowed(&mut self, on: &OnMachine) -> CoreResult<()> {
+        let mut asked = self.asked_machines()?.into_iter();
+        let asked = asked.find(|r| r.on_machine().is_some_and(|it| it.id == on.id));
+        if let Some(request) = asked
+            && let Some(owed) = self.core.machine_is_allowed(&self.thread.id, on)
+        {
+            self.machine_is_answered(request, DecisionKind::AllowOnce, owed, None)?;
+        }
+        Ok(())
+    }
+
+    /// Nobody may work there any more, or who asked is gone (`None`: for every machine): nothing is left to answer.
+    pub(super) fn withdraw_machine(&mut self, id: Option<&str>) -> CoreResult<()> {
         let events: Vec<_> = (self.asked_machines()?.into_iter())
-            .filter(|r| r.on_machine().is_some_and(|it| it.id == id))
+            .filter(|r| id.is_none_or(|id| r.on_machine().is_some_and(|it| it.id == id)))
             .map(|mut request| {
                 request.status = RequestStatus::Expired;
                 Event::RequestUpdated { request }
@@ -109,7 +133,8 @@ impl ThreadActor {
     }
 
     /// What the chat's header shows.
-    pub(super) fn is_on_machines(&mut self, machines: Vec<OnMachine>) -> CoreResult<()> {
+    pub(super) fn is_on_machines(&mut self) -> CoreResult<()> {
+        let machines = self.core.machines_of(&self.thread.id);
         if self.thread.on_machines == machines {
             return Ok(());
         }

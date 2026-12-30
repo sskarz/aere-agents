@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -54,7 +55,9 @@ pub struct MachineThere {
     /// Its key.
     pub id: String,
     pub name: String,
-    /// What it says about agents that work on it. `None`: it can't be reached now, or hasn't said.
+    /// There is a line to it, and it has said what it lets this machine do.
+    pub is_here: bool,
+    /// What it says about agents that work on it. `None`: it can't be reached now, or they can't ([`Self::is_here`]).
     pub work: Option<WorkHere>,
 }
 
@@ -62,6 +65,8 @@ pub struct MachineThere {
 pub enum NoWay {
     /// That machine lets no agents in.
     NotAllowed,
+    /// It is there, but has no `sshd` or an older Aere.
+    Unable,
     /// It can't be reached, or didn't open one.
     Lost,
 }
@@ -98,6 +103,18 @@ impl Drop for RunOver {
     }
 }
 
+/// [`Core::works_here`].
+pub struct WorksHere(Arc<Core>);
+
+impl Drop for WorksHere {
+    fn drop(&mut self) {
+        self.0
+            .machine_work
+            .runs_here
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `<private>/machine-work.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +125,9 @@ struct Kept {
     /// For a machine nothing is kept of.
     #[serde(skip)]
     others: Rule,
+    /// It couldn't be written down as it is.
+    #[serde(skip)]
+    is_unsaved: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -189,6 +209,10 @@ pub(crate) struct MachineWork {
     key: SshKey,
     /// The rule for this machine may be another one now.
     here_changed: watch::Sender<()>,
+    /// Any rule may be, or what a machine says of itself.
+    changed: watch::Sender<()>,
+    /// So many `ssh` of other machines' agents run here.
+    runs_here: AtomicUsize,
     /// Whoever's account this is.
     account: OnceLock<String>,
     patience: Mutex<Duration>,
@@ -212,6 +236,8 @@ impl Default for MachineWork {
                 has_looked: false,
             }),
             here_changed: watch::Sender::new(()),
+            changed: watch::Sender::new(()),
+            runs_here: AtomicUsize::new(0),
             account: OnceLock::new(),
             key: SshKey::new(),
             patience: Mutex::new(PATIENCE),
@@ -295,8 +321,18 @@ fn said_no(name: &str) -> Told {
     format!("The person said no to this chat working on {name}.")
 }
 
+fn said_yes(name: &str) -> Told {
+    format!("The person said yes: this chat may work on {name}.")
+}
+
 fn away(name: &str) -> Told {
     format!("{name} isn\u{2019}t connected to this computer right now.")
+}
+
+fn unable(name: &str) -> Told {
+    format!(
+        "{name} is connected, but agents can\u{2019}t work on it: it has no ssh server, or an older Aere."
+    )
 }
 
 fn stopped(name: &str) -> Told {
@@ -364,11 +400,14 @@ impl Core {
         };
         let before = kept.clone();
         change(kept);
-        let Some(file) = self.machine_work_file().filter(|_| *kept != before) else {
+        let is_new = kept.is_unsaved || *kept != before;
+        let Some(file) = self.machine_work_file().filter(|_| is_new) else {
             return Ok(());
         };
         let json = serde_json::to_vec_pretty(kept).map_err(internal)?;
-        loft_config::replace_private(&file, &json).map_err(internal)
+        let saved = loft_config::replace_private(&file, &json).map_err(internal);
+        kept.is_unsaved = saved.is_err();
+        saved
     }
 
     /// The door has its lines, from now on.
@@ -386,29 +425,62 @@ impl Core {
         self.write_for_ssh(&mut state, &machines);
         let mut chats = state.chats();
         chats.extend(ended.iter().map(|(chat, _)| chat.clone()));
-        let machines = machines.iter();
-        let shut: HashSet<String> = machines
-            .filter(|one| state.place(&one.id).is_none_or(|it| it.rule == Rule::Never))
-            .map(|one| one.id.clone())
+        // (Before the door knows its machines none is there, and none was: that says nothing.)
+        let ids = state
+            .given
+            .values()
+            .chain(machines.iter().map(|one| &one.id));
+        let rules: HashMap<String, Option<Rule>> = ids
+            .map(|id| (id.clone(), state.place(id).map(|place| place.rule)))
             .collect();
         drop(state);
         self.show_machines(chats);
-        self.withdraw_questions(&shut);
+        self.settle_questions(&rules);
+        self.machine_work.changed.send_replace(());
     }
 
-    /// Nobody may go to these: nothing is left to answer.
-    fn withdraw_questions(self: &Arc<Self>, shut: &HashSet<String>) {
-        if shut.is_empty() {
+    /// Where nobody may go any more nothing is left to answer, and where all may go it is answered. `rules`: `None` for a machine that isn't
+    /// the person's any more.
+    fn settle_questions(self: &Arc<Self>, rules: &HashMap<String, Option<Rule>>) {
+        if rules.values().all(|rule| *rule == Some(Rule::Ask)) {
             return;
         }
         let open = self.with_store(|s| s.open_requests()).unwrap_or_default();
         for request in open {
-            if let Some(on) = request.on_machine().filter(|on| shut.contains(&on.id))
-                && let Ok(handle) = self.thread_handle(&request.thread_id)
-            {
-                let _ = handle.send(ThreadCmd::WithdrawMachine { id: on.id });
+            let Some(on) = request.on_machine() else {
+                continue;
+            };
+            let settle = match rules.get(&on.id) {
+                Some(None | Some(Rule::Never)) => ThreadCmd::WithdrawMachine { id: Some(on.id) },
+                Some(Some(Rule::Always)) => ThreadCmd::MachineIsAllowed { on },
+                _ => continue,
+            };
+            if let Ok(handle) = self.thread_handle(&request.thread_id) {
+                let _ = handle.send(settle);
             }
         }
+    }
+
+    /// The person lets every chat work there now. Whether this one goes there by that, and what its agent is told if no `ssh` waits.
+    pub(crate) fn machine_is_allowed(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        on: &OnMachine,
+    ) -> Option<Option<String>> {
+        let there: Where = (thread.clone(), on.id.clone());
+        let is_heard = {
+            let mut state = self.machine_state();
+            let is_always = (state.place(&on.id)).is_some_and(|place| place.rule == Rule::Always);
+            // (One that was told to stop there has a question of its own.)
+            if !is_always || state.stopped.contains(&there) {
+                return None;
+            }
+            let waits = state.waiting.remove(&there);
+            state.used.insert(there);
+            waits.is_some_and(|waits| waits.send(Some(true)).is_ok())
+        };
+        self.show_machines([thread.clone()].into());
+        Some((!is_heard).then(|| said_yes(&on.name)))
     }
 
     /// Which account it is there, and by which name each goes.
@@ -426,12 +498,25 @@ impl Core {
         for (id, alias) in &aliases {
             state.given.insert(alias.clone(), id.clone());
         }
+        // Taken out by the person: a yes from before is none for the day it is connected again. A Never stays.
+        let is_gone = |id: &String| {
+            let mut given = state.given.values();
+            given.any(|known| known == id) && !machines.iter().any(|one| one.id == *id)
+        };
+        let gone: Vec<String> = (kept.machines.keys().filter(|id| is_gone(id)).cloned()).collect();
         let kept = self.keep_machine_work(state, |kept| {
+            for id in &gone {
+                if kept.rule(id) != Rule::Never {
+                    kept.machines.remove(id);
+                }
+            }
             for one in machines {
                 let its = kept.of(&one.id);
                 its.alias = aliases.get(&one.id).cloned();
-                if let Some(work) = &one.work {
-                    its.user = (work.rule != Rule::Never).then(|| work.user.clone());
+                match &one.work {
+                    Some(work) => its.user = (work.rule != Rule::Never).then(|| work.user.clone()),
+                    None if one.is_here => its.user = None,
+                    None => {}
                 }
             }
         });
@@ -597,6 +682,7 @@ impl Core {
                 over,
             }),
             Ok(Err(NoWay::NotAllowed)) => Err(not_let(&place.name)),
+            Ok(Err(NoWay::Unable)) => Err(unable(&place.name)),
             Ok(Err(NoWay::Lost)) => Err(format!("{} didn\u{2019}t open a connection.", place.name)),
             Err(_) => Err(format!("{} didn\u{2019}t answer in time.", place.name)),
         }
@@ -618,6 +704,7 @@ impl Core {
         let there = match tokio::time::timeout(ANSWER_TIME, lines.reach(id)).await {
             Ok(Ok(there)) => there,
             Ok(Err(NoWay::NotAllowed)) => return Err(not_let(&place.name)),
+            Ok(Err(NoWay::Unable)) => return Err(unable(&place.name)),
             Ok(Err(NoWay::Lost)) | Err(_) => return Err(away(&place.name)),
         };
         let here = {
@@ -726,32 +813,40 @@ impl Core {
             DecisionKind::AllowOnce | DecisionKind::AllowSession
         );
         let there: Where = (thread.clone(), on.id.clone());
-        let is_heard = {
+        let (is_heard, may) = {
             let mut state = self.machine_state();
-            if is_yes {
+            // Never may have been said while this was on its way: it wins.
+            let may = (state.place(&on.id)).is_some_and(|place| place.rule != Rule::Never);
+            if is_yes && may {
                 state.allowed.insert(there.clone());
                 state.stopped.remove(&there);
                 state.refused.remove(&there);
-            } else {
-                state.refused.insert(there.clone());
-            }
-            if decision == DecisionKind::AllowSession {
-                let kept = self.keep_machine_work(&mut state, |kept| {
-                    kept.of(&on.id).rule = Rule::Always;
-                });
-                if let Err(err) = kept {
-                    // It holds until the engine stops.
-                    tracing::warn!(err = %err.message, "keep that agents may always work on a machine");
+                if decision == DecisionKind::AllowSession {
+                    let kept = self.keep_machine_work(&mut state, |kept| {
+                        kept.of(&on.id).rule = Rule::Always;
+                    });
+                    if let Err(err) = kept {
+                        // It holds until the engine stops.
+                        tracing::warn!(err = %err.message, "keep that agents may always work on a machine");
+                    }
                 }
+            } else if !is_yes {
+                // Always, said somewhere else, is no yes to this chat.
+                state.refused.insert(there.clone());
+                state.stopped.insert(there.clone());
+                state.used.remove(&there);
+                state.running.retain(|one| one.place != there);
             }
             let waits = state.waiting.remove(&there);
-            waits.is_some_and(|waits| waits.send(Some(is_yes)).is_ok())
+            let says = Some(is_yes && may);
+            (waits.is_some_and(|waits| waits.send(says).is_ok()), may)
         };
         self.machines_changed();
         self.show_machines([thread.clone()].into());
-        (!is_heard).then(|| match is_yes {
-            true => format!("The person said yes: this chat may work on {}.", on.name),
-            false => said_no(&on.name),
+        (!is_heard).then(|| match (is_yes, may) {
+            (true, true) => said_yes(&on.name),
+            (true, false) => not_let(&on.name),
+            (false, _) => said_no(&on.name),
         })
     }
 
@@ -766,12 +861,15 @@ impl Core {
     /// For the mark in its header.
     fn show_machines(self: &Arc<Self>, chats: HashSet<ThreadId>) {
         for chat in chats {
-            let machines = self.machine_state().of(&chat);
             // (One that was deleted is gone.)
             if let Ok(handle) = self.thread_handle(&chat) {
-                let _ = handle.send(ThreadCmd::OnMachines { machines });
+                let _ = handle.send(ThreadCmd::OnMachines);
             }
         }
+    }
+
+    pub(crate) fn machines_of(&self, thread: &ThreadId) -> Vec<OnMachine> {
+        self.machine_state().of(thread)
     }
 
     /// "Stop Working There": what runs there ends, and the chat asks again.
@@ -787,7 +885,22 @@ impl Core {
         self.show_machines([thread.clone()].into());
     }
 
-    /// It is deleted or put away, or another agent goes on in it, which nobody said yes to.
+    /// Another agent goes on in it, which nobody said yes to and which asked nothing. "Stop Working There" holds for it too.
+    pub(crate) fn machines_new_agent(self: &Arc<Self>, thread: &ThreadId) {
+        let stopped: Vec<Where> = {
+            let state = lock(&self.machine_work.state);
+            let its = state.stopped.iter().filter(|(chat, _)| chat == thread);
+            its.cloned().collect()
+        };
+        self.end_machine_work(thread);
+        lock(&self.machine_work.state).stopped.extend(stopped);
+        if let Ok(handle) = self.thread_handle(thread) {
+            let _ = handle.send(ThreadCmd::WithdrawMachine { id: None });
+            let _ = handle.send(ThreadCmd::OnMachines);
+        }
+    }
+
+    /// It is deleted or put away.
     pub(crate) fn end_machine_work(&self, thread: &ThreadId) {
         let mut state = lock(&self.machine_work.state);
         let State {
@@ -827,10 +940,29 @@ impl Core {
         self.machine_work.here_changed.subscribe()
     }
 
+    /// Whenever [`Self::machine_work`] may say something else.
+    pub fn machine_rules_changes(&self) -> watch::Receiver<()> {
+        self.machine_work.changed.subscribe()
+    }
+
+    /// Something runs here for another machine's agent: as long as this is held.
+    pub fn works_here(self: &Arc<Self>) -> WorksHere {
+        self.machine_work.runs_here.fetch_add(1, Ordering::Relaxed);
+        WorksHere(self.clone())
+    }
+
+    pub(crate) fn is_worked_on(&self) -> bool {
+        self.machine_work.runs_here.load(Ordering::Relaxed) > 0
+    }
+
     pub(crate) fn machine_work(&self) -> loft_protocol::MachineWork {
         let here = self.machine_work_here().map(|work| may_of(work.rule));
         let state = self.machine_state();
-        let machines = state.machines();
+        // (Agents have no `aere-ssh` on Windows.)
+        let machines = match cfg!(unix) {
+            true => state.machines(),
+            false => Vec::new(),
+        };
         let Some(kept) = &state.kept else {
             return loft_protocol::MachineWork::default();
         };
@@ -839,6 +971,7 @@ impl Core {
             name: shown(one, &machines, kept),
             may: may_of(kept.rule(&one.id)),
             is_shut: (one.work.as_ref()).is_some_and(|work| work.rule == Rule::Never),
+            is_open: (one.work.as_ref()).is_some_and(|work| work.rule == Rule::Always),
         });
         loft_protocol::MachineWork {
             here,
@@ -851,7 +984,7 @@ impl Core {
         machine: Option<&str>,
         may: MayWork,
     ) -> CoreResult<Response> {
-        {
+        let kept = {
             let mut state = self.machine_state();
             if let Some(id) = machine
                 && state.place(id).is_none()
@@ -864,12 +997,14 @@ impl Core {
             self.keep_machine_work(&mut state, |kept| match machine {
                 Some(id) => kept.of(id).rule = rule_of(may),
                 None => kept.here = rule_of(may),
-            })?;
-        }
+            })
+        };
         if machine.is_none() {
             self.machine_work.here_changed.send_replace(());
         }
         self.machines_changed();
+        // What couldn't be written down holds until the engine stops. The person hears so.
+        kept?;
         Ok(Response::MachineWork {
             work: self.machine_work(),
         })

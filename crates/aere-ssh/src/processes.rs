@@ -153,8 +153,23 @@ pub(crate) fn kill(left: &[Process]) {
     }
 }
 
-pub(crate) fn is_any_left(left: &[Process]) -> bool {
-    !left.is_empty() && list().iter().any(|one| left.contains(one))
+/// Adds what those of `left` started since. Whether any is still there.
+pub(crate) fn look_again(left: &mut Vec<Process>) -> bool {
+    if left.is_empty() {
+        return false;
+    }
+    let list = list();
+    loop {
+        let is_new = |one: &&Process| {
+            let of_ours = |it: &Process| it.pid == one.parent && list.contains(it);
+            !left.contains(one) && left.iter().any(of_ours)
+        };
+        let new: Vec<_> = list.iter().filter(is_new).copied().collect();
+        if new.is_empty() {
+            return list.iter().any(|one| left.contains(one));
+        }
+        left.extend(new);
+    }
 }
 
 pub(crate) fn send(pid: i32, signal: i32) {

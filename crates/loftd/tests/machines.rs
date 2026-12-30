@@ -236,11 +236,10 @@ async fn is_there(path: &Path) {
 async fn is_gone(pid: &str) {
     let gone = async {
         loop {
-            let asks = Command::new("kill")
-                .args(["-0", pid])
-                .stderr(Stdio::null())
-                .status();
-            if !asks.await.unwrap().success() {
+            // (One that ended and that nobody asked after is gone, too.)
+            let asks = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+            let stat = String::from_utf8(asks.await.unwrap().stdout).unwrap();
+            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -285,6 +284,8 @@ async fn an_agent_here_works_on_the_other_computer() {
         let request = here.asked().await;
         let on = request.on_machine().expect("it is about a machine");
         assert_eq!((&on.id, &*on.name), (&machine, &*name));
+        let card = request.detail.to_string();
+        assert!(card.contains("The first one: echo no"), "{card}");
         here.says(request, DecisionKind::Deny).await;
     });
     assert_eq!((said.code, &*said.out), (Some(255), ""));

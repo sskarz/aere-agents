@@ -362,6 +362,11 @@ impl Others {
         }
     }
 
+    /// Somebody wants to go there.
+    pub fn tries(&mut self, id: &str, now: Now) {
+        self.one(id, |link| link.hint(now.steady));
+    }
+
     /// It is in here, and says that this machine may open it, and where it is: whatever kept this one from it may be over.
     pub fn is_mutual(&mut self, id: &str, about: About, gate: &Gate, now: Now) {
         self.is_at(id, about);

@@ -731,6 +731,7 @@ impl MachinesView {
         let others = work.machines.into_iter().enumerate().map(|(at, one)| {
             let (may, note) = match one.is_shut {
                 true => (MayWork::Never, "Set to Never on that machine."),
+                false if one.is_open => (one.may, "Set to Always on that machine."),
                 false => (one.may, ""),
             };
             let id = format!("machine-work-{at}");

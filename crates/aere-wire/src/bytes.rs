@@ -2,8 +2,9 @@
 //! Nothing is opened to the network for them. Several streams run at once, whoever sends waits while the other side is slow, and each
 //! direction ends by itself.
 //!
-//! What a stream is for is its [`BytesKind`], and each kind has a yes of its own at the machine where it is opened ([`crate::GrantState`]),
-//! which being connected never includes. Whoever has the [`Desk`] there asks for that yes at every message, not only at the first.
+//! What a stream is for is its [`BytesKind`], and each kind is allowed or not at the machine where it is opened, whatever else a connected
+//! machine may do: a terminal and the screen by a yes given there ([`crate::GrantState`]), agents' `ssh` by that machine's rule
+//! ([`crate::WorkRule`], which starts at asking in the chat, on the other machine). Whoever has the [`Desk`] there looks at every message, not only at the first.
 //!
 //! (The sites of other machines, [`crate::PortMessage`], are older and stay as they are.)
 

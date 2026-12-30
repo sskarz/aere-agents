@@ -8,7 +8,7 @@ use std::fs::Permissions;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -52,13 +52,14 @@ impl Session {
             .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
     }
 
-    /// It writes some small files and starts a program: on a thread that may wait, in a tokio runtime.
-    pub fn start(opening: &Opening) -> io::Result<Self> {
+    /// It writes some small files and starts a program: on a thread that may wait, in a tokio runtime. `parent`: a folder that agents here
+    /// can't write in, whatever sandbox they are in. Who changes these files before `sshd` has read them says what it runs.
+    pub fn start(opening: &Opening, parent: &Path) -> io::Result<Self> {
         let key = SshPublicKey::read(&opening.key).ok_or_else(|| wrong("that isn't a key"))?;
         let folder = tempfile::Builder::new()
             .prefix("aere-ssh-")
             .permissions(Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir_in(parent)?;
         let path = folder.path().canonicalize()?;
         let path = path.to_str().ok_or_else(|| wrong("its folder's name"))?;
         let config = files::host(path).ok_or_else(|| wrong("its folder's name"))?;
@@ -69,7 +70,8 @@ impl Session {
         ] {
             write(&folder.path().join(name), text)?;
         }
-        let (ours, theirs) = pair()?;
+        make_its_folder();
+        let (ours, theirs) = pair(&TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)?;
         let theirs = OwnedFd::from(theirs);
         let sshd = Command::new(PROGRAM)
             .args(["-i", "-f", &format!("{path}/config")])
@@ -97,9 +99,10 @@ impl Session {
     /// cut off is asked to end, and after `patience` made to. One that ended by itself has left its `sshd`, and so has what it was told to
     /// leave running.
     pub async fn end(mut self, patience: Duration) {
-        let left = self.ask_to_end();
+        let mut left = self.ask_to_end();
         let until = Instant::now() + patience;
-        while processes::is_any_left(&left) && Instant::now() < until {
+        // (What they start while they end is theirs too, also once they are gone.)
+        while processes::look_again(&mut left) && Instant::now() < until {
             sleep(LOOK_EVERY).await;
         }
         processes::kill(&left);
@@ -108,11 +111,13 @@ impl Session {
     }
 
     /// The other end of it, for whoever carries its bytes away: a task has the session, and ends it when what is answered here is dropped, or
-    /// once either side is through. `patience`: as for [`Self::end`].
-    pub fn serve(
+    /// once either side is through. `patience`: as for [`Self::end`]. `meanwhile` is
+    /// dropped once all of it is gone.
+    pub fn serve<M: Send + 'static>(
         mut self,
         patience: Duration,
-    ) -> impl AsyncRead + AsyncWrite + Send + Unpin + use<> {
+        meanwhile: M,
+    ) -> impl AsyncRead + AsyncWrite + Send + Unpin + use<M> {
         let (ours, theirs) = tokio::io::duplex(PIECE);
         let (held, is_left) = oneshot::channel();
         tokio::spawn(async move {
@@ -129,6 +134,7 @@ impl Session {
                 }
             }
             self.end(patience).await;
+            drop(meanwhile);
         });
         Held { ours, _held: held }
     }
@@ -191,6 +197,14 @@ impl AsyncWrite for Held {
     }
 }
 
+/// Run by root, `sshd` gives up without this folder, which on some systems only the service makes. (Nobody else needs it, or could make it.)
+fn make_its_folder() {
+    if cfg!(target_os = "linux") {
+        let mut how = std::fs::DirBuilder::new();
+        how.mode(0o755).create("/run/sshd").ok();
+    }
+}
+
 fn wrong(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
@@ -202,8 +216,7 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// The two ends of a loopback connection. Nobody else can have got one of them.
-fn pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+fn pair(listener: &TcpListener) -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
     let ours = std::net::TcpStream::connect_timeout(&listener.local_addr()?, JOIN_TIME)?;
     // (What is connected waits in line already, so this doesn't.)
     let (theirs, from) = listener.accept()?;
@@ -217,4 +230,17 @@ fn pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
     ours.set_nodelay(true)?;
     theirs.set_nodelay(true)?;
     Ok((ours, theirs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_that_somebody_else_got_to_first_isnt_used() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _stranger = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let refused = pair(&listener).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    }
 }

@@ -305,14 +305,16 @@ pub(crate) enum ThreadCmd {
         detail: serde_json::Value,
         reply: Reply,
     },
-    /// Its card goes unanswered.
+    /// Its card goes unanswered. `None`: all of them do.
     WithdrawMachine {
-        id: String,
+        id: Option<String>,
     },
-    /// Those it works on now.
-    OnMachines {
-        machines: Vec<loft_protocol::OnMachine>,
+    /// Its card is answered: every chat may work there now.
+    MachineIsAllowed {
+        on: loft_protocol::OnMachine,
     },
+    /// Those it works on may be others now.
+    OnMachines,
     /// The agent asks whether something of its project may be changed
     /// (`project_changes.rs`).
     AskChange {
@@ -1528,12 +1530,17 @@ impl ThreadActor {
                 let _ = reply.send(self.ask_machine(&on, title, detail));
             }
             ThreadCmd::WithdrawMachine { id } => {
-                if let Err(err) = self.withdraw_machine(&id) {
+                if let Err(err) = self.withdraw_machine(id.as_deref()) {
                     tracing::warn!(err = %err.message, "withdraw a question about a machine");
                 }
             }
-            ThreadCmd::OnMachines { machines } => {
-                if let Err(err) = self.is_on_machines(machines) {
+            ThreadCmd::MachineIsAllowed { on } => {
+                if let Err(err) = self.machine_is_allowed(&on) {
+                    tracing::warn!(err = %err.message, "answer a question about a machine");
+                }
+            }
+            ThreadCmd::OnMachines => {
+                if let Err(err) = self.is_on_machines() {
                     tracing::warn!(err = %err.message, "show what a chat works on");
                 }
             }
@@ -3391,7 +3398,7 @@ impl ThreadActor {
             self.session_model = None;
         }
         self.core.sites_new_agent(&self.thread.id);
-        if let Err(err) = self.is_on_machines(Vec::new()) {
+        if let Err(err) = self.is_on_machines() {
             tracing::warn!(err = %err.message, "show what a chat works on");
         }
         let limit = self.thread.limit;

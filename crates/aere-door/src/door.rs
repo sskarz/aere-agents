@@ -171,6 +171,10 @@ pub(crate) enum Msg {
     LeaveTerminal {
         viewer: u64,
     },
+    /// [`Door::tries`].
+    Try {
+        machine: String,
+    },
     /// [`Door::work`].
     Work {
         machine: String,
@@ -384,6 +388,14 @@ impl Door {
     /// them ([`Self::watch`]).
     pub fn works(&self) -> watch::Receiver<Vec<WorkThere>> {
         self.works.subscribe()
+    }
+
+    /// Somebody wants to go to that machine now: if it couldn't be reached, it isn't waited longer before the next try. No more often than
+    /// when a machine says that it is there.
+    pub fn tries(&self, machine: &str) {
+        let machine = machine.to_owned();
+        // (With so much to do that this doesn't fit, it is tried as planned.)
+        self.to.try_send(Msg::Try { machine }).ok();
     }
 
     /// An `ssh` to one of them, once an `sshd` there has spoken. There has to be a line to it. Dropped, what it runs there ends. Whoever
@@ -959,6 +971,7 @@ impl Running {
                                 | Msg::Look { .. }
                                 | Msg::TellTerminal { .. }
                                 | Msg::LeaveTerminal { .. }
+                                | Msg::Try { .. }
                                 | Msg::Work { .. }
                                 | Msg::LeaveWork { .. }
                                 | Msg::Use { .. }
@@ -1173,6 +1186,7 @@ impl Running {
                 line,
                 begun,
             } => self.others.work(&machine, &opening, (number, line), begun),
+            Msg::Try { machine } => self.others.tries(&machine, now),
             Msg::LeaveWork { number } => self.others.leave_work(number),
             Msg::Use { view, act, done } => {
                 done.send(self.others.use_terminal(&view, act)).ok();

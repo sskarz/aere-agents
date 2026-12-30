@@ -364,7 +364,7 @@ use chat_media::Said;
 pub use chat_media::{NoPicture, PictureWeb, WebAnswer};
 pub use device_settings::{DeviceKey, DeviceUsual};
 pub use device_shells::{DeviceShell, NewDeviceShell, ShellBeginning, ShellRead};
-pub use machine_work::{Line, MachineLines, MachineRun, MachineThere, NoWay, RunOver};
+pub use machine_work::{Line, MachineLines, MachineRun, MachineThere, NoWay, RunOver, WorksHere};
 pub use pages::Installed;
 pub use turns::TurnRules;
 
@@ -4431,7 +4431,8 @@ impl Core {
                     .any(|t| !t.waiting_on.is_empty() || t.starts_again)
                 || self.plan_use.any_changing()
                 || self.setups.is_busy()
-                || self.board.is_changing())
+                || self.board.is_changing()
+                || self.is_worked_on())
         })
         .unwrap_or(true)
     }

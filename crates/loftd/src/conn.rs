@@ -552,7 +552,13 @@ where
                     topic @ (Topic::Door | Topic::DoorPage) => {
                         let is_page = topic == Topic::DoorPage;
                         let door = hub.door.clone();
-                        tokio::spawn(crate::door::forward(door, is_page, sub_id, out_tx.clone()))
+                        tokio::spawn(crate::door::forward(
+                            core.clone(),
+                            door,
+                            is_page,
+                            sub_id,
+                            out_tx.clone(),
+                        ))
                     }
                     Topic::DoorAsks => {
                         let door = hub.door.clone();

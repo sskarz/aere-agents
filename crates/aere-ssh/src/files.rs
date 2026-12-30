@@ -65,13 +65,11 @@ pub fn program(ssh: &str, config: &str) -> Option<String> {
 
 /// What `sshd -i -f` reads. `folder`: this connection's own, with the host's key in `host` and the one that may sign in in `key`.
 pub fn host(folder: &str) -> Option<String> {
-    if !is_plain(folder) || folder.contains(' ') {
-        return None;
-    }
+    is_plain(folder).then_some(())?;
     Some(format!(
         "\
-HostKey {folder}/host
-AuthorizedKeysFile {folder}/key
+HostKey \"{folder}/host\"
+AuthorizedKeysFile \"{folder}/key\"
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -140,7 +138,7 @@ mod tests {
             assert!(program("/usr/bin/ssh", path).is_none(), "{path}");
             assert!(host(path).is_none(), "{path}");
         }
-        assert!(host("/a b").is_none(), "sshd reads two words");
+        assert!(host("/a b").unwrap().contains("HostKey \"/a b/host\"\n"));
         assert!(program("/usr/bin/ssh", "/Users/a b/c").is_some());
         for user in ["sam\n  ProxyCommand x", "-l", "", "a b", "a%h"] {
             let text = client(&[machine("mac-mini", user)], "/a", "/h", "/k").unwrap();

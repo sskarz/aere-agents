@@ -61,6 +61,9 @@ pub struct MachineRule {
     /// That one lets nobody, whatever is said here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_shut: bool,
+    /// That one lets every chat, whatever is said here, but for Never.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_open: bool,
 }
 
 /// One of the person's machines ([`crate::Topic::Machines`]).
